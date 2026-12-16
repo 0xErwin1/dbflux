@@ -209,11 +209,9 @@ fn reading_the_host_key_presents_the_servers_fingerprint_without_pinning(cx: &mu
         assert_eq!(dialog.presented, KEY_FINGERPRINT);
         assert!(dialog.pending.is_some());
     });
-    let machines = host.machines().expect("list");
-    assert_eq!(machines.len(), 1, "the record exists for the scan");
     assert!(
-        machines[0].pinned_fingerprint().is_none(),
-        "nothing is pinned yet"
+        host.machines().expect("list").is_empty(),
+        "nothing is stored until the pin is"
     );
 }
 
@@ -247,8 +245,7 @@ fn a_different_fingerprint_writes_nothing_and_shows_the_server_again(cx: &mut Te
         assert_eq!(dialog.presented, KEY_FINGERPRINT);
         assert!(dialog.pending.is_some(), "the key is asked for again");
     });
-    let machines = host.machines().expect("list");
-    assert!(machines[0].pinned_fingerprint().is_none());
+    assert!(host.machines().expect("list").is_empty());
 }
 
 #[gpui::test]
@@ -276,11 +273,7 @@ fn text_that_is_not_a_fingerprint_is_refused_with_its_own_guidance(cx: &mut Test
             Some("machines.failure.not_confirmed.format")
         );
     });
-    assert!(
-        host.machines().expect("list")[0]
-            .pinned_fingerprint()
-            .is_none()
-    );
+    assert!(host.machines().expect("list").is_empty());
 }
 
 #[gpui::test]
@@ -307,14 +300,15 @@ fn the_fingerprint_typed_back_pins_the_key_and_closes_the_dialog(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn back_removes_the_machine_the_scan_saved(cx: &mut TestAppContext) {
+fn back_returns_to_the_form_and_nothing_was_stored(cx: &mut TestAppContext) {
     let (dialog, host, _directory, window) = open_dialog_with_host(cx);
     fill_form(&dialog, window);
     dialog.update(window, |dialog, cx| dialog.read_host_key(cx));
     wait_until(window, |window| step_of(&dialog, window) == Step::HostKey);
 
     dialog.update(window, |dialog, cx| dialog.back(cx));
-    wait_until(window, |_| host.machines().expect("list").is_empty());
+    window.run_until_parked();
+    assert!(host.machines().expect("list").is_empty());
 
     assert_eq!(step_of(&dialog, window), Step::Machine);
     dialog.read_with(window, |dialog, cx| {
@@ -323,14 +317,15 @@ fn back_removes_the_machine_the_scan_saved(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn cancelling_on_the_host_key_step_leaves_no_machine_behind(cx: &mut TestAppContext) {
+fn cancelling_on_the_host_key_step_writes_nothing(cx: &mut TestAppContext) {
     let (dialog, host, _directory, window) = open_dialog_with_host(cx);
     fill_form(&dialog, window);
     dialog.update(window, |dialog, cx| dialog.read_host_key(cx));
     wait_until(window, |window| step_of(&dialog, window) == Step::HostKey);
 
     dialog.update(window, |dialog, cx| dialog.cancel(cx));
-    wait_until(window, |_| host.machines().expect("list").is_empty());
+    window.run_until_parked();
+    assert!(host.machines().expect("list").is_empty());
 
     assert!(!dialog.read_with(window, |dialog, _| dialog.is_visible()));
 }

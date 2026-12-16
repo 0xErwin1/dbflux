@@ -1,5 +1,6 @@
 use dbflux_machine_link::{
-    EnrollmentError, InvalidRecord, LinksError, PinWriteError, ScanError, StoreError,
+    ConfirmationProblem, EnrollmentError, InvalidRecord, LinksError, PinWriteError, ScanError,
+    StoreError,
 };
 
 use super::{Failure, FormField, enrollment_failure, field_of, links_failure};
@@ -46,11 +47,9 @@ fn a_missing_keyscan_asks_for_the_openssh_client() {
 
 #[test]
 fn a_different_fingerprint_and_a_malformed_one_have_their_own_guidance() {
-    let differs = failure(EnrollmentError::NotConfirmed(
-        "it differs from the fingerprint the server presented",
-    ));
+    let differs = failure(EnrollmentError::NotConfirmed(ConfirmationProblem::Differs));
     let malformed = failure(EnrollmentError::NotConfirmed(
-        "it is not a SHA256 fingerprint",
+        ConfirmationProblem::NotAFingerprint,
     ));
 
     assert_eq!(

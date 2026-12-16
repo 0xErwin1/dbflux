@@ -4,7 +4,9 @@
 //! title and the guidance are translated copy that says what to do next. The
 //! mapping is pure so each failure is tested without a window.
 
-use dbflux_machine_link::{EnrollmentError, LinksError, PinWriteError, ScanError};
+use dbflux_machine_link::{
+    ConfirmationProblem, EnrollmentError, LinksError, PinWriteError, ScanError,
+};
 
 #[cfg(test)]
 mod tests;
@@ -97,14 +99,14 @@ pub(crate) fn enrollment_failure(error: &EnrollmentError) -> Failure {
             Some("machines.failure.keyscan_missing.guidance"),
             detail,
         ),
-        // The core gives the reason as a static string; "differs" is the one
-        // that carries advice about a possible impostor, the other is a typo.
-        EnrollmentError::NotConfirmed(reason) if reason.contains("differs") => Failure::new(
+        // A differing fingerprint carries advice about a possible impostor;
+        // text that is not a fingerprint is a typo.
+        EnrollmentError::NotConfirmed(ConfirmationProblem::Differs) => Failure::new(
             "machines.failure.not_confirmed.title",
             Some("machines.failure.not_confirmed.differs"),
             detail,
         ),
-        EnrollmentError::NotConfirmed(_) => Failure::new(
+        EnrollmentError::NotConfirmed(ConfirmationProblem::NotAFingerprint) => Failure::new(
             "machines.failure.not_confirmed.title",
             Some("machines.failure.not_confirmed.format"),
             detail,

@@ -170,6 +170,18 @@ impl MachinesHost {
             .spawn(async move { links.begin_enrollment(&id).await })
     }
 
+    /// Fetches the host key of a machine that is not stored. Nothing is saved
+    /// until the pending enrollment is confirmed, which stores the record and
+    /// the pin together.
+    pub fn begin_new_enrollment(
+        &self,
+        machine: NewMachine,
+    ) -> JoinHandle<Result<PendingEnrollment, LinksError>> {
+        let links = self.links.clone();
+        self.runtime()
+            .spawn(async move { links.begin_new_enrollment(machine).await })
+    }
+
     /// Pins the key for the fingerprint the user typed back, and starts the
     /// machine's link.
     pub fn confirm_enrollment(

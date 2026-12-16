@@ -78,6 +78,39 @@ fn an_invalid_machine_is_not_stored() {
 }
 
 #[tokio::test]
+async fn a_new_machine_is_enrolled_without_being_stored_first() {
+    let fixture = fixture();
+
+    let pending = fixture
+        .links
+        .begin_new_enrollment(sample_fields())
+        .await
+        .expect("begin");
+
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+    let shown = pending.fingerprint().to_string();
+    let machine = pending.confirm(&shown).await.expect("confirm");
+    assert_eq!(fixture.links.list().expect("list"), vec![machine]);
+}
+
+#[tokio::test]
+async fn an_invalid_new_machine_is_refused_before_anything_is_scanned() {
+    let fixture = fixture();
+    let mut fields = sample_fields();
+    fields.host = "-oProxyCommand=evil".to_string();
+
+    let error = fixture
+        .links
+        .begin_new_enrollment(fields)
+        .await
+        .err()
+        .expect("invalid");
+
+    assert!(matches!(error, LinksError::Invalid(_)), "{error:?}");
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+}
+
+#[tokio::test]
 async fn an_unenrolled_machine_cannot_connect() {
     let fixture = fixture();
     let machine = fixture.links.add_machine(sample_fields()).expect("add");

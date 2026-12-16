@@ -173,7 +173,10 @@ async fn a_different_fingerprint_is_refused_and_writes_nothing() {
         .expect_err("a different key is not what was shown");
 
     assert!(
-        matches!(error, EnrollmentError::NotConfirmed(_)),
+        matches!(
+            error,
+            EnrollmentError::NotConfirmed(ConfirmationProblem::Differs)
+        ),
         "{error:?}"
     );
     fixture.assert_nothing_written();
@@ -188,7 +191,13 @@ async fn something_that_is_not_a_fingerprint_is_refused_and_writes_nothing() {
 
         let error = pending.confirm(typed).await.expect_err(typed);
 
-        assert!(matches!(error, EnrollmentError::NotConfirmed(_)), "{typed}");
+        assert!(
+            matches!(
+                error,
+                EnrollmentError::NotConfirmed(ConfirmationProblem::NotAFingerprint)
+            ),
+            "{typed}"
+        );
         fixture.assert_nothing_written();
     }
 }
@@ -314,4 +323,166 @@ fn keyscan_output_without_a_usable_ed25519_key_is_refused() {
             "{output:?}"
         );
     }
+}
+
+/// A machine that has never been stored: the key is fetched for a validated
+/// record and nothing exists until the matching confirmation.
+struct NewFixture {
+    _directory: tempfile::TempDir,
+    store: Arc<MemoryStore>,
+    keyring: Arc<FakeKeyring>,
+    pins: Arc<PinStore>,
+    machine: MachineRecord,
+}
+
+impl NewFixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let keyring = FakeKeyring::new();
+        let pins = Arc::new(new_pin_store(
+            directory.path().join("pins"),
+            keyring.clone(),
+        ));
+        Self {
+            _directory: directory,
+            store: MemoryStore::new(),
+            keyring,
+            pins,
+            machine: MachineRecord::new(sample_fields()).expect("valid"),
+        }
+    }
+
+    async fn begin(&self, scanner: &FakeScanner) -> Result<PendingEnrollment, EnrollmentError> {
+        PendingEnrollment::begin_new(
+            self.machine.clone(),
+            scanner,
+            self.store.clone(),
+            self.pins.clone(),
+        )
+        .await
+    }
+
+    fn assert_nothing_exists(&self) {
+        assert!(
+            !self.pins.pin_path(self.machine.id()).exists(),
+            "no pin file"
+        );
+        assert_eq!(self.keyring.len(), 0, "no keyring copy");
+        assert!(self.store.list().expect("list").is_empty(), "no record");
+    }
+}
+
+#[tokio::test]
+async fn a_new_machine_is_scanned_without_storing_anything() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+
+    let pending = fixture.begin(&scanner).await.expect("begin");
+
+    assert_eq!(pending.fingerprint(), key(1).fingerprint());
+    assert_eq!(scanner.scans(), 1);
+    fixture.assert_nothing_exists();
+}
+
+#[tokio::test]
+async fn dropping_a_new_machines_enrollment_leaves_nothing() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+
+    drop(fixture.begin(&scanner).await.expect("begin"));
+
+    fixture.assert_nothing_exists();
+}
+
+#[tokio::test]
+async fn a_failed_scan_of_a_new_machine_leaves_nothing() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::failing(ScanError::TimedOut);
+
+    let error = fixture.begin(&scanner).await.err().expect("scan fails");
+
+    assert_eq!(error, EnrollmentError::Scan(ScanError::TimedOut));
+    fixture.assert_nothing_exists();
+}
+
+#[tokio::test]
+async fn confirming_a_new_machine_stores_the_record_and_the_pin_together() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+    let shown = pending.fingerprint().to_string();
+
+    let machine = pending.confirm(&shown).await.expect("confirm");
+
+    assert_eq!(machine.id(), fixture.machine.id());
+    assert_eq!(machine.enrollment(), EnrollmentState::Pinned);
+    assert_eq!(machine.pinned_fingerprint(), Some(shown.as_str()));
+    assert_eq!(fixture.store.list().expect("list"), vec![machine.clone()]);
+    assert_eq!(fixture.keyring.len(), 1);
+    fixture.pins.verify(&machine).expect("the pin verifies");
+}
+
+#[tokio::test]
+async fn a_different_fingerprint_for_a_new_machine_leaves_nothing() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+
+    let error = pending
+        .confirm(&key(2).fingerprint())
+        .await
+        .expect_err("differs");
+
+    assert_eq!(
+        error,
+        EnrollmentError::NotConfirmed(ConfirmationProblem::Differs)
+    );
+    fixture.assert_nothing_exists();
+}
+
+#[tokio::test]
+async fn a_new_machine_that_appeared_after_the_scan_is_not_overwritten() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+    let shown = pending.fingerprint().to_string();
+    fixture
+        .store
+        .upsert(&fixture.machine)
+        .expect("a racing save");
+
+    let error = pending.confirm(&shown).await.expect_err("taken");
+
+    assert_eq!(error, EnrollmentError::Stale);
+    assert!(!fixture.pins.pin_path(fixture.machine.id()).exists());
+    assert_eq!(fixture.keyring.len(), 0);
+}
+
+#[tokio::test]
+async fn a_new_machine_whose_record_fails_to_save_rolls_the_pin_back() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+    let shown = pending.fingerprint().to_string();
+    fixture.store.fail_upsert(true);
+
+    let error = pending.confirm(&shown).await.expect_err("store fails");
+
+    assert!(matches!(error, EnrollmentError::Store(_)), "{error:?}");
+    fixture.store.fail_upsert(false);
+    fixture.assert_nothing_exists();
+}
+
+#[tokio::test]
+async fn a_keyring_that_refuses_the_copy_stores_no_new_machine() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+    let shown = pending.fingerprint().to_string();
+    fixture.keyring.set_refuse_writes(true);
+
+    let error = pending.confirm(&shown).await.expect_err("keyring refuses");
+
+    assert!(matches!(error, EnrollmentError::Pin(_)), "{error:?}");
+    fixture.assert_nothing_exists();
 }

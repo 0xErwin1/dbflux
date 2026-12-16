@@ -140,6 +140,24 @@ impl MachineLinks {
         .map_err(LinksError::Enrollment)
     }
 
+    /// Fetches the host key of a machine that is not stored yet. The fields
+    /// are validated first; the record and the pin are stored together by
+    /// [`PendingEnrollment::confirm`], and nothing is stored before it.
+    pub async fn begin_new_enrollment(
+        &self,
+        machine: NewMachine,
+    ) -> Result<PendingEnrollment, LinksError> {
+        let record = MachineRecord::new(machine).map_err(LinksError::Invalid)?;
+        PendingEnrollment::begin_new(
+            record,
+            self.scanner.as_ref(),
+            self.store.clone(),
+            self.pins.clone(),
+        )
+        .await
+        .map_err(LinksError::Enrollment)
+    }
+
     /// Starts the supervised connection to an enrolled machine. Must run
     /// inside a Tokio runtime.
     pub fn connect(&self, id: &str) -> Result<MachineLink, LinksError> {

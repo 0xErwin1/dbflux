@@ -158,6 +158,24 @@ pub(crate) fn parse_keyscan_output(output: &str) -> Result<HostKey, ScanError> {
     Err(ScanError::NoEd25519Key)
 }
 
+/// Why the fingerprint the user gave back was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmationProblem {
+    /// It is not a `SHA256:` fingerprint at all.
+    NotAFingerprint,
+    /// It is a fingerprint, but not the one the server presented.
+    Differs,
+}
+
+impl ConfirmationProblem {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NotAFingerprint => "it is not a SHA256 fingerprint",
+            Self::Differs => "it differs from the fingerprint the server presented",
+        }
+    }
+}
+
 /// Why an enrollment did not complete. Every variant leaves the pin, the
 /// keyring and the database untouched, except [`Self::Store`] and
 /// [`Self::Pin`] after a partial write, which are rolled back first.
@@ -168,7 +186,7 @@ pub enum EnrollmentError {
     AlreadyEnrolled,
     Scan(ScanError),
     /// The fingerprint the user confirmed is not the one that was presented.
-    NotConfirmed(&'static str),
+    NotConfirmed(ConfirmationProblem),
     /// The machine changed between the scan and the confirmation, so the
     /// fingerprint shown may belong to another destination.
     Stale,
@@ -185,9 +203,11 @@ impl fmt::Display for EnrollmentError {
                 "the machine already has a pinned host key; unlink it and enroll again to rotate it"
             ),
             Self::Scan(error) => write!(formatter, "{error}"),
-            Self::NotConfirmed(reason) => {
-                write!(formatter, "the fingerprint was not confirmed: {reason}")
-            }
+            Self::NotConfirmed(problem) => write!(
+                formatter,
+                "the fingerprint was not confirmed: {}",
+                problem.reason()
+            ),
             Self::Stale => write!(
                 formatter,
                 "the machine was edited after its fingerprint was fetched; start the enrollment again"
@@ -209,6 +229,9 @@ pub struct PendingEnrollment {
     fingerprint: String,
     store: Arc<dyn MachineStore>,
     pins: Arc<PinStore>,
+    /// Whether the record is already stored. A new machine's record is not:
+    /// it is stored together with its pin, or not at all.
+    stored: bool,
 }
 
 impl PendingEnrollment {
@@ -232,6 +255,31 @@ impl PendingEnrollment {
             fingerprint,
             store,
             pins,
+            stored: true,
+        })
+    }
+
+    /// Fetches the host key of a machine that has not been stored. The record
+    /// exists only in this value until [`Self::confirm`] succeeds, so
+    /// dropping it, a failed scan and a wrong fingerprint leave nothing.
+    pub(crate) async fn begin_new(
+        machine: MachineRecord,
+        scanner: &dyn HostKeyScanner,
+        store: Arc<dyn MachineStore>,
+        pins: Arc<PinStore>,
+    ) -> Result<Self, EnrollmentError> {
+        let key = scanner
+            .scan(machine.host(), machine.port())
+            .await
+            .map_err(EnrollmentError::Scan)?;
+        let fingerprint = key.fingerprint();
+        Ok(Self {
+            machine,
+            key,
+            fingerprint,
+            store,
+            pins,
+            stored: false,
         })
     }
 
@@ -253,11 +301,9 @@ impl PendingEnrollment {
     /// writes nothing.
     pub async fn confirm(self, confirmed: &str) -> Result<MachineRecord, EnrollmentError> {
         let confirmed = parse_host_key_pin("confirmed fingerprint", confirmed)
-            .map_err(|_| EnrollmentError::NotConfirmed("it is not a SHA256 fingerprint"))?;
+            .map_err(|_| EnrollmentError::NotConfirmed(ConfirmationProblem::NotAFingerprint))?;
         if confirmed != self.fingerprint {
-            return Err(EnrollmentError::NotConfirmed(
-                "it differs from the fingerprint the server presented",
-            ));
+            return Err(EnrollmentError::NotConfirmed(ConfirmationProblem::Differs));
         }
 
         // The pin file and the keyring are blocking calls, the latter bounded
@@ -273,13 +319,22 @@ impl PendingEnrollment {
         let current = self
             .store
             .get(self.machine.id())
-            .map_err(EnrollmentError::Store)?
-            .ok_or(EnrollmentError::UnknownMachine)?;
-        if current.enrollment() == EnrollmentState::Pinned {
-            return Err(EnrollmentError::AlreadyEnrolled);
-        }
-        if current != self.machine {
-            return Err(EnrollmentError::Stale);
+            .map_err(EnrollmentError::Store)?;
+        if self.stored {
+            let current = current.ok_or(EnrollmentError::UnknownMachine)?;
+            if current.enrollment() == EnrollmentState::Pinned {
+                return Err(EnrollmentError::AlreadyEnrolled);
+            }
+            if current != self.machine {
+                return Err(EnrollmentError::Stale);
+            }
+        } else if let Some(current) = current {
+            // Ids are random, so a record under this one appeared after the
+            // scan: whatever it is, it is not the machine that was shown.
+            return Err(match current.enrollment() {
+                EnrollmentState::Pinned => EnrollmentError::AlreadyEnrolled,
+                EnrollmentState::Unenrolled => EnrollmentError::Stale,
+            });
         }
 
         self.pins
@@ -289,12 +344,33 @@ impl PendingEnrollment {
                 other => EnrollmentError::Pin(other),
             })?;
 
+        if self.stored {
+            self.record_pin_of_stored()
+        } else {
+            self.insert_pinned()
+        }
+    }
+
+    fn record_pin_of_stored(self) -> Result<MachineRecord, EnrollmentError> {
         match self.store.record_pin(self.machine.id(), &self.fingerprint) {
             Ok(true) => Ok(self.machine.with_pin(self.fingerprint)),
             Ok(false) => {
                 self.undo_pin();
                 Err(EnrollmentError::UnknownMachine)
             }
+            Err(error) => {
+                self.undo_pin();
+                Err(EnrollmentError::Store(error))
+            }
+        }
+    }
+
+    /// Stores a new machine with its pin in one write, so there is never a
+    /// record without a pin from this flow.
+    fn insert_pinned(self) -> Result<MachineRecord, EnrollmentError> {
+        let pinned = self.machine.clone().with_pin(self.fingerprint.clone());
+        match self.store.upsert(&pinned) {
+            Ok(()) => Ok(pinned),
             Err(error) => {
                 self.undo_pin();
                 Err(EnrollmentError::Store(error))

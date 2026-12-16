@@ -10,7 +10,6 @@
 mod view;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use dbflux_app::machine_links::MachinesHost;
 use dbflux_components::controls::{InputEvent, InputState};
@@ -51,7 +50,7 @@ enum Mode {
 
 /// What a finished scan brings back to the dialog.
 pub(crate) enum ScanOutcome {
-    Ready(MachineRecord, Box<PendingEnrollment>),
+    Ready(Box<PendingEnrollment>),
     Refused(LinksError),
     Failed(EnrollmentError),
 }
@@ -75,8 +74,11 @@ pub struct LinkMachineDialog {
     typed: Entity<InputState>,
     field_errors: HashMap<FormField, String>,
     banner: Option<Failure>,
-    /// The machine the dialog saved or is enrolling.
+    /// The machine being enrolled: the stored one, or the unsaved one whose
+    /// key was fetched.
     machine: Option<MachineRecord>,
+    /// The fields of a new machine, kept to ask for its key again.
+    new_fields: Option<NewMachine>,
     pending: Option<PendingEnrollment>,
     /// The fingerprint the server presented.
     presented: String,
@@ -131,6 +133,7 @@ impl LinkMachineDialog {
             field_errors: HashMap::new(),
             banner: None,
             machine: None,
+            new_fields: None,
             pending: None,
             presented: String::new(),
             typed_error: None,
@@ -193,6 +196,7 @@ impl LinkMachineDialog {
         self.field_errors.clear();
         self.banner = None;
         self.machine = None;
+        self.new_fields = None;
         self.pending = None;
         self.presented.clear();
         self.typed_error = None;
@@ -245,22 +249,13 @@ impl LinkMachineDialog {
             return;
         };
         self.begin_fetching(cx);
+        self.new_fields = Some(fields.clone());
 
         self.task = Some(cx.spawn(async move |this, cx| {
-            let worker = host.clone();
-            let saved = cx
-                .background_executor()
-                .spawn(async move { worker.add_machine(fields) })
-                .await;
-            let outcome = match saved {
-                Err(error) => ScanOutcome::Refused(error),
-                Ok(record) => match scan(&host, record.id()).await {
-                    Ok(pending) => ScanOutcome::Ready(record, Box::new(pending)),
-                    Err(error) => {
-                        discard(&host, record.id(), cx).await;
-                        ScanOutcome::Failed(error)
-                    }
-                },
+            let outcome = match scan_new(&host, fields).await {
+                Ok(pending) => ScanOutcome::Ready(Box::new(pending)),
+                Err(NewScanError::Refused(error)) => ScanOutcome::Refused(error),
+                Err(NewScanError::Failed(error)) => ScanOutcome::Failed(error),
             };
             this.update(cx, |this, cx| this.finish_scan(outcome, cx))
                 .ok();
@@ -274,7 +269,7 @@ impl LinkMachineDialog {
         self.begin_fetching(cx);
         self.task = Some(cx.spawn(async move |this, cx| {
             let outcome = match scan(&host, record.id()).await {
-                Ok(pending) => ScanOutcome::Ready(record, Box::new(pending)),
+                Ok(pending) => ScanOutcome::Ready(Box::new(pending)),
                 Err(error) => ScanOutcome::Failed(error),
             };
             this.update(cx, |this, cx| this.finish_scan(outcome, cx))
@@ -293,9 +288,9 @@ impl LinkMachineDialog {
     pub(crate) fn finish_scan(&mut self, outcome: ScanOutcome, cx: &mut Context<Self>) {
         self.busy = false;
         match outcome {
-            ScanOutcome::Ready(record, pending) => {
+            ScanOutcome::Ready(pending) => {
                 self.presented = pending.fingerprint().to_string();
-                self.machine = Some(record);
+                self.machine = Some(pending.machine().clone());
                 self.pending = Some(*pending);
                 self.step = Step::HostKey;
             }
@@ -311,10 +306,7 @@ impl LinkMachineDialog {
             ScanOutcome::Failed(error) => {
                 self.banner = Some(enrollment_failure(&error));
                 self.step = match self.mode {
-                    Mode::New => {
-                        self.machine = None;
-                        Step::Machine
-                    }
+                    Mode::New => Step::Machine,
                     Mode::Enroll => Step::ScanFailed,
                 };
             }
@@ -339,6 +331,7 @@ impl LinkMachineDialog {
         };
         let typed = self.typed.read(cx).value().to_string();
         let machine_id = pending.machine().id().to_string();
+        let new_fields = self.new_fields.clone();
         self.busy = true;
         self.banner = None;
         self.typed_error = None;
@@ -365,7 +358,17 @@ impl LinkMachineDialog {
                     .ok();
                 }
                 Err(error) => {
-                    let rescan = scan(&host, &machine_id).await;
+                    let rescan = match new_fields {
+                        Some(fields) => {
+                            scan_new(&host, fields).await.map_err(|error| match error {
+                                NewScanError::Refused(error) => {
+                                    EnrollmentError::Store(StoreError(error.to_string()))
+                                }
+                                NewScanError::Failed(error) => error,
+                            })
+                        }
+                        None => scan(&host, &machine_id).await,
+                    };
                     this.update(cx, |this, cx| this.confirm_failed(error, rescan, cx))
                         .ok();
                 }
@@ -398,8 +401,8 @@ impl LinkMachineDialog {
         cx.notify();
     }
 
-    /// Back from the host key step: the machine the dialog saved is removed
-    /// again, and the form is as the user left it.
+    /// Back from the host key step: the form is as the user left it and
+    /// nothing was stored.
     pub(crate) fn back(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -410,27 +413,16 @@ impl LinkMachineDialog {
         if self.mode == Mode::Enroll {
             return self.cancel(cx);
         }
-        self.discard_saved_machine(cx);
+        self.machine = None;
         self.step = Step::Machine;
         cx.notify();
     }
 
-    /// Esc, Cancel and the close button.
+    /// Esc, Cancel and the close button. Nothing was stored, so nothing is
+    /// undone.
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
-        if self.mode == Mode::New {
-            self.discard_saved_machine(cx);
-        }
         self.close(cx);
-    }
-
-    fn discard_saved_machine(&mut self, cx: &mut Context<Self>) {
-        let (Some(machine), Some(host)) = (self.machine.take(), self.panel.read(cx).host()) else {
-            return;
-        };
-        let machine_id = machine.id().to_string();
-        cx.spawn(async move |_, cx| discard(&host, &machine_id, cx).await)
-            .detach();
     }
 
     /// Closes after a pin was written; nothing to discard.
@@ -469,20 +461,25 @@ async fn scan(host: &MachinesHost, machine_id: &str) -> Result<PendingEnrollment
     }
 }
 
-/// Removes a machine the dialog saved. It never had a pin, so this deletes
-/// the record alone; a failure is reported because a leftover record would
-/// show up as a machine the user never finished linking.
-async fn discard(host: &Arc<MachinesHost>, machine_id: &str, cx: &gpui::AsyncApp) {
-    let worker = host.clone();
-    let id = machine_id.to_string();
-    let result = cx
-        .background_executor()
-        .spawn(async move { worker.unlink(&id) })
-        .await;
-    if let Err(error) = result {
-        report_error_async(
-            UserFacingError::new(ErrorKind::Storage, error.to_string()),
-            cx,
-        );
+/// Why the key of a new machine could not be fetched.
+enum NewScanError {
+    /// A field was refused before anything was scanned.
+    Refused(LinksError),
+    Failed(EnrollmentError),
+}
+
+/// Fetches the key of a machine that is not stored, on the host's runtime.
+async fn scan_new(
+    host: &MachinesHost,
+    fields: NewMachine,
+) -> Result<PendingEnrollment, NewScanError> {
+    let unexpected =
+        |reason: String| NewScanError::Failed(EnrollmentError::Store(StoreError(reason)));
+    match host.begin_new_enrollment(fields).await {
+        Ok(Ok(pending)) => Ok(pending),
+        Ok(Err(LinksError::Enrollment(error))) => Err(NewScanError::Failed(error)),
+        Ok(Err(error @ LinksError::Invalid(_))) => Err(NewScanError::Refused(error)),
+        Ok(Err(other)) => Err(unexpected(other.to_string())),
+        Err(error) => Err(unexpected(error.to_string())),
     }
 }
