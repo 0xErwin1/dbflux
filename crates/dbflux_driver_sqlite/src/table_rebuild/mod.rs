@@ -2759,7 +2759,12 @@ fn validate_prepared_final_facts(
         final_table,
         &metadata.rowid_aliases,
     )?;
-    if identity != capture.final_expected_facts.identity {
+    if !final_identity_matches(
+        &capture.final_expected_facts.identity,
+        &identity,
+        &final_observation.columns,
+        &metadata.rowid_aliases,
+    ) {
         return Err(rebuild_execution_error(
             "SQLite rebuild identity differs from the prepared expectation",
         ));
@@ -2772,6 +2777,35 @@ fn validate_prepared_final_facts(
         &final_observation.indexes,
     )?;
     validate_final_connection_settings(&capture.observation.settings, &final_observation.settings)
+}
+
+/// The prepared identity may be a rowid alias chosen because a column shadowed
+/// the preferred one (`rowid`). Once the rebuild drops that column, the final
+/// table prefers `rowid` again; both spellings still address the same physical
+/// rowid, so the prepared alias is accepted when it is still unshadowed.
+fn final_identity_matches(
+    expected: &str,
+    actual: &str,
+    final_columns: &[TableColumnCapture],
+    final_rowid_aliases: &[String],
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let is_rowid_alias = |name: &str| {
+        final_rowid_aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(name))
+    };
+    let is_shadowed = |name: &str| {
+        final_columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+    };
+    is_rowid_alias(expected)
+        && is_rowid_alias(actual)
+        && !is_shadowed(expected)
+        && !is_shadowed(actual)
 }
 
 fn validate_rebuild_final_observation(

@@ -336,3 +336,43 @@ fn sqlite_rebuild_refuses_nullability_change_on_a_generated_column() -> Result<(
         "SQLite rebuild cannot alter generated column main.items.TOTAL",
     )
 }
+
+#[test]
+fn sqlite_rebuild_drops_a_generated_column_that_shadows_a_rowid_alias() -> Result<(), DbError> {
+    for shadowed in ["rowid", "_rowid_"] {
+        let (connection, _, _db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE items (a INTEGER, {shadowed} INTEGER AS (a + 1), extra TEXT); \
+             INSERT INTO items (oid, a, extra) VALUES (10, 1, 'x'), (20, 2, NULL)"
+        )))?;
+
+        connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&request(vec![
+                TableAlterOperation::DropColumn {
+                    name: shadowed.to_string(),
+                },
+                alter_type("extra"),
+            ]))?
+            .execute()?;
+
+        assert_eq!(
+            table_sql(&*connection, "items")?,
+            Value::Text("CREATE TABLE \"items\" (a INTEGER, extra VARCHAR(8))".to_string()),
+            "{shadowed}"
+        );
+        assert_eq!(
+            all_rows(
+                &*connection,
+                "SELECT rowid, a, extra FROM items ORDER BY rowid"
+            )?,
+            vec![
+                vec![Value::Int(10), Value::Int(1), Value::Text("x".to_string())],
+                vec![Value::Int(20), Value::Int(2), Value::Null],
+            ],
+            "{shadowed}: the physical rowid must be preserved"
+        );
+    }
+    Ok(())
+}
