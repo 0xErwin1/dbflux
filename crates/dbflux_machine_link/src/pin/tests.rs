@@ -420,3 +420,48 @@ fn a_pin_directory_with_a_space_works() {
             .contains("Application Support")
     );
 }
+
+#[test]
+fn a_pin_directory_reached_through_a_symlinked_parent_checks_the_real_ancestors() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let open = directory.path().join("open");
+    let inner = open.join("inner");
+    fs::create_dir_all(&inner).expect("dirs");
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let link = directory.path().join("link");
+    symlink(&inner, &link).expect("symlink");
+    let store = new_pin_store(link.join("pins"), FakeKeyring::new());
+    let machine = sample_machine();
+    store.write(&machine, &key(1)).expect("write");
+    let machine = machine.with_pin(key(1).fingerprint());
+    assert!(store.verify(&machine).is_ok(), "private ancestors pass");
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).expect("chmod");
+
+    let problem = store.verify(&machine).expect_err("refused");
+
+    assert!(
+        matches!(&problem, PinProblem::FileInsecure(reason) if reason.contains("open")),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn creating_the_store_removes_run_directories_a_crash_left_behind() {
+    let fixture = pinned();
+    let pins = fixture.store.pin_path(fixture.machine.id());
+    let pins = pins.parent().expect("directory").to_path_buf();
+    let stale = pins.join("run-00000000-0000-0000-0000-000000000000");
+    fs::create_dir(&stale).expect("stale directory");
+    fs::write(stale.join("known_hosts"), "old key").expect("stale file");
+    let unrelated = pins.join("keep-me");
+    fs::create_dir(&unrelated).expect("unrelated directory");
+
+    let store = PinStore::new(pins.clone(), fixture.keyring.clone()).expect("store");
+
+    assert!(!stale.exists(), "the stale copy is removed");
+    assert!(unrelated.exists(), "only run-* directories are removed");
+    assert!(
+        store.verify(&fixture.machine).is_ok(),
+        "the stored pin is untouched"
+    );
+}

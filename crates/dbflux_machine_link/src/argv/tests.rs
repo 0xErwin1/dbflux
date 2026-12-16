@@ -297,3 +297,31 @@ fn a_pin_path_with_a_space_is_one_known_hosts_file_for_openssh() {
         "the pin path was split or altered:\n{lines:#?}"
     );
 }
+
+#[test]
+fn a_backslash_openssh_reads_as_an_escape_is_refused_on_windows() {
+    for path in [
+        r"C:\Users\Jane Doe\ key",
+        r"C:\Users\Jane\ Doe\key",
+        r"\\server\share\key",
+        r"C:\keys\it\'s",
+        r#"C:\keys\say\"hi"#,
+        r#"C:\keys\"#,
+    ] {
+        assert!(
+            has_openssh_backslash_escape(path),
+            "{path} would be read as an escape"
+        );
+    }
+}
+
+#[test]
+fn a_windows_path_with_plain_backslashes_and_spaces_is_not_an_escape() {
+    for path in [
+        r"C:\Users\Jane Doe\.ssh\id_ed25519",
+        r"C:\Program Files\dbflux\pins",
+        "/unix/path with space",
+    ] {
+        assert!(!has_openssh_backslash_escape(path), "{path}");
+    }
+}

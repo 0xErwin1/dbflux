@@ -92,12 +92,35 @@ pub(crate) fn check_ssh_path(what: &'static str, path: &Path) -> Result<(), Unsa
     if text.chars().any(char::is_control) {
         return refuse("must not contain control characters or newlines");
     }
+    if cfg!(windows) && has_openssh_backslash_escape(text) {
+        return refuse(
+            "must not contain a backslash before a space, quote, another backslash or the end, which OpenSSH reads as an escape",
+        );
+    }
     if text.contains(REFUSED_CHARACTERS) {
         return refuse(
             "must not contain % $ \" ' \\ or #, which OpenSSH reads as tokens, quotes or comments",
         );
     }
     Ok(())
+}
+
+/// Whether OpenSSH would read a backslash in `text` as an escape inside a
+/// quoted value: one before a space, a quote, another backslash, or at the
+/// end (where it would escape the closing quote). Plain Windows separators
+/// such as `C:\Users\Jane` are passed through.
+pub(crate) fn has_openssh_backslash_escape(text: &str) -> bool {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            continue;
+        }
+        match characters.peek() {
+            None | Some(' ' | '\'' | '"' | '\\') => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }
 
 /// `name="path"`, the one form in which OpenSSH keeps a path with a space as

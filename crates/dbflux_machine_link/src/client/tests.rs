@@ -302,3 +302,54 @@ fn the_default_request_timeout_is_bounded() {
         Duration::from_secs(300)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_stops_answering_is_given_up_after_a_bounded_number_of_requests() {
+    let client = connect_with_request_timeout(Script::DeafAfterHello, Duration::from_secs(1)).await;
+
+    for _ in 0..MAX_ABANDONED_REQUESTS {
+        let error = client
+            .request(OperatorOp::ListProfiles)
+            .await
+            .expect_err("times out");
+        assert!(
+            matches!(error, ClientError::RequestTimeout { .. }),
+            "{error:?}"
+        );
+        assert!(!client.is_closed(), "still within the bound");
+    }
+    let error = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect_err("times out");
+
+    assert!(
+        matches!(error, ClientError::RequestTimeout { .. }),
+        "{error:?}"
+    );
+    assert!(
+        client.is_closed(),
+        "the connection is given up past the bound"
+    );
+    assert!(
+        client.shared.pending().is_empty(),
+        "nothing is left in the table"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_caller_goes_away_counts_as_abandoned() {
+    let client =
+        connect_with_request_timeout(Script::DeafAfterHello, Duration::from_secs(300)).await;
+
+    for _ in 0..=MAX_ABANDONED_REQUESTS {
+        let dropped = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.request(OperatorOp::ListProfiles),
+        )
+        .await;
+        assert!(dropped.is_err(), "the caller stopped waiting");
+    }
+
+    assert!(client.is_closed(), "dropped requests are bounded too");
+}

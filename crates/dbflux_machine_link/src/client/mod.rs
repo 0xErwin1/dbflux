@@ -173,6 +173,44 @@ impl Shared {
     fn closed_reason(&self) -> Option<String> {
         self.closed.borrow().clone()
     }
+
+    /// Marks a request nobody waits for any more, so its late reply is
+    /// dropped, and closes the connection once too many such requests pile
+    /// up: a server that stopped answering would otherwise grow the table
+    /// without bound. The supervisor reconnects with backoff.
+    fn abandon(&self, id: u64) {
+        let abandoned = {
+            let mut pending = self.pending();
+            match pending.get_mut(&id) {
+                Some(slot) => *slot = None,
+                None => return,
+            }
+            pending.values().filter(|slot| slot.is_none()).count()
+        };
+        if abandoned > MAX_ABANDONED_REQUESTS {
+            self.close(format!("the server left {abandoned} requests unanswered"));
+        }
+    }
+}
+
+/// Requests that timed out or whose caller went away, kept so their late
+/// replies are recognised, before the connection is given up.
+pub(crate) const MAX_ABANDONED_REQUESTS: usize = 16;
+
+/// Abandons a request when its caller stops waiting for any reason: a
+/// timeout, or the future being dropped (the supervisor's keepalive drops
+/// its probe when the probe's own deadline passes).
+struct AbandonOnDrop<'a> {
+    shared: &'a Shared,
+    id: Option<u64>,
+}
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.shared.abandon(id);
+        }
+    }
 }
 
 /// One handshaken operator connection.
@@ -248,17 +286,20 @@ impl OperatorClient {
 
         let (sender, receiver) = oneshot::channel();
         let id = self.send(op, sender).await?;
+        let mut abandoned = AbandonOnDrop {
+            shared: &self.shared,
+            id: Some(id),
+        };
         match tokio::time::timeout(self.shared.request_timeout, receiver).await {
-            Ok(Ok(reply)) => Ok(reply),
-            Err(_) => {
-                if let Some(slot) = self.shared.pending().get_mut(&id) {
-                    *slot = None;
-                }
-                Err(ClientError::RequestTimeout {
-                    after: self.shared.request_timeout,
-                })
+            Ok(Ok(reply)) => {
+                abandoned.id = None;
+                Ok(reply)
             }
+            Err(_) => Err(ClientError::RequestTimeout {
+                after: self.shared.request_timeout,
+            }),
             Ok(Err(_)) => {
+                abandoned.id = None;
                 self.shared.pending().remove(&id);
                 Err(ClientError::Closed(
                     self.shared

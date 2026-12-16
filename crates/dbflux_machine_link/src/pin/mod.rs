@@ -193,6 +193,39 @@ pub struct PinStore {
     keyring: Arc<dyn SecretStore>,
 }
 
+/// Removes the `run-*` copies a crash or a kill left behind. They hold only
+/// the public pin line, but nothing else would ever remove them. A copy in
+/// use by another running instance is also removed; `ssh` reads it as it
+/// starts, so at worst that instance's attempt in flight fails and is
+/// retried. Only real directories are removed, never what a symlink points
+/// to, and a failure is logged rather than refusing the store.
+fn remove_stale_run_directories(directory: &Path) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            log::warn!(
+                "could not list {} for stale pin copies: {error}",
+                directory.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let is_run_copy = entry.file_name().to_string_lossy().starts_with("run-");
+        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_run_copy || !is_directory {
+            continue;
+        }
+        if let Err(error) = fs::remove_dir_all(entry.path()) {
+            log::warn!(
+                "could not remove the stale pin copy {}: {error}",
+                entry.path().display()
+            );
+        }
+    }
+}
+
 impl PinStore {
     /// A store whose pin files live in `directory`, created `0700` on the
     /// first write.
@@ -208,6 +241,7 @@ impl PinStore {
             });
         }
         check_ssh_path("pin directory", &directory)?;
+        remove_stale_run_directories(&directory);
         Ok(Self { directory, keyring })
     }
 
@@ -437,10 +471,14 @@ mod platform {
     /// Refuses a pin directory whose parents another user could rewrite: a
     /// parent that group or others can write to (without the sticky bit) lets
     /// them rename the pin directory away and put their own in its place.
-    /// Symlinks among the parents are followed, because a platform's own
-    /// layout may use them (`/var`, a relocated home).
+    /// The path is resolved first and the ancestors of the resolved path are
+    /// checked, because a platform's own layout may use symlinks (`/var`, a
+    /// relocated home) and the directories a link leads through are the ones
+    /// that matter.
     pub(super) fn check_ancestors(path: &Path) -> Result<(), String> {
-        for ancestor in path.ancestors().skip(1) {
+        let resolved =
+            fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        for ancestor in resolved.ancestors().skip(1) {
             if ancestor.as_os_str().is_empty() {
                 continue;
             }
