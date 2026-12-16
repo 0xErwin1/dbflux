@@ -356,7 +356,7 @@ async fn a_request_whose_caller_goes_away_counts_as_abandoned() {
 
 #[tokio::test]
 async fn an_oversized_request_does_not_consume_a_sequence_number() {
-    let (client, _hello) = connected(connect(Script::Normal).await.0.map(|pair| pair));
+    let (client, _hello) = connected(connect(Script::Normal).await.0);
     let oversized = client
         .request(OperatorOp::OpenSession {
             profile_id: "p".repeat(MAX_FRAME_BYTES),
