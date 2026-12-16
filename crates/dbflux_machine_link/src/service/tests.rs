@@ -29,6 +29,7 @@ impl Connector for NeverConnects {
 
 struct Fixture {
     _directory: tempfile::TempDir,
+    store: Arc<MemoryStore>,
     keyring: Arc<FakeKeyring>,
     links: MachineLinks,
 }
@@ -37,8 +38,9 @@ fn fixture() -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = FakeKeyring::new();
     let key = HostKey::from_base64(&blob_for_tests([4; 32])).expect("key");
+    let store = MemoryStore::new();
     let links = MachineLinks::new(
-        MemoryStore::new(),
+        store.clone(),
         Arc::new(new_pin_store(
             directory.path().join("pins"),
             keyring.clone(),
@@ -50,6 +52,7 @@ fn fixture() -> Fixture {
     );
     Fixture {
         _directory: directory,
+        store,
         keyring,
         links,
     }
@@ -72,6 +75,39 @@ fn an_invalid_machine_is_not_stored() {
     fields.host = "-oProxyCommand=evil".to_string();
 
     let error = fixture.links.add_machine(fields).expect_err("invalid");
+
+    assert!(matches!(error, LinksError::Invalid(_)), "{error:?}");
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+}
+
+#[tokio::test]
+async fn a_new_machine_is_enrolled_without_being_stored_first() {
+    let fixture = fixture();
+
+    let pending = fixture
+        .links
+        .begin_new_enrollment(sample_fields())
+        .await
+        .expect("begin");
+
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+    let shown = pending.fingerprint().to_string();
+    let machine = pending.confirm(&shown).await.expect("confirm");
+    assert_eq!(fixture.links.list().expect("list"), vec![machine]);
+}
+
+#[tokio::test]
+async fn an_invalid_new_machine_is_refused_before_anything_is_scanned() {
+    let fixture = fixture();
+    let mut fields = sample_fields();
+    fields.host = "-oProxyCommand=evil".to_string();
+
+    let error = fixture
+        .links
+        .begin_new_enrollment(fields)
+        .await
+        .err()
+        .expect("invalid");
 
     assert!(matches!(error, LinksError::Invalid(_)), "{error:?}");
     assert_eq!(fixture.links.list().expect("list"), Vec::new());
@@ -217,4 +253,88 @@ async fn unlinking_waits_for_an_enrollment_commit_in_flight() {
 
     drop(guard);
     assert!(unlinking.join().expect("thread").expect("unlink"));
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_deleted_keeps_its_pin_file() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+    let before = std::fs::read(fixture.links.pins.pin_path(machine.id())).expect("pin file");
+    fixture.store.fail_delete(true);
+
+    let error = fixture.links.unlink(machine.id()).expect_err("store fails");
+
+    assert!(matches!(error, LinksError::Store(_)), "{error:?}");
+    let after = std::fs::read(fixture.links.pins.pin_path(machine.id())).expect("pin restored");
+    assert_eq!(after, before);
+    fixture.store.fail_delete(false);
+    assert!(fixture.links.unlink(machine.id()).expect("retry"));
+}
+
+#[cfg(unix)]
+async fn enrolled_pin_path(fixture: &Fixture) -> (String, std::path::PathBuf) {
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+    let path = fixture.links.pins.pin_path(machine.id());
+    (machine.id().to_string(), path)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pin_nobody_can_read_is_still_unlinked() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = fixture();
+    let (id, path) = enrolled_pin_path(&fixture).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let unlinked = fixture
+        .links
+        .unlink(&id)
+        .expect("an unreadable pin unlinks");
+
+    assert!(unlinked);
+    assert!(!path.exists(), "the pin file is gone");
+    assert!(fixture.links.list().expect("list").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pin_that_is_a_fifo_is_unlinked_without_blocking_on_a_reader() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let path = fixture.links.pins.pin_path(machine.id());
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("pin directory");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+
+    let links = Arc::new(fixture.links);
+    let id = machine.id().to_string();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(links.unlink(&id)).ok());
+
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("unlink returns instead of waiting for a writer");
+    assert!(outcome.expect("unlinked"));
+    assert!(!path.exists());
 }

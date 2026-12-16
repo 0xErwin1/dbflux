@@ -23,6 +23,7 @@ fn apply_expansion_override_recursive(
 ) -> TreeItem {
     let item_id = item.id.to_string();
     let default_expanded = item.is_expanded();
+    let disabled = item.is_disabled();
 
     let mut children: Vec<TreeItem> = item
         .children
@@ -45,6 +46,7 @@ fn apply_expansion_override_recursive(
     TreeItem::new(item_id, item.label.clone())
         .children(children)
         .expanded(expanded)
+        .disabled(disabled)
 }
 
 impl Sidebar {
@@ -68,6 +70,26 @@ impl Sidebar {
     }
 
     pub(super) fn build_tree_items_with_overrides(&self, cx: &Context<Self>) -> Vec<TreeItem> {
+        let machine_rows = self.machines.read(cx).rows();
+        self.build_tree_items_for_machines(&machine_rows, cx)
+    }
+
+    /// The tree that is about to be installed. Only this path records the
+    /// machine rows it was built from: the panel observer compares against
+    /// them to decide whether the installed tree is stale, so a build that
+    /// is only counted or searched must not move them.
+    pub(super) fn build_installed_tree_items(&self, cx: &Context<Self>) -> Vec<TreeItem> {
+        let machine_rows = self.machines.read(cx).rows();
+        let items = self.build_tree_items_for_machines(&machine_rows, cx);
+        *self.machine_rows_in_tree.borrow_mut() = machine_rows;
+        items
+    }
+
+    fn build_tree_items_for_machines(
+        &self,
+        machine_rows: &[crate::machines::MachineRow],
+        cx: &Context<Self>,
+    ) -> Vec<TreeItem> {
         let items = Self::build_tree_items_with_errors(
             self.app_state.read(cx),
             &self.metric_fetch_errors,
@@ -101,6 +123,7 @@ impl Sidebar {
                 )
             })
             .collect();
+        let items = crate::machines::tree::with_machines(items, machine_rows);
         let items = self.apply_expansion_overrides(items);
 
         if self.connections_search_query.trim().is_empty() {
@@ -472,11 +495,30 @@ impl Sidebar {
 
     pub(crate) fn apply_tree_filter(items: Vec<TreeItem>, query: &str) -> Vec<TreeItem> {
         let query = query.to_ascii_lowercase();
+        let mut matched_machines = HashSet::new();
+        let mut filtered = Vec::new();
 
-        items
-            .into_iter()
-            .filter_map(|item| Self::filter_tree_item(item, &query))
-            .collect()
+        for item in items {
+            // A machine's block follows its row as sibling entries with no
+            // label of their own, so they stay exactly when the row does.
+            if let Some((machine_id, _)) = crate::machines::tree::parse_detail_row_id(&item.id) {
+                if matched_machines.contains(&machine_id) {
+                    filtered.push(item);
+                }
+                continue;
+            }
+
+            let item_id = item.id.to_string();
+            let Some(kept) = Self::filter_tree_item(item, &query) else {
+                continue;
+            };
+            if let Ok(SchemaNodeId::Machine { machine_id }) = item_id.parse::<SchemaNodeId>() {
+                matched_machines.insert(machine_id);
+            }
+            filtered.push(kept);
+        }
+
+        filtered
     }
 
     fn filter_tree_item(item: TreeItem, query: &str) -> Option<TreeItem> {
@@ -484,13 +526,15 @@ impl Sidebar {
         let item_label = item.label.clone();
         let item_expanded = item.is_expanded();
         let item_matches = item_label.to_string().to_ascii_lowercase().contains(query);
+        let item_disabled = item.is_disabled();
         let original_children = item.children;
 
         if item_matches {
             return Some(
                 TreeItem::new(item_id, item_label)
                     .expanded(item_expanded)
-                    .children(original_children),
+                    .children(original_children)
+                    .disabled(item_disabled),
             );
         }
 
@@ -506,7 +550,8 @@ impl Sidebar {
         Some(
             TreeItem::new(item_id, item_label)
                 .expanded(true)
-                .children(children),
+                .children(children)
+                .disabled(item_disabled),
         )
     }
 
@@ -1327,7 +1372,11 @@ impl Sidebar {
     pub(super) fn find_item_index(&self, item_id: &str, cx: &Context<Self>) -> Option<usize> {
         match self.active_tab {
             SidebarTab::Connections => {
-                let items = self.build_tree_items_with_overrides(cx);
+                // The index lands in the installed tree, so it is resolved
+                // against the machine rows that tree was built from, not the
+                // live ones a link-state update may already have changed.
+                let installed_rows = self.machine_rows_in_tree.borrow().clone();
+                let items = self.build_tree_items_for_machines(&installed_rows, cx);
                 Self::find_item_index_in_tree(&items, item_id, &mut 0)
             }
             SidebarTab::Scripts => {
@@ -3281,6 +3330,16 @@ mod tests {
     use gpui_component::tree::TreeItem;
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
+
+    #[test]
+    fn expansion_overrides_keep_a_disabled_entry_disabled() {
+        let items = vec![TreeItem::new("machine-detail|m1|0", "").disabled(true)];
+
+        let items =
+            super::apply_expansion_overrides_to_items(items, &HashMap::new(), &HashSet::new());
+
+        assert!(items[0].is_disabled());
+    }
 
     #[test]
     fn metric_namespaces_render_from_cache() {

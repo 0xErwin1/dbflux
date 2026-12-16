@@ -402,6 +402,40 @@ impl PinStore {
         }
     }
 
+    /// Moves a machine's pin file aside so an unlink that has to be undone can
+    /// put it back. Nothing is read: a pin that is unreadable, oversized or
+    /// not a regular file is still removable, and a FIFO cannot block. `None`
+    /// when there is no file.
+    pub(crate) fn set_aside(&self, machine_id: &str) -> Result<Option<PathBuf>, PinWriteError> {
+        let aside = self.aside_path(machine_id);
+        match fs::rename(self.pin_path(machine_id), &aside) {
+            Ok(()) => Ok(Some(aside)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(PinWriteError::Io(error.to_string())),
+        }
+    }
+
+    /// Puts back a pin file moved aside by [`Self::set_aside`]. The keyring
+    /// copy is untouched until the unlink completes, so the pair stays whole.
+    pub(crate) fn restore_aside(&self, machine_id: &str) -> Result<(), PinWriteError> {
+        fs::rename(self.aside_path(machine_id), self.pin_path(machine_id))
+            .map_err(|error| PinWriteError::Io(error.to_string()))
+    }
+
+    /// Drops the pin file moved aside, once the unlink cannot be undone.
+    pub(crate) fn discard_aside(&self, machine_id: &str) -> Result<(), PinWriteError> {
+        match fs::remove_file(self.aside_path(machine_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(PinWriteError::Io(error.to_string())),
+        }
+    }
+
+    fn aside_path(&self, machine_id: &str) -> PathBuf {
+        self.directory
+            .join(format!("{machine_id}.known_hosts.unlinking"))
+    }
+
     /// Removes only the keyring copy.
     pub(crate) fn remove_keyring_copy(&self, machine_id: &str) -> Result<(), PinWriteError> {
         self.keyring

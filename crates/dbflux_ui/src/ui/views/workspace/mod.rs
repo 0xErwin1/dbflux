@@ -59,7 +59,10 @@ use dbflux_components::tokens::Spacing;
 use dbflux_core::{CollectionRef, TableRef};
 use dbflux_core::{ExecutionContext, QueryLanguage};
 use dbflux_ui_base::toast::{Toast, ToastGlobal, ToastHost, copy_action, now_hms};
-use dbflux_ui_sidebar::{Sidebar, SidebarEvent, SidebarTab};
+use dbflux_ui_sidebar::{
+    LinkMachineDialog, MachinesPanelEvent, PinProblemDialog, Sidebar, SidebarEvent, SidebarTab,
+    UnlinkMachineDialog,
+};
 use dbflux_ui_windows::connection_manager::ConnectionManagerWindow;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -392,6 +395,12 @@ pub struct Workspace {
     modal_drop_table: Entity<crate::ui::overlays::modals::ModalDropTable>,
     /// Item ID of the drop-table pending delete, consumed when modal confirms.
     pending_drop_table_item_id: Option<String>,
+    /// The linked machines dialogs: link wizard, unlink confirmation and the
+    /// hard-stop details of a pin problem. The sidebar's machines section
+    /// asks for them through `MachinesPanelEvent`.
+    link_machine_dialog: Entity<LinkMachineDialog>,
+    unlink_machine_dialog: Entity<UnlinkMachineDialog>,
+    pin_problem_dialog: Entity<PinProblemDialog>,
     /// SSH tunnel passphrase modal.
     modal_tunnel_auth: Entity<crate::ui::overlays::modals::ModalTunnelAuth>,
     /// Import Dashboard from JSON modal.
@@ -582,6 +591,35 @@ impl Workspace {
 
         let sidebar = cx.new(|cx| Sidebar::new(app_state.clone(), window, cx));
         let sidebar_dock = cx.new(|cx| SidebarDock::new(sidebar.clone(), cx));
+        let machines_panel = sidebar.read(cx).machines().clone();
+        let link_machine_dialog =
+            cx.new(|cx| LinkMachineDialog::new(machines_panel.clone(), window, cx));
+        let unlink_machine_dialog =
+            cx.new(|cx| UnlinkMachineDialog::new(machines_panel.clone(), cx));
+        let pin_problem_dialog = cx.new(|cx| PinProblemDialog::new(machines_panel.clone(), cx));
+        cx.subscribe_in(
+            &machines_panel,
+            window,
+            |this, _, event: &MachinesPanelEvent, window, cx| match event {
+                MachinesPanelEvent::LinkRequested => {
+                    this.link_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open_new(window, cx));
+                }
+                MachinesPanelEvent::EnrollRequested { machine_id } => {
+                    this.link_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open_enroll(machine_id, window, cx));
+                }
+                MachinesPanelEvent::DetailsRequested { machine_id } => {
+                    this.pin_problem_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, cx));
+                }
+                MachinesPanelEvent::UnlinkRequested { machine_id } => {
+                    this.unlink_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, cx));
+                }
+            },
+        )
+        .detach();
         let tasks_panel = cx.new(|cx| TasksPanel::new(app_state.clone(), window, cx));
 
         let tab_manager = cx.new(|_cx| TabManager::new());
@@ -1929,6 +1967,9 @@ impl Workspace {
             pending_quit: None,
             modal_drop_table,
             pending_drop_table_item_id: None,
+            link_machine_dialog,
+            unlink_machine_dialog,
+            pin_problem_dialog,
             modal_tunnel_auth,
             modal_import_dashboard,
             modal_create_dashboard,
@@ -2563,6 +2604,9 @@ impl Workspace {
             || self.modal_add_panel.read(cx).is_visible()
             || self.modal_drop_table.read(cx).is_visible()
             || self.modal_tunnel_auth.read(cx).is_visible()
+            || self.link_machine_dialog.read(cx).is_visible()
+            || self.unlink_machine_dialog.read(cx).is_visible()
+            || self.pin_problem_dialog.read(cx).is_visible()
         {
             return Some(ContextId::TextInput);
         }

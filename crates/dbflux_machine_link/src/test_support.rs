@@ -96,6 +96,8 @@ pub(crate) fn new_pin_store(directory: std::path::PathBuf, keyring: Arc<FakeKeyr
 pub(crate) struct MemoryStore {
     machines: Mutex<Vec<MachineRecord>>,
     fail_record_pin: AtomicBool,
+    fail_upsert: AtomicBool,
+    fail_delete: AtomicBool,
 }
 
 impl MemoryStore {
@@ -105,6 +107,14 @@ impl MemoryStore {
 
     fn guard(&self) -> MutexGuard<'_, Vec<MachineRecord>> {
         self.machines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn fail_upsert(&self, fail: bool) {
+        self.fail_upsert.store(fail, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_delete(&self, fail: bool) {
+        self.fail_delete.store(fail, Ordering::SeqCst);
     }
 
     pub(crate) fn fail_record_pin(&self, fail: bool) {
@@ -126,6 +136,9 @@ impl MachineStore for MemoryStore {
     }
 
     fn upsert(&self, machine: &MachineRecord) -> Result<(), StoreError> {
+        if self.fail_upsert.load(Ordering::SeqCst) {
+            return Err(StoreError("disk full".to_string()));
+        }
         let mut machines = self.guard();
         match machines
             .iter_mut()
@@ -161,6 +174,9 @@ impl MachineStore for MemoryStore {
     }
 
     fn delete(&self, id: &str) -> Result<bool, StoreError> {
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(StoreError("disk full".to_string()));
+        }
         let mut machines = self.guard();
         let before = machines.len();
         machines.retain(|machine| machine.id() != id);

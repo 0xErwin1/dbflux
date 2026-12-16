@@ -121,6 +121,10 @@ const SIDEBAR_HEADER: SurfaceRegistry = SurfaceRegistry {
         // The add menu offers new folders, connections and scripts; the item
         // menu (`m`) lists the same entries for the selected folder.
         ("sidebar-add", KeyboardPath::Command(Command::OpenItemMenu)),
+        // Only the pointer reaches the add menu, and the item menu opens for
+        // the selected row, so this button is itself a tab stop that Enter
+        // and Space activate.
+        ("sidebar-link-machine", KeyboardPath::TabStop),
     ],
 };
 
@@ -167,6 +171,36 @@ const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
         (
             "connect-failure-audit-*",
             KeyboardPath::Command(Command::OpenAuditViewer),
+        ),
+    ],
+};
+
+/// The block under a linked machine's row in the connections tree. Its
+/// buttons run the actions of the machine's item menu (`m`), which lists the
+/// same entries for the selected row.
+const SIDEBAR_MACHINES: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar linked machine block",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        (
+            "machine-enroll-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-connect-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-details-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-check-again-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-unlink-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
         ),
     ],
 };
@@ -426,6 +460,7 @@ fn shell_coverage() -> Coverage {
         .with_surface(SIDEBAR_HEADER)
         .with_surface(SIDEBAR_TREE)
         .with_surface(SIDEBAR_CONNECT_FAILURE)
+        .with_surface(SIDEBAR_MACHINES)
         .with_surface(TASKS_PANEL)
         .with_surface(NOTIFICATIONS)
         .with_surface(TOASTS)

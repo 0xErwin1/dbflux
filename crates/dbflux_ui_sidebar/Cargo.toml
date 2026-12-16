@@ -20,12 +20,16 @@ dbflux_i18n.workspace = true
 dbflux_app.workspace = true
 dbflux_storage.workspace = true
 dbflux_ssh.workspace = true
+dbflux_machine_link = { path = "../dbflux_machine_link" }
 uuid.workspace = true
 log.workspace = true
 rfd.workspace = true
 dirs.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tempfile = "3"
 secrecy.workspace = true
 dbflux_storage = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

@@ -798,6 +798,15 @@ impl Render for Workspace {
             .when(self.modal_tunnel_auth.read(cx).is_visible(), |root| {
                 root.child(self.modal_tunnel_auth.clone())
             })
+            .when(self.link_machine_dialog.read(cx).is_visible(), |root| {
+                root.child(self.link_machine_dialog.clone())
+            })
+            .when(self.unlink_machine_dialog.read(cx).is_visible(), |root| {
+                root.child(self.unlink_machine_dialog.clone())
+            })
+            .when(self.pin_problem_dialog.read(cx).is_visible(), |root| {
+                root.child(self.pin_problem_dialog.clone())
+            })
             .when(self.modal_import_dashboard.read(cx).is_visible(), |root| {
                 root.child(self.modal_import_dashboard.clone())
             })

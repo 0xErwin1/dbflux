@@ -44,6 +44,9 @@ pub enum ScanError {
     Spawn(String),
     /// The server did not answer in time.
     TimedOut,
+    /// Nothing answered: the connection was refused, the name did not
+    /// resolve or the network is down, so `ssh-keyscan` printed nothing.
+    Unreachable,
     /// The server offered no `ssh-ed25519` key.
     NoEd25519Key,
 }
@@ -53,6 +56,7 @@ impl fmt::Display for ScanError {
         match self {
             Self::Spawn(reason) => write!(formatter, "could not run ssh-keyscan: {reason}"),
             Self::TimedOut => write!(formatter, "the server did not present a host key in time"),
+            Self::Unreachable => write!(formatter, "no SSH server answered at that address"),
             Self::NoEd25519Key => write!(
                 formatter,
                 "the server presented no ssh-ed25519 host key, the only type the link accepts"
@@ -102,7 +106,7 @@ impl HostKeyScanner for KeyscanProcess {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
@@ -116,11 +120,21 @@ impl HostKeyScanner for KeyscanProcess {
             .take()
             .ok_or_else(|| ScanError::Spawn("no stdout".to_string()))?;
 
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| ScanError::Spawn("no stderr".to_string()))?;
+
         let mut output = Vec::new();
-        let read = tokio::time::timeout(
-            SCAN_TIMEOUT,
-            stdout.take(MAX_SCAN_OUTPUT).read_to_end(&mut output),
-        )
+        let mut diagnostics = Vec::new();
+        let read = tokio::time::timeout(SCAN_TIMEOUT, async {
+            let mut stdout = stdout.take(MAX_SCAN_OUTPUT);
+            let mut stderr = stderr.take(MAX_SCAN_OUTPUT);
+            tokio::try_join!(
+                stdout.read_to_end(&mut output),
+                stderr.read_to_end(&mut diagnostics),
+            )
+        })
         .await;
         match read {
             Err(_) => return Err(ScanError::TimedOut),
@@ -131,7 +145,16 @@ impl HostKeyScanner for KeyscanProcess {
             log::debug!("ssh-keyscan did not report an exit status: {error}");
         }
 
-        parse_keyscan_output(&String::from_utf8_lossy(&output))
+        match parse_keyscan_output(&String::from_utf8_lossy(&output)) {
+            Err(ScanError::Unreachable)
+                if String::from_utf8_lossy(&diagnostics)
+                    .lines()
+                    .any(|line| line.starts_with('#')) =>
+            {
+                Err(ScanError::NoEd25519Key)
+            }
+            result => result,
+        }
     }
 }
 
@@ -155,7 +178,49 @@ pub(crate) fn parse_keyscan_output(output: &str) -> Result<HostKey, ScanError> {
             return Ok(key);
         }
     }
-    Err(ScanError::NoEd25519Key)
+    // A server that answers always makes `ssh-keyscan` print its banner as a
+    // `#` comment, on stderr before OpenSSH 9.8 (the scanner checks it too)
+    // and on stdout from then on, even when it offers no ed25519 key. Empty
+    // output means nothing answered, whatever the exit status.
+    if output.trim().is_empty() {
+        Err(ScanError::Unreachable)
+    } else {
+        Err(ScanError::NoEd25519Key)
+    }
+}
+
+/// The `SHA256:` token of what the user pasted. `ssh-keygen -l` prints the
+/// bit count and the key's comment around it, and the user is told to paste
+/// the line; the comparison itself stays exact on the token.
+fn fingerprint_token(pasted: &str) -> &str {
+    pasted
+        .split_whitespace()
+        .find(|token| {
+            token
+                .get(..FINGERPRINT_SCHEME.len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(FINGERPRINT_SCHEME))
+        })
+        .unwrap_or(pasted)
+}
+
+const FINGERPRINT_SCHEME: &str = "sha256:";
+
+/// Why the fingerprint the user gave back was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmationProblem {
+    /// It is not a `SHA256:` fingerprint at all.
+    NotAFingerprint,
+    /// It is a fingerprint, but not the one the server presented.
+    Differs,
+}
+
+impl ConfirmationProblem {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NotAFingerprint => "it is not a SHA256 fingerprint",
+            Self::Differs => "it differs from the fingerprint the server presented",
+        }
+    }
 }
 
 /// Why an enrollment did not complete. Every variant leaves the pin, the
@@ -168,7 +233,7 @@ pub enum EnrollmentError {
     AlreadyEnrolled,
     Scan(ScanError),
     /// The fingerprint the user confirmed is not the one that was presented.
-    NotConfirmed(&'static str),
+    NotConfirmed(ConfirmationProblem),
     /// The machine changed between the scan and the confirmation, so the
     /// fingerprint shown may belong to another destination.
     Stale,
@@ -185,9 +250,11 @@ impl fmt::Display for EnrollmentError {
                 "the machine already has a pinned host key; unlink it and enroll again to rotate it"
             ),
             Self::Scan(error) => write!(formatter, "{error}"),
-            Self::NotConfirmed(reason) => {
-                write!(formatter, "the fingerprint was not confirmed: {reason}")
-            }
+            Self::NotConfirmed(problem) => write!(
+                formatter,
+                "the fingerprint was not confirmed: {}",
+                problem.reason()
+            ),
             Self::Stale => write!(
                 formatter,
                 "the machine was edited after its fingerprint was fetched; start the enrollment again"
@@ -209,6 +276,9 @@ pub struct PendingEnrollment {
     fingerprint: String,
     store: Arc<dyn MachineStore>,
     pins: Arc<PinStore>,
+    /// Whether the record is already stored. A new machine's record is not:
+    /// it is stored together with its pin, or not at all.
+    stored: bool,
 }
 
 impl PendingEnrollment {
@@ -232,6 +302,31 @@ impl PendingEnrollment {
             fingerprint,
             store,
             pins,
+            stored: true,
+        })
+    }
+
+    /// Fetches the host key of a machine that has not been stored. The record
+    /// exists only in this value until [`Self::confirm`] succeeds, so
+    /// dropping it, a failed scan and a wrong fingerprint leave nothing.
+    pub(crate) async fn begin_new(
+        machine: MachineRecord,
+        scanner: &dyn HostKeyScanner,
+        store: Arc<dyn MachineStore>,
+        pins: Arc<PinStore>,
+    ) -> Result<Self, EnrollmentError> {
+        let key = scanner
+            .scan(machine.host(), machine.port())
+            .await
+            .map_err(EnrollmentError::Scan)?;
+        let fingerprint = key.fingerprint();
+        Ok(Self {
+            machine,
+            key,
+            fingerprint,
+            store,
+            pins,
+            stored: false,
         })
     }
 
@@ -252,12 +347,11 @@ impl PendingEnrollment {
     /// confirmation that does not match, or is not a fingerprint at all,
     /// writes nothing.
     pub async fn confirm(self, confirmed: &str) -> Result<MachineRecord, EnrollmentError> {
-        let confirmed = parse_host_key_pin("confirmed fingerprint", confirmed)
-            .map_err(|_| EnrollmentError::NotConfirmed("it is not a SHA256 fingerprint"))?;
+        let confirmed =
+            parse_host_key_pin("confirmed fingerprint", fingerprint_token(confirmed))
+                .map_err(|_| EnrollmentError::NotConfirmed(ConfirmationProblem::NotAFingerprint))?;
         if confirmed != self.fingerprint {
-            return Err(EnrollmentError::NotConfirmed(
-                "it differs from the fingerprint the server presented",
-            ));
+            return Err(EnrollmentError::NotConfirmed(ConfirmationProblem::Differs));
         }
 
         // The pin file and the keyring are blocking calls, the latter bounded
@@ -273,13 +367,22 @@ impl PendingEnrollment {
         let current = self
             .store
             .get(self.machine.id())
-            .map_err(EnrollmentError::Store)?
-            .ok_or(EnrollmentError::UnknownMachine)?;
-        if current.enrollment() == EnrollmentState::Pinned {
-            return Err(EnrollmentError::AlreadyEnrolled);
-        }
-        if current != self.machine {
-            return Err(EnrollmentError::Stale);
+            .map_err(EnrollmentError::Store)?;
+        if self.stored {
+            let current = current.ok_or(EnrollmentError::UnknownMachine)?;
+            if current.enrollment() == EnrollmentState::Pinned {
+                return Err(EnrollmentError::AlreadyEnrolled);
+            }
+            if current != self.machine {
+                return Err(EnrollmentError::Stale);
+            }
+        } else if let Some(current) = current {
+            // Ids are random, so a record under this one appeared after the
+            // scan: whatever it is, it is not the machine that was shown.
+            return Err(match current.enrollment() {
+                EnrollmentState::Pinned => EnrollmentError::AlreadyEnrolled,
+                EnrollmentState::Unenrolled => EnrollmentError::Stale,
+            });
         }
 
         self.pins
@@ -289,25 +392,55 @@ impl PendingEnrollment {
                 other => EnrollmentError::Pin(other),
             })?;
 
-        match self.store.record_pin(self.machine.id(), &self.fingerprint) {
-            Ok(true) => Ok(self.machine.with_pin(self.fingerprint)),
-            Ok(false) => {
-                self.undo_pin();
-                Err(EnrollmentError::UnknownMachine)
-            }
-            Err(error) => {
-                self.undo_pin();
-                Err(EnrollmentError::Store(error))
-            }
+        if self.stored {
+            self.record_pin_of_stored()
+        } else {
+            self.insert_pinned()
         }
     }
 
-    fn undo_pin(&self) {
-        if let Err(error) = self.pins.remove(self.machine.id()) {
-            log::error!(
-                "could not undo the pin of machine {} after its record failed to save: {error}",
-                self.machine.id()
-            );
+    fn record_pin_of_stored(self) -> Result<MachineRecord, EnrollmentError> {
+        match self.store.record_pin(self.machine.id(), &self.fingerprint) {
+            Ok(true) => Ok(self.machine.with_pin(self.fingerprint)),
+            Ok(false) => {
+                if let Err(error) = self.pins.remove(self.machine.id()) {
+                    log::error!(
+                        "could not undo the pin of machine {} after its record vanished: {error}",
+                        self.machine.id()
+                    );
+                }
+                Err(EnrollmentError::UnknownMachine)
+            }
+            Err(error) => Err(EnrollmentError::Store(self.undo_pin(error))),
+        }
+    }
+
+    /// Stores a new machine with its pin in one write, so there is never a
+    /// record without a pin from this flow.
+    fn insert_pinned(self) -> Result<MachineRecord, EnrollmentError> {
+        let pinned = self.machine.clone().with_pin(self.fingerprint.clone());
+        match self.store.upsert(&pinned) {
+            Ok(()) => Ok(pinned),
+            Err(error) => Err(EnrollmentError::Store(self.undo_pin(error))),
+        }
+    }
+
+    /// Removes the pin written for a record that did not save. When the
+    /// removal fails too, the returned error carries both failures, so the
+    /// user learns that pin material may remain.
+    fn undo_pin(&self, store_error: StoreError) -> StoreError {
+        match self.pins.remove(self.machine.id()) {
+            Ok(()) => store_error,
+            Err(error) => {
+                log::error!(
+                    "could not undo the pin of machine {} after its record failed to save: {error}",
+                    self.machine.id()
+                );
+                StoreError(format!(
+                    "{}; the pin it had written could not be removed: {error}",
+                    store_error.0
+                ))
+            }
         }
     }
 }

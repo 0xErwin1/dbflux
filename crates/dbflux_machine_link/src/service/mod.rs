@@ -140,6 +140,24 @@ impl MachineLinks {
         .map_err(LinksError::Enrollment)
     }
 
+    /// Fetches the host key of a machine that is not stored yet. The fields
+    /// are validated first; the record and the pin are stored together by
+    /// [`PendingEnrollment::confirm`], and nothing is stored before it.
+    pub async fn begin_new_enrollment(
+        &self,
+        machine: NewMachine,
+    ) -> Result<PendingEnrollment, LinksError> {
+        let record = MachineRecord::new(machine).map_err(LinksError::Invalid)?;
+        PendingEnrollment::begin_new(
+            record,
+            self.scanner.as_ref(),
+            self.store.clone(),
+            self.pins.clone(),
+        )
+        .await
+        .map_err(LinksError::Enrollment)
+    }
+
     /// Starts the supervised connection to an enrolled machine. Must run
     /// inside a Tokio runtime.
     pub fn connect(&self, id: &str) -> Result<MachineLink, LinksError> {
@@ -170,15 +188,33 @@ impl MachineLinks {
     /// accepted after the user compares the new fingerprint.
     ///
     /// The pin file and the record go together: a failure removing the file
-    /// leaves both in place for a retry. The keyring copy is removed last and
+    /// leaves both in place for a retry, and a failure deleting the record
+    /// puts the pin file back. The keyring copy is removed last and
     /// a failure there is logged, not returned, because by then the machine is
     /// already gone and a retry would find nothing; the leftover is a digest
     /// under the machine's own id, which no later enrollment reuses (a new
     /// link gets a new id), so it cannot vouch for anything.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
         let _exclusive = self.pins.exclusive();
-        self.pins.remove_file(id).map_err(LinksError::Pin)?;
-        let deleted = self.store.delete(id).map_err(LinksError::Store)?;
+        let aside = self.pins.set_aside(id).map_err(LinksError::Pin)?;
+        let deleted = match self.store.delete(id) {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                if aside.is_some()
+                    && let Err(restore_error) = self.pins.restore_aside(id)
+                {
+                    log::error!(
+                        "machine {id} could not be unlinked and its pin file could not be put back: {restore_error}"
+                    );
+                }
+                return Err(LinksError::Store(error));
+            }
+        };
+        if aside.is_some()
+            && let Err(error) = self.pins.discard_aside(id)
+        {
+            log::warn!("machine {id} was unlinked but its moved-aside pin file remains: {error}");
+        }
         if let Err(error) = self.pins.remove_keyring_copy(id) {
             log::warn!(
                 "machine {id} was unlinked but its keyring copy of the pin remains: {error}"

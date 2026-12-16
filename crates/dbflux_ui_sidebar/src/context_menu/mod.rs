@@ -54,7 +54,8 @@ pub(crate) fn node_has_context_menu(kind: SchemaNodeKind, code_gen: CodeGenCapab
 /// kinds.
 pub(crate) fn node_kind_has_context_menu(kind: SchemaNodeKind) -> bool {
     match kind {
-        SchemaNodeKind::ConnectionFolder
+        SchemaNodeKind::Machine
+        | SchemaNodeKind::ConnectionFolder
         | SchemaNodeKind::Profile
         | SchemaNodeKind::DatabasesFolder
         | SchemaNodeKind::Database
@@ -124,6 +125,7 @@ pub(crate) fn node_kind_has_context_menu(kind: SchemaNodeKind) -> bool {
         | SchemaNodeKind::RootSectionLoadMore
         | SchemaNodeKind::SecretStore
         | SchemaNodeKind::SecretPath
+        | SchemaNodeKind::LocalGroup
         | SchemaNodeKind::InstanceFolder => false,
     }
 }
@@ -472,6 +474,7 @@ impl Sidebar {
         cx: &App,
     ) -> Vec<ContextMenuItem> {
         match node_kind {
+            SchemaNodeKind::Machine => self.machine_menu_items(item_id, cx),
             SchemaNodeKind::Table | SchemaNodeKind::View => {
                 let mut items = Vec::new();
 
@@ -1995,6 +1998,11 @@ impl Sidebar {
             }
             ContextMenuAction::GenerateCode(generator_id) => {
                 self.generate_code(&item_id, &generator_id, cx);
+            }
+            ContextMenuAction::Machine(action) => {
+                if let Some(SchemaNodeId::Machine { machine_id }) = parse_node_id(&item_id) {
+                    self.run_machine_action(&machine_id, action, cx);
+                }
             }
             ContextMenuAction::Connect => {
                 if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {

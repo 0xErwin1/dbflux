@@ -132,6 +132,16 @@ impl Sidebar {
                 |_, cx| cx.emit(SidebarEvent::RequestOpenConnectionManager),
                 cx,
             ),
+            self.add_menu_row(
+                "add-machine-option",
+                AppIcon::Server,
+                dbflux_i18n::t!("machines.section.link"),
+                |this, cx| {
+                    this.machines
+                        .update(cx, |_, cx| cx.emit(MachinesPanelEvent::LinkRequested));
+                },
+                cx,
+            ),
         ]
     }
 
