@@ -535,6 +535,7 @@ mod platform {
             let metadata = fs::symlink_metadata(&current)
                 .map_err(|error| format!("{}: {error}", current.display()))?;
             if metadata.file_type().is_symlink() {
+                check_link_owner(&current, metadata.uid(), current_uid())?;
                 hops += 1;
                 if hops > MAX_LINK_HOPS {
                     return Err(format!(
@@ -561,6 +562,23 @@ mod platform {
                 break;
             }
             check_directory(&current, &metadata)?;
+        }
+        Ok(())
+    }
+
+    /// A sticky directory stops others deleting an entry, not its owner
+    /// retargeting it, so a link only its owner or root could have planted is
+    /// the only kind worth following.
+    pub(super) fn check_link_owner(
+        link: &Path,
+        owner: u32,
+        current_user: u32,
+    ) -> Result<(), String> {
+        if owner != current_user && owner != 0 {
+            return Err(format!(
+                "{} is a symbolic link owned by another user",
+                link.display()
+            ));
         }
         Ok(())
     }

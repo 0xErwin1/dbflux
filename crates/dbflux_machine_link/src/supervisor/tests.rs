@@ -762,3 +762,38 @@ async fn a_busy_connection_keeps_one_probe_outstanding_for_the_whole_request() {
     let reply = slow.await.expect("task");
     assert!(reply.is_ok(), "{reply:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_reply_that_lands_at_the_deadline_keeps_the_connection() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let pins = Arc::new(new_pin_store(
+        directory.path().join("pins"),
+        FakeKeyring::new(),
+    ));
+    let machine = pinned_machine(&pins);
+    let connector = ScriptedConnector::new(vec![Step::Serve(Script::SlowFirstReply(
+        Duration::from_secs(10),
+    ))]);
+    let link = MachineLink::spawn(
+        machine,
+        LinkDeps {
+            pins,
+            connector,
+            clock: Arc::new(TokioClock),
+        },
+        LinkConfig {
+            keepalive_interval: Some(Duration::from_secs(60)),
+            keepalive_timeout: Duration::from_secs(10),
+            ..LinkConfig::default()
+        },
+    );
+    reaches(&link, LinkState::is_connected).await;
+
+    tokio::time::sleep(Duration::from_secs(75)).await;
+
+    assert!(
+        link.state().is_connected(),
+        "the server answered the probe at the deadline, so the link is alive"
+    );
+    link.shutdown().await;
+}

@@ -671,10 +671,15 @@ frames are capped at 16 MiB and a reply nobody asked for ends the connection. Th
 connection never re-authenticates on idle: the desktop sends a cheap read
 (`list_pending_approvals`) every 5 minutes, a third of the daemon's default 15-minute
 idle timeout, and drops a connection that does not answer it within 30 seconds. The
-interval must stay below the daemon's `idle_timeout_seconds`; a desktop configured for
-a daemon with a shorter timeout derives it from that value. A request that gets no
-reply within 5 minutes fails with a timeout while the connection stays open and its
-late reply is discarded.
+server answers one request at a time, so while another request is waiting the probe
+queues behind it and the 30 seconds are not enforced; that request's own 5-minute
+timeout bounds the wait. The interval must stay below the daemon's
+`idle_timeout_seconds`. A daemon with a shorter timeout needs the desktop's
+`MachineLinks` built with `LinkConfig::for_daemon_idle_timeout`; the desktop builds it
+with the 5-minute default today, so such a daemon would close the link between probes.
+A request that gets no reply within 5 minutes fails with a timeout while the
+connection stays open. The server is not told to cancel it, so it may still run, and
+its late reply is discarded: before retrying a write, check whether it took effect.
 
 The state the UI subscribes to is one of:
 

@@ -600,3 +600,21 @@ fn a_symlinked_pin_directory_is_not_cleaned_through_the_link() {
 
     assert!(stale.exists(), "nothing behind the link is removed");
 }
+
+#[test]
+fn a_symlink_owned_by_another_user_is_refused() {
+    let link = std::path::Path::new("/shared/pins");
+
+    let refused = super::platform::check_link_owner(link, 4242, 1000).expect_err("refused");
+
+    assert!(refused.contains("/shared/pins"), "{refused}");
+    assert!(refused.contains("owned by another user"), "{refused}");
+}
+
+#[test]
+fn a_symlink_owned_by_the_user_or_root_is_followed() {
+    let link = std::path::Path::new("/shared/pins");
+
+    assert!(super::platform::check_link_owner(link, 1000, 1000).is_ok());
+    assert!(super::platform::check_link_owner(link, 0, 1000).is_ok());
+}

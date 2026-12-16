@@ -203,7 +203,7 @@ impl Runner {
             let mut probe = Box::pin(client.request(OperatorOp::ListPendingApprovals));
             loop {
                 let timeout = tokio::time::sleep(self.config.keepalive_timeout);
-                tokio::select! {
+                let lost = tokio::select! {
                     result = &mut probe => {
                         match result {
                             Ok(_) => break,
@@ -215,16 +215,28 @@ impl Runner {
                     // own timeout; that connection is busy, not lost. The probe
                     // counts itself among the waiting requests.
                     () = timeout => {
-                        if client.waiting_requests() <= 1 {
-                            return SessionEnd::Closed(
-                                "the server stopped answering".to_string(),
-                            );
-                        }
+                        client.waiting_requests() <= 1
                     }
                     reason = client.closed() => return SessionEnd::Closed(reason),
                     _ = self.shutdown.wait_for(|stop| *stop) => return SessionEnd::Shutdown,
+                };
+                if lost {
+                    // The reader takes a request out of the waiting count
+                    // before it hands over the reply, so a reply that landed at
+                    // the deadline can look like a lost one. Give it a moment
+                    // to arrive before closing a session the server answered.
+                    match tokio::time::timeout(REPLY_GRACE, &mut probe).await {
+                        Ok(Ok(_)) => break,
+                        Ok(Err(error)) => return SessionEnd::Closed(error.to_string()),
+                        Err(_) => {
+                            return SessionEnd::Closed("the server stopped answering".to_string());
+                        }
+                    }
                 }
             }
         }
     }
 }
+
+/// How long a probe that just timed out may still be answered.
+const REPLY_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
