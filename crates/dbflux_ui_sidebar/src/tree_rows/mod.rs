@@ -219,6 +219,7 @@ pub(crate) fn row_fingerprint(
         editing_script_path: _,
         gutter_metadata,
         key_counts,
+        machine_rows,
         hovered_item_id,
     } = params;
 
@@ -290,6 +291,15 @@ pub(crate) fn row_fingerprint(
                 )
             })
             .hash(&mut hasher);
+    }
+
+    // A machine row and every slice of its block draw the same row model.
+    let machine_id = match parsed_id.as_ref() {
+        Some(dbflux_core::SchemaNodeId::Machine { machine_id }) => Some(machine_id.clone()),
+        _ => crate::machines::tree::parse_detail_row_id(id).map(|(machine_id, _)| machine_id),
+    };
+    if let Some(machine_id) = machine_id {
+        machine_rows.get(&machine_id).hash(&mut hasher);
     }
 
     key_counts.get(id).hash(&mut hasher);

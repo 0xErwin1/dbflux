@@ -7135,14 +7135,12 @@ connection_diagnostics:
     request_privileges: "관리자에게 부족한 권한을 부여해 달라고 요청하세요."
     retry_later: "나중에 다시 시도하거나 서버 부하를 확인하세요."
 machines:
+  group:
+    local: "이 컴퓨터"
   section:
-    title: "연결된 머신"
     link: "머신 연결"
-    empty: "연결된 머신이 아직 없습니다"
-    unavailable: "연결된 머신을 사용할 수 없습니다: %{reason}"
     load_failed: "연결된 머신을 읽을 수 없습니다"
   row:
-    menu: "%{name} 작업"
     attempt: "시도 %{attempt}회"
     attempt_retry: "시도 %{attempt}회 · %{seconds}초 후 재시도"
   state:
@@ -7236,6 +7234,8 @@ machines:
     close: "닫기"
     retry: "다시 시도"
   failure:
+    unavailable:
+      title: "연결된 머신을 사용할 수 없습니다"
     scan_failed:
       title: "호스트 키를 읽을 수 없습니다"
       guidance: "호스트와 포트를 확인한 뒤 다시 시도하세요. 아무것도 저장되지 않았습니다."

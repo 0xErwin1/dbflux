@@ -125,6 +125,13 @@ impl Sidebar {
             rename_input: self.rename_input.clone(),
             gutter_metadata: self.gutter_metadata.clone(),
             key_counts: crate::tree_builder::keyspace_key_counts(state),
+            machine_rows: self
+                .machines
+                .read(cx)
+                .rows()
+                .into_iter()
+                .map(|row| (row.id.clone(), row))
+                .collect(),
             hovered_item_id: self.hovered_item_id.clone(),
         }
     }
@@ -389,6 +396,7 @@ impl Sidebar {
             rename_input: self.rename_input.clone(),
             gutter_metadata: self.scripts_gutter_metadata.clone(),
             key_counts: HashMap::new(),
+            machine_rows: HashMap::new(),
             hovered_item_id: self.hovered_item_id.clone(),
         };
 
@@ -539,9 +547,6 @@ impl Render for Sidebar {
             )
             .child(self.render_action_bars(cx))
             .child(content)
-            .when(active_tab == SidebarTab::Connections, |el| {
-                el.child(self.machines.clone())
-            })
             .child(
                 // Footer: clear row hover when mouse enters this region.
                 div()

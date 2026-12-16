@@ -236,3 +236,38 @@ fn every_pin_problem_state_has_a_distinct_label_key() {
 
     assert_eq!(keys.len(), 5);
 }
+
+#[test]
+fn only_a_row_with_something_to_say_or_do_has_a_block() {
+    let connected = row(Some(LinkState::Connected {
+        server_version: "1.0.0".to_string(),
+        capabilities: Vec::new(),
+    }));
+    let connecting = row(Some(LinkState::Connecting { attempt: 1 }));
+
+    assert!(!connected.has_block());
+    assert!(connecting.has_block(), "the attempt is worth a line");
+    assert!(row(None).has_block());
+    assert_eq!(connected.badge_text(), "v1.0.0");
+}
+
+#[test]
+fn enter_does_the_one_thing_the_state_asks_for() {
+    assert_eq!(
+        MachineRow::new(&record(EnrollmentState::Unenrolled), None).primary_action(),
+        Some(MachineAction::Enroll)
+    );
+    assert_eq!(row(None).primary_action(), Some(MachineAction::Connect));
+    assert_eq!(
+        row(Some(LinkState::PinMismatch(PinProblem::HostKeyRejected))).primary_action(),
+        Some(MachineAction::Details)
+    );
+    assert_eq!(
+        row(Some(LinkState::PinMismatch(PinProblem::KeyringUnavailable))).primary_action(),
+        Some(MachineAction::CheckAgain)
+    );
+    assert_eq!(
+        row(Some(LinkState::Connecting { attempt: 1 })).primary_action(),
+        None
+    );
+}

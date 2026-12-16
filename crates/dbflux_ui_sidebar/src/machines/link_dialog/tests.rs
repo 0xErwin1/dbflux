@@ -73,6 +73,33 @@ fn a_port_that_is_not_a_number_is_marked_and_the_wizard_stays_on_the_form(cx: &m
 }
 
 #[gpui::test]
+fn without_a_host_the_wizard_says_why_linked_machines_are_unavailable(cx: &mut TestAppContext) {
+    let (dialog, window) = open_dialog(cx);
+    set(&dialog, window, |dialog| dialog.name.clone(), "vps-agents");
+    set(
+        &dialog,
+        window,
+        |dialog| dialog.host.clone(),
+        "203.0.113.42",
+    );
+    set(
+        &dialog,
+        window,
+        |dialog| dialog.user.clone(),
+        "dbflux-operator",
+    );
+
+    dialog.update(window, |dialog, cx| dialog.read_host_key(cx));
+
+    dialog.read_with(window, |dialog, _| {
+        assert_eq!(dialog.step(), Step::Machine);
+        let banner = dialog.banner.as_ref().expect("a banner");
+        assert_eq!(banner.title_key, "machines.failure.unavailable.title");
+        assert_eq!(banner.detail, "no host in this test");
+    });
+}
+
+#[gpui::test]
 fn a_refused_field_is_shown_under_its_input(cx: &mut TestAppContext) {
     let (dialog, window) = open_dialog(cx);
     let refused = LinksError::Invalid(InvalidRecord {
@@ -399,6 +426,7 @@ fn every_text_of_the_wizard_exists_in_every_shipped_locale() {
         "machines.failure.pin_not_saved.title",
         "machines.failure.pin_not_saved.keyring",
         "machines.failure.pin_not_saved.other",
+        "machines.failure.unavailable.title",
         "machines.failure.store.title",
         "machines.failure.store.guidance",
     ];

@@ -171,24 +171,33 @@ const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
     ],
 };
 
-/// The linked machines section under the connections tree. Its header button
-/// is the add menu's "Link a machine" entry; every row control is a button the
-/// Tab key walks, and a row's menu opens from its own button.
+/// The block under a linked machine's row in the connections tree. Its
+/// buttons run the actions of the machine's item menu (`m`), which lists the
+/// same entries for the selected row.
 const SIDEBAR_MACHINES: SurfaceRegistry = SurfaceRegistry {
-    name: "sidebar linked machines section",
+    name: "sidebar linked machine block",
     contexts: &[ContextId::Sidebar],
     entries: &[
         (
-            "machines-link",
+            "machine-enroll-*",
             KeyboardPath::Command(Command::OpenItemMenu),
         ),
-        ("machine-menu-*", KeyboardPath::TabStop),
-        ("machine-enroll-*", KeyboardPath::TabStop),
-        ("machine-connect-*", KeyboardPath::TabStop),
-        ("machine-disconnect-*", KeyboardPath::TabStop),
-        ("machine-details-*", KeyboardPath::TabStop),
-        ("machine-check-again-*", KeyboardPath::TabStop),
-        ("machine-unlink-*", KeyboardPath::TabStop),
+        (
+            "machine-connect-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-details-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-check-again-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-unlink-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
     ],
 };
 

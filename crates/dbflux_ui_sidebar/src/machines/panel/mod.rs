@@ -1,28 +1,21 @@
-//! The linked machines section of the connections sidebar (01, 06, 08).
+//! The linked machines the connections tree shows (01, 06, 08).
 //!
-//! The section owns what the sidebar shows for each machine: its record, the
-//! state of its link and the menu. It asks the workspace, through
-//! [`MachinesPanelEvent`], to open the dialogs; it never opens a window itself.
-//! Every link state reaches it from the link's own `watch` channel, so the row
-//! reads what the link reports and nothing probes the machine from here.
+//! The model owns each machine's record and the state of its link, and the
+//! tree draws them. It asks the workspace, through [`MachinesPanelEvent`], to
+//! open the dialogs; it never opens a window itself. Every link state reaches
+//! it from the link's own `watch` channel, so a row reads what the link
+//! reports and nothing probes the machine from here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use dbflux_app::machine_links::MachinesHost;
-use dbflux_components::composites::menu_frame;
-use dbflux_components::controls::Button;
-use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{Icon, Spinner, Status, StatusIndicator, Text};
-use dbflux_components::tokens::{FontSizes, Heights, Spacing};
 use dbflux_machine_link::{LinksError, MachineRecord};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
-use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, FontWeight, SharedString, Task, Window, div, px};
-use gpui_component::ActiveTheme;
+use gpui::{Context, Entity, EventEmitter, Task};
 
-use super::model::{MachineAction, MachineRow, RowState, RowTone};
+use super::model::{MachineAction, MachineRow};
 
 /// What the section asks the workspace to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +34,6 @@ pub struct MachinesPanel {
     host: Result<Arc<MachinesHost>, String>,
     records: Vec<MachineRecord>,
     watchers: HashMap<String, Task<()>>,
-    menu_open: Option<String>,
     #[cfg(test)]
     test_rows: Option<Vec<MachineRow>>,
 }
@@ -65,7 +57,6 @@ impl MachinesPanel {
             host,
             records: Vec::new(),
             watchers: HashMap::new(),
-            menu_open: None,
             #[cfg(test)]
             test_rows: None,
         };
@@ -75,6 +66,11 @@ impl MachinesPanel {
 
     pub fn host(&self) -> Option<Arc<MachinesHost>> {
         self.host.as_ref().ok().cloned()
+    }
+
+    /// Why linked machines are unavailable on this system, when they are.
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        self.host.as_ref().err().map(String::as_str)
     }
 
     pub fn record(&self, machine_id: &str) -> Option<&MachineRecord> {
@@ -152,7 +148,8 @@ impl MachinesPanel {
         self.watchers.insert(machine_id.to_string(), task);
     }
 
-    fn rows(&self) -> Vec<MachineRow> {
+    /// The rows of every linked machine, in the order they were linked.
+    pub(crate) fn rows(&self) -> Vec<MachineRow> {
         #[cfg(test)]
         if let Some(rows) = &self.test_rows {
             return rows.clone();
@@ -180,7 +177,6 @@ impl MachinesPanel {
         action: MachineAction,
         cx: &mut Context<Self>,
     ) {
-        self.menu_open = None;
         let machine_id = machine_id.to_string();
         match action {
             MachineAction::Enroll => cx.emit(MachinesPanelEvent::EnrollRequested { machine_id }),
@@ -215,227 +211,6 @@ impl MachinesPanel {
             this.update(cx, |this, cx| this.watch(&machine_id, cx)).ok();
         })
         .detach();
-    }
-
-    fn toggle_menu(&mut self, machine_id: &str, cx: &mut Context<Self>) {
-        self.menu_open = match self.menu_open.as_deref() {
-            Some(open) if open == machine_id => None,
-            _ => Some(machine_id.to_string()),
-        };
-        cx.notify();
-    }
-}
-
-fn status_of(tone: RowTone) -> Status {
-    match tone {
-        RowTone::Connected => Status::Connected,
-        RowTone::Busy => Status::Busy,
-        RowTone::Warning => Status::Warning,
-        RowTone::Danger => Status::Error,
-        RowTone::Idle => Status::Idle,
-    }
-}
-
-fn action_label(action: MachineAction, menu: bool) -> String {
-    let key = match (action, menu) {
-        (MachineAction::Enroll, false) => "machines.action.enroll",
-        (MachineAction::Connect, false) => "machines.action.connect",
-        (MachineAction::Disconnect, false) => "machines.action.disconnect",
-        (MachineAction::Details, false) => "machines.action.details",
-        (MachineAction::CheckAgain, false) => "machines.action.check_again",
-        (MachineAction::Unlink, false) => "machines.action.unlink",
-        (MachineAction::Enroll, true) => "machines.menu.enroll",
-        (MachineAction::Connect, true) => "machines.menu.connect",
-        (MachineAction::Disconnect, true) => "machines.menu.disconnect",
-        (MachineAction::Details, true) => "machines.menu.details",
-        (MachineAction::CheckAgain, true) => "machines.menu.check_again",
-        (MachineAction::Unlink, true) => "machines.menu.unlink",
-    };
-    dbflux_i18n::t!(key)
-}
-
-fn state_badge_text(state: &RowState) -> String {
-    match state {
-        RowState::Connected { server_version } => format!("v{server_version}"),
-        other => dbflux_i18n::t!(other.label_key()),
-    }
-}
-
-/// The muted line under the name: the link's own message and the countdown.
-fn detail_text(row: &MachineRow) -> Option<String> {
-    match &row.state {
-        RowState::NotEnrolled => Some(dbflux_i18n::t!("machines.hint.not_enrolled")),
-        RowState::Disconnected => Some(dbflux_i18n::t!("machines.hint.disconnected")),
-        RowState::Connecting { attempt } => {
-            Some(dbflux_i18n::t!("machines.row.attempt", attempt = attempt))
-        }
-        RowState::Connected { .. } => None,
-        RowState::Unreachable {
-            detail,
-            attempt,
-            retry_in_seconds,
-        } => Some(format!(
-            "{detail}\n{}",
-            dbflux_i18n::t!(
-                "machines.row.attempt_retry",
-                attempt = attempt,
-                seconds = retry_in_seconds
-            )
-        )),
-        _ => row.detail(),
-    }
-}
-
-impl Render for MachinesPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let rows = self.rows();
-
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(Spacing::SM)
-            .px(Spacing::SM)
-            .py(Spacing::XS)
-            .child(div().flex_1().min_w_0().truncate().child(
-                Text::label(dbflux_i18n::t!("machines.section.title")).font_size(FontSizes::SM),
-            ))
-            .child(
-                Button::new("machines-link", dbflux_i18n::t!("machines.section.link"))
-                    .ghost()
-                    .inline()
-                    .icon(AppIcon::Plus)
-                    .icon_only()
-                    .on_click(
-                        cx.listener(|_, _, _, cx| cx.emit(MachinesPanelEvent::LinkRequested)),
-                    ),
-            );
-
-        let body = if !rows.is_empty() {
-            let rendered: Vec<_> = rows
-                .iter()
-                .map(|row| self.render_row(row, cx).into_any_element())
-                .collect();
-            div().flex().flex_col().children(rendered)
-        } else {
-            let text = match &self.host {
-                Err(reason) => {
-                    dbflux_i18n::t!("machines.section.unavailable", reason = reason)
-                }
-                Ok(_) => dbflux_i18n::t!("machines.section.empty"),
-            };
-            div()
-                .px(Spacing::SM)
-                .py(Spacing::XS)
-                .child(Text::body(text).muted_foreground())
-        };
-
-        div()
-            .id("machines-panel")
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .max_h(px(320.0))
-            .overflow_y_scroll()
-            .border_t_1()
-            .border_color(border)
-            .child(header)
-            .child(body)
-    }
-}
-
-impl MachinesPanel {
-    fn render_row(&self, row: &MachineRow, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let id = row.id.clone();
-        let menu_open = self.menu_open.as_deref() == Some(row.id.as_str());
-        let connecting = matches!(row.state, RowState::Connecting { .. });
-
-        let badge = StatusIndicator::new(status_of(row.tone())).label(state_badge_text(&row.state));
-        let menu_button = {
-            let id = id.clone();
-            Button::new(
-                SharedString::from(format!("machine-menu-{id}")),
-                dbflux_i18n::t!("machines.row.menu", name = row.name),
-            )
-            .ghost()
-            .inline()
-            .icon(AppIcon::ChevronDown)
-            .icon_only()
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(&id, cx)))
-        };
-
-        let actions = row.inline_actions().into_iter().map(|action| {
-            let id = id.clone();
-            Button::new(
-                SharedString::from(format!("machine-{}-{}", action.id(), id)),
-                action_label(action, false),
-            )
-            .ghost()
-            .inline()
-            .on_click(cx.listener(move |this, _, _, cx| this.run_action(&id, action, cx)))
-        });
-
-        div()
-            .id(SharedString::from(format!("machine-row-{}", row.id)))
-            .flex()
-            .flex_col()
-            .gap(Spacing::XS)
-            .px(Spacing::SM)
-            .py(Spacing::XS)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(Spacing::SM)
-                    .child(
-                        Icon::new(AppIcon::Server)
-                            .size(Heights::ICON_SM)
-                            .color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(Text::body(row.name.clone()).font_weight(FontWeight::SEMIBOLD)),
-                    )
-                    .when(connecting, |el| el.child(Spinner::live()))
-                    .child(badge)
-                    .child(menu_button),
-            )
-            .child(
-                Text::body(row.address.clone())
-                    .font_size(FontSizes::SM)
-                    .muted_foreground(),
-            )
-            .when_some(detail_text(row), |el, text| {
-                el.child(Text::body(text).font_size(FontSizes::SM).muted_foreground())
-            })
-            .child(div().flex().flex_wrap().gap(Spacing::XS).children(actions))
-            .when(menu_open, |el| el.child(self.render_menu(row, cx)))
-    }
-
-    fn render_menu(&self, row: &MachineRow, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
-        let entries = row.menu_actions().into_iter().map(|action| {
-            let id = row.id.clone();
-            let entry = Button::new(
-                SharedString::from(format!("machine-menu-{}-{}", action.id(), id)),
-                action_label(action, true),
-            )
-            .ghost()
-            .inline()
-            .w_full()
-            .on_click(cx.listener(move |this, _, _, cx| this.run_action(&id, action, cx)));
-            if action == MachineAction::Unlink {
-                entry.text_color(danger)
-            } else {
-                entry
-            }
-        });
-
-        menu_frame(cx).children(entries)
     }
 }
 

@@ -7136,14 +7136,12 @@ connection_diagnostics:
     request_privileges: "Pide a un administrador que otorgue los privilegios que faltan."
     retry_later: "Reintenta más tarde o comprueba la carga del servidor."
 machines:
+  group:
+    local: "Este equipo"
   section:
-    title: "Máquinas enlazadas"
     link: "Enlazar una máquina"
-    empty: "Aún no hay máquinas enlazadas"
-    unavailable: "Las máquinas enlazadas no están disponibles: %{reason}"
     load_failed: "No se pudieron leer las máquinas enlazadas"
   row:
-    menu: "Acciones de %{name}"
     attempt: "intento %{attempt}"
     attempt_retry: "intento %{attempt} · reintento en %{seconds} s"
   state:
@@ -7237,6 +7235,8 @@ machines:
     close: "Cerrar"
     retry: "Reintentar"
   failure:
+    unavailable:
+      title: "Las máquinas enlazadas no están disponibles"
     scan_failed:
       title: "No se pudo leer la clave de host"
       guidance: "Revisa el host y el puerto e inténtalo de nuevo. No se guardó nada."

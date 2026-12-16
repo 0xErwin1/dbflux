@@ -7136,14 +7136,12 @@ connection_diagnostics:
     request_privileges: "Ask an administrator to grant the missing privileges."
     retry_later: "Retry later or check the server load."
 machines:
+  group:
+    local: "This computer"
   section:
-    title: "Linked machines"
     link: "Link a machine"
-    empty: "No linked machines yet"
-    unavailable: "Linked machines are unavailable: %{reason}"
     load_failed: "Could not read the linked machines"
   row:
-    menu: "Actions for %{name}"
     attempt: "attempt %{attempt}"
     attempt_retry: "attempt %{attempt} · retry in %{seconds} s"
   state:
@@ -7237,6 +7235,8 @@ machines:
     close: "Close"
     retry: "Try again"
   failure:
+    unavailable:
+      title: "Linked machines are unavailable"
     scan_failed:
       title: "Could not read the host key"
       guidance: "Check the host and the port, then try again. Nothing was saved."

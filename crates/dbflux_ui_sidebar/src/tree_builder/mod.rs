@@ -101,6 +101,9 @@ impl Sidebar {
                 )
             })
             .collect();
+        let machine_rows = self.machines.read(cx).rows();
+        let items = crate::machines::tree::with_machines(items, &machine_rows);
+        *self.machine_rows_in_tree.borrow_mut() = machine_rows;
         let items = self.apply_expansion_overrides(items);
 
         if self.connections_search_query.trim().is_empty() {

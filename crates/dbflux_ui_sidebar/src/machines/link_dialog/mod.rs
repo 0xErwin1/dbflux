@@ -246,6 +246,7 @@ impl LinkMachineDialog {
             return;
         };
         let Some(host) = self.panel.read(cx).host() else {
+            self.show_unavailable(cx);
             return;
         };
         self.begin_fetching(cx);
@@ -262,8 +263,26 @@ impl LinkMachineDialog {
         }));
     }
 
+    /// Linked machines cannot run here (for instance the pin directory is not
+    /// safe for `ssh`): say why instead of doing nothing.
+    fn show_unavailable(&mut self, cx: &mut Context<Self>) {
+        let reason = self
+            .panel
+            .read(cx)
+            .unavailable_reason()
+            .unwrap_or_default()
+            .to_string();
+        self.banner = Some(Failure {
+            title_key: "machines.failure.unavailable.title",
+            guidance_key: None,
+            detail: reason,
+        });
+        cx.notify();
+    }
+
     fn scan_existing(&mut self, cx: &mut Context<Self>) {
         let (Some(host), Some(record)) = (self.panel.read(cx).host(), self.machine.clone()) else {
+            self.show_unavailable(cx);
             return;
         };
         self.begin_fetching(cx);

@@ -7134,14 +7134,12 @@ connection_diagnostics:
     request_privileges: "请让管理员授予缺少的权限。"
     retry_later: "请稍后重试，或检查服务器负载。"
 machines:
+  group:
+    local: "这台电脑"
   section:
-    title: "已链接的机器"
     link: "链接机器"
-    empty: "尚无已链接的机器"
-    unavailable: "已链接的机器不可用：%{reason}"
     load_failed: "无法读取已链接的机器"
   row:
-    menu: "%{name} 的操作"
     attempt: "第 %{attempt} 次尝试"
     attempt_retry: "第 %{attempt} 次尝试 · %{seconds} 秒后重试"
   state:
@@ -7235,6 +7233,8 @@ machines:
     close: "关闭"
     retry: "重试"
   failure:
+    unavailable:
+      title: "已链接的机器不可用"
     scan_failed:
       title: "无法读取主机密钥"
       guidance: "请检查主机和端口后重试。未保存任何内容。"

@@ -57,8 +57,8 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub use machines::{
-    LinkMachineClosed, LinkMachineDialog, MachinesPanel, MachinesPanelEvent, PinProblemClosed,
-    PinProblemDialog, UnlinkMachineClosed, UnlinkMachineDialog,
+    LinkMachineClosed, LinkMachineDialog, MachineAction, MachinesPanel, MachinesPanelEvent,
+    PinProblemClosed, PinProblemDialog, UnlinkMachineClosed, UnlinkMachineDialog,
 };
 pub use root_sections::{RootSectionActionConfirm, RootSectionActionRequest};
 
@@ -602,6 +602,8 @@ pub enum ContextMenuAction {
     OpenDatabase,
     CloseDatabase,
     Submenu(Vec<ContextMenuItem>),
+    /// An action of a linked machine's row.
+    Machine(machines::MachineAction),
     // Folder actions
     NewFolder,
     NewConnection,
@@ -763,6 +765,15 @@ impl ContextMenuAction {
     /// Returns the icon for this menu action
     fn icon(&self) -> Option<AppIcon> {
         match self {
+            Self::Machine(action) => Some(match action {
+                machines::MachineAction::Enroll => AppIcon::FingerprintPattern,
+                machines::MachineAction::Connect => AppIcon::Plug,
+                machines::MachineAction::Disconnect | machines::MachineAction::Unlink => {
+                    AppIcon::Unplug
+                }
+                machines::MachineAction::Details => AppIcon::TriangleAlert,
+                machines::MachineAction::CheckAgain => AppIcon::RefreshCcw,
+            }),
             Self::Open => Some(AppIcon::Eye),
             Self::OpenChildPicker => Some(AppIcon::ScrollText),
             Self::ViewSchema => Some(AppIcon::Table),
@@ -1207,8 +1218,11 @@ pub struct Sidebar {
     delete_modal_focus: ModalFocus,
     /// Whether the add menu dropdown is open
     add_menu_open: bool,
-    /// The linked machines section under the connections tree.
+    /// The linked machines the connections tree shows.
     machines: Entity<MachinesPanel>,
+    /// The machine rows the tree was last built with, so a notification that
+    /// changes none of them leaves the tree alone.
+    machine_rows_in_tree: std::cell::RefCell<Vec<crate::machines::MachineRow>>,
     child_picker: Option<ChildPickerState>,
     pending_child_picker_item: Option<String>,
     scripts_drop_target: Option<DropTarget>,
@@ -1334,6 +1348,13 @@ impl Sidebar {
         let gutter_metadata = compute_gutter_map(&items);
         let tree_state = cx.new(|cx| TreeState::new(cx).items(items));
         let machines = cx.new(|cx| MachinesPanel::new(&app_state, cx));
+        // The machines are rows of the tree: a record or a link state that
+        // changes rebuilds it, and the rows that read it redraw.
+        let machines_observation = cx.observe(&machines, |this, machines, cx| {
+            if *this.machine_rows_in_tree.borrow() != machines.read(cx).rows() {
+                this.rebuild_tree_with_overrides(cx);
+            }
+        });
         let connections_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(dbflux_i18n::t!("sidebar.filter.connections_placeholder"))
@@ -1595,6 +1616,7 @@ impl Sidebar {
                 tree_expansion_subscription,
                 sidebar_rows_subscription,
                 tree_rows_subscription,
+                machines_observation,
             ],
             editing_id: None,
             editing_is_folder: false,
@@ -1616,6 +1638,7 @@ impl Sidebar {
             delete_modal_focus: ModalFocus::new(cx),
             add_menu_open: false,
             machines,
+            machine_rows_in_tree: std::cell::RefCell::new(Vec::new()),
             child_picker: None,
             pending_child_picker_item: None,
             scripts_drop_target: None,
@@ -1820,6 +1843,11 @@ impl Sidebar {
     }
 
     fn execute_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if let Some(SchemaNodeId::Machine { machine_id }) = parse_node_id(item_id) {
+            self.run_machine_primary_action(&machine_id, cx);
+            return;
+        }
+
         if self.retry_root_section_row(item_id, cx) {
             return;
         }

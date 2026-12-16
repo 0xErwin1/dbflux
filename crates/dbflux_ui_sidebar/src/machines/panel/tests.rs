@@ -2,33 +2,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use dbflux_app::keymap::{Command, ContextId};
 use dbflux_machine_link::{LinkState, MachineRecord, NewMachine, PinProblem, UnreachableReason};
-use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture, KeyboardPath, SurfaceRegistry};
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
 use super::{MachinesPanel, MachinesPanelEvent};
 use crate::machines::model::{MachineAction, MachineRow};
-
-const MACHINES_PANEL: SurfaceRegistry = SurfaceRegistry {
-    name: "sidebar machines section",
-    contexts: &[ContextId::Sidebar],
-    entries: &[
-        // The header's Link a machine button: the add menu lists it.
-        (
-            "machines-link",
-            KeyboardPath::Command(Command::OpenItemMenu),
-        ),
-        // Each row's buttons and menu entries are controls Tab walks.
-        ("machine-menu-*", KeyboardPath::TabStop),
-        ("machine-enroll-*", KeyboardPath::TabStop),
-        ("machine-connect-*", KeyboardPath::TabStop),
-        ("machine-details-*", KeyboardPath::TabStop),
-        ("machine-check-again-*", KeyboardPath::TabStop),
-        ("machine-unlink-*", KeyboardPath::TabStop),
-        ("machine-disconnect-*", KeyboardPath::TabStop),
-    ],
-};
 
 fn record(id: &str, name: &str) -> MachineRecord {
     MachineRecord::restore(
@@ -94,63 +72,13 @@ fn open_panel(
     cx: &mut TestAppContext,
     rows: Vec<MachineRow>,
 ) -> (Entity<MachinesPanel>, &mut VisualTestContext) {
-    cx.update(gpui_component::theme::init);
-    cx.update(dbflux_ui_base::keymap::init_keymap);
-    let (panel, window) = cx.add_window_view(|_, cx| {
-        MachinesPanel::with_host(Err("no host in this test".to_string()), cx)
+    let (panel, window) = cx.add_window_view(|_, _| gpui::Empty);
+    let panel = panel.update(window, |_, cx| {
+        cx.new(|cx| MachinesPanel::with_host(Err("no host in this test".to_string()), cx))
     });
     panel.update(window, |panel, cx| panel.set_rows_for_test(rows, cx));
     window.run_until_parked();
     (panel, window)
-}
-
-#[gpui::test]
-fn every_state_is_drawn_and_every_control_has_a_keyboard_path(cx: &mut TestAppContext) {
-    let (panel, window) = open_panel(cx, rows_in_every_state());
-    let capture = FrameCapture::observe(window);
-    let ids = panel.update(window, |panel, _| {
-        panel
-            .rows()
-            .into_iter()
-            .map(|row| row.id)
-            .collect::<Vec<_>>()
-    });
-
-    let checked = Coverage::new(MACHINES_PANEL).assert_covered(&capture.frame(window));
-
-    for id in &ids {
-        assert!(
-            checked.contains(&format!("machine-menu-{id}")),
-            "the row {id} has a menu button in {checked:?}"
-        );
-    }
-    for expected in [
-        "machines-link",
-        "machine-enroll-unenrolled",
-        "machine-connect-m3",
-        "machine-details-m5",
-        "machine-check-again-m7",
-        "machine-unlink-m4",
-    ] {
-        assert!(
-            checked.iter().any(|id| id == expected),
-            "{expected} in {checked:?}"
-        );
-    }
-}
-
-#[gpui::test]
-fn an_open_menu_lists_only_what_the_state_allows(cx: &mut TestAppContext) {
-    let (panel, window) = open_panel(cx, rows_in_every_state());
-    panel.update(window, |panel, cx| panel.toggle_menu("m2", cx));
-    window.run_until_parked();
-    let capture = FrameCapture::observe(window);
-
-    let checked = Coverage::new(MACHINES_PANEL).assert_covered(&capture.frame(window));
-
-    assert!(checked.contains(&"machine-menu-disconnect-m2".to_string()));
-    assert!(checked.contains(&"machine-menu-unlink-m2".to_string()));
-    assert!(!checked.contains(&"machine-menu-connect-m2".to_string()));
 }
 
 #[gpui::test]
@@ -187,23 +115,10 @@ fn actions_ask_the_workspace_for_the_dialogs(cx: &mut TestAppContext) {
     );
 }
 
-#[gpui::test]
-fn a_section_with_no_machines_still_offers_to_link_one(cx: &mut TestAppContext) {
-    let (_panel, window) = open_panel(cx, Vec::new());
-    let capture = FrameCapture::observe(window);
-
-    let checked = Coverage::new(MACHINES_PANEL).assert_covered(&capture.frame(window));
-
-    assert_eq!(checked, ["machines-link".to_string()]);
-}
-
 #[test]
 fn every_text_the_panel_draws_exists_in_every_shipped_locale() {
     let keys = [
-        "machines.section.title",
         "machines.section.link",
-        "machines.section.empty",
-        "machines.row.menu",
         "machines.row.attempt",
         "machines.row.attempt_retry",
         "machines.state.not_enrolled",

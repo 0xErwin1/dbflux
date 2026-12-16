@@ -8,7 +8,7 @@ use dbflux_machine_link::{EnrollmentState, LinkState, MachineRecord, PinProblem}
 mod tests;
 
 /// The state a machine row reads in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RowState {
     NotEnrolled,
     Connecting {
@@ -52,8 +52,8 @@ pub(crate) enum RowTone {
 }
 
 /// What a row or its menu can do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MachineAction {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MachineAction {
     Enroll,
     Connect,
     Disconnect,
@@ -65,6 +65,24 @@ pub(crate) enum MachineAction {
 }
 
 impl MachineAction {
+    /// The i18n key of the action's text: a button's, or a menu entry's.
+    pub(crate) fn label_key(self, menu: bool) -> &'static str {
+        match (self, menu) {
+            (Self::Enroll, false) => "machines.action.enroll",
+            (Self::Connect, false) => "machines.action.connect",
+            (Self::Disconnect, false) => "machines.action.disconnect",
+            (Self::Details, false) => "machines.action.details",
+            (Self::CheckAgain, false) => "machines.action.check_again",
+            (Self::Unlink, false) => "machines.action.unlink",
+            (Self::Enroll, true) => "machines.menu.enroll",
+            (Self::Connect, true) => "machines.menu.connect",
+            (Self::Disconnect, true) => "machines.menu.disconnect",
+            (Self::Details, true) => "machines.menu.details",
+            (Self::CheckAgain, true) => "machines.menu.check_again",
+            (Self::Unlink, true) => "machines.menu.unlink",
+        }
+    }
+
     /// The element id suffix of the action's button or menu entry.
     pub(crate) fn id(self) -> &'static str {
         match self {
@@ -78,7 +96,7 @@ impl MachineAction {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MachineRow {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -130,6 +148,64 @@ impl MachineRow {
             | RowState::PinAltered { detail }
             | RowState::PinFileUnsafe { detail } => Some(detail.clone()),
             _ => None,
+        }
+    }
+
+    /// The text after the name: the server version once connected, the
+    /// state's own word otherwise.
+    pub(crate) fn badge_text(&self) -> String {
+        match &self.state {
+            RowState::Connected { server_version } => format!("v{server_version}"),
+            other => dbflux_i18n::t!(other.label_key()),
+        }
+    }
+
+    /// What the block under the row says: the link's own message and, for an
+    /// unreachable machine, the attempt and the countdown to the next one.
+    pub(crate) fn detail_text(&self) -> Option<String> {
+        match &self.state {
+            RowState::NotEnrolled => Some(dbflux_i18n::t!("machines.hint.not_enrolled")),
+            RowState::Disconnected => Some(dbflux_i18n::t!("machines.hint.disconnected")),
+            RowState::Connecting { attempt } => {
+                Some(dbflux_i18n::t!("machines.row.attempt", attempt = attempt))
+            }
+            RowState::Connected { .. } => None,
+            RowState::Unreachable {
+                detail,
+                attempt,
+                retry_in_seconds,
+            } => Some(format!(
+                "{detail}\n{}",
+                dbflux_i18n::t!(
+                    "machines.row.attempt_retry",
+                    attempt = attempt,
+                    seconds = retry_in_seconds
+                )
+            )),
+            _ => self.detail(),
+        }
+    }
+
+    /// Whether a block hangs under the row: it has something to say or a
+    /// button to offer.
+    pub(crate) fn has_block(&self) -> bool {
+        self.detail_text().is_some() || !self.inline_actions().is_empty()
+    }
+
+    /// What Enter does on the row.
+    pub(crate) fn primary_action(&self) -> Option<MachineAction> {
+        match &self.state {
+            RowState::NotEnrolled => Some(MachineAction::Enroll),
+            RowState::Disconnected | RowState::Unreachable { .. } => Some(MachineAction::Connect),
+            RowState::HostKeyChanged { .. } | RowState::PinAltered { .. } => {
+                Some(MachineAction::Details)
+            }
+            RowState::KeyringLocked { .. } | RowState::PinFileUnsafe { .. } => {
+                Some(MachineAction::CheckAgain)
+            }
+            RowState::Connecting { .. }
+            | RowState::Connected { .. }
+            | RowState::NoEd25519Key { .. } => None,
         }
     }
 
