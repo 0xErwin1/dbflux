@@ -63,10 +63,8 @@ craneLib.buildPackage (
     # lib/systemd/system and share/dbflux (docs/HEADLESS_SERVER.md §
     # Deployment). The units name the paths of the other packaging layouts
     # (`/usr/lib/dbflux`, `/usr/bin/sha256sum`, `/etc/dbflux`); here they point
-    # into the store instead. The store is root-owned and read-only, so the digest
-    # file the unit checks (C11) is a file in this output, written from the binary
-    # it describes. The agent forwarder is another package and runs under an SSH
-    # forced command, not under this unit, so it is not listed.
+    # into the store instead. The agent forwarder is another package and runs
+    # under an SSH forced command, not under this unit, so it is not listed.
     postInstall = ''
       unit_dir=$out/lib/systemd/system
       share_dir=$out/share/dbflux
@@ -78,11 +76,21 @@ craneLib.buildPackage (
       for example in daemon.toml.example authorized_keys.agent.example authorized_keys.operator.example; do
         install -m 0644 ${../packaging/headless}/$example "$share_dir/$example"
       done
-      sha256sum "$out/bin/dbflux-server" > "$share_dir/dbflux.sha256"
       substituteInPlace "$unit_dir/dbflux-server.service" \
         --replace-fail /usr/lib/dbflux/dbflux-server "$out/bin/dbflux-server" \
         --replace-fail /usr/bin/sha256sum ${pkgs.coreutils}/bin/sha256sum \
         --replace-fail /etc/dbflux/dbflux.sha256 "$share_dir/dbflux.sha256"
+    '';
+
+    # The digest the unit checks (C11) describes the binary as it is installed.
+    # crane removes the vendored-source references with `sed -i`, and the fixup
+    # phase strips the binary and shrinks its rpath, both after `postInstall`, so
+    # a digest taken there would fail `ExecStartPre` on every start. `postFixup`
+    # runs after every hook that rewrites `$out/bin/*`, and nothing below it
+    # touches the binary. The store is root-owned and read-only, so the digest
+    # file is a file in this output.
+    postFixup = ''
+      sha256sum "$out/bin/dbflux-server" > "$out/share/dbflux/dbflux.sha256"
     '';
 
     meta = with pkgs.lib; {

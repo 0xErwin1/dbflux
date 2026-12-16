@@ -7,8 +7,12 @@
 #
 # Seal the store passphrase to the TPM once, on the machine itself:
 #
-#   systemd-creds encrypt --with-key=tpm2 --name=dbflux-store.passphrase \
-#       - /etc/dbflux/dbflux-store.passphrase.cred
+#   systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 \
+#       --name=dbflux-store.passphrase - /etc/dbflux/dbflux-store.passphrase.cred
+#
+# --tpm2-pcrs=7 binds the credential to the Secure Boot state: without a PCR
+# policy the TPM unseals it on any boot state, so a replaced kernel or boot
+# chain could still read the passphrase.
 #
 # and declare it in /etc/dbflux/daemon.toml:  auto_unlock = "physical-tpm"
 # Without that declaration the daemon refuses to start when it sees the

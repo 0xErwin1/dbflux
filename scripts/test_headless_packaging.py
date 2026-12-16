@@ -5,13 +5,18 @@ The units, the daemon configuration example, the authorized_keys templates and
 the setup script each repeat a value the daemon's code also fixes: a socket
 group, a mode, a descriptor name. This test reads every copy and fails when
 they disagree, so a unit cannot drift from what the daemon adopts. Checks that
-need `systemd-analyze` or `shellcheck` skip when the tool is absent.
+need `systemd-analyze` or `shellcheck` skip when the tool is absent. The setup
+script tests that run as root use a user namespace (`unshare --user
+--map-root-user`); where the kernel refuses one they skip with the reason
+printed, and with DBFLUX_REQUIRE_USER_NAMESPACES set (CI does) they fail
+instead, so a runner that cannot run them never passes by skipping silently.
 """
 
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -26,6 +31,11 @@ ACTIVATION_SOURCE = ROOT / "crates" / "dbflux_ipc" / "src" / "daemon_socket" / "
 CONFIG_SOURCE = ROOT / "crates" / "dbflux_server" / "src" / "daemon" / "config.rs"
 STORE_SOURCE = ROOT / "crates" / "dbflux_server" / "src" / "store" / "mod.rs"
 AGENT_SOURCE = ROOT / "crates" / "dbflux_agent" / "src" / "lib.rs"
+DAEMON_SOURCE = ROOT / "crates" / "dbflux_server" / "src" / "daemon" / "mod.rs"
+NIX_SERVER = ROOT / "nix" / "server.nix"
+WORKFLOW = ROOT / ".github" / "workflows" / "headless-packaging.yml"
+DOCUMENTATION = ROOT / "docs" / "HEADLESS_SERVER.md"
+THIS_TEST = Path(__file__).resolve()
 
 AGENT_SOCKET = SYSTEMD / "dbflux-server-agent.socket"
 OPERATOR_SOCKET = SYSTEMD / "dbflux-server-operator.socket"
@@ -167,6 +177,30 @@ class ServiceUnitIsHardened(unittest.TestCase):
         for key, expected in required.items():
             self.assertEqual(self.service.get(key), expected, key)
 
+    def test_the_digest_check_is_never_allowed_to_fail_silently(self):
+        # A `-` prefix makes systemd ignore the exit status, so a tampered
+        # binary would start anyway (C11). The other prefixes change who runs it.
+        for command in self.service["ExecStartPre"]:
+            self.assertTrue(command.startswith("/"), command)
+
+    def test_the_stop_timeout_covers_the_daemons_worst_case_teardown(self):
+        # The teardown waits CLIENT_SHUTDOWN_TIMEOUT once per stage and the
+        # audit drain once; systemd must not kill the daemon inside that sum.
+        source = DAEMON_SOURCE.read_text()
+        client = int(re.search(r"const CLIENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs\((\d+)\)", source).group(1))
+        drain = int(re.search(r"const AUDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs\((\d+)\)", source).group(1))
+        teardown = source[source.index("async fn teardown("):]
+        teardown = teardown[: teardown.index("\n}\n")]
+        stages = len(re.findall(r"\(CLIENT_SHUTDOWN_TIMEOUT\)", teardown))
+        self.assertEqual(stages, 4, "the teardown gained or lost a bounded stage; update this test and the unit comment")
+        worst_case = stages * client + drain
+        timeout = self.service["TimeoutStopSec"]
+        self.assertEqual(len(timeout), 1)
+        seconds = int(re.fullmatch(r"(\d+)s?", timeout[0]).group(1))
+        self.assertGreaterEqual(seconds, worst_case + 5, f"TimeoutStopSec={timeout[0]} is inside the {worst_case} s teardown")
+        text = SERVICE.read_text()
+        self.assertIn(f"{worst_case} s", text, "the unit comment must name the sum of the teardown bounds")
+
     def test_the_binary_digest_is_checked_before_the_daemon_starts(self):
         pre = self.service["ExecStartPre"]
         self.assertEqual(len(pre), 1)
@@ -204,10 +238,132 @@ class ServiceUnitIsHardened(unittest.TestCase):
         self.assertNotIn("SetCredential", joined)
         self.assertNotRegex(joined, r"LoadCredential=")
 
+    def test_the_documented_seal_command_binds_the_credential_to_pcr_7(self):
+        # Without a PCR policy a TPM credential opens on any boot state, so a
+        # replaced kernel or boot chain could still unseal it (C9').
+        for path in (TPM_DROP_IN, DOCUMENTATION):
+            text = path.read_text()
+            commands = re.findall(r"systemd-creds encrypt[^\n]*(?:\\\n[^\n]*)*", text)
+            self.assertTrue(commands, path.name)
+            for command in commands:
+                self.assertIn("--with-key=tpm2", command, path.name)
+                self.assertIn("--tpm2-pcrs=7", command, path.name)
+
     def test_the_credential_name_is_the_one_the_daemon_reads(self):
         name = rust_constant(STORE_SOURCE, "CREDENTIAL_NAME").strip('"')
         directive = unit_values(TPM_DROP_IN, "Service")["LoadCredentialEncrypted"][0]
         self.assertEqual(directive.split(":", 1)[0], name)
+
+
+class NixPackageDigest(unittest.TestCase):
+    """C11: the digest the unit checks is of the binary as installed."""
+
+    def setUp(self):
+        self.text = NIX_SERVER.read_text()
+        self.lines = self.text.splitlines()
+
+    def digest_line(self):
+        found = [i for i, line in enumerate(self.lines) if re.search(r"^\s*sha256sum\s+\"\$out/bin/", line)]
+        self.assertEqual(len(found), 1, "exactly one line computes the digest")
+        return found[0]
+
+    def phase_start(self, name):
+        found = [i for i, line in enumerate(self.lines) if re.match(rf"^\s*{name}\s*=", line)]
+        return found[0] if found else None
+
+    def test_the_digest_is_computed_in_postfixup(self):
+        # crane removes vendored-source references and the fixup phase strips
+        # and shrinks rpaths after postInstall, so a digest taken there would
+        # describe a binary that no longer exists.
+        post_fixup = self.phase_start("postFixup")
+        self.assertIsNotNone(post_fixup, "no postFixup phase")
+        self.assertGreater(self.digest_line(), post_fixup)
+        post_install = self.phase_start("postInstall")
+        if post_install is not None:
+            self.assertLess(post_install, post_fixup, "postInstall must come before postFixup")
+
+    def test_nothing_after_the_digest_changes_the_binary(self):
+        after = "\n".join(self.lines[self.digest_line() + 1 :])
+        for command in ("patchelf", "strip", "wrapProgram", "remove-references-to", "sed ", "chmod", "install ", "mv ", "cp "):
+            self.assertNotIn(command, after, f"`{command}` after the digest could change $out/bin")
+        for hook in ("postFixup", "preFixup", "postInstallCheck", "preDistPhases", "distPhase"):
+            later = [i for i, line in enumerate(self.lines) if re.match(rf"^\s*{hook}\s*=", line) and i > self.digest_line()]
+            self.assertEqual(later, [], f"{hook} runs after the digest")
+
+
+class WorkflowCoversTheTest(unittest.TestCase):
+    """The workflow must run when anything the test reads changes."""
+
+    @staticmethod
+    def trigger_blocks():
+        """Map each trigger under `on:` to its (branches, paths) lists."""
+        lines = WORKFLOW.read_text().splitlines()
+        start = lines.index("on:")
+        blocks, current, key = {}, None, None
+        for line in lines[start + 1 :]:
+            if line and not line.startswith(" "):
+                break
+            trigger = re.match(r"^  ([a-z_]+):\s*$", line)
+            if trigger:
+                current = blocks.setdefault(trigger.group(1), {"branches": [], "paths": []})
+                key = None
+                continue
+            if current is None:
+                continue
+            inline = re.match(r"^    branches:\s*\[(.*)\]\s*$", line)
+            if inline:
+                current["branches"] = [b.strip() for b in inline.group(1).split(",")]
+                continue
+            heading = re.match(r"^    (branches|paths):\s*$", line)
+            if heading:
+                key = heading.group(1)
+                continue
+            item = re.match(r"^      - '?([^']+)'?\s*$", line)
+            if item and key:
+                current[key].append(item.group(1))
+        return blocks
+
+    @staticmethod
+    def matches(pattern, path):
+        regex = re.escape(pattern).replace(r"\*\*", "\0").replace(r"\*", "[^/]*").replace("\0", ".*")
+        return re.fullmatch(regex, path) is not None
+
+    def files_the_test_reads(self):
+        found = []
+        for name, value in globals().items():
+            if name in ("ROOT", "THIS_TEST") or not isinstance(value, Path):
+                continue
+            if ROOT in value.parents:
+                found.append(value)
+        return found
+
+    def test_every_file_the_test_reads_is_a_path_filter(self):
+        filters = self.trigger_blocks()["pull_request"]["paths"]
+        files = self.files_the_test_reads()
+        self.assertGreater(len(files), 10)
+        uncovered = []
+        for path in files:
+            relative = path.relative_to(ROOT).as_posix()
+            probe = relative + "/x" if path.is_dir() else relative
+            if not any(self.matches(pattern, probe) for pattern in filters):
+                uncovered.append(relative)
+        self.assertEqual(uncovered, [], "the workflow would not run when these change")
+
+    def test_the_test_and_the_workflow_trigger_themselves(self):
+        filters = self.trigger_blocks()["pull_request"]["paths"]
+        for path in (THIS_TEST, WORKFLOW):
+            relative = path.relative_to(ROOT).as_posix()
+            self.assertTrue(any(self.matches(p, relative) for p in filters), relative)
+
+    def test_a_merge_to_main_runs_the_checks_with_the_same_filters(self):
+        blocks = self.trigger_blocks()
+        self.assertIn("push", blocks)
+        self.assertIn("main", blocks["push"]["branches"])
+        self.assertEqual(blocks["push"]["paths"], blocks["pull_request"]["paths"])
+
+    def test_the_workflow_does_not_skip_the_user_namespace_tests(self):
+        text = WORKFLOW.read_text()
+        self.assertIn("DBFLUX_REQUIRE_USER_NAMESPACES", text)
 
 
 class EveryDirectiveNamesItsRow(unittest.TestCase):
@@ -258,15 +414,65 @@ class AuthorizedKeysTemplates(unittest.TestCase):
             self.assertTrue(line.startswith(options + ",from="), name)
 
 
+USER_NAMESPACE_PROBE = None
+
+
+def user_namespace_problem():
+    """Why `unshare --user --map-root-user` cannot run here, or None when it can."""
+    global USER_NAMESPACE_PROBE
+    if USER_NAMESPACE_PROBE is None:
+        unshare = shutil.which("unshare")
+        if unshare is None:
+            USER_NAMESPACE_PROBE = ("unshare is not installed", )
+        else:
+            probe = subprocess.run(
+                [unshare, "--user", "--map-root-user", "true"], capture_output=True, text=True
+            )
+            if probe.returncode == 0:
+                USER_NAMESPACE_PROBE = (None, )
+            else:
+                USER_NAMESPACE_PROBE = (f"`unshare --user --map-root-user` failed: {probe.stderr.strip()}", )
+    return USER_NAMESPACE_PROBE[0]
+
+
 class SetupScript(unittest.TestCase):
-    def run_script(self, *arguments, as_root=False):
+    ED25519_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAIExampleOne"
+    OTHER_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAIExampleTwo"
+    THIRD_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAIExampleTri"
+
+    def run_script(self, *arguments, as_root=False, environment=None):
         command = ["bash", str(SETUP_SCRIPT), *arguments]
         if as_root:
-            unshare = shutil.which("unshare")
-            if unshare is None:
-                self.skipTest("unshare is not available to simulate uid 0 without privileges")
-            command = [unshare, "--user", "--map-root-user", *command]
-        return subprocess.run(command, capture_output=True, text=True, timeout=60)
+            problem = user_namespace_problem()
+            if problem is not None:
+                message = (
+                    f"user namespaces are unavailable ({problem}); the setup-script tests that "
+                    "simulate root did NOT run"
+                )
+                if os.environ.get("DBFLUX_REQUIRE_USER_NAMESPACES"):
+                    self.fail(message)
+                print(f"\nWARNING: {message}", file=sys.stderr)
+                self.skipTest(message)
+            command = [shutil.which("unshare"), "--user", "--map-root-user", *command]
+        env = {**os.environ, **(environment or {})}
+        return subprocess.run(command, capture_output=True, text=True, timeout=60, env=env)
+
+    def fixtures(self, scratch):
+        server = Path(scratch, "dbflux-server")
+        agent = Path(scratch, "dbflux-agent")
+        server.write_bytes(b"server")
+        agent.write_bytes(b"agent")
+        digest = "0" * 64
+        return [
+            "--server-binary", str(server), "--server-sha256", digest,
+            "--agent-binary", str(agent), "--agent-sha256", digest,
+        ]
+
+    @staticmethod
+    def write_key(scratch, name, blob, comment="someone@example"):
+        path = Path(scratch, name)
+        path.write_text(f"ssh-ed25519 {blob} {comment}\n")
+        return str(path)
 
     def test_refuses_to_run_as_a_non_root_user(self):
         if os.geteuid() == 0:
@@ -284,67 +490,190 @@ class SetupScript(unittest.TestCase):
 
     def test_missing_binary_is_refused_before_anything_changes(self):
         result = self.run_script(as_root=True)
-        if result.returncode != 1 and "unshare" in result.stderr:
-            self.skipTest("user namespaces are not available")
         self.assertEqual(result.returncode, 1)
         self.assertIn("--server-binary is required", result.stderr)
 
     def test_a_key_without_a_source_restriction_is_refused(self):
         with tempfile.TemporaryDirectory() as scratch:
-            server = Path(scratch, "dbflux-server")
-            agent = Path(scratch, "dbflux-agent")
-            server.write_bytes(b"server")
-            agent.write_bytes(b"agent")
-            key = Path(scratch, "operator.pub")
-            key.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample operator@example\n")
-            digest = "0" * 64
-            result = self.run_script(
-                "--server-binary", str(server), "--server-sha256", digest,
-                "--agent-binary", str(agent), "--agent-sha256", digest,
-                "--operator-key", str(key),
-                as_root=True,
-            )
-        if "unshare" in result.stderr:
-            self.skipTest("user namespaces are not available")
+            key = self.write_key(scratch, "operator.pub", self.ED25519_BLOB)
+            result = self.run_script(*self.fixtures(scratch), "--operator-key", key, as_root=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("--operator-key needs --operator-from", result.stderr)
 
     def test_a_wrong_digest_is_refused_before_anything_is_installed(self):
         with tempfile.TemporaryDirectory() as scratch:
-            server = Path(scratch, "dbflux-server")
-            agent = Path(scratch, "dbflux-agent")
-            server.write_bytes(b"server")
-            agent.write_bytes(b"agent")
-            digest = "0" * 64
-            result = self.run_script(
-                "--server-binary", str(server), "--server-sha256", digest,
-                "--agent-binary", str(agent), "--agent-sha256", digest,
-                as_root=True,
-            )
-        if "unshare" in result.stderr:
-            self.skipTest("user namespaces are not available")
+            result = self.run_script(*self.fixtures(scratch), as_root=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("refusing to install it", result.stderr)
 
     def test_a_from_pattern_that_could_inject_an_option_is_refused(self):
         with tempfile.TemporaryDirectory() as scratch:
-            key = Path(scratch, "agent.pub")
-            key.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample agent@example\n")
-            server = Path(scratch, "dbflux-server")
-            agent = Path(scratch, "dbflux-agent")
-            server.write_bytes(b"s")
-            agent.write_bytes(b"a")
-            digest = "0" * 64
+            key = self.write_key(scratch, "agent.pub", self.ED25519_BLOB)
             result = self.run_script(
-                "--server-binary", str(server), "--server-sha256", digest,
-                "--agent-binary", str(agent), "--agent-sha256", digest,
-                "--agent", f"claude={key}", "--agent-from", '1.2.3.4",command="/bin/sh',
-                as_root=True,
+                *self.fixtures(scratch), "--agent", f"claude={key}",
+                "--agent-from", '1.2.3.4",command="/bin/sh', as_root=True,
             )
-        if "unshare" in result.stderr:
-            self.skipTest("user namespaces are not available")
         self.assertEqual(result.returncode, 1)
         self.assertIn("not a plain address pattern", result.stderr)
+
+    def test_a_from_pattern_that_matches_every_address_is_refused(self):
+        everything = ["*", "**", "*.*", "?*", "*.*.*.*", "0.0.0.0/0", "::/0", "::*", "203.0.113.7,*", "*,!10.0.0.1"]
+        with tempfile.TemporaryDirectory() as scratch:
+            key = self.write_key(scratch, "agent.pub", self.ED25519_BLOB)
+            operator = self.write_key(scratch, "operator.pub", self.OTHER_BLOB)
+            fixtures = self.fixtures(scratch)
+            for pattern in everything:
+                with self.subTest(option="--agent-from", pattern=pattern):
+                    result = self.run_script(*fixtures, "--agent", f"claude={key}", "--agent-from", pattern, as_root=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("not a plain address pattern", result.stderr)
+                with self.subTest(option="--operator-from", pattern=pattern):
+                    result = self.run_script(*fixtures, "--operator-key", operator, "--operator-from", pattern, as_root=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("not a plain address pattern", result.stderr)
+
+    def test_ordinary_address_patterns_are_still_accepted(self):
+        accepted = ["203.0.113.7", "198.51.100.0/24", "203.0.113.*", "2001:db8::/32", "10.0.0.1,10.0.0.2", "*.example.org"]
+        with tempfile.TemporaryDirectory() as scratch:
+            key = self.write_key(scratch, "agent.pub", self.ED25519_BLOB)
+            fixtures = self.fixtures(scratch)
+            for pattern in accepted:
+                with self.subTest(pattern=pattern):
+                    result = self.run_script(*fixtures, "--agent", f"claude={key}", "--agent-from", pattern, as_root=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("refusing to install it", result.stderr)
+
+    def test_one_key_cannot_be_both_operator_and_agent(self):
+        # An agent host holding the operator key could approve its own executions (C4).
+        with tempfile.TemporaryDirectory() as scratch:
+            operator = self.write_key(scratch, "operator.pub", self.ED25519_BLOB, "operator@laptop")
+            agent = self.write_key(scratch, "agent.pub", self.ED25519_BLOB, "a-different-comment")
+            result = self.run_script(
+                *self.fixtures(scratch),
+                "--operator-key", operator, "--operator-from", "203.0.113.7",
+                "--agent", f"claude={agent}", "--agent-from", "198.51.100.0/24",
+                as_root=True,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("same public key", result.stderr)
+        self.assertNotIn("refusing to install it", result.stderr, "refused before the digests are checked")
+
+    def test_two_agents_cannot_share_a_key(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            first = self.write_key(scratch, "one.pub", self.ED25519_BLOB)
+            second = self.write_key(scratch, "two.pub", self.ED25519_BLOB, "other")
+            result = self.run_script(
+                *self.fixtures(scratch),
+                "--agent", f"one={first}", "--agent", f"two={second}", "--agent-from", "198.51.100.0/24",
+                as_root=True,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("same public key", result.stderr)
+
+    def test_distinct_keys_pass_the_key_checks(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operator = self.write_key(scratch, "operator.pub", self.ED25519_BLOB)
+            agent = self.write_key(scratch, "agent.pub", self.OTHER_BLOB)
+            result = self.run_script(
+                *self.fixtures(scratch),
+                "--operator-key", operator, "--operator-from", "203.0.113.7",
+                "--agent", f"claude={agent}", "--agent-from", "198.51.100.0/24",
+                as_root=True, environment={"DBFLUX_SSH_HOME_ROOT": str(Path(scratch, "ssh"))},
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to install it", result.stderr)
+
+    def installed_key(self, ssh_root, user, blob):
+        keys = Path(ssh_root, user, ".ssh")
+        keys.mkdir(parents=True)
+        (keys / "authorized_keys").write_text(
+            'restrict,no-pty,from="198.51.100.0/24",command="/usr/lib/dbflux/dbflux-agent --socket /run/dbflux/operator.sock" '
+            f"ssh-ed25519 {blob} installed-comment\n"
+        )
+
+    def test_an_agent_key_equal_to_the_installed_operator_key_is_refused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ssh_root = Path(scratch, "ssh")
+            self.installed_key(ssh_root, "dbflux-operator", self.ED25519_BLOB)
+            agent = self.write_key(scratch, "agent.pub", self.ED25519_BLOB, "renamed")
+            result = self.run_script(
+                *self.fixtures(scratch), "--agent", f"claude={agent}", "--agent-from", "198.51.100.0/24",
+                as_root=True, environment={"DBFLUX_SSH_HOME_ROOT": str(ssh_root)},
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("same public key", result.stderr)
+        self.assertIn("dbflux-operator", result.stderr)
+
+    def test_an_operator_key_equal_to_an_installed_agent_key_is_refused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ssh_root = Path(scratch, "ssh")
+            self.installed_key(ssh_root, "dbflux-agent-claude", self.ED25519_BLOB)
+            operator = self.write_key(scratch, "operator.pub", self.ED25519_BLOB)
+            result = self.run_script(
+                *self.fixtures(scratch), "--operator-key", operator, "--operator-from", "203.0.113.7",
+                as_root=True, environment={"DBFLUX_SSH_HOME_ROOT": str(ssh_root)},
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("same public key", result.stderr)
+        self.assertIn("dbflux-agent-claude", result.stderr)
+
+    def test_rerunning_with_the_key_a_user_already_has_is_not_a_conflict(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ssh_root = Path(scratch, "ssh")
+            self.installed_key(ssh_root, "dbflux-agent-claude", self.ED25519_BLOB)
+            agent = self.write_key(scratch, "agent.pub", self.ED25519_BLOB)
+            result = self.run_script(
+                *self.fixtures(scratch), "--agent", f"claude={agent}", "--agent-from", "198.51.100.0/24",
+                as_root=True, environment={"DBFLUX_SSH_HOME_ROOT": str(ssh_root)},
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to install it", result.stderr)
+
+    def source_and_run(self, snippet, scratch, environment=None):
+        script = f'source "{SETUP_SCRIPT}"\n{snippet}\n'
+        env = {**os.environ, "DBFLUX_CONFIG_DIR": str(scratch), **(environment or {})}
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env=env)
+
+    def test_a_recreated_agent_user_replaces_its_stale_uid_entry(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            config = Path(scratch, "daemon.toml")
+            config.write_text(
+                'operator_uid = 900\n'
+                '\n[[agents]]\nuid = 1001\nclient_id = "claude"\n'
+                '\n[[agents]]\nuid = 1002\nclient_id = "other"\n'
+            )
+            result = self.source_and_run("register_agent_in_config claude 2001", scratch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = config.read_text()
+        self.assertEqual(text.count('client_id = "claude"'), 1)
+        self.assertIn('uid = 2001\nclient_id = "claude"', text)
+        self.assertNotIn("uid = 1001", text)
+        self.assertIn('uid = 1002\nclient_id = "other"', text)
+
+    def test_registering_an_agent_is_idempotent_and_appends_new_ones(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            config = Path(scratch, "daemon.toml")
+            config.write_text('operator_uid = 900\n')
+            for _ in range(2):
+                result = self.source_and_run("register_agent_in_config claude 2001\nregister_agent_in_config other 2002", scratch)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            text = config.read_text()
+        self.assertEqual(text.count("[[agents]]"), 2)
+        self.assertIn('uid = 2001\nclient_id = "claude"', text)
+        self.assertIn('uid = 2002\nclient_id = "other"', text)
+
+    def test_each_agent_is_registered_as_a_trusted_client_by_the_daemon_user(self):
+        # The daemon refuses an id no trusted-client row names (C2'), and only
+        # the daemon user may write dbflux.db, so the script runs the CLI as it.
+        with tempfile.TemporaryDirectory() as scratch:
+            log = Path(scratch, "calls")
+            snippet = f'runuser() {{ printf "%s\\n" "$*" >>"{log}"; }}\nregister_trusted_client claude'
+            result = self.source_and_run(snippet, scratch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call = log.read_text().strip()
+        self.assertIn("-u dbflux --", call)
+        self.assertIn("XDG_DATA_HOME=/var/lib", call)
+        self.assertIn("/usr/lib/dbflux/dbflux-server trust-client add claude", call)
 
     def test_shellcheck_is_clean(self):
         shellcheck = shutil.which("shellcheck")

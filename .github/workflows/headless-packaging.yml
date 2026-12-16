@@ -4,16 +4,39 @@ name: Headless packaging
 # `systemd-analyze verify`, the socket modes and groups against the constants
 # the daemon adopts them with (C10'), and the setup script against ShellCheck.
 # The test reads the daemon's Rust sources as text; it builds nothing.
+#
+# The filters list every file the test reads, and the test fails when one is
+# missing (WorkflowCoversTheTest). A merge to main runs the same checks, so a
+# change that reached main without a pull request filter match is still seen.
 on:
   pull_request:
     branches: [main, dev]
     paths:
       - 'packaging/systemd/**'
       - 'packaging/headless/**'
+      - 'nix/server.nix'
+      - 'docs/HEADLESS_SERVER.md'
       - 'scripts/setup-headless-server.sh'
       - 'scripts/test_headless_packaging.py'
       - 'crates/dbflux_ipc/src/daemon_socket/**'
       - 'crates/dbflux_server/src/daemon/config.rs'
+      - 'crates/dbflux_server/src/daemon/mod.rs'
+      - 'crates/dbflux_server/src/store/mod.rs'
+      - 'crates/dbflux_agent/src/lib.rs'
+      - '.github/workflows/headless-packaging.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/systemd/**'
+      - 'packaging/headless/**'
+      - 'nix/server.nix'
+      - 'docs/HEADLESS_SERVER.md'
+      - 'scripts/setup-headless-server.sh'
+      - 'scripts/test_headless_packaging.py'
+      - 'crates/dbflux_ipc/src/daemon_socket/**'
+      - 'crates/dbflux_server/src/daemon/config.rs'
+      - 'crates/dbflux_server/src/daemon/mod.rs'
+      - 'crates/dbflux_server/src/store/mod.rs'
       - 'crates/dbflux_agent/src/lib.rs'
       - '.github/workflows/headless-packaging.yml'
   workflow_dispatch:
@@ -38,5 +61,16 @@ jobs:
       - name: ShellCheck the setup script
         run: shellcheck -x scripts/setup-headless-server.sh
 
+      # The setup-script tests simulate root in a user namespace. Ubuntu 24.04
+      # runners restrict unprivileged user namespaces through AppArmor, so this
+      # lifts the restriction and proves a namespace works. Without it those
+      # tests would skip; DBFLUX_REQUIRE_USER_NAMESPACES makes a skip a failure.
+      - name: Allow user namespaces for the setup-script tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          unshare --user --map-root-user id -u
+
       - name: Check units, socket modes and the setup script
+        env:
+          DBFLUX_REQUIRE_USER_NAMESPACES: '1'
         run: python3 -m unittest discover -s scripts -p 'test_headless_packaging.py' -v

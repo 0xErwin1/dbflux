@@ -32,13 +32,18 @@ readonly OPERATOR_GROUP="dbflux-operator"
 readonly OPERATOR_USER="dbflux-operator"
 readonly AGENT_USER_PREFIX="dbflux-agent-"
 
+# DBFLUX_CONFIG_DIR and DBFLUX_SSH_HOME_ROOT exist so the tests can point those
+# two roots at a scratch directory; a real setup never sets them.
 readonly INSTALL_DIR="/usr/lib/dbflux"
-readonly CONFIG_DIR="/etc/dbflux"
+readonly CONFIG_DIR="${DBFLUX_CONFIG_DIR:-/etc/dbflux}"
 readonly CONFIG_FILE="${CONFIG_DIR}/daemon.toml"
 readonly DIGEST_FILE="${CONFIG_DIR}/dbflux.sha256"
-readonly STATE_DIR="/var/lib/dbflux"
+# The unit sets XDG_DATA_HOME=/var/lib, so the daemon's database is
+# /var/lib/dbflux/dbflux.db; the trust-client command must resolve the same one.
+readonly STATE_ROOT="/var/lib"
+readonly STATE_DIR="${STATE_ROOT}/dbflux"
 readonly STORE_FILE="${STATE_DIR}/store.db"
-readonly SSH_HOME_ROOT="/var/lib/dbflux-ssh"
+readonly SSH_HOME_ROOT="${DBFLUX_SSH_HOME_ROOT:-/var/lib/dbflux-ssh}"
 readonly UNIT_DIR="/etc/systemd/system"
 
 # The options every authorized key carries (C2', C4, S6). Keep identical to
@@ -61,6 +66,8 @@ agent_from=""
 skip_store_init=false
 enable_sockets=true
 agent_specs=()
+# Public-key blob -> the account it is for, across --operator-key and --agent.
+declare -A claimed_keys=()
 
 usage() {
     cat <<'USAGE'
@@ -135,7 +142,22 @@ is_hex_digest() {
 # quote, a space or a control character could end the option early and add
 # another, so only the characters a pattern needs are accepted.
 is_from_pattern() {
-    [[ "$1" =~ ^[A-Za-z0-9.:*?/!,_-]+$ ]]
+    [[ "$1" =~ ^[A-Za-z0-9.:*?/!,_-]+$ ]] || return 1
+    # A pattern that matches every address restricts nothing, so the key would
+    # work from anywhere: a bare wildcard, a wildcard-only dotted form such as
+    # "*.*", a zero-length CIDR prefix. A negated entry restricts nothing on
+    # its own either, so at least one entry must be a positive, specific one.
+    local entry positive=0
+    local -a entries
+    IFS=',' read -r -a entries <<<"$1"
+    for entry in "${entries[@]}"; do
+        [[ -n "$entry" ]] || return 1
+        [[ "$entry" == '!'* ]] && continue
+        [[ "$entry" =~ ^[*?.:]+$ ]] && return 1
+        [[ "$entry" == */0 ]] && return 1
+        positive=1
+    done
+    [[ "$positive" -eq 1 ]]
 }
 
 is_agent_name() {
@@ -149,6 +171,61 @@ is_plain_public_key() {
     [[ -f "$file" ]] || return 1
     [[ "$(grep -c . "$file")" -eq 1 ]] || return 1
     grep -Eq '^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp[0-9]+|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]+( [^"]*)?$' "$file"
+}
+
+# The base64 key material of a public key line, whatever options precede it and
+# whatever comment follows: two lines are the same key exactly when this is the
+# same, which a comparison of whole lines would miss.
+public_key_blob() {
+    local pattern='(^|[[:space:]])(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp[0-9]+|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa)[[:space:]]+([A-Za-z0-9+/=]+)'
+    [[ "$1" =~ $pattern ]] || return 1
+    printf '%s' "${BASH_REMATCH[3]}"
+}
+
+# The account other than "$2" whose installed key file already holds the key
+# "$1", if any.
+installed_key_owner() {
+    local blob="$1" skip="$2" file user line found
+    for file in "$SSH_HOME_ROOT"/*/.ssh/authorized_keys; do
+        [[ -f "$file" ]] || continue
+        user="$(basename "$(dirname "$(dirname "$file")")")"
+        [[ "$user" != "$skip" ]] || continue
+        while IFS= read -r line; do
+            found="$(public_key_blob "$line")" || continue
+            if [[ "$found" == "$blob" ]]; then
+                printf '%s' "$user"
+                return 0
+            fi
+        done <"$file"
+    done
+    return 1
+}
+
+# One public key may belong to one account only. An agent host that holds the
+# operator's key could log in as the operator and approve its own executions
+# (C4), and two agents with one key would share an identity (C2'). The check
+# covers the keys given in this run and the keys already installed for other
+# accounts, and compares the key material, never the comment or the options.
+claim_key() {
+    local user="$1" file="$2" blob owner
+    blob="$(public_key_blob "$(grep . "$file")")" || die "$file is not a public key this script can read"
+    if [[ -n "${claimed_keys[$blob]+set}" ]]; then
+        die "the same public key is given for ${claimed_keys[$blob]} and $user; every agent and the operator need distinct keys"
+    fi
+    claimed_keys[$blob]="$user"
+    if owner="$(installed_key_owner "$blob" "$user")"; then
+        die "the public key in $file is the same public key already installed for $owner; every agent and the operator need distinct keys"
+    fi
+}
+
+check_key_separation() {
+    local spec
+    if [[ -n "$operator_key_file" ]]; then
+        claim_key "$OPERATOR_USER" "$operator_key_file"
+    fi
+    for spec in ${agent_specs[@]+"${agent_specs[@]}"}; do
+        claim_key "${AGENT_USER_PREFIX}${spec%%=*}" "${spec#*=}"
+    done
 }
 
 validate_arguments() {
@@ -182,6 +259,8 @@ validate_arguments() {
         is_agent_name "$name" || die "agent name '$name' must be lowercase letters, digits and hyphens, starting with a letter"
         is_plain_public_key "$file" || die "$file is not a single plain public key line"
     done
+
+    check_key_separation
 }
 
 # Check a binary against the digest from the release before it goes anywhere.
@@ -237,6 +316,7 @@ ensure_users() {
     ensure_daemon_user
     install -d -m 0755 -o root -g root "$SSH_HOME_ROOT"
     ensure_ssh_user "$OPERATOR_USER" "$OPERATOR_GROUP"
+    install -d -m 0700 -o "$DAEMON_USER" -g "$DAEMON_USER" "$STATE_DIR"
 }
 
 install_binaries() {
@@ -289,15 +369,54 @@ CONFIG
     note "wrote $CONFIG_FILE"
 }
 
+# The uid the configuration holds for a client id, empty when it has none.
+configured_agent_uid() {
+    awk -v name="$1" '
+        /^\[\[agents\]\]$/ { held = ""; next }
+        /^uid = [0-9]+$/ { held = $3; next }
+        $0 == "client_id = \"" name "\"" { print held; exit }
+    ' "$CONFIG_FILE"
+}
+
 # The daemon refuses a configuration with no agent, so the entries are
-# appended as agents are created, never written as a placeholder.
+# appended as agents are created, never written as a placeholder. A user that
+# was deleted and created again has a new uid, and the old entry would map a
+# uid nobody holds: it is rewritten, because the daemon refuses two entries for
+# one client id.
 register_agent_in_config() {
-    local name="$1" uid="$2"
-    if grep -Eq "^client_id = \"${name}\"$" "$CONFIG_FILE"; then
+    local name="$1" uid="$2" current temporary
+    if grep -Fxq "client_id = \"${name}\"" "$CONFIG_FILE"; then
+        current="$(configured_agent_uid "$name")"
+        if [[ "$current" == "$uid" ]]; then
+            return 0
+        fi
+        temporary="$(mktemp "${CONFIG_DIR}/.daemon.toml.XXXXXX")"
+        awk -v name="$name" -v uid="$uid" '
+            function flush() { if (held != "") { print held; held = "" } }
+            /^uid = [0-9]+$/ { flush(); held = $0; next }
+            held != "" && $0 == "client_id = \"" name "\"" { print "uid = " uid; held = ""; print; next }
+            { flush(); print }
+            END { flush() }
+        ' "$CONFIG_FILE" >"$temporary"
+        chown --reference="$CONFIG_FILE" "$temporary"
+        chmod --reference="$CONFIG_FILE" "$temporary"
+        mv -f "$temporary" "$CONFIG_FILE"
+        note "replaced the stale uid ${current:-<none>} of agent $name with $uid in $CONFIG_FILE"
         return 0
     fi
     printf '\n[[agents]]\nuid = %s\nclient_id = "%s"\n' "$uid" "$name" >>"$CONFIG_FILE"
     note "registered agent $name (uid $uid) in $CONFIG_FILE"
+}
+
+# The daemon refuses an agent whose client id no trusted-client row names, and
+# only the daemon user may write dbflux.db, so the id is registered through
+# the daemon's own command, as that user, against the database the unit uses.
+# Adding an id that is already trusted changes nothing.
+register_trusted_client() {
+    local name="$1"
+    runuser -u "$DAEMON_USER" -- env "XDG_DATA_HOME=${STATE_ROOT}" "HOME=${STATE_DIR}" \
+        "${INSTALL_DIR}/dbflux-server" trust-client add "$name" --name "Agent ${name}" \
+        || die "could not register $name as a trusted client"
 }
 
 # Install one key file as the user's forced-command line. Root-owned, so the
@@ -330,13 +449,13 @@ register_agents() {
         user="${AGENT_USER_PREFIX}${name}"
         ensure_ssh_user "$user" "$AGENTS_GROUP"
         register_agent_in_config "$name" "$(id -u "$user")"
+        register_trusted_client "$name"
         install_authorized_key "$user" "$file" "$agent_from" "$AGENT_COMMAND"
     done
 }
 
 init_store() {
     [[ "$skip_store_init" == false ]] || return 0
-    install -d -m 0700 -o "$DAEMON_USER" -g "$DAEMON_USER" "$STATE_DIR"
     if [[ -e "$STORE_FILE" ]]; then
         note "$STORE_FILE exists; leaving it as it is"
         return 0
@@ -381,4 +500,8 @@ main() {
     note "done. Next: unlock the store from the desktop, then see docs/HEADLESS_SERVER.md § Deployment"
 }
 
-main "$@"
+# Sourcing the file defines the functions without running the setup, which is
+# how the tests reach them.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

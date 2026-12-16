@@ -39,6 +39,7 @@ dependency tree. `ldd` on the binary lists no `libX11`, `libwayland`,
 | `dbflux-server run <FILE>` | Runs a script file, one statement after another. |
 | `dbflux-server export` | Runs one statement and writes its result to a file. |
 | `dbflux-server mcp --client-id <ID>` | Runs the MCP server for an AI client. |
+| `dbflux-server trust-client add\|list\|remove` | Registers, lists or removes the trusted clients the daemon serves agents as. See [Trusted clients](#trusted-clients). |
 
 Each one takes exactly the options its `dbflux` counterpart takes: see
 [Command line](CLI.md) for `query`, `run` and `export`, and
@@ -385,17 +386,67 @@ user and its `[[agents]]` entry by hand.
 
 A key needs a source: `--operator-key` without `--operator-from` and `--agent`
 without `--agent-from` are refused, because a key with no `from=` works from
-anywhere. The script creates the operator and each agent as a system user with a
+anywhere. A pattern that matches every address is refused the same way, with
+"not a plain address pattern": a bare `*`, a wildcard-only form such as `*.*`,
+a zero-length prefix such as `0.0.0.0/0` or `::/0`, and a list with no positive
+entry. Give the address or network the key is used from.
+
+One public key belongs to one account. The script refuses the same key material
+(the key itself, not its comment or options) for `--operator-key` and any
+`--agent`, for two agents, and for a key that is already installed for another
+account, because an agent host that held the operator's key could log in as the
+operator and approve its own executions. The script creates the operator and each agent as a system user with a
 root-owned home, so the account cannot rewrite its own forced command, and an
 unlocked account with no usable password (`*`), because sshd rejects a locked one
 even for a key. The script asks for the store passphrase on a terminal. Without
 one (`--skip-store-init`, or no terminal), it prints the exact command to run.
 
 Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
-`daemon.toml`; the daemon refuses a configuration with no agent. The same id must
-also be a trusted client in the daemon's governance settings. Once the sockets
-are enabled the first connection starts the daemon, which starts with the store
+`daemon.toml`; the daemon refuses a configuration with no agent. When the user was
+deleted and created again, the entry keeps its client id and takes the new uid.
+The same id must also be a trusted client in the daemon's governance settings, or
+governance denies every call of the agent: the script registers it with
+`dbflux-server trust-client add` as the `dbflux` user (see [Trusted
+clients](#trusted-clients)). Once the sockets are enabled the first connection starts the daemon, which starts with the store
 locked: unlock it from the desktop (see [Unlocking the store](#unlocking-the-store)).
+
+### Trusted clients
+
+The daemon derives an agent's client id from its uid, and governance then admits
+only a client id that is a trusted client in `dbflux.db`. The desktop adds one in
+Settings → MCP → Clients; a host with no desktop uses `trust-client`, which writes
+the same row and records it in the audit log as a `config_create`,
+`config_update` or `config_delete` event on object type `trusted_client`.
+
+```bash
+runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
+    dbflux-server trust-client add claude --name "Claude agent"
+runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
+    dbflux-server trust-client list
+runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
+    dbflux-server trust-client remove claude
+```
+
+`add` takes the client id, which is the `client_id` of the agent's `[[agents]]`
+entry, and `--name` (default: the id). It is safe to run again: an id that is
+already registered with that name changes nothing and writes no audit row, and a
+different `--name` renames it. `list` prints `client-id<TAB>active|inactive<TAB>name`
+per line. `remove` exits 2 when the id is not registered. A client id with
+whitespace or control characters is refused before anything is written.
+
+Registering the id only makes it a trusted client. What it may do on a connection
+is that connection's governance binding, as on the desktop.
+
+Run it as the `dbflux` user with `XDG_DATA_HOME=/var/lib`, the value the unit
+sets, so it opens the daemon's own database; it prints that path. It refuses to run
+as root, which would leave a root-owned `dbflux.db` the daemon could not open.
+
+It can run while the daemon is up: SQLite in WAL mode lets the two processes
+share the file, and a write waits up to five seconds for the other's. What the
+daemon does not do is notice the change. It reads its trusted clients when it
+starts, so a client added or removed while it runs takes effect at its next start:
+`systemctl restart dbflux-server.service`, then unlock the store again. A change
+whose audit row cannot be written is undone and reported as an error.
 
 ### The units
 
@@ -406,7 +457,12 @@ the descriptor names `agent` and `operator` the daemon tells them apart by.
 `dbflux-server.service` runs the daemon as `dbflux` with:
 
 - `ExecStartPre=` checking `/etc/dbflux/dbflux.sha256`: the unit does not start
-  when a binary no longer hashes to the value in the root-owned file;
+  when a binary no longer hashes to the value in the root-owned file. The command
+  has no `-` prefix, so its failure stops the unit;
+- `TimeoutStopSec=90s`: the daemon's teardown is bounded stage by stage (four
+  stages of up to 10 s and an audit drain of up to 15 s, 55 s in all, plus a
+  refusal-row write of up to 6 s), and systemd must not kill it halfway through
+  writing its audit trail;
 - `LimitCORE=0`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`,
   `ProtectSystem=strict` with `StateDirectory=` as the only writable place,
   `PrivateTmp=`, `ProtectHome=`, `PrivateDevices=`, `MemoryDenyWriteExecute=yes`,
@@ -423,7 +479,9 @@ enforces. `systemd-analyze security --offline=true` rates the unit 1.4 (OK).
 On NixOS and with the Nix package, `nix build .#dbflux-server` also installs the
 units under `lib/systemd/system` and the examples under `share/dbflux`. The units
 there point into the store, and the digest file is generated from the binary in
-the same output, so the check holds for the store's immutable, root-owned copy.
+the same output, after the build's own fixup (reference removal, stripping, rpath
+shrinking), so the check holds for the store's immutable, root-owned copy.
+`sha256sum --check --strict result/share/dbflux/dbflux.sha256` verifies it.
 The agent forwarder is the separate `dbflux-agent` package.
 
 ### Unlock with a physical TPM (optional)
@@ -433,13 +491,16 @@ unlocked from the desktop. On a machine whose TPM you control physically, seal t
 passphrase and install the drop-in:
 
 ```bash
-systemd-creds encrypt --with-key=tpm2 --name=dbflux-store.passphrase \
-    - /etc/dbflux/dbflux-store.passphrase.cred
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 \
+    --name=dbflux-store.passphrase - /etc/dbflux/dbflux-store.passphrase.cred
 install -D -m 0644 packaging/systemd/physical-tpm.conf.example \
     /etc/systemd/system/dbflux-server.service.d/physical-tpm.conf
 ```
 
-then add `auto_unlock = "physical-tpm"` to `daemon.toml` and restart the unit. The
+`--tpm2-pcrs=7` binds the credential to the Secure Boot state: without a PCR
+policy the TPM unseals it on any boot state, so a replaced kernel or boot chain
+could still read the passphrase. Then add `auto_unlock = "physical-tpm"` to
+`daemon.toml` and restart the unit. The
 drop-in uses `LoadCredentialEncrypted=` only; the default unit carries no
 credential, and a credential without the declaration stops the daemon.
 
@@ -450,7 +511,10 @@ and no forwarding, is limited to a source with `from=`, and runs one forced comm
 by absolute path. An agent's key runs `dbflux-agent`, which carries no client id:
 the daemon derives it from the agent user's uid.
 
-The operator's key runs the same forwarder against the operator socket:
+The operator's key runs the same forwarder against the operator socket, which is
+what `--socket` is for. The unlock passphrase passes through that process, so the
+forwarder marks itself non-dumpable (`PR_SET_DUMPABLE=0`) and sets the core-file
+limit to zero before it connects, and exits 1 if the kernel refuses either:
 
 ```text
 restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="203.0.113.7",command="/usr/lib/dbflux/dbflux-agent --socket /run/dbflux/operator.sock" ssh-ed25519 AAAA...

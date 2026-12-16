@@ -49,9 +49,13 @@ ExecStart=/usr/lib/dbflux/dbflux-server daemon --config /etc/dbflux/daemon.toml
 Restart=on-failure
 RestartSec=2s
 
-# C11: the daemon drains its audit queue within a bounded teardown on SIGTERM;
-# the timeout leaves room for that drain before systemd kills it.
-TimeoutStopSec=30s
+# C11: on SIGTERM the daemon tears down in bounded stages
+# (crates/dbflux_server/src/daemon/mod.rs): four stages of up to 10 s each
+# (operator statements, operator sessions, agent connections, agent clients)
+# and an audit drain of up to 15 s, 55 s in all, plus the operator's refusal
+# rows (one audit write of up to 6 s). 90 s covers that sum with margin, so
+# systemd never kills the daemon halfway through writing its audit trail.
+TimeoutStopSec=90s
 
 # C11: no core file, so a crash cannot write the unlocked store key or a
 # secret out of memory. The daemon also sets PR_SET_DUMPABLE=0 itself.
