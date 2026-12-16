@@ -159,7 +159,12 @@ impl OperatorServer {
 
     /// Serves one operator connection until its peer leaves, it stays idle
     /// past the deadline, or it breaks the protocol.
-    async fn serve_connection(self: Arc<Self>, stream: UnixStream, uid: u32, connection_id: u64) {
+    pub(super) async fn serve_connection(
+        self: Arc<Self>,
+        stream: UnixStream,
+        uid: u32,
+        connection_id: u64,
+    ) {
         let (read_half, write_half) = tokio::io::split(stream);
         let deadline = IdleDeadline::new(self.limits.idle_timeout());
         let mut reader = FrameReader::new(IdleTimeout::shared(read_half, deadline.clone()));

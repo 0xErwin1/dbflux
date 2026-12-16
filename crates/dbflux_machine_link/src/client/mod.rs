@@ -64,6 +64,12 @@ pub enum ClientError {
     RequestTimeout {
         after: Duration,
     },
+    /// The server did not advertise the capability the operation needs, so the
+    /// operation was not sent: a server that does not know it would answer by
+    /// closing the connection.
+    CapabilityUnavailable {
+        capability: OperatorCapability,
+    },
     /// The connection is closed, and why.
     Closed(String),
 }
@@ -88,6 +94,11 @@ impl fmt::Display for ClientError {
                 formatter,
                 "the server did not answer within {} seconds",
                 after.as_secs()
+            ),
+            Self::CapabilityUnavailable { capability } => write!(
+                formatter,
+                "the server does not advertise the {capability:?} capability; update the server \
+                 to use this feature"
             ),
             Self::Closed(reason) => {
                 write!(formatter, "the operator connection is closed: {reason}")
@@ -149,6 +160,8 @@ struct Shared {
     closed: watch::Sender<Option<String>>,
     nonce: String,
     request_timeout: Duration,
+    /// What the server advertised in its hello reply.
+    capabilities: Vec<OperatorCapability>,
 }
 
 impl Shared {
@@ -281,6 +294,7 @@ impl OperatorClient {
             closed,
             nonce,
             request_timeout: config.request_timeout,
+            capabilities: hello.capabilities.clone(),
         });
         let reader_task = tokio::spawn(read_replies(frames, shared.clone()));
         Ok((
@@ -292,11 +306,29 @@ impl OperatorClient {
         ))
     }
 
+    /// What the server advertised in its hello reply.
+    pub fn capabilities(&self) -> &[OperatorCapability] {
+        &self.shared.capabilities
+    }
+
+    /// Whether the server advertised `capability`.
+    pub fn supports(&self, capability: OperatorCapability) -> bool {
+        self.shared.capabilities.contains(&capability)
+    }
+
     /// Sends one request and waits for its reply. An error reply from the
     /// server is a reply like any other: the caller reads its code.
+    ///
+    /// An operation that needs a capability the server did not advertise is
+    /// refused here, before anything is written.
     pub async fn request(&self, op: OperatorOp) -> Result<OperatorReply, ClientError> {
         if let Some(reason) = self.shared.closed_reason() {
             return Err(ClientError::Closed(reason));
+        }
+        if let Some(capability) = op.required_capability()
+            && !self.supports(capability)
+        {
+            return Err(ClientError::CapabilityUnavailable { capability });
         }
 
         let (sender, receiver) = oneshot::channel();

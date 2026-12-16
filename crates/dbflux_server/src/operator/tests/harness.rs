@@ -1,0 +1,477 @@
+//! An in-process operator server behind a socket pair, speaking the real wire
+//! protocol: JSON lines in, JSON lines out.
+//!
+//! The daemon's own connection task serves the other end, so what a test
+//! observes is what the desktop's bridge would: the handshake, the replay
+//! rules, the rate limit, the rules a statement meets and the audit rows it
+//! leaves. The database is a fake driver registered under the PostgreSQL id,
+//! which keeps the egress gate and the read-only enforcement the real driver
+//! declares while every statement and schema call lands in a closure the test
+//! owns.
+
+#![cfg(feature = "postgres")]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dbflux_core::{
+    ColumnInfo, Connection, ConnectionProfile, DatabaseInfo, DbConfig, DbDriver, DbError, DbKind,
+    DbSchemaInfo, DriverFormDef, DriverKey, DriverMetadata, EnvironmentRule, FormValues,
+    QueryHandle, QueryRequest, QueryResult, SchemaLoadingStrategy, SchemaSnapshot, TableInfo,
+};
+use dbflux_mcp::McpRuntime;
+use dbflux_mcp_server::connection_cache::ConnectionCache;
+use dbflux_mcp_server::daemon::DaemonLimits;
+use dbflux_mcp_server::state::{DetachedProcessRegistry, ServerState};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::RwLock;
+
+use crate::operator::{OperatorServer, fresh_connection_id};
+use crate::store::SecretStoreHandle;
+
+/// What the fake database does for a statement.
+pub(super) type Executor = dyn Fn(&QueryRequest) -> Result<QueryResult, Box<DbError>> + Send + Sync;
+
+/// The fake database behind every session: its catalog, its statement
+/// handler, and a record of what reached it.
+pub(super) struct FakeDatabase {
+    pub(super) databases: Vec<DatabaseInfo>,
+    pub(super) schemas: HashMap<String, DbSchemaInfo>,
+    pub(super) tables: Vec<(String, Option<String>, TableInfo)>,
+    pub(super) executor: Box<Executor>,
+    /// Statements that reached the driver, as `(sql, limit)`.
+    pub(super) executed: Mutex<Vec<(String, Option<u32>)>>,
+    /// How many catalog calls reached the driver.
+    pub(super) catalog_calls: AtomicUsize,
+    /// Set to make every catalog call answer `NotSupported`.
+    pub(super) catalog_unsupported: bool,
+}
+
+impl FakeDatabase {
+    pub(super) fn new() -> Self {
+        Self {
+            databases: Vec::new(),
+            schemas: HashMap::new(),
+            tables: Vec::new(),
+            executor: Box::new(|_| Ok(QueryResult::empty())),
+            executed: Mutex::new(Vec::new()),
+            catalog_calls: AtomicUsize::new(0),
+            catalog_unsupported: false,
+        }
+    }
+
+    pub(super) fn catalog_calls(&self) -> usize {
+        self.catalog_calls.load(Ordering::SeqCst)
+    }
+}
+
+pub(super) fn table(name: &str, schema: Option<&str>) -> TableInfo {
+    TableInfo {
+        name: name.to_string(),
+        schema: schema.map(str::to_string),
+        columns: None,
+        pseudo_columns: Box::default(),
+        indexes: None,
+        foreign_keys: None,
+        constraints: None,
+        sample_fields: None,
+        presentation: Default::default(),
+        child_items: None,
+        storage_hints: None,
+    }
+}
+
+pub(super) fn column(name: &str, type_name: &str, is_primary_key: bool) -> ColumnInfo {
+    ColumnInfo {
+        name: name.to_string(),
+        type_name: type_name.to_string(),
+        nullable: !is_primary_key,
+        is_primary_key,
+        default_value: None,
+        enum_values: None,
+    }
+}
+
+struct FakeDriver {
+    real: dbflux_driver_postgres::PostgresDriver,
+    database: Arc<FakeDatabase>,
+}
+
+impl DbDriver for FakeDriver {
+    fn kind(&self) -> DbKind {
+        self.real.kind()
+    }
+
+    fn metadata(&self) -> &DriverMetadata {
+        self.real.metadata()
+    }
+
+    fn form_definition(&self) -> &DriverFormDef {
+        self.real.form_definition()
+    }
+
+    fn driver_key(&self) -> DriverKey {
+        self.real.driver_key()
+    }
+
+    fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
+        self.real.build_config(values)
+    }
+
+    fn extract_values(&self, config: &DbConfig) -> FormValues {
+        self.real.extract_values(config)
+    }
+
+    fn connect_with_secrets(
+        &self,
+        _profile: &ConnectionProfile,
+        _password: Option<&secrecy::SecretString>,
+        _ssh_secret: Option<&secrecy::SecretString>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(FakeConnection {
+            database: Arc::clone(&self.database),
+        }))
+    }
+
+    fn test_connection(&self, _profile: &ConnectionProfile) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+struct FakeConnection {
+    database: Arc<FakeDatabase>,
+}
+
+impl FakeConnection {
+    /// Counts the call and reports why it must fail, if it must.
+    fn catalog_refusal(&self) -> Option<DbError> {
+        self.database.catalog_calls.fetch_add(1, Ordering::SeqCst);
+        self.database
+            .catalog_unsupported
+            .then(|| DbError::NotSupported("the fake has no catalog".to_string()))
+    }
+}
+
+impl Connection for FakeConnection {
+    fn metadata(&self) -> &DriverMetadata {
+        &dbflux_driver_postgres::METADATA
+    }
+
+    fn ping(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn execute(&self, request: &QueryRequest) -> Result<QueryResult, DbError> {
+        if let Ok(mut executed) = self.database.executed.lock() {
+            executed.push((request.sql.clone(), request.limit));
+        }
+        (self.database.executor)(request).map_err(|error| *error)
+    }
+
+    fn cancel(&self, _handle: &QueryHandle) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+        Ok(SchemaSnapshot::default())
+    }
+
+    fn list_databases(&self) -> Result<Vec<DatabaseInfo>, DbError> {
+        if let Some(refusal) = self.catalog_refusal() {
+            return Err(refusal);
+        }
+        Ok(self.database.databases.clone())
+    }
+
+    fn schema_for_database(&self, database: &str) -> Result<DbSchemaInfo, DbError> {
+        if let Some(refusal) = self.catalog_refusal() {
+            return Err(refusal);
+        }
+        self.database
+            .schemas
+            .get(database)
+            .cloned()
+            .ok_or_else(|| DbError::object_not_found(format!("no database {database}")))
+    }
+
+    fn table_details(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<TableInfo, DbError> {
+        if let Some(refusal) = self.catalog_refusal() {
+            return Err(refusal);
+        }
+        self.database
+            .tables
+            .iter()
+            .find(|(db, table_schema, info)| {
+                db == database && table_schema.as_deref() == schema && info.name == table
+            })
+            .map(|(_, _, info)| info.clone())
+            .ok_or_else(|| DbError::object_not_found(format!("no table {table}")))
+    }
+
+    fn kind(&self) -> DbKind {
+        DbKind::Postgres
+    }
+
+    fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+        SchemaLoadingStrategy::LazyPerDatabase
+    }
+
+    fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
+        &dbflux_core::DefaultSqlDialect
+    }
+}
+
+/// The settings of the one profile a test serves.
+#[derive(Default)]
+pub(super) struct ProfileSetup {
+    pub(super) name: Option<&'static str>,
+    pub(super) read_only: bool,
+    pub(super) environment_rule: Option<EnvironmentRule>,
+}
+
+/// An operator server with one profile and the fake database behind it.
+pub(super) struct Harness {
+    pub(super) server: Arc<OperatorServer>,
+    pub(super) database: Arc<FakeDatabase>,
+    pub(super) profile_id: String,
+    _scratch: tempfile::TempDir,
+}
+
+impl Harness {
+    pub(super) async fn start(database: FakeDatabase) -> Self {
+        Self::start_with(database, ProfileSetup::default()).await
+    }
+
+    pub(super) async fn start_with(database: FakeDatabase, setup: ProfileSetup) -> Self {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let database = Arc::new(database);
+
+        let mut profile = ConnectionProfile::new(
+            setup.name.unwrap_or("prod-orders"),
+            DbConfig::Postgres {
+                use_uri: false,
+                uri: None,
+                host: "db.internal".to_string(),
+                port: 5432,
+                user: "app".to_string(),
+                database: "orders".to_string(),
+                ssl_mode: None,
+                ssl_root_cert_path: None,
+                ssl_client_cert_path: None,
+                ssl_client_key_path: None,
+                ssh_tunnel: None,
+                ssh_tunnel_profile_id: None,
+            },
+        );
+        profile.read_only_flag = setup.read_only;
+        profile.environment_rule_override = setup.environment_rule;
+        let profile_id = profile.id.to_string();
+
+        let audit_service =
+            dbflux_audit::AuditService::new_sqlite(scratch.path().join("audit.sqlite"))
+                .expect("audit service");
+        let runtime = McpRuntime::new(
+            audit_service,
+            Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        );
+
+        let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
+        drivers.insert(
+            profile.driver_id(),
+            Arc::new(FakeDriver {
+                real: dbflux_driver_postgres::PostgresDriver::new(),
+                database: Arc::clone(&database),
+            }),
+        );
+
+        let state = ServerState {
+            client_id: "operator-test".to_string(),
+            runtime: Arc::new(RwLock::new(runtime)),
+            profile_manager: Arc::new(RwLock::new(
+                dbflux_core::ProfileManager::with_profiles_and_errors(
+                    vec![profile],
+                    HashMap::new(),
+                ),
+            )),
+            auth_profile_manager: Arc::new(RwLock::new(dbflux_core::AuthProfileManager::default())),
+            driver_registry: Arc::new(drivers),
+            auth_provider_registry: Arc::new(HashMap::new()),
+            secret_provider_registry: Arc::new(HashMap::new()),
+            driver_settings: Arc::new(HashMap::new()),
+            connection_cache: Arc::new(RwLock::new(ConnectionCache::new())),
+            connection_setup_lock: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            detached_processes: Arc::new(DetachedProcessRegistry::new()),
+            secret_manager: Arc::new(dbflux_core::SecretManager::new(Box::new(
+                dbflux_core::NoopSecretStore,
+            ))),
+            mcp_enabled_by_default: true,
+            profile_store_path: None,
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hooks_enabled: false,
+        };
+
+        let server = Arc::new(OperatorServer::new(
+            state,
+            SecretStoreHandle::open(scratch.path().join("store.bin")),
+            DaemonLimits::new(8, Duration::from_secs(120)),
+        ));
+        Self {
+            server,
+            database,
+            profile_id,
+            _scratch: scratch,
+        }
+    }
+
+    /// A new connection to the server, handshaken with `capabilities`.
+    pub(super) async fn peer(&self, capabilities: &[&str]) -> Peer {
+        Peer::connect(&self.server, capabilities).await
+    }
+
+    /// A peer that declares every capability this build knows.
+    pub(super) async fn full_peer(&self) -> Peer {
+        self.peer(&[
+            "sessions",
+            "copy_profile",
+            "approvals",
+            "audit",
+            "unlock",
+            "schema_granular",
+        ])
+        .await
+    }
+
+    /// The audit rows the daemon has written, newest first.
+    pub(super) async fn audit_rows(&self) -> Vec<dbflux_audit::AuditEventDto> {
+        let runtime = self.server.state.runtime.read().await;
+        runtime
+            .audit_service()
+            .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+            .expect("query the audit rows")
+    }
+}
+
+/// One protocol connection: the client end of the socket pair.
+pub(super) struct Peer {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: u64,
+    next_sequence: u64,
+    nonce: String,
+    pub(super) hello: Value,
+}
+
+impl Peer {
+    async fn connect(server: &Arc<OperatorServer>, capabilities: &[&str]) -> Self {
+        let (client, daemon) = UnixStream::pair().expect("socket pair");
+        let serving = Arc::clone(server);
+        tokio::spawn(async move {
+            serving
+                .serve_connection(daemon, 4242, fresh_connection_id())
+                .await;
+        });
+        let (read, write) = client.into_split();
+        let mut peer = Self {
+            reader: BufReader::new(read),
+            writer: write,
+            next_id: 1,
+            next_sequence: 1,
+            nonce: String::new(),
+            hello: Value::Null,
+        };
+        let hello = json!({
+            "id": 1,
+            "op": "hello",
+            "protocol_version": 2,
+            "client_name": "operator-test",
+            "capabilities": capabilities,
+        });
+        peer.write_line(&hello).await;
+        peer.next_id = 2;
+        let answer = peer.read_line().await.expect("the hello is answered");
+        assert_eq!(answer["type"], "hello", "{answer}");
+        peer.nonce = answer["session_nonce"]
+            .as_str()
+            .expect("a session nonce")
+            .to_string();
+        peer.hello = answer;
+        peer
+    }
+
+    async fn write_line(&mut self, value: &Value) {
+        let mut line = serde_json::to_vec(value).expect("serialize a frame");
+        line.push(b'\n');
+        self.writer.write_all(&line).await.expect("write a frame");
+        self.writer.flush().await.expect("flush a frame");
+    }
+
+    /// The next frame, or `None` once the daemon closed the connection.
+    pub(super) async fn read_line(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(20), self.reader.read_line(&mut line))
+            .await
+            .expect("the daemon answers within 20 seconds")
+            .expect("read a frame");
+        if read == 0 {
+            return None;
+        }
+        Some(serde_json::from_str(&line).expect("the daemon sends valid JSON"))
+    }
+
+    /// Sends one operation without waiting for its answer; returns its id.
+    pub(super) async fn send(&mut self, mut op: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        op["id"] = json!(id);
+        op["sequence"] = json!(sequence);
+        op["session_nonce"] = json!(self.nonce);
+        self.write_line(&op).await;
+        id
+    }
+
+    /// Reads frames until the answer to `id` arrives.
+    pub(super) async fn answer(&mut self, id: u64) -> Value {
+        loop {
+            let frame = self
+                .read_line()
+                .await
+                .expect("the connection stays open until the answer");
+            if frame["id"] == json!(id) {
+                return frame;
+            }
+        }
+    }
+
+    /// One request and its answer.
+    pub(super) async fn call(&mut self, op: Value) -> Value {
+        let id = self.send(op).await;
+        self.answer(id).await
+    }
+
+    pub(super) async fn open_session(&mut self, profile_id: &str) -> String {
+        let answer = self
+            .call(json!({"op": "open_session", "profile_id": profile_id}))
+            .await;
+        assert_eq!(answer["type"], "session_opened", "{answer}");
+        answer["session_id"]
+            .as_str()
+            .expect("a session id")
+            .to_string()
+    }
+}

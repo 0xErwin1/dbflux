@@ -218,6 +218,9 @@ impl OperatorServer {
             OperatorOp::ListProfiles
             | OperatorOp::OpenSession { .. }
             | OperatorOp::BrowseSchema { .. }
+            | OperatorOp::ListDatabases { .. }
+            | OperatorOp::SchemaForDatabase { .. }
+            | OperatorOp::TableDetails { .. }
             | OperatorOp::CancelStatement { .. }
             | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
             op => self.handle_governance_op(identity.uid, op).await,
@@ -245,6 +248,30 @@ impl OperatorServer {
             OperatorOp::BrowseSchema { session_id } => {
                 let schema = self.browse_schema(connection_id, &session_id).await?;
                 Ok(OperatorReply::Schema { schema })
+            }
+            OperatorOp::ListDatabases { session_id } => {
+                let databases = self.list_databases(connection_id, &session_id).await?;
+                Ok(OperatorReply::Databases { databases })
+            }
+            OperatorOp::SchemaForDatabase {
+                session_id,
+                database,
+            } => {
+                let schema = self
+                    .schema_for_database(connection_id, &session_id, database)
+                    .await?;
+                Ok(OperatorReply::DatabaseSchema { schema })
+            }
+            OperatorOp::TableDetails {
+                session_id,
+                database,
+                schema,
+                table,
+            } => {
+                let table = self
+                    .table_details(connection_id, &session_id, database, schema, table)
+                    .await?;
+                Ok(OperatorReply::TableDetails { table })
             }
             OperatorOp::CancelStatement { session_id } => {
                 let outcome = self.cancel_statement(connection_id, &session_id).await?;

@@ -41,6 +41,7 @@ mod listing;
 mod policy;
 mod profile_copy;
 mod refusals;
+mod schema;
 mod server;
 mod sessions;
 mod shutdown;

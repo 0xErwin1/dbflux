@@ -229,6 +229,44 @@ so the tunnel and database session are used before the refusal; nothing runs. A 
 A read runs where the database itself refuses writes. A driver that cannot enforce
 that is refused for reads with `read_only_unenforceable`, naming the driver.
 
+### Operator protocol capabilities
+
+The operator protocol is version 2 and stays so: new features are added as new
+operations and optional fields, never by changing a shape a version-2 peer already
+sends. The daemon's `hello` reply lists what it can do in `capabilities`, and a
+client uses a feature only when the daemon advertised it. The desktop client
+(`OperatorClient::request`) enforces that: an operation that needs a capability the
+daemon did not advertise fails locally with `CapabilityUnavailable` and nothing is
+written, because a daemon that does not know an operation answers by closing the
+connection.
+
+| Capability | Adds |
+|---|---|
+| `sessions`, `copy_profile`, `approvals`, `audit`, `unlock` | The operations of the first version-2 daemons. |
+| `schema_granular` | `list_databases`, `schema_for_database` and `table_details`. |
+
+### Granular schema calls
+
+`browse_schema` returns the whole server's snapshot in one frame, which a server
+with many databases or tables cannot always fit. With `schema_granular` a client
+asks for one node at a time, as a sidebar expands it. All three run on the
+session's connection, which opens on first use like any other call of the session:
+
+| Operation | Request fields | Reply |
+|---|---|---|
+| `list_databases` | `session_id` | `databases`: each `name` and `is_current`. |
+| `schema_for_database` | `session_id`, `database` | `database_schema`: the schema's tables and views, without column details. |
+| `table_details` | `session_id`, `database`, optional `schema`, `table` | `table_details`: the table's `columns`, `indexes` and `foreign_keys`. |
+
+They are reads that touch no row of data and, like `browse_schema`, write no audit
+row; the request rate limit applies to them as to every other operation. An unknown
+database, schema or table answers `object_not_found`, a driver without the call
+answers `not_supported`, and an empty, NUL-containing or over-512-byte name is
+`invalid_request` before the driver is reached. Whatever the operation, a reply
+larger than the 16 MiB frame cap is never sent: it is replaced by
+`response_too_large` with the same id and the connection stays open, so ask for one
+database or one table instead. `browse_schema` is unchanged.
+
 ### Limits and error codes
 
 | Code | Meaning |
@@ -241,6 +279,10 @@ that is refused for reads with `read_only_unenforceable`, naming the driver.
 | `rate_limited` | The uid's request bucket is empty; the connection stays open. |
 | `unlock_throttled` | The uid is waiting out an unlock backoff. |
 | `audit_unavailable` | The action's audit row could not be written within 6 s. |
+| `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
+| `not_supported` | The driver does not implement the granular schema call. |
+| `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
+| `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 
 Requests are limited per uid with a token bucket of 100 requests that refills at
 50 per second. Cancelling a statement draws on a bucket of its own, 10 cancels

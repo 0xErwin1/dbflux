@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use dbflux_ipc::daemon_socket::{ALL_CAPABILITIES, OperatorOp, OperatorReply};
+use dbflux_ipc::daemon_socket::{ALL_CAPABILITIES, OperatorCapability, OperatorOp, OperatorReply};
 
 use super::*;
 use crate::fake_server::{Script, spawn};
@@ -434,4 +434,64 @@ async fn a_request_dropped_mid_write_closes_the_connection_instead_of_corrupting
     );
     let next = client.request(OperatorOp::ListProfiles).await;
     assert!(matches!(next, Err(ClientError::Closed(_))), "{next:?}");
+}
+
+fn list_databases() -> OperatorOp {
+    OperatorOp::ListDatabases {
+        session_id: "session".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_granular_schema_call_is_sent_when_the_server_advertised_it() {
+    let (result, log) = connect(Script::Normal).await;
+    let (client, _) = connected(result);
+
+    assert!(client.supports(OperatorCapability::SchemaGranular));
+    let reply = client.request(list_databases()).await.expect("reply");
+
+    assert!(
+        matches!(reply, OperatorReply::Databases { .. }),
+        "{reply:?}"
+    );
+    assert!(
+        log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ListDatabases { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_granular_schema_call_is_refused_locally_when_the_server_did_not_advertise_it() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, hello) = connected(result);
+    assert_eq!(hello.capabilities, vec![OperatorCapability::Sessions]);
+
+    let error = client
+        .request(list_databases())
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::SchemaGranular
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ListDatabases { .. })),
+        "nothing was written for the refused operation"
+    );
+    let reply = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("an old operation still works");
+    assert!(matches!(reply, OperatorReply::Profiles { .. }));
+    assert_eq!(
+        log.violations(),
+        Vec::new(),
+        "the refused request used no sequence number"
+    );
 }

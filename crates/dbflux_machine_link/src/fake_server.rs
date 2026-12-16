@@ -7,8 +7,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dbflux_ipc::daemon_socket::{
-    ALL_CAPABILITIES, Handshake, HandshakeViolation, OPERATOR_PROTOCOL_VERSION, OperatorOp,
-    OperatorReply, OperatorRequest, OperatorResponse, error_code,
+    ALL_CAPABILITIES, Handshake, HandshakeViolation, OPERATOR_PROTOCOL_VERSION, OperatorCapability,
+    OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, error_code,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
@@ -37,6 +37,9 @@ pub(crate) enum Script {
     /// Answers the hello at once and the first request after it only after
     /// this long.
     SlowFirstReply(std::time::Duration),
+    /// Answers every request, advertising only these capabilities in the
+    /// hello reply: a daemon that predates a feature.
+    Capabilities(Vec<OperatorCapability>),
 }
 
 #[derive(Default)]
@@ -161,7 +164,13 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
                 Script::BadNonce => "bad\u{1b}[31mnonce".to_string(),
                 _ => "fake-nonce-1".to_string(),
             },
-            capabilities: ALL_CAPABILITIES.to_vec(),
+            capabilities: match script {
+                Script::Capabilities(capabilities) => capabilities.clone(),
+                _ => ALL_CAPABILITIES.to_vec(),
+            },
+        },
+        (OperatorOp::ListDatabases { .. }, _) => OperatorReply::Databases {
+            databases: Vec::new(),
         },
         (OperatorOp::ListProfiles, _) => OperatorReply::Profiles {
             profiles: Vec::new(),

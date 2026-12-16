@@ -71,15 +71,20 @@ pub enum OperatorCapability {
     Audit,
     /// Unlock the encrypted secret store with a passphrase.
     Unlock,
+    /// The granular schema calls: list databases, the schema of one database
+    /// and the details of one table, each answered on its own instead of one
+    /// whole-server snapshot.
+    SchemaGranular,
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 5] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 6] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
     OperatorCapability::Audit,
     OperatorCapability::Unlock,
+    OperatorCapability::SchemaGranular,
 ];
 
 /// A secret one frame carries, held zeroized from the parse to the seal (C11).
@@ -231,6 +236,26 @@ pub enum OperatorOp {
     BrowseSchema {
         session_id: String,
     },
+    /// The databases the session's server holds, without their contents.
+    /// Needs [`OperatorCapability::SchemaGranular`].
+    ListDatabases {
+        session_id: String,
+    },
+    /// The tables and views of one database, without column details.
+    /// Needs [`OperatorCapability::SchemaGranular`].
+    SchemaForDatabase {
+        session_id: String,
+        database: String,
+    },
+    /// One table's columns, indexes and foreign keys. Needs
+    /// [`OperatorCapability::SchemaGranular`].
+    TableDetails {
+        session_id: String,
+        database: String,
+        #[serde(default)]
+        schema: Option<String>,
+        table: String,
+    },
     /// Cancels whatever statement a session is running, best effort.
     CancelStatement {
         session_id: String,
@@ -273,6 +298,23 @@ pub enum OperatorOp {
 
 fn default_audit_limit() -> u32 {
     DEFAULT_AUDIT_EVENTS
+}
+
+impl OperatorOp {
+    /// The capability a peer must have seen advertised before it sends this
+    /// operation, or `None` for an operation every version-2 daemon serves.
+    ///
+    /// A client checks this against the capabilities of the hello reply and
+    /// refuses locally instead of sending an operation the daemon does not
+    /// know, which a daemon would answer by closing the connection.
+    pub fn required_capability(&self) -> Option<OperatorCapability> {
+        match self {
+            Self::ListDatabases { .. }
+            | Self::SchemaForDatabase { .. }
+            | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
+            _ => None,
+        }
+    }
 }
 
 /// One request frame: the correlation id, the replay sequence, the session
@@ -325,6 +367,15 @@ pub enum OperatorReply {
     },
     Schema {
         schema: dbflux_core::SchemaSnapshot,
+    },
+    Databases {
+        databases: Vec<dbflux_core::DatabaseInfo>,
+    },
+    DatabaseSchema {
+        schema: dbflux_core::DbSchemaInfo,
+    },
+    TableDetails {
+        table: dbflux_core::TableInfo,
     },
     StatementCancelled {
         session_id: String,
@@ -432,6 +483,17 @@ pub mod error_code {
     /// applied; an approve or reject cannot be taken back, so for those the
     /// decision is applied but not audited, and the message says so.
     pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
+    /// A reply would not fit in one frame. The reply is replaced by this
+    /// error instead of being sent, so the peer's frame cap never closes the
+    /// connection; ask for something narrower (one database, one table).
+    pub const RESPONSE_TOO_LARGE: &str = "response_too_large";
+    /// The request names something the daemon refuses to look up: an empty or
+    /// oversized database, schema or table name.
+    pub const INVALID_REQUEST: &str = "invalid_request";
+    /// The driver has no such object: an unknown database, schema or table.
+    pub const OBJECT_NOT_FOUND: &str = "object_not_found";
+    /// The driver does not implement the call.
+    pub const NOT_SUPPORTED: &str = "not_supported";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -839,5 +901,54 @@ mod tests {
             }
             other => panic!("unexpected operation: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_granular_schema_operations_have_their_wire_names_and_need_their_capability() {
+        let lines = [
+            r#"{"id":1,"sequence":1,"op":"list_databases","session_id":"s"}"#,
+            r#"{"id":2,"sequence":2,"op":"schema_for_database","session_id":"s","database":"d"}"#,
+            r#"{"id":3,"sequence":3,"op":"table_details","session_id":"s","database":"d","table":"t"}"#,
+        ];
+        for line in lines {
+            let parsed: OperatorRequest = serde_json::from_str(line).expect(line);
+            assert_eq!(
+                parsed.op.required_capability(),
+                Some(OperatorCapability::SchemaGranular),
+                "{line}"
+            );
+        }
+
+        let table: OperatorRequest = serde_json::from_str(lines[2]).expect("table details");
+        match table.op {
+            OperatorOp::TableDetails { schema, .. } => {
+                assert_eq!(schema, None, "the schema is optional on the wire");
+            }
+            other => panic!("unexpected operation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_operations_every_version_two_daemon_serves_need_no_capability() {
+        for op in [
+            OperatorOp::ListProfiles,
+            OperatorOp::BrowseSchema {
+                session_id: "s".to_string(),
+            },
+            OperatorOp::CloseSession {
+                session_id: "s".to_string(),
+            },
+        ] {
+            assert_eq!(op.required_capability(), None, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn the_schema_granular_capability_is_advertised_and_named_in_snake_case() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::SchemaGranular));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::SchemaGranular).expect("serialize"),
+            r#""schema_granular""#
+        );
     }
 }

@@ -5,9 +5,13 @@
 
 mod audit;
 mod copy;
+#[cfg(feature = "postgres")]
+mod harness;
 mod limits;
 mod policy;
 mod profile_copy;
+#[cfg(feature = "postgres")]
+mod schema;
 mod tasks;
 
 #[test]
