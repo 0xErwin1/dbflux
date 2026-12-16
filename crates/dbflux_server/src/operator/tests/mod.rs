@@ -27,6 +27,8 @@ fn a_peer_supplied_name_cannot_forge_a_log_line() {
 }
 mod transport;
 mod unlock;
+#[cfg(feature = "postgres")]
+mod verifier_probes;
 
 use dbflux_core::{
     ConnectionProfile, DbConfig, EnvironmentDecision, ExecutionClassification, ValueRef,

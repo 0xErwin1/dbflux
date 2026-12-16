@@ -64,7 +64,8 @@ pub struct OperatorServer {
 impl OperatorServer {
     /// The server for a daemon that has opened its state and its store.
     pub fn new(state: ServerState, store: SecretStoreHandle, limits: DaemonLimits) -> Self {
-        let budget = ConnectionBudget::new(limits.max_connections_per_uid());
+        let max_connections = limits.max_connections_per_uid();
+        let budget = ConnectionBudget::new(max_connections);
         Self {
             state,
             store,
@@ -77,7 +78,7 @@ impl OperatorServer {
             unlock_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_rates: Arc::new(StdMutex::new(UidRates::production())),
             cursor_ttl: DEFAULT_CURSOR_TTL,
-            retained_budget: RetainedBudget::new(RETAINED_BYTES_BUDGET),
+            retained_budget: RetainedBudget::new(RETAINED_BYTES_BUDGET, max_connections),
             confirmation_ttl: DEFAULT_CONFIRMATION_TTL,
         }
     }
@@ -86,7 +87,7 @@ impl OperatorServer {
     /// that exhaust it.
     #[cfg(test)]
     pub(super) fn with_retained_budget(mut self, bytes: usize) -> Self {
-        self.retained_budget = RetainedBudget::new(bytes);
+        self.retained_budget = RetainedBudget::new(bytes, self.limits.max_connections_per_uid());
         self
     }
 

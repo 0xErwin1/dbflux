@@ -297,6 +297,20 @@ pub(super) struct ProfileSetup {
     pub(super) confirmation_ttl: Option<Duration>,
 }
 
+/// The operator uid every peer connects as.
+const PEER_UID: u32 = 4242;
+
+const FULL_CAPABILITIES: &[&str] = &[
+    "sessions",
+    "copy_profile",
+    "approvals",
+    "audit",
+    "unlock",
+    "schema_granular",
+    "result_paging",
+    "typed_confirmation",
+];
+
 /// An operator server with one profile and the fake database behind it.
 pub(super) struct Harness {
     pub(super) server: Arc<OperatorServer>,
@@ -412,22 +426,43 @@ impl Harness {
 
     /// A new connection to the server, handshaken with `capabilities`.
     pub(super) async fn peer(&self, capabilities: &[&str]) -> Peer {
-        Peer::connect(&self.server, capabilities).await
+        Peer::connect(&self.server, PEER_UID, capabilities).await
     }
 
     /// A peer that declares every capability this build knows.
     pub(super) async fn full_peer(&self) -> Peer {
-        self.peer(&[
-            "sessions",
-            "copy_profile",
-            "approvals",
-            "audit",
-            "unlock",
-            "schema_granular",
-            "result_paging",
-            "typed_confirmation",
-        ])
-        .await
+        self.peer(FULL_CAPABILITIES).await
+    }
+
+    /// Puts a valid challenge for `sql` into a session's store without going
+    /// through the protocol, and returns its token: for a connection that
+    /// cannot be offered one because it never declared the capability.
+    pub(super) async fn plant_challenge(&self, session_id: &str, sql: &str) -> String {
+        let session = self
+            .server
+            .sessions
+            .lock()
+            .expect("sessions")
+            .get(session_id)
+            .cloned()
+            .expect("the session exists");
+        let profile = self
+            .server
+            .profile_of_session(&session)
+            .await
+            .unwrap_or_else(|failure| panic!("the session's profile: {}", failure.message));
+        let request: dbflux_ipc::driver_protocol::QueryRequestDto =
+            serde_json::from_value(execute_op(session_id, sql)["request"].clone())
+                .expect("a request");
+        let digest = crate::operator::confirmation::statement_digest(&profile, &request);
+        let token = "ab".repeat(16);
+        crate::operator::confirmation::plant_challenge(
+            &session,
+            &token,
+            digest,
+            vec!["environment_confirm_typed".to_string()],
+        );
+        token
     }
 
     /// The audit rows the daemon has written, newest first.
@@ -453,12 +488,12 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    async fn connect(server: &Arc<OperatorServer>, capabilities: &[&str]) -> Self {
+    async fn connect(server: &Arc<OperatorServer>, uid: u32, capabilities: &[&str]) -> Self {
         let (client, daemon) = UnixStream::pair().expect("socket pair");
         let serving = Arc::clone(server);
         tokio::spawn(async move {
             serving
-                .serve_connection(daemon, 4242, fresh_connection_id())
+                .serve_connection(daemon, uid, fresh_connection_id())
                 .await;
         });
         let (read, write) = client.into_split();

@@ -326,3 +326,25 @@ impl OperatorServer {
         })
     }
 }
+
+/// Puts an unspent challenge into a session's store, as if the session had
+/// issued it: the way a test reaches a token for a connection the daemon would
+/// never offer one.
+#[cfg(test)]
+pub(super) fn plant_challenge(
+    session: &OperatorSession,
+    token: &str,
+    statement: [u8; 32],
+    reasons: Vec<String>,
+) {
+    lock_or_recover(&session.challenges).insert(
+        token.to_string(),
+        IssuedChallenge {
+            statement,
+            reasons,
+            expires_at: Instant::now() + DEFAULT_CONFIRMATION_TTL,
+            sequence: 0,
+        },
+        Instant::now(),
+    );
+}

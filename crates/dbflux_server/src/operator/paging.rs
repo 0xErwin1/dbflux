@@ -16,7 +16,9 @@
 //!   [`PageInfo::truncated_at_hard_cap`] says so;
 //! - a session holds at most [`MAX_CURSORS_PER_SESSION`] results (more than
 //!   one only when statements of the session run at the same time);
-//! - all sessions together share [`RETAINED_BYTES_BUDGET`] bytes; a result
+//! - all sessions together share [`RETAINED_BYTES_BUDGET`] bytes, and one
+//!   protocol connection may hold at most its share of them (the budget divided by
+//!   the connection cap); a result
 //!   that does not fit keeps its first page only and reports
 //!   `cursor_unavailable`.
 //!
@@ -28,12 +30,12 @@
 //! `cursor_not_found`. It is single-use: fetching a page spends the cursor and
 //! issues the next page's. A cursor lives [`DEFAULT_CURSOR_TTL`] after it was
 //! issued; expired ones are refused when fetched and swept on the session's
-//! next paging activity, and everything a session holds goes when the
+//! next paging activity (or any session's, when a reservation finds no room), and everything a session holds goes when the
 //! statement after it starts, the session closes or its connection ends.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use dbflux_core::Value;
@@ -59,36 +61,62 @@ type Row = Vec<Value>;
 /// A row and its serialized size, counted once when the result is split.
 type SizedRow = (usize, Row);
 
-/// The bytes the daemon keeps for retained results, across every session.
+#[derive(Debug, Default)]
+struct BudgetUse {
+    total: usize,
+    per_connection: HashMap<u64, usize>,
+}
+
+/// The bytes the daemon keeps for retained results, across every session, and
+/// the share of them each protocol connection may hold: the budget split by the
+/// most connections the daemon admits, so every admitted connection can still
+/// keep a cursor however much the others hold.
 #[derive(Debug)]
 pub(super) struct RetainedBudget {
-    used: AtomicUsize,
+    used: StdMutex<BudgetUse>,
     limit: usize,
+    connection_share: usize,
 }
 
 impl RetainedBudget {
-    pub(super) fn new(limit: usize) -> Arc<Self> {
+    pub(super) fn new(limit: usize, max_connections: usize) -> Arc<Self> {
         Arc::new(Self {
-            used: AtomicUsize::new(0),
+            used: StdMutex::new(BudgetUse::default()),
             limit,
+            connection_share: limit / max_connections.max(1),
         })
     }
 
-    fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<Reservation> {
-        self.used
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                used.checked_add(bytes).filter(|total| *total <= self.limit)
-            })
-            .ok()
-            .map(|_| Reservation {
-                budget: Arc::clone(self),
-                bytes,
-            })
+    fn try_reserve(self: &Arc<Self>, connection: u64, bytes: usize) -> Option<Reservation> {
+        let mut used = lock_or_recover(&self.used);
+        let total = used.total.checked_add(bytes).filter(|t| *t <= self.limit)?;
+        let held = used.per_connection.get(&connection).copied().unwrap_or(0);
+        let for_connection = held
+            .checked_add(bytes)
+            .filter(|t| *t <= self.connection_share)?;
+        used.per_connection.insert(connection, for_connection);
+        used.total = total;
+        Some(Reservation {
+            budget: Arc::clone(self),
+            connection,
+            bytes,
+        })
+    }
+
+    fn release(&self, connection: u64, bytes: usize) {
+        let mut used = lock_or_recover(&self.used);
+        used.total = used.total.saturating_sub(bytes);
+        if let Some(held) = used.per_connection.get_mut(&connection) {
+            *held = held.saturating_sub(bytes);
+            if *held == 0 {
+                used.per_connection.remove(&connection);
+            }
+        }
     }
 
     #[cfg(test)]
     pub(super) fn used(&self) -> usize {
-        self.used.load(Ordering::SeqCst)
+        lock_or_recover(&self.used).total
     }
 }
 
@@ -97,6 +125,7 @@ impl RetainedBudget {
 #[derive(Debug)]
 pub(super) struct Reservation {
     budget: Arc<RetainedBudget>,
+    connection: u64,
     bytes: usize,
 }
 
@@ -104,13 +133,13 @@ impl Reservation {
     fn shrink(&mut self, bytes: usize) {
         let released = bytes.min(self.bytes);
         self.bytes -= released;
-        self.budget.used.fetch_sub(released, Ordering::SeqCst);
+        self.budget.release(self.connection, released);
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.budget.release(self.connection, self.bytes);
     }
 }
 
@@ -258,17 +287,19 @@ impl OperatorServer {
         }
 
         let now = Instant::now();
+        // Reserved before the session's store is locked: making room sweeps
+        // every session's store, this one included.
+        let bytes: usize = split.rest.iter().map(|(size, _)| *size).sum();
+        let Some(reservation) = self.reserve_retained(session.owner, bytes, now) else {
+            info.cursor_unavailable = Some("memory_budget".to_string());
+            return info;
+        };
         let mut store = lock_or_recover(&session.cursors);
         store.sweep(now);
         if store.cursors.len() >= MAX_CURSORS_PER_SESSION {
             info.cursor_unavailable = Some("too_many_cursors".to_string());
             return info;
         }
-        let bytes: usize = split.rest.iter().map(|(size, _)| *size).sum();
-        let Some(reservation) = self.retained_budget.try_reserve(bytes) else {
-            info.cursor_unavailable = Some("memory_budget".to_string());
-            return info;
-        };
         let Some(token) = random_token() else {
             info.cursor_unavailable = Some("internal".to_string());
             return info;
@@ -287,6 +318,22 @@ impl OperatorServer {
         );
         info.next_cursor = Some(token);
         info
+    }
+
+    /// Reserves `bytes` for `connection`. When the daemon's budget or the connection's share
+    /// has no room, the cursors that expired in any session are dropped first
+    /// (an idle session never pages again to sweep its own), then it asks once
+    /// more.
+    fn reserve_retained(&self, connection: u64, bytes: usize, now: Instant) -> Option<Reservation> {
+        if let Some(reservation) = self.retained_budget.try_reserve(connection, bytes) {
+            return Some(reservation);
+        }
+        let sessions: Vec<Arc<OperatorSession>> =
+            lock_or_recover(&self.sessions).values().cloned().collect();
+        for session in sessions {
+            lock_or_recover(&session.cursors).sweep(now);
+        }
+        self.retained_budget.try_reserve(connection, bytes)
     }
 
     /// Serves one later page, spending the cursor and issuing the next.

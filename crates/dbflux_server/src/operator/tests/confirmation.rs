@@ -526,17 +526,12 @@ async fn a_client_that_did_not_declare_confirmation_gets_the_old_refusal_and_can
         "an old client gets the shape it always got: {answer}"
     );
 
-    // A client that never declared the capability cannot use it either.
-    let mut declared = harness.full_peer().await;
-    let session_two = declared.open_session(&harness.profile_id).await;
-    let challenge = challenge_for(&mut declared, &session_two, WRITE).await;
+    // A client that never declared the capability cannot use a token that is
+    // valid for this very session and statement either: the capability check,
+    // not the token lookup, is what turns it away.
+    let token = harness.plant_challenge(&session, WRITE).await;
     let smuggled = peer
-        .call(confirm_op(
-            &session,
-            WRITE,
-            &token(&challenge),
-            "prod-orders",
-        ))
+        .call(confirm_op(&session, WRITE, &token, "prod-orders"))
         .await;
     assert_eq!(smuggled["code"], "confirmation_refused", "{smuggled}");
     assert!(harness.database.executed().is_empty());
