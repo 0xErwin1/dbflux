@@ -142,16 +142,25 @@ impl MachinesPanel {
         self.retry_deadlines
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         for machine in &machines {
-            self.watch(machine.id(), cx);
+            self.watch_link(machine.id(), true, cx);
         }
         self.records = machines;
         cx.notify();
     }
 
     /// Re-renders the row on every state its link publishes. The watcher is
-    /// replaced whenever the machine gets a new link, whose channel is new.
+    /// replaced whenever the machine gets a new link, whose channel is new,
+    /// and then the countdown of the old link is forgotten.
     pub(crate) fn watch(&mut self, machine_id: &str, cx: &mut Context<Self>) {
-        self.retry_deadlines.remove(machine_id);
+        self.watch_link(machine_id, false, cx);
+    }
+
+    /// `keep_countdown` is for watching the link the machine already had, as
+    /// a refresh does: its retry moment is still the one the supervisor holds.
+    fn watch_link(&mut self, machine_id: &str, keep_countdown: bool, cx: &mut Context<Self>) {
+        if !keep_countdown {
+            self.retry_deadlines.remove(machine_id);
+        }
         let Some(mut receiver) = self.host().and_then(|host| host.subscribe(machine_id)) else {
             self.watchers.remove(machine_id);
             return;
@@ -261,13 +270,25 @@ impl MachinesPanel {
             MachineAction::Details => cx.emit(MachinesPanelEvent::DetailsRequested { machine_id }),
             MachineAction::Unlink => cx.emit(MachinesPanelEvent::UnlinkRequested { machine_id }),
             MachineAction::Connect | MachineAction::CheckAgain => self.reconnect(machine_id, cx),
-            MachineAction::Disconnect => {
-                if let Some(host) = self.host() {
-                    host.disconnect(&machine_id);
-                }
-            }
+            MachineAction::Disconnect => self.disconnect(machine_id, cx),
         }
         cx.notify();
+    }
+
+    /// Closing a link waits on the host's lifecycle lock, which a reconnect
+    /// in flight may hold while its old link ends, so it runs off the UI
+    /// thread.
+    fn disconnect(&mut self, machine_id: String, cx: &mut Context<Self>) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move { host.disconnect(&machine_id) })
+                .await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
     }
 
     fn reconnect(&mut self, machine_id: String, cx: &mut Context<Self>) {

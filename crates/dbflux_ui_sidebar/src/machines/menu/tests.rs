@@ -357,3 +357,33 @@ fn the_local_group_and_the_machine_texts_exist_in_every_shipped_locale() {
         }
     }
 }
+
+#[gpui::test]
+fn a_click_resolves_its_row_against_the_tree_that_is_installed(cx: &mut TestAppContext) {
+    let (sidebar, window) = sidebar_with_machines(cx);
+    let installed = item_ids(&sidebar, window);
+    let installed_index = installed
+        .iter()
+        .position(|id| *id == machine_item_id("m4"))
+        .expect("m4 is installed");
+    let mut changed = rows();
+    changed[1] = MachineRow::new(
+        &record("m2", true),
+        Some(LinkState::Unreachable {
+            reason: UnreachableReason::Handshake("version mismatch".to_string()),
+            attempt: 1,
+            retry_in: Duration::from_secs(2),
+        }),
+    );
+
+    // The panel changed, but the sidebar has not rebuilt its tree yet.
+    let resolved = sidebar.update(window, |sidebar, cx| {
+        sidebar
+            .machines()
+            .clone()
+            .update(cx, |panel, cx| panel.set_rows_for_test(changed, cx));
+        sidebar.find_item_index(&machine_item_id("m4"), cx)
+    });
+
+    assert_eq!(resolved, Some(installed_index));
+}

@@ -144,3 +144,73 @@ fn every_text_the_panel_draws_exists_in_every_shipped_locale() {
         }
     }
 }
+
+fn panel_over_unreachable_machine(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<MachinesPanel>,
+    std::sync::Arc<dbflux_app::machine_links::MachinesHost>,
+    tempfile::TempDir,
+    String,
+    &mut VisualTestContext,
+) {
+    use crate::machines::test_support::{enrolled_machine, test_host, wait_until};
+
+    let (host, directory) = test_host();
+    let (panel, window) = cx.add_window_view(|_, _| gpui::Empty);
+    let machine = enrolled_machine(&host, window);
+    let panel_host = host.clone();
+    let panel = panel.update(window, |_, cx| {
+        cx.new(|cx| MachinesPanel::with_host(Ok(panel_host), cx))
+    });
+    let id = machine.id().to_string();
+    wait_until(window, |window| {
+        panel.read_with(window, |panel, _| panel.retry_deadlines.contains_key(&id))
+    });
+    (panel, host, directory, id, window)
+}
+
+#[gpui::test]
+fn refreshing_keeps_the_retry_moment_of_a_link_that_did_not_change(cx: &mut TestAppContext) {
+    let (panel, _host, _directory, id, window) = panel_over_unreachable_machine(cx);
+    let before = panel.read_with(window, |panel, _| panel.retry_deadlines[&id]);
+    std::thread::sleep(Duration::from_millis(30));
+
+    panel.update(window, |panel, cx| {
+        let machines = panel.records.clone();
+        panel.apply(machines, cx);
+    });
+
+    let after = panel.read_with(window, |panel, _| panel.retry_deadlines[&id]);
+    assert_eq!(after, before);
+}
+
+#[gpui::test]
+fn watching_a_replaced_link_forgets_the_old_retry_moment(cx: &mut TestAppContext) {
+    let (panel, _host, _directory, id, window) = panel_over_unreachable_machine(cx);
+    panel.update(window, |panel, _| {
+        let (_, deadline) = panel.retry_deadlines[&id];
+        panel
+            .retry_deadlines
+            .insert(id.clone(), (u32::MAX, deadline + Duration::from_secs(3600)));
+    });
+
+    panel.update(window, |panel, cx| panel.watch(&id, cx));
+
+    let (attempt, deadline) = panel.read_with(window, |panel, _| panel.retry_deadlines[&id]);
+    assert_ne!(attempt, u32::MAX);
+    assert!(deadline < std::time::Instant::now() + Duration::from_secs(3000));
+}
+
+#[gpui::test]
+fn disconnect_stops_the_link_without_waiting_on_the_ui_thread(cx: &mut TestAppContext) {
+    use crate::machines::test_support::wait_until;
+
+    let (panel, host, _directory, id, window) = panel_over_unreachable_machine(cx);
+
+    panel.update(window, |panel, cx| {
+        panel.run_action(&id, MachineAction::Disconnect, cx)
+    });
+
+    wait_until(window, |_| host.link_state(&id) == Some(LinkState::Stopped));
+}

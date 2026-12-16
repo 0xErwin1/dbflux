@@ -180,3 +180,37 @@ fn unlinking_waits_for_a_link_operation_in_flight() {
         assert_eq!(unlinking.join().expect("thread"), Ok(true));
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn a_failed_unlink_keeps_a_machine_that_was_stopped_on_purpose_stopped() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = fixture();
+    let added = fixture.host.add_machine(machine("vps")).expect("add");
+    let pins = fixture._directory.path().join("machine-pins");
+    std::fs::create_dir_all(&pins).expect("pin directory");
+    std::fs::write(pins.join(format!("{}.known_hosts", added.id())), b"pin").expect("pin");
+    let (_sender, state) = tokio::sync::watch::channel(dbflux_machine_link::LinkState::Stopped);
+    fixture.host.live().insert(
+        added.id().to_string(),
+        super::LiveLink { link: None, state },
+    );
+    std::fs::set_permissions(&pins, std::fs::Permissions::from_mode(0o500)).expect("lock");
+
+    let result = fixture.host.unlink(added.id());
+
+    std::fs::set_permissions(&pins, std::fs::Permissions::from_mode(0o700)).expect("unlock");
+    assert!(
+        result.is_err(),
+        "the pin cannot be moved in a locked directory"
+    );
+    assert!(
+        fixture.host.live().contains_key(added.id()),
+        "the stopped entry stays, so a refresh does not start the machine"
+    );
+    assert_eq!(
+        fixture.host.link_state(added.id()),
+        Some(dbflux_machine_link::LinkState::Stopped)
+    );
+}

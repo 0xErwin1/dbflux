@@ -1372,7 +1372,11 @@ impl Sidebar {
     pub(super) fn find_item_index(&self, item_id: &str, cx: &Context<Self>) -> Option<usize> {
         match self.active_tab {
             SidebarTab::Connections => {
-                let items = self.build_tree_items_with_overrides(cx);
+                // The index lands in the installed tree, so it is resolved
+                // against the machine rows that tree was built from, not the
+                // live ones a link-state update may already have changed.
+                let installed_rows = self.machine_rows_in_tree.borrow().clone();
+                let items = self.build_tree_items_for_machines(&installed_rows, cx);
                 Self::find_item_index_in_tree(&items, item_id, &mut 0)
             }
             SidebarTab::Scripts => {

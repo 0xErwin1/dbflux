@@ -214,23 +214,33 @@ impl MachinesHost {
     /// Forgets a machine: closes its link, then removes its pin and record
     /// together. Blocks on the file system, the keyring and the database.
     /// When the removal fails the machine is still linked, so its link is
-    /// started again.
+    /// started again, or its stopped entry put back when it was stopped on
+    /// purpose.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
         let _lifecycle = self.lifecycle();
-        let live = self.live().remove(id);
-        let had_link = live.as_ref().is_some_and(|live| live.link.is_some());
-        if let Some(LiveLink {
-            link: Some(link), ..
-        }) = live
-        {
+        let (link, stopped_state) = match self.live().remove(id) {
+            Some(LiveLink {
+                link: Some(link), ..
+            }) => (Some(link), None),
+            Some(LiveLink { link: None, state }) => (None, Some(state)),
+            None => (None, None),
+        };
+        let had_link = link.is_some();
+        if let Some(link) = link {
             self.runtime().block_on(link.shutdown());
         }
         let result = self.links.unlink(id);
-        if result.is_err()
-            && had_link
-            && let Err(error) = self.connect_locked(id)
-        {
-            log::warn!("machine {id} could not be unlinked and its link did not restart: {error}");
+        if result.is_err() {
+            if had_link {
+                if let Err(error) = self.connect_locked(id) {
+                    log::warn!(
+                        "machine {id} could not be unlinked and its link did not restart: {error}"
+                    );
+                }
+            } else if let Some(state) = stopped_state {
+                self.live()
+                    .insert(id.to_string(), LiveLink { link: None, state });
+            }
         }
         result
     }

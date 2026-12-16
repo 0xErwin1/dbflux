@@ -279,11 +279,9 @@ impl LinkMachineDialog {
             .unavailable_reason()
             .unwrap_or_default()
             .to_string();
-        self.banner = Some(Failure::new(
-            "machines.failure.unavailable.title",
-            None,
-            reason,
-        ));
+        let failure = Failure::new("machines.failure.unavailable.title", None, reason);
+        record_failure(&failure, ErrorKind::Config, cx);
+        self.banner = Some(failure);
         cx.notify();
     }
 

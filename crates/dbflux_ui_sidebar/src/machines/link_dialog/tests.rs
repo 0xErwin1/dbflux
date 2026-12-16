@@ -100,6 +100,34 @@ fn without_a_host_the_wizard_says_why_linked_machines_are_unavailable(cx: &mut T
 }
 
 #[gpui::test]
+fn the_unavailable_host_failure_is_recorded_as_well_as_shown(cx: &mut TestAppContext) {
+    let state = crate::table_loading::object_tree_adapter_tests::test_app_state(cx);
+    let (dialog, window) = open_dialog(cx);
+    set(&dialog, window, |dialog| dialog.name.clone(), "vps-agents");
+    set(
+        &dialog,
+        window,
+        |dialog| dialog.host.clone(),
+        "203.0.113.42",
+    );
+    set(
+        &dialog,
+        window,
+        |dialog| dialog.user.clone(),
+        "dbflux-operator",
+    );
+
+    dialog.update(window, |dialog, cx| dialog.read_host_key(cx));
+
+    assert_eq!(
+        state.read_with(window, |state, _| state.unread_error_count),
+        1,
+        "the failure reaches the audit trail, the notification center and the badge"
+    );
+    dialog.read_with(window, |dialog, _| assert!(dialog.banner.is_some()));
+}
+
+#[gpui::test]
 fn a_refused_field_is_shown_under_its_input(cx: &mut TestAppContext) {
     let (dialog, window) = open_dialog(cx);
     let refused = LinksError::Invalid(InvalidRecord {
