@@ -539,6 +539,9 @@ impl Render for Sidebar {
             )
             .child(self.render_action_bars(cx))
             .child(content)
+            .when(active_tab == SidebarTab::Connections, |el| {
+                el.child(self.machines.clone())
+            })
             .child(
                 // Footer: clear row hover when mouse enters this region.
                 div()

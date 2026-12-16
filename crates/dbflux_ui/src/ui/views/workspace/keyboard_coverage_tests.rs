@@ -171,6 +171,27 @@ const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
     ],
 };
 
+/// The linked machines section under the connections tree. Its header button
+/// is the add menu's "Link a machine" entry; every row control is a button the
+/// Tab key walks, and a row's menu opens from its own button.
+const SIDEBAR_MACHINES: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar linked machines section",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        (
+            "machines-link",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        ("machine-menu-*", KeyboardPath::TabStop),
+        ("machine-enroll-*", KeyboardPath::TabStop),
+        ("machine-connect-*", KeyboardPath::TabStop),
+        ("machine-disconnect-*", KeyboardPath::TabStop),
+        ("machine-details-*", KeyboardPath::TabStop),
+        ("machine-check-again-*", KeyboardPath::TabStop),
+        ("machine-unlink-*", KeyboardPath::TabStop),
+    ],
+};
+
 const TASKS_PANEL: SurfaceRegistry = SurfaceRegistry {
     name: "tasks panel",
     contexts: &[ContextId::BackgroundTasks],
@@ -426,6 +447,7 @@ fn shell_coverage() -> Coverage {
         .with_surface(SIDEBAR_HEADER)
         .with_surface(SIDEBAR_TREE)
         .with_surface(SIDEBAR_CONNECT_FAILURE)
+        .with_surface(SIDEBAR_MACHINES)
         .with_surface(TASKS_PANEL)
         .with_surface(NOTIFICATIONS)
         .with_surface(TOASTS)

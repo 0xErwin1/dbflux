@@ -10,6 +10,7 @@ mod drag_drop;
 mod environment_write;
 mod expansion;
 mod labels;
+mod machines;
 pub mod operations;
 mod render;
 mod render_footer;
@@ -55,6 +56,7 @@ use gpui_component::tree::{Tree, TreeItem, TreeState, tree};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+pub use machines::{MachinesPanel, MachinesPanelEvent};
 pub use root_sections::{RootSectionActionConfirm, RootSectionActionRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1202,6 +1204,8 @@ pub struct Sidebar {
     delete_modal_focus: ModalFocus,
     /// Whether the add menu dropdown is open
     add_menu_open: bool,
+    /// The linked machines section under the connections tree.
+    machines: Entity<MachinesPanel>,
     child_picker: Option<ChildPickerState>,
     pending_child_picker_item: Option<String>,
     scripts_drop_target: Option<DropTarget>,
@@ -1312,6 +1316,11 @@ impl Sidebar {
             || self.scripts_drop_target.is_some()
     }
 
+    /// The linked machines section; the workspace hosts its dialogs.
+    pub fn machines(&self) -> &Entity<MachinesPanel> {
+        &self.machines
+    }
+
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -1321,6 +1330,7 @@ impl Sidebar {
         let visible_entry_count = Self::count_visible_entries(&items);
         let gutter_metadata = compute_gutter_map(&items);
         let tree_state = cx.new(|cx| TreeState::new(cx).items(items));
+        let machines = cx.new(|cx| MachinesPanel::new(&app_state, cx));
         let connections_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(dbflux_i18n::t!("sidebar.filter.connections_placeholder"))
@@ -1602,6 +1612,7 @@ impl Sidebar {
             delete_confirm_modal: None,
             delete_modal_focus: ModalFocus::new(cx),
             add_menu_open: false,
+            machines,
             child_picker: None,
             pending_child_picker_item: None,
             scripts_drop_target: None,
