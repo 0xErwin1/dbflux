@@ -60,7 +60,7 @@ ROLLBACK;  -- 문제가 생기면 롤백해도 안전합니다
 
 순수한 `DROP COLUMN` 요청에 대해서는, 링크된 SQLite 버전이 이를 지원하는 경우 DBFlux가 SQLite의 네이티브 `DROP COLUMN`
 경로를 먼저 사용합니다. 네이티브 삭제는 SQLite 자체의 수용 규칙을 따르며, 재구축 문법의 제한을 받지 않습니다. DBFlux는 여전히
-알려진 의존성을 사전 점검하고 SQLite가 실행 시점에 요청을 다시 검증합니다.
+알려진 의존성을 사전 점검하고 SQLite가 실행 시점에 요청을 다시 검증합니다. 유지되는 CHECK가 삭제할 열을 사용하면 준비 단계에서 CHECK를 지명하며 삭제를 거부합니다("SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}", 테이블 수준이면 "table CHECK constraint {clause} on main.{table}"). 재구축 문법이 파싱할 수 없는 테이블은 이 검사를 건너뛰며, 열 자신의 CHECK는 그 열의 삭제를 막지 않습니다.
 
 선택된 타입, nullability, 기본값 변경과, 링크된 SQLite 버전에 네이티브 `DROP COLUMN`이 없는 경우의 순수한 삭제에
 대해서는 DBFlux가 `main` 스키마의 단일 테이블에 대해 보수적인 재구축(rebuild)을 사용합니다. 재구축 요청은

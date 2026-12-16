@@ -2975,7 +2975,37 @@ fn capture_native_plan_once(
         schema_versions: capture_schema_versions(connection)?,
     };
     reject_known_native_dependencies(connection, table, selected_columns)?;
+    reject_native_check_dependencies(table, &capture.source_sql, selected_columns)?;
     Ok(capture)
+}
+
+/// SQLite fails a native `DROP COLUMN` at execute time with "no such column"
+/// when a retained CHECK uses the dropped column. A table outside the rebuild
+/// grammar is not parsed, so the native route keeps accepting it.
+fn reject_native_check_dependencies(
+    table: &str,
+    source_sql: &str,
+    selected_columns: &[String],
+) -> Result<(), DbError> {
+    let Ok(parsed) = syntax::parse_create_table(source_sql) else {
+        return Ok(());
+    };
+    for column in selected_columns {
+        match parsed.retained_check_using(column, selected_columns) {
+            Some(CheckOwner::Column(owner)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}"
+                )));
+            }
+            Some(CheckOwner::Table(clause)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite native DROP found known dependency: table CHECK constraint {clause} on main.{table} uses selected column {column}"
+                )));
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 fn capture_native_connection_settings(

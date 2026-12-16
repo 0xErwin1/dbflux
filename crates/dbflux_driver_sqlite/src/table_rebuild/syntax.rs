@@ -894,7 +894,14 @@ fn expression_identifiers(
 ) -> Result<Vec<String>, String> {
     let mut identifiers = Vec::new();
     let expression = tokens.get(range).unwrap_or_default();
+    let mut in_cast_type = false;
+    let mut after_collate = false;
     for (index, token) in expression.iter().enumerate() {
+        let is_word = token.kind == TokenKind::Word;
+        let was_after_collate = std::mem::take(&mut after_collate);
+        if !is_word {
+            in_cast_type = false;
+        }
         let is_identifier = match token.kind {
             TokenKind::QuotedIdentifier => true,
             TokenKind::Word => !token.text(source).starts_with(|c: char| c.is_ascii_digit()),
@@ -903,10 +910,24 @@ fn expression_identifiers(
         if !is_identifier {
             continue;
         }
-        if expression
-            .get(index + 1)
-            .is_some_and(|next| next.symbol('.'))
-        {
+        let next = expression.get(index + 1);
+        if is_word {
+            let text = token.text(source);
+            if text.eq_ignore_ascii_case("AS") {
+                in_cast_type = true;
+                continue;
+            }
+            if text.eq_ignore_ascii_case("COLLATE") {
+                after_collate = true;
+                continue;
+            }
+            let is_function_call = next.is_some_and(|next| next.symbol('('));
+            if in_cast_type || was_after_collate || is_function_call || is_expression_keyword(text)
+            {
+                continue;
+            }
+        }
+        if next.is_some_and(|next| next.symbol('.')) {
             return Err(format!(
                 "cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"
             ));
@@ -914,6 +935,44 @@ fn expression_identifiers(
         identifiers.push(unquote_identifier(token.text(source))?);
     }
     Ok(identifiers)
+}
+
+/// Words that cannot be a bare column reference inside an expression. TRUE and
+/// FALSE are deliberately absent: SQLite resolves them to a column of that name.
+fn is_expression_keyword(word: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "NULL",
+        "IN",
+        "LIKE",
+        "GLOB",
+        "REGEXP",
+        "MATCH",
+        "ESCAPE",
+        "BETWEEN",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "END",
+        "CAST",
+        "AS",
+        "COLLATE",
+        "EXISTS",
+        "DISTINCT",
+        "FROM",
+        "ISNULL",
+        "NOTNULL",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+        "CURRENT_TIMESTAMP",
+    ];
+    KEYWORDS
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
 fn parse_default_atom(cursor: &mut Cursor<'_>) -> Result<(), String> {
@@ -2090,7 +2149,7 @@ mod tests {
             identifiers,
             vec![
                 vec!["id".to_string(), "total_cents".to_string()],
-                vec!["length".to_string(), "name".to_string()],
+                vec!["name".to_string()],
             ]
         );
     }
@@ -2126,6 +2185,31 @@ mod tests {
             None
         );
         assert_eq!(parsed.retained_check_using("missing", none), None);
+    }
+
+    #[test]
+    fn function_names_cast_types_and_collations_are_not_check_references() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (a INTEGER CHECK (length(b) > 0 AND CAST(c AS text) <> '' AND d COLLATE nocase IS NOT NULL AND \"abs\"(e) > 0 AND e BETWEEN 1 AND 2))",
+        )
+        .expect("source should parse");
+        let none: &[String] = &[];
+
+        for referenced in ["b", "c", "d", "abs", "e"] {
+            assert!(
+                parsed.retained_check_using(referenced, none).is_some(),
+                "{referenced} must stay a reference"
+            );
+        }
+        for ignored in [
+            "length", "text", "nocase", "CAST", "AS", "AND", "IS", "NOT", "NULL", "BETWEEN",
+        ] {
+            assert_eq!(
+                parsed.retained_check_using(ignored, none),
+                None,
+                "{ignored} must not be a reference"
+            );
+        }
     }
 
     #[test]

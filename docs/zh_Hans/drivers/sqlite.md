@@ -58,7 +58,7 @@ ROLLBACK;  -- 出现问题时可以安全回滚
 
 ### 托管 ALTER TABLE
 
-对于纯 `DROP COLUMN` 请求，当链接的 SQLite 版本支持时，DBFlux 会优先使用 SQLite 原生的 `DROP COLUMN` 路径。原生删除保留 SQLite 自身的接受规则，不受重建语法限制。DBFlux 仍会预检已知依赖项，SQLite 也会在执行时再次验证请求。
+对于纯 `DROP COLUMN` 请求，当链接的 SQLite 版本支持时，DBFlux 会优先使用 SQLite 原生的 `DROP COLUMN` 路径。原生删除保留 SQLite 自身的接受规则，不受重建语法限制。DBFlux 仍会预检已知依赖项，SQLite 也会在执行时再次验证请求。当保留下来的 CHECK 使用了被删除的列时，删除会在准备阶段被拒绝并指出该 CHECK（“SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}”，表级约束则为“table CHECK constraint {clause} on main.{table}”）。重建语法无法解析的表会跳过该检查，列自身的 CHECK 也不会阻止删除该列。
 
 对于选定的类型、可空性或默认值变更，以及当链接的 SQLite 版本没有原生 `DROP COLUMN` 时的纯删除，DBFlux 会保守地重建 `main` schema 中的一张表。重建请求也可以将这些列变更与删除操作组合。
 

@@ -138,7 +138,12 @@ nativa `DROP COLUMN` de SQLite cuando la versión de SQLite enlazada la soporta.
 Los drops nativos conservan las reglas de aceptación de SQLite; no están
 limitados por la gramática de reconstrucción. DBFlux sigue verificando
 previamente las dependencias conocidas y SQLite vuelve a validar la solicitud al
-ejecutarse.
+ejecutarse. Un drop se rechaza en la preparación, con el nombre del CHECK, cuando
+un CHECK conservado usa la columna eliminada («SQLite native DROP found known
+dependency: CHECK constraint on main.{table}.{owner} uses selected column
+{column}», o «table CHECK constraint {clause} on main.{table}» si es de tabla).
+Una tabla que la gramática de reconstrucción no puede analizar omite esta
+comprobación, y el CHECK propio de una columna nunca impide eliminarla.
 
 Para cambios seleccionados de tipo, nulabilidad o valor predeterminado, y para
 un drop aislado cuando la versión de SQLite enlazada no dispone de `DROP COLUMN`

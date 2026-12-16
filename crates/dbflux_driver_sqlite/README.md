@@ -65,6 +65,11 @@ For a pure `DROP COLUMN` request, DBFlux uses SQLite's native `DROP COLUMN`
 path first when the linked SQLite version supports it. Native drops keep SQLite's
 own acceptance rules; they are not limited by the rebuild grammar. DBFlux still
 preflights known dependencies and SQLite validates the request again at execution.
+A drop is refused at preparation, naming the CHECK, when a retained CHECK uses
+the dropped column ("SQLite native DROP found known dependency: CHECK constraint on
+main.{table}.{owner} uses selected column {column}", or "table CHECK constraint
+{clause} on main.{table}" for a table-level one). A table the rebuild grammar
+cannot parse skips this check, and a column's own CHECK never blocks dropping it.
 
 For selected type, nullability, or default changes, and for a pure drop when the
 linked SQLite version has no native `DROP COLUMN`, DBFlux uses a conservative
