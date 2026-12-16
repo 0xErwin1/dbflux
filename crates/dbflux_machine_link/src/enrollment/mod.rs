@@ -268,6 +268,8 @@ impl PendingEnrollment {
     }
 
     fn commit(self) -> Result<MachineRecord, EnrollmentError> {
+        let pins = self.pins.clone();
+        let _exclusive = pins.exclusive();
         let current = self
             .store
             .get(self.machine.id())

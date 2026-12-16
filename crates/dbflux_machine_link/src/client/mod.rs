@@ -213,6 +213,21 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
+/// Closes the connection when a frame write is cancelled before it finished.
+struct CloseOnDrop<'a> {
+    shared: &'a Shared,
+    armed: bool,
+}
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared
+                .close("a request was cancelled while it was being written".to_string());
+        }
+    }
+}
+
 /// One handshaken operator connection.
 pub struct OperatorClient {
     shared: Arc<Shared>,
@@ -317,24 +332,42 @@ impl OperatorClient {
     ) -> Result<u64, ClientError> {
         let mut writer = self.shared.writer.lock().await;
         let id = writer.next_id;
-        let sequence = writer.next_sequence;
-        writer.next_id = writer.next_id.saturating_add(1);
-        writer.next_sequence = writer.next_sequence.saturating_add(1);
-
         let request = OperatorRequest {
             id,
-            sequence: Some(sequence),
+            sequence: Some(writer.next_sequence),
             session_nonce: Some(self.shared.nonce.clone()),
             op,
         };
+        // The counters advance only once the frame exists: the daemon refuses
+        // a sequence that skips a number, so a request that was never sent
+        // must not use one up.
         let frame = encode_frame(&request)?;
+        writer.next_id = writer.next_id.saturating_add(1);
+        writer.next_sequence = writer.next_sequence.saturating_add(1);
 
-        self.shared.pending().insert(id, Some(sender));
+        // Registering under the pending lock after checking `closed` leaves no
+        // window in which `close` has already drained the table: a request that
+        // loses that race fails now instead of waiting for its timeout.
+        {
+            let mut pending = self.shared.pending();
+            if let Some(reason) = self.shared.closed_reason() {
+                return Err(ClientError::Closed(reason));
+            }
+            pending.insert(id, Some(sender));
+        }
+
+        // Dropping this future part-way through the write would leave a frame
+        // prefix on the stream that the next request appends to.
+        let mut unfinished = CloseOnDrop {
+            shared: &self.shared,
+            armed: true,
+        };
         let written = async {
             writer.sink.write_all(&frame).await?;
             writer.sink.flush().await
         }
         .await;
+        unfinished.armed = false;
         if let Err(error) = written {
             self.shared.pending().remove(&id);
             let reason = format!("writing a request failed: {error}");
@@ -351,6 +384,12 @@ impl OperatorClient {
             Ok(reason) => reason.clone().unwrap_or_default(),
             Err(_) => "the connection ended".to_string(),
         }
+    }
+
+    /// Whether a caller is still waiting for a reply. Requests that timed out
+    /// or were dropped do not count.
+    pub fn has_waiting_requests(&self) -> bool {
+        self.shared.pending().values().any(Option::is_some)
     }
 
     /// Whether the connection has ended.

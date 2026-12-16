@@ -94,7 +94,7 @@ pub(crate) fn check_ssh_path(what: &'static str, path: &Path) -> Result<(), Unsa
     }
     if cfg!(windows) && has_openssh_backslash_escape(text) {
         return refuse(
-            "must not contain a backslash before a space, quote, another backslash or the end, which OpenSSH reads as an escape",
+            "must not contain a backslash before a quote, another backslash or the end, which OpenSSH reads as an escape",
         );
     }
     if text.contains(REFUSED_CHARACTERS) {
@@ -106,9 +106,10 @@ pub(crate) fn check_ssh_path(what: &'static str, path: &Path) -> Result<(), Unsa
 }
 
 /// Whether OpenSSH would read a backslash in `text` as an escape inside a
-/// quoted value: one before a space, a quote, another backslash, or at the
-/// end (where it would escape the closing quote). Plain Windows separators
-/// such as `C:\Users\Jane` are passed through.
+/// quoted value: one before a quote, another backslash, or at the end (where
+/// it would escape the closing quote). A backslash before a space is an escape
+/// only outside quotes, and the path is always quoted. Plain Windows
+/// separators such as `C:\Users\Jane` are passed through.
 pub(crate) fn has_openssh_backslash_escape(text: &str) -> bool {
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
@@ -116,7 +117,7 @@ pub(crate) fn has_openssh_backslash_escape(text: &str) -> bool {
             continue;
         }
         match characters.peek() {
-            None | Some(' ' | '\'' | '"' | '\\') => return true,
+            None | Some('\'' | '"' | '\\') => return true,
             Some(_) => {}
         }
     }

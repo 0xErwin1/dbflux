@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::record::{DEFAULT_REMOTE_SOCKET, NewMachine};
+use crate::test_support::native_path;
 
 fn machine(identity_file: Option<&str>, port: u16) -> MachineRecord {
     MachineRecord::new(NewMachine {
@@ -141,15 +142,13 @@ fn no_jump_host_is_ever_configured() {
 
 #[test]
 fn a_non_default_port_and_an_identity_file_come_from_the_record() {
-    let argv = as_strings(&build(
-        &machine(Some("/home/me/keys/id_dbflux"), 2222),
-        Path::new("/pin"),
-    ));
+    let identity = native_path("/home/me/keys/id_dbflux");
+    let argv = as_strings(&build(&machine(Some(&identity), 2222), Path::new("/pin")));
 
     for option in [
         "Port=2222",
         "IdentitiesOnly=yes",
-        "IdentityFile=\"/home/me/keys/id_dbflux\"",
+        &format!("IdentityFile=\"{identity}\""),
     ] {
         assert!(has_option(&argv, option), "missing -o {option}");
     }
@@ -255,12 +254,13 @@ fn resolved_by_openssh(machine: &MachineRecord, pin_file: &Path) -> Result<Vec<S
 
 #[test]
 fn an_identity_file_and_a_pin_path_are_quoted_for_the_ssh_config_parser() {
+    let identity = native_path("/opt/keys/op key");
     let argv = as_strings(&build(
-        &machine(Some("/opt/keys/op key"), 22),
+        &machine(Some(&identity), 22),
         Path::new("/data/with space/pins/m.known_hosts"),
     ));
 
-    assert!(has_option(&argv, "IdentityFile=\"/opt/keys/op key\""));
+    assert!(has_option(&argv, &format!("IdentityFile=\"{identity}\"")));
     assert!(has_option(
         &argv,
         "UserKnownHostsFile=\"/data/with space/pins/m.known_hosts\""
@@ -270,10 +270,10 @@ fn an_identity_file_and_a_pin_path_are_quoted_for_the_ssh_config_parser() {
 #[test]
 #[ignore = "needs an OpenSSH client on PATH"]
 fn an_accepted_identity_file_is_usable_by_openssh() {
-    let identity = "/opt/keys/op key";
+    let identity = native_path("/opt/keys/op key");
 
     let lines = resolved_by_openssh(
-        &machine(Some(identity), 22),
+        &machine(Some(&identity), 22),
         Path::new("/pin/m.known_hosts"),
     )
     .expect("ssh accepts the quoted identity file");
@@ -301,8 +301,6 @@ fn a_pin_path_with_a_space_is_one_known_hosts_file_for_openssh() {
 #[test]
 fn a_backslash_openssh_reads_as_an_escape_is_refused_on_windows() {
     for path in [
-        r"C:\Users\Jane Doe\ key",
-        r"C:\Users\Jane\ Doe\key",
         r"\\server\share\key",
         r"C:\keys\it\'s",
         r#"C:\keys\say\"hi"#,
@@ -320,6 +318,8 @@ fn a_windows_path_with_plain_backslashes_and_spaces_is_not_an_escape() {
     for path in [
         r"C:\Users\Jane Doe\.ssh\id_ed25519",
         r"C:\Program Files\dbflux\pins",
+        r"C:\Users\Jane Doe\ key",
+        r"C:\Users\Jane\ Doe\key",
         "/unix/path with space",
     ] {
         assert!(!has_openssh_backslash_escape(path), "{path}");

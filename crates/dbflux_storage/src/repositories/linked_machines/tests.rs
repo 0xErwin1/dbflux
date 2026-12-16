@@ -96,3 +96,16 @@ fn deleting_reports_whether_a_row_was_removed() {
     assert!(!repository.delete("m").expect("delete again"));
     assert_eq!(repository.get("m").expect("get"), None);
 }
+
+#[test]
+fn a_query_error_names_the_database_that_was_opened() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("linked-machines.db");
+    let repository = LinkedMachinesRepository::open_at(&path).expect("open");
+
+    let error = repository.list().expect_err("the table does not exist");
+
+    let message = error.to_string();
+    assert!(message.contains("linked-machines.db"), "{message}");
+    assert!(!message.contains("dbflux.db"), "{message}");
+}

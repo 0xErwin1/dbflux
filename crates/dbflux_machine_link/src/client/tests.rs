@@ -353,3 +353,85 @@ async fn a_request_whose_caller_goes_away_counts_as_abandoned() {
 
     assert!(client.is_closed(), "dropped requests are bounded too");
 }
+
+#[tokio::test]
+async fn an_oversized_request_does_not_consume_a_sequence_number() {
+    let (client, _hello) = connected(connect(Script::Normal).await.0.map(|pair| pair));
+    let oversized = client
+        .request(OperatorOp::OpenSession {
+            profile_id: "p".repeat(MAX_FRAME_BYTES),
+        })
+        .await;
+    assert!(matches!(oversized, Err(ClientError::Protocol(_))));
+
+    let reply = client.request(OperatorOp::ListProfiles).await;
+
+    assert!(reply.is_ok(), "{reply:?}");
+    assert!(!client.is_closed());
+}
+
+/// Accepts the first write whole (the hello), then takes three bytes of the
+/// next one and never accepts more.
+struct StallingWriter<W> {
+    inner: W,
+    writes: usize,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for StallingWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.writes += 1;
+        match self.writes {
+            1 => std::pin::Pin::new(&mut self.inner).poll_write(context, bytes),
+            2 => {
+                let prefix = &bytes[..3.min(bytes.len())];
+                std::pin::Pin::new(&mut self.inner).poll_write(context, prefix)
+            }
+            _ => std::task::Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_dropped_mid_write_closes_the_connection_instead_of_corrupting_the_next_frame() {
+    let (stream, _log) = spawn(Script::Normal);
+    let (reader, writer) = tokio::io::split(stream);
+    let writer = StallingWriter {
+        inner: writer,
+        writes: 0,
+    };
+    let (client, _hello) = OperatorClient::connect(reader, writer, &ClientConfig::default())
+        .await
+        .expect("handshake");
+
+    let dropped = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.request(OperatorOp::ListProfiles),
+    )
+    .await;
+    assert!(dropped.is_err(), "the write stalls and the caller gives up");
+
+    assert!(
+        client.is_closed(),
+        "a half-written frame poisons the stream"
+    );
+    let next = client.request(OperatorOp::ListProfiles).await;
+    assert!(matches!(next, Err(ClientError::Closed(_))), "{next:?}");
+}

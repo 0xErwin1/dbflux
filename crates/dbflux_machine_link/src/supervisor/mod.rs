@@ -18,7 +18,7 @@
 
 mod runner;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
@@ -41,6 +41,10 @@ pub const DAEMON_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// or two can be lost before the daemon would close the connection.
 const KEEPALIVE_DIVISOR: u32 = 3;
 
+/// The shortest keepalive, so an idle timeout of zero is never a busy loop. It
+/// stays below one second because the daemon accepts an idle timeout of one.
+const MIN_KEEPALIVE: Duration = Duration::from_millis(100);
+
 /// How a link behaves.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
@@ -59,14 +63,12 @@ pub struct LinkConfig {
 
 impl LinkConfig {
     /// A configuration for a daemon whose `idle_timeout` is `idle_timeout`:
-    /// the keepalive is a third of it, at least one second.
+    /// the keepalive is a third of it, at least 100 ms.
     pub fn for_daemon_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
             backoff: BackoffPolicy::default(),
             client: ClientConfig::default(),
-            keepalive_interval: Some(
-                (idle_timeout / KEEPALIVE_DIVISOR).max(Duration::from_secs(1)),
-            ),
+            keepalive_interval: Some((idle_timeout / KEEPALIVE_DIVISOR).max(MIN_KEEPALIVE)),
             keepalive_timeout: Duration::from_secs(30),
         }
     }
@@ -113,6 +115,7 @@ pub struct MachineLink {
     client: ClientSlot,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    running: Weak<()>,
 }
 
 impl MachineLink {
@@ -122,21 +125,33 @@ impl MachineLink {
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let client: ClientSlot = Arc::new(Mutex::new(None));
 
-        let task = tokio::spawn(runner::run(runner::Runner {
+        let alive = Arc::new(());
+        let running = Arc::downgrade(&alive);
+        let runner = runner::Runner {
             machine,
             deps,
             config,
             state: state_sender,
             client: client.clone(),
             shutdown: shutdown_receiver,
-        }));
+        };
+        let task = tokio::spawn(async move {
+            let _alive = alive;
+            runner::run(runner).await;
+        });
 
         Self {
             state,
             client,
             shutdown,
             task: Some(task),
+            running,
         }
+    }
+
+    /// Upgradable for as long as the supervisor task runs.
+    pub(crate) fn running(&self) -> Weak<()> {
+        self.running.clone()
     }
 
     /// The current state.

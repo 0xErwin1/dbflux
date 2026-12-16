@@ -508,7 +508,7 @@ fn the_keepalive_follows_the_idle_timeout_the_daemon_is_configured_with() {
     );
     assert_eq!(
         LinkConfig::for_daemon_idle_timeout(Duration::ZERO).keepalive_interval,
-        Some(Duration::from_secs(1)),
+        Some(MIN_KEEPALIVE),
         "never a busy loop"
     );
 }
@@ -661,4 +661,64 @@ async fn a_server_that_stops_answering_is_dropped_and_retried() {
         UnreachableReason::ConnectionLost("the server stopped answering".to_string())
     );
     link.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_link_shut_down_before_its_first_attempt_never_starts_ssh() {
+    let fixture = start(vec![Step::Serve(Script::Normal)]);
+
+    let connector = fixture.connector.clone();
+    fixture.link.shutdown().await;
+
+    assert_eq!(connector.opened(), 0);
+}
+
+#[test]
+fn a_one_second_idle_timeout_gets_a_subsecond_keepalive() {
+    let interval = LinkConfig::for_daemon_idle_timeout(Duration::from_secs(1))
+        .keepalive_interval
+        .expect("keepalive is on");
+
+    assert!(interval < Duration::from_secs(1), "{interval:?}");
+    assert!(interval > Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_queued_behind_a_slow_request_does_not_drop_the_connection() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let pins = Arc::new(new_pin_store(
+        directory.path().join("pins"),
+        FakeKeyring::new(),
+    ));
+    let machine = pinned_machine(&pins);
+    let connector = ScriptedConnector::new(vec![Step::Serve(Script::SlowFirstReply(
+        Duration::from_secs(100),
+    ))]);
+    let link = Arc::new(MachineLink::spawn(
+        machine,
+        LinkDeps {
+            pins,
+            connector,
+            clock: Arc::new(TokioClock),
+        },
+        LinkConfig {
+            keepalive_interval: Some(Duration::from_secs(60)),
+            keepalive_timeout: Duration::from_secs(10),
+            ..LinkConfig::default()
+        },
+    ));
+    reaches(&link, LinkState::is_connected).await;
+    let slow = {
+        let link = link.clone();
+        tokio::spawn(async move { link.request(OperatorOp::ListProfiles).await })
+    };
+
+    tokio::time::sleep(Duration::from_secs(90)).await;
+
+    assert!(
+        link.state().is_connected(),
+        "the probe is waiting its turn behind the request, not lost"
+    );
+    let reply = slow.await.expect("task");
+    assert!(reply.is_ok(), "{reply:?}");
 }

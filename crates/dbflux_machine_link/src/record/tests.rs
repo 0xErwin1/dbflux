@@ -142,7 +142,7 @@ fn an_identity_file_openssh_would_interpret_or_split_wrongly_is_refused() {
         "/keys/id#",
     ] {
         let mut machine = fields();
-        machine.identity_file = Some(PathBuf::from(path));
+        machine.identity_file = Some(PathBuf::from(crate::test_support::native_path(path)));
         let error = MachineRecord::new(machine).expect_err(path);
         assert_eq!(error.field, "identity file", "{path}");
     }
@@ -151,7 +151,9 @@ fn an_identity_file_openssh_would_interpret_or_split_wrongly_is_refused() {
 #[test]
 fn an_identity_file_with_a_space_is_accepted_because_it_is_quoted() {
     let mut machine = fields();
-    machine.identity_file = Some(PathBuf::from("/opt/keys/op key"));
+    machine.identity_file = Some(PathBuf::from(crate::test_support::native_path(
+        "/opt/keys/op key",
+    )));
 
     MachineRecord::new(machine).expect("a space is safe once quoted");
 }

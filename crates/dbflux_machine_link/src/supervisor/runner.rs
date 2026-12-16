@@ -81,7 +81,14 @@ impl Runner {
         }
     }
 
+    fn is_shut_down(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
     async fn attempt(&mut self, backoff: &mut Backoff) -> Outcome {
+        if self.is_shut_down() {
+            return Outcome::Shutdown;
+        }
         // Held until the attempt ends: `ssh` reads this file, and dropping it
         // removes it.
         let pin = match self.verify_pin().await {
@@ -91,6 +98,12 @@ impl Runner {
                 return Outcome::Halt;
             }
         };
+
+        // Verification can take seconds; a shutdown that arrived meanwhile must
+        // not start an SSH process that is then only dropped.
+        if self.is_shut_down() {
+            return Outcome::Shutdown;
+        }
 
         let transport = match self.deps.connector.open(&self.machine, pin.path()).await {
             Ok(transport) => transport,
@@ -191,6 +204,10 @@ impl Runner {
                 result = probe => match result {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => return SessionEnd::Closed(error.to_string()),
+                    // The server answers one request at a time, so the probe may
+                    // be queued behind a slow request that is still within its
+                    // own timeout; that connection is busy, not lost.
+                    Err(_) if client.has_waiting_requests() => {}
                     Err(_) => {
                         return SessionEnd::Closed(
                             "the server stopped answering".to_string(),

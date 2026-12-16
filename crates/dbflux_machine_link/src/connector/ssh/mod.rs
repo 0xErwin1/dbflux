@@ -77,8 +77,31 @@ pub(crate) fn bridge_environment(
 
     environment
         .into_iter()
-        .filter(|(name, _)| name.to_str().is_some_and(|name| allowed.contains(&name)))
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| is_allowed(name, &allowed, cfg!(windows)))
+        })
         .collect()
+}
+
+/// Windows variable names are case-insensitive (`Path`, `SYSTEMROOT`), so the
+/// allowlist would otherwise drop the very entries it names.
+fn is_allowed(name: &str, allowed: &[&str], case_insensitive: bool) -> bool {
+    allowed.iter().any(|allowed| {
+        if case_insensitive {
+            allowed.eq_ignore_ascii_case(name)
+        } else {
+            *allowed == name
+        }
+    })
+}
+
+/// Appends `bytes`, then drops the oldest ones past `limit`: the last lines of
+/// stderr are the ones that say why ssh stopped.
+fn push_tail(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    buffer.extend_from_slice(bytes);
+    let excess = buffer.len().saturating_sub(limit);
+    buffer.drain(..excess);
 }
 
 #[async_trait]
@@ -123,9 +146,8 @@ async fn capture_stderr(mut stderr: ChildStderr, captured: Arc<Mutex<Vec<u8>>>) 
             Ok(0) | Err(_) => return,
             Ok(read) => {
                 let mut buffer = captured.lock().unwrap_or_else(PoisonError::into_inner);
-                let room = STDERR_LIMIT.saturating_sub(buffer.len());
-                if let Some(kept) = chunk.get(..read.min(room)) {
-                    buffer.extend_from_slice(kept);
+                if let Some(received) = chunk.get(..read) {
+                    push_tail(&mut buffer, received, STDERR_LIMIT);
                 }
             }
         }

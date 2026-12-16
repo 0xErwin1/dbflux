@@ -6,9 +6,10 @@
 //! block (SQLite, the keyring, the file system): call them from a background
 //! task, never from the UI thread.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use dbflux_core::SecretStore;
 
@@ -31,6 +32,8 @@ pub enum LinksError {
     UnknownMachine,
     /// The machine has no confirmed pin, so it cannot connect.
     NotEnrolled,
+    /// The machine already has a supervised link that has not stopped.
+    AlreadyConnected,
     Enrollment(EnrollmentError),
     Pin(PinWriteError),
 }
@@ -44,6 +47,10 @@ impl fmt::Display for LinksError {
             Self::NotEnrolled => write!(
                 formatter,
                 "the machine's host key is not pinned yet; enroll it first"
+            ),
+            Self::AlreadyConnected => write!(
+                formatter,
+                "the machine already has a link; shut it down before connecting again"
             ),
             Self::Enrollment(error) => write!(formatter, "{error}"),
             Self::Pin(error) => write!(formatter, "{error}"),
@@ -60,6 +67,9 @@ pub struct MachineLinks {
     connector: Arc<dyn Connector>,
     clock: Arc<dyn Clock>,
     config: LinkConfig,
+    /// One entry per machine that was connected: alive while its supervisor
+    /// task runs, so a second `connect` cannot start a second SSH process.
+    links: Mutex<HashMap<String, Weak<()>>>,
 }
 
 impl MachineLinks {
@@ -78,6 +88,7 @@ impl MachineLinks {
             connector,
             clock,
             config,
+            links: Mutex::new(HashMap::new()),
         }
     }
 
@@ -136,7 +147,12 @@ impl MachineLinks {
         if machine.enrollment() != EnrollmentState::Pinned {
             return Err(LinksError::NotEnrolled);
         }
-        Ok(MachineLink::spawn(
+        let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        links.retain(|_, running| running.strong_count() > 0);
+        if links.contains_key(id) {
+            return Err(LinksError::AlreadyConnected);
+        }
+        let link = MachineLink::spawn(
             machine,
             LinkDeps {
                 pins: self.pins.clone(),
@@ -144,7 +160,9 @@ impl MachineLinks {
                 clock: self.clock.clone(),
             },
             self.config.clone(),
-        ))
+        );
+        links.insert(id.to_string(), link.running());
+        Ok(link)
     }
 
     /// Forgets a machine: its pin, the keyring copy and its record. Linking it
@@ -158,6 +176,7 @@ impl MachineLinks {
     /// under the machine's own id, which no later enrollment reuses (a new
     /// link gets a new id), so it cannot vouch for anything.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
+        let _exclusive = self.pins.exclusive();
         self.pins.remove_file(id).map_err(LinksError::Pin)?;
         let deleted = self.store.delete(id).map_err(LinksError::Store)?;
         if let Err(error) = self.pins.remove_keyring_copy(id) {

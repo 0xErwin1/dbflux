@@ -17,7 +17,6 @@ struct Fixture {
     machine: MachineRecord,
 }
 
-/// A machine whose pin for `key(1)` was written by the store.
 fn pinned() -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = FakeKeyring::new();
@@ -440,7 +439,7 @@ fn a_pin_directory_reached_through_a_symlinked_parent_checks_the_real_ancestors(
     let problem = store.verify(&machine).expect_err("refused");
 
     assert!(
-        matches!(&problem, PinProblem::FileInsecure(reason) if reason.contains("open")),
+        matches!(&problem, PinProblem::FileInsecure(reason) if reason.contains(open.to_str().expect("utf-8 path"))),
         "{problem:?}"
     );
 }
@@ -464,4 +463,78 @@ fn creating_the_store_removes_run_directories_a_crash_left_behind() {
         store.verify(&fixture.machine).is_ok(),
         "the stored pin is untouched"
     );
+}
+
+#[test]
+fn a_directory_holding_the_symlink_to_the_pin_directory_is_checked_too() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let loose = directory.path().join("loose");
+    let private = directory.path().join("private");
+    fs::create_dir_all(&loose).expect("dirs");
+    fs::create_dir_all(&private).expect("dirs");
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).expect("chmod");
+    symlink(&private, loose.join("link")).expect("symlink");
+    let store = new_pin_store(loose.join("link").join("pins"), FakeKeyring::new());
+    let machine = sample_machine();
+    store.write(&machine, &key(1)).expect("write");
+    let machine = machine.with_pin(key(1).fingerprint());
+    assert!(store.verify(&machine).is_ok(), "private ancestors pass");
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o777)).expect("chmod");
+
+    let problem = store.verify(&machine).expect_err("refused");
+
+    assert!(
+        matches!(&problem, PinProblem::FileInsecure(reason) if reason.contains(loose.to_str().expect("utf-8 path"))),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn enrollment_is_refused_up_front_under_a_parent_others_can_write_to() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let shared = directory.path().join("shared");
+    fs::create_dir(&shared).expect("dir");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let keyring = FakeKeyring::new();
+    let store = new_pin_store(shared.join("pins"), keyring.clone());
+    let machine = sample_machine();
+
+    let error = store.write(&machine, &key(1)).expect_err("refused");
+
+    assert!(matches!(error, PinWriteError::Io(_)), "{error:?}");
+    assert!(!store.pin_path(machine.id()).exists());
+    assert_eq!(keyring.len(), 0);
+}
+
+#[test]
+fn publishing_a_pin_never_replaces_one_that_appeared_meanwhile() {
+    let fixture = pinned();
+    let path = fixture.store.pin_path(fixture.machine.id());
+    let before = fs::read(&path).expect("read");
+
+    let error = write_private_file(&path, b"another key\n").expect_err("refused");
+
+    assert_eq!(error, PinWriteError::Exists);
+    assert_eq!(fs::read(&path).expect("read"), before);
+    let leftovers: Vec<_> = fs::read_dir(path.parent().expect("directory"))
+        .expect("list")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn a_symlinked_pin_directory_is_not_cleaned_through_the_link() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let target = directory.path().join("target");
+    let stale = target.join("run-00000000-0000-0000-0000-000000000000");
+    fs::create_dir_all(&stale).expect("dirs");
+    let link = directory.path().join("pins");
+    symlink(&target, &link).expect("symlink");
+
+    let _store = PinStore::new(link, FakeKeyring::new()).expect("store");
+
+    assert!(stale.exists(), "nothing behind the link is removed");
 }

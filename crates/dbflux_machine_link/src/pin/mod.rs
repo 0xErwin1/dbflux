@@ -191,6 +191,9 @@ impl Drop for VerifiedPin {
 pub struct PinStore {
     directory: PathBuf,
     keyring: Arc<dyn SecretStore>,
+    /// Held while a pin is committed and while a machine is unlinked, so an
+    /// unlink cannot finish between a commit's checks and its pin file.
+    exclusive: std::sync::Mutex<()>,
 }
 
 /// Removes the `run-*` copies a crash or a kill left behind. They hold only
@@ -200,6 +203,9 @@ pub struct PinStore {
 /// retried. Only real directories are removed, never what a symlink points
 /// to, and a failure is logged rather than refusing the store.
 fn remove_stale_run_directories(directory: &Path) {
+    if fs::symlink_metadata(directory).is_ok_and(|metadata| !metadata.file_type().is_dir()) {
+        return;
+    }
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -242,7 +248,18 @@ impl PinStore {
         }
         check_ssh_path("pin directory", &directory)?;
         remove_stale_run_directories(&directory);
-        Ok(Self { directory, keyring })
+        Ok(Self {
+            directory,
+            keyring,
+            exclusive: std::sync::Mutex::new(()),
+        })
+    }
+
+    /// Serializes the enrollment commit with unlinking a machine.
+    pub(crate) fn exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.exclusive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Where a machine's pin file lives.
@@ -351,9 +368,10 @@ impl PinStore {
         }
 
         platform::ensure_private_directory(&self.directory).map_err(PinWriteError::Io)?;
+        platform::check_ancestors(&self.directory).map_err(PinWriteError::Io)?;
 
         let line = pin_line(&machine.known_hosts_pattern(), key);
-        write_private_file(&path, line.as_bytes()).map_err(PinWriteError::Io)?;
+        write_private_file(&path, line.as_bytes())?;
 
         let copy = SecretString::from(digest_of(line.as_bytes()));
         if let Err(error) = self.keyring.set(&Self::keyring_entry(machine.id()), &copy) {
@@ -426,23 +444,37 @@ fn parse_pin_file(contents: &[u8], expected_pattern: &str) -> Result<HostKey, Pi
     HostKey::from_base64(encoded).map_err(|error| PinProblem::FileMalformed(error.to_string()))
 }
 
-/// Creates the file exclusively with mode `0600` from the first byte, so the
-/// key is never readable by another user, not even briefly.
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
-    let temporary = path.with_extension("known_hosts.tmp");
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
-    }
+/// Creates the file with mode `0600` from the first byte, so the key is never
+/// readable by another user, not even briefly. It is written under a unique
+/// name and published with a hard link, which fails when `path` exists: two
+/// concurrent enrollments cannot replace each other's pin, and a reader never
+/// sees a half-written one.
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PinWriteError> {
+    let io_error = |error: std::io::Error| PinWriteError::Io(error.to_string());
+    let temporary = path.with_extension(format!("known_hosts.{}.tmp", uuid::Uuid::new_v4()));
 
-    let mut file = platform::create_private_file(&temporary).map_err(|error| error.to_string())?;
-    file.write_all(contents)
-        .map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
+    let mut file = platform::create_private_file(&temporary).map_err(io_error)?;
+    let written = file
+        .write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(io_error);
     drop(file);
-
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
+    let published = written.and_then(|()| {
+        fs::hard_link(&temporary, path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                PinWriteError::Exists
+            } else {
+                io_error(error)
+            }
+        })
+    });
+    if let Err(error) = fs::remove_file(&temporary) {
+        log::warn!(
+            "could not remove the temporary pin file {}: {error}",
+            temporary.display()
+        );
+    }
+    published
 }
 
 #[cfg(unix)]
@@ -471,14 +503,19 @@ mod platform {
     /// Refuses a pin directory whose parents another user could rewrite: a
     /// parent that group or others can write to (without the sticky bit) lets
     /// them rename the pin directory away and put their own in its place.
-    /// The path is resolved first and the ancestors of the resolved path are
-    /// checked, because a platform's own layout may use symlinks (`/var`, a
-    /// relocated home) and the directories a link leads through are the ones
-    /// that matter.
+    /// Both walks are needed. The resolved path's ancestors are the real
+    /// directories a platform's own symlinks (`/var`, a relocated home) lead
+    /// through; the configured path's ancestors include the directory that
+    /// holds a symlink, which whoever can write to it can retarget.
     pub(super) fn check_ancestors(path: &Path) -> Result<(), String> {
         let resolved =
             fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        for ancestor in resolved.ancestors().skip(1) {
+        check_chain(&resolved)?;
+        check_chain(path)
+    }
+
+    fn check_chain(path: &Path) -> Result<(), String> {
+        for ancestor in path.ancestors().skip(1) {
             if ancestor.as_os_str().is_empty() {
                 continue;
             }

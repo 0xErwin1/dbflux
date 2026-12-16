@@ -169,3 +169,52 @@ async fn an_enrolled_machine_connects_and_reports_why_it_cannot() {
 
     link.shutdown().await;
 }
+
+async fn enrolled(fixture: &Fixture) -> MachineRecord {
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+    machine
+}
+
+#[tokio::test]
+async fn a_machine_has_one_supervised_link_until_it_stops() {
+    let fixture = fixture();
+    let machine = enrolled(&fixture).await;
+
+    let first = fixture.links.connect(machine.id()).expect("connect");
+    let second = fixture.links.connect(machine.id());
+    assert_eq!(second.err(), Some(LinksError::AlreadyConnected));
+
+    first.shutdown().await;
+    let again = fixture.links.connect(machine.id()).expect("connect again");
+    again.shutdown().await;
+}
+
+#[tokio::test]
+async fn unlinking_waits_for_an_enrollment_commit_in_flight() {
+    let fixture = fixture();
+    let machine = enrolled(&fixture).await;
+    let pins = fixture.links.pins.clone();
+    let guard = pins.exclusive();
+    let links = Arc::new(fixture.links);
+    let unlinking = {
+        let links = links.clone();
+        let id = machine.id().to_string();
+        std::thread::spawn(move || links.unlink(&id))
+    };
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !unlinking.is_finished(),
+        "unlink holds off while a commit runs"
+    );
+
+    drop(guard);
+    assert!(unlinking.join().expect("thread").expect("unlink"));
+}

@@ -5,8 +5,10 @@ use super::*;
 use crate::test_support::{sample_fields, sample_machine};
 
 struct Fixture {
-    _directory: tempfile::TempDir,
+    // Fields drop in order: the runtime closes its SQLite files before the
+    // directory holding them is removed, which Windows refuses otherwise.
     _runtime: StorageRuntime,
+    _directory: tempfile::TempDir,
     store: SqliteMachineStore,
 }
 
@@ -15,8 +17,8 @@ fn fixture() -> Fixture {
     let runtime = StorageRuntime::for_path(directory.path().join("dbflux.db")).expect("runtime");
     let store = SqliteMachineStore::new(runtime.dbflux_db_path().to_path_buf());
     Fixture {
-        _directory: directory,
         _runtime: runtime,
+        _directory: directory,
         store,
     }
 }

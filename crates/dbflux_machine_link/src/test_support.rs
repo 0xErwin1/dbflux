@@ -1,6 +1,3 @@
-//! Fixtures shared by this crate's tests: an in-memory keyring, an in-memory
-//! machine store and a sample machine.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -89,7 +86,6 @@ impl SecretStore for FakeKeyring {
     }
 }
 
-/// A pin store over `directory`, which a test builds from a temp dir.
 pub(crate) fn new_pin_store(directory: std::path::PathBuf, keyring: Arc<FakeKeyring>) -> PinStore {
     PinStore::new(directory, keyring).expect("a test pin directory is safe for ssh")
 }
@@ -192,7 +188,6 @@ pub(crate) fn sample_fields() -> NewMachine {
     }
 }
 
-/// An unenrolled machine with a fixed id.
 pub(crate) fn sample_machine() -> MachineRecord {
     MachineRecord::restore(
         "machine-1".to_string(),
@@ -201,4 +196,14 @@ pub(crate) fn sample_machine() -> MachineRecord {
         EnrollmentState::Unenrolled,
     )
     .expect("valid sample machine")
+}
+
+/// `/keys/id` is rooted but not absolute on Windows, so fixtures that must pass
+/// the absolute-path check get a drive there.
+pub(crate) fn native_path(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_string()
+    }
 }

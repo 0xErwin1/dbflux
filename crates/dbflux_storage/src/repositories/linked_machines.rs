@@ -35,9 +35,9 @@ impl LinkedMachinesRepository {
         &self.conn
     }
 
-    fn sqlite_error(source: rusqlite::Error) -> StorageError {
+    fn sqlite_error(&self, source: rusqlite::Error) -> StorageError {
         StorageError::Sqlite {
-            path: "dbflux.db".into(),
+            path: self.conn().path().unwrap_or_default().into(),
             source,
         }
     }
@@ -54,14 +54,14 @@ impl LinkedMachinesRepository {
                 ORDER BY position, created_at
                 "#,
             )
-            .map_err(Self::sqlite_error)?;
+            .map_err(|source| self.sqlite_error(source))?;
 
         let rows = statement
             .query_map([], Self::read_row)
-            .map_err(Self::sqlite_error)?;
+            .map_err(|source| self.sqlite_error(source))?;
 
         rows.collect::<Result<Vec<_>, _>>()
-            .map_err(Self::sqlite_error)
+            .map_err(|source| self.sqlite_error(source))
     }
 
     /// One linked machine by id.
@@ -78,7 +78,7 @@ impl LinkedMachinesRepository {
                 Self::read_row,
             )
             .optional()
-            .map_err(Self::sqlite_error)
+            .map_err(|source| self.sqlite_error(source))
     }
 
     /// Inserts a machine after the existing ones, or updates the display name,
@@ -119,7 +119,7 @@ impl LinkedMachinesRepository {
                     machine.enrollment,
                 ],
             )
-            .map_err(Self::sqlite_error)?;
+            .map_err(|source| self.sqlite_error(source))?;
 
         Ok(())
     }
@@ -137,7 +137,7 @@ impl LinkedMachinesRepository {
                 "#,
                 params![id, fingerprint],
             )
-            .map_err(Self::sqlite_error)?;
+            .map_err(|source| self.sqlite_error(source))?;
 
         Ok(updated > 0)
     }
@@ -147,7 +147,7 @@ impl LinkedMachinesRepository {
         let removed = self
             .conn()
             .execute("DELETE FROM cfg_linked_machines WHERE id = ?1", params![id])
-            .map_err(Self::sqlite_error)?;
+            .map_err(|source| self.sqlite_error(source))?;
 
         Ok(removed > 0)
     }
