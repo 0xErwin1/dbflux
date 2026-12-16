@@ -311,7 +311,6 @@ fn keyscan_output_yields_the_ed25519_key_and_skips_comments_and_other_types() {
 #[test]
 fn keyscan_output_without_a_usable_ed25519_key_is_refused() {
     for output in [
-        "",
         "# only a comment\n",
         "vps ssh-rsa AAAAB3NzaC1yc2E\n",
         "vps ssh-ed25519 !!!notbase64\n",
@@ -323,6 +322,61 @@ fn keyscan_output_without_a_usable_ed25519_key_is_refused() {
             "{output:?}"
         );
     }
+}
+
+#[test]
+fn keyscan_output_with_nothing_in_it_means_nothing_answered() {
+    for output in ["", "\n", "  \n\n"] {
+        assert_eq!(
+            parse_keyscan_output(output),
+            Err(ScanError::Unreachable),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn a_server_that_answers_without_an_ed25519_key_is_not_unreachable() {
+    assert_eq!(
+        parse_keyscan_output("# 192.0.2.1:22 SSH-2.0-OpenSSH_9.6\n"),
+        Err(ScanError::NoEd25519Key)
+    );
+}
+
+/// Runs the production scanner against a stand-in `ssh-keyscan` that prints
+/// `stdout` and exits with `status`.
+async fn scan_with_fake_keyscan(stdout: &str, status: i32) -> Result<HostKey, ScanError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("a temp dir");
+    let program = directory.path().join("ssh-keyscan");
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\ncat <<'EOF'\n{stdout}EOF\nexit {status}\n"),
+    )
+    .expect("write the stand-in");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+        .expect("make it executable");
+
+    KeyscanProcess { program }.scan("203.0.113.42", 22).await
+}
+
+#[tokio::test]
+async fn a_host_with_nothing_listening_is_unreachable_not_a_missing_key() {
+    // `ssh-keyscan` exits 1 with empty output when the connection is refused.
+    assert_eq!(
+        scan_with_fake_keyscan("", 1).await,
+        Err(ScanError::Unreachable)
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_answers_without_an_ed25519_key_is_a_missing_key() {
+    // Exit 1 as well, but the banner comment proves something answered.
+    assert_eq!(
+        scan_with_fake_keyscan("# 203.0.113.42:22 SSH-2.0-OpenSSH_9.6\n", 1).await,
+        Err(ScanError::NoEd25519Key)
+    );
 }
 
 /// A machine that has never been stored: the key is fetched for a validated

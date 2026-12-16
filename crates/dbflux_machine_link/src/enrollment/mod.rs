@@ -44,6 +44,9 @@ pub enum ScanError {
     Spawn(String),
     /// The server did not answer in time.
     TimedOut,
+    /// Nothing answered: the connection was refused, the name did not
+    /// resolve or the network is down, so `ssh-keyscan` printed nothing.
+    Unreachable,
     /// The server offered no `ssh-ed25519` key.
     NoEd25519Key,
 }
@@ -53,6 +56,7 @@ impl fmt::Display for ScanError {
         match self {
             Self::Spawn(reason) => write!(formatter, "could not run ssh-keyscan: {reason}"),
             Self::TimedOut => write!(formatter, "the server did not present a host key in time"),
+            Self::Unreachable => write!(formatter, "no SSH server answered at that address"),
             Self::NoEd25519Key => write!(
                 formatter,
                 "the server presented no ssh-ed25519 host key, the only type the link accepts"
@@ -155,7 +159,14 @@ pub(crate) fn parse_keyscan_output(output: &str) -> Result<HostKey, ScanError> {
             return Ok(key);
         }
     }
-    Err(ScanError::NoEd25519Key)
+    // A server that answers always makes `ssh-keyscan` print its banner as a
+    // `#` comment on stdout, even when it offers no ed25519 key. Empty output
+    // means nothing answered, whatever the exit status.
+    if output.trim().is_empty() {
+        Err(ScanError::Unreachable)
+    } else {
+        Err(ScanError::NoEd25519Key)
+    }
 }
 
 /// Why the fingerprint the user gave back was refused.
