@@ -1,5 +1,9 @@
 //! Filesystem Unix sockets for daemon mode (C6, C10', C2').
 //!
+//! Only the operator protocol types (`operator_protocol`) exist on every
+//! platform: the desktop's linked-machines client speaks them over SSH on
+//! Windows too. The socket transport below is Unix-only.
+//!
 //! The desktop keeps using [`crate::socket`] names on the `GenericNamespaced`
 //! transport: an abstract-namespace socket on Linux, a socket file in `/tmp` on
 //! macOS. Daemon mode does not use it.
@@ -60,25 +64,37 @@
 //! 4. [`connect_daemon_socket`] verifies the server's uid on the client side and
 //!    drops the stream on a mismatch.
 
+#[cfg(unix)]
 mod activation;
+#[cfg(unix)]
 mod directory;
+#[cfg(unix)]
 mod error;
+#[cfg(unix)]
 mod group;
+#[cfg(unix)]
 mod identity;
+#[cfg(unix)]
 mod listener;
 mod operator_protocol;
+#[cfg(unix)]
 mod peer;
-
+#[cfg(unix)]
 pub use activation::{
     ACTIVATION_VARIABLES, AGENT_SOCKET_NAME, FIRST_INHERITED_FD, InheritedChannelListeners,
     InheritedSockets, OPERATOR_SOCKET_NAME, clear_activation_environment,
     clear_activation_variables, inherited_sockets, prepare_inherited_fds,
     take_inherited_channel_listeners,
 };
+#[cfg(unix)]
 pub use directory::{SocketDirectory, SocketDirectoryPolicy, verify_socket_directory};
+#[cfg(unix)]
 pub use error::DaemonSocketError;
+#[cfg(unix)]
 pub use group::resolve_group_gid;
+#[cfg(unix)]
 pub use identity::UidIdentityMap;
+#[cfg(unix)]
 pub use listener::{
     AdoptedSocketSpec, DaemonListener, DaemonSocketOptions, FileIdentity, SOCKET_DIRECTORY_MODE,
     SOCKET_FILE_MODE, adopt_daemon_listener, bind_daemon_listener, socket_file_path,
@@ -90,9 +106,10 @@ pub use operator_protocol::{
     OperatorReply, OperatorRequest, OperatorResponse, OperatorSecret, PendingApprovalSummary,
     ProfileSummary, SecretValue, error_code,
 };
+#[cfg(unix)]
 pub use peer::{
     AcceptOutcome, PeerConnection, PeerPolicy, PeerRefusal, connect_daemon_socket, current_uid,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
