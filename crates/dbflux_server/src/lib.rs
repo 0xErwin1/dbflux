@@ -18,6 +18,10 @@ pub mod daemon;
 #[cfg(unix)]
 pub mod store;
 
+/// Registering agents' client ids as trusted clients (C2').
+#[cfg(unix)]
+pub mod trust;
+
 /// The operator channel: the daemon's second socket, serving the desktop
 /// (T6).
 #[cfg(unix)]

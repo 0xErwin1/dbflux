@@ -28,7 +28,12 @@ daemon derives the agent's identity from the kernel uid of the connection.
   owner, and a daemon owned by uid 0 is refused unless `--dev` is given.
 - No identity of its own: there is no `--client-id`, and one is a usage error.
   The daemon reads the uid the kernel attests (C2').
-- Tokio is the only dependency. No `dbflux_*` crate, no storage, no driver and
+- Marks itself non-dumpable (`PR_SET_DUMPABLE=0`) and sets the core-file limit to
+  zero (`RLIMIT_CORE=0`, soft and hard) before it connects, and refuses to run if
+  the kernel refuses either (exit 1). The operator's unlock passphrase crosses
+  this process, so a core dump or an attached debugger must not be able to read
+  it (C11). Off Linux only the core-file limit applies.
+- Tokio (and the libc it already links) is the only dependency. No `dbflux_*` crate, no storage, no driver and
   no GUI: `python3 scripts/lint.py agent-deps` fails when one appears.
 - Exit codes: `0` after a clean end, `1` when the daemon is unreachable or the
   forwarder refuses it, `2` for a usage error. Diagnostics go to stderr; stdout
@@ -36,8 +41,14 @@ daemon derives the agent's identity from the kernel uid of the connection.
 
 ## Limitations
 
-- `--socket <path>` and `--dev` exist for development only. Production uses the
-  compiled-in path and never a root-owned daemon.
+- `--socket <path>` is how the **operator** bridge reaches the operator socket:
+  the operator's SSH key runs `dbflux-agent --socket /run/dbflux/operator.sock`
+  (`packaging/headless/authorized_keys.operator.example`). An agent's key passes
+  no argument and uses the compiled-in agent socket. Every `--socket` path goes
+  through the same checks: a root-owned directory, a socket file that is not a
+  symlink, and a peer whose kernel uid is the socket's owner.
+- `--dev` exists for development only: it accepts a daemon owned by uid 0 and a
+  socket directory the checks would refuse. Production never uses it.
 - The forwarder does not authenticate the agent. One OS user per agent, the
   kernel uid check on the daemon side and the `restrict` SSH options are what
   separate agents from each other and from the operator (C2', C4).

@@ -1,0 +1,40 @@
+# The operator socket of the DBFlux daemon: the desktop's channel for linked
+# machines, approvals and unlock (docs/HEADLESS_SERVER.md § Deployment).
+#
+# Socket activation, the two-unit split and the drift test are explained in
+# dbflux-server-agent.socket; only what differs is justified here.
+
+[Unit]
+Description=DBFlux daemon operator socket (desktop link over SSH forced command)
+Documentation=https://github.com/0xErwin1/dbflux/blob/main/docs/HEADLESS_SERVER.md
+
+[Socket]
+# C10': a filesystem socket in the same root-owned directory as the agent
+# socket (C6).
+ListenStream=/run/dbflux/operator.sock
+
+# C10': identical to the agent socket's directory, which systemd creates once.
+DirectoryMode=0711
+
+# C10', C4: owner dbflux, group dbflux-operator, mode 0660. The group is not
+# the agents' group, so no agent user can open this socket, and the daemon
+# refuses to start when the two groups are the same. The daemon additionally
+# admits only the one operator uid from daemon.toml.
+SocketUser=dbflux
+SocketGroup=dbflux-operator
+SocketMode=0660
+
+# C2', C6: see dbflux-server-agent.socket.
+Accept=no
+
+# C10': must equal the daemon's OPERATOR_SOCKET_NAME.
+FileDescriptorName=operator
+
+# C10': see dbflux-server-agent.socket.
+Service=dbflux-server.service
+
+# C11: see dbflux-server-agent.socket.
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

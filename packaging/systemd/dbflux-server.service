@@ -1,0 +1,170 @@
+# The DBFlux headless daemon (docs/HEADLESS_SERVER.md § Deployment).
+#
+# It starts only through its two sockets (C10), runs as the unprivileged
+# `dbflux` user, and owns dbflux.db and the encrypted store. The paths
+# /usr/lib/dbflux and /usr/bin/sha256sum are the ones scripts/setup-headless-
+# server.sh installs; the Nix package rewrites them to the store.
+#
+# Every directive carries the row of the security design it enforces
+# (odd/headless-server/round1-corrections.md and round2-corrections.md; round 2
+# replaces the rows it names). scripts/test_headless_packaging.py fails when a
+# directive loses its comment or a required directive disappears.
+
+[Unit]
+Description=DBFlux headless daemon
+Documentation=https://github.com/0xErwin1/dbflux/blob/main/docs/HEADLESS_SERVER.md
+
+# C10: the daemon is activated by these sockets and by nothing else, and it
+# cannot run without both of them.
+Requires=dbflux-server-agent.socket dbflux-server-operator.socket
+After=dbflux-server-agent.socket dbflux-server-operator.socket
+
+# C11: a daemon that refuses to start (a bad configuration, a digest mismatch)
+# must not restart in a tight loop and flood the audit log with refusals.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# C10: `exec` reports a missing or non-executable binary as a start failure
+# instead of a started unit.
+Type=exec
+
+# C4: the daemon is its own OS user, distinct from every agent user and from
+# the operator. It refuses to run as uid 0.
+User=dbflux
+Group=dbflux
+
+# C11: before the daemon runs, the installed binaries must hash to the values
+# in a root-owned file. The file lists dbflux-server and dbflux-agent from the
+# signed release, so a replaced or truncated binary stops the unit. It runs
+# inside this unit's sandbox, as `dbflux`, which cannot write the file or the
+# binaries (ProtectSystem=strict, root ownership).
+ExecStartPre=/usr/bin/sha256sum --check --strict /etc/dbflux/dbflux.sha256
+
+# C3, C11: the long-lived daemon; the only process that opens dbflux.db.
+ExecStart=/usr/lib/dbflux/dbflux-server daemon --config /etc/dbflux/daemon.toml
+
+# C11: a failed daemon comes back at the next connection or after a pause, but
+# a configuration refusal is not retried more than StartLimitBurst times.
+Restart=on-failure
+RestartSec=2s
+
+# C11: on SIGTERM the daemon tears down in bounded stages
+# (crates/dbflux_server/src/daemon/mod.rs): four stages of up to 10 s each
+# (operator statements, operator sessions, agent connections, agent clients)
+# and an audit drain of up to 15 s, 55 s in all, plus the operator's refusal
+# rows (one audit write of up to 6 s). 90 s covers that sum with margin, so
+# systemd never kills the daemon halfway through writing its audit trail.
+TimeoutStopSec=90s
+
+# C11: no core file, so a crash cannot write the unlocked store key or a
+# secret out of memory. The daemon also sets PR_SET_DUMPABLE=0 itself.
+LimitCORE=0
+
+# C4, C11: no setuid or file-capability binary can raise the daemon's
+# privileges, so a daemon bug does not become root.
+NoNewPrivileges=yes
+
+# C4, C11: the daemon holds no capability at all, and none can be acquired. It
+# binds nothing privileged (systemd hands it its sockets).
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# C11: the whole file system is read-only to the daemon except the state
+# directory below, so it cannot replace its own binary or the digest file.
+# C8': no InaccessiblePaths= here. The embedded engines are not in the daemon;
+# they run in a separate worker process, not in this unit.
+ProtectSystem=strict
+
+# C11: the one writable place, owned by `dbflux` with mode 0700. It holds
+# dbflux.db (through XDG_DATA_HOME below), the encrypted store
+# (/var/lib/dbflux/store.db, the daemon's default) and the daemon's config,
+# cache and state directories. No other user can read it.
+StateDirectory=dbflux dbflux/config dbflux/cache dbflux/state
+StateDirectoryMode=0700
+
+# C5: the daemon resolves values only through the encrypted store and files
+# under $CREDENTIALS_DIRECTORY, which systemd creates for this unit. The
+# optional physical-TPM credential is added by physical-tpm.conf.example,
+# never here (C9').
+
+# C11: the sandbox's own /tmp, so a scratch file is not visible to, or
+# plantable by, another user.
+PrivateTmp=yes
+
+# C11: /home, /root and /run/user are empty to the daemon; it needs none of
+# them (HOME points into the state directory).
+ProtectHome=yes
+
+# C11: /dev holds only the pseudo-devices (null, zero, urandom), never a block
+# or raw device.
+PrivateDevices=yes
+
+# C11: the daemon's HOME and the XDG directories are in its state directory,
+# so dbflux.db is /var/lib/dbflux/dbflux.db and nothing is written under the
+# real home of anyone.
+Environment=HOME=/var/lib/dbflux
+Environment=XDG_DATA_HOME=/var/lib
+Environment=XDG_CONFIG_HOME=/var/lib/dbflux/config
+Environment=XDG_CACHE_HOME=/var/lib/dbflux/cache
+Environment=XDG_STATE_HOME=/var/lib/dbflux/state
+
+# C6, S6: the daemon opens unix sockets (its own and the driver and provider
+# endpoints) and reaches databases over inet, so unix and inet are the only
+# families. Netlink, packet and raw sockets are refused.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# C1', S6: the daemon's TLS and driver egress needs the network, so the
+# unit's network namespace is the host's. PrivateNetwork= would cut the
+# databases off.
+
+# C2', C4: PrivateUsers= is deliberately absent. A user namespace remaps the
+# uids SO_PEERCRED reports, which would break the uid-to-client-id mapping the
+# whole agent identity rests on.
+
+# C11: no process can reach outside the daemon's own view of /proc, or see
+# other users' processes.
+ProtectProc=invisible
+ProcSubset=pid
+
+# C11: a daemon bug cannot tune the kernel, load modules, read the kernel log,
+# change the clock or the host name, or write the control groups.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# C11: no new namespaces, real-time scheduling or set-id files, and no
+# personality switch, which are the common routes from a code-execution bug to
+# a sandbox escape.
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+# C11: memory is never both writable and executable, so a bug cannot turn
+# written data into code. Compatible because the server build has no JIT
+# (no Lua, no DuckDB; hooks and Lua are off by default, M7).
+MemoryDenyWriteExecute=yes
+
+# C11: a system-call allowlist for ordinary services, minus the privileged
+# calls (set-id, chown, capability changes) the daemon never makes.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+# C11: files the daemon creates are private by default.
+UMask=0077
+
+# C11: no SysV IPC objects or session keyring outlive the daemon, and its
+# kernel keyring (where a key could land) is its own.
+RemoveIPC=yes
+KeyringMode=private
+
+# C11: nothing but the sockets, files and pseudo-devices above.
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target
