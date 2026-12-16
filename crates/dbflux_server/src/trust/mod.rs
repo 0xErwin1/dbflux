@@ -15,6 +15,11 @@
 //! user, and it refuses to run as root: a root-owned database file or `-wal`
 //! sidecar would stop the daemon from opening its own storage.
 //!
+//! Two `trust-client` commands at once would each read the list, change their
+//! copy and replace the whole list, and the later write would undo the earlier
+//! one. Every change therefore holds an exclusive lock on a sidecar file next to
+//! the database ([`TrustLock`]) from before it reads until after its audit row.
+//!
 //! A daemon that is running does not have to stop first. SQLite in WAL mode
 //! admits one writer at a time and the storage layer waits up to five seconds
 //! for it, so the two processes cannot corrupt each other. What the daemon does
@@ -56,7 +61,8 @@ pub fn run(command: TrustClientCommand) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("dbflux-server: {error}");
+            // Nothing is left to report to when stderr itself is closed.
+            writeln!(std::io::stderr(), "dbflux-server: {error}").ok();
             2
         }
     }
@@ -75,6 +81,8 @@ pub(crate) enum TrustError {
         context: &'static str,
         reason: String,
     },
+    /// The lock that serializes `trust-client` commands could not be taken.
+    Lock { reason: String },
     /// The change was undone because its audit row could not be written.
     AuditFailed { reason: String, restored: bool },
 }
@@ -95,6 +103,7 @@ impl fmt::Display for TrustError {
                 write!(formatter, "'{client_id}' is not a trusted client")
             }
             Self::Storage { context, reason } => write!(formatter, "{context}: {reason}"),
+            Self::Lock { reason } => write!(formatter, "cannot lock the trusted clients: {reason}"),
             Self::AuditFailed { reason, restored } => write!(
                 formatter,
                 "the audit row could not be written ({reason}); {}",
@@ -159,6 +168,32 @@ fn open_runtime(path: &Path) -> Result<StorageRuntime, TrustError> {
     StorageRuntime::for_path(path.to_path_buf()).map_err(storage_error("cannot open dbflux.db"))
 }
 
+/// An exclusive advisory lock on `<database>.trust.lock`, released when dropped
+/// (or when the process ends). Only `trust-client` takes it: the desktop writes
+/// through its own process and is not serialized by it.
+pub(crate) struct TrustLock {
+    _file: std::fs::File,
+}
+
+impl TrustLock {
+    pub(crate) fn acquire(database: &Path) -> Result<Self, TrustError> {
+        let mut name = database.as_os_str().to_owned();
+        name.push(".trust.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(PathBuf::from(name))
+            .map_err(|error| TrustError::Lock {
+                reason: error.to_string(),
+            })?;
+        file.lock().map_err(|error| TrustError::Lock {
+            reason: error.to_string(),
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
 fn add(arguments: &TrustClientAddArgs) -> Result<(), TrustError> {
     check_client_id(&arguments.client_id)?;
     let path = database_path()?;
@@ -168,6 +203,7 @@ fn add(arguments: &TrustClientAddArgs) -> Result<(), TrustError> {
         reason: error.to_string(),
     })?;
 
+    let lock = TrustLock::acquire(&path)?;
     let outcome = add_trusted_client(
         &runtime.governance_settings(),
         &audit,
@@ -175,6 +211,7 @@ fn add(arguments: &TrustClientAddArgs) -> Result<(), TrustError> {
         arguments.name.as_deref(),
         effective_uid(),
     )?;
+    drop(lock);
 
     let mut stdout = std::io::stdout().lock();
     let line = match outcome {
@@ -241,19 +278,25 @@ fn remove(arguments: &TrustClientRemoveArgs) -> Result<(), TrustError> {
         reason: error.to_string(),
     })?;
 
+    let lock = TrustLock::acquire(&path)?;
     remove_trusted_client(
         &runtime.governance_settings(),
         &audit,
         &arguments.client_id,
         effective_uid(),
     )?;
+    drop(lock);
 
-    println!(
+    writeln!(
+        std::io::stdout().lock(),
         "trusted client '{}' removed from {}\n{RESTART_NOTE}",
         arguments.client_id,
         path.display()
-    );
-    Ok(())
+    )
+    .map_err(|error| TrustError::Storage {
+        context: "cannot write to stdout",
+        reason: error.to_string(),
+    })
 }
 
 /// Registers `client_id`, or updates its name or its active flag, and records

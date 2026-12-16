@@ -92,10 +92,12 @@ impl ServerCommand {
             Self::TrustClient(arguments) => crate::trust::run(arguments.command),
             #[cfg(not(unix))]
             Self::TrustClient => {
-                eprintln!(
-                    "dbflux-server trust-client requires a unix system: the daemon identifies \
-                     agents by their unix credentials"
-                );
+                std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"dbflux-server trust-client requires a unix system: the daemon identifies \
+                      agents by their unix credentials\n",
+                )
+                .ok();
                 1
             }
             #[cfg(feature = "mcp")]

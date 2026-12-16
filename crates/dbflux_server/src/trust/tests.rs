@@ -8,7 +8,8 @@ use dbflux_core::observability::{EventSink, EventSinkError};
 use dbflux_storage::StorageRuntime;
 
 use super::{
-    AddOutcome, TrustError, add_trusted_client, check_client_id, refuse_root, remove_trusted_client,
+    AddOutcome, TrustError, TrustLock, add_trusted_client, check_client_id, refuse_root,
+    remove_trusted_client,
 };
 
 /// A sink that keeps what it was given, or refuses everything.
@@ -142,4 +143,35 @@ fn an_unchanged_add_writes_no_audit_event() {
 
     assert_eq!(again, AddOutcome::Unchanged);
     assert_eq!(sink.actions(), ["config_create"]);
+}
+
+#[test]
+#[allow(clippy::expect_used, reason = "test body")]
+fn a_second_change_waits_until_the_first_has_finished() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let database = scratch.path().join("dbflux.db");
+    let first = TrustLock::acquire(&database).expect("the first lock");
+
+    let (sender, receiver) = mpsc::channel();
+    let waiter = std::thread::spawn({
+        let database = database.clone();
+        move || {
+            let second = TrustLock::acquire(&database).expect("the second lock");
+            sender.send(()).expect("report the second lock");
+            drop(second);
+        }
+    });
+
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the second change must not start while the first holds the lock"
+    );
+    drop(first);
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the second change starts once the first is done");
+    waiter.join().expect("the waiter finishes");
 }

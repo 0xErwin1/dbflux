@@ -664,6 +664,7 @@ fn a_closed_stdout_before_the_first_reply_is_a_clean_end_not_a_daemon_close() {
     );
 }
 
+#[cfg(target_os = "linux")]
 /// The soft and hard core-file limits of a running process, from its
 /// `/proc/<pid>/limits` table.
 fn core_file_limits(pid: u32) -> (String, String) {
@@ -679,6 +680,7 @@ fn core_file_limits(pid: u32) -> (String, String) {
     (soft, hard)
 }
 
+#[cfg(target_os = "linux")]
 /// The uid the test itself runs as. `/proc/self` belongs to this process's
 /// owner, because the test process stays dumpable.
 fn test_process_uid() -> u32 {
@@ -691,6 +693,7 @@ fn test_process_uid() -> u32 {
 
 // C11: the operator's forced command carries the unlock passphrase through this
 // process, so it must not be dumpable or leave a core file.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_running_forwarder_writes_no_core_file_and_is_not_dumpable() {
     use std::os::unix::fs::MetadataExt;
