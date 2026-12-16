@@ -196,13 +196,12 @@ impl MachineLinks {
     /// link gets a new id), so it cannot vouch for anything.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
         let _exclusive = self.pins.exclusive();
-        let pin_bytes = self.pins.file_bytes(id).map_err(LinksError::Pin)?;
-        self.pins.remove_file(id).map_err(LinksError::Pin)?;
+        let aside = self.pins.set_aside(id).map_err(LinksError::Pin)?;
         let deleted = match self.store.delete(id) {
             Ok(deleted) => deleted,
             Err(error) => {
-                if let Some(bytes) = pin_bytes
-                    && let Err(restore_error) = self.pins.restore_file(id, &bytes)
+                if aside.is_some()
+                    && let Err(restore_error) = self.pins.restore_aside(id)
                 {
                     log::error!(
                         "machine {id} could not be unlinked and its pin file could not be put back: {restore_error}"
@@ -211,6 +210,11 @@ impl MachineLinks {
                 return Err(LinksError::Store(error));
             }
         };
+        if aside.is_some()
+            && let Err(error) = self.pins.discard_aside(id)
+        {
+            log::warn!("machine {id} was unlinked but its moved-aside pin file remains: {error}");
+        }
         if let Err(error) = self.pins.remove_keyring_copy(id) {
             log::warn!(
                 "machine {id} was unlinked but its keyring copy of the pin remains: {error}"

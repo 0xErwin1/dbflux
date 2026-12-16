@@ -277,3 +277,64 @@ async fn a_record_that_cannot_be_deleted_keeps_its_pin_file() {
     fixture.store.fail_delete(false);
     assert!(fixture.links.unlink(machine.id()).expect("retry"));
 }
+
+#[cfg(unix)]
+async fn enrolled_pin_path(fixture: &Fixture) -> (String, std::path::PathBuf) {
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+    let path = fixture.links.pins.pin_path(machine.id());
+    (machine.id().to_string(), path)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pin_nobody_can_read_is_still_unlinked() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = fixture();
+    let (id, path) = enrolled_pin_path(&fixture).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let unlinked = fixture
+        .links
+        .unlink(&id)
+        .expect("an unreadable pin unlinks");
+
+    assert!(unlinked);
+    assert!(!path.exists(), "the pin file is gone");
+    assert!(fixture.links.list().expect("list").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pin_that_is_a_fifo_is_unlinked_without_blocking_on_a_reader() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let path = fixture.links.pins.pin_path(machine.id());
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("pin directory");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+
+    let links = Arc::new(fixture.links);
+    let id = machine.id().to_string();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(links.unlink(&id)).ok());
+
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("unlink returns instead of waiting for a writer");
+    assert!(outcome.expect("unlinked"));
+    assert!(!path.exists());
+}
