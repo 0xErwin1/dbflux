@@ -724,7 +724,11 @@ pub(super) fn render_tree_item(
                     )
                 })
                 .when_some(machine_badge, |el, badge| {
-                    let MachineBadge { status, text, glyph } = badge;
+                    let MachineBadge {
+                        status,
+                        text,
+                        glyph,
+                    } = badge;
                     el.child(
                         div()
                             .id(SharedString::from(format!("machine-state-{item_id}")))
