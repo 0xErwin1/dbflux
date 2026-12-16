@@ -11,6 +11,14 @@ use super::MachinesHost;
 #[derive(Default)]
 struct MemoryKeyring(Mutex<HashMap<String, String>>);
 
+impl MemoryKeyring {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 impl SecretStore for MemoryKeyring {
     fn is_available(&self) -> bool {
         true
@@ -18,24 +26,20 @@ impl SecretStore for MemoryKeyring {
 
     fn get(&self, secret_ref: &str) -> Result<Option<SecretString>, DbError> {
         Ok(self
-            .0
-            .lock()
-            .expect("keyring lock")
+            .entries()
             .get(secret_ref)
             .map(|value| SecretString::from(value.clone())))
     }
 
     fn set(&self, secret_ref: &str, value: &SecretString) -> Result<(), DbError> {
         use dbflux_core::secrecy::ExposeSecret as _;
-        self.0
-            .lock()
-            .expect("keyring lock")
+        self.entries()
             .insert(secret_ref.to_string(), value.expose_secret().to_string());
         Ok(())
     }
 
     fn delete(&self, secret_ref: &str) -> Result<(), DbError> {
-        self.0.lock().expect("keyring lock").remove(secret_ref);
+        self.entries().remove(secret_ref);
         Ok(())
     }
 }
@@ -140,4 +144,18 @@ fn the_pins_live_beside_the_database() {
     let host = MachinesHost::production(&database, Arc::new(MemoryKeyring::default()));
 
     assert!(host.is_ok());
+}
+
+#[test]
+fn reconnecting_a_machine_without_a_pin_is_refused() {
+    let fixture = fixture();
+    let added = fixture
+        .host
+        .add_machine(machine("vps-agents"))
+        .expect("add");
+
+    assert_eq!(
+        fixture.host.reconnect(added.id()),
+        Err(LinksError::NotEnrolled)
+    );
 }

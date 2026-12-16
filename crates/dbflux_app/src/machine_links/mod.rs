@@ -131,6 +131,18 @@ impl MachinesHost {
         Ok(())
     }
 
+    /// Closes the machine's link, if it has one, and starts a new one, so the
+    /// backoff restarts. Used by Connect on an unreachable machine and by
+    /// Check again after a pin problem stopped the link. Blocks until the old
+    /// link has ended.
+    pub fn reconnect(&self, id: &str) -> Result<(), LinksError> {
+        let link = self.live().get_mut(id).and_then(|live| live.link.take());
+        if let Some(link) = link {
+            self.runtime().block_on(link.shutdown());
+        }
+        self.connect(id)
+    }
+
     /// Closes a machine's link. Its state stays observable as `Stopped`.
     pub fn disconnect(&self, id: &str) {
         let link = self.live().get_mut(id).and_then(|live| live.link.take());
