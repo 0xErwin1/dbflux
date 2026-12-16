@@ -381,8 +381,16 @@ Running it again is safe: it never overwrites `daemon.toml` or a store, replaces
 key file only when the key changed, and creates users, groups and directories only
 when they are missing. To add an agent, run it again with one more `--agent`; to
 update, run it again with the new binaries and digests, then
-`systemctl restart dbflux-server.service`. It does not remove an agent: delete the
+`systemctl restart dbflux-server.service`. A running daemon reads its agents and
+trusted clients once, at start, so after a run that adds or changes an agent,
+restart the unit and unlock the store again; the script says so when a
+registration changed and stays quiet on an unchanged rerun. It does not remove an agent: delete the
 user and its `[[agents]]` entry by hand.
+
+An agent name is at most 19 lowercase letters, digits and hyphens, so that
+`dbflux-agent-NAME` stays within the 32-byte login limit of `useradd`. Each public
+key is also parsed with `ssh-keygen -l`, so a truncated key is refused before
+anything is installed (the script needs the OpenSSH client for this).
 
 A key needs a source: `--operator-key` without `--operator-from` and `--agent`
 without `--agent-from` are refused, because a key with no `from=` works from
@@ -399,7 +407,8 @@ operator and approve its own executions. The script creates the operator and eac
 root-owned home, so the account cannot rewrite its own forced command, and an
 unlocked account with no usable password (`*`), because sshd rejects a locked one
 even for a key. The script asks for the store passphrase on a terminal. Without
-one (`--skip-store-init`, or no terminal), it prints the exact command to run.
+one (`--skip-store-init`, or no terminal) and no store exists yet, it prints the
+exact command to run.
 
 Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
 `daemon.toml`; the daemon refuses a configuration with no agent. When the user was
@@ -420,11 +429,11 @@ the same row and records it in the audit log as a `config_create`,
 
 ```bash
 runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
-    dbflux-server trust-client add claude --name "Claude agent"
+    /usr/lib/dbflux/dbflux-server trust-client add claude --name "Claude agent"
 runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
-    dbflux-server trust-client list
+    /usr/lib/dbflux/dbflux-server trust-client list
 runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
-    dbflux-server trust-client remove claude
+    /usr/lib/dbflux/dbflux-server trust-client remove claude
 ```
 
 `add` takes the client id, which is the `client_id` of the agent's `[[agents]]`
@@ -495,12 +504,15 @@ systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 \
     --name=dbflux-store.passphrase - /etc/dbflux/dbflux-store.passphrase.cred
 install -D -m 0644 packaging/systemd/physical-tpm.conf.example \
     /etc/systemd/system/dbflux-server.service.d/physical-tpm.conf
+systemctl daemon-reload
 ```
 
 `--tpm2-pcrs=7` binds the credential to the Secure Boot state: without a PCR
 policy the TPM unseals it on any boot state, so a replaced kernel or boot chain
 could still read the passphrase. Then add `auto_unlock = "physical-tpm"` to
-`daemon.toml` and restart the unit. The
+`daemon.toml` as a top-level key, before the first `[[agents]]` table (at the end
+of the file it would belong to the last agent, and the daemon would refuse to
+start), and restart the unit. The
 drop-in uses `LoadCredentialEncrypted=` only; the default unit carries no
 credential, and a credential without the declaration stops the daemon.
 

@@ -12,7 +12,7 @@
 
 [Unit]
 Description=DBFlux headless daemon
-Documentation=https://github.com/0xErwin/dbflux/blob/main/docs/HEADLESS_SERVER.md
+Documentation=https://github.com/0xErwin1/dbflux/blob/main/docs/HEADLESS_SERVER.md
 
 # C10: the daemon is activated by these sockets and by nothing else, and it
 # cannot run without both of them.

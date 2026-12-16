@@ -14,7 +14,13 @@
 # policy the TPM unseals it on any boot state, so a replaced kernel or boot
 # chain could still read the passphrase.
 #
-# and declare it in /etc/dbflux/daemon.toml:  auto_unlock = "physical-tpm"
+# Install this file, then run `systemctl daemon-reload` before restarting the
+# service: a restart alone can keep the old unit definition, and the daemon
+# would start without the credential and leave the store locked.
+#
+# Declare it in /etc/dbflux/daemon.toml:  auto_unlock = "physical-tpm"
+# as a top-level key, before the first [[agents]] table: at the end of the file
+# it would belong to the last agent, and the daemon would refuse to start.
 # Without that declaration the daemon refuses to start when it sees the
 # credential, rather than ignoring it.
 

@@ -435,10 +435,24 @@ def user_namespace_problem():
     return USER_NAMESPACE_PROBE[0]
 
 
+def generate_blobs(count):
+    """`count` real ed25519 public-key blobs: setup parses keys with ssh-keygen."""
+    keygen = shutil.which("ssh-keygen")
+    if keygen is None:
+        raise unittest.SkipTest("ssh-keygen is not installed")
+    blobs = []
+    with tempfile.TemporaryDirectory() as scratch:
+        for index in range(count):
+            key = Path(scratch, f"key{index}")
+            subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            blobs.append(key.with_suffix(".pub").read_text().split()[1])
+    return blobs
+
+
 class SetupScript(unittest.TestCase):
-    ED25519_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAIExampleOne"
-    OTHER_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAIExampleTwo"
-    THIRD_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAIExampleTri"
+    @classmethod
+    def setUpClass(cls):
+        cls.ED25519_BLOB, cls.OTHER_BLOB, cls.THIRD_BLOB = generate_blobs(3)
 
     def run_script(self, *arguments, as_root=False, environment=None):
         command = ["bash", str(SETUP_SCRIPT), *arguments]
@@ -675,6 +689,61 @@ class SetupScript(unittest.TestCase):
         self.assertIn("XDG_DATA_HOME=/var/lib", call)
         self.assertIn("/usr/lib/dbflux/dbflux-server trust-client add claude", call)
 
+    def test_an_agent_entry_in_other_toml_spellings_is_found_not_duplicated(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            config = Path(scratch, "daemon.toml")
+            config.write_text(
+                'operator_uid = 900\n'
+                '\n[[agents]]\nclient_id="claude"  # the first agent\nuid = 1001 # old uid\n'
+            )
+            same = self.source_and_run("register_agent_in_config claude 1001", scratch)
+            self.assertEqual(same.returncode, 0, same.stderr)
+            self.assertEqual(config.read_text().count("[[agents]]"), 1)
+            changed = self.source_and_run("register_agent_in_config claude 2001", scratch)
+            self.assertEqual(changed.returncode, 0, changed.stderr)
+            text = config.read_text()
+        self.assertEqual(text.count("[[agents]]"), 1)
+        self.assertIn("uid = 2001", text)
+        self.assertNotIn("1001", text)
+
+    def test_agent_names_that_make_a_login_over_32_bytes_are_refused_up_front(self):
+        # "dbflux-agent-" is 13 bytes; useradd allows 32.
+        with tempfile.TemporaryDirectory() as scratch:
+            key = self.write_key(scratch, "agent.pub", self.ED25519_BLOB)
+            fixtures = self.fixtures(scratch)
+            longest = self.run_script(*fixtures, "--agent", f"{'a' * 19}={key}", "--agent-from", "198.51.100.0/24", as_root=True)
+            too_long = self.run_script(*fixtures, "--agent", f"{'a' * 20}={key}", "--agent-from", "198.51.100.0/24", as_root=True)
+        self.assertIn("refusing to install it", longest.stderr)
+        self.assertEqual(too_long.returncode, 1)
+        self.assertIn("agent name", too_long.stderr)
+
+    def test_a_truncated_public_key_is_refused_before_anything_changes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            truncated = Path(scratch, "agent.pub")
+            truncated.write_text("ssh-ed25519 AAAA someone@example\n")
+            result = self.run_script(
+                *self.fixtures(scratch), "--agent", f"claude={truncated}", "--agent-from", "198.51.100.0/24",
+                as_root=True,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("public key", result.stderr)
+        self.assertNotIn("refusing to install it", result.stderr, "refused before the digests are checked")
+
+    def test_skipping_the_store_when_none_exists_prints_how_to_create_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.source_and_run(
+                "skip_store_init=true\ninit_store", scratch, {"DBFLUX_STATE_ROOT": scratch}
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dbflux-server store init --store", result.stdout)
+
+    def test_the_completion_message_says_to_restart_only_when_a_registration_changed(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            changed = self.source_and_run("registration_changed=true\nreport_done", scratch)
+            unchanged = self.source_and_run("report_done", scratch)
+        self.assertIn("systemctl restart dbflux-server.service", changed.stdout)
+        self.assertNotIn("systemctl restart", unchanged.stdout)
+
     def test_shellcheck_is_clean(self):
         shellcheck = shutil.which("shellcheck")
         if shellcheck is None:
@@ -696,6 +765,13 @@ class SystemdVerify(unittest.TestCase):
             for executable in (base / "usr/lib/dbflux/dbflux-server", base / "usr/bin/sha256sum"):
                 executable.write_text("")
                 executable.chmod(0o755)
+            # Default dependencies pull in the standard targets; a bare --root has
+            # none, and the runner's systemd rejects the missing ones.
+            (base / "usr/lib/systemd/system").mkdir(parents=True)
+            for standard in ("sysinit", "basic", "sockets", "shutdown", "multi-user"):
+                (base / "usr/lib/systemd/system" / f"{standard}.target").write_text(
+                    "[Unit]\nDescription=" + standard + "\n"
+                )
             (base / "etc/passwd").write_text("dbflux:x:900:900::/:/sbin/nologin\n")
             (base / "etc/group").write_text("dbflux:x:900:\ndbflux-agents:x:901:\ndbflux-operator:x:902:\n")
             installed = []

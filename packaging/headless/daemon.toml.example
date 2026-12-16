@@ -1,7 +1,8 @@
 # /etc/dbflux/daemon.toml  (owner root, group dbflux, mode 0640)
 #
 # scripts/setup-headless-server.sh writes this file on a first run and appends
-# one [[agents]] entry per agent it creates; it never rewrites an existing file.
+# one [[agents]] entry per agent it creates. It never rewrites an existing file
+# except to replace the uid of an agent whose account was recreated with a new one.
 # Every refusal at startup is listed in docs/HEADLESS_SERVER.md.
 
 # C10': the directory systemd creates for the sockets (root:root, 0711).

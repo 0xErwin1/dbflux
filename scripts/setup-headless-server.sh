@@ -8,7 +8,8 @@
 # configuration, registers each agent and the operator key, initialises the
 # encrypted store and enables the sockets. It is safe to run again: every step
 # checks what already exists and leaves it alone. It never overwrites the
-# configuration file, a key file or a store.
+# configuration file except to replace the uid of a recreated agent, a key file
+# or a store.
 #
 # Usage (as root):
 #   setup-headless-server.sh \
@@ -32,15 +33,15 @@ readonly OPERATOR_GROUP="dbflux-operator"
 readonly OPERATOR_USER="dbflux-operator"
 readonly AGENT_USER_PREFIX="dbflux-agent-"
 
-# DBFLUX_CONFIG_DIR and DBFLUX_SSH_HOME_ROOT exist so the tests can point those
-# two roots at a scratch directory; a real setup never sets them.
+# DBFLUX_CONFIG_DIR, DBFLUX_STATE_ROOT and DBFLUX_SSH_HOME_ROOT exist so the tests
+# can point those roots at a scratch directory; a real setup never sets them.
 readonly INSTALL_DIR="/usr/lib/dbflux"
 readonly CONFIG_DIR="${DBFLUX_CONFIG_DIR:-/etc/dbflux}"
 readonly CONFIG_FILE="${CONFIG_DIR}/daemon.toml"
 readonly DIGEST_FILE="${CONFIG_DIR}/dbflux.sha256"
 # The unit sets XDG_DATA_HOME=/var/lib, so the daemon's database is
 # /var/lib/dbflux/dbflux.db; the trust-client command must resolve the same one.
-readonly STATE_ROOT="/var/lib"
+readonly STATE_ROOT="${DBFLUX_STATE_ROOT:-/var/lib}"
 readonly STATE_DIR="${STATE_ROOT}/dbflux"
 readonly STORE_FILE="${STATE_DIR}/store.db"
 readonly SSH_HOME_ROOT="${DBFLUX_SSH_HOME_ROOT:-/var/lib/dbflux-ssh}"
@@ -64,6 +65,9 @@ operator_key_file=""
 operator_from=""
 agent_from=""
 skip_store_init=false
+# Set when a run changes which agents the daemon must know: a running daemon
+# reads them once, at start.
+registration_changed=false
 enable_sockets=true
 agent_specs=()
 # Public-key blob -> the account it is for, across --operator-key and --agent.
@@ -161,7 +165,8 @@ is_from_pattern() {
 }
 
 is_agent_name() {
-    [[ "$1" =~ ^[a-z][a-z0-9-]{0,23}$ ]]
+    # "dbflux-agent-" is 13 bytes and useradd allows a 32-byte login, so 19 remain.
+    [[ "$1" =~ ^[a-z][a-z0-9-]{0,18}$ ]]
 }
 
 # One line, one key, no options: the key file is data, never allowed to carry
@@ -170,7 +175,9 @@ is_plain_public_key() {
     local file="$1"
     [[ -f "$file" ]] || return 1
     [[ "$(grep -c . "$file")" -eq 1 ]] || return 1
-    grep -Eq '^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp[0-9]+|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]+( [^"]*)?$' "$file"
+    grep -Eq '^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp[0-9]+|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]+( [^"]*)?$' "$file" || return 1
+    # The pattern accepts a truncated key; OpenSSH's own parser does not.
+    ssh-keygen -l -f "$file" >/dev/null 2>&1
 }
 
 # The base64 key material of a public key line, whatever options precede it and
@@ -230,6 +237,7 @@ check_key_separation() {
 
 validate_arguments() {
     local spec name file
+    command -v ssh-keygen >/dev/null || die "ssh-keygen is required to check the public keys (install the OpenSSH client)"
     [[ -n "$server_binary" ]] || die "--server-binary is required"
     [[ -n "$agent_binary" ]] || die "--agent-binary is required"
     [[ -f "$server_binary" ]] || die "not a file: $server_binary"
@@ -369,42 +377,70 @@ CONFIG
     note "wrote $CONFIG_FILE"
 }
 
-# The uid the configuration holds for a client id, empty when it has none.
+# Reads the [[agents]] tables of the configuration block by block, so the
+# spelling of a line (spacing, quotes, a trailing comment) does not matter.
+# With mode "uid" it prints the uid held for the client id and exits 0 when an
+# entry exists, 1 when none does; with mode "set" it prints the whole file with
+# that entry's uid replaced.
+# shellcheck disable=SC2016 # an awk program: the dollar signs are awk's, not the shell's
+readonly AGENT_TABLE_AWK='
+    function flush(   at) {
+        if (count == 0) { return }
+        if (matched) {
+            found = 1
+            if (mode == "uid") { print held }
+            else {
+                if (held == "") { lines[++count] = "uid = " uid }
+                for (at = 1; at <= count; at++) {
+                    if (lines[at] ~ uid_line) { lines[at] = "uid = " uid }
+                }
+            }
+        }
+        if (mode == "set") { for (at = 1; at <= count; at++) { print lines[at] } }
+        count = 0; matched = 0; held = ""
+    }
+    BEGIN {
+        uid_line = "^[[:space:]]*uid[[:space:]]*=[[:space:]]*[0-9]+[[:space:]]*(#.*)?$"
+        client_line = "^[[:space:]]*client_id[[:space:]]*=[[:space:]]*[\"\047]" name "[\"\047][[:space:]]*(#.*)?$"
+    }
+    /^[[:space:]]*\[/ { flush(); in_agent = ($0 ~ /^[[:space:]]*\[\[agents\]\][[:space:]]*(#.*)?$/) }
+    {
+        if (in_agent) {
+            lines[++count] = $0
+            if ($0 ~ uid_line) { held = $0; sub(/^[^=]*=[[:space:]]*/, "", held); sub(/[[:space:]]*(#.*)?$/, "", held) }
+            if ($0 ~ client_line) { matched = 1 }
+        } else if (mode == "set") { print }
+    }
+    END { flush(); if (mode == "uid") { exit(found ? 0 : 1) } }
+'
+
+# The uid the configuration holds for a client id; fails when it has no entry.
 configured_agent_uid() {
-    awk -v name="$1" '
-        /^\[\[agents\]\]$/ { held = ""; next }
-        /^uid = [0-9]+$/ { held = $3; next }
-        $0 == "client_id = \"" name "\"" { print held; exit }
-    ' "$CONFIG_FILE"
+    awk -v mode=uid -v name="$1" "$AGENT_TABLE_AWK" "$CONFIG_FILE"
 }
 
 # The daemon refuses a configuration with no agent, so the entries are
 # appended as agents are created, never written as a placeholder. A user that
 # was deleted and created again has a new uid, and the old entry would map a
 # uid nobody holds: it is rewritten, because the daemon refuses two entries for
-# one client id.
+# one client id. The rewrite replaces the file atomically.
 register_agent_in_config() {
     local name="$1" uid="$2" current temporary
-    if grep -Fxq "client_id = \"${name}\"" "$CONFIG_FILE"; then
-        current="$(configured_agent_uid "$name")"
+    if current="$(configured_agent_uid "$name")"; then
         if [[ "$current" == "$uid" ]]; then
             return 0
         fi
         temporary="$(mktemp "${CONFIG_DIR}/.daemon.toml.XXXXXX")"
-        awk -v name="$name" -v uid="$uid" '
-            function flush() { if (held != "") { print held; held = "" } }
-            /^uid = [0-9]+$/ { flush(); held = $0; next }
-            held != "" && $0 == "client_id = \"" name "\"" { print "uid = " uid; held = ""; print; next }
-            { flush(); print }
-            END { flush() }
-        ' "$CONFIG_FILE" >"$temporary"
+        awk -v mode=set -v name="$name" -v uid="$uid" "$AGENT_TABLE_AWK" "$CONFIG_FILE" >"$temporary"
         chown --reference="$CONFIG_FILE" "$temporary"
         chmod --reference="$CONFIG_FILE" "$temporary"
         mv -f "$temporary" "$CONFIG_FILE"
+        registration_changed=true
         note "replaced the stale uid ${current:-<none>} of agent $name with $uid in $CONFIG_FILE"
         return 0
     fi
     printf '\n[[agents]]\nuid = %s\nclient_id = "%s"\n' "$uid" "$name" >>"$CONFIG_FILE"
+    registration_changed=true
     note "registered agent $name (uid $uid) in $CONFIG_FILE"
 }
 
@@ -413,10 +449,14 @@ register_agent_in_config() {
 # the daemon's own command, as that user, against the database the unit uses.
 # Adding an id that is already trusted changes nothing.
 register_trusted_client() {
-    local name="$1"
-    runuser -u "$DAEMON_USER" -- env "XDG_DATA_HOME=${STATE_ROOT}" "HOME=${STATE_DIR}" \
-        "${INSTALL_DIR}/dbflux-server" trust-client add "$name" --name "Agent ${name}" \
+    local name="$1" output
+    output="$(runuser -u "$DAEMON_USER" -- env "XDG_DATA_HOME=${STATE_ROOT}" "HOME=${STATE_DIR}" \
+        "${INSTALL_DIR}/dbflux-server" trust-client add "$name" --name "Agent ${name}")" \
         || die "could not register $name as a trusted client"
+    note "$output"
+    if [[ "$output" != *"nothing changed"* ]]; then
+        registration_changed=true
+    fi
 }
 
 # Install one key file as the user's forced-command line. Root-owned, so the
@@ -455,13 +495,12 @@ register_agents() {
 }
 
 init_store() {
-    [[ "$skip_store_init" == false ]] || return 0
     if [[ -e "$STORE_FILE" ]]; then
         note "$STORE_FILE exists; leaving it as it is"
         return 0
     fi
-    if [[ ! -t 0 ]]; then
-        note "no terminal: skipped the store. Run, as root on a terminal:"
+    if [[ "$skip_store_init" == true || ! -t 0 ]]; then
+        note "no store was created. Run, as root on a terminal:"
         note "  runuser -u $DAEMON_USER -- ${INSTALL_DIR}/dbflux-server store init --store $STORE_FILE"
         return 0
     fi
@@ -482,6 +521,15 @@ check_agent_configuration() {
     fi
 }
 
+report_done() {
+    if [[ "$registration_changed" == true ]]; then
+        note "a registration changed: a running daemon reads its agents once, so restart it"
+        note "  systemctl restart dbflux-server.service"
+        note "then unlock the store again."
+    fi
+    note "done. Next: unlock the store from the desktop, then see docs/HEADLESS_SERVER.md § Deployment"
+}
+
 main() {
     parse_arguments "$@"
     require_root
@@ -497,7 +545,7 @@ main() {
     check_agent_configuration
     init_store
     enable_units
-    note "done. Next: unlock the store from the desktop, then see docs/HEADLESS_SERVER.md § Deployment"
+    report_done
 }
 
 # Sourcing the file defines the functions without running the setup, which is

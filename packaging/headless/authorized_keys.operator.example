@@ -17,7 +17,7 @@
 #   command="..."       the operator socket, and no other. The key can reach
 #                       no shell and no other socket.
 #
-# Use a hardware-backed key (sk-ed25519-sk, FIDO2) when you can: the link keeps
+# Use a hardware-backed key (`ssh-keygen -t ed25519-sk`, FIDO2) when you can: the link keeps
 # one long-lived connection, so a touch is needed once per session (C11).
 #
 # One line, no line breaks.
