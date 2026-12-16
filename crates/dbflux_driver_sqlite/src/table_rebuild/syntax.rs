@@ -898,8 +898,9 @@ fn expression_identifiers(
     let mut after_collate = false;
     for (index, token) in expression.iter().enumerate() {
         let is_word = token.kind == TokenKind::Word;
+        let is_name = is_word || token.kind == TokenKind::QuotedIdentifier;
         let was_after_collate = std::mem::take(&mut after_collate);
-        if !is_word {
+        if !is_name {
             in_cast_type = false;
         }
         let is_identifier = match token.kind {
@@ -921,16 +922,18 @@ fn expression_identifiers(
                 after_collate = true;
                 continue;
             }
-            let is_function_call = next.is_some_and(|next| next.symbol('('));
-            if in_cast_type
-                || was_after_collate
-                || is_function_call
-                || is_expression_keyword(text)
+            if is_expression_keyword(text)
                 || is_blob_prefix(source, token, next)
                 || is_glued_to_number(source, expression, index)
             {
                 continue;
             }
+        }
+        // A CAST type, a collation name and a function name are never column
+        // references, whether they are written bare or quoted.
+        let is_function_call = next.is_some_and(|next| next.symbol('('));
+        if in_cast_type || was_after_collate || is_function_call {
+            continue;
         }
         if next.is_some_and(|next| next.symbol('.')) {
             return Err(format!(
@@ -2496,19 +2499,20 @@ mod tests {
     #[test]
     fn function_names_cast_types_and_collations_are_not_check_references() {
         let parsed = parse_create_table(
-            "CREATE TABLE t (a INTEGER CHECK (length(b) > 0 AND CAST(c AS text) <> '' AND d COLLATE nocase IS NOT NULL AND \"abs\"(e) > 0 AND e BETWEEN 1 AND 2))",
+            "CREATE TABLE t (a INTEGER CHECK (length(b) > 0 AND CAST(c AS text) <> '' AND d COLLATE nocase IS NOT NULL AND \"abs\"(e) > 0 AND e BETWEEN 1 AND 2 AND CAST(f AS \"real\") > 0 AND CAST(f AS [blob]) <> '' AND g COLLATE \"rtrim\" <> '' AND [round](g) > 0 AND \"h\" > 0))",
         )
         .expect("source should parse");
         let none: &[String] = &[];
 
-        for referenced in ["b", "c", "d", "abs", "e"] {
+        for referenced in ["b", "c", "d", "e", "f", "g", "h"] {
             assert!(
                 parsed.retained_check_using(referenced, none).is_some(),
                 "{referenced} must stay a reference"
             );
         }
         for ignored in [
-            "length", "text", "nocase", "CAST", "AS", "AND", "IS", "NOT", "NULL", "BETWEEN",
+            "length", "text", "nocase", "abs", "real", "blob", "rtrim", "round", "CAST", "AS",
+            "AND", "IS", "NOT", "NULL", "BETWEEN",
         ] {
             assert_eq!(
                 parsed.retained_check_using(ignored, none),

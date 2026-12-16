@@ -490,6 +490,55 @@ fn sqlite_native_drop_ignores_function_names_and_keywords_in_retained_checks() -
     Ok(())
 }
 
+#[test]
+fn sqlite_native_drop_ignores_quoted_cast_types_collations_and_function_names()
+-> Result<(), DbError> {
+    for (setup, column, expected_sql) in [
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \"text\" INTEGER, CHECK (CAST(a AS \"text\") <> '')); INSERT INTO t VALUES (1, 1, 2)",
+            "text",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, CHECK (CAST(a AS \"text\") <> ''))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \"text\" INTEGER, CHECK (CAST(a AS [text]) <> '')); INSERT INTO t VALUES (1, 1, 2)",
+            "text",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, CHECK (CAST(a AS [text]) <> ''))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, \"nocase\" INTEGER, CHECK (a COLLATE \"nocase\" <> '')); INSERT INTO t VALUES (1, 'q', 2)",
+            "nocase",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, CHECK (a COLLATE \"nocase\" <> ''))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, \"abs\" INTEGER, e INTEGER CHECK (\"abs\"(e) >= 0)); INSERT INTO t VALUES (1, 1, 2)",
+            "abs",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, e INTEGER CHECK (\"abs\"(e) >= 0))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, \"abs\" INTEGER, e INTEGER CHECK ([abs](e) >= 0)); INSERT INTO t VALUES (1, 1, 2)",
+            "abs",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, e INTEGER CHECK ([abs](e) >= 0))",
+        ),
+    ] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(setup))?;
+        connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&native_drop_request("t", column))?
+            .execute()?;
+        let (sql, rows) = native_drop_table_state(&*connection, "t")?;
+        assert_eq!(
+            sql,
+            vec![vec![Value::Text(expected_sql.to_string())]],
+            "{column}"
+        );
+        assert_eq!(rows.len(), 1, "{column}");
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
+
 fn remove_test_database(connection: Box<dyn dbflux_core::Connection>, db_path: std::path::PathBuf) {
     drop(connection);
     if let Err(error) = std::fs::remove_file(&db_path) {
