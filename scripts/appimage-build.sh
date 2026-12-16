@@ -51,12 +51,17 @@ fi
 # -lstdc++, and the link arguments put the static archive in its place.
 # The executable exports none of its symbols, so the host's Mesa drivers still
 # load the system libstdc++ (see appimage-libraries.sh).
+# On aarch64 the static libstdc++ is built with outline atomics and calls
+# __aarch64_* helpers that live only in libgcc.a. rustc links with
+# -nodefaultlibs, so libgcc must follow libstdc++ explicitly or a binary whose
+# Rust code never pulled those helpers in (the DuckDB driver tests) fails to
+# link.
 target_variable=${build_target//-/_}
 export "CC_${target_variable}=gcc-13"
 export "CXX_${target_variable}=g++-13"
 export "CXXSTDLIB_${target_variable}="
 export "CARGO_TARGET_${target_variable^^}_LINKER=gcc-13"
-export RUSTFLAGS="$link_flags -C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-Wl,-Bdynamic"
+export RUSTFLAGS="$link_flags -C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-lgcc -C link-arg=-Wl,-Bdynamic"
 
 # Use the repository-pinned Rust toolchain, with a distinct Jammy artifact cache.
 export PATH="${CARGO_HOME}/bin:$PATH"

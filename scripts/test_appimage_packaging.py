@@ -150,7 +150,7 @@ class LibraryPolicyTests(unittest.TestCase):
         )
         self.assertIn("sha256sum --check", build)
         self.assertIn(
-            "-C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-Wl,-Bdynamic", build
+            "-C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-lgcc -C link-arg=-Wl,-Bdynamic", build
         )
         self.assertIn('export "CXXSTDLIB_${target_variable}="', build)
         self.assertIn('export "CARGO_TARGET_${target_variable^^}_LINKER=gcc-13"', build)
