@@ -145,6 +145,36 @@ fn a_retry_under_a_second_still_reads_one_second() {
 }
 
 #[test]
+fn the_retry_countdown_reads_what_is_left_of_the_backoff() {
+    let state = unreachable(UnreachableReason::ConnectionLost(
+        "end of stream".to_string(),
+    ));
+
+    let counting = row(Some(state)).with_retry_remaining(Duration::from_secs(10));
+
+    assert!(matches!(
+        counting.state,
+        RowState::Unreachable {
+            retry_in_seconds: 10,
+            attempt: 3,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_retry_countdown_leaves_a_machine_that_is_not_waiting_alone() {
+    let connected = row(Some(LinkState::Stopped));
+
+    assert_eq!(
+        connected
+            .clone()
+            .with_retry_remaining(Duration::from_secs(5)),
+        connected
+    );
+}
+
+#[test]
 fn each_pin_problem_has_one_state_one_tone_and_its_actions() {
     let cases = [
         (

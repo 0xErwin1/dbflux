@@ -66,7 +66,6 @@ pub enum MachineAction {
 }
 
 impl MachineAction {
-    /// The i18n key of the action's text: a button's, or a menu entry's.
     pub(crate) fn label_key(self, menu: bool) -> &'static str {
         match (self, menu) {
             (Self::Enroll, false) => "machines.action.enroll",
@@ -84,7 +83,6 @@ impl MachineAction {
         }
     }
 
-    /// The glyph of the action's button or menu entry (06, 08).
     pub(crate) fn icon(self) -> AppIcon {
         match self {
             Self::Enroll => AppIcon::FingerprintPattern,
@@ -95,7 +93,6 @@ impl MachineAction {
         }
     }
 
-    /// The element id suffix of the action's button or menu entry.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Enroll => "enroll",
@@ -135,6 +132,18 @@ impl MachineRow {
         }
     }
 
+    /// The supervisor publishes the backoff once, when it starts waiting, so
+    /// the panel passes what is left of it as the clock runs down.
+    pub(crate) fn with_retry_remaining(mut self, remaining: std::time::Duration) -> Self {
+        if let RowState::Unreachable {
+            retry_in_seconds, ..
+        } = &mut self.state
+        {
+            *retry_in_seconds = whole_seconds(remaining);
+        }
+        self
+    }
+
     pub(crate) fn tone(&self) -> RowTone {
         match self.state {
             RowState::Connected { .. } => RowTone::Connected,
@@ -150,7 +159,6 @@ impl MachineRow {
         }
     }
 
-    /// The second line of a row: the link's own message, when it has one.
     pub(crate) fn detail(&self) -> Option<String> {
         match &self.state {
             RowState::Unreachable { detail, .. }
@@ -209,7 +217,6 @@ impl MachineRow {
         self.detail_text().is_some() || !self.inline_actions().is_empty()
     }
 
-    /// What Enter does on the row.
     pub(crate) fn primary_action(&self) -> Option<MachineAction> {
         match &self.state {
             RowState::NotEnrolled => Some(MachineAction::Enroll),
@@ -267,6 +274,10 @@ impl MachineRow {
     }
 }
 
+fn whole_seconds(duration: std::time::Duration) -> u64 {
+    duration.as_millis().div_ceil(1000) as u64
+}
+
 impl RowState {
     fn from_link(link: LinkState) -> Self {
         match link {
@@ -280,7 +291,7 @@ impl RowState {
             } => Self::Unreachable {
                 detail: reason.to_string(),
                 attempt,
-                retry_in_seconds: retry_in.as_millis().div_ceil(1000) as u64,
+                retry_in_seconds: whole_seconds(retry_in),
             },
             LinkState::PinMismatch(problem) => Self::from_pin_problem(&problem),
         }
@@ -320,7 +331,6 @@ impl RowState {
         }
     }
 
-    /// The i18n key of the state's badge text.
     pub(crate) fn label_key(&self) -> &'static str {
         match self {
             Self::NotEnrolled => "machines.state.not_enrolled",

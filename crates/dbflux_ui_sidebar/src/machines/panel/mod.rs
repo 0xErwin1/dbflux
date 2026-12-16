@@ -8,14 +8,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dbflux_app::machine_links::MachinesHost;
-use dbflux_machine_link::{LinksError, MachineRecord};
+use dbflux_machine_link::{LinkState, LinksError, MachineRecord};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::{Context, Entity, EventEmitter, Task};
 
-use super::model::{MachineAction, MachineRow};
+use super::model::{MachineAction, MachineRow, RowState};
 
 /// What the section asks the workspace to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,12 @@ pub struct MachinesPanel {
     host: Result<Arc<MachinesHost>, String>,
     records: Vec<MachineRecord>,
     watchers: HashMap<String, Task<()>>,
+    /// When each unreachable machine's next attempt starts, by the attempt
+    /// it was noted for.
+    retry_deadlines: HashMap<String, (u32, Instant)>,
+    ticker: Option<Task<()>>,
+    /// Bumped by every refresh, so a slow one cannot overwrite a newer result.
+    refresh_generation: u64,
     #[cfg(test)]
     test_rows: Option<Vec<MachineRow>>,
 }
@@ -57,6 +64,9 @@ impl MachinesPanel {
             host,
             records: Vec::new(),
             watchers: HashMap::new(),
+            retry_deadlines: HashMap::new(),
+            ticker: None,
+            refresh_generation: 0,
             #[cfg(test)]
             test_rows: None,
         };
@@ -68,7 +78,6 @@ impl MachinesPanel {
         self.host.as_ref().ok().cloned()
     }
 
-    /// Why linked machines are unavailable on this system, when they are.
     pub fn unavailable_reason(&self) -> Option<&str> {
         self.host.as_ref().err().map(String::as_str)
     }
@@ -82,6 +91,8 @@ impl MachinesPanel {
         let Some(host) = self.host() else {
             return;
         };
+        self.refresh_generation += 1;
+        let generation = self.refresh_generation;
         cx.spawn(async move |this, cx| {
             let worker = host.clone();
             let loaded = cx
@@ -105,7 +116,12 @@ impl MachinesPanel {
                             cx,
                         );
                     }
-                    this.update(cx, |this, cx| this.apply(machines, cx)).ok();
+                    this.update(cx, |this, cx| {
+                        if this.refresh_generation == generation {
+                            this.apply(machines, cx);
+                        }
+                    })
+                    .ok();
                 }
                 Err(error) => report_error_async(
                     UserFacingError::new(
@@ -123,6 +139,8 @@ impl MachinesPanel {
     fn apply(&mut self, machines: Vec<MachineRecord>, cx: &mut Context<Self>) {
         self.watchers
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
+        self.retry_deadlines
+            .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         for machine in &machines {
             self.watch(machine.id(), cx);
         }
@@ -132,14 +150,21 @@ impl MachinesPanel {
 
     /// Re-renders the row on every state its link publishes. The watcher is
     /// replaced whenever the machine gets a new link, whose channel is new.
-    fn watch(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn watch(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        self.retry_deadlines.remove(machine_id);
         let Some(mut receiver) = self.host().and_then(|host| host.subscribe(machine_id)) else {
             self.watchers.remove(machine_id);
             return;
         };
+        self.note_link_state(machine_id, cx);
+        let id = machine_id.to_string();
         let task = cx.spawn(async move |this, cx| {
             while receiver.changed().await.is_ok() {
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let updated = this.update(cx, |this, cx| {
+                    this.note_link_state(&id, cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
                     return;
                 }
             }
@@ -148,7 +173,51 @@ impl MachinesPanel {
         self.watchers.insert(machine_id.to_string(), task);
     }
 
-    /// The rows of every linked machine, in the order they were linked.
+    /// Fixes the moment an unreachable machine retries, the first time its
+    /// attempt is seen, so the row can count down to it.
+    fn note_link_state(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        let state = self.host().and_then(|host| host.link_state(machine_id));
+        let Some(LinkState::Unreachable {
+            attempt, retry_in, ..
+        }) = state
+        else {
+            self.retry_deadlines.remove(machine_id);
+            return;
+        };
+        if self
+            .retry_deadlines
+            .get(machine_id)
+            .is_none_or(|(noted, _)| *noted != attempt)
+        {
+            self.retry_deadlines
+                .insert(machine_id.to_string(), (attempt, Instant::now() + retry_in));
+        }
+        self.ensure_ticker(cx);
+    }
+
+    /// Re-renders once a second while a machine counts down to a retry.
+    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.ticker.is_some() {
+            return;
+        }
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if this.retry_deadlines.is_empty() {
+                        this.ticker = None;
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+
     pub(crate) fn rows(&self) -> Vec<MachineRow> {
         #[cfg(test)]
         if let Some(rows) = &self.test_rows {
@@ -160,7 +229,16 @@ impl MachinesPanel {
             .iter()
             .map(|record| {
                 let link = host.as_ref().and_then(|host| host.link_state(record.id()));
-                MachineRow::new(record, link)
+                let row = MachineRow::new(record, link);
+                match (&row.state, self.retry_deadlines.get(record.id())) {
+                    (RowState::Unreachable { attempt, .. }, Some((noted, deadline)))
+                        if attempt == noted =>
+                    {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        row.with_retry_remaining(remaining)
+                    }
+                    _ => row,
+                }
             })
             .collect()
     }
