@@ -539,6 +539,47 @@ fn sqlite_native_drop_ignores_quoted_cast_types_collations_and_function_names()
     Ok(())
 }
 
+#[test]
+fn sqlite_native_drop_still_refuses_quoted_references_beside_casts_and_collations()
+-> Result<(), DbError> {
+    for check in [
+        "CAST(a AS \"text\") || \"x\" <> ''",
+        "CAST(a AS [text])||[x] <> ''",
+        "CAST(a AS \"long\" \"text\") || \"x\" <> ''",
+        "CAST(\"x\" AS \"text\") <> ''",
+        "\"x\" COLLATE \"nocase\" <> ''",
+        "a COLLATE \"nocase\" <> \"x\"",
+        "\"length\"([x]) > 0",
+    ] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, x TEXT, CHECK ({check})); INSERT INTO t VALUES (1, '5', 'q')"
+        )))?;
+        let before = native_drop_table_state(&*connection, "t")?;
+        match connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&native_drop_request("t", "x"))
+        {
+            Err(DbError::NotSupported(message)) => {
+                assert!(
+                    message.ends_with("uses selected column x"),
+                    "{check}: {message}"
+                )
+            }
+            Err(other) => panic!("{check}: expected NotSupported, got {other:?}"),
+            Ok(_) => panic!("{check} must be refused at prepare"),
+        }
+        assert_eq!(
+            native_drop_table_state(&*connection, "t")?,
+            before,
+            "{check}"
+        );
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
+
 fn remove_test_database(connection: Box<dyn dbflux_core::Connection>, db_path: std::path::PathBuf) {
     drop(connection);
     if let Err(error) = std::fs::remove_file(&db_path) {

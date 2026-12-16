@@ -694,3 +694,35 @@ fn sqlite_rebuild_accepts_default_expressions_padded_inside_their_parentheses()
     );
     Ok(())
 }
+
+#[test]
+fn sqlite_rebuild_drops_a_column_named_like_a_quoted_cast_type() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, \"text\" TEXT, r TEXT, CHECK (CAST(a AS \"text\") <> '')); \
+         INSERT INTO t VALUES (1, 'a', 'b', 'c')",
+    ))?;
+
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&drop_and_retype("t", "text", "r"))?
+        .execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "t")?,
+        Value::Text(
+            "CREATE TABLE \"t\" (id INTEGER PRIMARY KEY, a TEXT, r VARCHAR(8), CHECK (CAST(a AS \"text\") <> ''))"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(&*connection, "SELECT id, a, r FROM t")?,
+        vec![vec![
+            Value::Int(1),
+            Value::Text("a".to_string()),
+            Value::Text("c".to_string()),
+        ]]
+    );
+    Ok(())
+}
