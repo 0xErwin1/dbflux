@@ -8,14 +8,17 @@ use dbflux_core::{
     Connection, ConnectionProfile, DangerousQueryKind, EnvironmentDecision,
     ExecutionClassification, QueryRequest, ReadOnlyEnforcement, classify_query_for_language,
 };
-use dbflux_ipc::daemon_socket::error_code;
+use dbflux_ipc::daemon_socket::{MAX_RETAINED_ROWS, error_code};
 use dbflux_ipc::daemon_socket::{OperatorReply, OperatorResponse};
 use dbflux_ipc::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
 
 use super::policy::{classification_rank, environment_decision_text, refuse_unenforceable_read};
-use super::sessions::SessionInFlight;
+use super::sessions::{OperatorSession, SessionInFlight};
 use super::tasks::run_after_cancellable_stage;
-use super::{ChannelError, ConnectionIdentity, MAX_RETURNED_ROWS, OperatorServer, audit};
+use super::{
+    ChannelError, ClientFeatures, ConnectionIdentity, MAX_RETURNED_ROWS, OperatorServer, audit,
+    lock_or_recover,
+};
 
 /// How a statement is rated: its classification and what the environment
 /// rules decided for it.
@@ -40,6 +43,8 @@ struct ReadyStatement {
 /// What the cancellable stage of a statement leaves for the dispatch stage.
 struct Prepared {
     _in_flight: SessionInFlight,
+    session: Arc<OperatorSession>,
+    features: ClientFeatures,
     profile: ConnectionProfile,
     rating: Rating,
     ready: Result<ReadyStatement, ChannelError>,
@@ -60,9 +65,13 @@ impl OperatorServer {
         id: u64,
         session_id: &str,
         request: QueryRequestDto,
+        features: ClientFeatures,
     ) -> OperatorResponse {
         let prepare = async {
             let session = self.session_of(identity.connection_id, session_id)?;
+            // The session's next statement is starting: the rows it kept for
+            // the last one go, whatever becomes of this one.
+            lock_or_recover(&session.cursors).clear();
             let in_flight = SessionInFlight::enter(&session);
             let profile = self.profile_of_session(&session).await?;
 
@@ -75,6 +84,8 @@ impl OperatorServer {
                 .await;
             Ok(Prepared {
                 _in_flight: in_flight,
+                session,
+                features,
                 profile,
                 rating,
                 ready,
@@ -105,19 +116,36 @@ impl OperatorServer {
     ) -> OperatorResponse {
         let Prepared {
             _in_flight,
+            session,
+            features,
             profile,
             rating,
             ready,
         } = prepared;
+        let page_size = ready
+            .as_ref()
+            .ok()
+            .map(|ready| page_size_of(&ready.request));
         let outcome = match ready {
-            Ok(ready) => run_query(ready.connection, ready.request, rating.classification).await,
+            Ok(ready) => {
+                run_query(
+                    ready.connection,
+                    ready.request,
+                    rating.classification,
+                    features.result_paging,
+                )
+                .await
+            }
             Err(failure) => Err(failure),
         };
 
         let classification = format!("{:?}", rating.classification);
         let environment = rating.environment_text();
         match outcome {
-            Ok(results) => {
+            Ok(mut results) => {
+                let page = page_size
+                    .filter(|_| features.result_paging)
+                    .map(|page_size| self.page_first_results(&session, &mut results, page_size));
                 self.record_statement(
                     identity.uid,
                     &profile,
@@ -136,6 +164,7 @@ impl OperatorServer {
                         results,
                         classification,
                         environment: environment.to_string(),
+                        page,
                     },
                 }
             }
@@ -281,12 +310,25 @@ impl OperatorServer {
     }
 }
 
+/// The rows one page of this statement's result may hold: its `limit`, within
+/// one page.
+fn page_size_of(request: &QueryRequestDto) -> u32 {
+    request
+        .limit
+        .map_or(MAX_RETURNED_ROWS, |limit| limit.clamp(1, MAX_RETURNED_ROWS))
+}
+
 /// Runs the statement on the blocking pool, under the enforcement its
 /// classification calls for.
+///
+/// A client that pages gets the driver asked for as many rows as the daemon
+/// keeps of a result, and the first page is cut from them; one that does not
+/// gets the driver asked for one page, as it always was.
 async fn run_query(
     connection: Arc<dyn Connection>,
     request: QueryRequestDto,
     classification: ExecutionClassification,
+    paging: bool,
 ) -> Result<QueryResultSetsDto, ChannelError> {
     let is_mutation =
         classification_rank(classification) > classification_rank(ExecutionClassification::Read);
@@ -300,7 +342,9 @@ async fn run_query(
         // that says so instead of running it unguarded.
         ReadOnlyEnforcement::Required
     };
-    if query.limit.is_none_or(|limit| limit > MAX_RETURNED_ROWS) {
+    if paging {
+        query.limit = Some(MAX_RETAINED_ROWS);
+    } else if query.limit.is_none_or(|limit| limit > MAX_RETURNED_ROWS) {
         query.limit = Some(MAX_RETURNED_ROWS);
     }
 

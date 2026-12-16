@@ -495,3 +495,45 @@ async fn a_granular_schema_call_is_refused_locally_when_the_server_did_not_adver
         "the refused request used no sequence number"
     );
 }
+
+#[tokio::test]
+async fn fetching_a_page_is_refused_locally_when_the_server_did_not_advertise_paging() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    let error = client
+        .request(OperatorOp::FetchPage {
+            session_id: "session".to_string(),
+            cursor: "cursor".to_string(),
+        })
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::ResultPaging
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::FetchPage { .. })),
+        "nothing was written for the refused operation"
+    );
+}
+
+#[tokio::test]
+async fn the_hello_declares_every_capability_the_client_understands() {
+    let (result, log) = connect(Script::Normal).await;
+    let _ = connected(result);
+
+    let requests = log.requests();
+    match &requests.first().expect("the hello").op {
+        OperatorOp::Hello { capabilities, .. } => {
+            assert!(capabilities.contains(&OperatorCapability::ResultPaging));
+            assert!(capabilities.contains(&OperatorCapability::SchemaGranular));
+        }
+        other => panic!("not a hello: {other:?}"),
+    }
+}

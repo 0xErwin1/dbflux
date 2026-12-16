@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{
@@ -16,6 +17,7 @@ use tokio::net::UnixStream;
 
 use super::audit::RefusalAudit;
 use super::limits::UidRates;
+use super::paging::{DEFAULT_CURSOR_TTL, RETAINED_BYTES_BUDGET, RetainedBudget};
 use super::sessions::OperatorSession;
 use super::tasks::{ConnectionTasks, StatementTasks};
 use super::transport::FrameReader;
@@ -50,6 +52,10 @@ pub struct OperatorServer {
     /// One token bucket per operator uid, shared by all of its connections:
     /// the request rate is the uid's, not a connection's (C11).
     pub(super) request_rates: Arc<StdMutex<UidRates>>,
+    /// How long a result cursor stays good after it is issued.
+    pub(super) cursor_ttl: Duration,
+    /// The bytes every session's retained results may take together.
+    pub(super) retained_budget: Arc<RetainedBudget>,
 }
 
 impl OperatorServer {
@@ -67,7 +73,25 @@ impl OperatorServer {
             unlock_throttle: Arc::new(StdMutex::new(UnlockThrottle::default())),
             unlock_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_rates: Arc::new(StdMutex::new(UidRates::production())),
+            cursor_ttl: DEFAULT_CURSOR_TTL,
+            retained_budget: RetainedBudget::new(RETAINED_BYTES_BUDGET),
         }
+    }
+
+    /// The same server with another total for retained results, for the tests
+    /// that exhaust it.
+    #[cfg(test)]
+    pub(super) fn with_retained_budget(mut self, bytes: usize) -> Self {
+        self.retained_budget = RetainedBudget::new(bytes);
+        self
+    }
+
+    /// The same server with another cursor lifetime, for the tests that wait
+    /// one out.
+    #[cfg(test)]
+    pub(super) fn with_cursor_ttl(mut self, cursor_ttl: Duration) -> Self {
+        self.cursor_ttl = cursor_ttl;
+        self
     }
 
     /// A clone that shares every registry: the cheap per-connection copy.
@@ -83,6 +107,8 @@ impl OperatorServer {
             unlock_throttle: Arc::clone(&self.unlock_throttle),
             unlock_gate: Arc::clone(&self.unlock_gate),
             request_rates: Arc::clone(&self.request_rates),
+            cursor_ttl: self.cursor_ttl,
+            retained_budget: Arc::clone(&self.retained_budget),
         }
     }
 

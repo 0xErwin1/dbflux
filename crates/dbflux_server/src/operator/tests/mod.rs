@@ -8,6 +8,8 @@ mod copy;
 #[cfg(feature = "postgres")]
 mod harness;
 mod limits;
+#[cfg(feature = "postgres")]
+mod paging;
 mod policy;
 mod profile_copy;
 #[cfg(feature = "postgres")]

@@ -20,8 +20,8 @@ use super::limits::{
 use super::tasks::StatementTasks;
 use super::transport::FrameReader;
 use super::{
-    ChannelError, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter,
-    lock_or_recover, send,
+    ChannelError, ClientFeatures, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer,
+    SharedWriter, lock_or_recover, send,
 };
 
 /// What one connection's statements need from it: where replies go, which
@@ -32,6 +32,7 @@ struct ConnectionRefs<'a> {
     statements: &'a StatementTasks,
     dispatch_ended: &'a Arc<AtomicBool>,
     identity: ConnectionIdentity,
+    features: ClientFeatures,
 }
 
 /// The refusal of a request whose uid has no token left for it.
@@ -69,6 +70,7 @@ impl OperatorServer {
         dispatch_ended: &Arc<AtomicBool>,
         identity: ConnectionIdentity,
     ) {
+        let mut features = ClientFeatures::default();
         loop {
             let request = match next_request(
                 reader,
@@ -98,8 +100,9 @@ impl OperatorServer {
                 OperatorOp::Hello {
                     protocol_version,
                     client_name,
-                    ..
+                    capabilities,
                 } => {
+                    features = ClientFeatures::declared(&capabilities);
                     answer_hello(
                         writer,
                         &handshake,
@@ -119,6 +122,7 @@ impl OperatorServer {
                         statements,
                         dispatch_ended,
                         identity,
+                        features,
                     };
                     self.spawn_statement(&connection, id, session_id, *request)
                         .await;
@@ -165,6 +169,7 @@ impl OperatorServer {
             statements,
             dispatch_ended,
             identity,
+            features,
         } = *connection;
         let Some(admission) = statements.try_admit() else {
             send(
@@ -191,7 +196,7 @@ impl OperatorServer {
             // with the connection. The connection's end sends the driver's
             // own cancel first.
             let response = server
-                .execute_statement(identity, id, &session_id, request)
+                .execute_statement(identity, id, &session_id, request, features)
                 .await;
             if !send(&writer, response).await {
                 // The reply could not be written; a later request must not
@@ -221,6 +226,7 @@ impl OperatorServer {
             | OperatorOp::ListDatabases { .. }
             | OperatorOp::SchemaForDatabase { .. }
             | OperatorOp::TableDetails { .. }
+            | OperatorOp::FetchPage { .. }
             | OperatorOp::CancelStatement { .. }
             | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
             op => self.handle_governance_op(identity.uid, op).await,
@@ -272,6 +278,10 @@ impl OperatorServer {
                     .table_details(connection_id, &session_id, database, schema, table)
                     .await?;
                 Ok(OperatorReply::TableDetails { table })
+            }
+            OperatorOp::FetchPage { session_id, cursor } => {
+                let (rows, page) = self.fetch_page(connection_id, &session_id, &cursor)?;
+                Ok(OperatorReply::PageFetched { rows, page })
             }
             OperatorOp::CancelStatement { session_id } => {
                 let outcome = self.cancel_statement(connection_id, &session_id).await?;

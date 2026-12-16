@@ -244,6 +244,7 @@ connection.
 |---|---|
 | `sessions`, `copy_profile`, `approvals`, `audit`, `unlock` | The operations of the first version-2 daemons. |
 | `schema_granular` | `list_databases`, `schema_for_database` and `table_details`. |
+| `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
 
 ### Granular schema calls
 
@@ -267,6 +268,50 @@ larger than the 16 MiB frame cap is never sent: it is replaced by
 `response_too_large` with the same id and the connection stays open, so ask for one
 database or one table instead. `browse_schema` is unchanged.
 
+### Paged results
+
+Without paging, a statement's result is cut at 500 rows and the cut is only a
+`rows_truncated` flag. A client that declares `result_paging` in its `hello` gets
+every row the daemon keeps, a page at a time, and the cut, when there is one, is
+reported explicitly. The daemon turns the feature on for a connection only when
+that connection's client declared it, so a client that predates it keeps the 500-row
+clamp and a reply without a `page`.
+
+How it works: **the statement runs once.** The daemon asks the driver for up to
+10,000 rows, answers the first page, and keeps the rest in the session behind a
+cursor. It never runs the statement again for a later page, because a second run can
+see different rows or repeat a write, and only some drivers have a cursor that stays
+valid between calls.
+
+- **The page.** The request's `limit` is the page size, clamped to 500 (500 when
+  absent). A page also stops at 4 MiB of serialized rows, so a page of wide rows holds
+  fewer, and a single row wider than that goes out alone. The reply's `page` says
+  where the page sits: `page_size`, `rows_in_page`, `rows_before`, `rows_retained`
+  (the rows the result has after the cap), `truncated_at_hard_cap` and `next_cursor`.
+  The reply of a result that fits one page carries a `page` with no cursor.
+- **The hard cap.** One result keeps at most 10,000 rows and 8 MiB of serialized
+  rows. When the result is longer, or the driver says it dropped rows,
+  `truncated_at_hard_cap` is true on every page: the statement may have more rows
+  than the daemon holds. A result of exactly 10,000 rows reports it too, because the
+  driver was asked for no more. Only the first result set of a batch is paged; the
+  others come back cut to the page size with their `rows_truncated` set.
+- **Cursors.** `next_cursor` is 128 random bits, opaque, and works only on the
+  session that ran the statement. `fetch_page` (`session_id`, `cursor`) answers
+  `page_fetched` with `rows` and a `page`, and spends the cursor: the page's own
+  `next_cursor` is the next one. A cursor that was already used, has expired (5
+  minutes after it was issued), was dropped, or never existed all answer
+  `cursor_not_found`, the same for every cause. A session's next statement, closing
+  the session, and the end of its connection (including the idle timeout) drop its
+  cursors.
+- **Bounds.** A session keeps at most 4 results (more than one only when its
+  statements run at the same time) and all sessions together keep at most 128 MiB.
+  A result that does not fit still delivers its first page, with no `next_cursor` and
+  `cursor_unavailable` set to `too_many_cursors` or `memory_budget`, so the missing
+  rows are never silent.
+
+Fetching a page is not a statement: it writes no audit row, because the statement
+that produced the rows was audited, and it draws on the same request rate limit.
+
 ### Limits and error codes
 
 | Code | Meaning |
@@ -282,6 +327,7 @@ database or one table instead. `browse_schema` is unchanged.
 | `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
+| `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 
 Requests are limited per uid with a token bucket of 100 requests that refills at

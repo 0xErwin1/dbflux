@@ -29,6 +29,9 @@ pub(super) struct OperatorSession {
     /// the statement's own state — idle, starting, dispatched — instead of
     /// inferring it from the connection slot's population.
     pub(super) in_flight: AtomicUsize,
+    /// The rows of paged results still to be fetched. Dropped with the
+    /// session, so closing it or ending its connection frees them.
+    pub(super) cursors: std::sync::Mutex<super::paging::CursorStore>,
 }
 
 impl OperatorSession {
@@ -95,6 +98,7 @@ impl OperatorServer {
             uid: identity.uid,
             connection: tokio::sync::Mutex::new(None),
             in_flight: AtomicUsize::new(0),
+            cursors: std::sync::Mutex::new(Default::default()),
         });
         // The caps are checked and the session inserted under one lock, so
         // two opens racing for the last slot cannot both take it.

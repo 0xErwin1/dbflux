@@ -38,6 +38,7 @@ mod dispatch;
 mod governance;
 mod limits;
 mod listing;
+mod paging;
 mod policy;
 mod profile_copy;
 mod refusals;
@@ -69,8 +70,10 @@ pub use limits::{
 pub use server::OperatorServer;
 pub use unlock::UNLOCK_FREE_ATTEMPTS;
 
-/// How many rows one statement may return; a larger request is clamped.
-const MAX_RETURNED_ROWS: u32 = 500;
+/// How many rows one statement returns to a client that did not declare
+/// result paging; a larger request is clamped. A paging client's `limit` is
+/// its page size, clamped to the same number.
+const MAX_RETURNED_ROWS: u32 = dbflux_ipc::daemon_socket::MAX_PAGE_ROWS;
 
 /// How many statements one connection may have in flight before the next is
 /// refused with a busy reply: a slow database must not turn one connection
@@ -92,6 +95,24 @@ type SharedWriter = Arc<tokio::sync::Mutex<IdleTimeout<WriteHalf<UnixStream>>>>;
 struct ConnectionIdentity {
     uid: u32,
     connection_id: u64,
+}
+
+/// What one connection's client declared in its hello, for the features that
+/// change the shape of a reply. A feature is on for a connection only when the
+/// client declared it: a client that predates it gets the replies it always
+/// got.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClientFeatures {
+    result_paging: bool,
+}
+
+impl ClientFeatures {
+    fn declared(capabilities: &[dbflux_ipc::daemon_socket::OperatorCapability]) -> Self {
+        use dbflux_ipc::daemon_socket::OperatorCapability;
+        Self {
+            result_paging: capabilities.contains(&OperatorCapability::ResultPaging),
+        }
+    }
 }
 
 /// One refusal the channel answers with: a code and a message.
@@ -123,10 +144,15 @@ async fn send(writer: &SharedWriter, response: OperatorResponse) -> bool {
     }
 }
 
-fn session_nonce() -> Option<String> {
+/// 128 random bits as hex: a session nonce, a result cursor.
+fn random_token() -> Option<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn session_nonce() -> Option<String> {
+    random_token()
 }
 
 fn fresh_connection_id() -> u64 {

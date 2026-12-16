@@ -75,17 +75,39 @@ pub enum OperatorCapability {
     /// and the details of one table, each answered on its own instead of one
     /// whole-server snapshot.
     SchemaGranular,
+    /// Paged results: a statement's rows come back a page at a time, with a
+    /// cursor for the rest. A client that declares it in its hello must read
+    /// the `page` of a statement reply and fetch the pages it wants.
+    ResultPaging,
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 6] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 7] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
     OperatorCapability::Audit,
     OperatorCapability::Unlock,
     OperatorCapability::SchemaGranular,
+    OperatorCapability::ResultPaging,
 ];
+
+/// The most rows one page of a statement's result holds; a request's `limit`
+/// is the page size, clamped to this.
+pub const MAX_PAGE_ROWS: u32 = 500;
+
+/// The most rows the daemon keeps of one statement's result, first page
+/// included. A result with more is cut here and says so
+/// ([`PageInfo::truncated_at_hard_cap`]).
+pub const MAX_RETAINED_ROWS: u32 = 10_000;
+
+/// The most bytes (as serialized rows) the daemon keeps of one statement's
+/// result, first page included; the cut is reported like the row cap.
+pub const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most serialized bytes one page carries: a page of wide rows holds fewer
+/// than [`MAX_PAGE_ROWS`] so that it fits a frame.
+pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A secret one frame carries, held zeroized from the parse to the seal (C11).
 ///
@@ -168,6 +190,40 @@ pub struct ProfileSummary {
     /// `credentials`, `forbidden`, `literal`, `mixed` (more than one of the
     /// secret sources), or `none`. A summary never carries the secret itself.
     pub secret_source: String,
+}
+
+/// Where one page of a paged result sits, and what the daemon did to the rest.
+///
+/// A statement reply carries it for a client that declared
+/// [`OperatorCapability::ResultPaging`], and so does every page fetched
+/// afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageInfo {
+    /// The rows a page may hold: the request's `limit` clamped to
+    /// [`MAX_PAGE_ROWS`]. A page of wide rows can hold fewer.
+    pub page_size: u32,
+    /// How many rows this page holds.
+    pub rows_in_page: u32,
+    /// How many rows of the result precede this page.
+    pub rows_before: u64,
+    /// How many rows the result has after the hard cap, first page included.
+    /// They are fetchable through the cursors only while a cursor is issued:
+    /// with `cursor_unavailable` set, the rows past the first page are gone.
+    pub rows_retained: u64,
+    /// The daemon stopped at [`MAX_RETAINED_ROWS`] or [`MAX_RETAINED_BYTES`],
+    /// or the driver reported dropping rows: the statement may have more rows
+    /// than `rows_retained`. This is the explicit report of the cap; rows are
+    /// never dropped without it.
+    pub truncated_at_hard_cap: bool,
+    /// The cursor of the next page, absent on the last page. Opaque, bound to
+    /// its session and good once: fetching it returns the page after the one
+    /// it names, with a new cursor.
+    pub next_cursor: Option<String>,
+    /// Why more rows exist but no cursor was issued: `too_many_cursors` (the
+    /// session already holds its allowance) or `memory_budget` (the daemon
+    /// holds as many rows as it keeps for all sessions). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_unavailable: Option<String>,
 }
 
 /// One pending agent execution, as the approvals list reports it.
@@ -256,6 +312,14 @@ pub enum OperatorOp {
         schema: Option<String>,
         table: String,
     },
+    /// The next page of a paged statement result. The cursor comes from the
+    /// `page` of the statement reply or of the previous page; it is good once
+    /// and only on the session that ran the statement. Needs
+    /// [`OperatorCapability::ResultPaging`].
+    FetchPage {
+        session_id: String,
+        cursor: String,
+    },
     /// Cancels whatever statement a session is running, best effort.
     CancelStatement {
         session_id: String,
@@ -312,6 +376,7 @@ impl OperatorOp {
             Self::ListDatabases { .. }
             | Self::SchemaForDatabase { .. }
             | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
+            Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
             _ => None,
         }
     }
@@ -364,6 +429,17 @@ pub enum OperatorReply {
         /// What the profile's environment rule decided: `allow`, `warn`,
         /// `confirm_typed`, `require_approval`.
         environment: String,
+        /// Present for a client that declared
+        /// [`OperatorCapability::ResultPaging`]: where this first page sits
+        /// and the cursor for the rest. A client that did not declare it gets
+        /// at most [`MAX_PAGE_ROWS`] rows and no field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<PageInfo>,
+    },
+    /// One later page of a paged result: the rows of the first result set.
+    PageFetched {
+        rows: Vec<Vec<dbflux_core::Value>>,
+        page: PageInfo,
     },
     Schema {
         schema: dbflux_core::SchemaSnapshot,
@@ -483,6 +559,11 @@ pub mod error_code {
     /// applied; an approve or reject cannot be taken back, so for those the
     /// decision is applied but not audited, and the message says so.
     pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
+    /// The cursor is unknown to this session: it was already fetched, expired,
+    /// dropped by the session's next statement, or never issued. All of them
+    /// answer the same, so a caller learns nothing about other sessions'
+    /// cursors.
+    pub const CURSOR_NOT_FOUND: &str = "cursor_not_found";
     /// A reply would not fit in one frame. The reply is replaced by this
     /// error instead of being sent, so the peer's frame cap never closes the
     /// connection; ask for something narrower (one database, one table).
@@ -949,6 +1030,55 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&OperatorCapability::SchemaGranular).expect("serialize"),
             r#""schema_granular""#
+        );
+    }
+
+    #[test]
+    fn a_statement_reply_without_a_page_is_the_reply_old_daemons_send() {
+        let old = r#"{"id":5,"type":"statement_executed","results":{"primary":{"result":{"shape":"Table","columns":[],"rows":[],"affected_rows":null,"execution_time_ms":0,"text_body":null,"raw_bytes":null,"next_page_token":null},"rows_truncated":false},"additional":[]},"classification":"Read","environment":"allow"}"#;
+
+        let parsed: OperatorResponse =
+            serde_json::from_str(old).expect("an old reply still parses");
+        match &parsed.reply {
+            OperatorReply::StatementExecuted { page, .. } => assert_eq!(page, &None),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(
+            !again.contains("\"page\""),
+            "an absent page is not written: {again}"
+        );
+    }
+
+    #[test]
+    fn a_page_round_trips_and_fetching_one_needs_result_paging() {
+        let info = PageInfo {
+            page_size: 500,
+            rows_in_page: 500,
+            rows_before: 500,
+            rows_retained: 1200,
+            truncated_at_hard_cap: false,
+            next_cursor: Some("c".to_string()),
+            cursor_unavailable: None,
+        };
+        let line = serde_json::to_string(&info).expect("serialize");
+        assert!(!line.contains("cursor_unavailable"), "{line}");
+        assert_eq!(
+            serde_json::from_str::<PageInfo>(&line).expect("parse"),
+            info
+        );
+
+        let fetch: OperatorRequest = serde_json::from_str(
+            r#"{"id":1,"sequence":1,"op":"fetch_page","session_id":"s","cursor":"c"}"#,
+        )
+        .expect("fetch_page");
+        assert_eq!(
+            fetch.op.required_capability(),
+            Some(OperatorCapability::ResultPaging)
+        );
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::ResultPaging).expect("serialize"),
+            r#""result_paging""#
         );
     }
 }

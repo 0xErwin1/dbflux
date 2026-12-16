@@ -65,6 +65,22 @@ impl FakeDatabase {
         }
     }
 
+    pub(super) fn with_executor(
+        mut self,
+        executor: impl Fn(&QueryRequest) -> Result<QueryResult, Box<DbError>> + Send + Sync + 'static,
+    ) -> Self {
+        self.executor = Box::new(executor);
+        self
+    }
+
+    /// Statements that reached the driver, as `(sql, limit)`.
+    pub(super) fn executed(&self) -> Vec<(String, Option<u32>)> {
+        self.executed
+            .lock()
+            .map(|executed| executed.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn catalog_calls(&self) -> usize {
         self.catalog_calls.load(Ordering::SeqCst)
     }
@@ -241,6 +257,11 @@ pub(super) struct ProfileSetup {
     pub(super) name: Option<&'static str>,
     pub(super) read_only: bool,
     pub(super) environment_rule: Option<EnvironmentRule>,
+    /// How long a result cursor lives; the server's default when `None`.
+    pub(super) cursor_ttl: Option<Duration>,
+    /// The bytes all sessions may keep of paged results; the server's default
+    /// when `None`.
+    pub(super) retained_budget: Option<usize>,
 }
 
 /// An operator server with one profile and the fake database behind it.
@@ -324,11 +345,18 @@ impl Harness {
             hooks_enabled: false,
         };
 
-        let server = Arc::new(OperatorServer::new(
+        let mut server = OperatorServer::new(
             state,
             SecretStoreHandle::open(scratch.path().join("store.bin")),
             DaemonLimits::new(8, Duration::from_secs(120)),
-        ));
+        );
+        if let Some(ttl) = setup.cursor_ttl {
+            server = server.with_cursor_ttl(ttl);
+        }
+        if let Some(bytes) = setup.retained_budget {
+            server = server.with_retained_budget(bytes);
+        }
+        let server = Arc::new(server);
         Self {
             server,
             database,
@@ -351,6 +379,7 @@ impl Harness {
             "audit",
             "unlock",
             "schema_granular",
+            "result_paging",
         ])
         .await
     }
@@ -373,6 +402,8 @@ pub(super) struct Peer {
     next_sequence: u64,
     nonce: String,
     pub(super) hello: Value,
+    /// Frames read while waiting for another answer, kept for their own.
+    unclaimed: Vec<Value>,
 }
 
 impl Peer {
@@ -392,6 +423,7 @@ impl Peer {
             next_sequence: 1,
             nonce: String::new(),
             hello: Value::Null,
+            unclaimed: Vec::new(),
         };
         let hello = json!({
             "id": 1,
@@ -447,6 +479,13 @@ impl Peer {
 
     /// Reads frames until the answer to `id` arrives.
     pub(super) async fn answer(&mut self, id: u64) -> Value {
+        if let Some(position) = self
+            .unclaimed
+            .iter()
+            .position(|frame| frame["id"] == json!(id))
+        {
+            return self.unclaimed.remove(position);
+        }
         loop {
             let frame = self
                 .read_line()
@@ -455,6 +494,7 @@ impl Peer {
             if frame["id"] == json!(id) {
                 return frame;
             }
+            self.unclaimed.push(frame);
         }
     }
 
@@ -462,6 +502,11 @@ impl Peer {
     pub(super) async fn call(&mut self, op: Value) -> Value {
         let id = self.send(op).await;
         self.answer(id).await
+    }
+
+    /// Executes a statement with the default request shape.
+    pub(super) async fn execute(&mut self, session_id: &str, sql: &str) -> Value {
+        self.call(execute_op(session_id, sql)).await
     }
 
     pub(super) async fn open_session(&mut self, profile_id: &str) -> String {
@@ -474,4 +519,20 @@ impl Peer {
             .expect("a session id")
             .to_string()
     }
+}
+
+pub(super) fn execute_op(session_id: &str, sql: &str) -> Value {
+    json!({
+        "op": "execute_statement",
+        "session_id": session_id,
+        "request": {
+            "sql": sql,
+            "params": [],
+            "limit": null,
+            "offset": null,
+            "statement_timeout_ms": null,
+            "database": null,
+            "execution_context": null,
+        },
+    })
 }
