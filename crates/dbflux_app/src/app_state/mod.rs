@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 mod bootstrap;
 mod environments;
+mod remote;
 
 use crate::access_write::{
     AccessWrite, AccessWriteAudit, AccessWriteKind, AccessWriteState, AuthProfileSave,
@@ -155,6 +156,11 @@ pub struct AppState {
     machines_host: std::sync::OnceLock<
         Result<Arc<crate::machine_links::MachinesHost>, crate::machine_links::HostUnavailable>,
     >,
+    /// The profiles linked machines reported, by the id the desktop gave them.
+    remote_profiles: crate::machine_links::RemoteProfiles,
+    /// The live sessions on linked machines, so a confirmation can reach the
+    /// session that was challenged.
+    remote_sessions: Arc<dbflux_driver_remote::Sessions>,
     /// Tracks whether the audit service was initialized from a degraded (in-memory)
     /// store because the real SQLite database could not be opened. When true,
     /// bootstrap_audit_settings will not enable the service even if persisted
@@ -2931,6 +2937,11 @@ impl AppState {
         classification: dbflux_core::ExecutionClassification,
     ) -> dbflux_core::EnvironmentDecision {
         match self.environment_profile(profile_id) {
+            // A profile with an origin is judged there: the machine applies
+            // its own environment rule and asks for its own confirmation.
+            Some(profile) if profile.runtime.origin.is_some() => {
+                dbflux_core::EnvironmentDecision::Allow
+            }
             Some(profile) => self.environment_catalog.decide(
                 profile.environment_ref(),
                 profile.environment_rule_override,
@@ -4511,6 +4522,8 @@ mod tests {
     mod connection_profile_writes;
 
     mod environment_writes;
+
+    mod remote_profiles;
 
     #[test]
     fn profile_session_generation_absent_profile_is_none() {
