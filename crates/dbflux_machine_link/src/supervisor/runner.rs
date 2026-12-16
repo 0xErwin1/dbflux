@@ -197,25 +197,33 @@ impl Runner {
                 () = quiet => {}
             }
 
-            let timeout = self.config.keepalive_timeout;
-            let probe =
-                tokio::time::timeout(timeout, client.request(OperatorOp::ListPendingApprovals));
-            tokio::select! {
-                result = probe => match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => return SessionEnd::Closed(error.to_string()),
+            // One probe per busy stretch: dropping a timed-out probe would
+            // leave an abandoned slot, and enough of those close the client
+            // while a user request still has budget left.
+            let mut probe = Box::pin(client.request(OperatorOp::ListPendingApprovals));
+            loop {
+                let timeout = tokio::time::sleep(self.config.keepalive_timeout);
+                tokio::select! {
+                    result = &mut probe => {
+                        match result {
+                            Ok(_) => break,
+                            Err(error) => return SessionEnd::Closed(error.to_string()),
+                        }
+                    }
                     // The server answers one request at a time, so the probe may
                     // be queued behind a slow request that is still within its
-                    // own timeout; that connection is busy, not lost.
-                    Err(_) if client.has_waiting_requests() => {}
-                    Err(_) => {
-                        return SessionEnd::Closed(
-                            "the server stopped answering".to_string(),
-                        );
+                    // own timeout; that connection is busy, not lost. The probe
+                    // counts itself among the waiting requests.
+                    () = timeout => {
+                        if client.waiting_requests() <= 1 {
+                            return SessionEnd::Closed(
+                                "the server stopped answering".to_string(),
+                            );
+                        }
                     }
-                },
-                reason = client.closed() => return SessionEnd::Closed(reason),
-                _ = self.shutdown.wait_for(|stop| *stop) => return SessionEnd::Shutdown,
+                    reason = client.closed() => return SessionEnd::Closed(reason),
+                    _ = self.shutdown.wait_for(|stop| *stop) => return SessionEnd::Shutdown,
+                }
             }
         }
     }

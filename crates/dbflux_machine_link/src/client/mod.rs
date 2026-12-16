@@ -389,7 +389,16 @@ impl OperatorClient {
     /// Whether a caller is still waiting for a reply. Requests that timed out
     /// or were dropped do not count.
     pub fn has_waiting_requests(&self) -> bool {
-        self.shared.pending().values().any(Option::is_some)
+        self.waiting_requests() > 0
+    }
+
+    /// How many callers are still waiting for a reply.
+    pub fn waiting_requests(&self) -> usize {
+        self.shared
+            .pending()
+            .values()
+            .filter(|waiter| waiter.is_some())
+            .count()
     }
 
     /// Whether the connection has ended.

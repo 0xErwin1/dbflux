@@ -481,7 +481,7 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PinWriteError>
 mod platform {
     use std::fs::{self, File, Metadata, OpenOptions};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use dbflux_ipc::daemon_socket::current_uid;
 
@@ -514,24 +514,68 @@ mod platform {
         check_chain(path)
     }
 
+    /// Most symlinks one path may pass through, matching the kernel's own cap.
+    const MAX_LINK_HOPS: usize = 40;
+
+    /// Walks `path` one component at a time without following links blindly.
+    /// Every real directory that lies on the way to the final component is
+    /// checked, including the directory a symlink sits in and every directory
+    /// a link target passes through, so a link chain cannot hide a directory
+    /// others can rewrite.
     fn check_chain(path: &Path) -> Result<(), String> {
-        for ancestor in path.ancestors().skip(1) {
-            if ancestor.as_os_str().is_empty() {
+        let mut pending: Vec<std::ffi::OsString> = path
+            .components()
+            .rev()
+            .map(|component| component.as_os_str().to_owned())
+            .collect();
+        let mut current = PathBuf::new();
+        let mut hops = 0;
+        while let Some(component) = pending.pop() {
+            current.push(&component);
+            let metadata = fs::symlink_metadata(&current)
+                .map_err(|error| format!("{}: {error}", current.display()))?;
+            if metadata.file_type().is_symlink() {
+                hops += 1;
+                if hops > MAX_LINK_HOPS {
+                    return Err(format!(
+                        "{} passes through too many symbolic links",
+                        path.display()
+                    ));
+                }
+                let target = fs::read_link(&current)
+                    .map_err(|error| format!("{}: {error}", current.display()))?;
+                if target.is_absolute() {
+                    current = PathBuf::new();
+                } else {
+                    current.pop();
+                }
+                pending.extend(
+                    target
+                        .components()
+                        .rev()
+                        .map(|part| part.as_os_str().to_owned()),
+                );
                 continue;
             }
-            let metadata = fs::metadata(ancestor)
-                .map_err(|error| format!("{}: {error}", ancestor.display()))?;
-            let mode = metadata.mode() & 0o7777;
-            let sticky = mode & 0o1000 != 0;
-            if mode & 0o022 != 0 && !sticky {
-                return Err(format!(
-                    "{} has mode {mode:04o}; the pin directory's parent must not be writable by group or others",
-                    ancestor.display()
-                ));
+            if pending.is_empty() {
+                break;
             }
-            if metadata.uid() != current_uid() && metadata.uid() != 0 {
-                return Err(format!("{} is owned by another user", ancestor.display()));
-            }
+            check_directory(&current, &metadata)?;
+        }
+        Ok(())
+    }
+
+    fn check_directory(directory: &Path, metadata: &Metadata) -> Result<(), String> {
+        let mode = metadata.mode() & 0o7777;
+        let sticky = mode & 0o1000 != 0;
+        if mode & 0o022 != 0 && !sticky {
+            return Err(format!(
+                "{} has mode {mode:04o}; the pin directory's parent must not be writable by group or others",
+                directory.display()
+            ));
+        }
+        if metadata.uid() != current_uid() && metadata.uid() != 0 {
+            return Err(format!("{} is owned by another user", directory.display()));
         }
         Ok(())
     }

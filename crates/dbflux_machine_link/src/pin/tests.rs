@@ -490,6 +490,68 @@ fn a_directory_holding_the_symlink_to_the_pin_directory_is_checked_too() {
 }
 
 #[test]
+fn a_symlink_chain_through_a_group_writable_directory_is_refused() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let shared = directory.path().join("shared");
+    let trusted = directory.path().join("trusted");
+    let real = directory.path().join("real");
+    for dir in [&shared, &trusted, &real] {
+        fs::create_dir(dir).expect("dir");
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    symlink(&real, shared.join("inner")).expect("symlink");
+    symlink(shared.join("inner"), trusted.join("first")).expect("symlink");
+    let store = new_pin_store(trusted.join("first").join("pins"), FakeKeyring::new());
+    let machine = sample_machine();
+    store.write(&machine, &key(1)).expect("write");
+    let machine = machine.with_pin(key(1).fingerprint());
+    assert!(store.verify(&machine).is_ok(), "private directories pass");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).expect("chmod");
+
+    let problem = store.verify(&machine).expect_err("refused");
+
+    assert!(
+        matches!(&problem, PinProblem::FileInsecure(reason) if reason.contains(shared.to_str().expect("utf-8 path"))),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn a_symlink_target_that_is_group_writable_is_refused() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let trusted = directory.path().join("trusted");
+    let shared = directory.path().join("shared");
+    fs::create_dir_all(shared.join("inner")).expect("dirs");
+    fs::create_dir(&trusted).expect("dir");
+    fs::set_permissions(&trusted, fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::set_permissions(shared.join("inner"), fs::Permissions::from_mode(0o700)).expect("chmod");
+    symlink(shared.join("inner"), trusted.join("first")).expect("symlink");
+    let store = new_pin_store(trusted.join("first").join("pins"), FakeKeyring::new());
+    let machine = sample_machine();
+    store.write(&machine, &key(1)).expect("write");
+    let machine = machine.with_pin(key(1).fingerprint());
+    fs::set_permissions(shared.join("inner"), fs::Permissions::from_mode(0o770)).expect("chmod");
+
+    let problem = store.verify(&machine).expect_err("refused");
+
+    assert!(
+        matches!(&problem, PinProblem::FileInsecure(reason) if reason.contains("inner")),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn a_symlink_loop_in_the_pin_path_is_refused() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    symlink(directory.path().join("b"), directory.path().join("a")).expect("symlink");
+    symlink(directory.path().join("a"), directory.path().join("b")).expect("symlink");
+
+    let result = super::platform::check_ancestors(&directory.path().join("a").join("pins"));
+
+    assert!(result.is_err());
+}
+
+#[test]
 fn enrollment_is_refused_up_front_under_a_parent_others_can_write_to() {
     let directory = tempfile::tempdir().expect("temp dir");
     let shared = directory.path().join("shared");
