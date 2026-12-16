@@ -54,6 +54,8 @@ impl SchemaNodeKind {
                 | Self::RootSectionLoadMore
                 | Self::SecretStore
                 | Self::SecretPath
+                | Self::Machine
+                | Self::LocalGroup
         )
     }
 
@@ -93,6 +95,7 @@ impl SchemaNodeKind {
                 | Self::RootSection
                 | Self::SecretStore
                 | Self::SecretPath
+                | Self::LocalGroup
         )
     }
 
@@ -118,6 +121,7 @@ impl SchemaNodeKind {
                 | Self::RootSectionLoadMore
                 | Self::SecretStore
                 | Self::SecretPath
+                | Self::Machine
         )
     }
 }
