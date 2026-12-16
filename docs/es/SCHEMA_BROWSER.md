@@ -296,7 +296,7 @@ Límites de los drivers que conviene conocer:
   constraint {clause} on main.{table}» si es una restricción de tabla). Las
   tablas con columnas generadas se siguen rechazando («SQLite tables with
   generated columns cannot be rebuilt yet»), y se rechaza un CHECK que califica una columna con el nombre de
-  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»). Estos rechazos ocurren antes de ejecutar nada. Un
+  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»). También se rechaza establecer un valor predeterminado como expresión («SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}»); solo se puede establecer un único literal, mientras que una expresión predeterminada existente se conserva tal cual. Estos rechazos ocurren antes de ejecutar nada. Un
   drop simple de columna usa el `DROP COLUMN` nativo de SQLite en lugar de la
   reconstrucción; si un CHECK conservado usa esa columna, el drop se rechaza antes
   de ejecutar nada («SQLite native DROP found known dependency: CHECK constraint

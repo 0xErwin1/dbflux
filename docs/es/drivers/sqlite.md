@@ -178,7 +178,7 @@ una CHECK conservada usa una columna eliminada o cambiada, o califica una
 columna con el nombre de la tabla. Rechaza, por ejemplo, columnas
 generadas, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
 índices de expresión o parciales, esquemas adjuntos y transacciones activas del
-llamador. Estos límites solo se aplican a las reconstrucciones: un drop nativo
+llamador. Un valor predeterminado se puede conservar, quitar o establecer como un único literal (número, cadena, blob, `NULL`, `TRUE`, `FALSE` o `CURRENT_*`); establecerlo como expresión se rechaza antes de ejecutar nada («SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}»). Estos límites solo se aplican a las reconstrucciones: un drop nativo
 aislado que sea aplicable no se rechaza solo por estar fuera de la gramática de
 reconstrucción.
 

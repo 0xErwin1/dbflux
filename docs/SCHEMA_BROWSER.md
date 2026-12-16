@@ -274,7 +274,10 @@ Driver limits to know about:
   constraint {clause} on main.{table}" for a table-level one). Tables with
   generated columns are still refused ("SQLite tables with generated columns
   cannot be rebuilt yet"), and a CHECK that qualifies a column with a table
-  name is refused ("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"). These refusals happen before anything
+  name is refused ("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"). Setting a default to an
+  expression is refused as well ("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}");
+  only a single literal can be set, while an existing expression default is
+  kept as it is. These refusals happen before anything
   runs. A plain column drop uses SQLite's native `DROP COLUMN` instead of the
   rebuild; when a retained CHECK uses that column, the drop is refused before
   anything runs ("SQLite native DROP found known dependency: CHECK constraint

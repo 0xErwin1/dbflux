@@ -102,6 +102,10 @@ partial indexes, attached schemas, and active caller-owned transactions. These
 limits apply to rebuilds only: an otherwise applicable native pure drop is not
 rejected merely because it is outside the rebuild grammar.
 
+A default can be kept or removed, or set to a single literal (a number, string,
+blob, `NULL`, `TRUE`, `FALSE` or `CURRENT_*`). Setting it to an expression is
+refused before anything runs ("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}").
+
 ### Index Operations
 
 **CREATE INDEX**:
