@@ -696,9 +696,10 @@ for the agent socket and `660 dbflux:dbflux-operator` for the operator socket.
 The desktop reaches a daemon's operator socket over SSH. The `dbflux_machine_link`
 crate is the core of that link: the machine records, the pinned host key, the `ssh`
 bridge and one supervised connection per machine. It has no window code; the
-sidebar section and dialogs described in "In the sidebar" below sit on top of it.
-Querying through a link, copying a connection to a machine, unlocking its secrets
-and its approvals are not in the desktop yet.
+sidebar section and dialogs described in "In the sidebar" below sit on top of it, and
+"Querying through a link" describes the connections a machine's profiles become.
+Copying a connection to a machine, unlocking its secrets and its approvals are not in
+the desktop yet.
 
 ### In the sidebar
 
@@ -753,6 +754,55 @@ keyring copy; the connections, secrets and audit on the machine are not touched.
 If the pin file or the record cannot be removed the machine stays linked and the
 dialog shows the error and offers **Try again**. Linking the machine again is a new
 enrollment, which is also how a changed server key is accepted.
+
+### Querying through a link
+
+When a machine's link connects, DBFlux asks it for its profiles (`list_profiles`)
+and lists them under the machine's row, with the driver's logo and the environment
+tag of each. They are the machine's connections, not copies: they are opened,
+refreshed and closed from the desktop, and edited, moved and deleted on the machine,
+so their menu offers only **Connect**, **Disconnect** and **Refresh**. The list is
+read again each time the link reconnects, and a profile exists on the desktop only
+while the machine lists it: it is never saved, and its id on the desktop is derived
+from the machine and the machine's own id together, so it cannot collide with a local
+connection or another machine's.
+
+Expanding a profile opens a session on the machine (`open_session`) and loads what the
+tree opens, one piece at a time: the databases (`list_databases`), the tables and
+views of a database (`schema_for_database`) and one table's columns, indexes and
+foreign keys (`table_details`). Statements go through the session (`execute_statement`),
+so they run from the machine's network; nothing runs on this computer. Cancelling
+sends `cancel_statement` and disconnecting sends `close_session`.
+
+A query tab bound to such a connection says where it runs: the machine is the first
+chip of the context bar, a banner reads "Runs on <machine>. Queries, schema and
+results travel over SSH from <machine>. Nothing runs on this computer.", and the
+status bar shows the machine beside the connection. The machine applies the
+profile's own rules, read-only and environment included, and the desktop does not
+apply its own environment rules a second time. A statement the machine wants
+confirmed (a dangerous statement or an environment of typed confirmation) comes back
+with a challenge: the editor shows its confirmation dialog with the machine's
+reasons, you type the profile's name, and the statement runs again with the token.
+The machine checks everything again; a wrong or expired confirmation runs nothing and
+a refused one asks again or says why. A statement the machine refuses outright, such
+as one on a read-only profile, or one that needs an approval, shows the machine's own
+message; approvals from the desktop are not available yet.
+
+Results arrive a page at a time. The desktop fetches the pages it needs
+(`fetch_page`) up to the row limit the editor asks for, and **Load all rows** fetches
+the rest. The machine keeps at most 10,000 rows (or 8 MiB) of one result: a result
+cut there is marked truncated and a message says that the machine stopped, and a
+result the machine had no room to keep for paging says why.
+
+What a link does not carry yet: only relational drivers are browsed (the protocol's
+schema calls are relational), the tree shows tables and views without the extra
+folders (types, routines, constraints) a local connection of the same driver has,
+and the desktop must have the machine's driver for the profile registered to show it
+(a profile whose driver this build lacks says so when you connect). The protocol has
+no ping, so the latency shown beside a connection is a database listing, and no view
+column details or bulk schema loads are available. A server older than the
+`schema_granular`, `result_paging` and `typed_confirmation` capabilities has to be
+updated first.
 
 ### Machine records
 
