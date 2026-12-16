@@ -162,6 +162,37 @@ async fn a_confirmation_that_tolerates_case_and_whitespace_still_matches() {
 }
 
 #[tokio::test]
+async fn the_whole_line_ssh_keygen_printed_confirms_by_its_fingerprint() {
+    let fixture = Fixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+    let typed = format!("256 {} root@vps (ED25519)\n", pending.fingerprint());
+
+    pending.confirm(&typed).await.expect("confirm");
+
+    assert!(fixture.pin_file_exists());
+}
+
+#[tokio::test]
+async fn a_whole_line_with_another_fingerprint_is_still_refused() {
+    let fixture = Fixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+    let typed = format!("256 {} root@vps (ED25519)", key(2).fingerprint());
+
+    let error = pending.confirm(&typed).await.expect_err("another key");
+
+    assert!(
+        matches!(
+            error,
+            EnrollmentError::NotConfirmed(ConfirmationProblem::Differs)
+        ),
+        "{error:?}"
+    );
+    fixture.assert_nothing_written();
+}
+
+#[tokio::test]
 async fn a_different_fingerprint_is_refused_and_writes_nothing() {
     let fixture = Fixture::new();
     let scanner = FakeScanner::presenting(key(1));
@@ -346,13 +377,24 @@ fn a_server_that_answers_without_an_ed25519_key_is_not_unreachable() {
 /// Runs the production scanner against a stand-in `ssh-keyscan` that prints
 /// `stdout` and exits with `status`.
 async fn scan_with_fake_keyscan(stdout: &str, status: i32) -> Result<HostKey, ScanError> {
+    scan_with_fake_keyscan_streams(stdout, "", status).await
+}
+
+/// Like [`scan_with_fake_keyscan`], and prints `stderr` as well.
+async fn scan_with_fake_keyscan_streams(
+    stdout: &str,
+    stderr: &str,
+    status: i32,
+) -> Result<HostKey, ScanError> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let directory = tempfile::tempdir().expect("a temp dir");
     let program = directory.path().join("ssh-keyscan");
     std::fs::write(
         &program,
-        format!("#!/bin/sh\ncat <<'EOF'\n{stdout}EOF\nexit {status}\n"),
+        format!(
+            "#!/bin/sh\ncat <<'EOF'\n{stdout}EOF\ncat >&2 <<'EOF'\n{stderr}EOF\nexit {status}\n"
+        ),
     )
     .expect("write the stand-in");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
@@ -376,6 +418,23 @@ async fn a_host_that_answers_without_an_ed25519_key_is_a_missing_key() {
     assert_eq!(
         scan_with_fake_keyscan("# 203.0.113.42:22 SSH-2.0-OpenSSH_9.6\n", 1).await,
         Err(ScanError::NoEd25519Key)
+    );
+}
+
+#[tokio::test]
+async fn a_banner_printed_on_stderr_by_an_older_keyscan_is_a_missing_key() {
+    // Before OpenSSH 9.8 `ssh-keyscan` wrote the server banner to stderr.
+    assert_eq!(
+        scan_with_fake_keyscan_streams("", "# 203.0.113.42:22 SSH-2.0-OpenSSH_9.6\n", 1).await,
+        Err(ScanError::NoEd25519Key)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_connection_reported_on_stderr_is_still_unreachable() {
+    assert_eq!(
+        scan_with_fake_keyscan_streams("", "ssh_connect: Connection refused\n", 1).await,
+        Err(ScanError::Unreachable)
     );
 }
 
@@ -539,4 +598,24 @@ async fn a_keyring_that_refuses_the_copy_stores_no_new_machine() {
 
     assert!(matches!(error, EnrollmentError::Pin(_)), "{error:?}");
     fixture.assert_nothing_exists();
+}
+
+#[tokio::test]
+async fn a_failed_pin_cleanup_is_reported_with_the_store_failure() {
+    let fixture = NewFixture::new();
+    let scanner = FakeScanner::presenting(key(1));
+    let pending = fixture.begin(&scanner).await.expect("begin");
+    let shown = pending.fingerprint().to_string();
+    fixture.store.fail_upsert(true);
+    fixture.keyring.set_refuse_deletes(true);
+
+    let error = pending.confirm(&shown).await.expect_err("store fails");
+
+    let EnrollmentError::Store(store_error) = error else {
+        panic!("expected a store error, got {error:?}");
+    };
+    assert!(
+        store_error.0.contains("disk full") && store_error.0.contains("keyring locked"),
+        "the cleanup failure travels with the store failure: {store_error:?}"
+    );
 }

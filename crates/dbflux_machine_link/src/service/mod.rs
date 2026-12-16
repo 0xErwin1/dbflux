@@ -188,15 +188,29 @@ impl MachineLinks {
     /// accepted after the user compares the new fingerprint.
     ///
     /// The pin file and the record go together: a failure removing the file
-    /// leaves both in place for a retry. The keyring copy is removed last and
+    /// leaves both in place for a retry, and a failure deleting the record
+    /// puts the pin file back. The keyring copy is removed last and
     /// a failure there is logged, not returned, because by then the machine is
     /// already gone and a retry would find nothing; the leftover is a digest
     /// under the machine's own id, which no later enrollment reuses (a new
     /// link gets a new id), so it cannot vouch for anything.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
         let _exclusive = self.pins.exclusive();
+        let pin_bytes = self.pins.file_bytes(id).map_err(LinksError::Pin)?;
         self.pins.remove_file(id).map_err(LinksError::Pin)?;
-        let deleted = self.store.delete(id).map_err(LinksError::Store)?;
+        let deleted = match self.store.delete(id) {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                if let Some(bytes) = pin_bytes
+                    && let Err(restore_error) = self.pins.restore_file(id, &bytes)
+                {
+                    log::error!(
+                        "machine {id} could not be unlinked and its pin file could not be put back: {restore_error}"
+                    );
+                }
+                return Err(LinksError::Store(error));
+            }
+        };
         if let Err(error) = self.pins.remove_keyring_copy(id) {
             log::warn!(
                 "machine {id} was unlinked but its keyring copy of the pin remains: {error}"

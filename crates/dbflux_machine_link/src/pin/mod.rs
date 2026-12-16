@@ -402,6 +402,22 @@ impl PinStore {
         }
     }
 
+    /// The bytes of a machine's pin file, kept so a removal that has to be
+    /// undone can put them back. `None` when there is no file.
+    pub(crate) fn file_bytes(&self, machine_id: &str) -> Result<Option<Vec<u8>>, PinWriteError> {
+        match fs::read(self.pin_path(machine_id)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(PinWriteError::Io(error.to_string())),
+        }
+    }
+
+    /// Puts back a pin file removed by [`Self::remove_file`]. The keyring copy
+    /// is untouched until the unlink completes, so the pair stays whole.
+    pub(crate) fn restore_file(&self, machine_id: &str, bytes: &[u8]) -> Result<(), PinWriteError> {
+        write_private_file(&self.pin_path(machine_id), bytes)
+    }
+
     /// Removes only the keyring copy.
     pub(crate) fn remove_keyring_copy(&self, machine_id: &str) -> Result<(), PinWriteError> {
         self.keyring

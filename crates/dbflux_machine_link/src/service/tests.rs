@@ -29,6 +29,7 @@ impl Connector for NeverConnects {
 
 struct Fixture {
     _directory: tempfile::TempDir,
+    store: Arc<MemoryStore>,
     keyring: Arc<FakeKeyring>,
     links: MachineLinks,
 }
@@ -37,8 +38,9 @@ fn fixture() -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = FakeKeyring::new();
     let key = HostKey::from_base64(&blob_for_tests([4; 32])).expect("key");
+    let store = MemoryStore::new();
     let links = MachineLinks::new(
-        MemoryStore::new(),
+        store.clone(),
         Arc::new(new_pin_store(
             directory.path().join("pins"),
             keyring.clone(),
@@ -50,6 +52,7 @@ fn fixture() -> Fixture {
     );
     Fixture {
         _directory: directory,
+        store,
         keyring,
         links,
     }
@@ -250,4 +253,27 @@ async fn unlinking_waits_for_an_enrollment_commit_in_flight() {
 
     drop(guard);
     assert!(unlinking.join().expect("thread").expect("unlink"));
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_deleted_keeps_its_pin_file() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+    let before = std::fs::read(fixture.links.pins.pin_path(machine.id())).expect("pin file");
+    fixture.store.fail_delete(true);
+
+    let error = fixture.links.unlink(machine.id()).expect_err("store fails");
+
+    assert!(matches!(error, LinksError::Store(_)), "{error:?}");
+    let after = std::fs::read(fixture.links.pins.pin_path(machine.id())).expect("pin restored");
+    assert_eq!(after, before);
+    fixture.store.fail_delete(false);
+    assert!(fixture.links.unlink(machine.id()).expect("retry"));
 }

@@ -106,7 +106,7 @@ impl HostKeyScanner for KeyscanProcess {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
@@ -120,11 +120,21 @@ impl HostKeyScanner for KeyscanProcess {
             .take()
             .ok_or_else(|| ScanError::Spawn("no stdout".to_string()))?;
 
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| ScanError::Spawn("no stderr".to_string()))?;
+
         let mut output = Vec::new();
-        let read = tokio::time::timeout(
-            SCAN_TIMEOUT,
-            stdout.take(MAX_SCAN_OUTPUT).read_to_end(&mut output),
-        )
+        let mut diagnostics = Vec::new();
+        let read = tokio::time::timeout(SCAN_TIMEOUT, async {
+            let mut stdout = stdout.take(MAX_SCAN_OUTPUT);
+            let mut stderr = stderr.take(MAX_SCAN_OUTPUT);
+            tokio::try_join!(
+                stdout.read_to_end(&mut output),
+                stderr.read_to_end(&mut diagnostics),
+            )
+        })
         .await;
         match read {
             Err(_) => return Err(ScanError::TimedOut),
@@ -135,7 +145,16 @@ impl HostKeyScanner for KeyscanProcess {
             log::debug!("ssh-keyscan did not report an exit status: {error}");
         }
 
-        parse_keyscan_output(&String::from_utf8_lossy(&output))
+        match parse_keyscan_output(&String::from_utf8_lossy(&output)) {
+            Err(ScanError::Unreachable)
+                if String::from_utf8_lossy(&diagnostics)
+                    .lines()
+                    .any(|line| line.starts_with('#')) =>
+            {
+                Err(ScanError::NoEd25519Key)
+            }
+            result => result,
+        }
     }
 }
 
@@ -160,14 +179,31 @@ pub(crate) fn parse_keyscan_output(output: &str) -> Result<HostKey, ScanError> {
         }
     }
     // A server that answers always makes `ssh-keyscan` print its banner as a
-    // `#` comment on stdout, even when it offers no ed25519 key. Empty output
-    // means nothing answered, whatever the exit status.
+    // `#` comment, on stderr before OpenSSH 9.8 (the scanner checks it too)
+    // and on stdout from then on, even when it offers no ed25519 key. Empty
+    // output means nothing answered, whatever the exit status.
     if output.trim().is_empty() {
         Err(ScanError::Unreachable)
     } else {
         Err(ScanError::NoEd25519Key)
     }
 }
+
+/// The `SHA256:` token of what the user pasted. `ssh-keygen -l` prints the
+/// bit count and the key's comment around it, and the user is told to paste
+/// the line; the comparison itself stays exact on the token.
+fn fingerprint_token(pasted: &str) -> &str {
+    pasted
+        .split_whitespace()
+        .find(|token| {
+            token
+                .get(..FINGERPRINT_SCHEME.len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(FINGERPRINT_SCHEME))
+        })
+        .unwrap_or(pasted)
+}
+
+const FINGERPRINT_SCHEME: &str = "sha256:";
 
 /// Why the fingerprint the user gave back was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,7 +347,7 @@ impl PendingEnrollment {
     /// confirmation that does not match, or is not a fingerprint at all,
     /// writes nothing.
     pub async fn confirm(self, confirmed: &str) -> Result<MachineRecord, EnrollmentError> {
-        let confirmed = parse_host_key_pin("confirmed fingerprint", confirmed)
+        let confirmed = parse_host_key_pin("confirmed fingerprint", fingerprint_token(confirmed))
             .map_err(|_| EnrollmentError::NotConfirmed(ConfirmationProblem::NotAFingerprint))?;
         if confirmed != self.fingerprint {
             return Err(EnrollmentError::NotConfirmed(ConfirmationProblem::Differs));
@@ -366,13 +402,15 @@ impl PendingEnrollment {
         match self.store.record_pin(self.machine.id(), &self.fingerprint) {
             Ok(true) => Ok(self.machine.with_pin(self.fingerprint)),
             Ok(false) => {
-                self.undo_pin();
+                if let Err(error) = self.pins.remove(self.machine.id()) {
+                    log::error!(
+                        "could not undo the pin of machine {} after its record vanished: {error}",
+                        self.machine.id()
+                    );
+                }
                 Err(EnrollmentError::UnknownMachine)
             }
-            Err(error) => {
-                self.undo_pin();
-                Err(EnrollmentError::Store(error))
-            }
+            Err(error) => Err(EnrollmentError::Store(self.undo_pin(error))),
         }
     }
 
@@ -382,19 +420,26 @@ impl PendingEnrollment {
         let pinned = self.machine.clone().with_pin(self.fingerprint.clone());
         match self.store.upsert(&pinned) {
             Ok(()) => Ok(pinned),
-            Err(error) => {
-                self.undo_pin();
-                Err(EnrollmentError::Store(error))
-            }
+            Err(error) => Err(EnrollmentError::Store(self.undo_pin(error))),
         }
     }
 
-    fn undo_pin(&self) {
-        if let Err(error) = self.pins.remove(self.machine.id()) {
-            log::error!(
-                "could not undo the pin of machine {} after its record failed to save: {error}",
-                self.machine.id()
-            );
+    /// Removes the pin written for a record that did not save. When the
+    /// removal fails too, the returned error carries both failures, so the
+    /// user learns that pin material may remain.
+    fn undo_pin(&self, store_error: StoreError) -> StoreError {
+        match self.pins.remove(self.machine.id()) {
+            Ok(()) => store_error,
+            Err(error) => {
+                log::error!(
+                    "could not undo the pin of machine {} after its record failed to save: {error}",
+                    self.machine.id()
+                );
+                StoreError(format!(
+                    "{}; the pin it had written could not be removed: {error}",
+                    store_error.0
+                ))
+            }
         }
     }
 }

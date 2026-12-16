@@ -97,6 +97,7 @@ pub(crate) struct MemoryStore {
     machines: Mutex<Vec<MachineRecord>>,
     fail_record_pin: AtomicBool,
     fail_upsert: AtomicBool,
+    fail_delete: AtomicBool,
 }
 
 impl MemoryStore {
@@ -110,6 +111,10 @@ impl MemoryStore {
 
     pub(crate) fn fail_upsert(&self, fail: bool) {
         self.fail_upsert.store(fail, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_delete(&self, fail: bool) {
+        self.fail_delete.store(fail, Ordering::SeqCst);
     }
 
     pub(crate) fn fail_record_pin(&self, fail: bool) {
@@ -169,6 +174,9 @@ impl MachineStore for MemoryStore {
     }
 
     fn delete(&self, id: &str) -> Result<bool, StoreError> {
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(StoreError("disk full".to_string()));
+        }
         let mut machines = self.guard();
         let before = machines.len();
         machines.retain(|machine| machine.id() != id);
