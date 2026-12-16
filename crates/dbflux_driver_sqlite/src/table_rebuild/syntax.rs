@@ -922,7 +922,12 @@ fn expression_identifiers(
                 continue;
             }
             let is_function_call = next.is_some_and(|next| next.symbol('('));
-            if in_cast_type || was_after_collate || is_function_call || is_expression_keyword(text)
+            if in_cast_type
+                || was_after_collate
+                || is_function_call
+                || is_expression_keyword(text)
+                || is_blob_prefix(source, token, next)
+                || is_glued_to_number(source, expression, index)
             {
                 continue;
             }
@@ -937,42 +942,76 @@ fn expression_identifiers(
     Ok(identifiers)
 }
 
-/// Words that cannot be a bare column reference inside an expression. TRUE and
-/// FALSE are deliberately absent: SQLite resolves them to a column of that name.
+/// Words that cannot be a bare column reference inside an expression. A word
+/// SQLite lets a column carry (LIKE, GLOB, REGEXP, MATCH, END, TRUE, FALSE)
+/// must stay out: `expression_identifiers` has to count it as a reference.
+const EXPRESSION_KEYWORDS: &[&str] = &[
+    "AND",
+    "OR",
+    "NOT",
+    "IS",
+    "NULL",
+    "IN",
+    "ESCAPE",
+    "BETWEEN",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "CAST",
+    "AS",
+    "COLLATE",
+    "EXISTS",
+    "DISTINCT",
+    "FROM",
+    "ISNULL",
+    "NOTNULL",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+];
+
 fn is_expression_keyword(word: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "AND",
-        "OR",
-        "NOT",
-        "IS",
-        "NULL",
-        "IN",
-        "LIKE",
-        "GLOB",
-        "REGEXP",
-        "MATCH",
-        "ESCAPE",
-        "BETWEEN",
-        "CASE",
-        "WHEN",
-        "THEN",
-        "ELSE",
-        "END",
-        "CAST",
-        "AS",
-        "COLLATE",
-        "EXISTS",
-        "DISTINCT",
-        "FROM",
-        "ISNULL",
-        "NOTNULL",
-        "CURRENT_DATE",
-        "CURRENT_TIME",
-        "CURRENT_TIMESTAMP",
-    ];
-    KEYWORDS
+    EXPRESSION_KEYWORDS
         .iter()
         .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+/// The `X` of `X'00'`: a word glued to the string it prefixes.
+fn is_blob_prefix(source: &str, token: &Token, next: Option<&Token>) -> bool {
+    token.text(source).eq_ignore_ascii_case("X")
+        && next
+            .is_some_and(|next| next.kind == TokenKind::String && next.span.start == token.span.end)
+}
+
+/// The tail of a numeric literal the tokenizer split, such as the `x1F` of
+/// `0x1F` or the `e5` of `1e5`.
+fn is_glued_to_number(source: &str, tokens: &[Token], index: usize) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    let starts_number = |candidate: &Token| {
+        candidate.kind == TokenKind::Word
+            && candidate
+                .text(source)
+                .starts_with(|c: char| c.is_ascii_digit())
+    };
+    let Some(previous) = index.checked_sub(1).and_then(|index| tokens.get(index)) else {
+        return false;
+    };
+    if previous.span.end != token.span.start {
+        return false;
+    }
+    if starts_number(previous) {
+        return true;
+    }
+    if !previous.symbol('.') {
+        return false;
+    }
+    index
+        .checked_sub(2)
+        .and_then(|index| tokens.get(index))
+        .is_some_and(|before| before.span.end == previous.span.start && starts_number(before))
 }
 
 fn parse_default_atom(cursor: &mut Cursor<'_>) -> Result<(), String> {
@@ -1784,6 +1823,40 @@ mod tests {
                 "{literal} must stay accepted"
             );
         }
+    }
+
+    #[test]
+    fn expression_keywords_cannot_name_a_column_that_a_check_resolves() {
+        let connection = rusqlite::Connection::open_in_memory().expect("in-memory database");
+        for keyword in super::EXPRESSION_KEYWORDS {
+            let created = connection.execute_batch(&format!(
+                "CREATE TABLE probe (other INTEGER, {keyword} TEXT, CHECK ({keyword} = 'v'))"
+            ));
+            let resolves_to_column = created.is_ok()
+                && connection
+                    .execute_batch("INSERT INTO probe VALUES (1, 'v')")
+                    .is_ok();
+            assert!(
+                !resolves_to_column,
+                "{keyword} can name a column in SQLite, so expression_identifiers must count it as a reference"
+            );
+        }
+    }
+
+    #[test]
+    fn expression_identifiers_skip_blob_prefixes_and_hex_tails_only() {
+        let identifiers = |expression: &str| {
+            let source = format!("CHECK ({expression})");
+            let tokens = super::tokenize(&source).expect("tokenize");
+            super::expression_identifiers(&source, &tokens, 2..tokens.len() - 1, &source)
+                .expect("identifiers")
+        };
+        assert_eq!(identifiers("a <> X'00'"), ["a"]);
+        assert_eq!(identifiers("a < 0x1F"), ["a"]);
+        assert_eq!(identifiers("a < 1e5"), ["a"]);
+        assert_eq!(identifiers("x < y"), ["x", "y"]);
+        assert_eq!(identifiers("start < end"), ["start", "end"]);
+        assert_eq!(identifiers("x 'a'"), ["x"]);
     }
 
     #[test]

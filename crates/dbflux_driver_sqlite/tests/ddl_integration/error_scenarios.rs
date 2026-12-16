@@ -489,3 +489,80 @@ fn sqlite_native_drop_ignores_function_names_and_keywords_in_retained_checks() -
     }
     Ok(())
 }
+
+fn remove_test_database(connection: Box<dyn dbflux_core::Connection>, db_path: std::path::PathBuf) {
+    drop(connection);
+    if let Err(error) = std::fs::remove_file(&db_path) {
+        eprintln!("failed to remove the test database: {error}");
+    }
+}
+
+#[test]
+fn sqlite_native_drop_ignores_blob_literal_prefix_and_hex_tail_in_retained_checks()
+-> Result<(), DbError> {
+    for (setup, column, expected_sql) in [
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, a BLOB CHECK (a <> X'00')); INSERT INTO t VALUES (1, 'x', X'01')",
+            "x",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a BLOB CHECK (a <> X'00'))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x1F TEXT, a INTEGER CHECK (a < 0x1F)); INSERT INTO t VALUES (1, 'x', 1)",
+            "x1F",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a < 0x1F))",
+        ),
+    ] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(setup))?;
+        connection
+            .table_alter_planner()
+            .expect("planner")
+            .prepare(&native_drop_request("t", column))?
+            .execute()?;
+        let (sql, rows) = native_drop_table_state(&*connection, "t")?;
+        assert_eq!(sql, vec![vec![Value::Text(expected_sql.to_string())]]);
+        assert_eq!(rows.len(), 1);
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_refuses_changes_to_keyword_named_columns_a_check_uses() -> Result<(), DbError> {
+    for column in ["end", "match", "like", "glob", "regexp"] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, start TEXT, \"{column}\" TEXT, CHECK (start < {column})); INSERT INTO t VALUES (1, 'a', 'b')"
+        )))?;
+        let expected = format!(
+            "table CHECK constraint CHECK (start < {column}) on main.t uses selected column {column}"
+        );
+        let before = native_drop_table_state(&*connection, "t")?;
+        let retype = TableAlterRequest {
+            table: TableRef::new("t"),
+            operations: vec![TableAlterOperation::AlterColumn {
+                name: column.into(),
+                new_type: Some("VARCHAR(8)".into()),
+                nullable: None,
+                default: None,
+            }],
+            expected_before: Vec::new(),
+        };
+        for request in [native_drop_request("t", column), retype] {
+            match connection
+                .table_alter_planner()
+                .expect("planner")
+                .prepare(&request)
+            {
+                Err(DbError::NotSupported(message)) => {
+                    assert!(message.ends_with(&expected), "{column}: {message}")
+                }
+                Err(other) => panic!("{column}: {other:?}"),
+                Ok(_) => panic!("{column}: must be refused at prepare"),
+            }
+            assert_eq!(native_drop_table_state(&*connection, "t")?, before);
+        }
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
