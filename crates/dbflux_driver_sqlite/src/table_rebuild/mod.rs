@@ -362,9 +362,12 @@ fn prepare_rebuild_plan_typed(
         .map(|change| change.name.clone())
         .chain(changes.drops.iter().cloned())
         .collect::<Vec<_>>();
-    if let Some(column) = columns.iter().find(|column| column.hidden != 0) {
+    if let Some(column) = columns
+        .iter()
+        .find(|column| !rebuild_accepts_hidden_value(column.hidden))
+    {
         return Err(DbError::NotSupported(format!(
-            "SQLite rebuild for main.{table} rejects hidden or generated column {}",
+            "SQLite rebuild for main.{table} rejects hidden column {}",
             column.name
         )));
     }
@@ -431,18 +434,24 @@ fn prepare_rebuild_plan_typed(
     })?;
     validate_foreign_key_source_preservation(table, &parsed, &rewritten)?;
     validate_rebuild_semantic_delta(table, &parsed, &rewritten, &changes)?;
+    let is_retained = |name: &&str| {
+        !changes
+            .drops
+            .iter()
+            .any(|drop| name.eq_ignore_ascii_case(drop))
+            && !name.eq_ignore_ascii_case(&identity)
+    };
     let retained = parsed
         .column_names()
-        .filter(|name| {
-            !changes
-                .drops
-                .iter()
-                .any(|drop| name.eq_ignore_ascii_case(drop))
-        })
-        .filter(|name| !name.eq_ignore_ascii_case(&identity))
+        .filter(is_retained)
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let copy = RebuildCopyIntent::new(identity.clone(), retained.clone());
+    let copied = parsed
+        .copied_column_names()
+        .filter(is_retained)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let copy = RebuildCopyIntent::new(identity.clone(), copied);
     validate_rebuild_identity_after_rewrite(table, &identity, &rewritten, &copy)?;
     let statements = lifecycle_preview_statements(
         table,
@@ -510,9 +519,12 @@ fn obsolete_prepare_rebuild_plan_body(
         .chain(changes.drops.iter().cloned())
         .collect::<Vec<_>>();
     let columns = table_columns(connection, table)?;
-    if let Some(column) = columns.iter().find(|column| column.hidden != 0) {
+    if let Some(column) = columns
+        .iter()
+        .find(|column| !rebuild_accepts_hidden_value(column.hidden))
+    {
         return Err(DbError::NotSupported(format!(
-            "SQLite rebuild for main.{table} rejects hidden or generated column {}",
+            "SQLite rebuild for main.{table} rejects hidden column {}",
             column.name
         )));
     }
@@ -1372,6 +1384,7 @@ fn column_facts_match(left: &self::syntax::ColumnFacts, right: &self::syntax::Co
         && left.primary_key_descending == right.primary_key_descending
         && left.unique == right.unique
         && left.checks == right.checks
+        && left.generated == right.generated
         && match (&left.foreign_key, &right.foreign_key) {
             (Some(left), Some(right)) => {
                 left.columns == right.columns
@@ -3255,7 +3268,24 @@ fn reject_rebuild_check_dependencies(
         .iter()
         .map(|change| change.name.as_str())
         .chain(changes.drops.iter().map(String::as_str));
+    for change in &changes.alterations {
+        let generated = parsed
+            .column_facts()
+            .find(|facts| facts.name.eq_ignore_ascii_case(&change.name))
+            .is_some_and(|facts| facts.generated.is_some());
+        if generated {
+            return Err(DbError::NotSupported(format!(
+                "SQLite rebuild cannot alter generated column main.{table}.{}",
+                change.name
+            )));
+        }
+    }
     for column in selected {
+        if let Some(owner) = parsed.retained_generated_using(column, &changes.drops) {
+            return Err(DbError::NotSupported(format!(
+                "SQLite rebuild found known dependency: generated column main.{table}.{owner} uses selected column {column}"
+            )));
+        }
         match parsed.retained_check_using(column, &changes.drops) {
             Some(CheckOwner::Column(owner)) => {
                 return Err(DbError::NotSupported(format!(
@@ -3842,6 +3872,21 @@ struct TableColumnCapture {
     hidden: i64,
 }
 
+/// `table_xinfo.hidden` is 0 for an ordinary column, 2 for a VIRTUAL and 3
+/// for a STORED generated column. 1 marks a virtual-table hidden column, which
+/// no rebuild can reproduce.
+fn rebuild_accepts_hidden_value(hidden: i64) -> bool {
+    matches!(hidden, 0 | 2 | 3)
+}
+
+fn expected_hidden_value(generated: Option<&self::syntax::GeneratedFacts>) -> i64 {
+    match generated {
+        None => 0,
+        Some(generated) if generated.stored => 3,
+        Some(_) => 2,
+    }
+}
+
 fn validate_parsed_table_metadata(
     table: &str,
     parsed: &CreateTable,
@@ -3865,7 +3910,7 @@ fn validate_parsed_table_metadata(
                 catalog_column.default.as_deref(),
             )
             || parsed_column.primary_key_order != catalog_column.primary_key_order
-            || catalog_column.hidden != 0
+            || catalog_column.hidden != expected_hidden_value(parsed_column.generated.as_ref())
         {
             return Err(DbError::NotSupported(format!(
                 "SQLite rebuild catalog proof for main.{table} disagrees with table_xinfo for column {}",
@@ -4389,9 +4434,35 @@ mod tests {
         AFTER_REBUILD_OBSERVATION_CAPTURE, BEFORE_NATIVE_CAPTURE_SECOND_READ,
         BEFORE_NATIVE_DROP_BEGIN, BEFORE_REBUILD_CAPTURE_SECOND_READ, BEFORE_REBUILD_WRITE_LOCK,
         ForeignKeyCapture, REBUILD_TEST_HOOK_LOCK, SQLITE_ENGINE_VERSION_OVERRIDE,
-        TableColumnCapture, TableMetadataCapture, parsed_default_matches_catalog,
-        resolve_foreign_key_relationships,
+        TableColumnCapture, TableMetadataCapture, expected_hidden_value,
+        parsed_default_matches_catalog, rebuild_accepts_hidden_value,
+        resolve_foreign_key_relationships, syntax::GeneratedFacts,
     };
+
+    #[test]
+    fn rebuild_accepts_only_ordinary_and_generated_hidden_values() {
+        assert_eq!(expected_hidden_value(None), 0);
+        assert_eq!(
+            expected_hidden_value(Some(&GeneratedFacts {
+                text: "AS (1)".to_string(),
+                stored: false,
+            })),
+            2
+        );
+        assert_eq!(
+            expected_hidden_value(Some(&GeneratedFacts {
+                text: "AS (1) STORED".to_string(),
+                stored: true,
+            })),
+            3
+        );
+        for hidden in [0, 2, 3] {
+            assert!(rebuild_accepts_hidden_value(hidden), "{hidden}");
+        }
+        for hidden in [-1, 1, 4] {
+            assert!(!rebuild_accepts_hidden_value(hidden), "{hidden}");
+        }
+    }
 
     #[test]
     fn expression_default_proof_strips_exactly_one_outer_parenthesis_layer() {
