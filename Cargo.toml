@@ -18,6 +18,7 @@ members = [
     "crates/dbflux_lua",
     "crates/dbflux_js",
     "crates/dbflux_ipc",
+    "crates/dbflux_machine_link",
     "crates/dbflux_driver_ipc",
     "crates/dbflux_test_support",
     "crates/dbflux_driver_sqlite",

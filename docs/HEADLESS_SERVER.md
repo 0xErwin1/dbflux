@@ -552,3 +552,145 @@ systemd-analyze security dbflux-server.service
 
 The `stat` line should read `711 root:root /run/dbflux`, `660 dbflux:dbflux-agents`
 for the agent socket and `660 dbflux:dbflux-operator` for the operator socket.
+
+## Linking a machine from the desktop
+
+The desktop reaches a daemon's operator socket over SSH. The `dbflux_machine_link`
+crate is the core of that link: the machine records, the pinned host key, the `ssh`
+bridge and one supervised connection per machine. It has no window code; the views
+that show machines in the sidebar come later, from approved designs.
+
+### Machine records
+
+A linked machine is stored in `dbflux.db` (`cfg_linked_machines`) with a display
+name, the SSH destination (user, host and port), an optional identity file, the path
+of the operator socket on the server (`/run/dbflux/operator.sock` by default) and
+the fingerprint the user confirmed. A record holds no key and no secret. Every field
+that reaches the `ssh` command line is validated when it is saved and again when it
+is read: a host or user that `ssh` could read as an option, and a socket path with
+anything but letters, digits, `/`, `.`, `-` and `_`, are refused. An identity file
+must be an absolute path without `%`, `$`, quotes, a backslash, `#` or control
+characters, because OpenSSH expands or interprets them (`%d`, `${HOME}`) and the
+file it opens could differ from the one the record names; a space is fine.
+
+### Enrolling the host key
+
+A machine cannot connect until its host key is pinned, and nothing pins a key
+except the enrollment flow:
+
+1. The desktop fetches the server's `ssh-ed25519` host key with `ssh-keyscan`,
+   which sends no credentials, and shows its fingerprint. Nothing is written.
+2. Compare that fingerprint with the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+   prints on the server, read from the hoster's console or another channel you
+   already trust. Do not read it over an SSH session to that server: it is not
+   pinned yet, so it proves nothing.
+3. Confirm by giving the fingerprint back. Only then is the pin written. A
+   fingerprint that differs from the one shown, and one that is not a `SHA256:`
+   fingerprint, write nothing. So does a machine edited before the confirmation
+   starts; an edit that lands while the pin is being written is not detected, and
+   a changed host then fails the next connection as a pin mismatch, which is
+   fixed by unlinking and enrolling again.
+
+There is no trust on first use: connecting never records a key, and a refusal never
+edits the pin. Only `ssh-ed25519` host keys are accepted.
+
+### Where the pin lives
+
+The pin is an OpenSSH `known_hosts` file with exactly one line, in a private
+directory of the desktop's data directory: mode `0600` in a `0700` directory, owned
+by the user, a regular file and never a symlink. `ssh` reads it through
+`UserKnownHostsFile`. A second copy lives in the desktop's OS keyring: the SHA-256 of
+the file. Before every connection attempt the desktop checks the file's type, mode
+and owner, that its digest equals the keyring copy, and that its key has the
+fingerprint recorded for the machine. A missing keyring entry, an unavailable
+keyring, a digest that differs and a file that does not match the record all refuse
+the connection and show the machine as *pin mismatch*. An attacker who can rewrite
+both the file and the keyring entry is not stopped; this protects against a process
+that can write only the file. The directories above the pin directory must not be
+writable by group or others (a sticky directory such as `/tmp` is accepted), and the
+pin directory's own path is held to the same character rules as an identity file,
+checked when the desktop is set up. On Windows the mode and owner check does not
+apply.
+
+`ssh` does not read the stored file. Once every check passes, the desktop writes
+exactly the bytes it verified to a new `0600` file in a new `0700` directory inside
+the pin directory and gives `ssh` that path, removing it when the attempt ends. A
+process that swaps the stored file between the check and the moment `ssh` opens it
+changes nothing `ssh` sees. Both paths reach `ssh` quoted
+(`-o 'UserKnownHostsFile="…"'`), which keeps a directory with a space, as on macOS,
+one file instead of the whitespace-separated list OpenSSH would split it into.
+
+Only `ssh-ed25519` is accepted. A server whose `sshd` offers no Ed25519 host key
+makes `ssh` fail with "no matching host key type found"; the machine then shows as
+*pin mismatch* with a message to enable an Ed25519 `HostKey` and enroll again,
+rather than retrying forever as unreachable.
+
+Unlinking removes the pin file, then the record, then the keyring copy. If the
+keyring refuses the last step the machine is still gone and the failure is logged;
+the leftover is a digest under the old machine's id that nothing reuses.
+
+A server key that changes is a hard stop: the link does not retry. To accept a new
+key, unlink the machine and enroll it again after comparing the new fingerprint.
+Enrollment never replaces an existing pin.
+
+### The ssh command
+
+The bridge runs `ssh -F /dev/null -T` and sets every option explicitly, so nothing
+in the user's SSH configuration file changes it. The environment is cleared down
+to a short allowlist, and what remains still matters: `PATH` selects the `ssh`
+executable, and `HOME` and `SSH_AUTH_SOCK` decide which identities and agent it
+can use:
+
+```
+BatchMode=yes  StrictHostKeyChecking=yes  UserKnownHostsFile=<the pin file>
+GlobalKnownHostsFile=/dev/null  KnownHostsCommand=none  HostKeyAlgorithms=ssh-ed25519
+UpdateHostKeys=no  CheckHostIP=no  VerifyHostKeyDNS=no  HashKnownHosts=no
+ControlMaster=no  ControlPath=none  ProxyCommand=none  ProxyJump=none
+ForwardAgent=no  ForwardX11=no  ClearAllForwardings=yes  PermitLocalCommand=no
+PasswordAuthentication=no  KbdInteractiveAuthentication=no  RequestTTY=no
+ServerAliveInterval=15  ServerAliveCountMax=3  ConnectTimeout=10  LogLevel=ERROR
+HostName, Port and User from the machine record
+```
+
+`ssh` runs with a cleared environment: only `PATH`, `HOME`, `USER`, `LOGNAME`,
+`SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` pass, so an agent (and a FIDO2 key in it)
+works and an `SSH_ASKPASS` or `LD_PRELOAD` does not. There are no jump hosts:
+OpenSSH applies command-line options to the destination only, never to a jump host,
+so a hop could not be held to the pin. The remote command is
+`dbflux-agent --socket <socket path>`. The server's `authorized_keys` forced command
+decides what runs, whatever the client sends, and for the operator's key it must be
+`dbflux-agent --socket /run/dbflux/operator.sock`.
+
+### One connection, with backoff
+
+Each machine has one long-lived connection. It carries the operator protocol over
+the `ssh` process's stdio: a `hello` naming protocol version 2, then every request
+with the session nonce the server issued and the next number of a sequence that
+starts at 1. A server that speaks another version is refused, not negotiated with;
+frames are capped at 16 MiB and a reply nobody asked for ends the connection. The
+connection never re-authenticates on idle: the desktop sends a cheap read
+(`list_pending_approvals`) every 5 minutes, a third of the daemon's default 15-minute
+idle timeout, and drops a connection that does not answer it within 30 seconds. While
+another request is waiting the 30 seconds are not enforced, because the probe may be
+answered after it; the probe then waits until it is answered, its own request timeout
+passes, or the connection ends. The interval must stay below the daemon's
+`idle_timeout_seconds`. A daemon with a shorter timeout needs `MachineLinks` built with
+`LinkConfig::for_daemon_idle_timeout`. `MachineLinks::production` uses the 5-minute
+default; wiring it into the desktop comes with the linked-machines views.
+Once a request has been sent, a reply that does not arrive within 5 minutes fails it
+with a timeout while the connection stays open; time spent waiting to send the
+request is not part of those 5 minutes. The server is not told to cancel it, so it may still run, and
+its late reply is discarded: before retrying a write, check whether it took effect.
+
+The state the UI subscribes to is one of:
+
+| State | Meaning |
+|---|---|
+| connecting | Dialing; the attempt number counts tries since the last healthy connection. |
+| connected | Handshake done; the server version and capabilities are known. |
+| unreachable | Not reachable, with the reason (`ssh` failed with its output, the handshake failed, a connection was lost) and when the next attempt starts. |
+| pin mismatch | The pin cannot be trusted or `ssh` refused the server's key. No retry. |
+
+The retry delay doubles from 1 s to 60 s. A connection that lasted 30 s starts the
+schedule over. Text from the server or from `ssh` shown in a state is reduced to
+printable ASCII and truncated.
