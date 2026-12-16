@@ -111,5 +111,5 @@ pub use peer::{
     AcceptOutcome, PeerConnection, PeerPolicy, PeerRefusal, connect_daemon_socket, current_uid,
 };
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
