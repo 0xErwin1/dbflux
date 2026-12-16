@@ -666,18 +666,32 @@ fn a_closed_stdout_before_the_first_reply_is_a_clean_end_not_a_daemon_close() {
 
 #[cfg(target_os = "linux")]
 /// The soft and hard core-file limits of a running process, from its
-/// `/proc/<pid>/limits` table.
-fn core_file_limits(pid: u32) -> (String, String) {
-    let table = std::fs::read_to_string(format!("/proc/{pid}/limits"))
-        .expect("read the forwarder's limits");
+/// `/proc/<pid>/limits` table, or `None` when a `hidepid` mount hides the
+/// process: a non-dumpable process belongs to root in `/proc`, so with
+/// `hidepid=1|2` its own owner can no longer read it.
+fn core_file_limits(pid: u32) -> Option<(String, String)> {
+    let table = match std::fs::read_to_string(format!("/proc/{pid}/limits")) {
+        Ok(table) => table,
+        Err(error) if is_hidden_by_proc_policy(&error) => return None,
+        Err(error) => panic!("read the forwarder's limits: {error}"),
+    };
     let line = table
         .lines()
         .find(|line| line.starts_with("Max core file size"))
-        .expect("the limits table has a core file row");
-    let mut columns = line.split_whitespace().skip(4);
-    let soft = columns.next().expect("the soft core limit").to_string();
-    let hard = columns.next().expect("the hard core limit").to_string();
-    (soft, hard)
+        .unwrap_or_else(|| panic!("the limits table has no core file row:\n{table}"));
+    let columns: Vec<&str> = line.split_whitespace().skip(4).take(2).collect();
+    let [soft, hard] = columns[..] else {
+        panic!("the core file row has no soft and hard limit: {line}");
+    };
+    Some((soft.to_string(), hard.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_hidden_by_proc_policy(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -714,15 +728,24 @@ fn a_running_forwarder_writes_no_core_file_and_is_not_dumpable() {
         .read_exact(&mut echoed)
         .expect("the daemon's byte comes back");
 
-    let (soft, hard) = core_file_limits(child.id());
+    let limits = core_file_limits(child.id());
     // The kernel gives the files under a non-dumpable process's /proc entry to root.
-    let owner = std::fs::metadata(format!("/proc/{}/status", child.id()))
-        .expect("stat the forwarder's /proc status file")
-        .uid();
+    let owner = match std::fs::metadata(format!("/proc/{}/status", child.id())) {
+        Ok(metadata) => Some(metadata.uid()),
+        Err(error) if is_hidden_by_proc_policy(&error) => None,
+        Err(error) => panic!("stat the forwarder's /proc status file: {error}"),
+    };
 
     drop(stdin);
     let status = wait_for_exit(&mut child);
     assert_eq!(status.code(), Some(0));
+    let (Some((soft, hard)), Some(owner)) = (limits, owner) else {
+        eprintln!(
+            "SKIPPED: /proc hides the non-dumpable forwarder (hidepid mount); \
+             the core limit and dumpable checks did not run"
+        );
+        return;
+    };
     assert_eq!(
         (soft.as_str(), hard.as_str()),
         ("0", "0"),
