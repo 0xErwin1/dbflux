@@ -170,8 +170,13 @@ La ruta de reconstrucción solo acepta formas de tabla que puede demostrar segur
 en el esquema `main`. Conserva literalmente las constraints CHECK de columna y
 de tabla y las expresiones DEFAULT entre paréntesis, y rechaza un cambio cuando
 una CHECK conservada usa una columna eliminada o cambiada, o califica una
-columna con el nombre de la tabla. Rechaza, por ejemplo, columnas
-generadas, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
+columna con el nombre de la tabla. También conserva literalmente las columnas
+generadas (`GENERATED ALWAYS AS (expr)` o `AS (expr)`, `STORED` o `VIRTUAL`) y
+las excluye de la copia de filas, porque SQLite las recalcula. Los valores
+`STORED` conservados se comparan con las filas de origen, de modo que una
+reconstrucción que cambiaría alguno falla y se revierte. Una columna generada se puede eliminar pero no modificar, y no se
+puede eliminar ni modificar una columna que usa una columna generada
+conservada. Rechaza, por ejemplo, las columnas ocultas de tablas virtuales, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
 índices de expresión o parciales, esquemas adjuntos y transacciones activas del
 llamador. Estos límites solo se aplican a las reconstrucciones: un drop nativo
 aislado que sea aplicable no se rechaza solo por estar fuera de la gramática de

@@ -294,11 +294,18 @@ Límites de los drivers que conviene conocer:
   («SQLite rebuild found known dependency: CHECK constraint on
   main.{table}.{owner} uses selected column {column}», o «table CHECK
   constraint {clause} on main.{table}» si es una restricción de tabla). Las
-  tablas con columnas generadas se siguen rechazando («SQLite tables with
-  generated columns cannot be rebuilt yet»), y se rechaza un CHECK que califica una columna con el nombre de
-  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»). Estos rechazos ocurren antes de ejecutar nada. Un
+  columnas generadas (`GENERATED ALWAYS AS (expr)` o `AS (expr)`, `STORED` o
+  `VIRTUAL`) se conservan literalmente y se excluyen de la copia de filas, porque
+  SQLite las recalcula. Los valores `STORED` conservados se comparan con las
+  filas de origen, de modo que una reconstrucción que cambiaría alguno falla y
+  se revierte; se puede eliminar una, pero no modificarla («SQLite
+  rebuild cannot alter generated column main.{table}.{column}»), y no se puede
+  eliminar ni modificar una columna que usa una columna generada conservada
+  («SQLite rebuild found known dependency: generated column main.{table}.{owner}
+  uses selected column {column}»). Se rechaza un CHECK que califica una columna con el nombre de
+  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»), y también una columna generada que hace lo mismo («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a generated column that qualifies a column with a table name: {clause}»). Estos rechazos ocurren antes de ejecutar nada. Un
   drop simple de columna usa el `DROP COLUMN` nativo de SQLite en lugar de la
-  reconstrucción; si un CHECK usa esa columna, SQLite rechaza el drop al
+  reconstrucción; si un CHECK o una columna generada usa esa columna, SQLite rechaza el drop al
   ejecutarse («no such column») y el cambio se revierte. El soporte se sigue en
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita

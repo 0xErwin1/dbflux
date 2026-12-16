@@ -91,8 +91,14 @@ connection until reconnection. There is no cross-table atomicity.
 The rebuild route accepts only table shapes it can prove safe in the `main`
 schema. It carries column and table CHECK constraints and parenthesized
 DEFAULT expressions verbatim, and refuses a change when a retained CHECK uses a
-dropped or changed column or qualifies a column with a table name. It rejects,
-for example, generated columns, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, views or triggers, expression or
+dropped or changed column or qualifies a column with a table name. It also
+carries generated columns (`GENERATED ALWAYS AS (expr)` or `AS (expr)`, `STORED`
+or `VIRTUAL`) verbatim and leaves them out of the row copy, because SQLite
+recomputes them. Retained `STORED` values are compared with the source rows, so
+a rebuild that would change one fails and rolls back; `VIRTUAL` values are not
+stored and are not compared. A generated column can be dropped but not
+altered, and a column a retained generated column uses cannot be dropped or
+altered. It rejects, for example, virtual-table hidden columns, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, views or triggers, expression or
 partial indexes, attached schemas, and active caller-owned transactions. These
 limits apply to rebuilds only: an otherwise applicable native pure drop is not
 rejected merely because it is outside the rebuild grammar.
