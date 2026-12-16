@@ -146,6 +146,8 @@ impl Sidebar {
             dbflux_i18n::t!("sidebar.header.add")
         };
         let sidebar_for_filter = cx.entity().clone();
+        let sidebar_for_link = cx.entity().clone();
+        let shows_link = self.active_tab == SidebarTab::Connections;
 
         div()
             .flex()
@@ -194,6 +196,24 @@ impl Sidebar {
                         });
                     }),
             )
+            .when(shows_link, |header| {
+                header.child(
+                    Button::new(
+                        "sidebar-link-machine",
+                        dbflux_i18n::t!("machines.section.link"),
+                    )
+                    .icon(AppIcon::Link)
+                    .icon_size(ShellMetrics::SIDEBAR_FILTER_ICON)
+                    .icon_only()
+                    .tab_stop(false)
+                    .on_click(move |_, _, cx| {
+                        sidebar_for_link.update(cx, |this, cx| {
+                            this.machines
+                                .update(cx, |_, cx| cx.emit(MachinesPanelEvent::LinkRequested));
+                        });
+                    }),
+                )
+            })
     }
 
     /// The filter field of the active view: a 30 px chamfered field with a

@@ -566,7 +566,7 @@ and its approvals are not in the desktop yet.
 
 Once a machine is linked, the Connections tree shows your local connections under a
 **This computer** group and each machine as a row below it, with the state its link
-reports. **Link a machine** in the sidebar's add menu opens the wizard:
+reports. **Link a machine**, the link button in the sidebar header or the add menu, opens the wizard:
 
 1. **Machine**: name, host, port, user, an optional identity file and the operator
    socket (`/run/dbflux/operator.sock` by default). A field the core refuses is

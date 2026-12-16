@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dbflux_app::keymap::{Command, ContextId};
+use dbflux_components::icons::AppIcon;
 use dbflux_core::SchemaNodeId;
 use dbflux_machine_link::{
     EnrollmentState, LinkState, MachineRecord, NewMachine, PinProblem, UnreachableReason,
@@ -24,6 +25,10 @@ const TREE_WITH_MACHINES: SurfaceRegistry = SurfaceRegistry {
     entries: &[
         // The header buttons are the workspace registry's own entries.
         ("sidebar-add", KeyboardPath::Command(Command::OpenItemMenu)),
+        (
+            "sidebar-link-machine",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
         (
             "sidebar-filter",
             KeyboardPath::Command(Command::FocusSearch),
@@ -316,6 +321,7 @@ fn every_clickable_element_of_the_machine_rows_has_a_keyboard_path(cx: &mut Test
     let checked = Coverage::new(TREE_WITH_MACHINES).assert_covered(&capture.frame(window));
 
     for expected in [
+        "sidebar-link-machine",
         "machine-enroll-m1-",
         "machine-unlink-m1-",
         "machine-unlink-m3-",
@@ -327,6 +333,19 @@ fn every_clickable_element_of_the_machine_rows_has_a_keyboard_path(cx: &mut Test
         );
     }
     drop(sidebar);
+}
+
+#[test]
+fn the_menu_wears_the_trash_for_unlink_and_the_plug_for_connecting_and_disconnecting() {
+    let icon = |action| ContextMenuAction::Machine(action).icon();
+
+    assert_eq!(icon(MachineAction::Unlink), Some(AppIcon::Trash2));
+    assert_eq!(icon(MachineAction::Disconnect), Some(AppIcon::Plug));
+    assert_eq!(icon(MachineAction::Connect), Some(AppIcon::Plug));
+    assert_eq!(
+        icon(MachineAction::Enroll),
+        Some(AppIcon::FingerprintPattern)
+    );
 }
 
 #[test]

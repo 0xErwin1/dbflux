@@ -176,3 +176,10 @@ fn every_text_of_the_unlink_dialog_exists_in_every_shipped_locale() {
         }
     }
 }
+
+#[gpui::test]
+fn cancel_carries_the_escape_keycap(cx: &mut TestAppContext) {
+    let hint = cx.update(|cx| crate::machines::escape_hint(cx));
+
+    assert_eq!(hint.as_deref(), Some("Esc"));
+}

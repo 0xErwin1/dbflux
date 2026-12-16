@@ -265,9 +265,10 @@ fn a_different_fingerprint_writes_nothing_and_shows_the_server_again(cx: &mut Te
         assert!(dialog.is_visible());
         assert_eq!(
             dialog.typed_error.as_deref(),
-            Some("the fingerprint was not confirmed: it differs from the fingerprint the server presented")
+            Some("The fingerprint was not confirmed: it differs from the fingerprint the server presented.")
         );
         let banner = dialog.banner.as_ref().expect("a banner");
+        assert_eq!(banner.title_key, "machines.host_key.nothing_written_title");
         assert_eq!(banner.guidance_key, Some("machines.failure.not_confirmed.differs"));
         assert_eq!(dialog.presented, KEY_FINGERPRINT);
         assert!(dialog.pending.is_some(), "the key is asked for again");
@@ -298,6 +299,10 @@ fn text_that_is_not_a_fingerprint_is_refused_with_its_own_guidance(cx: &mut Test
         assert_eq!(
             banner.guidance_key,
             Some("machines.failure.not_confirmed.format")
+        );
+        assert_eq!(
+            dialog.typed_error, None,
+            "the banner explains it; the input says nothing more"
         );
     });
     assert!(host.machines().expect("list").is_empty());
@@ -436,5 +441,74 @@ fn every_text_of_the_wizard_exists_in_every_shipped_locale() {
             let text = dbflux_i18n::t!(key, locale = locale);
             assert!(!text.is_empty() && text != key, "{locale} lacks {key}");
         }
+    }
+}
+
+mod look {
+    use dbflux_components::icons::AppIcon;
+
+    use super::super::view::{
+        banner_icon, banner_variant, field_icon, field_is_mono, primary_icon, stepper_items,
+        title_icon,
+    };
+    use super::{FormField, Step};
+    use crate::machines::failure::{FailureIcon, FailureTone};
+    use dbflux_components::primitives::BannerVariant;
+
+    #[test]
+    fn the_title_wears_a_link_for_the_machine_and_a_fingerprint_for_its_key() {
+        assert_eq!(title_icon(Step::Machine), AppIcon::Link);
+        for step in [Step::Fetching, Step::HostKey, Step::ScanFailed] {
+            assert_eq!(title_icon(step), AppIcon::FingerprintPattern, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn the_primary_button_goes_on_with_an_arrow_and_pins_with_a_check() {
+        assert_eq!(primary_icon(Step::Machine), AppIcon::ArrowRight);
+        assert_eq!(primary_icon(Step::ScanFailed), AppIcon::ArrowRight);
+        assert_eq!(primary_icon(Step::HostKey), AppIcon::Check);
+    }
+
+    #[test]
+    fn the_inputs_carry_the_glyph_of_what_they_hold_and_the_socket_reads_in_mono() {
+        assert_eq!(field_icon(FormField::Host), Some(AppIcon::Server));
+        assert_eq!(field_icon(FormField::User), Some(AppIcon::Terminal));
+        assert_eq!(field_icon(FormField::IdentityFile), Some(AppIcon::KeyRound));
+        assert_eq!(field_icon(FormField::Socket), Some(AppIcon::Plug));
+        assert_eq!(field_icon(FormField::Name), None);
+        assert_eq!(field_icon(FormField::Port), None);
+        assert!(field_is_mono(FormField::Socket));
+        assert!(!field_is_mono(FormField::Host));
+    }
+
+    #[test]
+    fn the_stepper_marks_the_machine_step_done_once_the_key_step_is_reached() {
+        let form = stepper_items(Step::Machine);
+        assert_eq!(
+            (form[0].current, form[0].completed, form[1].current),
+            (true, false, false)
+        );
+
+        for step in [Step::Fetching, Step::HostKey, Step::ScanFailed] {
+            let items = stepper_items(step);
+            assert_eq!(
+                (items[0].completed, items[0].current, items[1].current),
+                (true, false, true),
+                "{step:?}"
+            );
+        }
+        assert_eq!(form[0].label.as_ref(), "Machine");
+        assert_eq!(form[1].label.as_ref(), "Host key");
+    }
+
+    #[test]
+    fn a_banner_takes_its_variant_and_glyph_from_the_failure() {
+        assert_eq!(banner_variant(FailureTone::Danger), BannerVariant::Danger);
+        assert_eq!(banner_variant(FailureTone::Warning), BannerVariant::Warning);
+        assert_eq!(banner_icon(FailureIcon::Alert), AppIcon::TriangleAlert);
+        assert_eq!(banner_icon(FailureIcon::Rejected), AppIcon::CircleX);
+        assert_eq!(banner_icon(FailureIcon::Lock), AppIcon::Lock);
+        assert_eq!(banner_icon(FailureIcon::Key), AppIcon::KeyRound);
     }
 }

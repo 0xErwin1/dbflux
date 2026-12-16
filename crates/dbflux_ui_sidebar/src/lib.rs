@@ -765,15 +765,7 @@ impl ContextMenuAction {
     /// Returns the icon for this menu action
     fn icon(&self) -> Option<AppIcon> {
         match self {
-            Self::Machine(action) => Some(match action {
-                machines::MachineAction::Enroll => AppIcon::FingerprintPattern,
-                machines::MachineAction::Connect => AppIcon::Plug,
-                machines::MachineAction::Disconnect | machines::MachineAction::Unlink => {
-                    AppIcon::Unplug
-                }
-                machines::MachineAction::Details => AppIcon::TriangleAlert,
-                machines::MachineAction::CheckAgain => AppIcon::RefreshCcw,
-            }),
+            Self::Machine(action) => Some(action.icon()),
             Self::Open => Some(AppIcon::Eye),
             Self::OpenChildPicker => Some(AppIcon::ScrollText),
             Self::ViewSchema => Some(AppIcon::Table),

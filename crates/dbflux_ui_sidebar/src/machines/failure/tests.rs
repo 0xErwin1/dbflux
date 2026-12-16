@@ -3,7 +3,9 @@ use dbflux_machine_link::{
     StoreError,
 };
 
-use super::{Failure, FormField, enrollment_failure, field_of, links_failure};
+use super::{
+    Failure, FailureIcon, FailureTone, FormField, enrollment_failure, field_of, links_failure,
+};
 
 fn failure(error: EnrollmentError) -> Failure {
     enrollment_failure(&error)
@@ -142,4 +144,130 @@ fn an_unlink_failure_keeps_the_stores_message() {
     )));
 
     assert_eq!(failure.detail, "machine store: database is locked");
+}
+
+#[test]
+fn a_scan_that_finds_nothing_listening_reads_as_a_failed_scan_not_as_a_missing_key() {
+    let unreachable = failure(EnrollmentError::Scan(ScanError::Unreachable));
+
+    assert_eq!(unreachable.title_key, "machines.failure.scan_failed.title");
+    assert_eq!(
+        unreachable.guidance_key,
+        Some("machines.failure.scan_failed.guidance")
+    );
+    assert_eq!(
+        unreachable.body().as_deref(),
+        Some(
+            "No SSH server answered at that address. Check the host and the port, then try again. Nothing was saved."
+        )
+    );
+    assert_eq!(
+        (unreachable.tone, unreachable.icon),
+        (FailureTone::Danger, FailureIcon::Alert)
+    );
+}
+
+#[test]
+fn a_banner_body_is_the_cores_message_as_a_sentence_then_the_guidance() {
+    let timed_out = failure(EnrollmentError::Scan(ScanError::TimedOut));
+    let missing = failure(EnrollmentError::Scan(ScanError::Spawn(
+        "No such file or directory (os error 2)".to_string(),
+    )));
+    let no_key = failure(EnrollmentError::Scan(ScanError::NoEd25519Key));
+
+    assert_eq!(
+        timed_out.body().as_deref(),
+        Some(
+            "The server did not present a host key in time. Check the host and the port, then try again. Nothing was saved."
+        )
+    );
+    assert_eq!(
+        missing.body().as_deref(),
+        Some(
+            "Could not run ssh-keyscan: No such file or directory (os error 2). Install the OpenSSH client and try again."
+        )
+    );
+    assert_eq!(
+        no_key.body().as_deref(),
+        Some(
+            "The server presented no ssh-ed25519 host key, the only type the link accepts. Enable an Ed25519 HostKey in the server's sshd and try again."
+        )
+    );
+    assert_eq!(no_key.icon, FailureIcon::Key);
+}
+
+#[test]
+fn a_different_fingerprint_says_nothing_was_written_and_keeps_the_cores_message_under_the_input() {
+    let differs = failure(EnrollmentError::NotConfirmed(ConfirmationProblem::Differs));
+
+    assert_eq!(differs.title_key, "machines.host_key.nothing_written_title");
+    assert_eq!(
+        differs.body().as_deref(),
+        Some(
+            "No pin, no keyring copy and no machine record changed. Read the fingerprint on the console again; if it still differs from the one above, something other than the server is answering."
+        )
+    );
+    assert_eq!(
+        differs.field_error.as_deref(),
+        Some(
+            "The fingerprint was not confirmed: it differs from the fingerprint the server presented."
+        )
+    );
+    assert_eq!(
+        (differs.tone, differs.icon),
+        (FailureTone::Danger, FailureIcon::Rejected)
+    );
+}
+
+#[test]
+fn a_malformed_fingerprint_is_explained_in_the_banner_alone() {
+    let malformed = failure(EnrollmentError::NotConfirmed(
+        ConfirmationProblem::NotAFingerprint,
+    ));
+
+    assert_eq!(malformed.title_key, "machines.failure.not_confirmed.title");
+    assert_eq!(
+        malformed.body().as_deref(),
+        Some(
+            "It is not a SHA256 fingerprint. Paste the whole SHA256: line that ssh-keygen printed."
+        )
+    );
+    assert_eq!(malformed.field_error, None);
+    assert_eq!(malformed.icon, FailureIcon::Rejected);
+}
+
+#[test]
+fn what_the_user_can_fix_reads_amber_and_what_broke_reads_red() {
+    let keyring = failure(EnrollmentError::Pin(PinWriteError::KeyringUnavailable));
+    let io = failure(EnrollmentError::Pin(PinWriteError::Io(
+        "denied".to_string(),
+    )));
+    let stale = failure(EnrollmentError::Stale);
+    let enrolled = failure(EnrollmentError::AlreadyEnrolled);
+    let store = failure(EnrollmentError::Store(StoreError("disk full".to_string())));
+
+    assert_eq!(
+        (keyring.tone, keyring.icon),
+        (FailureTone::Warning, FailureIcon::Lock)
+    );
+    assert_eq!(
+        keyring.body().as_deref(),
+        Some(
+            "The OS keyring is unavailable, so a pin cannot be written with an integrity copy. Nothing was written: unlock the keyring and try again."
+        )
+    );
+    assert_eq!(io.tone, FailureTone::Danger);
+    assert_eq!(
+        (stale.tone, stale.icon),
+        (FailureTone::Warning, FailureIcon::Alert)
+    );
+    assert_eq!(
+        (enrolled.tone, enrolled.icon),
+        (FailureTone::Warning, FailureIcon::Lock)
+    );
+    assert_eq!(
+        enrolled.body().as_deref(),
+        Some("The machine already has a pinned host key; unlink it and enroll again to rotate it.")
+    );
+    assert_eq!(store.tone, FailureTone::Danger);
 }

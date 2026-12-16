@@ -15,8 +15,40 @@ use super::model::MachineRow;
 #[cfg(test)]
 mod tests;
 
-/// Tree entries that carry one machine's block.
-pub(crate) const DETAIL_SLICES: usize = 3;
+/// The most tree entries one machine's block can carry.
+pub(crate) const MAX_DETAIL_SLICES: usize = 16;
+
+/// Mono characters that fit on one line of a block in a sidebar of ordinary
+/// width. Deliberately low: a block that is too tall for its entries is cut
+/// off, one that is too short only leaves an empty row.
+const CHARS_PER_BLOCK_LINE: usize = 30;
+
+/// What a block adds to the entries' height, in 1/100 of a row: the top
+/// margin, the vertical padding, and each line of 17.25 px, over a 26 px row.
+const BLOCK_FRAME_HUNDREDTHS: usize = 85;
+const BLOCK_LINE_HUNDREDTHS: usize = 67;
+const BLOCK_ACTIONS_HUNDREDTHS: usize = 131;
+
+/// The tree entries one machine's block takes: its message wraps over as
+/// many lines as the text needs, so the block is as tall as the message.
+pub(crate) fn detail_slices(machine: &MachineRow) -> usize {
+    let lines: usize = machine
+        .detail_text()
+        .map(|text| {
+            text.lines()
+                .map(|line| line.chars().count().div_ceil(CHARS_PER_BLOCK_LINE).max(1))
+                .sum()
+        })
+        .unwrap_or(0);
+    let actions = if machine.inline_actions().is_empty() {
+        0
+    } else {
+        BLOCK_ACTIONS_HUNDREDTHS
+    };
+    let hundredths = BLOCK_FRAME_HUNDREDTHS + lines * BLOCK_LINE_HUNDREDTHS + actions;
+
+    hundredths.div_ceil(100).clamp(1, MAX_DETAIL_SLICES)
+}
 
 const DETAIL_PREFIX: &str = "machine-detail|";
 
@@ -40,7 +72,7 @@ pub(crate) fn parse_detail_row_id(id: &str) -> Option<(String, usize)> {
     let slice = slice.parse::<usize>().ok()?;
     let machine = machine_item_id(machine_id).parse::<SchemaNodeId>().ok()?;
 
-    (slice < DETAIL_SLICES && matches!(machine, SchemaNodeId::Machine { .. }))
+    (slice < MAX_DETAIL_SLICES && matches!(machine, SchemaNodeId::Machine { .. }))
         .then(|| (machine_id.to_string(), slice))
 }
 
@@ -71,7 +103,7 @@ pub(crate) fn with_machines(local: Vec<TreeItem>, machines: &[MachineRow]) -> Ve
         ));
         if machine.has_block() {
             items.extend(
-                (0..DETAIL_SLICES).map(|slice| {
+                (0..detail_slices(machine)).map(|slice| {
                     TreeItem::new(detail_row_id(&machine.id, slice), "").disabled(true)
                 }),
             );

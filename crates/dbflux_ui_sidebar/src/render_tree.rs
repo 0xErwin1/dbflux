@@ -368,6 +368,11 @@ pub(super) fn render_tree_item(
         .and_then(|id| params.profile_environments.get(&id))
         .map(EnvTag::for_definition);
 
+    let machine_row = match &parsed_id {
+        Some(SchemaNodeId::Machine { machine_id }) => params.machine_rows.get(machine_id),
+        _ => None,
+    };
+
     // Icons read muted, the driver logo keeps its tone, and the selected row
     // takes the tint (DSApp "Tree").
     let icon_color = if connect_failure.is_some() {
@@ -382,6 +387,10 @@ pub(super) fn render_tree_item(
 
     let label_color = if connect_failure.is_some() {
         theme.danger
+    } else if machine_row.is_some_and(|row| row.is_dimmed()) {
+        theme.muted_foreground
+    } else if machine_row.is_some() {
+        theme.foreground
     } else if selected
         || matches!(
             node_kind,
@@ -425,21 +434,14 @@ pub(super) fn render_tree_item(
             )
         });
 
-    let machine_badge: Option<(Status, SharedString, bool)> = match &parsed_id {
-        Some(SchemaNodeId::Machine { machine_id }) => {
-            params.machine_rows.get(machine_id).map(|row| {
-                (
-                    machine_status(row.tone()),
-                    SharedString::from(row.badge_text()),
-                    matches!(
-                        row.state,
-                        crate::machines::model::RowState::Connecting { .. }
-                    ),
-                )
-            })
-        }
-        _ => None,
-    };
+    let machine_badge = machine_row.map(|row| MachineBadge {
+        status: machine_status(row.tone()),
+        text: SharedString::from(row.badge_text()),
+        glyph: row
+            .state
+            .icon()
+            .map(|icon| (icon, machine_tone_color(row.tone(), theme))),
+    });
 
     let is_being_renamed = is_row_renamed(params, &parsed_id);
 
@@ -721,9 +723,8 @@ pub(super) fn render_tree_item(
                             .child(indicator),
                     )
                 })
-                .when_some(machine_badge, |el, (status, text, connecting)| {
-                    let tint = ChromeColors::tint(theme);
-
+                .when_some(machine_badge, |el, badge| {
+                    let MachineBadge { status, text, glyph } = badge;
                     el.child(
                         div()
                             .id(SharedString::from(format!("machine-state-{item_id}")))
@@ -733,14 +734,15 @@ pub(super) fn render_tree_item(
                             .gap(ShellMetrics::ROW_STATUS_GAP)
                             .ml(TreeMetrics::GAP)
                             .text_size(TreeMetrics::META_FONT)
-                            .when(connecting, |el| {
-                                el.child(
-                                    Icon::new(AppIcon::Loader)
-                                        .size(TreeMetrics::CHEVRON)
-                                        .color(tint),
-                                )
-                            })
-                            .child(StatusIndicator::new(status).label(text)),
+                            .map(|badge| match glyph {
+                                // A word with its own glyph (06); only a connected
+                                // machine draws the status diamond.
+                                Some((icon, color)) => badge
+                                    .text_color(color)
+                                    .child(Icon::new(icon).size(TreeMetrics::CHEVRON).color(color))
+                                    .child(text),
+                                None => badge.child(StatusIndicator::new(status).label(text)),
+                            }),
                     )
                 })
                 .when_some(connecting_tooltip, |el, tooltip| {
@@ -1504,6 +1506,25 @@ fn machine_status(tone: RowTone) -> Status {
     }
 }
 
+/// What follows a machine's name: its state's word, with its own glyph and
+/// tone (06) unless the machine is connected, which draws the status diamond.
+struct MachineBadge {
+    status: Status,
+    text: SharedString,
+    glyph: Option<(AppIcon, Hsla)>,
+}
+
+/// The color a machine's state reads in (06): red, amber, green, or the
+/// muted text color of the states that need nothing.
+fn machine_tone_color(tone: RowTone, theme: &gpui_component::Theme) -> Hsla {
+    match tone {
+        RowTone::Danger => theme.danger,
+        RowTone::Warning => theme.warning,
+        RowTone::Connected => theme.success,
+        RowTone::Busy | RowTone::Idle => theme.muted_foreground,
+    }
+}
+
 fn machine_block_element_id(machine_id: &str, slice: usize) -> String {
     format!("machine-block-{machine_id}-{slice}")
 }
@@ -1528,11 +1549,14 @@ fn render_machine_block_slice(
         return ListItem::new(ix).h(row_height);
     };
 
-    let accent = match row.tone() {
-        RowTone::Danger => theme.danger,
-        RowTone::Warning => theme.warning,
-        RowTone::Connected => theme.success,
-        RowTone::Busy | RowTone::Idle => theme.muted_foreground,
+    // Red and amber blocks wash in their tone; the quiet states wash in the
+    // text color and take the line color for their edge (06).
+    let (accent, wash) = match row.tone() {
+        RowTone::Danger | RowTone::Warning | RowTone::Connected => {
+            let accent = machine_tone_color(row.tone(), theme);
+            (accent, accent.opacity(ShellMetrics::FAILURE_ALPHA))
+        }
+        RowTone::Busy | RowTone::Idle => (theme.border, theme.foreground.opacity(0.04)),
     };
     let muted = theme.muted_foreground;
 
@@ -1547,14 +1571,21 @@ fn render_machine_block_slice(
         .map(|action: MachineAction| {
             let sidebar = params.sidebar_entity.clone();
             let target = machine_id.to_string();
-            Button::new(
+            let button = Button::new(
                 SharedString::from(format!("machine-{}-{}-{}", action.id(), machine_id, slice)),
                 dbflux_i18n::t!(action.label_key(false)),
             )
-            .ghost()
+            .icon(action.icon())
             .inline()
-            .tab_stop(false)
-            .on_click(move |_, _, cx| {
+            .tab_stop(false);
+            // The first action is the one the state asks for (06): Enroll is
+            // the primary; the rest are quiet.
+            let button = match action {
+                MachineAction::Enroll => button.primary(),
+                MachineAction::Unlink => button.ghost(),
+                _ => button,
+            };
+            button.on_click(move |_, _, cx| {
                 sidebar.update(cx, |sidebar, cx| {
                     sidebar.run_machine_action(&target, action, cx);
                 });
@@ -1570,7 +1601,7 @@ fn render_machine_block_slice(
         .flex_col()
         .py(ShellMetrics::FAILURE_PADDING_Y)
         .px(ShellMetrics::FAILURE_PADDING_X)
-        .bg(accent.opacity(ShellMetrics::FAILURE_ALPHA))
+        .bg(wash)
         .border_l(ShellMetrics::FAILURE_EDGE)
         .border_color(accent)
         .child(
@@ -1581,12 +1612,7 @@ fn render_machine_block_slice(
                 .text_size(ShellMetrics::FAILURE_FONT)
                 .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
                 .text_color(muted)
-                .children(
-                    lines
-                        .into_iter()
-                        .take(2)
-                        .map(|line| div().truncate().child(line)),
-                ),
+                .children(lines.into_iter().map(|line| div().child(line))),
         )
         .child(
             div()
@@ -1634,7 +1660,7 @@ pub(crate) fn icon_for_node_kind(
     match node_kind {
         SchemaNodeKind::ConnectionFolder => Some(AppIcon::Folder),
         SchemaNodeKind::Machine => Some(AppIcon::Server),
-        SchemaNodeKind::LocalGroup => Some(AppIcon::HardDrive),
+        SchemaNodeKind::LocalGroup => Some(AppIcon::Laptop),
         SchemaNodeKind::Profile => None, // icon comes from the driver's Icon, handled separately
         SchemaNodeKind::DatabasesFolder => Some(AppIcon::Database),
         SchemaNodeKind::Database => Some(AppIcon::Database),
@@ -1718,7 +1744,7 @@ fn resolve_node_icon(
     match node_kind {
         SchemaNodeKind::ConnectionFolder => (Some(AppIcon::Folder), "", theme.muted_foreground),
         SchemaNodeKind::Machine => (Some(AppIcon::Server), "", theme.muted_foreground),
-        SchemaNodeKind::LocalGroup => (Some(AppIcon::HardDrive), "", theme.muted_foreground),
+        SchemaNodeKind::LocalGroup => (Some(AppIcon::Laptop), "", theme.muted_foreground),
         SchemaNodeKind::DatabasesFolder => (Some(AppIcon::Database), "", colors.orange),
         SchemaNodeKind::Profile => {
             let icon = parsed_id

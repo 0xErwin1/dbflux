@@ -4,6 +4,8 @@ use dbflux_machine_link::{
     EnrollmentState, LinkState, MachineRecord, NewMachine, PinProblem, UnreachableReason,
 };
 
+use dbflux_components::icons::AppIcon;
+
 use super::{MachineAction, MachineRow, RowState, RowTone};
 
 fn record(enrollment: EnrollmentState) -> MachineRecord {
@@ -117,7 +119,7 @@ fn an_unreachable_link_carries_the_links_own_message_and_the_countdown() {
         }
     );
     assert_eq!(row.detail(), Some(reason.to_string()));
-    assert_eq!(row.tone(), RowTone::Warning);
+    assert_eq!(row.tone(), RowTone::Danger, "unreachable is red in 06");
     assert_eq!(row.inline_actions(), [MachineAction::Unlink]);
     assert_eq!(
         row.menu_actions(),
@@ -152,7 +154,7 @@ fn each_pin_problem_has_one_state_one_tone_and_its_actions() {
         ),
         (
             PinProblem::HostKeyTypeUnsupported,
-            RowTone::Danger,
+            RowTone::Warning,
             vec![MachineAction::Unlink],
         ),
         (
@@ -172,22 +174,22 @@ fn each_pin_problem_has_one_state_one_tone_and_its_actions() {
         ),
         (
             PinProblem::FileInsecure("mode 0644".to_string()),
-            RowTone::Warning,
+            RowTone::Danger,
             vec![MachineAction::CheckAgain, MachineAction::Unlink],
         ),
         (
             PinProblem::FileUnreadable("denied".to_string()),
-            RowTone::Warning,
+            RowTone::Danger,
             vec![MachineAction::CheckAgain, MachineAction::Unlink],
         ),
         (
             PinProblem::FileMalformed("two lines".to_string()),
-            RowTone::Warning,
+            RowTone::Danger,
             vec![MachineAction::CheckAgain, MachineAction::Unlink],
         ),
         (
             PinProblem::RecordDisagrees,
-            RowTone::Warning,
+            RowTone::Danger,
             vec![MachineAction::CheckAgain, MachineAction::Unlink],
         ),
     ];
@@ -270,4 +272,49 @@ fn enter_does_the_one_thing_the_state_asks_for() {
         row(Some(LinkState::Connecting { attempt: 1 })).primary_action(),
         None
     );
+}
+
+#[test]
+fn every_state_has_the_glyph_and_the_dimming_06_gives_it() {
+    let glyph = |link: Option<LinkState>| row(link).state.icon();
+
+    assert_eq!(glyph(Some(LinkState::Stopped)), Some(AppIcon::CircleX));
+    assert_eq!(
+        glyph(Some(LinkState::Connecting { attempt: 1 })),
+        Some(AppIcon::Loader)
+    );
+    assert_eq!(
+        glyph(Some(LinkState::Connected {
+            server_version: "1.0.0".to_string(),
+            capabilities: Vec::new(),
+        })),
+        None,
+        "a connected machine draws the status diamond"
+    );
+    assert_eq!(
+        glyph(Some(LinkState::PinMismatch(
+            PinProblem::HostKeyTypeUnsupported
+        ))),
+        Some(AppIcon::KeyRound)
+    );
+    assert_eq!(
+        glyph(Some(LinkState::PinMismatch(PinProblem::KeyringUnavailable))),
+        Some(AppIcon::Lock)
+    );
+    assert_eq!(
+        glyph(Some(LinkState::PinMismatch(PinProblem::HostKeyRejected))),
+        Some(AppIcon::TriangleAlert)
+    );
+    assert!(row(None).is_dimmed());
+    assert!(!row(Some(LinkState::Connecting { attempt: 1 })).is_dimmed());
+}
+
+#[test]
+fn unlink_is_the_trash_and_the_other_actions_keep_their_own_glyphs() {
+    assert_eq!(MachineAction::Unlink.icon(), AppIcon::Trash2);
+    assert_eq!(MachineAction::Enroll.icon(), AppIcon::FingerprintPattern);
+    assert_eq!(MachineAction::Connect.icon(), AppIcon::Plug);
+    assert_eq!(MachineAction::Disconnect.icon(), AppIcon::Plug);
+    assert_eq!(MachineAction::Details.icon(), AppIcon::Info);
+    assert_eq!(MachineAction::CheckAgain.icon(), AppIcon::RefreshCcw);
 }

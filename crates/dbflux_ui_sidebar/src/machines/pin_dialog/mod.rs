@@ -197,7 +197,7 @@ impl Render for PinProblemDialog {
                     dbflux_i18n::t!("machines.changed.unlink"),
                 )
                 .danger()
-                .icon(AppIcon::Unplug)
+                .icon(AppIcon::Trash2)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.unlink(cx))),
             );
 

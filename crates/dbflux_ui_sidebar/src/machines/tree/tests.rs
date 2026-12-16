@@ -1,10 +1,12 @@
 use dbflux_core::SchemaNodeId;
-use dbflux_machine_link::{EnrollmentState, LinkState, MachineRecord, NewMachine};
+use dbflux_machine_link::{
+    EnrollmentState, LinkState, MachineRecord, NewMachine, UnreachableReason,
+};
 use gpui_component::tree::TreeItem;
 
 use super::{
-    DETAIL_SLICES, detail_row_id, is_detail_row_id, machine_item_id, parse_detail_row_id,
-    with_machines,
+    MAX_DETAIL_SLICES, detail_row_id, detail_slices, is_detail_row_id, machine_item_id,
+    parse_detail_row_id, with_machines,
 };
 use crate::machines::model::MachineRow;
 
@@ -75,10 +77,12 @@ fn a_machine_row_is_named_after_the_machine_and_a_connected_one_has_no_block() {
 
 #[test]
 fn a_machine_with_something_to_say_gets_a_block_of_disabled_rows() {
-    let items = with_machines(local(), &[row("m1", "vps-agents", None, false)]);
+    let machine = row("m1", "vps-agents", None, false);
+    let items = with_machines(local(), std::slice::from_ref(&machine));
 
     let mut expected = vec![SchemaNodeId::LocalGroup.to_string(), machine_item_id("m1")];
-    expected.extend((0..DETAIL_SLICES).map(|slice| detail_row_id("m1", slice)));
+    let slices = detail_slices(&machine);
+    expected.extend((0..slices).map(|slice| detail_row_id("m1", slice)));
     assert_eq!(ids(&items), expected);
     assert!(items[2..].iter().all(|item| item.is_disabled()));
 }
@@ -98,22 +102,75 @@ fn machines_keep_their_order_and_each_block_follows_its_machine() {
         .filter(|id| id.starts_with("MC|"))
         .collect();
     assert_eq!(machine_rows, [machine_item_id("m1"), machine_item_id("m2")]);
-    assert_eq!(items.len(), 1 + 1 + DETAIL_SLICES + 1);
+    assert_eq!(
+        items.len(),
+        1 + 1 + detail_slices(&row("m1", "a", None, false)) + 1
+    );
 }
 
 #[test]
 fn block_row_ids_round_trip_and_reject_other_ids() {
-    for slice in 0..DETAIL_SLICES {
+    for slice in 0..MAX_DETAIL_SLICES {
         let id = detail_row_id("m1", slice);
         assert_eq!(parse_detail_row_id(&id), Some(("m1".to_string(), slice)));
         assert!(is_detail_row_id(&id));
     }
 
     assert_eq!(
-        parse_detail_row_id(&detail_row_id("m1", DETAIL_SLICES)),
+        parse_detail_row_id(&detail_row_id("m1", MAX_DETAIL_SLICES)),
         None
     );
     assert_eq!(parse_detail_row_id("machine-detail|a b|0"), None);
     assert!(!is_detail_row_id(&machine_item_id("m1")));
     assert!(!is_detail_row_id("connect-failure|x|0"));
+}
+
+fn unreachable_with(detail: &str) -> MachineRow {
+    row(
+        "m1",
+        "vps-agents",
+        Some(LinkState::Unreachable {
+            reason: UnreachableReason::Ssh {
+                exit_code: Some(255),
+                detail: detail.to_string(),
+            },
+            attempt: 3,
+            retry_in: std::time::Duration::from_secs(4),
+        }),
+        true,
+    )
+}
+
+#[test]
+fn a_block_is_as_tall_as_its_message_so_the_whole_message_shows() {
+    let short = unreachable_with("connection refused");
+    let long = unreachable_with(
+        "ssh: connect to host 198.51.100.9 port 22: Connection timed out after a very long wait on a slow link",
+    );
+
+    assert!(detail_slices(&long) > detail_slices(&short));
+    // 90+ characters over a 30-character line are 4 lines, then the attempt
+    // line and the buttons: more than the 3 rows a short message needs.
+    assert!(detail_slices(&long) >= 5);
+    assert!(detail_slices(&long) <= MAX_DETAIL_SLICES);
+}
+
+#[test]
+fn a_block_without_text_or_buttons_still_takes_one_entry_and_never_exceeds_the_maximum() {
+    let connected = row("m1", "vps-agents", Some(connected()), true);
+    let huge = unreachable_with(&"x".repeat(10_000));
+
+    assert_eq!(detail_slices(&connected), 1);
+    assert_eq!(detail_slices(&huge), MAX_DETAIL_SLICES);
+}
+
+#[test]
+fn this_computer_wears_the_laptop_and_a_machine_the_server() {
+    use dbflux_components::icons::AppIcon;
+    use dbflux_core::SchemaNodeKind;
+
+    let icon = |kind| crate::render_tree::icon_for_node_kind(kind, "", &None);
+
+    assert_eq!(icon(SchemaNodeKind::LocalGroup), Some(AppIcon::Laptop));
+    assert_eq!(icon(SchemaNodeKind::Machine), Some(AppIcon::Server));
 }

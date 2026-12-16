@@ -8,19 +8,20 @@ use dbflux_components::controls::Button;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalFocus, ModalVariant, modal_hint, modal_lead};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Text};
-use dbflux_components::tokens::{FontSizes, Heights, ModalMetrics, Spacing};
+use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing};
 use dbflux_machine_link::LinksError;
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, Entity, EventEmitter, Task, Window, div, px};
 use gpui_component::ActiveTheme;
 
+use super::escape_hint;
 use super::failure::{Failure, links_failure};
 use super::panel::MachinesPanel;
 
 #[cfg(test)]
 mod tests;
 
-const DIALOG_WIDTH: f32 = 520.0;
+const DIALOG_WIDTH: f32 = 600.0;
 
 /// Emitted when the dialog closes, whatever the way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +143,12 @@ impl UnlinkMachineDialog {
 
     fn confirmation(&self, target: &Target, cx: &mut Context<Self>) -> gpui::Div {
         let theme = cx.theme();
-        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let (success, muted, warning) = (theme.success, theme.muted_foreground, theme.warning);
+        let section = |key: &str| {
+            Text::label(dbflux_i18n::t!(key))
+                .font_size(ShellMetrics::SECTION_LABEL_FONT)
+                .muted_foreground()
+        };
 
         div()
             .flex()
@@ -154,19 +160,16 @@ impl UnlinkMachineDialog {
                     .flex()
                     .flex_col()
                     .gap(Spacing::XS)
-                    .child(
-                        Text::label(dbflux_i18n::t!("machines.unlink.removed_title"))
-                            .font_size(FontSizes::SM),
-                    )
+                    .child(section("machines.unlink.removed_title"))
                     .child(Self::list_line(
                         dbflux_i18n::t!("machines.unlink.removed_record", address = target.address),
-                        AppIcon::Delete,
-                        danger,
+                        AppIcon::Server,
+                        muted,
                     ))
                     .child(Self::list_line(
                         dbflux_i18n::t!("machines.unlink.removed_pin"),
-                        AppIcon::Delete,
-                        danger,
+                        AppIcon::Lock,
+                        muted,
                     )),
             )
             .child(
@@ -174,20 +177,22 @@ impl UnlinkMachineDialog {
                     .flex()
                     .flex_col()
                     .gap(Spacing::XS)
-                    .child(
-                        Text::label(dbflux_i18n::t!("machines.unlink.kept_title"))
-                            .font_size(FontSizes::SM),
-                    )
+                    .child(section("machines.unlink.kept_title"))
                     .child(Self::list_line(
                         dbflux_i18n::t!("machines.unlink.kept"),
                         AppIcon::Check,
-                        muted,
+                        success,
                     )),
             )
             .child(
                 BannerBlock::new(
-                    BannerVariant::Info,
+                    BannerVariant::Warning,
                     dbflux_i18n::t!("machines.unlink.note_title"),
+                )
+                .with_icon(
+                    Icon::new(AppIcon::FingerprintPattern)
+                        .size(Heights::ICON_SM)
+                        .color(warning),
                 )
                 .with_body(dbflux_i18n::t!("machines.unlink.note_body")),
             )
@@ -246,17 +251,22 @@ impl Render for UnlinkMachineDialog {
             .gap(ModalMetrics::FOOTER_GAP)
             .child(
                 Button::new("unlink-machine-cancel", cancel_label)
+                    .when_some(escape_hint(cx), Button::kbd)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(
                 Button::new("unlink-machine-confirm", confirm_label)
                     .danger()
-                    .icon(AppIcon::Unplug)
+                    .icon(if failed.is_some() {
+                        AppIcon::RefreshCcw
+                    } else {
+                        AppIcon::Trash2
+                    })
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx))),
             );
 
-        let title = match failed {
+        let title = match &failed {
             Some(_) => dbflux_i18n::t!("machines.unlink.failed_title", name = name),
             None => dbflux_i18n::t!("machines.unlink.title", name = name),
         };
@@ -265,7 +275,11 @@ impl Render for UnlinkMachineDialog {
             .id("unlink-machine-dialog")
             .body(body)
             .footer(footer)
-            .icon(AppIcon::Unplug)
+            .icon(if failed.is_some() {
+                AppIcon::TriangleAlert
+            } else {
+                AppIcon::Trash2
+            })
             .variant(ModalVariant::Danger)
             .width(px(DIALOG_WIDTH))
             .focus_handle(self.focus.handle())

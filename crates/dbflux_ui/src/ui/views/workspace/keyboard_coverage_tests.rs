@@ -121,6 +121,12 @@ const SIDEBAR_HEADER: SurfaceRegistry = SurfaceRegistry {
         // The add menu offers new folders, connections and scripts; the item
         // menu (`m`) lists the same entries for the selected folder.
         ("sidebar-add", KeyboardPath::Command(Command::OpenItemMenu)),
+        // The same wizard as the add menu's "Link a machine" entry, which the
+        // item menu key opens.
+        (
+            "sidebar-link-machine",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
     ],
 };
 

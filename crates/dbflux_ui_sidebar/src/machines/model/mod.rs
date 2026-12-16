@@ -2,6 +2,7 @@
 //! the state of its link (06, 08). Pure, so every state is testable without a
 //! window; the row's text is the link's own message, never a UI paraphrase.
 
+use dbflux_components::icons::AppIcon;
 use dbflux_machine_link::{EnrollmentState, LinkState, MachineRecord, PinProblem};
 
 #[cfg(test)]
@@ -40,8 +41,8 @@ pub(crate) enum RowState {
     },
 }
 
-/// Red means the key or the pin may be hostile; amber means DBFlux could not
-/// check.
+/// Red means the link failed or the key or the pin may be hostile; amber
+/// means the machine waits for something the user can do (06).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowTone {
     Connected,
@@ -80,6 +81,17 @@ impl MachineAction {
             (Self::Details, true) => "machines.menu.details",
             (Self::CheckAgain, true) => "machines.menu.check_again",
             (Self::Unlink, true) => "machines.menu.unlink",
+        }
+    }
+
+    /// The glyph of the action's button or menu entry (06, 08).
+    pub(crate) fn icon(self) -> AppIcon {
+        match self {
+            Self::Enroll => AppIcon::FingerprintPattern,
+            Self::Connect | Self::Disconnect => AppIcon::Plug,
+            Self::Details => AppIcon::Info,
+            Self::CheckAgain => AppIcon::RefreshCcw,
+            Self::Unlink => AppIcon::Trash2,
         }
     }
 
@@ -129,12 +141,12 @@ impl MachineRow {
             RowState::Connecting { .. } => RowTone::Busy,
             RowState::Disconnected => RowTone::Idle,
             RowState::NotEnrolled
-            | RowState::Unreachable { .. }
-            | RowState::KeyringLocked { .. }
-            | RowState::PinFileUnsafe { .. } => RowTone::Warning,
-            RowState::HostKeyChanged { .. }
             | RowState::NoEd25519Key { .. }
-            | RowState::PinAltered { .. } => RowTone::Danger,
+            | RowState::KeyringLocked { .. } => RowTone::Warning,
+            RowState::Unreachable { .. }
+            | RowState::HostKeyChanged { .. }
+            | RowState::PinAltered { .. }
+            | RowState::PinFileUnsafe { .. } => RowTone::Danger,
         }
     }
 
@@ -149,6 +161,11 @@ impl MachineRow {
             | RowState::PinFileUnsafe { detail } => Some(detail.clone()),
             _ => None,
         }
+    }
+
+    /// Whether the name reads muted: the machine has no live link to speak of.
+    pub(crate) fn is_dimmed(&self) -> bool {
+        matches!(self.state, RowState::NotEnrolled | RowState::Disconnected)
     }
 
     /// The text after the name: the server version once connected, the
@@ -283,6 +300,23 @@ impl RowState {
             | PinProblem::FileUnreadable(_)
             | PinProblem::FileMalformed(_)
             | PinProblem::RecordDisagrees => Self::PinFileUnsafe { detail },
+        }
+    }
+
+    /// The glyph before the state's word. A connected machine draws the
+    /// status diamond instead.
+    pub(crate) fn icon(&self) -> Option<AppIcon> {
+        match self {
+            Self::Connected { .. } => None,
+            Self::NotEnrolled => Some(AppIcon::FingerprintPattern),
+            Self::Connecting { .. } => Some(AppIcon::Loader),
+            Self::Disconnected => Some(AppIcon::CircleX),
+            Self::NoEd25519Key { .. } => Some(AppIcon::KeyRound),
+            Self::KeyringLocked { .. } => Some(AppIcon::Lock),
+            Self::Unreachable { .. }
+            | Self::HostKeyChanged { .. }
+            | Self::PinAltered { .. }
+            | Self::PinFileUnsafe { .. } => Some(AppIcon::TriangleAlert),
         }
     }
 

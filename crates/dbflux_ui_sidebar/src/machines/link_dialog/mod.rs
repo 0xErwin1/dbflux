@@ -272,11 +272,11 @@ impl LinkMachineDialog {
             .unavailable_reason()
             .unwrap_or_default()
             .to_string();
-        self.banner = Some(Failure {
-            title_key: "machines.failure.unavailable.title",
-            guidance_key: None,
-            detail: reason,
-        });
+        self.banner = Some(Failure::new(
+            "machines.failure.unavailable.title",
+            None,
+            reason,
+        ));
         cx.notify();
     }
 
@@ -403,9 +403,7 @@ impl LinkMachineDialog {
     ) {
         self.busy = false;
         let failure = enrollment_failure(&error);
-        if matches!(error, EnrollmentError::NotConfirmed(_)) {
-            self.typed_error = Some(failure.detail.clone());
-        }
+        self.typed_error = failure.field_error.clone();
         self.banner = Some(failure);
         match rescan {
             Ok(pending) => {
