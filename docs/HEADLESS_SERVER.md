@@ -364,8 +364,11 @@ except the enrollment flow:
    already trust. Do not read it over an SSH session to that server: it is not
    pinned yet, so it proves nothing.
 3. Confirm by giving the fingerprint back. Only then is the pin written. A
-   fingerprint that differs from the one shown, one that is not a `SHA256:`
-   fingerprint, and a machine edited after the key was fetched write nothing.
+   fingerprint that differs from the one shown, and one that is not a `SHA256:`
+   fingerprint, write nothing. So does a machine edited before the confirmation
+   starts; an edit that lands while the pin is being written is not detected, and
+   a changed host then fails the next connection as a pin mismatch, which is
+   fixed by unlinking and enrolling again.
 
 There is no trust on first use: connecting never records a key, and a refusal never
 edits the pin. Only `ssh-ed25519` host keys are accepted.
@@ -412,7 +415,10 @@ Enrollment never replaces an existing pin.
 ### The ssh command
 
 The bridge runs `ssh -F /dev/null -T` and sets every option explicitly, so nothing
-in the user's SSH configuration or environment changes it:
+in the user's SSH configuration file changes it. The environment is cleared down
+to a short allowlist, and what remains still matters: `PATH` selects the `ssh`
+executable, and `HOME` and `SSH_AUTH_SOCK` decide which identities and agent it
+can use:
 
 ```
 BatchMode=yes  StrictHostKeyChecking=yes  UserKnownHostsFile=<the pin file>
