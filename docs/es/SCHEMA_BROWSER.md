@@ -301,9 +301,9 @@ Límites de los drivers que conviene conocer:
   eliminar ni modificar una columna que usa una columna generada conservada
   («SQLite rebuild found known dependency: generated column main.{table}.{owner}
   uses selected column {column}»). Se rechaza un CHECK que califica una columna con el nombre de
-  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»), y también una columna generada que hace lo mismo («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a generated column that qualifies a column with a table name: {clause}»). Las columnas ocultas de las tablas virtuales se rechazan («SQLite rebuild for main.{table} rejects hidden column {column}»). Estos rechazos ocurren antes de ejecutar nada. Un
+  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»), y también una columna generada que hace lo mismo («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a generated column that qualifies a column with a table name: {clause}»). Estos rechazos ocurren antes de ejecutar nada. Un
   drop simple de columna usa el `DROP COLUMN` nativo de SQLite en lugar de la
-  reconstrucción; si un CHECK usa esa columna, SQLite rechaza el drop al
+  reconstrucción; si un CHECK o una columna generada usa esa columna, SQLite rechaza el drop al
   ejecutarse («no such column») y el cambio se revierte. El soporte se sigue en
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita

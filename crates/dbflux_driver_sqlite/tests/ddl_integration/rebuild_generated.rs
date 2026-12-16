@@ -248,3 +248,91 @@ fn sqlite_rebuild_refuses_to_alter_a_generated_column() -> Result<(), DbError> {
         "SQLite rebuild cannot alter generated column main.items.label",
     )
 }
+
+#[test]
+fn sqlite_rebuild_keeps_copied_values_and_types_around_generated_columns() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, a TEXT, g TEXT AS (a || 'x'), b, c TEXT, h AS (c), extra TEXT, e); \
+         INSERT INTO items (id, a, b, c, extra, e) VALUES (1, 'a', 1.5, 'c', 'd1', X'01'), (2, NULL, '7', NULL, NULL, 2.5)",
+    ))?;
+
+    connection
+        .table_alter_planner()
+        .expect("planner")
+        .prepare(&request(vec![
+            alter_type("extra"),
+            TableAlterOperation::DropColumn {
+                name: "b".to_string(),
+            },
+        ]))?
+        .execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "items")?,
+        Value::Text(
+            "CREATE TABLE \"items\" (id INTEGER PRIMARY KEY, a TEXT, g TEXT AS (a || 'x'), c TEXT, h AS (c), extra VARCHAR(8), e)".to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(
+            &*connection,
+            "SELECT typeof(a), g, typeof(e), quote(e), (SELECT group_concat(hidden) FROM pragma_table_xinfo('items')) FROM items ORDER BY id"
+        )?,
+        vec![
+            vec![
+                Value::Text("text".into()),
+                Value::Text("ax".into()),
+                Value::Text("blob".into()),
+                Value::Text("X'01'".into()),
+                Value::Text("0,0,2,0,2,0,0".into())
+            ],
+            vec![
+                Value::Text("null".into()),
+                Value::Null,
+                Value::Text("real".into()),
+                Value::Text("2.5".into()),
+                Value::Text("0,0,2,0,2,0,0".into())
+            ],
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_refuses_to_drop_a_generated_column_another_generated_column_uses()
+-> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER AS (a + 1), c INTEGER AS (b * 2) STORED, extra TEXT); \
+         INSERT INTO items (id, a) VALUES (1, 1)",
+    ))?;
+
+    assert_refused_and_unchanged(
+        &*connection,
+        &request(vec![
+            TableAlterOperation::DropColumn {
+                name: "b".to_string(),
+            },
+            alter_type("extra"),
+        ]),
+        "SQLite rebuild found known dependency: generated column main.items.c uses selected column b",
+    )
+}
+
+#[test]
+fn sqlite_rebuild_refuses_nullability_change_on_a_generated_column() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    create_items(&*connection)?;
+
+    assert_refused_and_unchanged(
+        &*connection,
+        &request(vec![TableAlterOperation::AlterColumn {
+            name: "TOTAL".to_string(),
+            new_type: None,
+            nullable: Some(false),
+            default: None,
+        }]),
+        "SQLite rebuild cannot alter generated column main.items.TOTAL",
+    )
+}
