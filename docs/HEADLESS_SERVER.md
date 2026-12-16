@@ -347,7 +347,10 @@ of the operator socket on the server (`/run/dbflux/operator.sock` by default) an
 the fingerprint the user confirmed. A record holds no key and no secret. Every field
 that reaches the `ssh` command line is validated when it is saved and again when it
 is read: a host or user that `ssh` could read as an option, and a socket path with
-anything but letters, digits, `/`, `.`, `-` and `_`, are refused.
+anything but letters, digits, `/`, `.`, `-` and `_`, are refused. An identity file
+must be an absolute path without `%`, `$`, quotes, a backslash, `#` or control
+characters, because OpenSSH expands or interprets them (`%d`, `${HOME}`) and the
+file it opens could differ from the one the record names; a space is fine.
 
 ### Enrolling the host key
 
@@ -379,7 +382,28 @@ fingerprint recorded for the machine. A missing keyring entry, an unavailable
 keyring, a digest that differs and a file that does not match the record all refuse
 the connection and show the machine as *pin mismatch*. An attacker who can rewrite
 both the file and the keyring entry is not stopped; this protects against a process
-that can write only the file. On Windows the mode and owner check does not apply.
+that can write only the file. The directories above the pin directory must not be
+writable by group or others (a sticky directory such as `/tmp` is accepted), and the
+pin directory's own path is held to the same character rules as an identity file,
+checked when the desktop is set up. On Windows the mode and owner check does not
+apply.
+
+`ssh` does not read the stored file. Once every check passes, the desktop writes
+exactly the bytes it verified to a new `0600` file in a new `0700` directory inside
+the pin directory and gives `ssh` that path, removing it when the attempt ends. A
+process that swaps the stored file between the check and the moment `ssh` opens it
+changes nothing `ssh` sees. Both paths reach `ssh` quoted
+(`-o 'UserKnownHostsFile="…"'`), which keeps a directory with a space, as on macOS,
+one file instead of the whitespace-separated list OpenSSH would split it into.
+
+Only `ssh-ed25519` is accepted. A server whose `sshd` offers no Ed25519 host key
+makes `ssh` fail with "no matching host key type found"; the machine then shows as
+*pin mismatch* with a message to enable an Ed25519 `HostKey` and enroll again,
+rather than retrying forever as unreachable.
+
+Unlinking removes the pin file, then the record, then the keyring copy. If the
+keyring refuses the last step the machine is still gone and the failure is logged;
+the leftover is a digest under the old machine's id that nothing reuses.
 
 A server key that changes is a hard stop: the link does not retry. To accept a new
 key, unlink the machine and enroll it again after comparing the new fingerprint.
@@ -406,9 +430,9 @@ HostName, Port and User from the machine record
 works and an `SSH_ASKPASS` or `LD_PRELOAD` does not. There are no jump hosts:
 OpenSSH applies command-line options to the destination only, never to a jump host,
 so a hop could not be held to the pin. The remote command is
-`dbflux-operator --socket <socket path>`. Give the operator's SSH key on the server
-`restrict,command="…"` so the server decides what runs, whatever the client sends.
-The server-side forwarder that command names is not part of this change.
+`dbflux-agent --socket <socket path>`. The server's `authorized_keys` forced command
+decides what runs, whatever the client sends, and for the operator's key it must be
+`dbflux-agent --socket /run/dbflux/operator.sock`.
 
 ### One connection, with backoff
 
@@ -418,8 +442,12 @@ with the session nonce the server issued and the next number of a sequence that
 starts at 1. A server that speaks another version is refused, not negotiated with;
 frames are capped at 16 MiB and a reply nobody asked for ends the connection. The
 connection never re-authenticates on idle: the desktop sends a cheap read
-(`list_pending_approvals`) every 5 minutes, well inside the daemon's 15-minute idle
-timeout, and drops a connection that does not answer it within 30 seconds.
+(`list_pending_approvals`) every 5 minutes, a third of the daemon's default 15-minute
+idle timeout, and drops a connection that does not answer it within 30 seconds. The
+interval must stay below the daemon's `idle_timeout_seconds`; a desktop configured for
+a daemon with a shorter timeout derives it from that value. A request that gets no
+reply within 5 minutes fails with a timeout while the connection stays open and its
+late reply is discarded.
 
 The state the UI subscribes to is one of:
 
