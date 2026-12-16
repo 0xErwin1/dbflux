@@ -331,6 +331,7 @@ pub(super) fn render_tree_item(
                 | SchemaNodeKind::InstanceInspectorsFolder
                 | SchemaNodeKind::InstanceFolder
                 | SchemaNodeKind::LocalGroup
+                | SchemaNodeKind::Machine
         ));
 
     let chevron_icon: Option<AppIcon> = if needs_chevron {

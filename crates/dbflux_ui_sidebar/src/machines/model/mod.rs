@@ -105,6 +105,14 @@ impl MachineAction {
     }
 }
 
+/// A profile the machine reported, as the tree lists it under the machine.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RemoteProfileRow {
+    /// The id the desktop gave the profile, which names its tree node.
+    pub(crate) local_id: uuid::Uuid,
+    pub(crate) name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MachineRow {
     pub(crate) id: String,
@@ -112,6 +120,9 @@ pub(crate) struct MachineRow {
     /// `user@host:port`.
     pub(crate) address: String,
     pub(crate) state: RowState,
+    /// What the machine listed when its link connected, in the machine's own
+    /// order. Shown only while the link is connected.
+    pub(crate) profiles: Vec<RemoteProfileRow>,
 }
 
 impl MachineRow {
@@ -129,6 +140,26 @@ impl MachineRow {
             name: record.display_name().to_string(),
             address: format!("{}@{}:{}", record.user(), record.host(), record.port()),
             state,
+            profiles: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_profiles(mut self, profiles: Vec<RemoteProfileRow>) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        matches!(self.state, RowState::Connected { .. })
+    }
+
+    /// The profiles the tree nests under the machine: only a connected link
+    /// can open a session, so only then are they offered.
+    pub(crate) fn visible_profiles(&self) -> &[RemoteProfileRow] {
+        if self.is_connected() {
+            &self.profiles
+        } else {
+            &[]
         }
     }
 

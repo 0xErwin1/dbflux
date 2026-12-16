@@ -7134,6 +7134,20 @@ connection_diagnostics:
     request_privileges: "请让管理员授予缺少的权限。"
     retry_later: "请稍后重试，或检查服务器负载。"
 machines:
+  editor:
+    runs_on: "在 %{machine} 上运行。"
+    runs_on_detail: "查询、架构和结果通过 SSH 从 %{machine} 传输。此计算机上不运行任何内容。"
+  result:
+    hard_cap_title: "机器截断了此结果"
+    hard_cap_body: "%{machine} 每个结果最多保留 %{rows} 行，已在此处停止。请缩小查询范围以查看其余内容。"
+    cursor_unavailable_title: "只有前几行可用"
+    cursor_unavailable_body: "%{machine} 无法保留此结果的其余部分用于分页（%{reason}）。请关闭其他结果或缩小查询范围。"
+  profiles:
+    load_failed: "无法列出 %{machine} 的连接"
+    unexpected_reply: "机器返回的内容不是连接列表"
+  confirm:
+    expired: "确认已过期。请重新执行该语句以获取新的确认。"
+    not_pending: "该确认已不再等待。请重新执行该语句。"
   group:
     local: "这台电脑"
   section:

@@ -6,17 +6,18 @@
 //! it from the link's own `watch` channel, so a row reads what the link
 //! reports and nothing probes the machine from here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dbflux_app::machine_links::MachinesHost;
+use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry};
+use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, ProfileSummary};
 use dbflux_machine_link::{LinkState, LinksError, MachineRecord};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::{Context, Entity, EventEmitter, Task};
 
-use super::model::{MachineAction, MachineRow, RowState};
+use super::model::{MachineAction, MachineRow, RemoteProfileRow, RowState};
 
 /// What the section asks the workspace to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +34,15 @@ pub enum MachinesPanelEvent {
 
 pub struct MachinesPanel {
     host: Result<Arc<MachinesHost>, String>,
+    app_state: Option<Entity<AppStateEntity>>,
     records: Vec<MachineRecord>,
+    /// What each machine listed when its link last connected.
+    listings: HashMap<String, Vec<RemoteProfileEntry>>,
+    /// Machines whose connected link has been asked for its profiles.
+    listed_for_link: HashSet<String>,
+    /// Bumped by every listing request, so a slow answer cannot replace a
+    /// newer one.
+    listing_generation: u64,
     watchers: HashMap<String, Task<()>>,
     /// When each unreachable machine's next attempt starts, by the attempt
     /// it was noted for.
@@ -53,16 +62,29 @@ impl MachinesPanel {
             .read(cx)
             .machines_host()
             .map_err(|error| error.to_string());
-        Self::with_host(host, cx)
+        Self::with_host_and_state(host, Some(app_state.clone()), cx)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_host(
         host: Result<Arc<MachinesHost>, String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_host_and_state(host, None, cx)
+    }
+
+    pub(crate) fn with_host_and_state(
+        host: Result<Arc<MachinesHost>, String>,
+        app_state: Option<Entity<AppStateEntity>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut panel = Self {
             host,
+            app_state,
             records: Vec::new(),
+            listings: HashMap::new(),
+            listed_for_link: HashSet::new(),
+            listing_generation: 0,
             watchers: HashMap::new(),
             retry_deadlines: HashMap::new(),
             ticker: None,
@@ -137,6 +159,15 @@ impl MachinesPanel {
     }
 
     fn apply(&mut self, machines: Vec<MachineRecord>, cx: &mut Context<Self>) {
+        let unlinked: Vec<String> = self
+            .listings
+            .keys()
+            .filter(|id| !machines.iter().any(|machine| machine.id() == id.as_str()))
+            .cloned()
+            .collect();
+        for machine_id in unlinked {
+            self.forget_listing(&machine_id, cx);
+        }
         self.watchers
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         self.retry_deadlines
@@ -186,6 +217,7 @@ impl MachinesPanel {
     /// attempt is seen, so the row can count down to it.
     fn note_link_state(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         let state = self.host().and_then(|host| host.link_state(machine_id));
+        self.note_listing(machine_id, state.as_ref(), cx);
         let Some(LinkState::Unreachable {
             attempt, retry_in, ..
         }) = state
@@ -202,6 +234,109 @@ impl MachinesPanel {
                 .insert(machine_id.to_string(), (attempt, Instant::now() + retry_in));
         }
         self.ensure_ticker(cx);
+    }
+
+    /// Asks a machine for its profiles each time its link connects, and
+    /// forgets that it did when the link leaves the connected state.
+    fn note_listing(
+        &mut self,
+        machine_id: &str,
+        state: Option<&LinkState>,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(state, Some(LinkState::Connected { .. })) {
+            self.listed_for_link.remove(machine_id);
+            return;
+        }
+        if self.listed_for_link.insert(machine_id.to_string()) {
+            self.load_profiles(machine_id.to_string(), cx);
+        }
+    }
+
+    fn load_profiles(&mut self, machine_id: String, cx: &mut Context<Self>) {
+        let (Some(host), Some(name)) = (
+            self.host(),
+            self.record(&machine_id)
+                .map(|record| record.display_name().to_string()),
+        ) else {
+            return;
+        };
+        self.listing_generation += 1;
+        let generation = self.listing_generation;
+        let request = host.request(&machine_id, OperatorOp::ListProfiles);
+
+        cx.spawn(async move |this, cx| {
+            let answer = cx.background_executor().spawn(request).await;
+            let summaries = match answer {
+                Ok(Ok(OperatorReply::Profiles { profiles })) => Ok(profiles),
+                Ok(Ok(OperatorReply::Error { code, message, .. })) => {
+                    Err(format!("{code}: {message}"))
+                }
+                Ok(Ok(_)) => Err(dbflux_i18n::t!("machines.profiles.unexpected_reply")),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            match summaries {
+                Ok(summaries) => {
+                    this.update(cx, |this, cx| {
+                        if this.listing_generation == generation {
+                            this.apply_listing(&machine_id, &name, summaries, cx);
+                        }
+                    })
+                    .ok();
+                }
+                Err(cause) => {
+                    this.update(cx, |this, _| {
+                        this.listed_for_link.remove(&machine_id);
+                    })
+                    .ok();
+                    report_error_async(
+                        UserFacingError::new(
+                            ErrorKind::Network,
+                            dbflux_i18n::t!("machines.profiles.load_failed", machine = name),
+                        )
+                        .with_cause(cause),
+                        cx,
+                    );
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_listing(
+        &mut self,
+        machine_id: &str,
+        machine_name: &str,
+        summaries: Vec<ProfileSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        let entries: Vec<_> = summaries
+            .iter()
+            .cloned()
+            .map(|summary| RemoteProfileEntry::new(machine_id, machine_name, summary))
+            .collect();
+        self.listings.insert(machine_id.to_string(), entries);
+        if let Some(app_state) = &self.app_state {
+            let (id, name) = (machine_id.to_string(), machine_name.to_string());
+            app_state.update(cx, |state, cx| {
+                state.replace_remote_profiles(&id, &name, summaries);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn forget_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        self.listings.remove(machine_id);
+        self.listed_for_link.remove(machine_id);
+        if let Some(app_state) = &self.app_state {
+            let id = machine_id.to_string();
+            app_state.update(cx, |state, cx| {
+                state.clear_remote_profiles(&id);
+                cx.notify();
+            });
+        }
     }
 
     /// Re-renders once a second while a machine counts down to a retry.
@@ -238,7 +373,20 @@ impl MachinesPanel {
             .iter()
             .map(|record| {
                 let link = host.as_ref().and_then(|host| host.link_state(record.id()));
-                let row = MachineRow::new(record, link);
+                let profiles = self
+                    .listings
+                    .get(record.id())
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .map(|entry| RemoteProfileRow {
+                                local_id: entry.local_id,
+                                name: entry.summary.name.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let row = MachineRow::new(record, link).with_profiles(profiles);
                 match (&row.state, self.retry_deadlines.get(record.id())) {
                     (RowState::Unreachable { attempt, .. }, Some((noted, deadline)))
                         if attempt == noted =>

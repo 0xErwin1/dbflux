@@ -135,6 +135,16 @@ fn every_text_the_panel_draws_exists_in_every_shipped_locale() {
         "machines.action.enroll",
         "machines.action.unlink",
         "machines.menu.unlink",
+        "machines.profiles.load_failed",
+        "machines.profiles.unexpected_reply",
+        "machines.confirm.expired",
+        "machines.confirm.not_pending",
+        "machines.editor.runs_on",
+        "machines.editor.runs_on_detail",
+        "machines.result.hard_cap_title",
+        "machines.result.hard_cap_body",
+        "machines.result.cursor_unavailable_title",
+        "machines.result.cursor_unavailable_body",
     ];
 
     for key in keys {
@@ -213,4 +223,65 @@ fn disconnect_stops_the_link_without_waiting_on_the_ui_thread(cx: &mut TestAppCo
     });
 
     wait_until(window, |_| host.link_state(&id) == Some(LinkState::Stopped));
+}
+
+fn summary(id: &str, name: &str) -> dbflux_ipc::daemon_socket::ProfileSummary {
+    dbflux_ipc::daemon_socket::ProfileSummary {
+        id: id.to_string(),
+        name: name.to_string(),
+        driver: "postgres".to_string(),
+        environment: Some("production".to_string()),
+        read_only: false,
+        secret_source: "store".to_string(),
+    }
+}
+
+#[gpui::test]
+fn a_listing_puts_the_machines_profiles_in_its_row_and_unlinking_forgets_them(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = cx.add_window_view(|_, _| gpui::Empty);
+    let panel = panel.update(window, |_, cx| {
+        cx.new(|cx| MachinesPanel::with_host(Err("no host in this test".to_string()), cx))
+    });
+    panel.update(window, |panel, cx| {
+        panel.records = vec![record("m1", "vps-agents")];
+        panel.apply_listing("m1", "vps-agents", vec![summary("p1", "shop-eu")], cx);
+    });
+
+    let rows = panel.update(window, |panel, _| panel.rows());
+    assert_eq!(rows[0].profiles.len(), 1);
+    assert_eq!(rows[0].profiles[0].name, "shop-eu");
+
+    panel.update(window, |panel, cx| panel.apply(Vec::new(), cx));
+    assert!(panel.update(window, |panel, _| panel.listings.is_empty()));
+}
+
+#[gpui::test]
+fn a_machine_whose_link_leaves_connected_is_asked_again_for_its_profiles_when_it_returns(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = cx.add_window_view(|_, _| gpui::Empty);
+    let panel = panel.update(window, |_, cx| {
+        cx.new(|cx| MachinesPanel::with_host(Err("no host in this test".to_string()), cx))
+    });
+    let connected = LinkState::Connected {
+        server_version: "1.0.0".to_string(),
+        capabilities: Vec::new(),
+    };
+
+    panel.update(window, |panel, cx| {
+        panel.listed_for_link.insert("m1".to_string());
+        panel.note_listing("m1", Some(&connected), cx);
+        assert!(
+            panel.listed_for_link.contains("m1"),
+            "still connected: not asked twice"
+        );
+
+        panel.note_listing("m1", Some(&LinkState::Stopped), cx);
+        assert!(
+            !panel.listed_for_link.contains("m1"),
+            "the link left: forgotten"
+        );
+    });
 }

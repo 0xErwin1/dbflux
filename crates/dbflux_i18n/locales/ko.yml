@@ -7135,6 +7135,20 @@ connection_diagnostics:
     request_privileges: "관리자에게 부족한 권한을 부여해 달라고 요청하세요."
     retry_later: "나중에 다시 시도하거나 서버 부하를 확인하세요."
 machines:
+  editor:
+    runs_on: "%{machine}에서 실행됩니다."
+    runs_on_detail: "쿼리, 스키마, 결과는 %{machine}에서 SSH를 통해 전달됩니다. 이 컴퓨터에서는 아무것도 실행되지 않습니다."
+  result:
+    hard_cap_title: "머신이 이 결과를 잘랐습니다"
+    hard_cap_body: "%{machine}은(는) 한 결과에서 최대 %{rows}개의 행만 보관하며 거기서 멈췄습니다. 나머지를 보려면 쿼리를 좁히세요."
+    cursor_unavailable_title: "처음 몇 개의 행만 사용할 수 있습니다"
+    cursor_unavailable_body: "%{machine}이(가) 페이징을 위해 이 결과의 나머지를 보관하지 못했습니다(%{reason}). 다른 결과를 닫거나 쿼리를 좁히세요."
+  profiles:
+    load_failed: "%{machine}의 연결 목록을 가져오지 못했습니다"
+    unexpected_reply: "머신이 연결 목록이 아닌 응답을 보냈습니다"
+  confirm:
+    expired: "확인이 만료되었습니다. 문을 다시 실행하여 새 확인을 받으세요."
+    not_pending: "해당 확인은 더 이상 대기 중이 아닙니다. 문을 다시 실행하세요."
   group:
     local: "이 컴퓨터"
   section:

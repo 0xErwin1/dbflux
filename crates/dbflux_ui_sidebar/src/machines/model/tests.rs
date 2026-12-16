@@ -348,3 +348,34 @@ fn unlink_is_the_trash_and_the_other_actions_keep_their_own_glyphs() {
     assert_eq!(MachineAction::Details.icon(), AppIcon::Info);
     assert_eq!(MachineAction::CheckAgain.icon(), AppIcon::RefreshCcw);
 }
+
+#[test]
+fn the_profiles_of_a_machine_are_offered_only_while_its_link_is_connected() {
+    let listed = vec![super::RemoteProfileRow {
+        local_id: uuid::Uuid::new_v4(),
+        name: "shop-eu".to_string(),
+    }];
+    let connected = LinkState::Connected {
+        server_version: "1.0.0".to_string(),
+        capabilities: Vec::new(),
+    };
+
+    assert_eq!(
+        row(Some(connected))
+            .with_profiles(listed.clone())
+            .visible_profiles(),
+        listed
+    );
+    assert!(
+        row(Some(LinkState::Stopped))
+            .with_profiles(listed.clone())
+            .visible_profiles()
+            .is_empty()
+    );
+    assert!(
+        row(None)
+            .with_profiles(listed)
+            .visible_profiles()
+            .is_empty()
+    );
+}

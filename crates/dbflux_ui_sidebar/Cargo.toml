@@ -21,6 +21,7 @@ dbflux_app.workspace = true
 dbflux_storage.workspace = true
 dbflux_ssh.workspace = true
 dbflux_machine_link = { path = "../dbflux_machine_link" }
+dbflux_ipc.workspace = true
 uuid.workspace = true
 log.workspace = true
 rfd.workspace = true

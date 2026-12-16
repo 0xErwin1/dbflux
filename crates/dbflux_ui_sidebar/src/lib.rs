@@ -2205,7 +2205,12 @@ impl Sidebar {
                 _ => false,
             };
 
-            if is_key_value_db || is_object_storage_root {
+            // A machine row opens and closes its profiles and also runs the
+            // action its state asks for, as Enter does, so a double click on a
+            // disconnected machine still connects it.
+            let is_machine = node_kind == SchemaNodeKind::Machine;
+
+            if is_key_value_db || is_object_storage_root || is_machine {
                 self.toggle_item_expansion(item_id, cx);
                 self.execute_item(item_id, cx);
             } else if node_kind.is_expandable_folder() {
