@@ -11,13 +11,14 @@ use super::{
     P_DEPENDENT_ITEM, P_DEPENDENTS_FOLDER, P_EMPTY_DATABASES_FOLDER, P_ENUM_VALUE, P_FK,
     P_FK_FOLDER, P_INDEX, P_INDEXES_FOLDER, P_INST_FOLDER, P_INST_INSPECTOR_LEAF,
     P_INST_INSPECTORS_FOLDER, P_INST_METRIC_LEAF, P_INST_METRICS_FOLDER, P_INST_OVERVIEW_LEAF,
-    P_LOADING, P_METRIC_LEAF, P_METRIC_NS_FOLDER, P_METRICS_FOLDER, P_PLACEHOLDER, P_PROFILE,
-    P_REMOTE_DASHBOARD_ITEM, P_REMOTE_DASHBOARDS_FOLDER, P_ROOT_SECTION, P_ROOT_SECTION_ITEM,
-    P_ROOT_SECTION_MORE, P_ROUTINE, P_ROUTINES_FOLDER, P_ROUTINES_LOADING, P_SAVED_CHART_ITEM,
-    P_SAVED_CHARTS_FOLDER, P_SCHEMA, P_SCHEMA_FK, P_SCHEMA_FK_FOLDER, P_SCHEMA_FK_LOADING,
-    P_SCHEMA_IDX_FOLDER, P_SCHEMA_IDX_LOADING, P_SCHEMA_INDEX, P_SCRIPT_FILE, P_SCRIPTS_FOLDER,
-    P_SCRIPTS_ROOT, P_SECRET_PATH, P_SECRET_STORE, P_STORAGE_HINT_ITEM, P_STORAGE_HINTS_FOLDER,
-    P_TABLE, P_TABLES_FOLDER, P_TYPES_FOLDER, P_TYPES_LOADING, P_VIEW, P_VIEWS_FOLDER,
+    P_LOADING, P_LOCAL_GROUP, P_MACHINE, P_METRIC_LEAF, P_METRIC_NS_FOLDER, P_METRICS_FOLDER,
+    P_PLACEHOLDER, P_PROFILE, P_REMOTE_DASHBOARD_ITEM, P_REMOTE_DASHBOARDS_FOLDER, P_ROOT_SECTION,
+    P_ROOT_SECTION_ITEM, P_ROOT_SECTION_MORE, P_ROUTINE, P_ROUTINES_FOLDER, P_ROUTINES_LOADING,
+    P_SAVED_CHART_ITEM, P_SAVED_CHARTS_FOLDER, P_SCHEMA, P_SCHEMA_FK, P_SCHEMA_FK_FOLDER,
+    P_SCHEMA_FK_LOADING, P_SCHEMA_IDX_FOLDER, P_SCHEMA_IDX_LOADING, P_SCHEMA_INDEX, P_SCRIPT_FILE,
+    P_SCRIPTS_FOLDER, P_SCRIPTS_ROOT, P_SECRET_PATH, P_SECRET_STORE, P_STORAGE_HINT_ITEM,
+    P_STORAGE_HINTS_FOLDER, P_TABLE, P_TABLES_FOLDER, P_TYPES_FOLDER, P_TYPES_LOADING, P_VIEW,
+    P_VIEWS_FOLDER,
 };
 
 impl FromStr for SchemaNodeId {
@@ -44,8 +45,22 @@ impl FromStr for SchemaNodeId {
             return Ok(Self::ScriptsFolder { path: Some(path) });
         }
 
+        if prefix == P_LOCAL_GROUP && parts.len() == 1 {
+            return Ok(Self::LocalGroup);
+        }
+
         if parts.len() < 2 {
             return Err(err());
+        }
+
+        if prefix == P_MACHINE {
+            let machine_id = parts.get(1).copied().filter(|id| is_machine_id(id));
+            return match (machine_id, parts.len()) {
+                (Some(machine_id), 2) => Ok(Self::Machine {
+                    machine_id: machine_id.to_string(),
+                }),
+                _ => Err(err()),
+            };
         }
 
         match prefix {
@@ -123,6 +138,15 @@ impl FromStr for SchemaNodeId {
             _ => Err(err()),
         }
     }
+}
+
+/// A machine record's id: the characters the record itself accepts.
+fn is_machine_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn parse_connection_scope(

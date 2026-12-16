@@ -20,5 +20,6 @@
 - [Parquet 文件](PARQUET_FILES.md) — 以只读分页表格形式读取 Parquet 文件并查看其列。
 - [电子表格文件](SPREADSHEET_FILES.md) — 按工作表打开 xlsx、xlsm、xls 和 ods 工作簿，编辑 xlsx、xlsm 和 ods 文件的单元格并原地保存；xls 文件为只读，可另存为新的 xlsx 文件。
 - [图表](CHARTS.md)与[仪表盘](DASHBOARDS.md) — 为结果绘制图表并构建仪表盘。
+- [已链接的机器](../HEADLESS_SERVER.md#linking-a-machine-from-the-desktop) — 侧边栏中的无界面服务器：链接、比对主机密钥指纹、各状态的含义以及取消链接（英文页面）。
 - [键盘快捷键](KEYBOARD.md) — 全部默认键位，包括 Vim 模式。
 - [设置](SETTINGS.md) — 每个设置项与连接 Hooks。

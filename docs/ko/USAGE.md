@@ -23,5 +23,7 @@
 - [CSV 및 TSV 파일](CSV_FILES.md) — 구분자 파일을 테이블이나 텍스트로 열고,
   편집하고, 저장하기.
 - [차트](CHARTS.md)와 [대시보드](DASHBOARDS.md) — 결과 차트와 대시보드 만들기.
+- [연결된 머신](../HEADLESS_SERVER.md#linking-a-machine-from-the-desktop) — 사이드바의
+  헤드리스 서버: 연결, 호스트 키 지문 비교, 각 상태의 의미, 링크 해제 (영어 문서).
 - [키보드 참조](KEYBOARD.md) — Vim 모드를 포함한 모든 기본 키 바인딩.
 - [설정](SETTINGS.md) — 모든 설정 섹션과 연결 훅.

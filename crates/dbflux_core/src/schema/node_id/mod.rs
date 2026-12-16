@@ -412,6 +412,18 @@ pub enum SchemaNodeId {
         store_id: String,
         path: String,
     },
+
+    /// A linked machine at the top of the connections tree. App-level, not a
+    /// driver object: it belongs to no connection profile, which is why it
+    /// does not follow the rule that root-section object kinds get no kind of
+    /// their own.
+    Machine {
+        /// The machine record's id: letters, digits and dashes only.
+        machine_id: String,
+    },
+    /// The "This computer" group that holds the local connections while any
+    /// machine is linked.
+    LocalGroup,
 }
 
 /// Simple kind enum for cheap matching without data.
@@ -487,6 +499,8 @@ pub enum SchemaNodeKind {
     RootSectionLoadMore,
     SecretStore,
     SecretPath,
+    Machine,
+    LocalGroup,
 }
 
 impl SchemaNodeId {
@@ -564,6 +578,8 @@ impl SchemaNodeId {
             Self::RootSectionLoadMore { .. } => SchemaNodeKind::RootSectionLoadMore,
             Self::SecretStore { .. } => SchemaNodeKind::SecretStore,
             Self::SecretPath { .. } => SchemaNodeKind::SecretPath,
+            Self::Machine { .. } => SchemaNodeKind::Machine,
+            Self::LocalGroup => SchemaNodeKind::LocalGroup,
         }
     }
 
@@ -572,7 +588,9 @@ impl SchemaNodeId {
             Self::ConnectionFolder { .. }
             | Self::ScriptsFolder { .. }
             | Self::ScriptFile { .. }
-            | Self::ScriptsRoot { .. } => None,
+            | Self::ScriptsRoot { .. }
+            | Self::Machine { .. }
+            | Self::LocalGroup => None,
             Self::Profile { profile_id, .. }
             | Self::DatabasesFolder { profile_id, .. }
             | Self::Database { profile_id, .. }
@@ -647,6 +665,8 @@ impl SchemaNodeId {
 // Keep them short to minimize string allocation overhead.
 const P_CONN_FOLDER: &str = "CF";
 const P_PROFILE: &str = "P";
+const P_MACHINE: &str = "MC";
+const P_LOCAL_GROUP: &str = "LG";
 const P_DATABASES_FOLDER: &str = "DBSF";
 const P_DATABASE: &str = "DB";
 const P_EMPTY_DATABASES_FOLDER: &str = "EDBF";
@@ -1483,5 +1503,44 @@ mod tests {
 
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn app_level_nodes_roundtrip_and_belong_to_no_connection() {
+        let machine = SchemaNodeId::Machine {
+            machine_id: "0b8f4c0e-6d1e-4c53-9a43-5f6f2f0a7a10".into(),
+        };
+        let group = SchemaNodeId::LocalGroup;
+
+        roundtrip(machine.clone());
+        roundtrip(group.clone());
+
+        assert_eq!(
+            machine.to_string(),
+            "MC|0b8f4c0e-6d1e-4c53-9a43-5f6f2f0a7a10"
+        );
+        assert_eq!(group.to_string(), "LG");
+        assert_eq!(machine.kind(), SchemaNodeKind::Machine);
+        assert_eq!(group.kind(), SchemaNodeKind::LocalGroup);
+        assert_eq!(machine.profile_id(), None);
+        assert_eq!(group.profile_id(), None);
+    }
+
+    #[test]
+    fn a_machine_id_with_anything_but_letters_digits_and_dashes_is_refused() {
+        for bad in ["MC", "MC|", "MC|a|b", "MC|a b", "MC|a/b", "LG|x"] {
+            assert!(bad.parse::<SchemaNodeId>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn machine_and_group_rows_are_clickable_and_only_the_group_expands() {
+        assert!(SchemaNodeKind::Machine.needs_click_handler());
+        assert!(!SchemaNodeKind::Machine.is_expandable_folder());
+        assert!(SchemaNodeKind::Machine.shows_pointer_cursor());
+
+        assert!(SchemaNodeKind::LocalGroup.needs_click_handler());
+        assert!(SchemaNodeKind::LocalGroup.is_expandable_folder());
+        assert!(!SchemaNodeKind::LocalGroup.shows_pointer_cursor());
     }
 }

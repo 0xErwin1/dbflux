@@ -21,6 +21,15 @@ pub(super) struct ColumnFacts {
     pub unique: bool,
     pub foreign_key: Option<ForeignKeyFacts>,
     pub checks: Vec<String>,
+    pub generated: Option<GeneratedFacts>,
+}
+
+/// A generated column's clause, copied verbatim. `stored` distinguishes
+/// `STORED` (table_xinfo hidden 3) from `VIRTUAL` (hidden 2, the default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GeneratedFacts {
+    pub text: String,
+    pub stored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +111,7 @@ struct Column {
     removal_span: Range<usize>,
     facts: ColumnFacts,
     check_identifiers: Vec<String>,
+    generated_identifiers: Vec<String>,
     key_declarations: Vec<KeyDeclaration>,
 }
 
@@ -120,7 +130,6 @@ pub(super) struct ColumnChange {
 }
 
 const REFUSE_DEFAULT_SHAPE: &str = "DEFAULT must be a literal or a parenthesized expression";
-const REFUSE_GENERATED: &str = "SQLite tables with generated columns cannot be rebuilt yet";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
@@ -564,6 +573,51 @@ impl CreateTable {
         self.columns.iter().map(|column| &column.facts)
     }
 
+    /// Columns whose values are stored by the row and can be copied with
+    /// `INSERT ... SELECT`; SQLite recomputes generated columns itself.
+    pub(super) fn copied_column_names(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter(|column| column.facts.generated.is_none())
+            .map(|column| column.name.as_str())
+    }
+
+    /// STORED generated columns, whose values live in the row and so must be
+    /// proven unchanged by the rebuild even though the copy cannot write them.
+    pub(super) fn stored_generated_column_names(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter(|column| {
+                column
+                    .facts
+                    .generated
+                    .as_ref()
+                    .is_some_and(|generated| generated.stored)
+            })
+            .map(|column| column.name.as_str())
+    }
+
+    pub(super) fn retained_generated_using(
+        &self,
+        column: &str,
+        dropped: &[String],
+    ) -> Option<String> {
+        self.columns
+            .iter()
+            .filter(|owner| {
+                !dropped
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&owner.name))
+            })
+            .find(|owner| {
+                owner
+                    .generated_identifiers
+                    .iter()
+                    .any(|identifier| identifier.eq_ignore_ascii_case(column))
+            })
+            .map(|owner| owner.name.clone())
+    }
+
     pub(super) fn constraints(&self) -> &[TableConstraint] {
         &self.constraints
     }
@@ -654,6 +708,8 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
     let mut foreign_key = None;
     let mut checks = Vec::new();
     let mut check_identifiers = Vec::new();
+    let mut generated = None;
+    let mut generated_identifiers = Vec::new();
 
     if !cursor.is_finished() && !is_clause_start(source, cursor.peek()) {
         let start = cursor
@@ -720,10 +776,23 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
         } else if cursor.peek_keyword("CHECK") {
             let expression = parse_check_expression(&mut cursor)?;
             let clause = source[named_start..cursor.previous_end()?].to_string();
-            check_identifiers.extend(expression_identifiers(source, tokens, expression, &clause)?);
+            check_identifiers.extend(expression_identifiers(
+                source,
+                tokens,
+                expression,
+                "CHECK constraint",
+                &clause,
+            )?);
             checks.push(clause);
         } else if cursor.peek_keyword("GENERATED") || cursor.peek_keyword("AS") {
-            return Err(REFUSE_GENERATED.to_string());
+            if generated.is_some() {
+                return Err("column contains repeated generated column clauses".to_string());
+            }
+            let (expression, stored) = parse_generated_clause(&mut cursor)?;
+            let text = source[named_start..cursor.previous_end()?].to_string();
+            generated_identifiers =
+                expression_identifiers(source, tokens, expression, "generated column", &text)?;
+            generated = Some(GeneratedFacts { text, stored });
         } else if cursor.peek_keyword("COLLATE") {
             cursor.keyword("COLLATE")?;
             collation = parse_builtin_collation(&mut cursor, "rebuild supports only")?;
@@ -799,6 +868,7 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
             foreign_key
         }),
         checks,
+        generated,
     };
     Ok(Column {
         name,
@@ -816,8 +886,28 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
         removal_span: definition_span,
         facts,
         check_identifiers,
+        generated_identifiers,
         key_declarations,
     })
+}
+
+fn parse_generated_clause(cursor: &mut Cursor<'_>) -> Result<(Range<usize>, bool), String> {
+    if cursor.peek_keyword("GENERATED") {
+        cursor.keyword("GENERATED")?;
+        cursor.keyword("ALWAYS")?;
+    }
+    cursor.keyword("AS")?;
+    let expression = parse_parenthesized_expression(cursor, "GENERATED")?;
+    let stored = if cursor.peek_keyword("STORED") {
+        cursor.next();
+        true
+    } else {
+        if cursor.peek_keyword("VIRTUAL") {
+            cursor.next();
+        }
+        false
+    };
+    Ok((expression, stored))
 }
 
 fn parse_type(cursor: &mut Cursor<'_>) -> Result<(), String> {
@@ -890,6 +980,7 @@ fn expression_identifiers(
     source: &str,
     tokens: &[Token],
     range: Range<usize>,
+    kind: &str,
     clause: &str,
 ) -> Result<Vec<String>, String> {
     let mut identifiers = Vec::new();
@@ -937,7 +1028,7 @@ fn expression_identifiers(
         }
         if next.is_some_and(|next| next.symbol('.')) {
             return Err(format!(
-                "cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"
+                "cannot carry a {kind} that qualifies a column with a table name: {clause}"
             ));
         }
         identifiers.push(unquote_identifier(token.text(source))?);
@@ -1452,7 +1543,13 @@ fn parse_table_constraint(source: &str, tokens: &[Token]) -> Result<TableConstra
             .start;
         let text = source[start..cursor.previous_end()?].to_string();
         TableConstraint::Check(CheckConstraint {
-            identifiers: expression_identifiers(source, tokens, expression, &text)?,
+            identifiers: expression_identifiers(
+                source,
+                tokens,
+                expression,
+                "CHECK constraint",
+                &text,
+            )?,
             text,
         })
     };
@@ -1773,7 +1870,10 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ColumnChange, DefaultChange, KeyKind, parse_create_index, parse_create_table};
+    use super::{
+        ColumnChange, DefaultChange, GeneratedFacts, KeyKind, parse_create_index,
+        parse_create_table,
+    };
 
     #[test]
     fn parses_ordinary_create_table_with_quoted_identifier() {
@@ -1995,8 +2095,14 @@ mod tests {
         let identifiers = |expression: &str| {
             let source = format!("CHECK ({expression})");
             let tokens = super::tokenize(&source).expect("tokenize");
-            super::expression_identifiers(&source, &tokens, 2..tokens.len() - 1, &source)
-                .expect("identifiers")
+            super::expression_identifiers(
+                &source,
+                &tokens,
+                2..tokens.len() - 1,
+                "CHECK constraint",
+                &source,
+            )
+            .expect("identifiers")
         };
         assert_eq!(identifiers("a <> X'00'"), ["a"]);
         assert_eq!(identifiers("a < 0x1F"), ["a"]);
@@ -2334,7 +2440,6 @@ mod tests {
             "CREATE TABLE sample (value TEXT DEFAULT +NULL)",
             "CREATE TABLE sample (value TEXT DEFAULT 1e)",
             "CREATE TABLE sample (value TEXT DEFAULT \"string\")",
-            "CREATE TABLE sample (value TEXT GENERATED ALWAYS AS (1))",
             "CREATE TABLE sample (value TEXT) STRICT",
             "CREATE TABLE sample (value TEXT) WITHOUT ROWID",
             "CREATE TABLE sample AS SELECT 1",
@@ -2599,17 +2704,97 @@ mod tests {
     }
 
     #[test]
-    fn refuses_generated_columns_with_a_clear_reason() {
-        for source in [
-            "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)",
-            "CREATE TABLE t (a INTEGER, b INTEGER AS (a + 1))",
-            "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a >= 1))",
+    fn parses_generated_columns_as_verbatim_expressions() {
+        let source = "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, \
+                      c AS (a >= 1), d TEXT CONSTRAINT shown GENERATED ALWAYS AS (upper(\"a\")) VIRTUAL NOT NULL)";
+        let parsed = parse_create_table(source).expect("generated columns should parse");
+        let generated = parsed
+            .column_facts()
+            .map(|facts| facts.generated.clone())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            generated,
+            vec![
+                None,
+                Some(GeneratedFacts {
+                    text: "GENERATED ALWAYS AS (a * 2) STORED".to_string(),
+                    stored: true,
+                }),
+                Some(GeneratedFacts {
+                    text: "AS (a >= 1)".to_string(),
+                    stored: false,
+                }),
+                Some(GeneratedFacts {
+                    text: "CONSTRAINT shown GENERATED ALWAYS AS (upper(\"a\")) VIRTUAL".to_string(),
+                    stored: false,
+                }),
+            ]
+        );
+        assert_eq!(parsed.copied_column_names().collect::<Vec<_>>(), vec!["a"]);
+    }
+
+    #[test]
+    fn finds_retained_generated_columns_that_use_a_column() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (a INTEGER, b INTEGER AS (a + 1), c INTEGER AS (\"B\" * 2), d TEXT)",
+        )
+        .expect("source should parse");
+
+        assert_eq!(
+            parsed.retained_generated_using("a", &[]),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            parsed.retained_generated_using("b", &[]),
+            Some("c".to_string())
+        );
+        assert_eq!(
+            parsed.retained_generated_using("a", &["b".to_string()]),
+            None
+        );
+        assert_eq!(parsed.retained_generated_using("d", &[]), None);
+    }
+
+    #[test]
+    fn dropping_a_column_keeps_generated_text_verbatim() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, legacy TEXT)",
+        )
+        .expect("source should parse");
+
+        let rewritten = parsed
+            .rewrite_rebuild(&[], &["legacy".to_string()], "t_new")
+            .expect("drop should rewrite");
+
+        assert_eq!(
+            rewritten,
+            "CREATE TABLE main.\"t_new\" (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)"
+        );
+    }
+
+    #[test]
+    fn refuses_generated_column_shapes_outside_the_grammar() {
+        for (source, expected) in [
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER GENERATED AS (a))",
+                "expected keyword ALWAYS",
+            ),
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER AS ())",
+                "GENERATED expression must not be empty",
+            ),
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER AS (a) AS (a))",
+                "column contains repeated generated column clauses",
+            ),
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER AS (t.a))",
+                "cannot carry a generated column that qualifies a column with a table name: AS (t.a)",
+            ),
         ] {
-            let error = parse_create_table(source).expect_err("generated column must be refused");
-            assert_eq!(
-                error, "SQLite tables with generated columns cannot be rebuilt yet",
-                "{source}"
-            );
+            let error = parse_create_table(source).expect_err("shape must be refused");
+            assert!(error.contains(expected), "{source}: {error}");
         }
     }
 

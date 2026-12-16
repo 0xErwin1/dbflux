@@ -36,5 +36,8 @@ launch to your first query; otherwise pick the page for what you are doing.
   saving them in place, and saving a read-only xls file as a new xlsx file.
 - [Charts](CHARTS.md) and [Dashboards](DASHBOARDS.md) — charting results and
   building dashboards.
+- [Linked Machines](HEADLESS_SERVER.md#linking-a-machine-from-the-desktop) — headless
+  servers in the sidebar: linking one, comparing its host key fingerprint,
+  what each state means, and unlinking.
 - [Keyboard Reference](KEYBOARD.md) — every default binding, including Vim mode.
 - [Settings](SETTINGS.md) — every Settings section and connection hooks.

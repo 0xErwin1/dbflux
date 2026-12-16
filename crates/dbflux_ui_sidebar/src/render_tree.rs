@@ -1,5 +1,7 @@
 use super::*;
 use crate::connection_failure::{ConnectionFailure, parse_failure_row_id};
+use crate::machines::model::{MachineAction, MachineRow, RowTone};
+use crate::machines::tree::parse_detail_row_id;
 use dbflux_components::controls::Button;
 use dbflux_components::icons::{AppIcon, DriverIconTone};
 use dbflux_components::primitives::{EnvTag, Icon, Status, StatusIndicator, Text};
@@ -148,6 +150,8 @@ pub(super) struct TreeRenderParams {
     pub gutter_metadata: HashMap<String, GutterInfo>,
     /// Key count of each key-value database row, by tree item id.
     pub key_counts: HashMap<String, u64>,
+    /// What each linked machine's row and block show, by machine id.
+    pub machine_rows: HashMap<String, MachineRow>,
     /// Item ID of the currently hovered tree row. Used to show the ⋯ button
     /// only while a row is hovered.
     pub hovered_item_id: Option<SharedString>,
@@ -252,6 +256,10 @@ pub(super) fn render_tree_item(
         return render_failure_slice(params, ix, profile_id, slice, entry.depth, cx);
     }
 
+    if let Some((machine_id, slice)) = parse_detail_row_id(&item_id) {
+        return render_machine_block_slice(params, ix, &machine_id, slice, entry.depth, cx);
+    }
+
     let node_kind = parse_node_kind(&item_id);
     let parsed_id = parse_node_id(&item_id);
 
@@ -322,6 +330,7 @@ pub(super) fn render_tree_item(
                 | SchemaNodeKind::InstanceMetricsFolder
                 | SchemaNodeKind::InstanceInspectorsFolder
                 | SchemaNodeKind::InstanceFolder
+                | SchemaNodeKind::LocalGroup
         ));
 
     let chevron_icon: Option<AppIcon> = if needs_chevron {
@@ -359,6 +368,11 @@ pub(super) fn render_tree_item(
         .and_then(|id| params.profile_environments.get(&id))
         .map(EnvTag::for_definition);
 
+    let machine_row = match &parsed_id {
+        Some(SchemaNodeId::Machine { machine_id }) => params.machine_rows.get(machine_id),
+        _ => None,
+    };
+
     // Icons read muted, the driver logo keeps its tone, and the selected row
     // takes the tint (DSApp "Tree").
     let icon_color = if connect_failure.is_some() {
@@ -373,10 +387,17 @@ pub(super) fn render_tree_item(
 
     let label_color = if connect_failure.is_some() {
         theme.danger
+    } else if machine_row.is_some_and(|row| row.is_dimmed()) {
+        theme.muted_foreground
+    } else if machine_row.is_some() {
+        theme.foreground
     } else if selected
         || matches!(
             node_kind,
-            SchemaNodeKind::Profile | SchemaNodeKind::ConnectionFolder
+            SchemaNodeKind::Profile
+                | SchemaNodeKind::ConnectionFolder
+                | SchemaNodeKind::Machine
+                | SchemaNodeKind::LocalGroup
         )
     {
         ChromeColors::strong(theme)
@@ -412,6 +433,15 @@ pub(super) fn render_tree_item(
                 params.connection_latencies.get(&id).copied(),
             )
         });
+
+    let machine_badge = machine_row.map(|row| MachineBadge {
+        status: machine_status(row.tone()),
+        text: SharedString::from(row.badge_text()),
+        glyph: row
+            .state
+            .icon()
+            .map(|icon| (icon, machine_tone_color(row.tone(), theme))),
+    });
 
     let is_being_renamed = is_row_renamed(params, &parsed_id);
 
@@ -691,6 +721,32 @@ pub(super) fn render_tree_item(
                             .ml(TreeMetrics::GAP)
                             .text_size(TreeMetrics::META_FONT)
                             .child(indicator),
+                    )
+                })
+                .when_some(machine_badge, |el, badge| {
+                    let MachineBadge {
+                        status,
+                        text,
+                        glyph,
+                    } = badge;
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("machine-state-{item_id}")))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(ShellMetrics::ROW_STATUS_GAP)
+                            .ml(TreeMetrics::GAP)
+                            .text_size(TreeMetrics::META_FONT)
+                            .map(|badge| match glyph {
+                                // A word with its own glyph (06); only a connected
+                                // machine draws the status diamond.
+                                Some((icon, color)) => badge
+                                    .text_color(color)
+                                    .child(Icon::new(icon).size(TreeMetrics::CHEVRON).color(color))
+                                    .child(text),
+                                None => badge.child(StatusIndicator::new(status).label(text)),
+                            }),
                     )
                 })
                 .when_some(connecting_tooltip, |el, tooltip| {
@@ -1444,6 +1500,151 @@ fn render_failure_slice(
     )
 }
 
+fn machine_status(tone: RowTone) -> Status {
+    match tone {
+        RowTone::Connected => Status::Connected,
+        RowTone::Busy => Status::Busy,
+        RowTone::Warning => Status::Warning,
+        RowTone::Danger => Status::Error,
+        RowTone::Idle => Status::Idle,
+    }
+}
+
+/// What follows a machine's name: its state's word, with its own glyph and
+/// tone (06) unless the machine is connected, which draws the status diamond.
+struct MachineBadge {
+    status: Status,
+    text: SharedString,
+    glyph: Option<(AppIcon, Hsla)>,
+}
+
+/// The color a machine's state reads in (06): red, amber, green, or the
+/// muted text color of the states that need nothing.
+fn machine_tone_color(tone: RowTone, theme: &gpui_component::Theme) -> Hsla {
+    match tone {
+        RowTone::Danger => theme.danger,
+        RowTone::Warning => theme.warning,
+        RowTone::Connected => theme.success,
+        RowTone::Busy | RowTone::Idle => theme.muted_foreground,
+    }
+}
+
+fn machine_block_element_id(machine_id: &str, slice: usize) -> String {
+    format!("machine-block-{machine_id}-{slice}")
+}
+
+/// One row-tall slice of the block under a machine: the link's own message
+/// and the buttons its state offers. The buttons run the same actions as the
+/// machine's menu, which is their keyboard path.
+fn render_machine_block_slice(
+    params: &TreeRenderParams,
+    ix: usize,
+    machine_id: &str,
+    slice: usize,
+    depth: usize,
+    cx: &App,
+) -> ListItem {
+    let theme = cx.theme();
+    let row_height = dbflux_components::fonts::ui_px(cx, TreeMetrics::ROW_HEIGHT);
+    let block_left = TreeMetrics::PADDING_X
+        + dbflux_components::fonts::ui_px(cx, TreeMetrics::INDENT) * depth as f32
+        + Spacing::SM;
+    let Some(row) = params.machine_rows.get(machine_id) else {
+        return ListItem::new(ix).h(row_height);
+    };
+
+    // Red and amber blocks wash in their tone; the quiet states wash in the
+    // text color and take the line color for their edge (06).
+    let (accent, wash) = match row.tone() {
+        RowTone::Danger | RowTone::Warning | RowTone::Connected => {
+            let accent = machine_tone_color(row.tone(), theme);
+            (accent, accent.opacity(ShellMetrics::FAILURE_ALPHA))
+        }
+        RowTone::Busy | RowTone::Idle => (theme.border, theme.foreground.opacity(0.04)),
+    };
+    let muted = theme.muted_foreground;
+
+    let lines: Vec<String> = row
+        .detail_text()
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+
+    let buttons = row
+        .inline_actions()
+        .into_iter()
+        .map(|action: MachineAction| {
+            let sidebar = params.sidebar_entity.clone();
+            let target = machine_id.to_string();
+            let button = Button::new(
+                SharedString::from(format!("machine-{}-{}-{}", action.id(), machine_id, slice)),
+                dbflux_i18n::t!(action.label_key(false)),
+            )
+            .icon(action.icon())
+            .inline()
+            .tab_stop(false);
+            // The first action is the one the state asks for (06): Enroll is
+            // the primary; the rest are quiet.
+            let button = match action {
+                MachineAction::Enroll => button.primary(),
+                MachineAction::Unlink => button.ghost(),
+                _ => button,
+            };
+            button.on_click(move |_, _, cx| {
+                sidebar.update(cx, |sidebar, cx| {
+                    sidebar.run_machine_action(&target, action, cx);
+                });
+            })
+        });
+
+    let block = div()
+        .absolute()
+        .top(ShellMetrics::FAILURE_MARGIN_TOP - row_height * slice as f32)
+        .left(block_left)
+        .right(ShellMetrics::FAILURE_MARGIN_RIGHT)
+        .flex()
+        .flex_col()
+        .py(ShellMetrics::FAILURE_PADDING_Y)
+        .px(ShellMetrics::FAILURE_PADDING_X)
+        .bg(wash)
+        .border_l(ShellMetrics::FAILURE_EDGE)
+        .border_color(accent)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .font_family(dbflux_components::fonts::editor_family(cx))
+                .text_size(ShellMetrics::FAILURE_FONT)
+                .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
+                .text_color(muted)
+                .children(lines.into_iter().map(|line| div().child(line))),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(ShellMetrics::FAILURE_ACTION_GAP)
+                .pt(ShellMetrics::FAILURE_ACTIONS_GAP_TOP)
+                .children(buttons),
+        );
+
+    let machine_id = machine_id.to_string();
+    ListItem::new(ix).h(row_height).p_0().child(
+        div()
+            .id(SharedString::from(machine_block_element_id(
+                &machine_id,
+                slice,
+            )))
+            .debug_selector({
+                let machine_id = machine_id.clone();
+                move || machine_block_element_id(&machine_id, slice)
+            })
+            .relative()
+            .w_full()
+            .h(row_height)
+            .overflow_hidden()
+            .child(block),
+    )
+}
+
 fn failure_slice_element_id(profile_id: Uuid, slice: usize) -> String {
     format!("connect-failure-{profile_id}-{slice}")
 }
@@ -1462,6 +1663,8 @@ pub(crate) fn icon_for_node_kind(
 ) -> Option<AppIcon> {
     match node_kind {
         SchemaNodeKind::ConnectionFolder => Some(AppIcon::Folder),
+        SchemaNodeKind::Machine => Some(AppIcon::Server),
+        SchemaNodeKind::LocalGroup => Some(AppIcon::Laptop),
         SchemaNodeKind::Profile => None, // icon comes from the driver's Icon, handled separately
         SchemaNodeKind::DatabasesFolder => Some(AppIcon::Database),
         SchemaNodeKind::Database => Some(AppIcon::Database),
@@ -1544,6 +1747,8 @@ fn resolve_node_icon(
 ) -> (Option<AppIcon>, &'static str, Hsla) {
     match node_kind {
         SchemaNodeKind::ConnectionFolder => (Some(AppIcon::Folder), "", theme.muted_foreground),
+        SchemaNodeKind::Machine => (Some(AppIcon::Server), "", theme.muted_foreground),
+        SchemaNodeKind::LocalGroup => (Some(AppIcon::Laptop), "", theme.muted_foreground),
         SchemaNodeKind::DatabasesFolder => (Some(AppIcon::Database), "", colors.orange),
         SchemaNodeKind::Profile => {
             let icon = parsed_id

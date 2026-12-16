@@ -38,7 +38,8 @@ pub use backoff::{Backoff, BackoffPolicy, Clock, TokioClock};
 pub use client::{ClientConfig, ClientError, OperatorClient, ServerHello};
 pub use connector::{Connector, ExitReport, SshConnector, Transport, TransportProcess};
 pub use enrollment::{
-    EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment, ScanError,
+    ConfirmationProblem, EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment,
+    ScanError,
 };
 pub use host_key::{HOST_KEY_ALGORITHM, HostKey, InvalidHostKey};
 pub use pin::{PinProblem, PinStore, PinWriteError, VerifiedPin};

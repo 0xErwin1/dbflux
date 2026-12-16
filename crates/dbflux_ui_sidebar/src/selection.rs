@@ -15,7 +15,9 @@ enum ConnectionKeyboardMovePlan {
 impl Sidebar {
     fn is_failure_row(state: &TreeState, index: usize) -> bool {
         state.entry(index).is_some_and(|entry| {
-            crate::connection_failure::is_failure_row_id(entry.item().id.as_ref())
+            let id = entry.item().id.as_ref();
+            crate::connection_failure::is_failure_row_id(id)
+                || crate::machines::tree::is_detail_row_id(id)
         })
     }
 

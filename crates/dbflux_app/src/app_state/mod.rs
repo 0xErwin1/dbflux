@@ -150,6 +150,11 @@ pub struct AppState {
     /// Shared via `Arc` so the sidebar can read and write it without holding a
     /// reference to `AppState` itself.
     pub remote_dashboard_cache: Arc<crate::remote_dashboard_cache::RemoteDashboardCache>,
+    /// The linked machines, built on first use so a session that never opens
+    /// the sidebar's machines starts no runtime and reads no keyring.
+    machines_host: std::sync::OnceLock<
+        Result<Arc<crate::machine_links::MachinesHost>, crate::machine_links::HostUnavailable>,
+    >,
     /// Tracks whether the audit service was initialized from a degraded (in-memory)
     /// store because the real SQLite database could not be opened. When true,
     /// bootstrap_audit_settings will not enable the service even if persisted
@@ -1306,6 +1311,24 @@ impl AppState {
     }
 
     // --- SecretManager ---
+
+    /// The linked machines: records, pins and the SSH links, with the pin
+    /// integrity copies in the OS keyring through the app's secret store.
+    pub fn machines_host(
+        &self,
+    ) -> Result<Arc<crate::machine_links::MachinesHost>, crate::machine_links::HostUnavailable>
+    {
+        self.machines_host
+            .get_or_init(|| {
+                let keyring = Arc::new(SharedSecretStore(self.facade.secrets.secret_store_arc()));
+                crate::machine_links::MachinesHost::production(
+                    self.storage_runtime.dbflux_db_path(),
+                    keyring,
+                )
+                .map(Arc::new)
+            })
+            .clone()
+    }
 
     pub fn secret_store_available(&self) -> bool {
         self.facade.secrets.is_available()

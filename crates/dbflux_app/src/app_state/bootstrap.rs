@@ -284,6 +284,7 @@ impl AppState {
             remembered_connection_passwords: HashMap::new(),
             metric_catalog_cache: crate::metric_catalog_cache::MetricCatalogCache::new(),
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
+            machines_host: std::sync::OnceLock::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
             #[cfg(feature = "mcp")]
