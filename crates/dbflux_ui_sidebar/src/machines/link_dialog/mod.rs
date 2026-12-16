@@ -22,7 +22,9 @@ use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async}
 use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, Focusable, Subscription, Task, Window};
 
-use super::failure::{Failure, FormField, enrollment_failure, field_of, links_failure};
+use super::failure::{
+    Failure, FormField, enrollment_failure, field_of, links_failure, record_failure,
+};
 use super::panel::MachinesPanel;
 
 #[cfg(test)]
@@ -84,6 +86,9 @@ pub struct LinkMachineDialog {
     presented: String,
     typed_error: Option<String>,
     busy: bool,
+    /// The typed fingerprint is being committed. Dismissing now would drop
+    /// the task that refreshes the panel after the pin is written.
+    committing: bool,
     task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -138,6 +143,7 @@ impl LinkMachineDialog {
             presented: String::new(),
             typed_error: None,
             busy: false,
+            committing: false,
             task: None,
             _subscriptions: subscriptions,
         }
@@ -201,6 +207,7 @@ impl LinkMachineDialog {
         self.presented.clear();
         self.typed_error = None;
         self.busy = false;
+        self.committing = false;
     }
 
     /// Reads the form. A refused field is marked and nothing else happens.
@@ -319,11 +326,17 @@ impl LinkMachineDialog {
                     Some(field) => {
                         self.field_errors.insert(field, error.to_string());
                     }
-                    None => self.banner = Some(links_failure(&error)),
+                    None => {
+                        let failure = links_failure(&error);
+                        record_failure(&failure, ErrorKind::Storage, cx);
+                        self.banner = Some(failure);
+                    }
                 }
             }
             ScanOutcome::Failed(error) => {
-                self.banner = Some(enrollment_failure(&error));
+                let failure = enrollment_failure(&error);
+                record_failure(&failure, ErrorKind::Network, cx);
+                self.banner = Some(failure);
                 self.step = match self.mode {
                     Mode::New => Step::Machine,
                     Mode::Enroll => Step::ScanFailed,
@@ -352,6 +365,7 @@ impl LinkMachineDialog {
         let machine_id = pending.machine().id().to_string();
         let new_fields = self.new_fields.clone();
         self.busy = true;
+        self.committing = true;
         self.banner = None;
         self.typed_error = None;
         cx.notify();
@@ -402,19 +416,28 @@ impl LinkMachineDialog {
         cx: &mut Context<Self>,
     ) {
         self.busy = false;
-        let failure = enrollment_failure(&error);
+        self.committing = false;
+        let mut failure = enrollment_failure(&error);
+        // A wrong fingerprint is the user's to fix; anything else broke.
+        if !matches!(error, EnrollmentError::NotConfirmed(_)) {
+            record_failure(&failure, ErrorKind::Storage, cx);
+        }
         self.typed_error = failure.field_error.clone();
-        self.banner = Some(failure);
         match rescan {
             Ok(pending) => {
                 self.presented = pending.fingerprint().to_string();
                 self.pending = Some(pending);
             }
             Err(error) => {
-                self.banner = Some(enrollment_failure(&error));
+                let rescan_failure = enrollment_failure(&error);
+                record_failure(&rescan_failure, ErrorKind::Network, cx);
+                // The confirmation failure keeps its guidance; the rescan's
+                // message follows it, so both reasons stay on screen.
+                failure.detail = format!("{}\n{}", failure.detail, rescan_failure.detail);
                 self.step = Step::ScanFailed;
             }
         }
+        self.banner = Some(failure);
         cx.notify();
     }
 
@@ -438,6 +461,9 @@ impl LinkMachineDialog {
     /// Esc, Cancel and the close button. Nothing was stored, so nothing is
     /// undone.
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         self.pending = None;
         self.close(cx);
     }
@@ -451,6 +477,7 @@ impl LinkMachineDialog {
     fn close(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.busy = false;
+        self.committing = false;
         self.task = None;
         self.focus.restore(cx);
         cx.emit(LinkMachineClosed);

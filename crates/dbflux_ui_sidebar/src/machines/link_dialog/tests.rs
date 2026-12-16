@@ -1,5 +1,5 @@
 use dbflux_app::keymap::{Command, ContextId};
-use dbflux_machine_link::{EnrollmentError, InvalidRecord, LinksError, ScanError};
+use dbflux_machine_link::{EnrollmentError, InvalidRecord, LinksError, PinWriteError, ScanError};
 use dbflux_ui_base::keyboard_coverage::{
     Coverage, FrameCapture, KeyboardPath, MODAL_CHROME, SurfaceRegistry,
 };
@@ -329,6 +329,63 @@ fn the_fingerprint_typed_back_pins_the_key_and_closes_the_dialog(cx: &mut TestAp
     let machines = host.machines().expect("list");
     assert_eq!(machines.len(), 1);
     assert_eq!(machines[0].pinned_fingerprint(), Some(KEY_FINGERPRINT));
+}
+
+#[gpui::test]
+fn dismissing_while_the_pin_is_committed_still_refreshes_the_panel(cx: &mut TestAppContext) {
+    let (dialog, host, _directory, window) = open_dialog_with_host(cx);
+    fill_form(&dialog, window);
+    dialog.update(window, |dialog, cx| dialog.read_host_key(cx));
+    wait_until(window, |window| step_of(&dialog, window) == Step::HostKey);
+    set(
+        &dialog,
+        window,
+        |dialog| dialog.typed.clone(),
+        KEY_FINGERPRINT,
+    );
+    let panel = dialog.read_with(window, |dialog, _| dialog.panel.clone());
+
+    dialog.update(window, |dialog, cx| dialog.confirm(cx));
+    dialog.update(window, |dialog, cx| dialog.cancel(cx));
+    wait_until(window, |window| {
+        !dialog.read_with(window, |dialog, _| dialog.is_visible())
+    });
+
+    let machines = host.machines().expect("list");
+    assert_eq!(machines.len(), 1);
+    wait_until(window, |window| {
+        panel.read_with(window, |panel, _| panel.record(machines[0].id()).is_some())
+    });
+}
+
+#[gpui::test]
+fn a_failed_rescan_keeps_the_confirmation_failure_on_screen(cx: &mut TestAppContext) {
+    let (dialog, window) = open_dialog(cx);
+    let confirmation = EnrollmentError::Pin(PinWriteError::KeyringUnavailable);
+
+    dialog.update(window, |dialog, cx| {
+        dialog.confirm_failed(
+            confirmation,
+            Err(EnrollmentError::Scan(ScanError::TimedOut)),
+            cx,
+        )
+    });
+
+    dialog.read_with(window, |dialog, _| {
+        assert_eq!(dialog.step(), Step::ScanFailed);
+        let banner = dialog.banner.as_ref().expect("a banner");
+        assert_eq!(banner.title_key, "machines.failure.pin_not_saved.title");
+        assert_eq!(
+            banner.guidance_key,
+            Some("machines.failure.pin_not_saved.keyring")
+        );
+        assert!(
+            banner.detail.contains("keyring is unavailable")
+                && banner.detail.contains("did not present a host key"),
+            "{}",
+            banner.detail
+        );
+    });
 }
 
 #[gpui::test]

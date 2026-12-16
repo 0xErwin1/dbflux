@@ -7,9 +7,21 @@
 use dbflux_machine_link::{
     ConfirmationProblem, EnrollmentError, LinksError, PinWriteError, ScanError,
 };
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, record_error};
 
 #[cfg(test)]
 mod tests;
+
+/// Records an operational failure in the audit trail, the notification
+/// center and the error badge. The dialog already draws it as a banner, so no
+/// toast is queued on top of its controls.
+pub(crate) fn record_failure(failure: &Failure, kind: ErrorKind, cx: &mut gpui::App) {
+    record_error(
+        UserFacingError::new(kind, dbflux_i18n::t!(failure.title_key))
+            .with_cause(failure.detail.clone()),
+        cx,
+    );
+}
 
 /// How a failure reads: red when something was refused or broke, amber when
 /// the user can fix the cause and try again (07).

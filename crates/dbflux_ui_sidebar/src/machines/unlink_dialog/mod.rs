@@ -10,12 +10,13 @@ use dbflux_components::modals::{Modal, ModalFocus, ModalVariant, modal_hint, mod
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Text};
 use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing};
 use dbflux_machine_link::LinksError;
+use dbflux_ui_base::user_error::ErrorKind;
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, Entity, EventEmitter, Task, Window, div, px};
 use gpui_component::ActiveTheme;
 
 use super::escape_hint;
-use super::failure::{Failure, links_failure};
+use super::failure::{Failure, links_failure, record_failure};
 use super::panel::MachinesPanel;
 
 #[cfg(test)]
@@ -109,7 +110,16 @@ impl UnlinkMachineDialog {
                 self.close(cx);
             }
             Err(error) => {
-                self.failure = Some(links_failure(&error));
+                let failure = links_failure(&error);
+                record_failure(&failure, ErrorKind::Storage, cx);
+                // A failed unlink may have started the machine's link again,
+                // on a channel the panel is not watching.
+                if let Some(target) = &self.target {
+                    let machine_id = target.machine_id.clone();
+                    self.panel
+                        .update(cx, |panel, cx| panel.watch(&machine_id, cx));
+                }
+                self.failure = Some(failure);
                 cx.notify();
             }
         }
