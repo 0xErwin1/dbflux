@@ -602,8 +602,10 @@ asks for:
 | pin altered | pin file and keyring copy disagree | Details, Unlink |
 | pin file unsafe | the pin file is not private, unreadable, malformed or disagrees with the record | Check again, Unlink |
 
-Red states (host key changed, no ed25519 key, pin altered) mean the key or the pin
-may be hostile; amber states mean DBFlux could not check. **Details** opens a
+Red states (unreachable, host key changed, pin altered, pin file unsafe) mean the
+link failed or the key or the pin may be hostile; amber states (not enrolled, no
+ed25519 key, keyring locked) mean the machine waits for something you can do. The
+unreachable countdown follows the scheduled retry. **Details** opens a
 dialog with no retry and no override: the link stays stopped until the machine is
 unlinked. There is no retry button on an unreachable machine because the retry is
 already scheduled.

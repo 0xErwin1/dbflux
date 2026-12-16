@@ -17,7 +17,6 @@ impl Sidebar {
             .find(|row| row.id == machine_id)
     }
 
-    /// The entries of a machine's context menu: only what its state allows.
     pub(crate) fn machine_menu_items(&self, item_id: &str, cx: &App) -> Vec<ContextMenuItem> {
         let Some(SchemaNodeId::Machine { machine_id }) = crate::parse_node_id(item_id) else {
             return Vec::new();
@@ -51,7 +50,6 @@ impl Sidebar {
         });
     }
 
-    /// Enter on a machine row: what its state asks for, if anything.
     pub(crate) fn run_machine_primary_action(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         if let Some(action) = self
             .machine_row(machine_id, cx)

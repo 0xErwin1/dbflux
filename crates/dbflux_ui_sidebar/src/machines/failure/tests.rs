@@ -71,7 +71,7 @@ fn a_different_fingerprint_and_a_malformed_one_have_their_own_guidance() {
 #[test]
 fn a_pin_that_cannot_be_written_says_so_and_a_locked_keyring_says_how_to_fix_it() {
     let keyring = failure(EnrollmentError::Pin(PinWriteError::KeyringUnavailable));
-    let io = failure(EnrollmentError::Pin(PinWriteError::Io(
+    let io_failure = failure(EnrollmentError::Pin(PinWriteError::Io(
         "Permission denied (os error 13)".to_string(),
     )));
 
@@ -81,7 +81,7 @@ fn a_pin_that_cannot_be_written_says_so_and_a_locked_keyring_says_how_to_fix_it(
         Some("machines.failure.pin_not_saved.keyring")
     );
     assert_eq!(
-        io.guidance_key,
+        io_failure.guidance_key,
         Some("machines.failure.pin_not_saved.other")
     );
 }
@@ -239,7 +239,7 @@ fn a_malformed_fingerprint_is_explained_in_the_banner_alone() {
 #[test]
 fn what_the_user_can_fix_reads_amber_and_what_broke_reads_red() {
     let keyring = failure(EnrollmentError::Pin(PinWriteError::KeyringUnavailable));
-    let io = failure(EnrollmentError::Pin(PinWriteError::Io(
+    let io_failure = failure(EnrollmentError::Pin(PinWriteError::Io(
         "denied".to_string(),
     )));
     let stale = failure(EnrollmentError::Stale);
@@ -256,7 +256,7 @@ fn what_the_user_can_fix_reads_amber_and_what_broke_reads_red() {
             "The OS keyring is unavailable, so a pin cannot be written with an integrity copy. Nothing was written: unlock the keyring and try again."
         )
     );
-    assert_eq!(io.tone, FailureTone::Danger);
+    assert_eq!(io_failure.tone, FailureTone::Danger);
     assert_eq!(
         (stale.tone, stale.icon),
         (FailureTone::Warning, FailureIcon::Alert)

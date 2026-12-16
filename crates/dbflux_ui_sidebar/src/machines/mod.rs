@@ -1,5 +1,3 @@
-//! Linked machines in the connections sidebar (T9a).
-
 mod failure;
 mod link_dialog;
 mod menu;

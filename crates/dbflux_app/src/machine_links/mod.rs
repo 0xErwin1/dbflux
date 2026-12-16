@@ -97,7 +97,9 @@ impl MachinesHost {
     }
 
     fn lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner)
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Every linked machine. Blocks on the database.

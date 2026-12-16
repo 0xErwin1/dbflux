@@ -347,8 +347,9 @@ impl PendingEnrollment {
     /// confirmation that does not match, or is not a fingerprint at all,
     /// writes nothing.
     pub async fn confirm(self, confirmed: &str) -> Result<MachineRecord, EnrollmentError> {
-        let confirmed = parse_host_key_pin("confirmed fingerprint", fingerprint_token(confirmed))
-            .map_err(|_| EnrollmentError::NotConfirmed(ConfirmationProblem::NotAFingerprint))?;
+        let confirmed =
+            parse_host_key_pin("confirmed fingerprint", fingerprint_token(confirmed))
+                .map_err(|_| EnrollmentError::NotConfirmed(ConfirmationProblem::NotAFingerprint))?;
         if confirmed != self.fingerprint {
             return Err(EnrollmentError::NotConfirmed(ConfirmationProblem::Differs));
         }
