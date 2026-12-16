@@ -376,3 +376,67 @@ fn sqlite_rebuild_drops_a_generated_column_that_shadows_a_rowid_alias() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn sqlite_rebuild_refuses_to_replace_stored_generated_values_written_by_another_writer()
+-> Result<(), DbError> {
+    let (connection, _, db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, a INTEGER, \
+         doubled INTEGER GENERATED ALWAYS AS (a * 2) STORED, extra TEXT); \
+         INSERT INTO items (id, a, extra) VALUES (1, 3, 'x'), (2, 5, NULL)",
+    ))?;
+
+    // Another writer's stored values: change the expression text only, so the
+    // rows keep the values the old expression produced.
+    {
+        let other = rusqlite::Connection::open(&db_path)
+            .map_err(|error| DbError::query_failed(format!("open second connection: {error}")))?;
+        other
+            .set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+            .map_err(|error| DbError::query_failed(format!("disable defensive: {error}")))?;
+        other
+            .execute_batch(
+                "PRAGMA writable_schema = ON; \
+                 UPDATE sqlite_master SET sql = replace(sql, 'a * 2', 'a * 3') WHERE name = 'items'; \
+                 PRAGMA schema_version = 1000; \
+                 PRAGMA writable_schema = OFF;",
+            )
+            .map_err(|error| DbError::query_failed(format!("rewrite schema: {error}")))?;
+    }
+
+    let sql_before = table_sql(&*connection, "items")?;
+    assert!(matches!(&sql_before, Value::Text(sql) if sql.contains("a * 3")));
+    let rows_before = all_rows(&*connection, "SELECT * FROM items ORDER BY id")?;
+    assert_eq!(
+        rows_before[0][2],
+        Value::Int(6),
+        "stored value is the old a * 2"
+    );
+
+    let prepared = connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&request(vec![alter_type("extra")]))?;
+    match prepared.execute() {
+        Err(DbError::QueryFailed(error)) => assert_eq!(
+            error.to_string(),
+            "SQLite rebuild execution failed. Detail: SQLite rebuild exact copy comparison differed at row 0, column 3"
+        ),
+        other => panic!("expected the exact comparison to fail, got {other:?}"),
+    }
+
+    assert_eq!(table_sql(&*connection, "items")?, sql_before);
+    assert_eq!(
+        all_rows(&*connection, "SELECT * FROM items ORDER BY id")?,
+        rows_before
+    );
+    assert_eq!(
+        all_rows(
+            &*connection,
+            "SELECT name FROM sqlite_master WHERE name LIKE '\\_\\_dbflux\\_rebuild\\_%' ESCAPE '\\'"
+        )?,
+        Vec::<Vec<Value>>::new()
+    );
+    Ok(())
+}

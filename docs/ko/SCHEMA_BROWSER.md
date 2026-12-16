@@ -219,7 +219,7 @@ NULL 허용 여부, 기본값, 키로 이루어진 그리드이고, **제약 조
   ("SQLite rebuild found known dependency: CHECK constraint on main.{table}.{owner} uses
   selected column {column}", 테이블 수준 제약 조건이면 "table CHECK constraint {clause} on
   main.{table}"). 생성 열(`GENERATED ALWAYS AS (expr)` 또는 `AS (expr)`, `STORED` 또는
-  `VIRTUAL`)은 그대로 옮기며 SQLite가 다시 계산하므로 행 복사에서 제외됩니다. 생성 열은
+  `VIRTUAL`)은 그대로 옮기며 SQLite가 다시 계산하므로 행 복사에서 제외됩니다. 유지되는 `STORED` 값은 원본 행과 비교하므로 값을 바꾸게 되는 재구축은 실패하고 롤백됩니다. 생성 열은
   삭제할 수 있지만 변경할 수는 없고("SQLite rebuild cannot alter generated column
   main.{table}.{column}"), 유지되는 생성 열이 사용하는 열은 삭제하거나 변경할 수 없습니다
   ("SQLite rebuild found known dependency: generated column main.{table}.{owner} uses

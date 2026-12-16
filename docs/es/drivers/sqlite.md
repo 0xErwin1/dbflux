@@ -172,8 +172,9 @@ de tabla y las expresiones DEFAULT entre paréntesis, y rechaza un cambio cuando
 una CHECK conservada usa una columna eliminada o cambiada, o califica una
 columna con el nombre de la tabla. También conserva literalmente las columnas
 generadas (`GENERATED ALWAYS AS (expr)` o `AS (expr)`, `STORED` o `VIRTUAL`) y
-las excluye de la copia de filas y de la comparación, porque SQLite las
-recalcula. Una columna generada se puede eliminar pero no modificar, y no se
+las excluye de la copia de filas, porque SQLite las recalcula. Los valores
+`STORED` conservados se comparan con las filas de origen, de modo que una
+reconstrucción que cambiaría alguno falla y se revierte. Una columna generada se puede eliminar pero no modificar, y no se
 puede eliminar ni modificar una columna que usa una columna generada
 conservada. Rechaza, por ejemplo, las columnas ocultas de tablas virtuales, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
 índices de expresión o parciales, esquemas adjuntos y transacciones activas del

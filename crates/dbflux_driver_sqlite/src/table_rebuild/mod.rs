@@ -451,7 +451,13 @@ fn prepare_rebuild_plan_typed(
         .filter(is_retained)
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let copy = RebuildCopyIntent::new(identity.clone(), copied);
+    let stored_generated = parsed
+        .stored_generated_column_names()
+        .filter(is_retained)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let copy =
+        RebuildCopyIntent::new(identity.clone(), copied).with_stored_generated(stored_generated);
     validate_rebuild_identity_after_rewrite(table, &identity, &rewritten, &copy)?;
     let statements = lifecycle_preview_statements(
         table,
@@ -1404,6 +1410,9 @@ struct RebuildCopyIntent {
     identity: String,
     source_projection: Vec<String>,
     replacement_projection: Vec<String>,
+    /// Copied columns plus retained STORED generated columns: the copy cannot
+    /// write the latter, but their values must still match to be preserved.
+    comparison_projection: Vec<String>,
     comparison: ExactStreamedComparisonPolicy,
 }
 
@@ -1426,6 +1435,7 @@ impl RebuildCopyIntent {
             .collect::<Vec<_>>();
         Self {
             replacement_projection: source_projection.clone(),
+            comparison_projection: source_projection.clone(),
             identity,
             source_projection,
             comparison: ExactStreamedComparisonPolicy {
@@ -1439,6 +1449,19 @@ impl RebuildCopyIntent {
                 invalid_utf8_and_nul: true,
             },
         }
+    }
+
+    fn with_stored_generated(mut self, stored_generated: Vec<String>) -> Self {
+        self.comparison_projection.extend(stored_generated);
+        self
+    }
+
+    fn quoted_comparison_projection(&self) -> String {
+        self.comparison_projection
+            .iter()
+            .map(|column| quote_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn quoted_projection(&self) -> String {
@@ -2314,7 +2337,7 @@ fn compare_rebuild_rows(
     cancelled: &AtomicBool,
 ) -> Result<(), DbError> {
     let table = rebuild_table_name(capture)?;
-    let projection = capture.copy.quoted_projection();
+    let projection = capture.copy.quoted_comparison_projection();
     let source_sql = format!(
         "SELECT {projection} FROM main.{} ORDER BY {}",
         quote_identifier(table),
@@ -2329,7 +2352,7 @@ fn compare_rebuild_rows(
         connection,
         &source_sql,
         &replacement_sql,
-        capture.copy.source_projection.len(),
+        capture.copy.comparison_projection.len(),
         cancelled,
     )
 }
@@ -5656,6 +5679,32 @@ mod tests {
             SqliteConnectionState::lock_checked(&shared).is_err(),
             "unfinished guard drop must quarantine aliases"
         );
+    }
+
+    #[test]
+    fn comparison_projection_adds_retained_stored_generated_columns_only() {
+        let parsed = super::parse_create_table(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, \
+             s INTEGER AS (a * 2) STORED, v INTEGER AS (a * 3), gone INTEGER AS (a) STORED)",
+        )
+        .expect("generated columns should parse");
+        let retained =
+            |name: &&str| !name.eq_ignore_ascii_case("gone") && !name.eq_ignore_ascii_case("id");
+        let copied = parsed
+            .copied_column_names()
+            .filter(retained)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let stored = parsed
+            .stored_generated_column_names()
+            .filter(retained)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let copy =
+            super::RebuildCopyIntent::new("id".to_string(), copied).with_stored_generated(stored);
+
+        assert_eq!(copy.quoted_projection(), "\"id\", \"a\"");
+        assert_eq!(copy.quoted_comparison_projection(), "\"id\", \"a\", \"s\"");
     }
 
     #[test]

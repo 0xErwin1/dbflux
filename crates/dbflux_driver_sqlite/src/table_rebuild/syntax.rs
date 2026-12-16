@@ -582,6 +582,21 @@ impl CreateTable {
             .map(|column| column.name.as_str())
     }
 
+    /// STORED generated columns, whose values live in the row and so must be
+    /// proven unchanged by the rebuild even though the copy cannot write them.
+    pub(super) fn stored_generated_column_names(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter(|column| {
+                column
+                    .facts
+                    .generated
+                    .as_ref()
+                    .is_some_and(|generated| generated.stored)
+            })
+            .map(|column| column.name.as_str())
+    }
+
     pub(super) fn retained_generated_using(
         &self,
         column: &str,

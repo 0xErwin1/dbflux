@@ -274,7 +274,8 @@ Driver limits to know about:
   constraint {clause} on main.{table}" for a table-level one). Generated
   columns (`GENERATED ALWAYS AS (expr)` or `AS (expr)`, `STORED` or `VIRTUAL`)
   are carried verbatim and left out of the row copy, because SQLite recomputes
-  them; one can be dropped, but not altered ("SQLite rebuild cannot alter
+  them. Retained `STORED` values are compared with the source rows, so a rebuild
+  that would change one fails and rolls back; one can be dropped, but not altered ("SQLite rebuild cannot alter
   generated column main.{table}.{column}"), and a column a retained generated
   column uses cannot be dropped or altered ("SQLite rebuild found known
   dependency: generated column main.{table}.{owner} uses selected column

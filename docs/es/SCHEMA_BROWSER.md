@@ -296,7 +296,9 @@ Límites de los drivers que conviene conocer:
   constraint {clause} on main.{table}» si es una restricción de tabla). Las
   columnas generadas (`GENERATED ALWAYS AS (expr)` o `AS (expr)`, `STORED` o
   `VIRTUAL`) se conservan literalmente y se excluyen de la copia de filas, porque
-  SQLite las recalcula; se puede eliminar una, pero no modificarla («SQLite
+  SQLite las recalcula. Los valores `STORED` conservados se comparan con las
+  filas de origen, de modo que una reconstrucción que cambiaría alguno falla y
+  se revierte; se puede eliminar una, pero no modificarla («SQLite
   rebuild cannot alter generated column main.{table}.{column}»), y no se puede
   eliminar ni modificar una columna que usa una columna generada conservada
   («SQLite rebuild found known dependency: generated column main.{table}.{owner}
