@@ -38,7 +38,7 @@ launch to your first query; otherwise pick the page for what you are doing.
   building dashboards.
 - [Linked Machines](HEADLESS_SERVER.md#linking-a-machine-from-the-desktop) — headless
   servers in the sidebar: linking one, comparing its host key fingerprint,
-  what each state means, querying and browsing the machine's connections, and
-  unlinking.
+  what each state means, querying and browsing the machine's connections
+  (every driver it has), typed confirmation of writes, and unlinking.
 - [Keyboard Reference](KEYBOARD.md) — every default binding, including Vim mode.
 - [Settings](SETTINGS.md) — every Settings section and connection hooks.
