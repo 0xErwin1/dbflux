@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbflux_core::QueryHandle;
@@ -8,7 +8,7 @@ use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Url, redirect::Policy};
 
-use super::retry::{MAX_ATTEMPTS, retry_delay};
+use super::retry::{MAX_ATTEMPTS, RequestKind, retry_delay};
 use super::session::SessionState;
 use super::wire::QueryResults;
 use super::{ProtocolError, ProtocolFlavor};
@@ -33,8 +33,14 @@ pub struct StatementOptions {
     /// Catalog for this statement only; replaces the session catalog and drops
     /// the session schema, which belongs to the session catalog.
     pub catalog: Option<String>,
-    /// Rows to keep. The statement is cancelled once more than this arrived.
+    /// Rows to keep. Rows past it are dropped without being retained and the
+    /// result is marked truncated; the statement still runs to completion
+    /// unless `stop_at_row_limit` is set.
     pub row_limit: Option<usize>,
+    /// Cancel the rest of the statement once a row past `row_limit` arrived.
+    /// Only for statements known to be reads: a write that is cut short
+    /// leaves its effects half applied, and later pages could carry its error.
+    pub stop_at_row_limit: bool,
     /// Session properties sent with this statement only, as raw name and
     /// already-encoded value.
     pub session_properties: Vec<(String, String)>,
@@ -63,37 +69,88 @@ struct Transport {
     password: Option<SecretString>,
 }
 
+#[derive(Default)]
+struct FlightState {
+    cancelled: bool,
+    /// Set when the statement ended. A cancel that arrives afterwards finds
+    /// nothing to cancel, so cancellation and completion never both win.
+    finished: bool,
+    next_uri: Option<Url>,
+}
+
 /// State shared between the thread running one statement and any thread that
 /// cancels it. Every statement gets its own, so cancelling or starting one
 /// never touches another.
 #[derive(Default)]
 struct Flight {
-    cancelled: AtomicBool,
-    next_uri: Mutex<Option<Url>>,
+    state: Mutex<FlightState>,
+    changed: Condvar,
 }
 
 impl Flight {
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        lock(&self.state).cancelled
     }
 
-    fn set_next_uri(&self, uri: Option<Url>) {
-        *lock(&self.next_uri) = uri;
+    /// Records the `nextUri` the statement is about to poll. When the
+    /// statement was cancelled meanwhile, hands the uri back so the caller can
+    /// release it on the server.
+    fn advance(&self, uri: Url) -> Result<(), Url> {
+        let mut state = lock(&self.state);
+        if state.cancelled {
+            return Err(uri);
+        }
+        state.next_uri = Some(uri);
+        Ok(())
     }
 
-    fn take_next_uri(&self) -> Option<Url> {
-        lock(&self.next_uri).take()
+    /// Ends the statement and reports whether a cancel won. Every cancel that
+    /// comes later reports the statement as no longer running.
+    fn finish(&self) -> bool {
+        let mut state = lock(&self.state);
+        state.finished = true;
+        state.next_uri = None;
+        state.cancelled
+    }
+
+    /// Waits out a retry delay, waking early when the statement is cancelled.
+    /// Returns whether it was cancelled.
+    fn wait_unless_cancelled(&self, delay: Duration) -> bool {
+        let state = lock(&self.state);
+        let (state, _timed_out) = self
+            .changed
+            .wait_timeout_while(state, delay, |state| !state.cancelled)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.cancelled
     }
 
     /// Marks the statement cancelled and sends `DELETE` on its latest
     /// `nextUri`. A statement that has no `nextUri` yet notices the flag as
-    /// soon as it receives one.
-    fn cancel(&self, transport: &Transport) -> Result<(), ProtocolError> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        match self.take_next_uri() {
-            Some(uri) => transport.delete(&uri),
-            None => Ok(()),
+    /// soon as it receives one. Returns whether the statement was still
+    /// running.
+    ///
+    /// A `DELETE` that fails keeps its uri, unless polling already supplied a
+    /// newer one, so asking again retries it.
+    fn cancel(&self, transport: &Transport) -> Result<bool, ProtocolError> {
+        let uri = {
+            let mut state = lock(&self.state);
+            if state.finished {
+                return Ok(false);
+            }
+            state.cancelled = true;
+            self.changed.notify_all();
+            state.next_uri.take()
+        };
+        if let Some(uri) = uri
+            && let Err(error) = transport.delete(&uri)
+        {
+            let mut state = lock(&self.state);
+            if !state.finished && state.next_uri.is_none() {
+                state.next_uri = Some(uri);
+            }
+            return Err(error);
         }
+        Ok(true)
     }
 }
 
@@ -168,7 +225,7 @@ impl CancelHandle {
         self.requested.store(true, Ordering::SeqCst);
         let mut outcome = Ok(());
         for flight in self.registry.all() {
-            let result = flight.cancel(&self.transport);
+            let result = flight.cancel(&self.transport).map(|_running| ());
             if outcome.is_ok() {
                 outcome = result;
             }
@@ -271,10 +328,11 @@ impl ProtocolClient {
         self.run_flight(&flight, sql, options)
     }
 
-    /// Cancels `statement` alone. Returns whether it was still running.
+    /// Cancels `statement` alone. Returns whether it was still running when the
+    /// cancel took effect.
     pub fn cancel_statement(&self, statement: &QueryHandle) -> Result<bool, ProtocolError> {
         match self.registry.find(statement) {
-            Some(flight) => flight.cancel(&self.transport).map(|()| true),
+            Some(flight) => flight.cancel(&self.transport),
             None => Ok(false),
         }
     }
@@ -295,11 +353,13 @@ impl ProtocolClient {
     }
 
     /// Switches the session catalog. The schema belongs to the old catalog, so
-    /// it is cleared.
+    /// it is cleared when the catalog changes and kept when it does not.
     pub fn set_catalog(&self, catalog: Option<String>) {
         let mut session = lock(&self.session);
-        session.catalog = catalog;
-        session.schema = None;
+        if session.catalog != catalog {
+            session.catalog = catalog;
+            session.schema = None;
+        }
     }
 
     /// Runs an internal statement (introspection, ping). It is not
@@ -319,14 +379,10 @@ impl ProtocolClient {
         options: &StatementOptions,
     ) -> Result<StatementResult, ProtocolError> {
         let outcome = self.run(flight, sql, options);
-        flight.set_next_uri(None);
-        outcome.map_err(|error| {
-            if flight.is_cancelled() {
-                ProtocolError::Cancelled
-            } else {
-                error
-            }
-        })
+        if flight.finish() {
+            return Err(ProtocolError::Cancelled);
+        }
+        outcome
     }
 
     fn run(
@@ -336,9 +392,11 @@ impl ProtocolClient {
         options: &StatementOptions,
     ) -> Result<StatementResult, ProtocolError> {
         let mut collector = Collector::new(options.row_limit);
-        let mut response = self
-            .transport
-            .send_with_retry(|| self.statement_request(sql, options))?;
+        let mut response =
+            self.transport
+                .send_with_retry(flight, RequestKind::Submission, || {
+                    self.statement_request(sql, options)
+                })?;
 
         loop {
             let headers = response.headers().clone();
@@ -348,26 +406,25 @@ impl ProtocolClient {
                 return Err(ProtocolError::Query(error.into()));
             }
             let next_uri = page.next_uri.as_deref().map(parse_next_uri).transpose()?;
-            let limit_reached = collector.absorb(page.columns, page.data, page.update_count);
+            let rows_dropped = collector.absorb(page.columns, page.data, page.update_count);
 
             let Some(next_uri) = next_uri else {
                 return Ok(collector.finish());
             };
-            if limit_reached {
+            if rows_dropped && options.stop_at_row_limit {
                 self.transport.delete_best_effort(&next_uri);
                 return Ok(collector.finish());
             }
 
-            flight.set_next_uri(Some(next_uri.clone()));
-            if flight.is_cancelled() {
-                if let Some(uri) = flight.take_next_uri() {
-                    self.transport.delete_best_effort(&uri);
-                }
+            if let Err(uri) = flight.advance(next_uri.clone()) {
+                self.transport.delete_best_effort(&uri);
                 return Err(ProtocolError::Cancelled);
             }
             response = self
                 .transport
-                .send_with_retry(|| self.transport.poll_request(&next_uri))?;
+                .send_with_retry(flight, RequestKind::Poll, || {
+                    self.transport.poll_request(&next_uri)
+                })?;
         }
     }
 
@@ -384,6 +441,12 @@ impl ProtocolClient {
             )
             .header(flavor.header_name("User"), &self.transport.user)
             .header(flavor.header_name("Source"), flavor.source)
+            // Without it the server rounds `time` and `timestamp` values to
+            // milliseconds and reports the types without their precision.
+            .header(
+                flavor.header_name("Client-Capabilities"),
+                "PARAMETRIC_DATETIME",
+            )
             .body(sql.to_string());
 
         let catalog_overridden = options
@@ -403,10 +466,11 @@ impl ProtocolClient {
         for (name, value) in &options.session_properties {
             request = request.header(flavor.header_name("Session"), format!("{name}={value}"));
         }
-        if let Some(id) = &session.transaction_id {
-            request = request.header(flavor.header_name("Transaction-Id"), id);
-        }
-        request
+        // The header's presence marks a client that understands transactions;
+        // without it the server refuses `START TRANSACTION` before it can
+        // issue an id. `NONE` stands for no transaction yet.
+        let transaction_id = session.transaction_id.as_deref().unwrap_or("NONE");
+        request.header(flavor.header_name("Transaction-Id"), transaction_id)
     }
 }
 
@@ -426,12 +490,19 @@ impl Transport {
         self.authorize(self.http.get(uri.clone()), uri)
     }
 
+    /// Sends the request `build` makes, retrying the statuses `kind` allows.
+    /// A cancelled flight stops before each attempt and during every wait.
     fn send_with_retry(
         &self,
+        flight: &Flight,
+        kind: RequestKind,
         build: impl Fn() -> RequestBuilder,
     ) -> Result<Response, ProtocolError> {
         let mut attempt = 1;
         loop {
+            if flight.is_cancelled() {
+                return Err(ProtocolError::Cancelled);
+            }
             let response = build()
                 .send()
                 .map_err(|error| ProtocolError::Transport(error.to_string()))?;
@@ -439,10 +510,17 @@ impl Transport {
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok());
-            let delay = retry_delay(response.status().as_u16(), retry_after, clock_jitter());
+            let delay = retry_delay(
+                kind,
+                response.status().as_u16(),
+                retry_after,
+                clock_jitter(),
+            );
             match delay {
                 Some(delay) if attempt < MAX_ATTEMPTS => {
-                    std::thread::sleep(delay);
+                    if flight.wait_unless_cancelled(delay) {
+                        return Err(ProtocolError::Cancelled);
+                    }
                     attempt += 1;
                 }
                 _ => return Ok(response),
@@ -492,8 +570,9 @@ impl Collector {
         }
     }
 
-    /// Folds one page in. `columns` may first appear on a later page. Returns
-    /// whether rows past the limit arrived, so the caller stops polling.
+    /// Folds one page in. `columns` may first appear on a later page. Rows
+    /// past the limit are dropped as they arrive, never retained. Returns
+    /// whether any row so far was dropped.
     fn absorb(
         &mut self,
         columns: Option<Vec<super::wire::WireColumn>>,
@@ -514,17 +593,13 @@ impl Collector {
         if update_count.is_some() {
             self.update_count = update_count;
         }
-        if let Some(data) = data {
-            self.rows.extend(data);
-        }
-        match self.row_limit {
-            Some(limit) if self.rows.len() > limit => {
-                self.rows.truncate(limit);
-                self.truncated = true;
-                true
+        for row in data.into_iter().flatten() {
+            match self.row_limit {
+                Some(limit) if self.rows.len() >= limit => self.truncated = true,
+                _ => self.rows.push(row),
             }
-            _ => false,
         }
+        self.truncated
     }
 
     fn finish(self) -> StatementResult {

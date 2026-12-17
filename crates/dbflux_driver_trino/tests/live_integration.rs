@@ -15,8 +15,8 @@
 //! ```
 
 use dbflux_core::{
-    ColumnKind, Connection, ConnectionProfile, DbConfig, DbDriver, DbError, FormValues,
-    QueryRequest, ReadOnlyEnforcement, Value,
+    ColumnKind, Connection, ConnectionProfile, DbConfig, DbDriver, DbError, FormValues, Pagination,
+    QueryRequest, ReadOnlyEnforcement, TableBrowseRequest, TableCountRequest, TableRef, Value,
 };
 use dbflux_driver_trino::TrinoDriver;
 use dbflux_test_support::containers::{self, TrinoConfig};
@@ -290,7 +290,7 @@ fn trino_writes_run_against_the_memory_connector() -> Result<(), DbError> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn trino_read_only_request_refuses_a_write_before_running_it() -> Result<(), DbError> {
+fn trino_refuses_every_required_read_only_request_before_running_it() -> Result<(), DbError> {
     containers::with_trino(|config| {
         let connection = connect(&config)?;
         connection.execute(&QueryRequest::new(
@@ -315,11 +315,16 @@ fn trino_read_only_request_refuses_a_write_before_running_it() -> Result<(), DbE
         ))?;
         assert_eq!(count.rows, vec![vec![Value::Int(0)]]);
 
+        // Trino cannot enforce read-only, so even a read is refused rather than
+        // trusted on its text.
         let read = connection.execute(
             &QueryRequest::new("SELECT count(*) FROM memory.default.dbflux_live_readonly")
                 .with_read_only(ReadOnlyEnforcement::Required),
-        )?;
-        assert_eq!(read.rows, vec![vec![Value::Int(0)]]);
+        );
+        assert!(
+            matches!(read, Err(DbError::NotSupported(_))),
+            "expected NotSupported, got {read:?}"
+        );
         Ok(())
     })
 }
@@ -343,6 +348,124 @@ fn trino_use_statement_changes_the_session_for_following_requests() -> Result<()
             ]]
         );
         assert_eq!(connection.active_database().as_deref(), Some("memory"));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn trino_browses_and_counts_a_table_in_another_catalog() -> Result<(), DbError> {
+    containers::with_trino(|config| {
+        let connection = connect(&config)?;
+        let table = TableRef::with_schema("tiny", "nation");
+
+        let page = connection.browse_table(
+            &TableBrowseRequest::new(table.clone())
+                .with_database(Some("tpch".to_string()))
+                .with_order_by(vec![dbflux_core::OrderByColumn::asc("nationkey")])
+                .with_pagination(Pagination::Offset {
+                    limit: 3,
+                    offset: 5,
+                }),
+        )?;
+        let keys: Vec<_> = page.rows.iter().map(|row| row[0].clone()).collect();
+        assert_eq!(keys, vec![Value::Int(5), Value::Int(6), Value::Int(7)]);
+
+        let filtered = connection.browse_table(
+            &TableBrowseRequest::new(table.clone())
+                .with_database(Some("tpch".to_string()))
+                .with_filter("regionkey = 1")
+                .with_pagination(Pagination::Offset {
+                    limit: 2,
+                    offset: 1,
+                }),
+        )?;
+        assert_eq!(filtered.rows.len(), 2);
+
+        let count = connection
+            .count_table(&TableCountRequest::new(table).with_database(Some("tpch".to_string())))?;
+        assert_eq!(count, 25);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn trino_schema_snapshot_feeds_the_schema_selector_for_the_session_catalog() -> Result<(), DbError>
+{
+    containers::with_trino(|config| {
+        let connection = connect(&config)?;
+        connection.set_active_database(Some("tpch"))?;
+
+        let snapshot = connection.schema()?;
+
+        let names: Vec<_> = snapshot.schemas().iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"tiny"), "{names:?}");
+        assert!(names.contains(&"sf1"), "{names:?}");
+        assert!(!names.contains(&"information_schema"), "{names:?}");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn trino_keeps_sub_millisecond_time_and_timestamp_precision() -> Result<(), DbError> {
+    containers::with_trino(|config| {
+        let connection = connect(&config)?;
+
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT TIMESTAMP '2024-01-02 03:04:05.123456', TIME '01:02:03.123456'",
+        ))?;
+
+        assert_eq!(result.columns[0].type_name, "timestamp(6)");
+        assert_eq!(result.columns[1].type_name, "time(6)");
+        assert_eq!(result.columns[1].kind, ColumnKind::Unknown);
+        let Value::DateTime(timestamp) = &result.rows[0][0] else {
+            panic!("expected a timestamp, got {:?}", result.rows[0][0]);
+        };
+        assert_eq!(timestamp.timestamp_subsec_micros(), 123_456);
+        let Value::Time(time) = &result.rows[0][1] else {
+            panic!("expected a time, got {:?}", result.rows[0][1]);
+        };
+        assert_eq!(chrono::Timelike::nanosecond(time), 123_456_000);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn trino_starts_and_ends_a_transaction_typed_in_the_editor() -> Result<(), DbError> {
+    containers::with_trino(|config| {
+        let connection = connect(&config)?;
+
+        connection.execute(&QueryRequest::new("START TRANSACTION"))?;
+        let inside = connection.execute(&QueryRequest::new("SELECT 1"))?;
+        assert_eq!(inside.rows, vec![vec![Value::Int(1)]]);
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+
+        let after = connection.execute(&QueryRequest::new("SELECT 2"))?;
+        assert_eq!(after.rows, vec![vec![Value::Int(2)]]);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn trino_use_sticks_for_the_editor_catalog_that_keeps_being_sent() -> Result<(), DbError> {
+    containers::with_trino(|config| {
+        let connection = connect(&config)?;
+        let in_tpch = |sql: &str| QueryRequest::new(sql).with_database(Some("tpch".to_string()));
+
+        connection.execute(&in_tpch("USE memory.default"))?;
+        let session = connection.execute(&in_tpch("SELECT current_catalog, current_schema"))?;
+
+        assert_eq!(
+            session.rows,
+            vec![vec![
+                Value::Text("memory".to_string()),
+                Value::Text("default".to_string())
+            ]]
+        );
         Ok(())
     })
 }

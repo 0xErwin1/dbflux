@@ -9,6 +9,7 @@
     )
 )]
 
+mod browse;
 mod connection;
 pub mod dialect;
 pub mod driver;

@@ -35,6 +35,31 @@ fn literal(value: &str) -> String {
     TRINO_DIALECT.value_to_literal(&Value::Text(value.to_string()))
 }
 
+/// The schema names of one catalog, `information_schema` excluded, without
+/// their tables: what the Schema selector lists.
+pub(crate) fn list_schemas(
+    connection: &TrinoConnection,
+    catalog: &str,
+) -> Result<Vec<DbSchemaInfo>, DbError> {
+    let sql = format!(
+        "SELECT schema_name FROM {} WHERE schema_name <> 'information_schema' \
+         ORDER BY schema_name",
+        information_schema(catalog, "schemata")
+    );
+    let result = connection.execute_sql(&sql, StatementOptions::default())?;
+    Ok(result
+        .rows
+        .iter()
+        .filter_map(|row| text_at(row, 0))
+        .map(|name| DbSchemaInfo {
+            name: name.to_string(),
+            tables: Vec::new(),
+            views: Vec::new(),
+            custom_types: None,
+        })
+        .collect())
+}
+
 /// Every schema except `information_schema`, with its tables and views, in
 /// one query. Tables carry their schema so the sidebar can group them.
 pub(crate) fn schema_for_catalog(

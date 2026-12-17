@@ -88,6 +88,10 @@ fn parse_row_field(argument: &str, depth: usize) -> Option<TypeArgument> {
         return Some(TypeArgument::Field { name, data_type });
     }
     if let Some((first, rest)) = argument.split_once(char::is_whitespace) {
+        // A field name is a bare word. A first token holding `(` or `,` is the
+        // start of an anonymous type that has whitespace inside its
+        // parameters, such as `map(varchar, bigint)` or `decimal(10, 2)`.
+        let is_bare_word = !first.contains(['(', ')', ',']);
         let leads_a_type = matches!(
             first
                 .split('(')
@@ -97,7 +101,7 @@ fn parse_row_field(argument: &str, depth: usize) -> Option<TypeArgument> {
                 .as_str(),
             "timestamp" | "time" | "double" | "interval"
         );
-        if !leads_a_type && !rest.trim().is_empty() {
+        if is_bare_word && !leads_a_type && !rest.trim().is_empty() {
             let data_type = parse_type(rest, depth + 1)?;
             return Some(TypeArgument::Field {
                 name: first.to_string(),
@@ -188,9 +192,9 @@ pub fn trino_type_to_column_kind(data_type: &TrinoType) -> ColumnKind {
     match data_type.name.as_str() {
         "tinyint" | "smallint" | "integer" | "int" | "bigint" => ColumnKind::Integer,
         "real" | "double" | "decimal" => ColumnKind::Float,
-        "date" | "time" | "time with time zone" | "timestamp" | "timestamp with time zone" => {
-            ColumnKind::Timestamp
-        }
+        // `time` decodes to `Value::Time`, which the chart engine cannot place
+        // on a time axis, so a time-of-day column stays unclassified.
+        "date" | "timestamp" | "timestamp with time zone" => ColumnKind::Timestamp,
         "varchar" | "char" | "uuid" | "json" | "ipaddress" => ColumnKind::Text,
         _ => ColumnKind::Unknown,
     }
@@ -407,6 +411,30 @@ mod tests {
     }
 
     #[test]
+    fn row_fields_split_their_name_only_at_a_top_level_word() {
+        let anonymous_map = parse_trino_type("row(map(varchar, bigint))");
+        assert_eq!(
+            anonymous_map.arguments,
+            vec![TypeArgument::Type(parse_trino_type("map(varchar, bigint)"))]
+        );
+
+        let anonymous_decimal = parse_trino_type("row(decimal(10, 2))");
+        assert_eq!(
+            anonymous_decimal.arguments,
+            vec![TypeArgument::Type(parse_trino_type("decimal(10, 2)"))]
+        );
+
+        let named_map = parse_trino_type("row(m map(varchar, bigint))");
+        assert_eq!(
+            named_map.arguments,
+            vec![TypeArgument::Field {
+                name: "m".to_string(),
+                data_type: parse_trino_type("map(varchar, bigint)"),
+            }]
+        );
+    }
+
+    #[test]
     fn malformed_and_oversized_types_fall_back_without_panicking() {
         assert_eq!(parse_trino_type("array(integer").name, "array(integer");
         assert_eq!(parse_trino_type(&"x".repeat(5000)).name, "");
@@ -422,13 +450,7 @@ mod tests {
         for float in ["real", "double", "decimal(10,2)"] {
             assert_eq!(kind(float), ColumnKind::Float, "{float}");
         }
-        for timestamp in [
-            "date",
-            "time(3)",
-            "time(3) with time zone",
-            "timestamp(6)",
-            "timestamp(3) with time zone",
-        ] {
+        for timestamp in ["date", "timestamp(6)", "timestamp(3) with time zone"] {
             assert_eq!(kind(timestamp), ColumnKind::Timestamp, "{timestamp}");
         }
         for text in [
@@ -448,6 +470,8 @@ mod tests {
             "row(a integer)",
             "map(varchar, bigint)",
             "interval day to second",
+            "time(3)",
+            "time(3) with time zone",
         ] {
             assert_eq!(kind(other), ColumnKind::Unknown, "{other}");
         }

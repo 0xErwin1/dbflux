@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use dbflux_core::{
@@ -6,9 +6,10 @@ use dbflux_core::{
     DbSchemaInfo, DocumentConnection, DriverMetadata, ExecutionClassification, FormattedError,
     KeyValueConnection, QueryCancelHandle, QueryGenerator, QueryHandle, QueryLanguage,
     QueryRequest, QueryResult, RelationalConnection, RelationalSchema, Row, SchemaLoadingStrategy,
-    SchemaSnapshot, SqlDialect, TableInfo, Value,
+    SchemaSnapshot, SqlDialect, TableBrowseRequest, TableCountRequest, TableInfo, Value,
 };
 
+use crate::browse::{browse_sql, count_sql, unqualified_catalog};
 use crate::dialect::TRINO_DIALECT;
 use crate::driver::{METADATA, READ_ONLY_GENERATOR};
 use crate::error_formatter::TrinoErrorFormatter;
@@ -22,12 +23,40 @@ const STATEMENT_TIMEOUT_PROPERTY: &str = "query_max_run_time";
 
 pub struct TrinoConnection {
     client: Arc<ProtocolClient>,
+    /// The editor catalog a `USE` moved the session away from.
+    ///
+    /// The editor sends its document's catalog as `request.database` with
+    /// every statement. After a successful `USE other.schema` that value is a
+    /// carried default, not a request to leave `other`, so it is ignored until
+    /// the document selects a different catalog.
+    superseded_context: Mutex<Option<String>>,
 }
 
 impl TrinoConnection {
     pub(crate) fn new(client: ProtocolClient) -> Self {
         Self {
             client: Arc::new(client),
+            superseded_context: Mutex::new(None),
+        }
+    }
+
+    fn superseded_context(&self) -> MutexGuard<'_, Option<String>> {
+        self.superseded_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The catalog this statement selects for itself, or `None` to run in the
+    /// session catalog. See `superseded_context`.
+    fn statement_catalog(&self, requested: Option<&str>) -> Option<String> {
+        let mut superseded = self.superseded_context();
+        match requested {
+            Some(requested) if superseded.as_deref() == Some(requested) => None,
+            Some(requested) => {
+                *superseded = None;
+                Some(requested.to_string())
+            }
+            None => None,
         }
     }
 
@@ -81,20 +110,29 @@ impl TrinoConnection {
                     .to_string(),
             ));
         }
-        if request.read_only.is_required() {
-            require_read_only_statement(&request.sql)?;
-        }
+        // Trino has no per-request read-only mode and matching the statement
+        // text is not enforcement, so a request that requires it is refused.
+        request.refuse_read_only_enforcement("Trino")?;
 
+        let catalog = self.statement_catalog(request.database.as_deref());
+        let catalog_before = self.client.catalog();
         let options = StatementOptions {
-            catalog: request.database.clone(),
+            catalog,
             row_limit: request.limit.map(|limit| limit as usize),
+            stop_at_row_limit: is_read(&request.sql),
             session_properties: request
                 .statement_timeout
                 .map(timeout_session_property)
                 .into_iter()
                 .collect(),
         };
-        self.execute_user_sql(&request.sql, options, handle)
+        let result = self.execute_user_sql(&request.sql, options, handle)?;
+        if let Some(requested) = request.database.as_deref()
+            && self.client.catalog() != catalog_before
+        {
+            *self.superseded_context() = Some(requested.to_string());
+        }
+        Ok(result)
     }
 }
 
@@ -110,21 +148,14 @@ fn timeout_session_property(timeout: Duration) -> (String, String) {
     )
 }
 
-/// Trino has no per-request read-only switch, so a request that requires one
-/// only runs when the shared SQL classifier rates the text as a read.
-fn require_read_only_statement(sql: &str) -> Result<(), DbError> {
-    let classification = dbflux_core::classify_query_for_language(&QueryLanguage::Sql, sql);
-    if matches!(
-        classification,
+/// Whether the shared SQL classifier rates `sql` as a read. Only used to
+/// decide that the rest of a statement may be abandoned once its row cap is
+/// reached; it is never taken as read-only enforcement.
+fn is_read(sql: &str) -> bool {
+    matches!(
+        dbflux_core::classify_query_for_language(&QueryLanguage::Sql, sql),
         ExecutionClassification::Metadata | ExecutionClassification::Read
-    ) {
-        return Ok(());
-    }
-    Err(DbError::NotSupported(
-        "Trino cannot enforce read-only execution for this statement: it has no per-request \
-         read-only mode and the statement is not a read. Nothing was sent to the server."
-            .to_string(),
-    ))
+    )
 }
 
 fn protocol_cancel_error(error: &ProtocolError) -> DbError {
@@ -214,10 +245,18 @@ impl Connection for TrinoConnection {
 
     fn schema(&self) -> Result<SchemaSnapshot, DbError> {
         let databases = introspection::list_catalogs(self)?;
+        let current_database = self.client.catalog();
+        // The Schema selector reads this snapshot, so a connection scoped to a
+        // catalog lists that catalog's schemas here. Their tables stay in the
+        // lazily loaded `schema_for_database` result.
+        let schemas = match current_database.as_deref() {
+            Some(catalog) => introspection::list_schemas(self, catalog)?,
+            None => Vec::new(),
+        };
         Ok(SchemaSnapshot::relational(RelationalSchema {
             databases,
-            current_database: self.client.catalog(),
-            schemas: Vec::new(),
+            current_database,
+            schemas,
             tables: Vec::new(),
             views: Vec::new(),
         }))
@@ -251,6 +290,7 @@ impl Connection for TrinoConnection {
     fn set_active_database(&self, database: Option<&str>) -> Result<(), DbError> {
         if let Some(catalog) = database {
             self.client.set_catalog(Some(catalog.to_string()));
+            *self.superseded_context() = None;
         }
         Ok(())
     }
@@ -273,6 +313,24 @@ impl Connection for TrinoConnection {
 
     fn query_generator(&self) -> Option<&dyn QueryGenerator> {
         Some(&READ_ONLY_GENERATOR)
+    }
+
+    fn browse_table(&self, request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
+        let sql = browse_sql(request)?;
+        let database =
+            unqualified_catalog(request.database.as_deref(), request.table.schema.as_deref());
+        self.execute(&QueryRequest::new(sql).with_database(database))
+    }
+
+    fn count_table(&self, request: &TableCountRequest) -> Result<u64, DbError> {
+        let sql = count_sql(request)?;
+        let database =
+            unqualified_catalog(request.database.as_deref(), request.table.schema.as_deref());
+        let result = self.execute(&QueryRequest::new(sql).with_database(database))?;
+        Ok(match result.rows.first().and_then(|row| row.first()) {
+            Some(Value::Int(count)) => u64::try_from(*count).unwrap_or(0),
+            _ => 0,
+        })
     }
 }
 
@@ -334,11 +392,24 @@ pub(crate) fn query_result(statement: StatementResult, execution_time: Duration)
 
 #[cfg(test)]
 mod tests {
-    use super::{query_result, require_read_only_statement, timeout_session_property};
+    use super::{TrinoConnection, is_read, query_result, timeout_session_property};
+    use crate::protocol::tests::stub::{Reply, StubServer};
+    use crate::protocol::tests::{client_with, page};
     use crate::protocol::{ResultColumn, StatementResult};
-    use dbflux_core::{ColumnKind, DbError, Value};
+    use dbflux_core::{
+        ColumnKind, Connection, DbError, QueryRequest, ReadOnlyEnforcement, TableBrowseRequest,
+        TableCountRequest, TableRef, Value,
+    };
     use serde_json::json;
     use std::time::Duration;
+
+    fn connection_to(server: &StubServer, catalog: Option<&str>) -> TrinoConnection {
+        TrinoConnection::new(client_with(server.base(), catalog, None))
+    }
+
+    fn in_catalog(sql: &str, catalog: &str) -> QueryRequest {
+        QueryRequest::new(sql).with_database(Some(catalog.to_string()))
+    }
 
     fn column(name: &str, type_name: &str) -> ResultColumn {
         ResultColumn {
@@ -414,26 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn read_only_requests_only_pass_reads() {
-        assert!(require_read_only_statement("SELECT 1").is_ok());
-        assert!(require_read_only_statement("SHOW CATALOGS").is_ok());
-        for sql in [
-            "INSERT INTO t VALUES (1)",
-            "DELETE FROM t",
-            "DROP TABLE t",
-            "CREATE TABLE t (a integer)",
-        ] {
-            assert!(
-                matches!(
-                    require_read_only_statement(sql),
-                    Err(DbError::NotSupported(_))
-                ),
-                "{sql}"
-            );
-        }
-    }
-
-    #[test]
     fn statement_timeout_becomes_a_whole_second_session_property() {
         assert_eq!(
             timeout_session_property(Duration::from_secs(30)),
@@ -444,5 +495,250 @@ mod tests {
             "2s"
         );
         assert_eq!(timeout_session_property(Duration::from_millis(1)).1, "1s");
+    }
+
+    #[test]
+    fn a_required_read_only_request_is_refused_before_anything_is_sent() {
+        let server = StubServer::start(|_, _| page(None, json!({})));
+        let connection = connection_to(&server, Some("tpch"));
+        let request = QueryRequest::new("SELECT 1").with_read_only(ReadOnlyEnforcement::Required);
+
+        let outcome = connection.execute(&request);
+
+        assert!(
+            matches!(&outcome, Err(DbError::NotSupported(message)) if message.starts_with("Trino")),
+            "{outcome:?}"
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn a_request_without_read_only_enforcement_still_runs() {
+        let server = StubServer::start(|_, _| page(None, json!({})));
+        let connection = connection_to(&server, Some("tpch"));
+
+        connection.execute(&QueryRequest::new("SELECT 1")).unwrap();
+
+        assert_eq!(server.count("POST"), 1);
+    }
+
+    fn use_server() -> StubServer {
+        StubServer::start(|request, _| {
+            if request.body.starts_with("USE") {
+                page(None, json!({}))
+                    .with_header("X-Trino-Set-Catalog", "second")
+                    .with_header("X-Trino-Set-Schema", "tiny")
+            } else {
+                page(None, json!({}))
+            }
+        })
+    }
+
+    #[test]
+    fn a_successful_use_sticks_for_the_next_statement_of_the_same_editor_context() {
+        let server = use_server();
+        let connection = connection_to(&server, Some("first"));
+
+        connection
+            .execute(&in_catalog("USE second.tiny", "first"))
+            .unwrap();
+        connection
+            .execute(&in_catalog("SELECT 1", "first"))
+            .unwrap();
+
+        let next = &server.requests()[1];
+        assert_eq!(next.header("X-Trino-Catalog"), Some("second"));
+        assert_eq!(next.header("X-Trino-Schema"), Some("tiny"));
+    }
+
+    #[test]
+    fn choosing_another_catalog_after_a_use_overrides_that_statement_only() {
+        let server = use_server();
+        let connection = connection_to(&server, Some("first"));
+
+        connection
+            .execute(&in_catalog("USE second.tiny", "first"))
+            .unwrap();
+        connection
+            .execute(&in_catalog("SELECT 1", "third"))
+            .unwrap();
+        connection
+            .execute(&in_catalog("SELECT 2", "first"))
+            .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests[1].header("X-Trino-Catalog"), Some("third"));
+        assert_eq!(requests[1].header("X-Trino-Schema"), None);
+        assert_eq!(requests[2].header("X-Trino-Catalog"), Some("first"));
+        assert_eq!(connection.active_database().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn without_a_use_the_request_catalog_is_applied_to_every_statement() {
+        let server = use_server();
+        let connection = connection_to(&server, None);
+
+        for sql in ["SELECT 1", "SELECT 2"] {
+            connection.execute(&in_catalog(sql, "tpch")).unwrap();
+        }
+
+        for request in server.requests() {
+            assert_eq!(request.header("X-Trino-Catalog"), Some("tpch"));
+        }
+    }
+
+    #[test]
+    fn a_failed_use_does_not_pin_the_session() {
+        let server = StubServer::start(|request, _| {
+            if request.body.starts_with("USE") {
+                page(
+                    None,
+                    json!({ "error": { "message": "Catalog 'nope' not found" } }),
+                )
+            } else {
+                page(None, json!({}))
+            }
+        });
+        let connection = connection_to(&server, Some("first"));
+
+        assert!(
+            connection
+                .execute(&in_catalog("USE nope.tiny", "first"))
+                .is_err()
+        );
+        connection
+            .execute(&in_catalog("SELECT 1", "other"))
+            .unwrap();
+
+        assert_eq!(
+            server.requests()[1].header("X-Trino-Catalog"),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn the_schema_snapshot_lists_the_schemas_of_the_session_catalog() {
+        let server = StubServer::start(|request, _| {
+            let (column, rows) = if request.body.contains("information_schema.schemata") {
+                ("schema_name", json!([["tiny"], ["sf1"]]))
+            } else {
+                ("Catalog", json!([["first"], ["second"]]))
+            };
+            page(
+                None,
+                json!({ "columns": [{ "name": column, "type": "varchar" }], "data": rows }),
+            )
+        });
+
+        let snapshot = connection_to(&server, Some("first")).schema().unwrap();
+
+        let names: Vec<_> = snapshot.schemas().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["tiny", "sf1"]);
+        assert_eq!(snapshot.databases().len(), 2);
+        assert!(server.requests().iter().any(|request| {
+            request
+                .body
+                .contains("\"first\".information_schema.schemata")
+        }));
+    }
+
+    #[test]
+    fn the_schema_snapshot_without_a_catalog_lists_no_schemas() {
+        let server = StubServer::start(|_, _| {
+            page(
+                None,
+                json!({ "columns": [{ "name": "Catalog", "type": "varchar" }], "data": [["first"]] }),
+            )
+        });
+
+        let snapshot = connection_to(&server, None).schema().unwrap();
+
+        assert!(snapshot.schemas().is_empty());
+        assert_eq!(server.count("POST"), 1);
+    }
+
+    #[test]
+    fn browsing_a_table_names_the_catalog_and_does_not_send_the_schema_as_one() {
+        let server = StubServer::start(|_, _| page(None, json!({})));
+        let connection = connection_to(&server, Some("session"));
+        let request = TableBrowseRequest::new(TableRef::with_schema("tiny", "nation"))
+            .with_database(Some("tpch".to_string()))
+            .with_pagination(dbflux_core::Pagination::Offset {
+                limit: 10,
+                offset: 5,
+            });
+
+        connection.browse_table(&request).unwrap();
+
+        let post = &server.requests()[0];
+        assert_eq!(
+            post.body,
+            "SELECT * FROM \"tpch\".\"tiny\".\"nation\" OFFSET 5 LIMIT 10"
+        );
+        assert_eq!(post.header("X-Trino-Catalog"), Some("session"));
+    }
+
+    #[test]
+    fn counting_a_table_names_the_catalog_and_reads_the_count() {
+        let server = StubServer::start(|_, _| {
+            page(
+                None,
+                json!({ "columns": [{ "name": "_col0", "type": "bigint" }], "data": [[25]] }),
+            )
+        });
+        let connection = connection_to(&server, Some("session"));
+        let request = TableCountRequest::new(TableRef::with_schema("tiny", "nation"))
+            .with_database(Some("tpch".to_string()));
+
+        assert_eq!(connection.count_table(&request).unwrap(), 25);
+        assert_eq!(
+            server.requests()[0].body,
+            "SELECT COUNT(*) FROM \"tpch\".\"tiny\".\"nation\""
+        );
+    }
+
+    fn paged_server() -> StubServer {
+        StubServer::start(|request, base| match request.method.as_str() {
+            "POST" => page(
+                Some(format!("{base}/v1/statement/q1/1")),
+                json!({ "columns": [{ "name": "n", "type": "bigint" }], "data": [[1], [2]] }),
+            ),
+            "GET" => page(None, json!({ "data": [[3]] })),
+            _ => Reply::status(204),
+        })
+    }
+
+    #[test]
+    fn a_read_stops_at_its_row_limit_and_a_write_keeps_running() {
+        let server = paged_server();
+        let connection = connection_to(&server, Some("tpch"));
+        let mut read = QueryRequest::new("SELECT n FROM t");
+        read.limit = Some(1);
+        let mut write = QueryRequest::new("INSERT INTO t SELECT n FROM s");
+        write.limit = Some(1);
+
+        let read_result = connection.execute(&read).unwrap();
+        assert!(read_result.rows_truncated());
+        assert_eq!(server.count("DELETE"), 1);
+        assert_eq!(server.count("GET"), 0);
+
+        let write_result = connection.execute(&write).unwrap();
+        assert!(write_result.rows_truncated());
+        assert_eq!(server.count("DELETE"), 1);
+        assert_eq!(server.count("GET"), 1);
+    }
+
+    #[test]
+    fn only_reads_and_metadata_statements_may_be_cut_short() {
+        assert!(is_read("SELECT 1"));
+        assert!(is_read("SHOW CATALOGS"));
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "DELETE FROM t",
+            "DROP TABLE t",
+            "CREATE TABLE t (a integer)",
+        ] {
+            assert!(!is_read(sql), "{sql}");
+        }
     }
 }

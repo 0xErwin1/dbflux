@@ -375,11 +375,6 @@ pub struct TrinoConfig {
 /// Spin up a single-node Trino coordinator and wait until it finished
 /// starting. The image ships the `tpch` catalog for reads and the `memory`
 /// catalog for writes, and accepts unauthenticated requests over HTTP.
-#[expect(
-    clippy::expect_used,
-    clippy::unwrap_in_result,
-    reason = "container startup and host-port lookup are hard test-infrastructure failures that must abort the run, distinct from the callback's `Err` contract"
-)]
 pub fn with_trino<T, E, F>(run: F) -> Result<T, E>
 where
     E: From<dbflux_core::DbError>,
@@ -389,10 +384,22 @@ where
         .with_exposed_port(ContainerPort::Tcp(8080))
         .with_wait_for(WaitFor::seconds(1));
 
-    let container = image.start().expect("failed to start trino container");
+    let container = image
+        .start()
+        .map_err(|error| {
+            dbflux_core::DbError::connection_failed(format!(
+                "failed to start trino container: {error}"
+            ))
+        })
+        .map_err(E::from)?;
     let port = container
         .get_host_port_ipv4(8080)
-        .expect("failed to get trino HTTP host port");
+        .map_err(|error| {
+            dbflux_core::DbError::connection_failed(format!(
+                "failed to get trino HTTP host port: {error}"
+            ))
+        })
+        .map_err(E::from)?;
     let endpoint = format!("http://127.0.0.1:{port}");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))

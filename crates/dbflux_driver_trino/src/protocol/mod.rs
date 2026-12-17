@@ -10,7 +10,7 @@ mod client;
 mod retry;
 mod session;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod wire;
 
 use thiserror::Error;
