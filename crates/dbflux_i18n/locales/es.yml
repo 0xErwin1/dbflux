@@ -7140,6 +7140,10 @@ machines:
   editor:
     runs_on: "Se ejecuta en %{machine}."
     runs_on_detail: "Las consultas, el esquema y los resultados viajan por SSH desde %{machine}. Nada se ejecuta en este equipo."
+    on_machine: "en %{machine}"
+    state:
+      unreachable: "inaccesible"
+      keyring_locked: "bloqueado"
   result:
     footer:
       stopped_at_rows: "Se detuvo en %{rows} filas en %{machine} — afina la consulta para ver el resto"

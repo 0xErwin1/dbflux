@@ -7139,6 +7139,10 @@ machines:
   editor:
     runs_on: "%{machine}에서 실행됩니다."
     runs_on_detail: "쿼리, 스키마, 결과는 %{machine}에서 SSH를 통해 전달됩니다. 이 컴퓨터에서는 아무것도 실행되지 않습니다."
+    on_machine: "%{machine}에서"
+    state:
+      unreachable: "연결 불가"
+      keyring_locked: "잠김"
   result:
     footer:
       stopped_at_rows: "%{machine}에서 %{rows}행에서 멈췄습니다 — 나머지를 보려면 쿼리를 좁히세요"

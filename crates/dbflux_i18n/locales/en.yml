@@ -7140,6 +7140,10 @@ machines:
   editor:
     runs_on: "Runs on %{machine}."
     runs_on_detail: "Queries, schema and results travel over SSH from %{machine}. Nothing runs on this computer."
+    on_machine: "on %{machine}"
+    state:
+      unreachable: "unreachable"
+      keyring_locked: "locked"
   result:
     footer:
       stopped_at_rows: "Stopped at %{rows} rows on %{machine} — refine the query to see the rest"

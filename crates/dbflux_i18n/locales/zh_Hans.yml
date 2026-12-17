@@ -7138,6 +7138,10 @@ machines:
   editor:
     runs_on: "在 %{machine} 上运行。"
     runs_on_detail: "查询、架构和结果通过 SSH 从 %{machine} 传输。此计算机上不运行任何内容。"
+    on_machine: "在 %{machine} 上"
+    state:
+      unreachable: "无法访问"
+      keyring_locked: "已锁定"
   result:
     footer:
       stopped_at_rows: "已在 %{machine} 上于 %{rows} 行处停止 — 请缩小查询范围以查看其余内容"

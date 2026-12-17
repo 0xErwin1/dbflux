@@ -920,12 +920,18 @@ profile with neither says that the machine did not describe the driver when you
 connect. Dashboards, instance metrics, bulk import and the other features the
 driver protocol has no request for are not offered on a remote connection.
 
-A query tab bound to such a connection says where it runs: the machine is the first
-chip of the context bar, a banner reads "Runs on <machine>. Queries, schema and
-results travel over SSH from <machine>. Nothing runs on this computer.", and the
-status bar shows the machine beside the connection. The machine applies the
-profile's own rules, read-only and environment included, and the desktop does not
-apply its own environment rules a second time.
+A query tab bound to such a connection says where it runs without taking any room
+above the editor: the machine is a muted segment at the end of the connection chip
+in the context bar (`shop-prod PROD | vps-agents`), and the status bar's connection
+chip carries the same segment. Hovering the segment, or focusing the chip with the
+keyboard, shows "Runs on <machine>. Queries, schema and results travel over SSH from
+<machine>. Nothing runs on this computer." The segment stays muted while the link is
+healthy, turns red with "unreachable" when the machine cannot be reached, and amber
+with "locked" when the machine waits for the keyring to be unlocked, the colours the
+machine's row has in the sidebar. A screen reader announces the chip as one control
+named by the connection, its environment and the machine ("shop-prod, Production, on
+vps-agents"). The machine applies the profile's own rules, read-only and environment
+included, and the desktop does not apply its own environment rules a second time.
 
 **Confirmations.** Everything the machine would refuse until the operator confirms it
 is answered with a challenge: a dangerous statement, an environment that asks for a
