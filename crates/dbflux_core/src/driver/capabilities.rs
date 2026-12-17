@@ -138,6 +138,7 @@ pub enum Icon {
     Redshift,
     S3,
     Clickhouse,
+    Trino,
     Turso,
     Duckdb,
 
