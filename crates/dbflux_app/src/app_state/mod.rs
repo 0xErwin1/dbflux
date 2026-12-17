@@ -158,9 +158,9 @@ pub struct AppState {
     >,
     /// The profiles linked machines reported, by the id the desktop gave them.
     remote_profiles: crate::machine_links::RemoteProfiles,
-    /// The live sessions on linked machines, so a confirmation can reach the
-    /// session that was challenged.
-    remote_sessions: Arc<dbflux_driver_remote::Sessions>,
+    /// The questions linked machines ask the operator before they run a
+    /// request, on their way to the dialog that shows them.
+    remote_confirmations: Arc<crate::machine_links::RemoteConfirmations>,
     /// Tracks whether the audit service was initialized from a degraded (in-memory)
     /// store because the real SQLite database could not be opened. When true,
     /// bootstrap_audit_settings will not enable the service even if persisted

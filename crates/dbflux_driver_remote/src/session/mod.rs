@@ -1,228 +1,294 @@
-//! What a session remembers between a refused statement and its confirmation.
+//! The operator session of one remote profile, as a wire for the driver
+//! protocol.
 //!
-//! The machine answers a statement it will not run yet with a challenge. The
-//! challenge belongs to that exact statement on that session, so it is kept
-//! here, beside the connection that got it, until the operator types the
-//! phrase. [`SessionState::confirm`] arms the answer; the connection's next
-//! `execute` of the same statement sends it, once.
+//! Every call a connection makes is a request of the driver protocol; the
+//! tunnel sends each one through the machine's operator channel and hands back
+//! the machine's answer. Three things happen on the way:
+//!
+//! - a request the machine wants confirmed is answered with a challenge, which
+//!   the prompter puts to the operator before the same request is sent again
+//!   with the token;
+//! - the rows of a result come a page at a time, and the pages the caller
+//!   asked for are fetched and joined;
+//! - what the machine did to the rows (stopped at its cap, could not keep the
+//!   rest) is noted on the result instead of being dropped.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use dbflux_core::DangerousQueryKind;
-use dbflux_ipc::daemon_socket::{ConfirmationChallenge, StatementConfirmation};
-use uuid::Uuid;
+use dbflux_core::{ConnectionEnvironment, DbError, FormattedError};
+use dbflux_driver_ipc::{DriverWire, ResultNotes, RpcError, WireAnswer};
+use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, PageInfo, StatementConfirmation};
+use dbflux_ipc::driver_protocol::{
+    DriverRequestBody, DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope,
+    ResultSetDto,
+};
 
-/// A statement the machine wants confirmed, as the UI shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingChallenge {
-    /// The refused statement, byte for byte.
-    pub statement: String,
-    /// What the operator must type: the profile's name.
-    pub phrase: String,
-    /// Why, machine-readable: `environment_confirm_typed`, `dangerous:<kind>`.
-    pub reasons: Vec<String>,
-    expires_at: Instant,
-    token: String,
+use crate::confirm::{ConfirmationPrompter, ConfirmationRequest};
+use crate::errors::{sanitize, server_error, transport_error};
+use crate::transport::RemoteTransport;
+
+/// `metadata_extra` key set on a result the machine cut at its hard cap, with
+/// the number of rows it kept.
+pub const HARD_CAP_ROWS_KEY: &str = "remote_hard_cap_rows";
+
+/// `metadata_extra` key set on a result whose rows past the first page are
+/// gone, with the machine's reason (`too_many_cursors`, `memory_budget`).
+pub const CURSOR_UNAVAILABLE_KEY: &str = "remote_cursor_unavailable";
+
+/// `metadata_extra` key on every result the machine produced, with the
+/// machine's name: where the rows came from, for the result's own footer.
+pub const MACHINE_KEY: &str = "remote_machine";
+
+/// How many times one request is put to the operator: the first challenge and
+/// the fresh ones a refused confirmation brings.
+const MAX_CHALLENGES: usize = 3;
+
+pub(crate) struct Tunnel {
+    transport: Arc<dyn RemoteTransport>,
+    machine: String,
+    profile_name: String,
+    environment: Option<ConnectionEnvironment>,
+    session_id: String,
+    prompter: Option<Arc<dyn ConfirmationPrompter>>,
 }
 
-impl PendingChallenge {
-    fn new(statement: &str, challenge: ConfirmationChallenge, now: Instant) -> Self {
+impl Tunnel {
+    pub(crate) fn new(
+        transport: Arc<dyn RemoteTransport>,
+        machine: String,
+        profile_name: String,
+        environment: Option<ConnectionEnvironment>,
+        session_id: String,
+        prompter: Option<Arc<dyn ConfirmationPrompter>>,
+    ) -> Self {
         Self {
-            statement: statement.to_string(),
-            phrase: challenge.phrase,
-            reasons: challenge.reasons,
-            expires_at: now + Duration::from_millis(challenge.expires_in_ms),
-            token: challenge.token,
+            transport,
+            machine,
+            profile_name,
+            environment,
+            session_id,
+            prompter,
         }
     }
 
-    /// The dangerous pattern the machine named, when one of its reasons is
-    /// `dangerous:<kind>` and this desktop knows the kind.
-    pub fn dangerous_kind(&self) -> Option<DangerousQueryKind> {
-        let id = self
-            .reasons
-            .iter()
-            .find_map(|reason| reason.strip_prefix("dangerous:"))?;
-        DANGEROUS_KINDS
-            .iter()
-            .copied()
-            .find(|kind| dangerous_reason_id(*kind) == id)
+    fn ask(&self, op: OperatorOp) -> Result<OperatorReply, RpcError> {
+        self.transport
+            .request(op)
+            .map_err(|error| RpcError::Remote(Box::new(transport_error(&self.machine, error))))
     }
 
-    /// How long the token stays good.
-    pub fn remaining(&self, now: Instant) -> Duration {
-        self.expires_at.saturating_duration_since(now)
-    }
-}
-
-const DANGEROUS_KINDS: [DangerousQueryKind; 17] = [
-    DangerousQueryKind::DeleteNoWhere,
-    DangerousQueryKind::UpdateNoWhere,
-    DangerousQueryKind::Truncate,
-    DangerousQueryKind::Drop,
-    DangerousQueryKind::Alter,
-    DangerousQueryKind::Script,
-    DangerousQueryKind::AdminScript,
-    DangerousQueryKind::MongoDeleteMany,
-    DangerousQueryKind::MongoUpdateMany,
-    DangerousQueryKind::MongoDropCollection,
-    DangerousQueryKind::MongoDropDatabase,
-    DangerousQueryKind::MongoAggregateWrite,
-    DangerousQueryKind::RedisFlushAll,
-    DangerousQueryKind::RedisFlushDb,
-    DangerousQueryKind::RedisMultiDelete,
-    DangerousQueryKind::RedisKeysPattern,
-    DangerousQueryKind::RawExpressionInSet,
-];
-
-/// The id the machine lists a kind under: its name in snake case. The match
-/// has no wildcard, so a new kind must be named here.
-fn dangerous_reason_id(kind: DangerousQueryKind) -> &'static str {
-    match kind {
-        DangerousQueryKind::DeleteNoWhere => "delete_no_where",
-        DangerousQueryKind::UpdateNoWhere => "update_no_where",
-        DangerousQueryKind::Truncate => "truncate",
-        DangerousQueryKind::Drop => "drop",
-        DangerousQueryKind::Alter => "alter",
-        DangerousQueryKind::Script => "script",
-        DangerousQueryKind::AdminScript => "admin_script",
-        DangerousQueryKind::MongoDeleteMany => "mongo_delete_many",
-        DangerousQueryKind::MongoUpdateMany => "mongo_update_many",
-        DangerousQueryKind::MongoDropCollection => "mongo_drop_collection",
-        DangerousQueryKind::MongoDropDatabase => "mongo_drop_database",
-        DangerousQueryKind::MongoAggregateWrite => "mongo_aggregate_write",
-        DangerousQueryKind::RedisFlushAll => "redis_flush_all",
-        DangerousQueryKind::RedisFlushDb => "redis_flush_db",
-        DangerousQueryKind::RedisMultiDelete => "redis_multi_delete",
-        DangerousQueryKind::RedisKeysPattern => "redis_keys_pattern",
-        DangerousQueryKind::RawExpressionInSet => "raw_expression_in_set",
-    }
-}
-
-/// Why a typed confirmation was not accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmError {
-    /// There is nothing to confirm: the challenge was answered, replaced or
-    /// the statement was never refused.
-    NothingPending,
-    /// The typed text is not the phrase. The challenge stays.
-    WrongPhrase,
-    /// The token expired before the phrase was typed. The challenge is gone;
-    /// run the statement again for a fresh one.
-    Expired,
-}
-
-struct Armed {
-    statement: String,
-    confirmation: StatementConfirmation,
-}
-
-#[derive(Default)]
-struct Inner {
-    challenge: Option<PendingChallenge>,
-    armed: Option<Armed>,
-}
-
-/// The challenge and the armed answer of one session.
-#[derive(Default)]
-pub struct SessionState {
-    inner: Mutex<Inner>,
-}
-
-impl SessionState {
-    fn inner(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn refusal(&self, code: &str, message: &str) -> RpcError {
+        RpcError::Remote(Box::new(server_error(&self.machine, code, message)))
     }
 
-    /// Keeps the challenge for `statement`, replacing any earlier one.
-    pub fn record_challenge(&self, statement: &str, challenge: ConfirmationChallenge) {
-        let mut inner = self.inner();
-        inner.armed = None;
-        inner.challenge = Some(PendingChallenge::new(statement, challenge, Instant::now()));
+    fn unexpected(&self, operation: &str) -> RpcError {
+        RpcError::Protocol(format!(
+            "{} answered {operation} with a reply that does not belong to it",
+            self.machine
+        ))
     }
 
-    /// Forgets the challenge, because the operator chose not to answer it.
-    pub fn dismiss_challenge(&self) {
-        self.clear();
+    fn close(&self) -> Result<DriverResponseBody, RpcError> {
+        match self.ask(OperatorOp::CloseSession {
+            session_id: self.session_id.clone(),
+        })? {
+            OperatorReply::SessionClosed { .. } => Ok(DriverResponseBody::SessionClosed),
+            OperatorReply::Error { code, message, .. } => Err(self.refusal(&code, &message)),
+            _ => Err(self.unexpected("a close")),
+        }
     }
 
-    /// Forgets the challenge and any armed answer: the statement ran, or was
-    /// refused for good.
-    pub(crate) fn clear(&self) {
-        let mut inner = self.inner();
-        inner.challenge = None;
-        inner.armed = None;
+    fn tunnel(
+        &self,
+        body: DriverRequestBody,
+    ) -> Result<(DriverResponseBody, ResultNotes), RpcError> {
+        let wanted = row_limit(&body);
+        let mut confirmation = None;
+
+        for _ in 0..MAX_CHALLENGES {
+            let reply = self.ask(OperatorOp::DriverRequest {
+                session_id: self.session_id.clone(),
+                body: Box::new(body.clone()),
+                confirmation: confirmation.take(),
+            })?;
+
+            match reply {
+                OperatorReply::DriverResponse {
+                    body: answered,
+                    page,
+                    ..
+                } => return self.collect(*answered, page, wanted),
+                OperatorReply::Error {
+                    code,
+                    message,
+                    confirmation: Some(challenge),
+                } => {
+                    confirmation = Some(self.confirm(&body, &code, &message, challenge)?);
+                }
+                OperatorReply::Error { code, message, .. } => {
+                    return Err(self.refusal(&code, &message));
+                }
+                _ => return Err(self.unexpected("a request")),
+            }
+        }
+
+        Err(RpcError::Remote(Box::new(DbError::PermissionDenied(
+            FormattedError::new(format!(
+                "{} did not accept the confirmation and did not run the request.",
+                self.machine
+            )),
+        ))))
     }
 
-    /// The challenge waiting for the operator, if any.
-    pub fn pending_challenge(&self) -> Option<PendingChallenge> {
-        self.inner().challenge.clone()
-    }
-
-    /// Accepts the operator's typed text. On success the answer is armed and
-    /// the next `execute` of the challenged statement sends it.
-    pub fn confirm(&self, typed: &str) -> Result<String, ConfirmError> {
-        let mut inner = self.inner();
-        let Some(challenge) = inner.challenge.as_ref() else {
-            return Err(ConfirmError::NothingPending);
+    /// Puts the machine's challenge to the operator and returns the answer to
+    /// send with the request. Without a prompter the refusal stands as the
+    /// machine worded it.
+    fn confirm(
+        &self,
+        body: &DriverRequestBody,
+        code: &str,
+        message: &str,
+        challenge: dbflux_ipc::daemon_socket::ConfirmationChallenge,
+    ) -> Result<StatementConfirmation, RpcError> {
+        let Some(prompter) = &self.prompter else {
+            return Err(self.refusal(code, message));
         };
-        if challenge.remaining(Instant::now()).is_zero() {
-            inner.challenge = None;
-            return Err(ConfirmError::Expired);
-        }
-        if challenge.phrase.is_empty() || typed != challenge.phrase {
-            return Err(ConfirmError::WrongPhrase);
-        }
 
-        let statement = challenge.statement.clone();
-        let confirmation = StatementConfirmation {
-            token: challenge.token.clone(),
-            phrase: typed.to_string(),
+        let token = challenge.token.clone();
+        let request = ConfirmationRequest::new(
+            &self.machine,
+            &self.profile_name,
+            self.environment,
+            body,
+            &challenge,
+        );
+        let phrase = request.phrase.clone();
+
+        match prompter.confirm(request) {
+            None => Err(RpcError::Remote(Box::new(DbError::Cancelled))),
+            Some(typed) if typed == phrase => Ok(StatementConfirmation {
+                token,
+                phrase: typed,
+            }),
+            Some(_) => Err(RpcError::Remote(Box::new(DbError::PermissionDenied(
+                FormattedError::new(format!(
+                    "The text typed is not the one {} asked for; nothing ran.",
+                    self.machine
+                )),
+            )))),
+        }
+    }
+
+    /// The note every result carries: the machine it came from. A body that
+    /// holds no rows carries none.
+    fn origin_notes(&self, body: &mut DriverResponseBody) -> ResultNotes {
+        let mut notes = ResultNotes::new();
+        if primary_result_set(body).is_some() {
+            notes.insert(MACHINE_KEY.to_string(), self.machine.clone().into());
+        }
+        notes
+    }
+
+    /// Fetches the pages after the first until the caller's row limit, the end
+    /// of the result or the machine's hard cap, and notes what the machine cut.
+    fn collect(
+        &self,
+        mut body: DriverResponseBody,
+        first_page: Option<PageInfo>,
+        wanted: Option<usize>,
+    ) -> Result<(DriverResponseBody, ResultNotes), RpcError> {
+        let Some(mut page) = first_page else {
+            let notes = self.origin_notes(&mut body);
+            return Ok((body, notes));
         };
-        inner.challenge = None;
-        inner.armed = Some(Armed {
-            statement: statement.clone(),
-            confirmation,
-        });
-        Ok(statement)
-    }
+        let Some(primary) = primary_result_set(&mut body) else {
+            return Ok((body, ResultNotes::new()));
+        };
+        let mut dropped = false;
 
-    /// The armed answer when `statement` is the one it was armed for. It is
-    /// taken either way: an answer never waits for a different statement, and
-    /// it is good once.
-    pub(crate) fn take_armed(&self, statement: &str) -> Option<StatementConfirmation> {
-        let armed = self.inner().armed.take()?;
-        (armed.statement == statement).then_some(armed.confirmation)
+        loop {
+            if let Some(wanted) = wanted
+                && primary.result.rows.len() >= wanted
+            {
+                dropped |= primary.result.rows.len() > wanted;
+                primary.result.rows.truncate(wanted);
+                break;
+            }
+            let Some(cursor) = page.next_cursor.take() else {
+                break;
+            };
+
+            match self.ask(OperatorOp::FetchPage {
+                session_id: self.session_id.clone(),
+                cursor,
+            })? {
+                OperatorReply::PageFetched { rows, page: next } => {
+                    primary.result.rows.extend(rows);
+                    page = next;
+                }
+                OperatorReply::Error { code, message, .. } => {
+                    return Err(self.refusal(&code, &message));
+                }
+                _ => return Err(self.unexpected("a page")),
+            }
+        }
+
+        let mut notes = ResultNotes::new();
+        notes.insert(MACHINE_KEY.to_string(), self.machine.clone().into());
+        if page.truncated_at_hard_cap {
+            notes.insert(HARD_CAP_ROWS_KEY.to_string(), page.rows_retained.into());
+        }
+        if let Some(reason) = page.cursor_unavailable.as_deref() {
+            notes.insert(CURSOR_UNAVAILABLE_KEY.to_string(), sanitize(reason).into());
+        }
+        primary.rows_truncated = page.next_cursor.is_some()
+            || dropped
+            || page.truncated_at_hard_cap
+            || page.cursor_unavailable.is_some();
+
+        Ok((body, notes))
     }
 }
 
-/// The live sessions by the id the desktop gives their profile, so the UI can
-/// reach a session's challenge without holding the connection.
-#[derive(Default)]
-pub struct Sessions {
-    live: Mutex<HashMap<Uuid, Weak<SessionState>>>,
+impl DriverWire for Tunnel {
+    fn exchange(&self, request: DriverRequestEnvelope) -> Result<WireAnswer, RpcError> {
+        let DriverRequestEnvelope {
+            protocol_version,
+            request_id,
+            session_id,
+            body,
+            ..
+        } = request;
+        let (body, notes) = match body {
+            DriverRequestBody::CloseSession => (self.close()?, ResultNotes::new()),
+            body => self.tunnel(body)?,
+        };
+
+        Ok(WireAnswer {
+            response: DriverResponseEnvelope::ok(protocol_version, request_id, session_id, body),
+            notes,
+        })
+    }
 }
 
-impl Sessions {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+/// The rows a statement asked for. A browse takes what the machine keeps.
+fn row_limit(body: &DriverRequestBody) -> Option<usize> {
+    match body {
+        DriverRequestBody::Execute { request }
+        | DriverRequestBody::ExecuteWithHandle { request } => {
+            request.limit.map(|limit| limit as usize)
+        }
+        _ => None,
     }
+}
 
-    fn live(&self) -> MutexGuard<'_, HashMap<Uuid, Weak<SessionState>>> {
-        self.live.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn register(&self, profile_id: Uuid, state: &Arc<SessionState>) {
-        let mut live = self.live();
-        live.retain(|_, session| session.strong_count() > 0);
-        live.insert(profile_id, Arc::downgrade(state));
-    }
-
-    /// The session of a connected remote profile.
-    pub fn get(&self, profile_id: Uuid) -> Option<Arc<SessionState>> {
-        self.live().get(&profile_id).and_then(Weak::upgrade)
+/// The first result set of a body that carries rows: the one the machine pages.
+fn primary_result_set(body: &mut DriverResponseBody) -> Option<&mut ResultSetDto> {
+    match body {
+        DriverResponseBody::ExecuteResultSets { results }
+        | DriverResponseBody::ExecuteWithHandleResultSets { results, .. }
+        | DriverResponseBody::BrowseResultSets { results } => Some(&mut results.primary),
+        _ => None,
     }
 }
 

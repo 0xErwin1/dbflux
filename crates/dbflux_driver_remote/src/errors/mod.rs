@@ -9,7 +9,7 @@ const MAX_MESSAGE_CHARS: usize = 400;
 
 /// Server text goes into toasts and dialogs. The machine may be compromised,
 /// so controls and bidirectional overrides cannot reach the screen.
-pub(crate) fn sanitize(text: &str) -> String {
+pub fn sanitize(text: &str) -> String {
     text.chars()
         .map(|character| {
             let bidi = matches!(character, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');

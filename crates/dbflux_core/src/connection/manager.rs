@@ -319,6 +319,12 @@ pub enum PrepareConnectError {
     DriverNotRegistered {
         driver_id: String,
     },
+    /// A linked machine's profile whose driver the machine did not describe
+    /// and this build does not have, so nothing says what it can do.
+    RemoteDriverUnknown {
+        driver_id: String,
+        machine_name: String,
+    },
     ExternalDriverUnavailable {
         driver_id: String,
         socket_id: String,
@@ -342,6 +348,13 @@ impl std::fmt::Display for PrepareConnectError {
             Self::DriverNotRegistered { driver_id } => {
                 write!(f, "No driver registered for '{}'", driver_id)
             }
+            Self::RemoteDriverUnknown {
+                driver_id,
+                machine_name,
+            } => write!(
+                f,
+                "{machine_name} did not describe the driver '{driver_id}' and this build does not have it, so the connection cannot be opened. Update {machine_name} or install this driver here."
+            ),
             Self::ExternalDriverUnavailable {
                 driver_id,
                 socket_id,

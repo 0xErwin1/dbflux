@@ -7,18 +7,20 @@ use dbflux_core::{
     Connection, ConnectionProfile, DbConfig, DbDriver, DbError, DbKind, DriverCapabilities,
     DriverFormDef, DriverKey, DriverMetadata, FormValues,
 };
+use dbflux_driver_ipc::RpcClient;
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
 
-use crate::connection::RemoteConnection;
+use crate::confirm::ConfirmationPrompter;
+use crate::connection;
 use crate::errors::{server_error, transport_error};
-use crate::session::{SessionState, Sessions};
+use crate::session::Tunnel;
 use crate::transport::RemoteTransport;
 
-/// What a link cannot serve, whatever the remote profile's driver declares.
+/// What the tunnel cannot carry, whatever the remote profile's driver
+/// declares: the driver protocol has no request for them, and the machine's
+/// statement timeout is its own.
 fn unserved() -> DriverCapabilities {
     DriverCapabilities::QUERY_TIMEOUT
-        | DriverCapabilities::KV_SCAN
-        | DriverCapabilities::ROOT_SECTIONS
         | DriverCapabilities::DASHBOARD_SYNC
         | DriverCapabilities::DASHBOARD_IMPORT
         | DriverCapabilities::INSTANCE_METRICS
@@ -32,10 +34,10 @@ fn unserved() -> DriverCapabilities {
         | DriverCapabilities::SECRET_STORE
 }
 
-/// The local driver's metadata for a remote profile, without what a link
-/// cannot serve or certify.
-pub fn remote_metadata(local: &DriverMetadata) -> DriverMetadata {
-    let mut metadata = local.clone();
+/// The metadata a machine reported for a profile's driver, without what the
+/// tunnel cannot serve or certify.
+pub fn remote_metadata(reported: &DriverMetadata) -> DriverMetadata {
+    let mut metadata = reported.clone();
     metadata.capabilities.remove(unserved());
     if let Some(transactions) = metadata.transactions.as_mut() {
         transactions.supports_read_only = false;
@@ -43,15 +45,15 @@ pub fn remote_metadata(local: &DriverMetadata) -> DriverMetadata {
     metadata
 }
 
-/// One machine's driver. The machine's profiles share it; the profile's own
-/// driver supplies the metadata.
+/// One machine's driver, for one profile's driver. The metadata is what the
+/// machine reported for it.
 pub struct RemoteDriver {
     transport: Arc<dyn RemoteTransport>,
     machine_name: String,
     kind: DbKind,
     metadata: DriverMetadata,
     form: DriverFormDef,
-    sessions: Arc<Sessions>,
+    prompter: Option<Arc<dyn ConfirmationPrompter>>,
 }
 
 impl RemoteDriver {
@@ -59,16 +61,52 @@ impl RemoteDriver {
         transport: Arc<dyn RemoteTransport>,
         machine_name: String,
         kind: DbKind,
-        local_metadata: &DriverMetadata,
-        sessions: Arc<Sessions>,
+        reported_metadata: &DriverMetadata,
+        prompter: Option<Arc<dyn ConfirmationPrompter>>,
     ) -> Self {
         Self {
             transport,
             machine_name,
             kind,
-            metadata: remote_metadata(local_metadata),
+            metadata: remote_metadata(reported_metadata),
             form: DriverFormDef { tabs: Vec::new() },
-            sessions,
+            prompter,
+        }
+    }
+
+    /// Opens the machine's session for `profile` and the driver protocol's
+    /// client over it.
+    #[allow(clippy::result_large_err)]
+    fn open_connection(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Result<(String, dbflux_driver_ipc::IpcConnection), DbError> {
+        let origin = profile.runtime.origin.as_ref().ok_or_else(|| {
+            DbError::InvalidProfile("a remote profile carries no machine origin".to_string())
+        })?;
+        let session_id = self.open_session(&origin.profile_id)?;
+
+        let tunnel = Tunnel::new(
+            self.transport.clone(),
+            self.machine_name.clone(),
+            profile.name.clone(),
+            profile.environment,
+            session_id.clone(),
+            self.prompter.clone(),
+        );
+        let opened = RpcClient::over_wire(Arc::new(tunnel))
+            .map_err(DbError::from)
+            .and_then(|client| {
+                let opened = client.open_session("", None, None).map_err(DbError::from)?;
+                connection::connect(Arc::new(client), opened)
+            });
+
+        match opened {
+            Ok(connection) => Ok((session_id, connection)),
+            Err(error) => {
+                self.close_session(session_id);
+                Err(error)
+            }
         }
     }
 
@@ -146,37 +184,19 @@ impl DbDriver for RemoteDriver {
         _password: Option<&SecretString>,
         _ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let origin = profile.runtime.origin.as_ref().ok_or_else(|| {
-            DbError::InvalidProfile("a remote profile carries no machine origin".to_string())
-        })?;
-        if self.metadata.category != dbflux_core::DatabaseCategory::Relational {
-            return Err(DbError::NotSupported(format!(
-                "{} is a {} connection; only relational connections can be browsed over a link",
-                profile.name, self.metadata.display_name
-            )));
-        }
+        let (_, connection) = self.open_connection(profile)?;
 
-        let session_id = self.open_session(&origin.profile_id)?;
-        let state = Arc::new(SessionState::default());
-        self.sessions.register(profile.id, &state);
-
-        Ok(Box::new(RemoteConnection::new(
-            self.transport.clone(),
-            self.machine_name.clone(),
-            session_id,
-            self.kind,
-            self.metadata.clone(),
-            state,
-        )))
+        Ok(Box::new(connection))
     }
 
+    /// Reaches the database through the machine, which a session alone does
+    /// not: the machine opens its connection on the session's first use.
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
-        let origin = profile.runtime.origin.as_ref().ok_or_else(|| {
-            DbError::InvalidProfile("a remote profile carries no machine origin".to_string())
-        })?;
-        let session_id = self.open_session(&origin.profile_id)?;
+        let (session_id, connection) = self.open_connection(profile)?;
+        let reached = connection.ping();
         self.close_session(session_id);
-        Ok(())
+
+        reached
     }
 }
 

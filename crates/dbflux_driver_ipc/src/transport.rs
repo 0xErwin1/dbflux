@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dbflux_core::DbError;
@@ -31,8 +32,59 @@ struct RpcClientInner {
     next_id: u64,
 }
 
+/// What carries a client's requests to the host that serves them.
+///
+/// The socket is the usual one. A wire is for a peer that is not a socket of
+/// its own, such as a linked machine whose operator channel tunnels the same
+/// requests: the typed calls, the version checks and the schema strategy of
+/// [`RpcClient`] and of the connection built on it stay the ones every driver
+/// host gets.
+enum Channel {
+    Socket(Arc<Mutex<RpcClientInner>>),
+    Wire {
+        wire: Arc<dyn DriverWire>,
+        next_id: AtomicU64,
+    },
+}
+
+/// Delivers one request envelope to a peer and returns its answer.
+///
+/// The answer is the single envelope the peer produced for the request; a peer
+/// that streams audit frames handles them itself, and a failure the caller
+/// should see as a [`DbError`] of its own is returned as
+/// [`RpcError::Remote`].
+pub trait DriverWire: Send + Sync {
+    fn exchange(&self, request: DriverRequestEnvelope) -> Result<WireAnswer, RpcError>;
+}
+
+/// What a result carries beyond its rows, by key: the wire's own facts about
+/// how the rows came (a page cut, a result cut at a cap), set on the result's
+/// `metadata_extra`.
+pub type ResultNotes = HashMap<String, serde_json::Value>;
+
+/// A peer's answer to one request, with the notes about it.
+pub struct WireAnswer {
+    pub response: DriverResponseEnvelope,
+    pub notes: ResultNotes,
+}
+
+fn with_notes(
+    mut result: dbflux_core::QueryResult,
+    notes: &ResultNotes,
+) -> dbflux_core::QueryResult {
+    if !notes.is_empty() {
+        let extra = result.metadata_extra.get_or_insert_with(Default::default);
+        extra.extend(
+            notes
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    result
+}
+
 pub struct RpcClient {
-    inner: Arc<Mutex<RpcClientInner>>,
+    channel: Channel,
     hello: DriverHelloResponse,
     /// Socket registry ID (`rpc:<socket_id>`) for correlation and logging.
     socket_id: String,
@@ -60,6 +112,9 @@ pub enum RpcError {
     UnsupportedMethod(String),
     #[error("timeout")]
     Timeout,
+    /// The peer's refusal or failure, already in the form the caller shows.
+    #[error("{0}")]
+    Remote(Box<DbError>),
 }
 
 impl From<RpcError> for DbError {
@@ -72,6 +127,7 @@ impl From<RpcError> for DbError {
             RpcError::Protocol(msg) => DbError::QueryFailed(msg.into()),
             RpcError::ConnectionFailed(msg) => DbError::ConnectionFailed(msg.into()),
             RpcError::Io(e) => DbError::IoError(e),
+            RpcError::Remote(error) => *error,
         }
     }
 }
@@ -100,7 +156,7 @@ impl RpcClient {
         let audit_emit_capability = hello.capabilities.contains(&DriverCapability::AuditEmit);
 
         let client = Self {
-            inner: Arc::new(Mutex::new(inner)),
+            channel: Channel::Socket(Arc::new(Mutex::new(inner))),
             hello,
             socket_id,
             audit_emit_capability,
@@ -149,7 +205,27 @@ impl RpcClient {
         }
     }
 
-    fn perform_hello(inner: &mut RpcClientInner) -> Result<DriverHelloResponse, RpcError> {
+    /// Builds a client over a [`DriverWire`] and performs the hello through it:
+    /// the peer describes its driver (kind, metadata, form) in the answer.
+    pub fn over_wire(wire: Arc<dyn DriverWire>) -> Result<Self, RpcError> {
+        let request = Self::hello_request();
+        let WireAnswer { response, .. } = wire.exchange(request.clone())?;
+        let hello = Self::accept_hello(&request, response)?;
+
+        Ok(Self {
+            channel: Channel::Wire {
+                wire,
+                next_id: AtomicU64::new(request.request_id),
+            },
+            hello,
+            socket_id: String::new(),
+            audit_emit_capability: false,
+            audit_emitter: None,
+            session_correlation_ids: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn hello_request() -> DriverRequestEnvelope {
         // The process-global store is the primary source; the caller-supplied
         // environment variable remains the fallback for processes that never
         // initialized the store (e.g. standalone `dbflux mcp`).
@@ -162,7 +238,7 @@ impl RpcClient {
                     .filter(|token| !token.is_empty())
             });
 
-        let request = DriverRequestEnvelope::new(
+        DriverRequestEnvelope::new(
             DRIVER_RPC_VERSION,
             0,
             DriverRequestBody::Hello(DriverHelloRequest {
@@ -177,11 +253,22 @@ impl RpcClient {
                 ],
                 auth_token,
             }),
-        );
+        )
+    }
+
+    fn perform_hello(inner: &mut RpcClientInner) -> Result<DriverHelloResponse, RpcError> {
+        let request = Self::hello_request();
 
         framing::send_msg(&mut inner.stream, &request)?;
         let response: DriverResponseEnvelope = framing::recv_msg(&mut inner.stream)?;
 
+        Self::accept_hello(&request, response)
+    }
+
+    fn accept_hello(
+        request: &DriverRequestEnvelope,
+        response: DriverResponseEnvelope,
+    ) -> Result<DriverHelloResponse, RpcError> {
         if response.request_id != request.request_id {
             return Err(RpcError::Protocol(format!(
                 "Request ID mismatch during hello: sent {}, got {}",
@@ -267,18 +354,23 @@ impl RpcClient {
         request: &dbflux_core::QueryRequest,
     ) -> Result<dbflux_core::QueryResult, RpcError> {
         let dto = dbflux_ipc::driver_protocol::QueryRequestDto::from(request);
-        let body = self.call(
+        let (body, notes) = self.call_noted(
             Some(session_id),
             DriverRequestBody::Execute { request: dto },
         )?;
 
         match body {
-            DriverResponseBody::ExecuteResult { result } => Ok(result.into()),
+            DriverResponseBody::ExecuteResult { result } => Ok(with_notes(result.into(), &notes)),
             DriverResponseBody::ExecuteResultWithTruncation {
                 result,
                 rows_truncated,
-            } => Ok(truncatable_result(result, rows_truncated)),
-            DriverResponseBody::ExecuteResultSets { results } => Ok(results.into()),
+            } => Ok(with_notes(
+                truncatable_result(result, rows_truncated),
+                &notes,
+            )),
+            DriverResponseBody::ExecuteResultSets { results } => {
+                Ok(with_notes(results.into(), &notes))
+            }
             DriverResponseBody::Error(e) => Err(RpcError::Driver(e.message)),
             _ => Err(RpcError::Protocol("Unexpected response to Execute".into())),
         }
@@ -290,22 +382,25 @@ impl RpcClient {
         request: &dbflux_core::QueryRequest,
     ) -> Result<(Uuid, dbflux_core::QueryResult), RpcError> {
         let dto = dbflux_ipc::driver_protocol::QueryRequestDto::from(request);
-        let body = self.call(
+        let (body, notes) = self.call_noted(
             Some(session_id),
             DriverRequestBody::ExecuteWithHandle { request: dto },
         )?;
 
         match body {
             DriverResponseBody::ExecuteWithHandleResult { handle_id, result } => {
-                Ok((handle_id, result.into()))
+                Ok((handle_id, with_notes(result.into(), &notes)))
             }
             DriverResponseBody::ExecuteWithHandleResultWithTruncation {
                 handle_id,
                 result,
                 rows_truncated,
-            } => Ok((handle_id, truncatable_result(result, rows_truncated))),
+            } => Ok((
+                handle_id,
+                with_notes(truncatable_result(result, rows_truncated), &notes),
+            )),
             DriverResponseBody::ExecuteWithHandleResultSets { handle_id, results } => {
-                Ok((handle_id, results.into()))
+                Ok((handle_id, with_notes(results.into(), &notes)))
             }
             DriverResponseBody::Error(e) => Err(RpcError::Driver(e.message)),
             _ => Err(RpcError::Protocol(
@@ -459,11 +554,14 @@ impl RpcClient {
         session_id: Uuid,
         request: dbflux_core::TableBrowseRequest,
     ) -> Result<dbflux_core::QueryResult, RpcError> {
-        let body = self.call(Some(session_id), DriverRequestBody::BrowseTable { request })?;
+        let (body, notes) =
+            self.call_noted(Some(session_id), DriverRequestBody::BrowseTable { request })?;
 
         match body {
-            DriverResponseBody::BrowseResult { result } => Ok(result.into()),
-            DriverResponseBody::BrowseResultSets { results } => Ok(results.into()),
+            DriverResponseBody::BrowseResult { result } => Ok(with_notes(result.into(), &notes)),
+            DriverResponseBody::BrowseResultSets { results } => {
+                Ok(with_notes(results.into(), &notes))
+            }
             DriverResponseBody::Error(e) => Err(RpcError::Driver(e.message)),
             _ => Err(RpcError::Protocol(
                 "Unexpected response to BrowseTable".into(),
@@ -492,7 +590,7 @@ impl RpcClient {
         session_id: Uuid,
         request: dbflux_core::CollectionBrowseRequest,
     ) -> Result<dbflux_core::QueryResult, RpcError> {
-        let body = self.call(
+        let (body, notes) = self.call_noted(
             Some(session_id),
             DriverRequestBody::BrowseCollection {
                 request: request.into(),
@@ -500,8 +598,10 @@ impl RpcClient {
         )?;
 
         match body {
-            DriverResponseBody::BrowseResult { result } => Ok(result.into()),
-            DriverResponseBody::BrowseResultSets { results } => Ok(results.into()),
+            DriverResponseBody::BrowseResult { result } => Ok(with_notes(result.into(), &notes)),
+            DriverResponseBody::BrowseResultSets { results } => {
+                Ok(with_notes(results.into(), &notes))
+            }
             DriverResponseBody::Error(e) => Err(RpcError::Driver(e.message)),
             _ => Err(RpcError::Protocol(
                 "Unexpected response to BrowseCollection".into(),
@@ -535,11 +635,14 @@ impl RpcClient {
         session_id: Uuid,
         request: dbflux_core::ExplainRequest,
     ) -> Result<dbflux_core::QueryResult, RpcError> {
-        let body = self.call(Some(session_id), DriverRequestBody::Explain { request })?;
+        let (body, notes) =
+            self.call_noted(Some(session_id), DriverRequestBody::Explain { request })?;
 
         match body {
-            DriverResponseBody::BrowseResult { result } => Ok(result.into()),
-            DriverResponseBody::BrowseResultSets { results } => Ok(results.into()),
+            DriverResponseBody::BrowseResult { result } => Ok(with_notes(result.into(), &notes)),
+            DriverResponseBody::BrowseResultSets { results } => {
+                Ok(with_notes(results.into(), &notes))
+            }
             DriverResponseBody::Error(e) => Err(RpcError::Driver(e.message)),
             _ => Err(RpcError::Protocol("Unexpected response to Explain".into())),
         }
@@ -550,14 +653,16 @@ impl RpcClient {
         session_id: Uuid,
         request: dbflux_core::DescribeRequest,
     ) -> Result<dbflux_core::QueryResult, RpcError> {
-        let body = self.call(
+        let (body, notes) = self.call_noted(
             Some(session_id),
             DriverRequestBody::DescribeTable { request },
         )?;
 
         match body {
-            DriverResponseBody::BrowseResult { result } => Ok(result.into()),
-            DriverResponseBody::BrowseResultSets { results } => Ok(results.into()),
+            DriverResponseBody::BrowseResult { result } => Ok(with_notes(result.into(), &notes)),
+            DriverResponseBody::BrowseResultSets { results } => {
+                Ok(with_notes(results.into(), &notes))
+            }
             DriverResponseBody::Error(e) => Err(RpcError::Driver(e.message)),
             _ => Err(RpcError::Protocol(
                 "Unexpected response to DescribeTable".into(),
@@ -902,10 +1007,20 @@ impl RpcClient {
         session_id: Option<Uuid>,
         body: DriverRequestBody,
     ) -> Result<DriverResponseBody, RpcError> {
+        self.call_noted(session_id, body).map(|(body, _)| body)
+    }
+
+    /// [`Self::call`] that also returns what the wire noted about the answer,
+    /// for the calls whose result carries it.
+    fn call_noted(
+        &self,
+        session_id: Option<Uuid>,
+        body: DriverRequestBody,
+    ) -> Result<(DriverResponseBody, ResultNotes), RpcError> {
         // Pass request_id=0; send_raw assigns the actual ID inside the lock.
         let envelope = build_call_request_envelope(self.selected_version(), 0, body, session_id);
-        let response = self.send_raw(envelope)?;
-        Ok(response.body)
+        let (response, notes) = self.send_raw(envelope)?;
+        Ok((response.body, notes))
     }
 
     /// Helper for requests where we only need to verify the response matches
@@ -944,11 +1059,27 @@ impl RpcClient {
     fn send_raw(
         &self,
         mut request: DriverRequestEnvelope,
-    ) -> Result<DriverResponseEnvelope, RpcError> {
+    ) -> Result<(DriverResponseEnvelope, ResultNotes), RpcError> {
         let request_session_id = request.session_id;
 
-        let mut guard = self
-            .inner
+        let inner = match &self.channel {
+            Channel::Socket(inner) => inner,
+            Channel::Wire { wire, next_id } => {
+                request.request_id = next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                let WireAnswer { response, notes } = wire.exchange(request.clone())?;
+
+                if response.request_id != request.request_id {
+                    return Err(RpcError::Protocol("Request ID mismatch".into()));
+                }
+                validate_response_protocol_version(
+                    request.protocol_version,
+                    response.protocol_version,
+                )?;
+                return Ok((response, notes));
+            }
+        };
+
+        let mut guard = inner
             .lock()
             .map_err(|_| RpcError::Protocol("RPC client mutex poisoned".into()))?;
 
@@ -990,7 +1121,7 @@ impl RpcClient {
                     // Loop to consume the next frame regardless of capability/emitter.
                     continue;
                 }
-                _ => return Ok(response),
+                _ => return Ok((response, ResultNotes::new())),
             }
         }
     }
@@ -1666,6 +1797,117 @@ mod tests {
             hello.auth_token.as_deref(),
             Some(expected.as_str()),
             "hello must carry the caller-supplied environment token when the store is empty"
+        );
+    }
+
+    /// A peer that is not a socket: it answers the hello, a ping and a
+    /// statement, with a note on the statement's answer, and refuses the
+    /// rest the way a machine's tunnel does.
+    struct ScriptedWire;
+
+    impl super::DriverWire for ScriptedWire {
+        fn exchange(
+            &self,
+            request: dbflux_ipc::driver_protocol::DriverRequestEnvelope,
+        ) -> Result<super::WireAnswer, super::RpcError> {
+            use dbflux_ipc::driver_protocol::{
+                DriverHelloResponse, DriverResponseBody, DriverResponseEnvelope, QueryResultDto,
+                QueryResultSetsDto, QueryResultShapeDto, ResultSetDto,
+            };
+
+            let mut notes = super::ResultNotes::new();
+            let body = match request.body {
+                DriverRequestBody::Hello(_) => DriverResponseBody::Hello(DriverHelloResponse {
+                    server_name: "wire".to_string(),
+                    server_version: "1".to_string(),
+                    selected_version: dbflux_ipc::DRIVER_RPC_VERSION,
+                    capabilities: Vec::new(),
+                    driver_kind: dbflux_core::DbKind::Postgres,
+                    driver_metadata: dbflux_core::DriverMetadataBuilder::new(
+                        "wire",
+                        "Wire",
+                        dbflux_core::DatabaseCategory::Relational,
+                        dbflux_core::QueryLanguage::Sql,
+                    )
+                    .build(),
+                    form_definition: dbflux_core::DriverFormDef { tabs: Vec::new() },
+                    settings_schema: None,
+                }),
+                DriverRequestBody::Ping => DriverResponseBody::Pong,
+                DriverRequestBody::Execute { .. } => {
+                    notes.insert("remote_hard_cap_rows".to_string(), 10_000.into());
+                    DriverResponseBody::ExecuteResultSets {
+                        results: QueryResultSetsDto {
+                            primary: ResultSetDto {
+                                result: QueryResultDto {
+                                    shape: QueryResultShapeDto::Table,
+                                    columns: Vec::new(),
+                                    rows: Vec::new(),
+                                    affected_rows: None,
+                                    execution_time_ms: 0,
+                                    text_body: None,
+                                    raw_bytes: None,
+                                    next_page_token: None,
+                                },
+                                rows_truncated: true,
+                            },
+                            additional: Vec::new(),
+                        },
+                    }
+                }
+                _ => {
+                    return Err(super::RpcError::Remote(Box::new(
+                        dbflux_core::DbError::PermissionDenied("refused by the wire".into()),
+                    )));
+                }
+            };
+
+            Ok(super::WireAnswer {
+                response: DriverResponseEnvelope::ok(
+                    request.protocol_version,
+                    request.request_id,
+                    request.session_id,
+                    body,
+                ),
+                notes,
+            })
+        }
+    }
+
+    #[test]
+    fn a_client_over_a_wire_does_its_hello_and_numbers_its_requests_through_it() {
+        let client = RpcClient::over_wire(std::sync::Arc::new(ScriptedWire)).expect("hello");
+
+        assert_eq!(client.hello_response().server_name, "wire");
+        client.ping(Uuid::nil()).expect("a ping through the wire");
+    }
+
+    #[test]
+    fn what_the_wire_notes_lands_on_the_result_it_belongs_to() {
+        let client = RpcClient::over_wire(std::sync::Arc::new(ScriptedWire)).expect("hello");
+
+        let result = client
+            .execute(Uuid::nil(), &dbflux_core::QueryRequest::new("SELECT 1"))
+            .expect("the statement runs");
+
+        assert!(result.rows_truncated());
+        let extra = result.metadata_extra.expect("the note is on the result");
+        assert_eq!(extra["remote_hard_cap_rows"], serde_json::json!(10_000));
+    }
+
+    #[test]
+    fn a_failure_the_wire_words_reaches_the_caller_as_its_own_error() {
+        let client = RpcClient::over_wire(std::sync::Arc::new(ScriptedWire)).expect("hello");
+
+        let failure = dbflux_core::DbError::from(
+            client
+                .list_databases(Uuid::nil())
+                .expect_err("the wire refuses"),
+        );
+
+        assert!(
+            matches!(failure, dbflux_core::DbError::PermissionDenied(_)),
+            "{failure:?}"
         );
     }
 }

@@ -1,9 +1,14 @@
 //! A connection that runs on a linked machine through the operator protocol.
 //!
-//! The desktop's own driver for the remote profile's database supplies the
-//! metadata and the quoting; the statements, the schema and the rows go
-//! through a [`RemoteTransport`], the one machine's operator channel.
+//! The machine's operator channel tunnels the driver protocol, so a remote
+//! profile is served by the same client an external driver host gets
+//! ([`dbflux_driver_ipc::IpcConnection`]), over a [`RemoteTransport`] instead
+//! of a socket. The metadata is what the machine reports for the profile's
+//! driver; the statements, the schema, the rows, the writes and the
+//! confirmations go through the machine, which applies the profile's own
+//! rules.
 
+mod confirm;
 mod connection;
 mod dialect;
 mod driver;
@@ -12,10 +17,12 @@ mod language;
 mod session;
 mod transport;
 
-pub use connection::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_ROWS_KEY, RemoteConnection};
+pub use confirm::{ConfirmationPrompter, ConfirmationRequest};
+pub use dbflux_ipc::daemon_socket::{MAX_RETAINED_BYTES, MAX_RETAINED_ROWS};
 pub use dialect::MetadataSqlDialect;
 pub use driver::{RemoteDriver, remote_metadata};
-pub use session::{ConfirmError, PendingChallenge, SessionState, Sessions};
+pub use errors::sanitize as sanitize_machine_text;
+pub use session::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY};
 pub use transport::{RemoteTransport, TransportError};
 
 #[cfg(test)]

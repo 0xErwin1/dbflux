@@ -286,7 +286,7 @@ impl AppState {
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
             machines_host: std::sync::OnceLock::new(),
             remote_profiles: crate::machine_links::RemoteProfiles::default(),
-            remote_sessions: dbflux_driver_remote::Sessions::new(),
+            remote_confirmations: crate::machine_links::RemoteConfirmations::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
             #[cfg(feature = "mcp")]

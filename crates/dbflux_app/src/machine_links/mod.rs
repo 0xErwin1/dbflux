@@ -22,9 +22,11 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+mod confirmations;
 mod remote;
 mod transport;
 
+pub use confirmations::{PendingConfirmation, RemoteConfirmations};
 pub use remote::{RemoteProfileEntry, RemoteProfiles};
 pub use transport::MachineTransport;
 

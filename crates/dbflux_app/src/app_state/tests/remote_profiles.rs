@@ -38,7 +38,7 @@ fn a_listed_profile_is_remote_and_a_forgotten_one_is_not() {
 }
 
 #[test]
-fn a_profile_whose_driver_this_desktop_lacks_says_which() {
+fn a_profile_whose_driver_nobody_describes_says_which_and_who_did_not() {
     let mut state = state();
     state.replace_remote_profiles("m1", "vps-agents", vec![summary("p1", "no-such-driver")]);
     let id = state.remote_profiles().for_machine("m1")[0].local_id;
@@ -47,10 +47,75 @@ fn a_profile_whose_driver_this_desktop_lacks_says_which() {
 
     assert_eq!(
         failure,
-        PrepareConnectError::DriverNotRegistered {
-            driver_id: "no-such-driver".to_string()
+        PrepareConnectError::RemoteDriverUnknown {
+            driver_id: "no-such-driver".to_string(),
+            machine_name: "vps-agents".to_string(),
         }
     );
+    let message = failure.to_string();
+    assert!(message.contains("vps-agents did not describe the driver 'no-such-driver'"));
+    assert!(message.contains("this build does not have it"));
+}
+
+fn described(id: &str, display_name: &str) -> dbflux_core::DriverMetadata {
+    dbflux_core::DriverMetadataBuilder::new(
+        id,
+        display_name,
+        dbflux_core::DatabaseCategory::Document,
+        dbflux_core::QueryLanguage::MongoQuery,
+    )
+    .build()
+}
+
+#[test]
+fn what_the_machine_reports_about_a_driver_wins_over_the_local_registry() {
+    let mut state = state();
+    let mut reported = summary("p1", "postgres");
+    reported.driver_metadata = Some(described("postgres", "Reported by the machine"));
+    state.replace_remote_profiles("m1", "vps-agents", vec![reported]);
+    let entry = state.remote_profiles().for_machine("m1")[0].clone();
+
+    let metadata = state.remote_driver_metadata(&entry).expect("described");
+
+    assert_eq!(metadata.display_name, "Reported by the machine");
+    assert_eq!(metadata.category, dbflux_core::DatabaseCategory::Document);
+}
+
+#[test]
+fn a_machine_that_reports_nothing_falls_back_to_the_local_driver_of_that_id() {
+    let mut state = state();
+    state.replace_remote_profiles("m1", "vps-agents", vec![summary("p1", "postgres")]);
+    let entry = state.remote_profiles().for_machine("m1")[0].clone();
+
+    let metadata = state.remote_driver_metadata(&entry);
+
+    match state.drivers().get("postgres") {
+        Some(local) => assert_eq!(metadata.expect("local").id, local.metadata().id),
+        None => assert!(metadata.is_none()),
+    }
+}
+
+#[test]
+fn a_profile_is_drawn_with_the_builtin_kind_of_its_reported_driver_id() {
+    let mut state = state();
+    let mut reported = summary("p1", "mongodb");
+    reported.driver_metadata = Some(described("mongodb", "MongoDB"));
+    state.replace_remote_profiles("m1", "vps-agents", vec![reported]);
+    let entry = state.remote_profiles().for_machine("m1")[0].clone();
+
+    assert_eq!(
+        state.remote_driver_kind(&entry),
+        Some(dbflux_core::DbKind::MongoDB)
+    );
+    assert_eq!(state.remote_display_profiles().len(), 1);
+}
+
+#[test]
+fn the_questions_of_the_machines_have_one_place_to_be_taken_from() {
+    let state = state();
+
+    assert!(state.remote_confirmations().take_questions().is_some());
+    assert!(state.remote_confirmations().take_questions().is_none());
 }
 
 #[test]

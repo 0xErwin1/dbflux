@@ -3739,6 +3739,7 @@ name = "dbflux_driver_remote"
 version = "0.13.0-dev.0"
 dependencies = [
  "dbflux_core",
+ "dbflux_driver_ipc",
  "dbflux_ipc",
  "log",
  "serde_json",

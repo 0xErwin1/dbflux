@@ -76,7 +76,6 @@ mod live_output;
 pub(crate) mod pane;
 mod plan_tab;
 mod query_error;
-mod remote_confirmation;
 mod render;
 mod results_split;
 mod snippet_insert;
@@ -581,9 +580,6 @@ pub(super) struct PendingActions {
     /// `run_query_text` on the next execution path; bypasses the text inputs.
     window_override: Option<(i64, i64)>,
     dangerous_query: Option<PendingDangerousQuery>,
-    /// The session whose machine asked for the confirmation the dangerous
-    /// query dialog is showing, when it is the machine that asked.
-    remote_confirmation: Option<std::sync::Arc<dbflux_driver_remote::SessionState>>,
     script_confirm: Option<PendingScriptConfirm>,
     routine_definition: Option<String>,
     error: Option<String>,

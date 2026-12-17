@@ -1382,13 +1382,6 @@ impl CodeDocument {
         self.focus(window, cx);
         cx.notify();
 
-        // The machine that challenged the statement checks the phrase and
-        // every rule again; this only carries the answer to it.
-        if let Some(session) = self.pending.remote_confirmation.take() {
-            self.run_confirmed_remote_query(session, pending, window, cx);
-            return;
-        }
-
         // A statement confirmed only for its environment goes back through
         // the normal run, so validation and the source context still apply.
         if pending.kind.is_none() {
@@ -1562,9 +1555,6 @@ impl CodeDocument {
 
     pub(super) fn cancel_dangerous_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending.dangerous_query = None;
-        if let Some(session) = self.pending.remote_confirmation.take() {
-            session.dismiss_challenge();
-        }
         self.dangerous_query_focus.restore(cx);
         self.focus(window, cx);
         cx.notify();
@@ -1853,7 +1843,6 @@ impl CodeDocument {
                 record.rows_affected = Some(row_count);
                 let arc_result = Arc::new(qr);
                 record.result = Some(arc_result.clone());
-                self.report_remote_result_cut(metadata_extra.as_ref(), cx);
 
                 let (database, connection_name) = self
                     .connection_id
@@ -2021,18 +2010,6 @@ impl CodeDocument {
 
                 let error_msg = e.to_string();
                 record.error = Some(error_msg.clone());
-
-                // A linked machine that wants the statement confirmed has not
-                // failed it: the dialog asks, and the statement runs again
-                // with the answer.
-                if !is_script
-                    && let Some((session, challenge)) =
-                        self.remote_challenge_for(&pending.query, cx)
-                {
-                    let in_new_tab = self.result_tabs.run_in_new_tab;
-                    self.ask_remote_confirmation(session, challenge, in_new_tab, window, cx);
-                    return;
-                }
 
                 self.state = DocumentState::Error;
                 let has_marker =
@@ -6818,39 +6795,6 @@ mod auto_refresh_tests {
         });
     }
 
-    fn challenge_for(
-        statement: &str,
-        expires_in_ms: u64,
-    ) -> std::sync::Arc<dbflux_driver_remote::SessionState> {
-        let state = std::sync::Arc::new(dbflux_driver_remote::SessionState::default());
-        state.record_challenge(
-            statement,
-            dbflux_ipc::daemon_socket::ConfirmationChallenge {
-                token: "token-1".to_string(),
-                phrase: "fake".to_string(),
-                reasons: vec!["dangerous:delete_no_where".to_string()],
-                expires_in_ms,
-            },
-        );
-        state
-    }
-
-    fn register_session(
-        window: &mut VisualTestContext,
-        document: &Entity<CodeDocument>,
-        session: &std::sync::Arc<dbflux_driver_remote::SessionState>,
-    ) {
-        window.update(|_, cx| {
-            let profile_id = document.read(cx).connection_id.expect("connected");
-            document
-                .read(cx)
-                .app_state
-                .read(cx)
-                .remote_sessions()
-                .register(profile_id, session);
-        });
-    }
-
     #[gpui::test]
     fn a_connection_that_runs_on_a_machine_says_where_and_a_local_one_does_not(
         cx: &mut TestAppContext,
@@ -6876,159 +6820,5 @@ mod auto_refresh_tests {
             )
         });
         assert!(!banner && !chip);
-    }
-
-    #[gpui::test]
-    fn a_statement_the_machine_challenges_asks_for_the_phrase_and_runs_again_with_the_answer(
-        cx: &mut TestAppContext,
-    ) {
-        let statement = "UPDATE users SET nickname = 'a' WHERE id = 1";
-        let driver =
-            FakeDriver::new(DbKind::SQLite).with_query_error(statement, "needs a confirmation");
-        let (document, _toasts, window) =
-            open_connected_configured(cx, &driver, statement, |profile, _| on_machine(profile));
-        let session = challenge_for(statement, 60_000);
-        register_session(window, &document, &session);
-
-        run_query(window, &document);
-
-        assert!(
-            typed_prompt_is_open(window, &document),
-            "the machine's challenge opens the dialog"
-        );
-        let asked_for = window.update(|_, cx| {
-            document
-                .read(cx)
-                .pending
-                .dangerous_query
-                .as_ref()
-                .and_then(|pending| pending.typed.as_ref())
-                .map(|typed| typed.connection_name.clone())
-        });
-        assert_eq!(
-            asked_for.as_deref(),
-            Some("fake"),
-            "the phrase is the machine's"
-        );
-
-        driver.set_query_outcome(
-            statement,
-            dbflux_test_support::fake_driver::FakeQueryOutcome::Success(Box::new(
-                dbflux_core::QueryResult::empty(),
-            )),
-        );
-        type_name(window, &document, "wrong");
-        press_run_anyway(window, &document);
-        assert!(
-            typed_prompt_is_open(window, &document),
-            "a wrong phrase leaves the dialog open"
-        );
-        assert_eq!(
-            executed(&driver).len(),
-            1,
-            "nothing runs until the phrase is right"
-        );
-
-        type_name(window, &document, "fake");
-        press_run_anyway(window, &document);
-
-        assert!(!typed_prompt_is_open(window, &document));
-        assert_eq!(executed(&driver).len(), 2, "the statement ran again once");
-        assert!(session.pending_challenge().is_none());
-    }
-
-    #[gpui::test]
-    fn cancelling_the_machines_challenge_leaves_nothing_to_answer(cx: &mut TestAppContext) {
-        let statement = "UPDATE users SET nickname = 'a' WHERE id = 1";
-        let driver =
-            FakeDriver::new(DbKind::SQLite).with_query_error(statement, "needs a confirmation");
-        let (document, _toasts, window) =
-            open_connected_configured(cx, &driver, statement, |profile, _| on_machine(profile));
-        let session = challenge_for(statement, 60_000);
-        register_session(window, &document, &session);
-        run_query(window, &document);
-
-        window.update(|window, cx| {
-            document.update(cx, |document, cx| {
-                document.cancel_dangerous_query(window, cx)
-            });
-        });
-
-        assert!(!typed_prompt_is_open(window, &document));
-        assert!(session.pending_challenge().is_none());
-        assert_eq!(executed(&driver).len(), 1);
-    }
-
-    #[gpui::test]
-    fn an_expired_challenge_says_so_and_does_not_run_the_statement(cx: &mut TestAppContext) {
-        let statement = "UPDATE users SET nickname = 'a' WHERE id = 1";
-        let driver =
-            FakeDriver::new(DbKind::SQLite).with_query_error(statement, "needs a confirmation");
-        let (document, toasts, window) =
-            open_connected_configured(cx, &driver, statement, |profile, _| on_machine(profile));
-        let session = challenge_for(statement, 0);
-        register_session(window, &document, &session);
-        run_query(window, &document);
-
-        type_name(window, &document, "fake");
-        press_run_anyway(window, &document);
-
-        let expected = dbflux_i18n::t!("machines.confirm.expired");
-        assert_eq!(
-            window.update(|_, cx| toasts.read(cx).last_toast_title()),
-            Some(expected)
-        );
-        assert_eq!(executed(&driver).len(), 1);
-    }
-
-    #[gpui::test]
-    fn a_local_statement_that_fails_never_opens_the_machines_dialog(cx: &mut TestAppContext) {
-        let statement = "UPDATE users SET nickname = 'a' WHERE id = 1";
-        let driver = FakeDriver::new(DbKind::SQLite).with_query_error(statement, "boom");
-        let (document, _toasts, window) = open_connected(cx, &driver, statement);
-
-        run_query(window, &document);
-
-        assert!(!has_pending_dangerous_query(window, &document));
-    }
-
-    #[gpui::test]
-    fn a_result_the_machine_cut_at_its_hard_cap_says_so(cx: &mut TestAppContext) {
-        let statement = "SELECT n FROM big";
-        let mut result = dbflux_core::QueryResult::empty();
-        result.metadata_extra = Some(std::collections::HashMap::from([(
-            dbflux_driver_remote::HARD_CAP_ROWS_KEY.to_string(),
-            serde_json::Value::from(10_000_u64),
-        )]));
-        result.set_rows_truncated(true);
-        let driver = FakeDriver::new(DbKind::SQLite).with_query_result(statement, result);
-        let (document, toasts, window) =
-            open_connected_configured(cx, &driver, statement, |profile, _| on_machine(profile));
-
-        run_query(window, &document);
-
-        assert_eq!(
-            window.update(|_, cx| toasts.read(cx).last_toast_title()),
-            Some(dbflux_i18n::t!("machines.result.hard_cap_title"))
-        );
-    }
-
-    #[gpui::test]
-    fn a_local_result_with_the_same_marker_says_nothing_about_a_machine(cx: &mut TestAppContext) {
-        let statement = "SELECT n FROM big";
-        let mut result = dbflux_core::QueryResult::empty();
-        result.metadata_extra = Some(std::collections::HashMap::from([(
-            dbflux_driver_remote::HARD_CAP_ROWS_KEY.to_string(),
-            serde_json::Value::from(10_000_u64),
-        )]));
-        let driver = FakeDriver::new(DbKind::SQLite).with_query_result(statement, result);
-        let (document, toasts, window) = open_connected(cx, &driver, statement);
-
-        run_query(window, &document);
-
-        assert_ne!(
-            window.update(|_, cx| toasts.read(cx).last_toast_title()),
-            Some(dbflux_i18n::t!("machines.result.hard_cap_title"))
-        );
     }
 }

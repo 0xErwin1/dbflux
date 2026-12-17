@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 dbflux_core = { path = "../dbflux_core" }
+dbflux_driver_ipc = { path = "../dbflux_driver_ipc" }
 dbflux_ipc = { path = "../dbflux_ipc" }
 serde_json = { workspace = true }
 uuid = { workspace = true }
