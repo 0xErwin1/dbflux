@@ -50,6 +50,7 @@ mod shutdown;
 mod statement;
 mod tasks;
 mod transport;
+mod tunnel;
 mod unlock;
 
 #[cfg(test)]
@@ -106,6 +107,7 @@ struct ConnectionIdentity {
 struct ClientFeatures {
     result_paging: bool,
     typed_confirmation: bool,
+    driver_tunnel: bool,
 }
 
 impl ClientFeatures {
@@ -114,6 +116,7 @@ impl ClientFeatures {
         Self {
             result_paging: capabilities.contains(&OperatorCapability::ResultPaging),
             typed_confirmation: capabilities.contains(&OperatorCapability::TypedConfirmation),
+            driver_tunnel: capabilities.contains(&OperatorCapability::DriverTunnel),
         }
     }
 }

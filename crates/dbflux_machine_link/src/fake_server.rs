@@ -173,6 +173,12 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
         (OperatorOp::ListDatabases { .. }, _) => OperatorReply::Databases {
             databases: Vec::new(),
         },
+        (OperatorOp::DriverRequest { .. }, _) => OperatorReply::DriverResponse {
+            body: Box::new(dbflux_ipc::driver_protocol::DriverResponseBody::Pong),
+            classification: "Metadata".to_string(),
+            environment: "allow".to_string(),
+            page: None,
+        },
         (OperatorOp::ListProfiles, _) => OperatorReply::Profiles {
             profiles: Vec::new(),
         },

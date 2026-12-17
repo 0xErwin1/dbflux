@@ -125,6 +125,7 @@ fn a_driver_failure_message_never_reaches_the_audit_row() {
             error_message: Some(
                 "the driver said: 'DROP TABLE users' with secret 'do-not-leak-this'",
             ),
+            driver_request: None,
         },
     );
 
@@ -172,6 +173,7 @@ fn the_channel_s_own_refusal_messages_reach_the_audit_row() {
             outcome: EventOutcome::Failure,
             error_code: Some("read_only"),
             error_message: Some("profile 'guarded' is read-only; the channel refuses"),
+            driver_request: None,
         },
     );
 

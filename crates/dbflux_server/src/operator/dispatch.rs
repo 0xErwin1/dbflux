@@ -129,6 +129,21 @@ impl OperatorServer {
                         .await;
                     true
                 }
+                OperatorOp::DriverRequest {
+                    session_id,
+                    body,
+                    confirmation,
+                } => {
+                    let connection = ConnectionRefs {
+                        writer,
+                        statements,
+                        dispatch_ended,
+                        identity,
+                        features,
+                    };
+                    self.serve_driver_request(&connection, id, session_id, *body, confirmation)
+                        .await
+                }
                 op => {
                     let response = self.handle(identity, id, op).await;
                     send(writer, response).await
@@ -150,14 +165,54 @@ impl OperatorServer {
         }
     }
 
+    /// Answers a tunnelled request: refused for a client that did not declare
+    /// the tunnel, answered at once when it only controls the session's own
+    /// work, and admitted as a task of its own otherwise, so a cancel that
+    /// arrives while it runs is read and acted on instead of queued behind it.
+    async fn serve_driver_request(
+        &self,
+        connection: &ConnectionRefs<'_>,
+        id: u64,
+        session_id: String,
+        body: dbflux_ipc::driver_protocol::DriverRequestBody,
+        confirmation: Option<dbflux_ipc::daemon_socket::StatementConfirmation>,
+    ) -> bool {
+        if !connection.features.driver_tunnel {
+            return send(
+                connection.writer,
+                OperatorResponse::error(
+                    id,
+                    error_code::NOT_SUPPORTED,
+                    "this connection did not declare the driver_tunnel capability in its hello, \
+                     so the daemon does not serve driver requests on it",
+                ),
+            )
+            .await;
+        }
+        if super::tunnel::is_control(&body) {
+            let response = match self
+                .driver_control(connection.identity.connection_id, &session_id, body)
+                .await
+            {
+                Ok(reply) => OperatorResponse { id, reply },
+                Err(failure) => failure.into_response(id),
+            };
+            return send(connection.writer, response).await;
+        }
+        let identity = connection.identity;
+        let features = connection.features;
+        self.spawn_admitted(connection, id, move |server| async move {
+            server
+                .execute_driver_request(identity, id, &session_id, body, features, confirmation)
+                .await
+        })
+        .await;
+        true
+    }
+
     /// Admits one statement and runs it as its own task, so a cancel that
     /// arrives while it runs is read and acted on instead of queued behind
     /// it.
-    ///
-    /// The admission limit is checked before the task is spawned, so a
-    /// connection cannot pile up statements against a slow database (C11);
-    /// the refusal is a reply like any other and the reader keeps going, so a
-    /// cancel behind the pile is still read.
     async fn spawn_statement(
         &self,
         connection: &ConnectionRefs<'_>,
@@ -166,12 +221,33 @@ impl OperatorServer {
         request: dbflux_ipc::driver_protocol::QueryRequestDto,
         confirmation: Option<dbflux_ipc::daemon_socket::StatementConfirmation>,
     ) {
+        let identity = connection.identity;
+        let features = connection.features;
+        self.spawn_admitted(connection, id, move |server| async move {
+            server
+                .execute_statement(identity, id, &session_id, request, features, confirmation)
+                .await
+        })
+        .await;
+    }
+
+    /// Admits one piece of work that answers request `id` and runs it as a
+    /// task of its own.
+    ///
+    /// The admission limit is checked before the task is spawned, so a
+    /// connection cannot pile up work against a slow database (C11); the
+    /// refusal is a reply like any other and the reader keeps going, so a
+    /// cancel behind the pile is still read.
+    async fn spawn_admitted<F, Fut>(&self, connection: &ConnectionRefs<'_>, id: u64, work: F)
+    where
+        F: FnOnce(Arc<OperatorServer>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = OperatorResponse> + Send + 'static,
+    {
         let ConnectionRefs {
             writer,
             statements,
             dispatch_ended,
-            identity,
-            features,
+            ..
         } = *connection;
         let Some(admission) = statements.try_admit() else {
             send(
@@ -193,13 +269,10 @@ impl OperatorServer {
         let dispatch_ended = Arc::clone(dispatch_ended);
         let task = tokio::spawn(async move {
             let _admission = admission;
-            // Only the driver call and its audit row outlive this wrapper
-            // (see `execute_statement`); everything before the hand-off stops
-            // with the connection. The connection's end sends the driver's
-            // own cancel first.
-            let response = server
-                .execute_statement(identity, id, &session_id, request, features, confirmation)
-                .await;
+            // Only the driver call and its audit row outlive this wrapper;
+            // everything before the hand-off stops with the connection. The
+            // connection's end sends the driver's own cancel first.
+            let response = work(server).await;
             if !send(&writer, response).await {
                 // The reply could not be written; a later request must not
                 // run on a connection whose replies are already unreliable.
@@ -218,12 +291,10 @@ impl OperatorServer {
         let result = match op {
             OperatorOp::Hello { .. }
             | OperatorOp::ExecuteStatement { .. }
-            | OperatorOp::DriverRequest { .. } => {
-                Err(ChannelError::new(
-                    error_code::INTERNAL,
-                    "this operation is not dispatched here",
-                ))
-            }
+            | OperatorOp::DriverRequest { .. } => Err(ChannelError::new(
+                error_code::INTERNAL,
+                "this operation is not dispatched here",
+            )),
             OperatorOp::ListProfiles
             | OperatorOp::OpenSession { .. }
             | OperatorOp::BrowseSchema { .. }

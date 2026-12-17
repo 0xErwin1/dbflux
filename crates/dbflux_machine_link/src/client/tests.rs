@@ -599,3 +599,76 @@ async fn a_statement_without_a_confirmation_is_sent_to_a_server_without_the_capa
             .any(|request| matches!(request.op, OperatorOp::ExecuteStatement { .. }))
     );
 }
+
+#[tokio::test]
+async fn a_driver_request_is_sent_through_the_tunnel_when_the_server_advertised_it() {
+    use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
+
+    let (result, log) = connect(Script::Normal).await;
+    let (client, _) = connected(result);
+
+    assert!(client.supports(OperatorCapability::DriverTunnel));
+    let reply = client
+        .driver_request("session", DriverRequestBody::Ping, None)
+        .await
+        .expect("a reply");
+
+    match reply {
+        OperatorReply::DriverResponse { body, .. } => {
+            assert!(matches!(*body, DriverResponseBody::Pong), "{body:?}");
+        }
+        other => panic!("not a driver response: {other:?}"),
+    }
+    assert!(log.requests().iter().any(|request| matches!(
+        &request.op,
+        OperatorOp::DriverRequest { session_id, .. } if session_id == "session"
+    )));
+}
+
+#[tokio::test]
+async fn a_driver_request_is_refused_locally_when_the_server_did_not_advertise_the_tunnel() {
+    use dbflux_ipc::driver_protocol::DriverRequestBody;
+
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    let error = client
+        .driver_request("session", DriverRequestBody::Ping, None)
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::DriverTunnel
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::DriverRequest { .. })),
+        "nothing was written for the refused request"
+    );
+    client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("an old operation still works");
+    assert_eq!(
+        log.violations(),
+        Vec::new(),
+        "the refused request used no sequence number"
+    );
+}
+
+#[tokio::test]
+async fn the_hello_declares_the_driver_tunnel() {
+    let (result, log) = connect(Script::Normal).await;
+    let _ = connected(result);
+
+    match &log.requests().first().expect("the hello").op {
+        OperatorOp::Hello { capabilities, .. } => {
+            assert!(capabilities.contains(&OperatorCapability::DriverTunnel));
+        }
+        other => panic!("not a hello: {other:?}"),
+    }
+}

@@ -23,15 +23,26 @@ use super::{
 
 /// How a statement is rated: its classification and what the environment
 /// rules decided for it.
-struct Rating {
-    classification: ExecutionClassification,
-    environment: EnvironmentDecision,
+pub(super) struct Rating {
+    pub(super) classification: ExecutionClassification,
+    pub(super) environment: EnvironmentDecision,
 }
 
 impl Rating {
-    fn environment_text(&self) -> &'static str {
+    pub(super) fn environment_text(&self) -> &'static str {
         environment_decision_text(&self.environment)
     }
+}
+
+/// What a request puts in front of the gate besides its classification: the
+/// text the driver will read, if any, and a danger its structure shows without
+/// reading text (a row write that names no row, a `deleteMany` with no filter).
+pub(super) struct GateSubject<'a> {
+    pub(super) text: Option<&'a str>,
+    pub(super) structural_danger: Option<DangerousQueryKind>,
+    /// Whether a read of this request needs a driver that enforces read-only
+    /// execution, because the daemon runs it as a statement.
+    pub(super) enforce_read_only: bool,
 }
 
 /// A statement that passed every check and holds its connection: the next
@@ -163,6 +174,7 @@ impl OperatorServer {
                         outcome: EventOutcome::Success,
                         error_code: None,
                         error_message: None,
+                        driver_request: None,
                     },
                 )
                 .await;
@@ -189,6 +201,7 @@ impl OperatorServer {
                         outcome: EventOutcome::Failure,
                         error_code: Some(failure.code),
                         error_message: Some(&failure.message),
+                        driver_request: None,
                     },
                 )
                 .await;
@@ -213,12 +226,6 @@ impl OperatorServer {
 
     /// Checks the rules, opens the connection and re-rates at the driver's
     /// own rating. Nothing here reaches the driver's `execute`.
-    ///
-    /// The statement's confirmation requirements are known at two points —
-    /// from the shared heuristic before the connection opens, and from the
-    /// driver's own rating after — and the gate decides at both, so a
-    /// statement that needs a confirmation is refused before any connection is
-    /// made whenever the shared heuristic can already tell.
     async fn prepare_rated_statement(
         &self,
         session: &OperatorSession,
@@ -227,7 +234,41 @@ impl OperatorServer {
         gate: &mut ConfirmationGate,
         request: QueryRequestDto,
     ) -> Result<ReadyStatement, ChannelError> {
-        let dangerous = self.dangerous_before_connect(profile, &request.sql);
+        let subject = GateSubject {
+            text: Some(&request.sql),
+            structural_danger: None,
+            enforce_read_only: true,
+        };
+        let connection = self
+            .gate_request(session, profile, rating, gate, &subject)
+            .await?;
+        Ok(ReadyStatement {
+            connection,
+            request,
+        })
+    }
+
+    /// The one gate every request that reaches a connection passes: the
+    /// profile's rules at the request's rating, the typed confirmation, the
+    /// connection's opening and the driver's own rating of the text.
+    ///
+    /// The requirements are known at two points — from the shared heuristic
+    /// before the connection opens, and from the driver's own rating after —
+    /// and the gate decides at both, so a request that needs a confirmation is
+    /// refused before any connection is made whenever the shared heuristic can
+    /// already tell. Nothing here reaches the driver.
+    pub(super) async fn gate_request(
+        &self,
+        session: &OperatorSession,
+        profile: &ConnectionProfile,
+        rating: &mut Rating,
+        gate: &mut ConfirmationGate,
+        subject: &GateSubject<'_>,
+    ) -> Result<Arc<dyn Connection>, ChannelError> {
+        let dangerous = subject
+            .text
+            .and_then(|text| self.dangerous_before_connect(profile, text))
+            .or(subject.structural_danger);
         let reasons = self
             .profile_requirement(
                 profile,
@@ -238,7 +279,9 @@ impl OperatorServer {
             .await?;
 
         // Refusals no confirmation changes come before one is asked for.
-        if let Some(driver) = self.state.driver_registry.get(&profile.driver_id()) {
+        if subject.enforce_read_only
+            && let Some(driver) = self.state.driver_registry.get(&profile.driver_id())
+        {
             refuse_unenforceable_read(
                 &profile.driver_id(),
                 rating.classification,
@@ -256,23 +299,28 @@ impl OperatorServer {
         // a fresh environment decision for it: a classifier that raises a
         // `Write` to `Destructive` must meet the destructive rules, not the
         // ones the lower rating passed.
-        let raised = connection
-            .language_service()
-            .classify_execution(&request.sql)
-            .filter(|raised| {
-                classification_rank(*raised) > classification_rank(rating.classification)
-            });
-        if let Some(raised) = raised {
-            rating.classification = raised;
-            rating.environment = self
-                .state
-                .environment_decision(&profile.id.to_string(), raised)
-                .await;
+        if let Some(text) = subject.text {
+            let raised = connection
+                .language_service()
+                .classify_execution(text)
+                .filter(|raised| {
+                    classification_rank(*raised) > classification_rank(rating.classification)
+                });
+            if let Some(raised) = raised {
+                rating.classification = raised;
+                rating.environment = self
+                    .state
+                    .environment_decision(&profile.id.to_string(), raised)
+                    .await;
+            }
         }
         // The driver's own dangerous-query detection, through the same seam
         // the desktop and the headless gate use, is the last word: a
         // dialect the shared heuristic cannot read is judged here.
-        let dangerous = connection.language_service().detect_dangerous(&request.sql);
+        let dangerous = subject
+            .text
+            .and_then(|text| connection.language_service().detect_dangerous(text))
+            .or(subject.structural_danger);
         let reasons = self
             .profile_requirement(
                 profile,
@@ -283,10 +331,7 @@ impl OperatorServer {
             .await?;
         self.require_confirmation(session, profile, gate, &reasons)?;
 
-        Ok(ReadyStatement {
-            connection,
-            request,
-        })
+        Ok(connection)
     }
 
     pub(super) async fn record_statement(
@@ -307,7 +352,7 @@ impl OperatorServer {
     /// profile whose language is SQL: it needs no connection, so a dangerous
     /// statement is refused before one is made. Other languages are judged
     /// by their driver's service once connected.
-    fn dangerous_before_connect(
+    pub(super) fn dangerous_before_connect(
         &self,
         profile: &ConnectionProfile,
         sql: &str,
@@ -318,7 +363,10 @@ impl OperatorServer {
         }
     }
 
-    fn query_language_of(&self, profile: &ConnectionProfile) -> dbflux_core::QueryLanguage {
+    pub(super) fn query_language_of(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> dbflux_core::QueryLanguage {
         self.state
             .driver_registry
             .get(&profile.driver_id())
@@ -333,7 +381,7 @@ impl OperatorServer {
 
 /// The rows one page of this statement's result may hold: its `limit`, within
 /// one page.
-fn page_size_of(request: &QueryRequestDto) -> u32 {
+pub(super) fn page_size_of(request: &QueryRequestDto) -> u32 {
     request
         .limit
         .map_or(MAX_RETURNED_ROWS, |limit| limit.clamp(1, MAX_RETURNED_ROWS))
@@ -345,12 +393,26 @@ fn page_size_of(request: &QueryRequestDto) -> u32 {
 /// A client that pages gets the driver asked for as many rows as the daemon
 /// keeps of a result, and the first page is cut from them; one that does not
 /// gets the driver asked for one page, as it always was.
-async fn run_query(
+pub(super) async fn run_query(
     connection: Arc<dyn Connection>,
     request: QueryRequestDto,
     classification: ExecutionClassification,
     paging: bool,
 ) -> Result<QueryResultSetsDto, ChannelError> {
+    run_query_with_handle(connection, request, classification, paging, false)
+        .await
+        .map(|(results, _handle)| results)
+}
+
+/// [`run_query`], optionally through the driver's handle-returning execution,
+/// so the statement can be cancelled by the handle the reply names.
+pub(super) async fn run_query_with_handle(
+    connection: Arc<dyn Connection>,
+    request: QueryRequestDto,
+    classification: ExecutionClassification,
+    paging: bool,
+    with_handle: bool,
+) -> Result<(QueryResultSetsDto, Option<uuid::Uuid>), ChannelError> {
     let is_mutation =
         classification_rank(classification) > classification_rank(ExecutionClassification::Read);
     let mut query = QueryRequest::from(request);
@@ -370,16 +432,21 @@ async fn run_query(
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
-        connection
-            .execute(&query)
-            .map_err(|error| error.to_string())
+        if with_handle {
+            connection
+                .execute_with_handle(&query)
+                .map(|(handle, result)| (Some(handle.id), result))
+        } else {
+            connection.execute(&query).map(|result| (None, result))
+        }
+        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| error.to_string())
     .flatten();
 
     match outcome {
-        Ok(result) => Ok(QueryResultSetsDto::from(&result)),
+        Ok((handle, result)) => Ok((QueryResultSetsDto::from(&result), handle)),
         Err(message) => Err(ChannelError::new(error_code::EXECUTION_FAILED, message)),
     }
 }

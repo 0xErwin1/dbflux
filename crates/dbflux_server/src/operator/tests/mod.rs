@@ -19,6 +19,8 @@ mod schema;
 mod tasks;
 #[cfg(feature = "postgres")]
 mod tunnel;
+#[cfg(feature = "postgres")]
+mod tunnel_policy;
 
 #[test]
 fn a_peer_supplied_name_cannot_forge_a_log_line() {

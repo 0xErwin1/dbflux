@@ -17,9 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dbflux_core::{
-    ColumnInfo, Connection, ConnectionProfile, DatabaseInfo, DbConfig, DbDriver, DbError, DbKind,
-    DbSchemaInfo, DriverFormDef, DriverKey, DriverMetadata, EnvironmentRule, FormValues,
-    QueryHandle, QueryRequest, QueryResult, SchemaLoadingStrategy, SchemaSnapshot, TableInfo,
+    ColumnInfo, Connection, ConnectionProfile, CrudResult, DatabaseInfo, DbConfig, DbDriver,
+    DbError, DbKind, DbSchemaInfo, DocumentDelete, DocumentInsert, DocumentUpdate, DriverFormDef,
+    DriverKey, DriverMetadata, EnvironmentRule, ExecutionClassification, FormValues, QueryHandle,
+    QueryRequest, QueryResult, RootSectionAction, RootSectionDef, RootSectionPage, RowDelete,
+    RowInsert, RowPatch, SchemaLoadingStrategy, SchemaSnapshot, TableBrowseRequest, TableInfo,
 };
 use dbflux_mcp::McpRuntime;
 use dbflux_mcp_server::connection_cache::ConnectionCache;
@@ -53,6 +55,9 @@ pub(super) struct FakeDatabase {
     /// Set to make the driver declare that it cannot enforce read-only
     /// execution.
     pub(super) cannot_enforce_read_only: bool,
+    /// Driver calls that reached the connection beyond statements and catalog
+    /// calls, by the name of the call.
+    pub(super) calls: Mutex<Vec<String>>,
 }
 
 impl FakeDatabase {
@@ -66,6 +71,7 @@ impl FakeDatabase {
             catalog_calls: AtomicUsize::new(0),
             catalog_unsupported: false,
             cannot_enforce_read_only: false,
+            calls: Mutex::new(Vec::new()),
         }
     }
 
@@ -88,8 +94,51 @@ impl FakeDatabase {
     pub(super) fn catalog_calls(&self) -> usize {
         self.catalog_calls.load(Ordering::SeqCst)
     }
+
+    /// The names of the driver calls that reached the connection, in order.
+    pub(super) fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default()
+    }
+
+    fn record(&self, call: &str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(call.to_string());
+        }
+    }
 }
 
+/// The root section the fake connection declares: one action per
+/// classification the tests need.
+pub(super) const FAKE_SECTION: &str = "buckets";
+
+fn fake_section() -> RootSectionDef {
+    use dbflux_core::{LocalizedText, RootItemPresentation};
+
+    let action = |id: &str, classification: ExecutionClassification| RootSectionAction {
+        id: id.to_string(),
+        label: LocalizedText::plain(id),
+        description: None,
+        classification,
+    };
+    RootSectionDef {
+        id: FAKE_SECTION.to_string(),
+        label: LocalizedText::plain("Buckets"),
+        counted_label_key: None,
+        empty_label: LocalizedText::plain("No buckets"),
+        presentation: None,
+        item_presentation: RootItemPresentation::ObjectBrowser,
+        opens_on_profile_activation: false,
+        item_actions: vec![
+            action("refresh", ExecutionClassification::Metadata),
+            action("peek", ExecutionClassification::Read),
+            action("rename", ExecutionClassification::Admin),
+            action("delete", ExecutionClassification::AdminDestructive),
+        ],
+    }
+}
 pub(super) fn table(name: &str, schema: Option<&str>) -> TableInfo {
     TableInfo {
         name: name.to_string(),
@@ -264,6 +313,90 @@ impl Connection for FakeConnection {
             .ok_or_else(|| DbError::object_not_found(format!("no table {table}")))
     }
 
+    fn browse_table(&self, _request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
+        self.database.record("browse_table");
+        (self.database.executor)(&QueryRequest::new("-- browse")).map_err(|error| *error)
+    }
+
+    fn count_table(&self, _request: &dbflux_core::TableCountRequest) -> Result<u64, DbError> {
+        self.database.record("count_table");
+        Ok(42)
+    }
+
+    fn explain(&self, request: &dbflux_core::ExplainRequest) -> Result<QueryResult, DbError> {
+        self.database.record(&format!(
+            "explain:{}",
+            request.query.as_deref().unwrap_or("")
+        ));
+        Ok(QueryResult::empty())
+    }
+
+    fn describe_table(
+        &self,
+        _request: &dbflux_core::DescribeRequest,
+    ) -> Result<QueryResult, DbError> {
+        self.database.record("describe_table");
+        Ok(QueryResult::empty())
+    }
+
+    fn schema_types(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+    ) -> Result<Vec<dbflux_core::CustomTypeInfo>, DbError> {
+        self.database.record("schema_types");
+        Ok(Vec::new())
+    }
+
+    fn active_database(&self) -> Option<String> {
+        self.database.record("active_database");
+        Some("orders".to_string())
+    }
+
+    fn set_active_database(&self, database: Option<&str>) -> Result<(), DbError> {
+        self.database
+            .record(&format!("set_active_database:{}", database.unwrap_or("")));
+        Ok(())
+    }
+
+    fn update_row(&self, _patch: &RowPatch) -> Result<CrudResult, DbError> {
+        self.database.record("update_row");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn insert_row(&self, _insert: &RowInsert) -> Result<CrudResult, DbError> {
+        self.database.record("insert_row");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn delete_row(&self, _delete: &RowDelete) -> Result<CrudResult, DbError> {
+        self.database.record("delete_row");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn update_document(&self, _update: &DocumentUpdate) -> Result<CrudResult, DbError> {
+        self.database.record("update_document");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn insert_document(&self, _insert: &DocumentInsert) -> Result<CrudResult, DbError> {
+        self.database.record("insert_document");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn delete_document(&self, _delete: &DocumentDelete) -> Result<CrudResult, DbError> {
+        self.database.record("delete_document");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn key_value_api(&self) -> Option<&dyn dbflux_core::KeyValueApi> {
+        Some(self)
+    }
+
+    fn root_section_source(&self) -> Option<&dyn dbflux_core::RootSectionSource> {
+        Some(self)
+    }
+
     fn language_service(&self) -> &dyn dbflux_core::LanguageService {
         &DriverLanguage
     }
@@ -278,6 +411,85 @@ impl Connection for FakeConnection {
 
     fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
         &dbflux_core::DefaultSqlDialect
+    }
+}
+
+impl dbflux_core::RootSectionSource for FakeConnection {
+    fn sections(&self) -> Result<Vec<RootSectionDef>, DbError> {
+        self.database.record("root_sections");
+        Ok(vec![fake_section()])
+    }
+
+    fn list_items(
+        &self,
+        _section_id: &str,
+        _page_token: Option<&str>,
+    ) -> Result<RootSectionPage, DbError> {
+        self.database.record("root_section_items");
+        Ok(RootSectionPage::default())
+    }
+
+    fn execute_action(
+        &self,
+        section_id: &str,
+        item_id: &str,
+        action_id: &str,
+    ) -> Result<(), DbError> {
+        self.database
+            .record(&format!("root_action:{section_id}/{item_id}/{action_id}"));
+        Ok(())
+    }
+}
+
+impl dbflux_core::KeyValueApi for FakeConnection {
+    fn scan_keys(
+        &self,
+        _request: &dbflux_core::KeyScanRequest,
+    ) -> Result<dbflux_core::KeyScanPage, DbError> {
+        self.database.record("kv_scan_keys");
+        Ok(dbflux_core::KeyScanPage {
+            entries: Vec::new(),
+            next_cursor: None,
+            scanned_keys: None,
+        })
+    }
+
+    fn get_key(
+        &self,
+        _request: &dbflux_core::KeyGetRequest,
+    ) -> Result<dbflux_core::KeyGetResult, DbError> {
+        self.database.record("kv_get_key");
+        Err(DbError::NotSupported("the fake holds no keys".to_string()))
+    }
+
+    fn set_key(&self, _request: &dbflux_core::KeySetRequest) -> Result<(), DbError> {
+        self.database.record("kv_set_key");
+        Ok(())
+    }
+
+    fn delete_key(&self, _request: &dbflux_core::KeyDeleteRequest) -> Result<bool, DbError> {
+        self.database.record("kv_delete_key");
+        Ok(true)
+    }
+
+    fn exists_key(&self, _request: &dbflux_core::KeyExistsRequest) -> Result<bool, DbError> {
+        self.database.record("kv_exists_key");
+        Ok(true)
+    }
+
+    fn key_count(&self, _keyspace: Option<u32>) -> Result<u64, DbError> {
+        self.database.record("kv_key_count");
+        Ok(7)
+    }
+
+    fn expire_key(&self, _request: &dbflux_core::KeyExpireRequest) -> Result<bool, DbError> {
+        self.database.record("kv_expire_key");
+        Ok(true)
+    }
+
+    fn hash_set(&self, _request: &dbflux_core::HashSetRequest) -> Result<(), DbError> {
+        self.database.record("kv_hash_set");
+        Ok(())
     }
 }
 
@@ -309,6 +521,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "schema_granular",
     "result_paging",
     "typed_confirmation",
+    "driver_tunnel",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -600,6 +813,19 @@ impl Peer {
             .expect("a session id")
             .to_string()
     }
+}
+
+/// A `driver_request` for `body`, a driver protocol request as the desktop
+/// would build it.
+pub(super) fn tunnel_op(
+    session_id: &str,
+    body: &dbflux_ipc::driver_protocol::DriverRequestBody,
+) -> Value {
+    json!({
+        "op": "driver_request",
+        "session_id": session_id,
+        "body": serde_json::to_value(body).expect("a driver request serializes"),
+    })
 }
 
 pub(super) fn execute_op(session_id: &str, sql: &str) -> Value {

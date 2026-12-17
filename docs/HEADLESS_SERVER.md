@@ -310,6 +310,107 @@ connection.
 | `schema_granular` | `list_databases`, `schema_for_database` and `table_details`. |
 | `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
 | `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
+| `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
+
+### The driver tunnel
+
+`execute_statement` and the schema calls serve a relational SQL client. A linked
+machine serves every driver it has, with the same calls a local connection makes,
+because `driver_request` carries the driver protocol's own request and response
+types (`DriverRequestBody` and `DriverResponseBody`, the types an external driver
+host speaks): statements, schema, browsing and counting tables and collections,
+explain and describe, row and document edits, key-value operations, code
+generation, and the root sections of object stores with their item actions. It is
+advertised as `driver_tunnel`, and a connection uses it only when its client
+declared the capability in its `hello`; a client that did not declare it gets
+`not_supported` and sees nothing else change. Everything that existed before is
+kept: the tunnel adds an operation and a reply, and the older operations are a
+subset of it.
+
+```json
+{"id": 9, "sequence": 8, "session_nonce": "…", "op": "driver_request",
+ "session_id": "…", "body": {"KvKeyCount": {"keyspace": null}}}
+```
+
+```json
+{"id": 9, "type": "driver_response", "body": {"KvKeyCountResult": {"count": 7}},
+ "classification": "Read", "environment": "allow"}
+```
+
+`body` is the JSON form of the driver protocol's request, and the reply's `body` is
+its response. A failure of the driver itself (a missing table, a driver without the
+call) is a `DriverResponseBody::Error` inside a `driver_response`, with the driver
+protocol's own error codes; a refusal by the daemon's rules is an operator `error`
+with one of the codes below, as for every other operation. `classification` and
+`environment` say what the daemon rated the request at and what the profile's
+environment decided, as in a statement reply.
+
+**The daemon classifies every request itself.** Nothing about a request's class, or
+whether it only reads, is taken from the client; the class comes from the request
+kind and, for text, from the language's classifier and the driver's own language
+service. The classifier has no default for a request kind it does not know, so a
+request kind the driver protocol gains later is not served until the daemon is
+taught what it is.
+
+| Request | Treated as |
+|---|---|
+| `Ping`, `Schema`, `ListDatabases`, `SchemaForDatabase`, `TableDetails`, `ViewDetails`, `SchemaTypes`, `SchemaIndexes`, `SchemaForeignKeys`, `SchemaColumns`, `ActiveDatabase`, `SetActiveDatabase`, `PlanSemantic`, `CodeGenerators`, `GenerateCode`, `RootSections` | Metadata: no row of data is read or written, no audit row. `SetActiveDatabase` moves the session's own connection and no other. Code generators write text from a table's description and run nothing. |
+| `BrowseTable`, `CountTable`, `BrowseCollection`, `CountCollection`, `DescribeTable`, `Explain`, `RootSectionItems`, `KvScanKeys`, `KvGetKey`, `KvExistsKey`, `KvKeyType`, `KvKeyTtl`, `KvBulkGet`, `KvKeyCount` | Read, audited as `operator_driver_request` with `details_json.request_kind`. |
+| `Execute`, `ExecuteWithHandle` | Rated by the language's classifier exactly as `execute_statement` rates the text, and audited as a statement. |
+| `Hello`, `OpenSession` | Never open anything. `Hello` answers the driver's description (kind, metadata, form definition) and `OpenSession` the session's own facts, with the operator session's id as the session id. An `OpenSession` that carries a profile or a secret is `invalid_request`: a tunnel cannot switch the session to another profile. |
+| `CloseSession` | `invalid_request`; close the operator session with `close_session`. |
+| `Cancel`, `CancelActive`, `CleanupAfterCancel` | The session's own cancel, answered at once on the cancel bucket. |
+
+A read that carries raw SQL the driver splices into a query of its own (the `filter`
+of `BrowseTable` and `CountTable`, the `query` of `Explain`) is rated at the higher
+of a read and what the text itself is, by the shared classifier. Such text cannot be
+run where the database itself refuses writes, which is how a statement runs under a
+profile whose rules refuse them, so on a profile that is read-only (its flag, or an
+environment rule of read-only) it is refused with `read_only_unenforceable`; the
+structured form of the same request, which carries no raw SQL, runs.
+
+**Requests that change data meet the rules of a statement.** Every request that can
+write goes through the one gate `execute_statement` uses: the profile's read-only
+flag, the environment's decision at the request's class, the dangerous-request check,
+the typed confirmation and, where the driver rates text, the driver's own language
+service. The same refusals no confirmation changes apply (`read_only`,
+`environment_refused`, `confirmation_required` without a challenge when the
+environment requires an approval), the same challenge is issued for what a typed
+confirmation can answer, and the request runs only when it is sent again with
+`confirmation: {token, phrase}`. The token is bound to the exact request, every field
+of it and the profile (a tunnelled statement has the identity `execute_statement`
+gives the same statement), so a token issued for one key, row or document is refused
+for another, and it is single-use. A client that did not declare `typed_confirmation`
+gets the refusal and never a challenge. Rate limits, the cap on sessions and the cap on
+requests in flight apply as to every other operation.
+
+| Request | Class | Dangerous when |
+|---|---|---|
+| `InsertRow`, `InsertRowV2`, `UpdateRow`, `UpdateRowV2` | Write | an update's row identity names no column (`dangerous:update_no_where`), or a cell is a raw SQL expression (`dangerous:raw_expression_in_set`) |
+| `DeleteRow` | Destructive | the identity names no column (`dangerous:delete_no_where`) |
+| `InsertDocument`, `UpdateDocument` | Write | an `updateMany` has an empty filter (`dangerous:mongo_update_many`) |
+| `DeleteDocument` | Destructive | a `deleteMany` has an empty filter (`dangerous:mongo_delete_many`) |
+| `KvSetKey`, `KvExpireKey`, `KvPersistKey`, `KvRenameKey`, `KvHashSet`, `KvListSet`, `KvListPush`, `KvSetAdd`, `KvZSetAdd`, `KvStreamAdd` | Write | |
+| `KvDeleteKey`, `KvHashDelete`, `KvListRemove`, `KvSetRemove`, `KvZSetRemove`, `KvStreamDelete` | Destructive | |
+| `ExecuteRootSectionAction` | the `classification` the driver declares for that action | |
+| `Execute`, `ExecuteWithHandle`, `Explain` with a `query`, a raw `filter` | what the shared classifier and the driver's language service rate the text at, never below a read | whatever the dangerous-query detection finds in the text |
+
+A root section action is rated by what the driver declares for it, so its connection
+opens before the rules are checked. An action or section the driver does not
+declare, and a row identity whose columns and values do not pair up, cannot be rated:
+the request is refused with `unclassifiable_request` and runs nothing, never guessed
+at. Every request that reads data or changes it is a row of the audit log
+(`operator_driver_request`, with `details_json.request_kind`, `classification`,
+`environment` and `confirmation`; a tunnelled statement is a statement row), including
+the refusals and the challenges, and neither the token, the phrase nor the request's
+contents are written.
+
+**Results are paged like a statement's.** The driver protocol's `QueryChunk` is never
+sent: the rows of an `Execute*` or a browse come in the `driver_response`'s body as
+`ExecuteResultSets`, `ExecuteWithHandleResultSets` or `BrowseResultSets`, and a client
+that declared `result_paging` gets the first page with a `page` and fetches the rest
+with `fetch_page`. Without paging, a statement keeps its 500-row clamp, and a reply
+that would not fit the 16 MiB frame is replaced by `response_too_large`.
 
 ### Granular schema calls
 
@@ -395,6 +496,7 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
+| `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 

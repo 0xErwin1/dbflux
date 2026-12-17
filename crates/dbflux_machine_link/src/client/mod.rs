@@ -26,8 +26,9 @@ use std::time::Duration;
 
 use dbflux_ipc::daemon_socket::{
     ALL_CAPABILITIES, MAX_FRAME_BYTES, OPERATOR_PROTOCOL_VERSION, OperatorCapability, OperatorOp,
-    OperatorReply, OperatorRequest, OperatorResponse,
+    OperatorReply, OperatorRequest, OperatorResponse, StatementConfirmation,
 };
+use dbflux_ipc::driver_protocol::DriverRequestBody;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -355,6 +356,31 @@ impl OperatorClient {
                 ))
             }
         }
+    }
+
+    /// Sends one request of the driver protocol through the session's tunnel.
+    ///
+    /// The reply is [`OperatorReply::DriverResponse`] with the driver
+    /// protocol's own response (a failure of the driver is a
+    /// `DriverResponseBody::Error` inside it), or an error reply carrying the
+    /// code of the daemon's refusal; a `confirmation_required` error carries
+    /// the challenge to answer by sending the same `body` again with
+    /// `confirmation`. A daemon that did not advertise
+    /// [`OperatorCapability::DriverTunnel`] is never sent the request:
+    /// [`ClientError::CapabilityUnavailable`] comes back before anything is
+    /// written.
+    pub async fn driver_request(
+        &self,
+        session_id: &str,
+        body: DriverRequestBody,
+        confirmation: Option<StatementConfirmation>,
+    ) -> Result<OperatorReply, ClientError> {
+        self.request(OperatorOp::DriverRequest {
+            session_id: session_id.to_string(),
+            body: Box::new(body),
+            confirmation,
+        })
+        .await
     }
 
     async fn send(

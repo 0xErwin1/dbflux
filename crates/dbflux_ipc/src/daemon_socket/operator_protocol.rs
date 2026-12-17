@@ -93,7 +93,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 8] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 9] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -102,6 +102,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 8] = [
     OperatorCapability::SchemaGranular,
     OperatorCapability::ResultPaging,
     OperatorCapability::TypedConfirmation,
+    OperatorCapability::DriverTunnel,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
