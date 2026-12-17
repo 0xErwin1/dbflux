@@ -58,6 +58,13 @@
       "tradeoff": "A menu that changes with the machine's state and an explicit confirmation before the pin and record are removed; one extra click to unlink, in exchange for a pin that cannot be dropped by accident.",
       "width": 1360,
       "height": 830
+    },
+    {
+      "file": "09-isl-remote-results.html",
+      "title": "Remote query results, machine errors and typed confirmation",
+      "tradeoff": "One board for the states a remote query adds: the footer notice for the 10,000 row / 8 MiB cap and for a result kept to its first page, the loading rows of the next page, a machine row whose profile listing failed, and the typed confirmation with one context line. The notice lives in the footer's empty middle cell, so it wraps on a narrow panel; it has no button because the machine has already stopped.",
+      "width": 1920,
+      "height": 2387
     }
   ]
 }
