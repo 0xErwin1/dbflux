@@ -16,6 +16,8 @@ mod policy;
 mod profile_copy;
 #[cfg(feature = "postgres")]
 mod schema;
+#[cfg(feature = "postgres")]
+mod t9b3_probes;
 mod tasks;
 #[cfg(feature = "postgres")]
 mod tunnel;

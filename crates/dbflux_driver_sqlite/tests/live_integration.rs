@@ -1487,3 +1487,66 @@ fn sqlite_bounded_script_error_position_is_relative_to_the_whole_script() -> Res
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Raw SQL of an explain and a browse under read-only enforcement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sqlite_explain_refuses_a_second_statement_and_never_runs_it() -> Result<(), DbError> {
+    let connection = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE stacked (id INTEGER); INSERT INTO stacked VALUES (1), (2)",
+    ))?;
+
+    for read_only in [
+        dbflux_core::ReadOnlyEnforcement::None,
+        dbflux_core::ReadOnlyEnforcement::Required,
+    ] {
+        let refused = connection.explain(
+            &ExplainRequest::new(TableRef::new("stacked"))
+                .with_query("SELECT 1; DELETE FROM stacked")
+                .with_read_only(read_only),
+        );
+
+        assert!(
+            refused.is_err(),
+            "{read_only:?}: a stacked statement is not one plan: {refused:?}"
+        );
+        let rows = connection.execute(&QueryRequest::new("SELECT id FROM stacked"))?;
+        assert_eq!(
+            rows.rows.len(),
+            2,
+            "{read_only:?}: the second statement ran"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_browse_count_and_explain_run_under_required_read_only() -> Result<(), DbError> {
+    let connection = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE guarded (id INTEGER); INSERT INTO guarded VALUES (1), (2)",
+    ))?;
+    let required = dbflux_core::ReadOnlyEnforcement::Required;
+
+    let mut browse = TableBrowseRequest::new(TableRef::new("guarded")).with_read_only(required);
+    browse.filter = Some("id > 0".to_string());
+    let mut count = TableCountRequest::new(TableRef::new("guarded")).with_read_only(required);
+    count.filter = Some("id > 0".to_string());
+
+    assert_eq!(connection.browse_table(&browse)?.rows.len(), 2);
+    assert_eq!(connection.count_table(&count)?, 2);
+    assert!(
+        !connection
+            .explain(
+                &ExplainRequest::new(TableRef::new("guarded"))
+                    .with_query("SELECT id FROM guarded")
+                    .with_read_only(required),
+            )?
+            .rows
+            .is_empty()
+    );
+    Ok(())
+}

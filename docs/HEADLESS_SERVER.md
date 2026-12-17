@@ -304,6 +304,10 @@ daemon did not advertise fails locally with `CapabilityUnavailable` and nothing 
 written, because a daemon that does not know an operation answers by closing the
 connection.
 
+A peer newer than this build can list a capability this build does not know. It
+reads as `unknown` instead of failing the `hello`, so a `hello` from a newer peer
+still parses; `unknown` is never advertised and no operation needs it.
+
 | Capability | Adds |
 |---|---|
 | `sessions`, `copy_profile`, `approvals`, `audit`, `unlock` | The operations of the first version-2 daemons. |
@@ -363,11 +367,18 @@ taught what it is.
 
 A read that carries raw SQL the driver splices into a query of its own (the `filter`
 of `BrowseTable` and `CountTable`, the `query` of `Explain`) is rated at the higher
-of a read and what the text itself is, by the shared classifier. Such text cannot be
-run where the database itself refuses writes, which is how a statement runs under a
-profile whose rules refuse them, so on a profile that is read-only (its flag, or an
-environment rule of read-only) it is refused with `read_only_unenforceable`; the
-structured form of the same request, which carries no raw SQL, runs.
+of a read and what the text itself is, by the shared classifier. A text classifier
+cannot see a write hidden in a function call, so the text runs where the database
+itself refuses writes, as a statement the rules let run as a read does: a driver
+that enforces read-only execution is asked to, and the enforcement is the daemon's
+to set, never the client's (it is not part of the request on the wire). A driver
+that cannot enforce it is refused with `read_only_unenforceable` when the profile's
+rules gate writes (the read-only flag, or an environment rule that confirms,
+approves, blocks or refuses a change), because the text could write without the
+confirmation, approval or block the rules ask for; where writes are allowed the text
+runs as it is. An explained query is also refused when it holds more than one
+statement. The structured form of the same requests, which carries no raw SQL, is
+not affected.
 
 **Requests that change data meet the rules of a statement.** Every request that can
 write goes through the one gate `execute_statement` uses: the profile's read-only

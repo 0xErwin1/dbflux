@@ -1,15 +1,13 @@
 use std::collections::HashMap;
 
-use dbflux_core::{
-    CollectionBrowseRequest, CollectionCountRequest, Connection, DbError, DocumentDelete,
-    DocumentInsert, DocumentUpdate, KeyValueApi,
-};
+use dbflux_core::{Connection, DbError, ReadOnlyEnforcement};
 use dbflux_ipc::ProtocolVersion;
 use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, QueryResultDto, QueryResultSetsDto,
     protocol_carries_request_row_limit, protocol_carries_result_sets,
     protocol_carries_root_sections,
 };
+use dbflux_ipc::{ConnectionCallOptions, call_connection};
 use uuid::Uuid;
 
 /// Manages active sessions, each backed by a real `Connection`.
@@ -49,8 +47,11 @@ impl SessionManager {
 /// and returns the corresponding `DriverResponseBody`.
 ///
 /// `Hello` and `OpenSession` are handled by the caller (main loop) since they
-/// don't operate on an existing session. This function handles everything else.
-/// `negotiated_version` is the version the connection settled on in `Hello`.
+/// don't operate on an existing session. The statements, the cancels and the
+/// version gates of this session are answered here; every other request is
+/// the one mapping `dbflux_ipc::call_connection` shares with the daemon's
+/// operator tunnel. `negotiated_version` is the version the connection
+/// settled on in `Hello`.
 #[allow(clippy::result_large_err)]
 pub(crate) fn dispatch(
     conn: &dyn Connection,
@@ -59,26 +60,7 @@ pub(crate) fn dispatch(
 ) -> DriverResponseBody {
     let reports_truncation = protocol_carries_request_row_limit(negotiated_version);
     let carries_result_sets = protocol_carries_result_sets(negotiated_version);
-    let browse_response = |result: Result<dbflux_core::QueryResult, DbError>| match result {
-        Ok(result) if carries_result_sets => DriverResponseBody::BrowseResultSets {
-            results: QueryResultSetsDto::from(&result),
-        },
-        Ok(result) => DriverResponseBody::BrowseResult {
-            result: QueryResultDto::from(&result),
-        },
-        Err(e) => db_error_to_response(e),
-    };
     match body {
-        DriverRequestBody::Ping => match conn.ping() {
-            Ok(()) => DriverResponseBody::Pong,
-            Err(e) => db_error_to_response(e),
-        },
-
-        DriverRequestBody::Schema => match conn.schema() {
-            Ok(schema) => DriverResponseBody::Schema { schema },
-            Err(e) => db_error_to_response(e),
-        },
-
         DriverRequestBody::Execute { request } => {
             let req = request.into();
             if let Err(error) = reject_protected_query(&req, conn, reports_truncation) {
@@ -146,304 +128,18 @@ pub(crate) fn dispatch(
             Err(e) => db_error_to_response(e),
         },
 
-        DriverRequestBody::ListDatabases => match conn.list_databases() {
-            Ok(databases) => DriverResponseBody::Databases { databases },
-            Err(e) => db_error_to_response(e),
-        },
-
-        DriverRequestBody::SchemaForDatabase { database } => {
-            match conn.schema_for_database(&database) {
-                Ok(schema) => DriverResponseBody::SchemaForDatabase { schema },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::TableDetails {
-            database,
-            schema,
-            table,
-        } => match conn.table_details(&database, schema.as_deref(), &table) {
-            Ok(table) => DriverResponseBody::TableDetails { table },
-            Err(e) => db_error_to_response(e),
-        },
-
-        DriverRequestBody::ViewDetails {
-            database,
-            schema,
-            view,
-        } => match conn.view_details(&database, schema.as_deref(), &view) {
-            Ok(view) => DriverResponseBody::ViewDetails { view },
-            Err(e) => db_error_to_response(e),
-        },
-
-        DriverRequestBody::SetActiveDatabase { database } => {
-            match conn.set_active_database(database.as_deref()) {
-                Ok(()) => DriverResponseBody::ActiveDatabaseSet,
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::ActiveDatabase => DriverResponseBody::ActiveDatabaseResult {
-            database: conn.active_database(),
-        },
-
-        // === Browse operations ===
-        DriverRequestBody::BrowseTable { request } => browse_response(conn.browse_table(&request)),
-
-        DriverRequestBody::CountTable { request } => match conn.count_table(&request) {
-            Ok(count) => DriverResponseBody::CountResult { count },
-            Err(e) => db_error_to_response(e),
-        },
-
-        DriverRequestBody::BrowseCollection { request } => {
-            let request: CollectionBrowseRequest = request.into();
-            browse_response(conn.browse_collection(&request))
-        }
-
-        DriverRequestBody::CountCollection { request } => {
-            let request: CollectionCountRequest = request.into();
-            match conn.count_collection(&request) {
-                Ok(count) => DriverResponseBody::CountResult { count },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::Explain { request } => browse_response(conn.explain(&request)),
-
-        DriverRequestBody::DescribeTable { request } => {
-            browse_response(conn.describe_table(&request))
-        }
-
-        DriverRequestBody::PlanSemantic { request } => match conn.plan_semantic_request(&request) {
-            Ok(plan) => DriverResponseBody::SemanticPlan { plan },
-            Err(e) => db_error_to_response(e),
-        },
-
-        // === CRUD operations ===
-        DriverRequestBody::UpdateRow { patch } | DriverRequestBody::UpdateRowV2 { patch } => {
-            match conn.update_row(&patch) {
-                Ok(result) => DriverResponseBody::CrudResult {
-                    result: result.into(),
-                },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::InsertRow { insert } | DriverRequestBody::InsertRowV2 { insert } => {
-            match conn.insert_row(&insert) {
-                Ok(result) => DriverResponseBody::CrudResult {
-                    result: result.into(),
-                },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::DeleteRow { delete } => match conn.delete_row(&delete) {
-            Ok(result) => DriverResponseBody::CrudResult {
-                result: result.into(),
-            },
-            Err(e) => db_error_to_response(e),
-        },
-
-        // === Document mutations ===
-        DriverRequestBody::UpdateDocument { update } => {
-            let update: DocumentUpdate = update.into();
-            match conn.update_document(&update) {
-                Ok(result) => DriverResponseBody::CrudResult {
-                    result: result.into(),
-                },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::InsertDocument { insert } => {
-            let insert: DocumentInsert = insert.into();
-            match conn.insert_document(&insert) {
-                Ok(result) => DriverResponseBody::CrudResult {
-                    result: result.into(),
-                },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::DeleteDocument { delete } => {
-            let delete: DocumentDelete = delete.into();
-            match conn.delete_document(&delete) {
-                Ok(result) => DriverResponseBody::CrudResult {
-                    result: result.into(),
-                },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        // === Schema extras ===
-        DriverRequestBody::SchemaTypes { database, schema } => {
-            match conn.schema_types(&database, schema.as_deref()) {
-                Ok(types) => DriverResponseBody::SchemaTypes { types },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::SchemaIndexes { database, schema } => {
-            match conn.schema_indexes(&database, schema.as_deref()) {
-                Ok(indexes) => DriverResponseBody::SchemaIndexes { indexes },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::SchemaForeignKeys { database, schema } => {
-            match conn.schema_foreign_keys(&database, schema.as_deref()) {
-                Ok(foreign_keys) => DriverResponseBody::SchemaForeignKeys { foreign_keys },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        DriverRequestBody::SchemaColumns { database, schema } => {
-            match conn.schema_columns(&database, schema.as_deref()) {
-                Ok(columns) => DriverResponseBody::SchemaColumns { columns },
-                Err(e) => db_error_to_response(e),
-            }
-        }
-
-        // === Key-Value operations ===
-        DriverRequestBody::KvScanKeys { request } => dispatch_kv(conn, |kv| {
-            kv.scan_keys(&request)
-                .map(|page| DriverResponseBody::KvScanResult { page })
-        }),
-
-        body @ (DriverRequestBody::RootSections
+        // An older session never sends the root section requests, so one
+        // arriving on it is refused before the driver is reached.
+        DriverRequestBody::RootSections
         | DriverRequestBody::RootSectionItems { .. }
-        | DriverRequestBody::ExecuteRootSectionAction { .. }) => {
-            dispatch_root_section(conn, negotiated_version, body)
+        | DriverRequestBody::ExecuteRootSectionAction { .. }
+            if !protocol_carries_root_sections(negotiated_version) =>
+        {
+            rpc_error(
+                DriverRpcErrorCode::VersionMismatch,
+                "root section requests require driver RPC protocol 1.9 or newer",
+            )
         }
-
-        DriverRequestBody::KvKeyCount { keyspace } => dispatch_kv(conn, |kv| {
-            kv.key_count(keyspace)
-                .map(|count| DriverResponseBody::KvKeyCountResult { count })
-        }),
-
-        DriverRequestBody::KvGetKey { request } => dispatch_kv(conn, |kv| {
-            kv.get_key(&request)
-                .map(|result| DriverResponseBody::KvGetResult { result })
-        }),
-
-        DriverRequestBody::KvSetKey { request } => dispatch_kv(conn, |kv| {
-            kv.set_key(&request)
-                .map(|()| DriverResponseBody::KvBoolResult { value: true })
-        }),
-
-        DriverRequestBody::KvDeleteKey { request } => dispatch_kv(conn, |kv| {
-            kv.delete_key(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvExistsKey { request } => dispatch_kv(conn, |kv| {
-            kv.exists_key(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvKeyType { request } => dispatch_kv(conn, |kv| {
-            kv.key_type(&request).map(|kt| {
-                let value = serde_json::to_string(&kt).unwrap_or_else(|_| "\"String\"".to_string());
-                DriverResponseBody::KvStringResult { value }
-            })
-        }),
-
-        DriverRequestBody::KvKeyTtl { request } => dispatch_kv(conn, |kv| {
-            kv.key_ttl(&request).map(|ttl| {
-                let value = serde_json::to_string(&ttl).unwrap_or_else(|_| "null".to_string());
-                DriverResponseBody::KvStringResult { value }
-            })
-        }),
-
-        DriverRequestBody::KvExpireKey { request } => dispatch_kv(conn, |kv| {
-            kv.expire_key(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvPersistKey { request } => dispatch_kv(conn, |kv| {
-            kv.persist_key(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvRenameKey { request } => dispatch_kv(conn, |kv| {
-            kv.rename_key(&request)
-                .map(|()| DriverResponseBody::KvBoolResult { value: true })
-        }),
-
-        DriverRequestBody::KvBulkGet { request } => dispatch_kv(conn, |kv| {
-            kv.bulk_get(&request)
-                .map(|results| DriverResponseBody::KvBulkGetResult { results })
-        }),
-
-        DriverRequestBody::KvHashSet { request } => dispatch_kv(conn, |kv| {
-            kv.hash_set(&request)
-                .map(|()| DriverResponseBody::KvBoolResult { value: true })
-        }),
-
-        DriverRequestBody::KvHashDelete { request } => dispatch_kv(conn, |kv| {
-            kv.hash_delete(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvListSet { request } => dispatch_kv(conn, |kv| {
-            kv.list_set(&request)
-                .map(|()| DriverResponseBody::KvBoolResult { value: true })
-        }),
-
-        DriverRequestBody::KvListPush { request } => dispatch_kv(conn, |kv| {
-            kv.list_push(&request)
-                .map(|()| DriverResponseBody::KvBoolResult { value: true })
-        }),
-
-        DriverRequestBody::KvListRemove { request } => dispatch_kv(conn, |kv| {
-            kv.list_remove(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvSetAdd { request } => dispatch_kv(conn, |kv| {
-            kv.set_add(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvSetRemove { request } => dispatch_kv(conn, |kv| {
-            kv.set_remove(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvZSetAdd { request } => dispatch_kv(conn, |kv| {
-            kv.zset_add(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvZSetRemove { request } => dispatch_kv(conn, |kv| {
-            kv.zset_remove(&request)
-                .map(|value| DriverResponseBody::KvBoolResult { value })
-        }),
-
-        DriverRequestBody::KvStreamAdd { request } => dispatch_kv(conn, |kv| {
-            kv.stream_add(&request)
-                .map(|value| DriverResponseBody::KvStringResult { value })
-        }),
-
-        DriverRequestBody::KvStreamDelete { request } => dispatch_kv(conn, |kv| {
-            kv.stream_delete(&request)
-                .map(|value| DriverResponseBody::KvU64Result { value })
-        }),
-
-        // === Code generation ===
-        DriverRequestBody::CodeGenerators => {
-            let generators = conn.code_generators();
-            DriverResponseBody::CodeGeneratorsResult { generators }
-        }
-
-        DriverRequestBody::GenerateCode {
-            generator_id,
-            table,
-        } => match conn.generate_code(&generator_id, &table) {
-            Ok(code) => DriverResponseBody::GenerateCodeResult { code },
-            Err(e) => db_error_to_response(e),
-        },
 
         // Hello/OpenSession/CloseSession are handled by the main loop, not here.
         DriverRequestBody::Hello(_)
@@ -452,73 +148,19 @@ pub(crate) fn dispatch(
             DriverRpcErrorCode::InvalidRequest,
             "Request type handled at session level, not dispatch level",
         ),
-    }
-}
 
-/// Helper to dispatch KV operations, returning NotSupported if no KV API.
-fn dispatch_kv(
-    conn: &dyn Connection,
-    f: impl FnOnce(&dyn KeyValueApi) -> Result<DriverResponseBody, DbError>,
-) -> DriverResponseBody {
-    match conn.key_value_api() {
-        Some(kv) => match f(kv) {
-            Ok(resp) => resp,
-            Err(e) => db_error_to_response(e),
-        },
-        None => rpc_error(
-            DriverRpcErrorCode::UnsupportedMethod,
-            "Driver does not support key-value operations",
+        body => call_connection(
+            conn,
+            body,
+            ConnectionCallOptions {
+                // The host serves the desktop's own drivers: nothing in the
+                // request asks for more than the driver does by default.
+                read_only: ReadOnlyEnforcement::None,
+                browse_result_sets: carries_result_sets,
+                error_response: db_error_to_response,
+            },
         ),
     }
-}
-
-/// Serves the v1.9 root section requests from the driver's
-/// `RootSectionSource`. An older session never sends them, so one arriving on
-/// it is refused before the driver is reached.
-fn dispatch_root_section(
-    conn: &dyn Connection,
-    negotiated_version: ProtocolVersion,
-    body: DriverRequestBody,
-) -> DriverResponseBody {
-    if !protocol_carries_root_sections(negotiated_version) {
-        return rpc_error(
-            DriverRpcErrorCode::VersionMismatch,
-            "root section requests require driver RPC protocol 1.9 or newer",
-        );
-    }
-    let Some(source) = conn.root_section_source() else {
-        return rpc_error(
-            DriverRpcErrorCode::UnsupportedMethod,
-            "Driver does not declare root sections",
-        );
-    };
-
-    let result = match body {
-        DriverRequestBody::RootSections => source
-            .sections()
-            .map(|sections| DriverResponseBody::RootSections { sections }),
-        DriverRequestBody::RootSectionItems {
-            section_id,
-            page_token,
-        } => source
-            .list_items(&section_id, page_token.as_deref())
-            .map(|page| DriverResponseBody::RootSectionPage { page }),
-        DriverRequestBody::ExecuteRootSectionAction {
-            section_id,
-            item_id,
-            action_id,
-        } => source
-            .execute_action(&section_id, &item_id, &action_id)
-            .map(|()| DriverResponseBody::RootSectionActionDone),
-        _ => {
-            return rpc_error(
-                DriverRpcErrorCode::InvalidRequest,
-                "Not a root section request",
-            );
-        }
-    };
-
-    result.unwrap_or_else(db_error_to_response)
 }
 
 /// Refuses what the wrapped driver cannot be shown to enforce before it runs.

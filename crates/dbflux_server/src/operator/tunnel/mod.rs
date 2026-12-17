@@ -20,6 +20,11 @@
 //! - the driver protocol's handshake and session lifecycle open nothing: the
 //!   operator session is the only session, so a tunnelled `Hello` or
 //!   `OpenSession` only describes it and a tunnelled `CloseSession` is refused;
+//! - a read that carries raw SQL (a browse or count filter, an explained query)
+//!   runs where the database itself refuses writes, as a statement the rules
+//!   let run as a read does, because the text classifier cannot see a write
+//!   hidden in a function call; the enforcement is the daemon's to set and is
+//!   not on the wire;
 //! - results that are rows are paged like a statement's, never chunked: the
 //!   driver protocol's `QueryChunk` has no place on this channel.
 
@@ -30,8 +35,8 @@ use std::sync::Arc;
 
 use dbflux_core::observability::types::EventOutcome;
 use dbflux_core::{
-    Connection, ConnectionProfile, DbDriver, EnvironmentDecision, EnvironmentRefusal,
-    ExecutionClassification, QueryHandle,
+    Connection, ConnectionProfile, DbDriver, EnvironmentDecision, ExecutionClassification,
+    QueryHandle, ReadOnlyEnforcement,
 };
 use dbflux_ipc::daemon_socket::{
     MAX_PAGE_ROWS, OperatorReply, OperatorResponse, PageInfo, StatementConfirmation, error_code,
@@ -54,6 +59,15 @@ use super::tasks::run_after_cancellable_stage;
 use super::{
     ChannelError, ClientFeatures, ConnectionIdentity, OperatorServer, audit, lock_or_recover,
 };
+
+/// The classes of change an environment can gate.
+const CHANGE_CLASSES: [ExecutionClassification; 5] = [
+    ExecutionClassification::Write,
+    ExecutionClassification::Destructive,
+    ExecutionClassification::AdminSafe,
+    ExecutionClassification::Admin,
+    ExecutionClassification::AdminDestructive,
+];
 
 /// The identity of one request: the profile and every field of the request,
 /// so any change to what would run is another request. A tunnelled statement
@@ -94,6 +108,8 @@ enum Ready {
         connection: Arc<dyn Connection>,
         body: DriverRequestBody,
         shape: ResultShape,
+        /// What the raw SQL the request carries runs under.
+        read_only: ReadOnlyEnforcement,
     },
 }
 
@@ -183,19 +199,22 @@ impl OperatorServer {
             let profile = self.profile_of_session(&session).await?;
             let language = self.query_language_of(&profile);
             let verdict = classify(&body, &language);
-            if let Verdict::Run(rated) = &verdict
-                && rated.shape != ResultShape::None
-            {
-                // The session's next result is starting: the rows it kept
-                // for the last one go, whatever becomes of this request.
-                lock_or_recover(&session.cursors).clear();
-            }
+            let starts_a_result = matches!(
+                &verdict,
+                Verdict::Run(rated) if rated.shape != ResultShape::None
+            );
             let in_flight = SessionInFlight::enter(&session);
             let mut gate =
                 ConfirmationGate::new(features, request_digest(&profile, &body), confirmation);
             let planned = self
                 .plan_request(&session, &profile, &mut gate, session_id, body, verdict)
                 .await;
+            if starts_a_result && planned.ready.is_ok() {
+                // The session's next result is starting: the rows it kept for
+                // the last one go. A request the gate refused starts nothing,
+                // so it leaves them where they are.
+                lock_or_recover(&session.cursors).clear();
+            }
             Ok(Prepared {
                 _in_flight: in_flight,
                 session,
@@ -369,16 +388,19 @@ impl OperatorServer {
         };
 
         // A request whose raw text reads like a change meets the rules of a
-        // change below; one that reads like a read must not be a write the
-        // database could not refuse.
+        // change below; one that reads like a read runs where the database
+        // refuses writes, because the text classifier cannot see a write
+        // hidden in a function call.
         let reads_like_a_read =
             classification_rank(rated.class) <= classification_rank(ExecutionClassification::Read);
-        if rated.raw_text
-            && reads_like_a_read
-            && let Err(error) = self.refuse_raw_sql_where_writes_are_refused(profile).await
-        {
-            return Planned::refused(error, audit_for(&rating));
-        }
+        let read_only = if rated.raw_text && reads_like_a_read {
+            match self.raw_read_enforcement(profile).await {
+                Ok(read_only) => read_only,
+                Err(error) => return Planned::refused(error, audit_for(&rating)),
+            }
+        } else {
+            ReadOnlyEnforcement::None
+        };
 
         let subject = GateSubject {
             text: rated.text.as_deref(),
@@ -408,41 +430,67 @@ impl OperatorServer {
                 connection,
                 body,
                 shape,
+                read_only,
             }),
         });
         Planned { ready, audit }
     }
 
-    /// A request that carries raw SQL the driver splices into a query of its
-    /// own (a filter, an explained query) cannot be run where the database
-    /// refuses writes, which is how a statement runs under a profile whose
-    /// rules refuse them. So on such a profile it is refused, and the
-    /// structured form of the same request, which carries no raw SQL, is not.
-    async fn refuse_raw_sql_where_writes_are_refused(
+    /// What the raw SQL a read carries (a filter, an explained query) runs
+    /// under.
+    ///
+    /// The text reaches the database as text, so it runs where the database
+    /// refuses writes, as a statement the rules let run as a read does: a
+    /// driver that enforces read-only execution is asked to. A driver that
+    /// cannot is refused for it where the profile's rules gate writes — the
+    /// text could write without the confirmation, approval or block the rules
+    /// ask for — and runs it where they do not, because a write is allowed
+    /// there anyway. The structured form of the same request, which carries no
+    /// raw SQL, is not subject to either.
+    async fn raw_read_enforcement(
         &self,
         profile: &ConnectionProfile,
-    ) -> Result<(), ChannelError> {
-        let profile_id = profile.id.to_string();
-        let flagged = self.state.is_read_only_connection(&profile_id).await;
-        let refused_by_environment = matches!(
-            self.state
-                .environment_decision(&profile_id, ExecutionClassification::Write)
-                .await,
-            EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly)
-        );
-        if flagged || refused_by_environment {
-            return Err(ChannelError::new(
-                error_code::READ_ONLY_UNENFORCEABLE,
-                format!(
-                    "profile '{}' refuses writes, and this request carries raw SQL (a filter or \
-                     an explained query) that the daemon cannot run where the database refuses \
-                     them; use a structured filter or a statement, which runs under the \
-                     database's own read-only mode",
-                    profile.name
-                ),
-            ));
+    ) -> Result<ReadOnlyEnforcement, ChannelError> {
+        let Some(driver) = self.state.driver_registry.get(&profile.driver_id()) else {
+            // The connection cannot open without its driver, so nothing runs.
+            return Ok(ReadOnlyEnforcement::None);
+        };
+        if driver.metadata().enforces_read_only() {
+            return Ok(ReadOnlyEnforcement::Required);
         }
-        Ok(())
+        if !self.writes_are_gated(profile).await {
+            return Ok(ReadOnlyEnforcement::None);
+        }
+        Err(ChannelError::new(
+            error_code::READ_ONLY_UNENFORCEABLE,
+            format!(
+                "profile '{}' gates writes, and this request carries raw SQL (a filter or an \
+                 explained query) that the driver '{}' cannot run where the database refuses \
+                 them; use a structured filter or a statement",
+                profile.name,
+                profile.driver_id()
+            ),
+        ))
+    }
+
+    /// Whether the profile's rules ask anything of a write: its read-only
+    /// flag, or an environment decision for a class of change that is more
+    /// than allowing it, with or without a warning.
+    async fn writes_are_gated(&self, profile: &ConnectionProfile) -> bool {
+        let profile_id = profile.id.to_string();
+        if self.state.is_read_only_connection(&profile_id).await {
+            return true;
+        }
+        for class in CHANGE_CLASSES {
+            let decision = self.state.environment_decision(&profile_id, class).await;
+            if !matches!(
+                decision,
+                EnvironmentDecision::Allow | EnvironmentDecision::Warn
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The uninterruptible stage: the connection call and the audit row.
@@ -604,13 +652,13 @@ impl OperatorServer {
                 connection,
                 body,
                 shape,
+                read_only,
             } => {
-                let body =
-                    tokio::task::spawn_blocking(move || call::call(connection.as_ref(), body))
-                        .await
-                        .map_err(|error| {
-                            ChannelError::new(error_code::INTERNAL, error.to_string())
-                        })?;
+                let body = tokio::task::spawn_blocking(move || {
+                    call::call(connection.as_ref(), body, read_only)
+                })
+                .await
+                .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
                 match shape {
                     ResultShape::Browse => Ok(self.paged(session, features, body, MAX_PAGE_ROWS)),
                     ResultShape::None | ResultShape::Statement { .. } => {

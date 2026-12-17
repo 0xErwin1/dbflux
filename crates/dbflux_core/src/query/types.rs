@@ -131,6 +131,20 @@ impl ReadOnlyEnforcement {
     pub fn is_required(self) -> bool {
         matches!(self, Self::Required)
     }
+
+    /// Refuses the enforcement for a driver that cannot provide it, for a call
+    /// that runs raw SQL outside a [`QueryRequest`] (a browse, a count or an
+    /// explain). Call it before anything runs, so the refusal has no side
+    /// effects.
+    pub fn refuse_unsupported(self, driver: &str) -> Result<(), crate::DbError> {
+        if self.is_required() {
+            return Err(crate::DbError::NotSupported(format!(
+                "{driver}: database-enforced read-only execution is unsupported; the request was rejected before execution"
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 /// Parameters for executing a SQL query.
@@ -241,13 +255,7 @@ impl QueryRequest {
     /// that cannot provide it. Call it before anything runs, so the refusal
     /// has no side effects.
     pub fn refuse_read_only_enforcement(&self, driver: &str) -> Result<(), crate::DbError> {
-        if self.read_only.is_required() {
-            return Err(crate::DbError::NotSupported(format!(
-                "{driver}: database-enforced read-only execution is unsupported; the request was rejected before execution"
-            )));
-        }
-
-        Ok(())
+        self.read_only.refuse_unsupported(driver)
     }
 
     /// Refuses a request that requires read-only enforcement when its source
@@ -671,6 +679,22 @@ pub enum ActiveQuery {
 mod tests {
     use super::*;
     use crate::QueryLanguage;
+
+    #[test]
+    fn a_driver_that_cannot_enforce_read_only_refuses_only_a_required_enforcement() {
+        let refusal = ReadOnlyEnforcement::Required
+            .refuse_unsupported("Turso")
+            .expect_err("a required enforcement is refused");
+        let message = refusal.to_string();
+        assert!(message.contains("Turso"), "{message}");
+        assert!(message.contains("rejected before execution"), "{message}");
+
+        assert!(
+            ReadOnlyEnforcement::None
+                .refuse_unsupported("Turso")
+                .is_ok()
+        );
+    }
 
     #[test]
     fn resolved_window_serde_roundtrip() {

@@ -3304,7 +3304,7 @@ impl Connection for MssqlConnection {
     /// which is what lets a table in another database be read without a `USE`
     /// and without depending on where the session happens to be.
     fn browse_table(&self, request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
-        self.execute(&QueryRequest::new(browse_sql(request)?))
+        self.execute(&QueryRequest::new(browse_sql(request)?).with_read_only(request.read_only))
     }
 
     /// SQL Server-specific count implementation.
@@ -3314,7 +3314,8 @@ impl Connection for MssqlConnection {
     /// database when it has one, are part of the `FROM` clause — never the
     /// active database.
     fn count_table(&self, request: &TableCountRequest) -> Result<u64, DbError> {
-        let result = self.execute(&QueryRequest::new(count_sql(request)?))?;
+        let result = self
+            .execute(&QueryRequest::new(count_sql(request)?).with_read_only(request.read_only))?;
         Ok(result
             .rows
             .first()

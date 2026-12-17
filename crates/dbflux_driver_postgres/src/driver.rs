@@ -3344,16 +3344,18 @@ impl Connection for PostgresConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        let query = match &request.query {
-            Some(q) => q.clone(),
+        // A query of the caller's goes through the single-statement guard: the
+        // text is sent as one string, so a second statement after the first
+        // would run, EXPLAIN or not.
+        let sql = match &request.query {
+            Some(query) => crate::plan::explain_statement(query)?,
             None => format!(
-                "SELECT * FROM {} LIMIT 100",
+                "EXPLAIN (FORMAT JSON) SELECT * FROM {} LIMIT 100",
                 request.table.quoted_with(self.dialect())
             ),
         };
 
-        let sql = format!("EXPLAIN (FORMAT JSON) {}", query);
-        self.execute(&QueryRequest::new(sql))
+        self.execute(&QueryRequest::new(sql).with_read_only(request.read_only))
     }
 
     fn query_plan(

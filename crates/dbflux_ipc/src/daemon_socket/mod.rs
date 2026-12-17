@@ -66,6 +66,7 @@
 
 #[cfg(unix)]
 mod activation;
+mod connection_call;
 #[cfg(unix)]
 mod directory;
 #[cfg(unix)]
@@ -86,6 +87,7 @@ pub use activation::{
     clear_activation_variables, inherited_sockets, prepare_inherited_fds,
     take_inherited_channel_listeners,
 };
+pub use connection_call::{ConnectionCallOptions, call_connection, db_error_response};
 #[cfg(unix)]
 pub use directory::{SocketDirectory, SocketDirectoryPolicy, verify_socket_directory};
 #[cfg(unix)]

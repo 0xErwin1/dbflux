@@ -234,6 +234,70 @@ async fn a_browse_comes_back_as_result_sets_with_the_first_page_and_a_cursor() {
 }
 
 #[tokio::test]
+async fn a_tunnelled_request_the_gate_refuses_leaves_the_sessions_cursor_alive() {
+    let harness = Harness::start_with(
+        FakeDatabase::new().with_executor(|_| Ok(numbered_rows(700))),
+        ProfileSetup {
+            environment_rule: Some(dbflux_core::EnvironmentRule::TypedConfirmation),
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+    let first = tunnel(
+        &mut peer,
+        &session,
+        DriverRequestBody::BrowseTable {
+            request: TableBrowseRequest::new(TableRef::new("orders")),
+        },
+    )
+    .await;
+    let cursor = first["page"]["next_cursor"]
+        .as_str()
+        .expect("a cursor for the rest")
+        .to_string();
+
+    let mut refused = TableBrowseRequest::new(TableRef::new("orders"));
+    refused.filter = Some("1=1; DELETE FROM orders; SELECT 1".to_string());
+    let refusal = tunnel(
+        &mut peer,
+        &session,
+        DriverRequestBody::BrowseTable { request: refused },
+    )
+    .await;
+
+    assert_eq!(refusal["code"], "confirmation_required", "{refusal}");
+    let next = peer
+        .call(json!({"op": "fetch_page", "session_id": session, "cursor": cursor}))
+        .await;
+    assert_eq!(next["type"], "page_fetched", "{next}");
+}
+
+#[tokio::test]
+async fn a_tunnelled_browse_that_runs_ends_the_sessions_previous_cursor() {
+    let harness =
+        Harness::start(FakeDatabase::new().with_executor(|_| Ok(numbered_rows(700)))).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+    let browse = || DriverRequestBody::BrowseTable {
+        request: TableBrowseRequest::new(TableRef::new("orders")),
+    };
+    let first = tunnel(&mut peer, &session, browse()).await;
+    let cursor = first["page"]["next_cursor"]
+        .as_str()
+        .expect("a cursor for the rest")
+        .to_string();
+
+    tunnel(&mut peer, &session, browse()).await;
+
+    let stale = peer
+        .call(json!({"op": "fetch_page", "session_id": session, "cursor": cursor}))
+        .await;
+    assert_eq!(stale["code"], "cursor_not_found", "{stale}");
+}
+
+#[tokio::test]
 async fn an_execute_through_the_tunnel_runs_as_a_statement_and_is_audited_as_one() {
     let harness = Harness::start(FakeDatabase::new().with_executor(|_| Ok(numbered_rows(3)))).await;
     let mut peer = harness.full_peer().await;
@@ -420,7 +484,7 @@ fn filtered_browse(filter: &str) -> DriverRequestBody {
 }
 
 #[tokio::test]
-async fn reads_pass_on_a_read_only_profile_but_raw_sql_in_a_read_is_refused_there() {
+async fn reads_pass_on_a_read_only_profile_and_raw_sql_in_a_read_runs_under_required_read_only() {
     for setup in [
         ProfileSetup {
             read_only: true,
@@ -450,12 +514,14 @@ async fn reads_pass_on_a_read_only_profile_but_raw_sql_in_a_read_is_refused_ther
             "BrowseResultSets",
             "{structured}"
         );
-        assert_eq!(raw["type"], "error", "{raw}");
-        assert_eq!(raw["code"], "read_only_unenforceable", "{raw}");
+        assert_eq!(response_kind(&raw), "BrowseResultSets", "{raw}");
         assert_eq!(
-            harness.database.calls(),
-            vec!["browse_table".to_string()],
-            "only the structured browse reached the driver"
+            harness.database.enforcements_of("browse_table"),
+            vec![
+                dbflux_core::ReadOnlyEnforcement::None,
+                dbflux_core::ReadOnlyEnforcement::Required
+            ],
+            "the structured browse carries no raw SQL; the filter runs where writes are refused"
         );
     }
 }

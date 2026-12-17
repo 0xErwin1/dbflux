@@ -20,8 +20,9 @@ use dbflux_core::{
     ColumnInfo, Connection, ConnectionProfile, CrudResult, DatabaseInfo, DbConfig, DbDriver,
     DbError, DbKind, DbSchemaInfo, DocumentDelete, DocumentInsert, DocumentUpdate, DriverFormDef,
     DriverKey, DriverMetadata, EnvironmentRule, ExecutionClassification, FormValues, QueryHandle,
-    QueryRequest, QueryResult, RootSectionAction, RootSectionDef, RootSectionPage, RowDelete,
-    RowInsert, RowPatch, SchemaLoadingStrategy, SchemaSnapshot, TableBrowseRequest, TableInfo,
+    QueryRequest, QueryResult, ReadOnlyEnforcement, RootSectionAction, RootSectionDef,
+    RootSectionPage, RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, SchemaSnapshot,
+    TableBrowseRequest, TableInfo,
 };
 use dbflux_mcp::McpRuntime;
 use dbflux_mcp_server::connection_cache::ConnectionCache;
@@ -58,6 +59,9 @@ pub(super) struct FakeDatabase {
     /// Driver calls that reached the connection beyond statements and catalog
     /// calls, by the name of the call.
     pub(super) calls: Mutex<Vec<String>>,
+    /// The read-only enforcement each raw-SQL read call carried, by the name
+    /// of the call, in order.
+    pub(super) enforcements: Mutex<Vec<(String, ReadOnlyEnforcement)>>,
 }
 
 impl FakeDatabase {
@@ -72,6 +76,7 @@ impl FakeDatabase {
             catalog_unsupported: false,
             cannot_enforce_read_only: false,
             calls: Mutex::new(Vec::new()),
+            enforcements: Mutex::new(Vec::new()),
         }
     }
 
@@ -101,6 +106,25 @@ impl FakeDatabase {
             .lock()
             .map(|calls| calls.clone())
             .unwrap_or_default()
+    }
+
+    /// The enforcement each `call` reached the connection with, in order.
+    pub(super) fn enforcements_of(&self, call: &str) -> Vec<ReadOnlyEnforcement> {
+        self.enforcements
+            .lock()
+            .map(|seen| {
+                seen.iter()
+                    .filter(|(name, _)| name == call)
+                    .map(|(_, enforcement)| *enforcement)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn record_enforcement(&self, call: &str, enforcement: ReadOnlyEnforcement) {
+        if let Ok(mut seen) = self.enforcements.lock() {
+            seen.push((call.to_string(), enforcement));
+        }
     }
 
     fn record(&self, call: &str) {
@@ -313,13 +337,17 @@ impl Connection for FakeConnection {
             .ok_or_else(|| DbError::object_not_found(format!("no table {table}")))
     }
 
-    fn browse_table(&self, _request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
+    fn browse_table(&self, request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
         self.database.record("browse_table");
+        self.database
+            .record_enforcement("browse_table", request.read_only);
         (self.database.executor)(&QueryRequest::new("-- browse")).map_err(|error| *error)
     }
 
-    fn count_table(&self, _request: &dbflux_core::TableCountRequest) -> Result<u64, DbError> {
+    fn count_table(&self, request: &dbflux_core::TableCountRequest) -> Result<u64, DbError> {
         self.database.record("count_table");
+        self.database
+            .record_enforcement("count_table", request.read_only);
         Ok(42)
     }
 
@@ -328,6 +356,8 @@ impl Connection for FakeConnection {
             "explain:{}",
             request.query.as_deref().unwrap_or("")
         ));
+        self.database
+            .record_enforcement("explain", request.read_only);
         Ok(QueryResult::empty())
     }
 

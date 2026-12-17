@@ -90,6 +90,12 @@ pub enum OperatorCapability {
     /// with its `DriverResponseBody`, so a linked machine serves every
     /// `Connection` call a local connection does, under the operator policy.
     DriverTunnel,
+    /// A capability this build does not know. A peer newer than this build
+    /// can list capabilities this one lacks; reading them as this variant
+    /// keeps its hello parseable instead of refusing the handshake. It is
+    /// never advertised and never required by an operation.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Every capability this build advertises.
@@ -1532,5 +1538,48 @@ mod tests {
         assert_eq!(metadata.id, "redis");
         assert_eq!(metadata.category, DatabaseCategory::KeyValue);
         assert_eq!(metadata.query_language, QueryLanguage::RedisCommands);
+    }
+
+    #[test]
+    fn a_hello_that_lists_a_capability_this_build_lacks_still_parses() {
+        let line = r#"{"op":"hello","protocol_version":2,"client_name":"newer","capabilities":["sessions","a_capability_from_the_future","driver_tunnel"]}"#;
+
+        let parsed: OperatorOp = serde_json::from_str(line).expect("the hello parses");
+
+        let OperatorOp::Hello { capabilities, .. } = parsed else {
+            panic!("not a hello: {parsed:?}");
+        };
+        assert_eq!(
+            capabilities,
+            vec![
+                OperatorCapability::Sessions,
+                OperatorCapability::Unknown,
+                OperatorCapability::DriverTunnel,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hello_reply_that_lists_a_capability_this_build_lacks_still_parses() {
+        let line = r#"{"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":["sessions","a_capability_from_the_future"]}"#;
+
+        let parsed: OperatorReply = serde_json::from_str(line).expect("the reply parses");
+
+        let OperatorReply::Hello { capabilities, .. } = parsed else {
+            panic!("not a hello: {parsed:?}");
+        };
+        assert_eq!(
+            capabilities,
+            vec![OperatorCapability::Sessions, OperatorCapability::Unknown]
+        );
+    }
+
+    #[test]
+    fn the_unknown_capability_is_never_advertised() {
+        assert!(!ALL_CAPABILITIES.contains(&OperatorCapability::Unknown));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::Unknown).expect("serialize"),
+            "\"unknown\""
+        );
     }
 }

@@ -68,8 +68,8 @@ pub(in crate::operator) struct Rated {
     pub(in crate::operator) structural_danger: Option<DangerousQueryKind>,
     pub(in crate::operator) shape: ResultShape,
     /// The text is raw SQL the driver splices into a query of its own (a
-    /// filter, an explained query): the daemon cannot run it where the
-    /// database refuses writes.
+    /// filter, an explained query): it runs where the database refuses
+    /// writes, or not at all.
     pub(in crate::operator) raw_text: bool,
 }
 
