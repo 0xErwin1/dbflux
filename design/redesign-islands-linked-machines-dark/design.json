@@ -65,6 +65,13 @@
       "tradeoff": "One board for the states a remote query adds: the footer notice for the 10,000 row / 8 MiB cap and for a result kept to its first page, the loading rows of the next page, a machine row whose profile listing failed, and the typed confirmation with one context line. The notice lives in the footer's empty middle cell, so it wraps on a narrow panel; it has no button because the machine has already stopped.",
       "width": 1920,
       "height": 2387
+    },
+    {
+      "file": "10-isl-editor-context-hierarchy.html",
+      "title": "Editor context header: hierarchy and vertical space (current, A, B)",
+      "tradeoff": "No informational bars above the code: the 'Runs on <machine>' and 'Production connection' banners go, the machine becomes a muted segment inside the connection chip (A, recommended) or sits beside the document state (B), and production is carried by the PROD badge, a red ring and a tooltip, with the typed confirmation as the real guard. A remote production editor gets 70 px (about 3 code lines) back. Cost: the explanation is no longer visible without hovering, and A's connection chip is about 100 px wider on a remote connection.",
+      "width": 2160,
+      "height": 3202
     }
   ]
 }
