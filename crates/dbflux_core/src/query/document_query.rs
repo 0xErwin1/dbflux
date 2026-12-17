@@ -159,7 +159,7 @@ impl DocumentOperator {
 pub enum DocumentValue {
     String(String),
     Integer(i64),
-    Decimal(f64),
+    Decimal(#[serde(with = "crate::core::json_float::f64_value")] f64),
     Bool(bool),
     Date(DateTime<Utc>),
     /// Hexadecimal object identifier.

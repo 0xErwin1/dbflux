@@ -451,3 +451,108 @@ fn non_finite_floats_stay_exact_on_the_postcard_driver_wire() {
     let bytes = postcard::to_stdvec(&Value::Float(f64::INFINITY)).unwrap();
     assert_eq!(bytes.len(), 9, "a variant tag and eight float bytes");
 }
+
+#[test]
+fn a_table_with_a_non_finite_occurrence_rate_round_trips_exactly() {
+    use dbflux_core::FieldInfo;
+
+    for rate in [Some(f32::NAN), Some(f32::INFINITY), Some(0.25), None] {
+        let mut details = table();
+        details.sample_fields = Some(vec![FieldInfo {
+            name: "f".to_string(),
+            common_type: "string".to_string(),
+            occurrence_rate: rate,
+            nested_fields: None,
+        }]);
+        let response = reply(OperatorReply::DriverResponse {
+            body: Box::new(DriverResponseBody::TableDetails { table: details }),
+            classification: "Metadata".to_string(),
+            environment: "allow".to_string(),
+            page: None,
+        });
+        round_trip(&response);
+
+        let OperatorReply::DriverResponse { body, .. } = parse_back(&response) else {
+            panic!("not a driver response");
+        };
+        let DriverResponseBody::TableDetails { table } = *body else {
+            panic!("not table details");
+        };
+        let back = table.sample_fields.unwrap()[0].occurrence_rate;
+        match rate {
+            Some(rate) if rate.is_nan() => assert!(back.is_some_and(f32::is_nan)),
+            other => assert_eq!(back, other),
+        }
+    }
+}
+
+#[test]
+fn a_zset_add_request_with_non_finite_scores_travels_through_the_operator_wire() {
+    use dbflux_core::ZSetAddRequest;
+    use dbflux_ipc::driver_protocol::DriverRequestBody;
+
+    let op = dbflux_ipc::daemon_socket::OperatorOp::DriverRequest {
+        session_id: "s".to_string(),
+        body: Box::new(DriverRequestBody::KvZSetAdd {
+            request: ZSetAddRequest {
+                key: "k".to_string(),
+                members: vec![
+                    ("a".to_string(), f64::INFINITY),
+                    ("b".to_string(), f64::NEG_INFINITY),
+                    ("c".to_string(), 1.5),
+                ],
+                keyspace: None,
+            },
+        }),
+        confirmation: None,
+    };
+    let line = serde_json::to_string(&op).unwrap();
+    let back: dbflux_ipc::daemon_socket::OperatorOp = serde_json::from_str(&line)
+        .unwrap_or_else(|error| panic!("the daemon rejects the request: {error}\n{line}"));
+    let dbflux_ipc::daemon_socket::OperatorOp::DriverRequest { body, .. } = back else {
+        panic!("not a driver request");
+    };
+    let DriverRequestBody::KvZSetAdd { request } = *body else {
+        panic!("not zset add");
+    };
+    assert_eq!(request.members[0].1, f64::INFINITY);
+    assert_eq!(request.members[1].1, f64::NEG_INFINITY);
+    assert_eq!(request.members[2].1, 1.5);
+}
+
+#[test]
+fn postcard_bytes_of_the_float_types_are_unchanged() {
+    use dbflux_core::{FieldInfo, LiteralValue, ZSetAddRequest, ZSetMember};
+
+    let bytes = postcard::to_stdvec(&ZSetMember {
+        member: "m".to_string(),
+        score: f64::INFINITY,
+    })
+    .unwrap();
+    assert_eq!(bytes, postcard::to_stdvec(&("m", f64::INFINITY)).unwrap());
+
+    let bytes = postcard::to_stdvec(&ZSetAddRequest {
+        key: "k".to_string(),
+        members: vec![("a".to_string(), f64::NAN)],
+        keyspace: None,
+    })
+    .unwrap();
+    assert_eq!(
+        bytes,
+        postcard::to_stdvec(&("k", vec![("a", f64::NAN)], None::<u32>)).unwrap()
+    );
+
+    let field = FieldInfo {
+        name: "f".to_string(),
+        common_type: "t".to_string(),
+        occurrence_rate: Some(0.5),
+        nested_fields: None,
+    };
+    assert_eq!(
+        postcard::to_stdvec(&field).unwrap(),
+        postcard::to_stdvec(&("f", "t", Some(0.5f32), None::<u8>)).unwrap()
+    );
+
+    let bytes = postcard::to_stdvec(&LiteralValue::Float(f64::NEG_INFINITY)).unwrap();
+    assert_eq!(bytes.len(), 9);
+}
