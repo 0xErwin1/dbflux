@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use dbflux_components::theme;
 use dbflux_core::{ColumnKind, ColumnMeta, QueryResult, Value};
-use dbflux_driver_remote::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY};
+use dbflux_driver_remote::{
+    CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY,
+};
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
@@ -124,7 +126,11 @@ fn a_result_cut_at_the_row_cap_says_so_in_its_footer(cx: &mut TestAppContext) {
         cx,
         result(
             3,
-            &[machine(), (HARD_CAP_ROWS_KEY, serde_json::json!(10_000))],
+            &[
+                machine(),
+                (HARD_CAP_ROWS_KEY, serde_json::json!(10_000)),
+                (HARD_CAP_CAUSE_KEY, serde_json::json!("rows")),
+            ],
         ),
     );
 
@@ -146,12 +152,16 @@ fn a_result_cut_at_the_row_cap_says_so_in_its_footer(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_result_cut_below_the_row_cap_was_cut_at_the_byte_cap(cx: &mut TestAppContext) {
+fn a_result_the_machine_says_was_cut_at_the_byte_cap_says_bytes(cx: &mut TestAppContext) {
     let (panel, window) = open(
         cx,
         result(
             3,
-            &[machine(), (HARD_CAP_ROWS_KEY, serde_json::json!(6_842))],
+            &[
+                machine(),
+                (HARD_CAP_ROWS_KEY, serde_json::json!(6_842)),
+                (HARD_CAP_CAUSE_KEY, serde_json::json!("bytes")),
+            ],
         ),
     );
 
@@ -163,6 +173,30 @@ fn a_result_cut_below_the_row_cap_was_cut_at_the_byte_cap(cx: &mut TestAppContex
             })
         );
     });
+}
+
+#[gpui::test]
+fn a_cut_below_the_row_cap_is_not_called_a_byte_cut_unless_the_machine_says_so(
+    cx: &mut TestAppContext,
+) {
+    for cause in [Some("driver"), None] {
+        let mut notes = vec![machine(), (HARD_CAP_ROWS_KEY, serde_json::json!(700))];
+        if let Some(cause) = cause {
+            notes.push((HARD_CAP_CAUSE_KEY, serde_json::json!(cause)));
+        }
+        let (panel, window) = open(cx, result(3, &notes));
+
+        window.update(|_, app| {
+            assert_eq!(
+                panel.read(app).remote_result_notice(),
+                Some(RemoteResultNotice::StoppedAtRows {
+                    machine: "vps-agents".to_string(),
+                    rows: 700
+                }),
+                "cause {cause:?}"
+            );
+        });
+    }
 }
 
 #[gpui::test]

@@ -276,6 +276,18 @@ pub struct StatementConfirmation {
     pub phrase: String,
 }
 
+/// What stopped a result short of its statement's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncatedBy {
+    /// The daemon stopped at [`MAX_RETAINED_ROWS`].
+    Rows,
+    /// The daemon stopped at [`MAX_RETAINED_BYTES`], before the row cap.
+    Bytes,
+    /// The driver reported dropping rows below both caps.
+    Driver,
+}
+
 /// Where one page of a paged result sits, and what the daemon did to the rest.
 ///
 /// A statement reply carries it for a client that declared
@@ -299,6 +311,11 @@ pub struct PageInfo {
     /// than `rows_retained`. This is the explicit report of the cap; rows are
     /// never dropped without it.
     pub truncated_at_hard_cap: bool,
+    /// Which limit cut the result; present exactly when `truncated_at_hard_cap`
+    /// is set. Absent from a daemon that predates it, whose clients must not
+    /// guess a cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_by: Option<TruncatedBy>,
     /// The cursor of the next page, absent on the last page. Opaque, bound to
     /// its session and good once: fetching it returns the page after the one
     /// it names, with a new cursor.
@@ -1217,6 +1234,39 @@ mod tests {
     }
 
     #[test]
+    fn the_cause_of_a_cut_is_written_by_name_and_an_old_page_without_it_parses() {
+        for (cause, name) in [
+            (TruncatedBy::Rows, "rows"),
+            (TruncatedBy::Bytes, "bytes"),
+            (TruncatedBy::Driver, "driver"),
+        ] {
+            let info = PageInfo {
+                page_size: 500,
+                rows_in_page: 500,
+                rows_before: 0,
+                rows_retained: 700,
+                truncated_at_hard_cap: true,
+                truncated_by: Some(cause),
+                next_cursor: None,
+                cursor_unavailable: None,
+            };
+            let line = serde_json::to_string(&info).expect("serialize");
+            assert!(
+                line.contains(&format!("\"truncated_by\":\"{name}\"")),
+                "{line}"
+            );
+            assert_eq!(
+                serde_json::from_str::<PageInfo>(&line).expect("parse"),
+                info
+            );
+        }
+
+        let old = r#"{"page_size":500,"rows_in_page":500,"rows_before":0,"rows_retained":700,"truncated_at_hard_cap":true,"next_cursor":null}"#;
+        let parsed: PageInfo = serde_json::from_str(old).expect("an old page parses");
+        assert_eq!(parsed.truncated_by, None);
+    }
+
+    #[test]
     fn a_page_round_trips_and_fetching_one_needs_result_paging() {
         let info = PageInfo {
             page_size: 500,
@@ -1224,11 +1274,16 @@ mod tests {
             rows_before: 500,
             rows_retained: 1200,
             truncated_at_hard_cap: false,
+            truncated_by: None,
             next_cursor: Some("c".to_string()),
             cursor_unavailable: None,
         };
         let line = serde_json::to_string(&info).expect("serialize");
         assert!(!line.contains("cursor_unavailable"), "{line}");
+        assert!(
+            !line.contains("truncated_by"),
+            "an absent cause is not written: {line}"
+        );
         assert_eq!(
             serde_json::from_str::<PageInfo>(&line).expect("parse"),
             info

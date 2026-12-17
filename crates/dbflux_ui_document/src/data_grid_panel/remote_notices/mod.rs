@@ -13,7 +13,7 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon};
 use dbflux_components::tokens::{Radii, Spacing, ui};
 use dbflux_driver_remote::{
-    CURSOR_UNAVAILABLE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY, MAX_RETAINED_BYTES, MAX_RETAINED_ROWS,
+    CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY, MAX_RETAINED_BYTES,
 };
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, SharedString, div, px};
@@ -24,7 +24,8 @@ use super::DataGridPanel;
 /// What the machine did to the result in view, with its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RemoteResultNotice {
-    /// The machine stopped at its row cap.
+    /// The machine stopped at its row cap, or its database stopped the result
+    /// there.
     StoppedAtRows { machine: String, rows: u64 },
     /// The machine stopped at its byte cap, before the row cap.
     StoppedAtBytes { machine: String },
@@ -103,18 +104,21 @@ impl DataGridPanel {
 
     /// What the machine did to this result, if it did something.
     ///
-    /// A result cut below the row cap was cut at the byte cap: the machine
-    /// asks the driver for as many rows as it keeps, so a driver's own cut
-    /// lands on the row cap too.
+    /// The cause is what the machine reported: a cut counts as a byte cut only
+    /// when it says `bytes`.
     pub(super) fn remote_result_notice(&self) -> Option<RemoteResultNotice> {
         let extra = self.result.metadata_extra.as_ref()?;
         let machine = self.result_machine()?;
 
         if let Some(rows) = extra.get(HARD_CAP_ROWS_KEY).and_then(|rows| rows.as_u64()) {
-            return Some(if rows >= u64::from(MAX_RETAINED_ROWS) {
-                RemoteResultNotice::StoppedAtRows { machine, rows }
-            } else {
+            let by_bytes = extra
+                .get(HARD_CAP_CAUSE_KEY)
+                .and_then(|cause| cause.as_str())
+                == Some("bytes");
+            return Some(if by_bytes {
                 RemoteResultNotice::StoppedAtBytes { machine }
+            } else {
+                RemoteResultNotice::StoppedAtRows { machine, rows }
             });
         }
 

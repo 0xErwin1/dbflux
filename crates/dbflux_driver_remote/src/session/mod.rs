@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use dbflux_core::{ConnectionEnvironment, DbError, FormattedError};
 use dbflux_driver_ipc::{DriverWire, ResultNotes, RpcError, WireAnswer};
-use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, PageInfo, StatementConfirmation};
+use dbflux_ipc::daemon_socket::{
+    OperatorOp, OperatorReply, PageInfo, StatementConfirmation, TruncatedBy,
+};
 use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope,
     ResultSetDto,
@@ -30,6 +32,11 @@ use crate::transport::RemoteTransport;
 /// `metadata_extra` key set on a result the machine cut at its hard cap, with
 /// the number of rows it kept.
 pub const HARD_CAP_ROWS_KEY: &str = "remote_hard_cap_rows";
+
+/// `metadata_extra` key set next to [`HARD_CAP_ROWS_KEY`] with what the
+/// machine says cut the result: `rows`, `bytes` or `driver`. Absent when the
+/// machine did not say.
+pub const HARD_CAP_CAUSE_KEY: &str = "remote_hard_cap_cause";
 
 /// `metadata_extra` key set on a result whose rows past the first page are
 /// gone, with the machine's reason (`too_many_cursors`, `memory_budget`).
@@ -237,6 +244,9 @@ impl Tunnel {
         notes.insert(MACHINE_KEY.to_string(), self.machine.clone().into());
         if page.truncated_at_hard_cap {
             notes.insert(HARD_CAP_ROWS_KEY.to_string(), page.rows_retained.into());
+            if let Some(cause) = page.truncated_by {
+                notes.insert(HARD_CAP_CAUSE_KEY.to_string(), cause_name(cause).into());
+            }
         }
         if let Some(reason) = page.cursor_unavailable.as_deref() {
             notes.insert(CURSOR_UNAVAILABLE_KEY.to_string(), sanitize(reason).into());
@@ -268,6 +278,14 @@ impl DriverWire for Tunnel {
             response: DriverResponseEnvelope::ok(protocol_version, request_id, session_id, body),
             notes,
         })
+    }
+}
+
+fn cause_name(cause: TruncatedBy) -> &'static str {
+    match cause {
+        TruncatedBy::Rows => "rows",
+        TruncatedBy::Bytes => "bytes",
+        TruncatedBy::Driver => "driver",
     }
 }
 

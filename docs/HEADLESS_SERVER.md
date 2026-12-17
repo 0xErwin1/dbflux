@@ -470,7 +470,12 @@ valid between calls.
   rows. When the result is longer, or the driver says it dropped rows,
   `truncated_at_hard_cap` is true on every page: the statement may have more rows
   than the daemon holds. A result of exactly 10,000 rows reports it too, because the
-  driver was asked for no more. Only the first result set of a batch is paged; the
+  driver was asked for no more. `truncated_by` names the limit that cut it, and is
+  present exactly when `truncated_at_hard_cap` is true: `rows` (the 10,000-row cap,
+  reached or exceeded), `bytes` (the 8 MiB cap, reached first) or `driver` (the driver
+  dropped rows below both caps). It is sent only to clients that declared
+  `result_paging`, like the rest of `page`; a client must not guess a cause when it
+  is absent. Only the first result set of a batch is paged; the
   others come back cut to the page size with their `rows_truncated` set.
 - **Cursors.** `next_cursor` is 128 random bits, opaque, and works only on the
   session that ran the statement. `fetch_page` (`session_id`, `cursor`) answers
@@ -939,7 +944,9 @@ from the desktop are not available yet.
 limited result loads the next rows, with the footer naming the range and the machine
 ("Loading rows 501–1,000 from vps-agents…"). The machine keeps at most 10,000 rows
 (or 8 MiB) of one result: a result cut there says so in its footer ("Stopped at
-10,000 rows on vps-agents — refine the query to see the rest"), and a result the
+10,000 rows on vps-agents — refine the query to see the rest"; the byte wording is
+shown only when the machine's `truncated_by` is `bytes`, and a cut the database made
+below the caps reads as a row stop at the rows kept), and a result the
 machine had no room to keep past its first page says why ("Only the first 500 rows
 are available — vps-agents could not keep more pages (memory budget)…"). The protocol
 has no ping, so the latency shown beside a connection is a database listing. A server

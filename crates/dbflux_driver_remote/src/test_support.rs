@@ -263,6 +263,7 @@ pub(crate) mod replies {
             rows_before,
             rows_retained: rows_before + u64::from(rows_in_page),
             truncated_at_hard_cap: false,
+            truncated_by: None,
             next_cursor: next_cursor.map(str::to_string),
             cursor_unavailable: None,
         }

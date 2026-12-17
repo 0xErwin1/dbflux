@@ -348,6 +348,62 @@ async fn the_hard_cap_cuts_the_result_and_says_so() {
 }
 
 #[tokio::test]
+async fn the_row_cap_names_rows_as_the_cause_on_every_page() {
+    let harness = Harness::start(database_with_rows(12_000)).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT id FROM orders").await;
+
+    assert_eq!(answer["page"]["truncated_by"], "rows", "{answer}");
+    let cursor = answer["page"]["next_cursor"].as_str().expect("a cursor");
+    let later = fetch(&mut peer, &session, cursor).await;
+    assert_eq!(later["page"]["truncated_by"], "rows", "{later}");
+}
+
+#[tokio::test]
+async fn the_byte_cap_names_bytes_as_the_cause() {
+    let body = "b".repeat(8 * 1024);
+    let database = FakeDatabase::new().with_executor(move |_| {
+        Ok(QueryResult::table(
+            Vec::new(),
+            (0..1500)
+                .map(|index| vec![Value::Int(index), Value::Text(body.clone())])
+                .collect(),
+            None,
+            Duration::ZERO,
+        ))
+    });
+    let harness = Harness::start(database).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT id, body FROM orders").await;
+
+    assert_eq!(answer["page"]["truncated_at_hard_cap"], true, "{answer}");
+    assert!(
+        answer["page"]["rows_retained"].as_u64().expect("rows") < 10_000,
+        "{answer}"
+    );
+    assert_eq!(answer["page"]["truncated_by"], "bytes", "{answer}");
+}
+
+#[tokio::test]
+async fn a_result_that_was_not_cut_names_no_cause() {
+    let harness = Harness::start(database_with_rows(700)).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT id FROM orders").await;
+
+    assert_eq!(answer["page"]["truncated_at_hard_cap"], false, "{answer}");
+    assert!(
+        answer["page"].get("truncated_by").is_none(),
+        "no cause without a cut: {answer}"
+    );
+}
+
+#[tokio::test]
 async fn a_driver_that_reports_dropped_rows_marks_the_result_truncated() {
     let database = FakeDatabase::new().with_executor(|_| {
         let mut result = numbered_rows(700);
@@ -362,6 +418,10 @@ async fn a_driver_that_reports_dropped_rows_marks_the_result_truncated() {
 
     assert_eq!(answer["page"]["rows_retained"], 700);
     assert_eq!(answer["page"]["truncated_at_hard_cap"], true, "{answer}");
+    assert_eq!(
+        answer["page"]["truncated_by"], "driver",
+        "a cut the driver made is not the daemon's cap: {answer}"
+    );
 }
 
 #[tokio::test]

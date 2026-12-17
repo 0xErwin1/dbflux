@@ -13,7 +13,8 @@
 //!
 //! - one result keeps at most [`MAX_RETAINED_ROWS`] rows and
 //!   [`MAX_RETAINED_BYTES`] serialized bytes; a longer result is cut there and
-//!   [`PageInfo::truncated_at_hard_cap`] says so;
+//!   [`PageInfo::truncated_at_hard_cap`] says so, and
+//!   [`PageInfo::truncated_by`] says which limit it was;
 //! - a session holds at most [`MAX_CURSORS_PER_SESSION`] results (more than
 //!   one only when statements of the session run at the same time);
 //! - all sessions together share [`RETAINED_BYTES_BUDGET`] bytes, and one
@@ -40,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use dbflux_core::Value;
 use dbflux_ipc::daemon_socket::{
-    MAX_PAGE_BYTES, MAX_RETAINED_BYTES, MAX_RETAINED_ROWS, PageInfo, error_code,
+    MAX_PAGE_BYTES, MAX_RETAINED_BYTES, MAX_RETAINED_ROWS, PageInfo, TruncatedBy, error_code,
 };
 use dbflux_ipc::driver_protocol::QueryResultSetsDto;
 
@@ -150,7 +151,7 @@ struct RetainedResult {
     offset: u64,
     /// How many rows the daemon kept of the result in all.
     total: u64,
-    truncated: bool,
+    truncated: Option<TruncatedBy>,
     page_size: u32,
     expires_at: Instant,
     reservation: Reservation,
@@ -178,7 +179,7 @@ struct Split {
     rest: VecDeque<SizedRow>,
     page_rows: u32,
     total: u64,
-    truncated: bool,
+    truncated: Option<TruncatedBy>,
 }
 
 /// The serialized size of one row, counted without keeping the bytes.
@@ -225,13 +226,17 @@ fn split_first_page(results: &mut QueryResultSetsDto, page_size: u32) -> Split {
     let all_rows = std::mem::take(&mut results.primary.result.rows);
     let mut kept: VecDeque<SizedRow> = VecDeque::new();
     let mut kept_bytes = 0usize;
-    let mut cut = false;
+    let mut cut = None;
     for row in all_rows {
         let size = row_bytes(&row);
         let over_rows = kept.len() >= MAX_RETAINED_ROWS as usize;
         let over_bytes = !kept.is_empty() && kept_bytes.saturating_add(size) > MAX_RETAINED_BYTES;
         if over_rows || over_bytes {
-            cut = true;
+            cut = Some(if over_rows {
+                TruncatedBy::Rows
+            } else {
+                TruncatedBy::Bytes
+            });
             break;
         }
         kept_bytes = kept_bytes.saturating_add(size);
@@ -240,12 +245,19 @@ fn split_first_page(results: &mut QueryResultSetsDto, page_size: u32) -> Split {
     let total = kept.len() as u64;
     // Reaching the row cap exactly cannot be told from a cut at it: the
     // driver was asked for no more than the cap.
-    let truncated = cut || results.primary.rows_truncated || total >= u64::from(MAX_RETAINED_ROWS);
+    let truncated = cut
+        .or_else(|| (total >= u64::from(MAX_RETAINED_ROWS)).then_some(TruncatedBy::Rows))
+        .or_else(|| {
+            results
+                .primary
+                .rows_truncated
+                .then_some(TruncatedBy::Driver)
+        });
 
     let page = take_page(&mut kept, page_size);
     let page_rows = page.len() as u32;
     results.primary.result.rows = page.into_iter().map(|(_, row)| row).collect();
-    results.primary.rows_truncated = truncated;
+    results.primary.rows_truncated = truncated.is_some();
 
     // Only the first set pages; the others are cut to the page size and say
     // so, instead of growing the frame past what a page may hold.
@@ -278,7 +290,8 @@ impl OperatorServer {
             rows_in_page: split.page_rows,
             rows_before: 0,
             rows_retained: split.total,
-            truncated_at_hard_cap: split.truncated,
+            truncated_at_hard_cap: split.truncated.is_some(),
+            truncated_by: split.truncated,
             next_cursor: None,
             cursor_unavailable: None,
         };
@@ -365,7 +378,8 @@ impl OperatorServer {
             rows_in_page: page.len() as u32,
             rows_before,
             rows_retained: result.total,
-            truncated_at_hard_cap: result.truncated,
+            truncated_at_hard_cap: result.truncated.is_some(),
+            truncated_by: result.truncated,
             next_cursor: None,
             cursor_unavailable: None,
         };

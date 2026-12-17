@@ -5,10 +5,12 @@ use std::sync::Arc;
 use dbflux_core::{
     ConnectionProfile, DbDriver, DbError, KeySetRequest, QueryRequest, RowIdentity, RowPatch, Value,
 };
-use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, StatementConfirmation, error_code};
+use dbflux_ipc::daemon_socket::{
+    OperatorOp, OperatorReply, StatementConfirmation, TruncatedBy, error_code,
+};
 use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
 
-use super::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY};
+use super::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY};
 use crate::test_support::replies::{challenge, driver_response, error, executed, page, rows};
 use crate::test_support::{FakeMachine, FakePrompter, driver, remote_profile};
 
@@ -109,11 +111,13 @@ fn the_hard_cap_is_noted_on_the_result_with_the_rows_the_machine_kept() {
     let machine = FakeMachine::new(|_, _| {
         let mut first = page(500, 0, Some("c1"));
         first.truncated_at_hard_cap = true;
+        first.truncated_by = Some(TruncatedBy::Rows);
         first.rows_retained = 10_000;
         executed(rows(1, 500), Some(first))
     });
     let mut last = page(500, 9_500, None);
     last.truncated_at_hard_cap = true;
+    last.truncated_by = Some(TruncatedBy::Rows);
     last.rows_retained = 10_000;
     machine.queue_pages(vec![OperatorReply::PageFetched {
         rows: rows(501, 500),
@@ -128,7 +132,37 @@ fn the_hard_cap_is_noted_on_the_result_with_the_rows_the_machine_kept() {
     assert!(result.rows_truncated());
     let extra = result.metadata_extra.expect("the cap is noted");
     assert_eq!(extra[HARD_CAP_ROWS_KEY], serde_json::json!(10_000));
+    assert_eq!(extra[HARD_CAP_CAUSE_KEY], serde_json::json!("rows"));
     assert_eq!(extra[MACHINE_KEY], serde_json::json!("vps-agents"));
+}
+
+#[test]
+fn the_cause_the_machine_names_is_noted_with_the_cap_and_none_is_invented() {
+    for (cause, noted) in [
+        (Some(TruncatedBy::Bytes), Some("bytes")),
+        (Some(TruncatedBy::Driver), Some("driver")),
+        (None, None),
+    ] {
+        let machine = FakeMachine::new(move |_, _| {
+            let mut only = page(3, 0, None);
+            only.truncated_at_hard_cap = true;
+            only.truncated_by = cause;
+            executed(rows(1, 3), Some(only))
+        });
+        let connection = connect(&machine, None);
+
+        let result = connection
+            .execute(&select("SELECT n FROM t", None))
+            .expect("the statement runs");
+
+        let extra = result.metadata_extra.expect("the cap is noted");
+        assert_eq!(extra[HARD_CAP_ROWS_KEY], serde_json::json!(3));
+        assert_eq!(
+            extra.get(HARD_CAP_CAUSE_KEY),
+            noted.map(serde_json::Value::from).as_ref(),
+            "cause {cause:?}"
+        );
+    }
 }
 
 #[test]

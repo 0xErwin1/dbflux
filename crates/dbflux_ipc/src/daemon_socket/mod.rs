@@ -107,7 +107,8 @@ pub use operator_protocol::{
     HandshakeViolation, MAX_AUDIT_EVENTS, MAX_FRAME_BYTES, MAX_PAGE_BYTES, MAX_PAGE_ROWS,
     MAX_RETAINED_BYTES, MAX_RETAINED_ROWS, OPERATOR_PROTOCOL_VERSION, OperatorCapability,
     OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, OperatorSecret, PageInfo,
-    PendingApprovalSummary, ProfileSummary, SecretValue, StatementConfirmation, error_code,
+    PendingApprovalSummary, ProfileSummary, SecretValue, StatementConfirmation, TruncatedBy,
+    error_code,
 };
 #[cfg(unix)]
 pub use peer::{
