@@ -44,6 +44,9 @@ pub(crate) enum Script {
     /// byte except for the correlation id, instead of one built from this
     /// build's own types.
     CapturedProfiles,
+    /// Answers a statement with a result whose rows hold NaN and both
+    /// infinities, as a query over `'NaN'::float8` returns.
+    NonFiniteRows,
 }
 
 #[derive(Default)]
@@ -157,7 +160,7 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
 
 /// The `list_profiles` reply a real server wrote, addressed to `id`.
 fn captured_profiles_frame(id: u64) -> Vec<u8> {
-    const CAPTURED: &str = include_str!("../../dbflux_ipc/tests/fixtures/list_profiles_frame.json");
+    const CAPTURED: &str = include_str!("../tests/fixtures/list_profiles_frame.json");
 
     let mut frame = CAPTURED
         .trim()
@@ -190,6 +193,30 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
                 _ => ALL_CAPABILITIES.to_vec(),
             },
         },
+        (OperatorOp::ExecuteStatement { .. }, Script::NonFiniteRows) => {
+            let result = dbflux_core::QueryResult::table(
+                vec![dbflux_core::ColumnMeta {
+                    name: "x".to_string(),
+                    type_name: "float8".to_string(),
+                    kind: dbflux_core::ColumnKind::Float,
+                    nullable: true,
+                    is_primary_key: false,
+                }],
+                vec![vec![
+                    dbflux_core::Value::Float(f64::NAN),
+                    dbflux_core::Value::Float(f64::INFINITY),
+                    dbflux_core::Value::Float(f64::NEG_INFINITY),
+                ]],
+                Some(1),
+                std::time::Duration::ZERO,
+            );
+            OperatorReply::StatementExecuted {
+                results: dbflux_ipc::driver_protocol::QueryResultSetsDto::from(&result),
+                classification: "Read".to_string(),
+                environment: "allow".to_string(),
+                page: None,
+            }
+        }
         (OperatorOp::ListDatabases { .. }, _) => OperatorReply::Databases {
             databases: Vec::new(),
         },

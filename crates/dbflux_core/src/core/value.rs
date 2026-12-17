@@ -14,7 +14,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
-    Float(f64),
+    Float(#[serde(with = "crate::core::json_float::f64_value")] f64),
     Text(String),
     Bytes(Vec<u8>),
 

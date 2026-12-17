@@ -1,7 +1,12 @@
 //! Operator-channel replies the real server produced must parse back through
 //! the client's own types.
 
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 
 use dbflux_ipc::daemon_socket::{OperatorReply, OperatorResponse};
 
@@ -331,4 +336,118 @@ fn schema_and_confirmation_replies_round_trip() {
             expires_in_ms: 60_000,
         },
     ));
+}
+
+fn non_finite_row() -> Vec<Value> {
+    let mut document = BTreeMap::new();
+    document.insert("nan".to_string(), Value::Float(f64::NAN));
+    document.insert(
+        "list".to_string(),
+        Value::Array(vec![Value::Float(f64::NEG_INFINITY), Value::Float(-0.0)]),
+    );
+    vec![
+        Value::Float(f64::NAN),
+        Value::Float(f64::INFINITY),
+        Value::Float(f64::NEG_INFINITY),
+        Value::Float(f64::MAX),
+        Value::Float(f64::MIN_POSITIVE),
+        Value::Array(vec![Value::Float(f64::NAN)]),
+        Value::Document(document),
+    ]
+}
+
+fn assert_non_finite_row(row: &[Value]) {
+    assert!(matches!(row[0], Value::Float(f) if f.is_nan()));
+    assert!(matches!(row[1], Value::Float(f) if f == f64::INFINITY));
+    assert!(matches!(row[2], Value::Float(f) if f == f64::NEG_INFINITY));
+    assert!(matches!(row[3], Value::Float(f) if f == f64::MAX));
+    assert!(matches!(row[4], Value::Float(f) if f == f64::MIN_POSITIVE));
+    let Value::Array(items) = &row[5] else {
+        panic!("not an array");
+    };
+    assert!(matches!(items[0], Value::Float(f) if f.is_nan()));
+    let Value::Document(document) = &row[6] else {
+        panic!("not a document");
+    };
+    assert!(matches!(document["nan"], Value::Float(f) if f.is_nan()));
+    let Value::Array(list) = &document["list"] else {
+        panic!("not a list");
+    };
+    assert!(matches!(list[0], Value::Float(f) if f == f64::NEG_INFINITY));
+    assert!(matches!(list[1], Value::Float(f) if f == 0.0 && f.is_sign_negative()));
+}
+
+fn parse_back(response: &OperatorResponse) -> OperatorReply {
+    let line = serde_json::to_string(response).expect("write");
+    serde_json::from_str::<OperatorResponse>(&line)
+        .unwrap_or_else(|error| panic!("the client rejects the reply: {error}\n{line}"))
+        .reply
+}
+
+#[test]
+fn non_finite_floats_in_a_statement_result_round_trip_exactly() {
+    let result = QueryResult::table(
+        columns(),
+        vec![non_finite_row()],
+        Some(1),
+        Duration::from_millis(1),
+    );
+    let response = reply(OperatorReply::StatementExecuted {
+        results: QueryResultSetsDto::from(&result),
+        classification: "Read".to_string(),
+        environment: "allow".to_string(),
+        page: None,
+    });
+    round_trip(&response);
+
+    let OperatorReply::StatementExecuted { results, .. } = parse_back(&response) else {
+        panic!("not a statement reply");
+    };
+    assert_non_finite_row(&results.primary.result.rows[0]);
+}
+
+#[test]
+fn non_finite_floats_in_a_page_and_a_browse_result_round_trip_exactly() {
+    let page_reply = reply(OperatorReply::PageFetched {
+        rows: vec![non_finite_row()],
+        page: page(None),
+    });
+    round_trip(&page_reply);
+    let OperatorReply::PageFetched { rows, .. } = parse_back(&page_reply) else {
+        panic!("not a page");
+    };
+    assert_non_finite_row(&rows[0]);
+
+    let result = QueryResult::table(columns(), vec![non_finite_row()], Some(1), Duration::ZERO);
+    let browse = reply(OperatorReply::DriverResponse {
+        body: Box::new(DriverResponseBody::BrowseResult {
+            result: QueryResultDto::from(&result),
+        }),
+        classification: "Read".to_string(),
+        environment: "allow".to_string(),
+        page: None,
+    });
+    round_trip(&browse);
+    let OperatorReply::DriverResponse { body, .. } = parse_back(&browse) else {
+        panic!("not a driver response");
+    };
+    let DriverResponseBody::BrowseResult { result } = *body else {
+        panic!("not a browse result");
+    };
+    assert_non_finite_row(&result.rows[0]);
+}
+
+#[test]
+fn a_plain_float_still_travels_as_a_json_number() {
+    let line = serde_json::to_string(&Value::Float(1.5)).unwrap();
+    assert_eq!(line, r#"{"Float":1.5}"#);
+}
+
+#[test]
+fn non_finite_floats_stay_exact_on_the_postcard_driver_wire() {
+    let bytes = postcard::to_stdvec(&Value::Float(f64::NAN)).unwrap();
+    let back: Value = postcard::from_bytes(&bytes).unwrap();
+    assert!(matches!(back, Value::Float(f) if f.is_nan()));
+    let bytes = postcard::to_stdvec(&Value::Float(f64::INFINITY)).unwrap();
+    assert_eq!(bytes.len(), 9, "a variant tag and eight float bytes");
 }

@@ -198,6 +198,28 @@ async fn a_profile_listing_a_real_server_wrote_is_read_by_the_client() {
 }
 
 #[tokio::test]
+async fn a_result_holding_nan_and_infinity_does_not_close_the_link() {
+    let (result, _log) = connect(Script::NonFiniteRows).await;
+    let (client, _) = connected(result);
+
+    let reply = client.request(execute(None)).await;
+
+    let Ok(OperatorReply::StatementExecuted { results, .. }) = reply else {
+        panic!("the result was not read: {reply:?}");
+    };
+    let row = &results.primary.result.rows[0];
+    assert!(matches!(row[0], dbflux_core::Value::Float(f) if f.is_nan()));
+    assert!(matches!(row[1], dbflux_core::Value::Float(f) if f == f64::INFINITY));
+    assert!(matches!(row[2], dbflux_core::Value::Float(f) if f == f64::NEG_INFINITY));
+
+    let next = client.request(OperatorOp::ListProfiles).await;
+    assert!(
+        matches!(next, Ok(OperatorReply::Profiles { .. })),
+        "the link stayed open: {next:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_reply_nobody_asked_for_closes_the_connection() {
     let (result, _log) = connect(Script::UnknownReply).await;
     let (client, _) = connected(result);
