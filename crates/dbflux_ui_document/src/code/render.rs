@@ -615,16 +615,42 @@ impl CodeDocument {
         self.has_results_header() && self.layout != SqlQueryLayout::EditorOnly
     }
 
+    /// The error the results area shows in place of the active result: the
+    /// active execution's, unless the plan tab is on screen.
+    fn shown_error(&self) -> Option<String> {
+        self.execution
+            .active_execution_index
+            .and_then(|i| self.execution.execution_history.get(i))
+            .and_then(|r| r.error.clone())
+            .filter(|_| !self.plan_shown())
+    }
+
+    /// What each result tab says next to its title. The active tab holds the
+    /// previous run's grid while its panel shows the current run's error, so
+    /// it says the run failed rather than the old row count.
+    pub(super) fn result_tab_metas(&self, cx: &App) -> Vec<String> {
+        let failed = self.shown_error().is_some();
+        let active_index = self.result_tabs.active_result_index;
+
+        self.result_tabs
+            .result_tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                if failed && active_index == Some(index) {
+                    dbflux_i18n::t!("document.code.execution.result_tab_failed")
+                } else {
+                    crate::labels::row_count_label(tab.grid.read(cx).result().row_count())
+                }
+            })
+            .collect()
+    }
+
     fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let is_executing = self.state == DocumentState::Executing;
 
-        let error = self
-            .execution
-            .active_execution_index
-            .and_then(|i| self.execution.execution_history.get(i))
-            .and_then(|r| r.error.clone())
-            .filter(|_| !self.plan_shown());
+        let error = self.shown_error();
 
         let has_error = error.is_some();
         let has_live_output = self.execution.live_output.is_some() && !has_error;
@@ -732,20 +758,21 @@ impl CodeDocument {
         let refresh = (!self.read_only && self.supports_connection_context())
             .then(|| self.render_results_refresh(window, cx));
 
+        let metas = self.result_tab_metas(cx);
         let tabs: Vec<AnyElement> = self
             .result_tabs
             .result_tabs
             .iter()
+            .zip(metas)
             .enumerate()
-            .map(|(i, tab)| {
+            .map(|(i, (tab, meta))| {
                 let is_active = active_index == Some(i);
                 let tab_id = tab.id;
-                let row_count = tab.grid.read(cx).result().row_count();
 
                 result_tab(
                     ElementId::Name(format!("result-tab-{}", tab.id).into()),
                     tab.title.clone(),
-                    Some(crate::labels::row_count_label(row_count).into()),
+                    Some(meta.into()),
                     is_active,
                     cx,
                 )

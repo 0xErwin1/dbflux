@@ -4591,6 +4591,40 @@ mod result_tab_keyboard_tests {
     }
 
     #[gpui::test]
+    fn a_failed_run_replaces_the_row_count_of_the_tab_that_shows_its_error(
+        cx: &mut TestAppContext,
+    ) {
+        let (document, window) = document_with_result_tabs(cx, 2);
+        let metas = |window: &mut VisualTestContext| -> Vec<String> {
+            window.update(|_, cx| document.read(cx).result_tab_metas(cx))
+        };
+        assert_eq!(metas(window), ["1 row", "1 row"]);
+
+        window.update(|_, cx| {
+            document.update(cx, |document, _| {
+                document.execution.execution_history.push(crate::code::ExecutionRecord {
+                    id: uuid::Uuid::new_v4(),
+                    started_at: std::time::Instant::now(),
+                    finished_at: None,
+                    result: None,
+                    error: Some("relation \"nope\" does not exist".to_string()),
+                    rows_affected: None,
+                    is_script: false,
+                });
+                document.execution.active_execution_index =
+                    Some(document.execution.execution_history.len() - 1);
+            });
+        });
+
+        let failed = dbflux_i18n::t!("document.code.execution.result_tab_failed");
+        assert_eq!(
+            metas(window),
+            ["1 row".to_string(), failed],
+            "the tab whose panel shows the error says so; the other keeps its count"
+        );
+    }
+
+    #[gpui::test]
     fn closing_the_last_result_tab_returns_the_keyboard_to_the_editor(cx: &mut TestAppContext) {
         let (document, window) = document_with_result_tabs(cx, 1);
 
