@@ -2232,7 +2232,7 @@ fn execute_rebuild(
             quote_identifier(&capture.replacement),
             quote_identifier(table),
         ))
-        .map_err(|error| rebuild_sqlite_execution_error("copy retained rows", &error))?;
+        .map_err(|error| rebuild_copy_error(table, &error))?;
     inject_rebuild_execution_fault(connection, RebuildExecutionStage::Copy)?;
     compare_rebuild_rows(connection, capture, cancelled)?;
     inject_rebuild_execution_fault(connection, RebuildExecutionStage::Compare)?;
@@ -2931,6 +2931,34 @@ fn rebuild_execution_error(message: &str) -> DbError {
     )
 }
 
+/// SQLite extended result code for a failed CHECK constraint.
+const SQLITE_CONSTRAINT_CHECK: i32 = 275;
+
+/// The copy runs the replacement table's CHECK constraints over every retained
+/// row, so a row that already violated one makes the rebuild fail here.
+fn rebuild_copy_error(table: &str, error: &rusqlite::Error) -> DbError {
+    if let rusqlite::Error::SqliteFailure(code, Some(detail)) = error
+        && code.extended_code == SQLITE_CONSTRAINT_CHECK
+        && let Some(constraint) = detail.strip_prefix("CHECK constraint failed: ")
+    {
+        return DbError::QueryFailed(
+            FormattedError::new(format!(
+                "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {constraint}"
+            ))
+            .with_code(code.extended_code.to_string())
+            .with_location(dbflux_core::ErrorLocation {
+                schema: Some("main".to_string()),
+                table: Some(table.to_string()),
+                column: None,
+                constraint: Some(constraint.to_string()),
+            })
+            .with_hint("Fix or remove the rows that violate the CHECK constraint, then retry")
+            .with_retriable(false),
+        );
+    }
+    rebuild_sqlite_execution_error("copy retained rows", error)
+}
+
 fn rebuild_sqlite_execution_error(action: &str, error: &rusqlite::Error) -> DbError {
     if matches!(
         error,
@@ -3045,7 +3073,37 @@ fn capture_native_plan_once(
         schema_versions: capture_schema_versions(connection)?,
     };
     reject_known_native_dependencies(connection, table, selected_columns)?;
+    reject_native_check_dependencies(table, &capture.source_sql, selected_columns)?;
     Ok(capture)
+}
+
+/// SQLite fails a native `DROP COLUMN` at execute time with "no such column"
+/// when a retained CHECK uses the dropped column. A table outside the rebuild
+/// grammar is not parsed, so the native route keeps accepting it.
+fn reject_native_check_dependencies(
+    table: &str,
+    source_sql: &str,
+    selected_columns: &[String],
+) -> Result<(), DbError> {
+    let Ok(parsed) = syntax::parse_create_table(source_sql) else {
+        return Ok(());
+    };
+    for column in selected_columns {
+        match parsed.retained_check_using(column, selected_columns) {
+            Some(CheckOwner::Column(owner)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}"
+                )));
+            }
+            Some(CheckOwner::Table(clause)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite native DROP found known dependency: table CHECK constraint {clause} on main.{table} uses selected column {column}"
+                )));
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 fn capture_native_connection_settings(

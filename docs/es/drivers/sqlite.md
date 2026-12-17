@@ -138,7 +138,12 @@ nativa `DROP COLUMN` de SQLite cuando la versión de SQLite enlazada la soporta.
 Los drops nativos conservan las reglas de aceptación de SQLite; no están
 limitados por la gramática de reconstrucción. DBFlux sigue verificando
 previamente las dependencias conocidas y SQLite vuelve a validar la solicitud al
-ejecutarse.
+ejecutarse. Un drop se rechaza en la preparación, con el nombre del CHECK, cuando
+un CHECK conservado usa la columna eliminada («SQLite native DROP found known
+dependency: CHECK constraint on main.{table}.{owner} uses selected column
+{column}», o «table CHECK constraint {clause} on main.{table}» si es de tabla).
+Una tabla que la gramática de reconstrucción no puede analizar omite esta
+comprobación, y el CHECK propio de una columna nunca impide eliminarla.
 
 Para cambios seleccionados de tipo, nulabilidad o valor predeterminado, y para
 un drop aislado cuando la versión de SQLite enlazada no dispone de `DROP COLUMN`
@@ -150,7 +155,7 @@ La reconstrucción copia las filas retenidas sin casts, conversión ni backfill.
 Preserva exactamente la identidad de fila comprobada y los valores almacenados;
 un valor predeterminado modificado solo se aplica a inserciones futuras. Por ello,
 hacer una columna obligatoria puede fallar si las filas existentes son
-incompatibles.
+incompatibles. Las filas que ya incumplen una CHECK (posible si se escribieron bajo `PRAGMA ignore_check_constraints`) hacen fallar la copia; la reconstrucción se revierte con «SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}» y la sugerencia «Fix or remove the rows that violate the CHECK constraint, then retry».
 
 La preparación es de solo lectura. La vista previa expuesta mediante la UI
 genérica y MCP es una descripción inmutable e ilustrativa del ciclo de vida, no
@@ -178,7 +183,7 @@ reconstrucción que cambiaría alguno falla y se revierte. Una columna generada 
 puede eliminar ni modificar una columna que usa una columna generada
 conservada. Rechaza, por ejemplo, las columnas ocultas de tablas virtuales, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
 índices de expresión o parciales, esquemas adjuntos y transacciones activas del
-llamador. Estos límites solo se aplican a las reconstrucciones: un drop nativo
+llamador. Un valor predeterminado se puede conservar, quitar o establecer como un único literal (número, cadena, blob, `NULL`, `TRUE`, `FALSE` o `CURRENT_*`); establecerlo como expresión se rechaza antes de ejecutar nada («SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}»). Estos límites solo se aplican a las reconstrucciones: un drop nativo
 aislado que sea aplicable no se rechaza solo por estar fuera de la gramática de
 reconstrucción.
 

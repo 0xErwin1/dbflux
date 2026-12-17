@@ -58,11 +58,11 @@ ROLLBACK;  -- 出现问题时可以安全回滚
 
 ### 托管 ALTER TABLE
 
-对于纯 `DROP COLUMN` 请求，当链接的 SQLite 版本支持时，DBFlux 会优先使用 SQLite 原生的 `DROP COLUMN` 路径。原生删除保留 SQLite 自身的接受规则，不受重建语法限制。DBFlux 仍会预检已知依赖项，SQLite 也会在执行时再次验证请求。
+对于纯 `DROP COLUMN` 请求，当链接的 SQLite 版本支持时，DBFlux 会优先使用 SQLite 原生的 `DROP COLUMN` 路径。原生删除保留 SQLite 自身的接受规则，不受重建语法限制。DBFlux 仍会预检已知依赖项，SQLite 也会在执行时再次验证请求。当保留下来的 CHECK 使用了被删除的列时，删除会在准备阶段被拒绝并指出该 CHECK（“SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}”，表级约束则为“table CHECK constraint {clause} on main.{table}”）。重建语法无法解析的表会跳过该检查，列自身的 CHECK 也不会阻止删除该列。
 
 对于选定的类型、可空性或默认值变更，以及当链接的 SQLite 版本没有原生 `DROP COLUMN` 时的纯删除，DBFlux 会保守地重建 `main` schema 中的一张表。重建请求也可以将这些列变更与删除操作组合。
 
-重建会复制保留的行，不进行强制类型转换、数据转换或回填。它会精确保留已验证的行标识和存储值；变更后的默认值仅适用于未来插入。因此，当现有行不兼容时，将列改为必填可能失败。
+重建会复制保留的行，不进行强制类型转换、数据转换或回填。它会精确保留已验证的行标识和存储值；变更后的默认值仅适用于未来插入。因此，当现有行不兼容时，将列改为必填可能失败。已经违反 CHECK 的行（在 `PRAGMA ignore_check_constraints` 下写入时可能出现）会使复制失败；重建会回滚并返回“SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}”，提示为“Fix or remove the rows that violate the CHECK constraint, then retry”。
 
 准备过程是只读的。通用 UI 和 MCP 中展示的预览是不可变、说明性的生命周期描述，不是可执行的应用 SQL。驱动程序负责私有替换表、复制和精确比较、源表替换、已验证显式索引的恢复以及最终验证。
 
@@ -70,7 +70,7 @@ ROLLBACK;  -- 出现问题时可以安全回滚
 
 #### 重建范围
 
-重建路径仅接受能够证明在 `main` schema 中安全的表形态。它会原样保留列级和表级 CHECK 约束以及带括号的 DEFAULT 表达式；当保留下来的 CHECK 使用了被删除或更改的列，或用表名限定列时，会拒绝该更改。它也会原样保留生成列（`GENERATED ALWAYS AS (expr)` 或 `AS (expr)`，`STORED` 或 `VIRTUAL`），并且因为 SQLite 会重新计算，生成列不参与行复制；保留下来的 `STORED` 值会与源行比较，会改变其中任何一个值的重建将失败并回滚。生成列可以被删除但不能被更改，保留下来的生成列所使用的列也不能被删除或更改。例如，它会拒绝虚拟表的隐藏列、`AUTOINCREMENT`、`STRICT`、`WITHOUT ROWID`、视图或触发器、表达式或部分索引、附加 schema，以及调用方拥有的活动事务。这些限制仅适用于重建：适用的原生纯删除不会仅因超出重建语法而被拒绝。
+重建路径仅接受能够证明在 `main` schema 中安全的表形态。它会原样保留列级和表级 CHECK 约束以及带括号的 DEFAULT 表达式；当保留下来的 CHECK 使用了被删除或更改的列，或用表名限定列时，会拒绝该更改。它也会原样保留生成列（`GENERATED ALWAYS AS (expr)` 或 `AS (expr)`，`STORED` 或 `VIRTUAL`），并且因为 SQLite 会重新计算，生成列不参与行复制；保留下来的 `STORED` 值会与源行比较，会改变其中任何一个值的重建将失败并回滚。生成列可以被删除但不能被更改，保留下来的生成列所使用的列也不能被删除或更改。例如，它会拒绝虚拟表的隐藏列、`AUTOINCREMENT`、`STRICT`、`WITHOUT ROWID`、视图或触发器、表达式或部分索引、附加 schema，以及调用方拥有的活动事务。默认值可以保留、移除或设置为单个字面量（数字、字符串、blob、`NULL`、`TRUE`、`FALSE` 或 `CURRENT_*`）；设置为表达式会在执行任何操作之前被拒绝（“SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}”）。这些限制仅适用于重建：适用的原生纯删除不会仅因超出重建语法而被拒绝。
 
 ### 索引操作
 

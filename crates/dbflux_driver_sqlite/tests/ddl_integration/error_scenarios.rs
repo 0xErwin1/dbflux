@@ -312,3 +312,347 @@ fn sqlite_native_drop_preflights_index_and_foreign_key_dependencies() -> Result<
 
     Ok(())
 }
+
+fn native_drop_request(table: &str, column: &str) -> TableAlterRequest {
+    TableAlterRequest {
+        table: TableRef::new(table),
+        operations: vec![TableAlterOperation::DropColumn {
+            name: column.to_string(),
+        }],
+        expected_before: Vec::new(),
+    }
+}
+
+type TableState = (Vec<Vec<Value>>, Vec<Vec<Value>>);
+
+fn native_drop_table_state(
+    connection: &dyn dbflux_core::Connection,
+    table: &str,
+) -> Result<TableState, DbError> {
+    let sql = connection
+        .execute(&QueryRequest::new(format!(
+            "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = '{table}'"
+        )))?
+        .rows;
+    let rows = connection
+        .execute(&QueryRequest::new(format!(
+            "SELECT * FROM {table} ORDER BY 1"
+        )))?
+        .rows;
+    Ok((sql, rows))
+}
+
+#[test]
+fn sqlite_native_drop_refuses_a_column_used_by_a_retained_check_at_prepare() -> Result<(), DbError>
+{
+    let (connection, _, db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE col_check (id INTEGER PRIMARY KEY, low INTEGER, high INTEGER CHECK (high > low)); \
+         INSERT INTO col_check VALUES (1, 1, 5); \
+         CREATE TABLE tab_check (id INTEGER PRIMARY KEY, low INTEGER, high INTEGER, \
+         CONSTRAINT ordered CHECK (high > low)); \
+         INSERT INTO tab_check VALUES (1, 1, 5)",
+    ))?;
+
+    for (table, expected) in [
+        (
+            "col_check",
+            "SQLite native DROP found known dependency: CHECK constraint on main.col_check.high uses selected column low",
+        ),
+        (
+            "tab_check",
+            "SQLite native DROP found known dependency: table CHECK constraint CONSTRAINT ordered CHECK (high > low) on main.tab_check uses selected column low",
+        ),
+    ] {
+        let before = native_drop_table_state(&*connection, table)?;
+        let outcome = connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&native_drop_request(table, "low"));
+        match outcome {
+            Err(DbError::NotSupported(message)) => assert_eq!(message, expected),
+            Err(other) => panic!("expected NotSupported for {table}, got {other:?}"),
+            Ok(_) => panic!("{table}: the native drop must be refused at prepare time"),
+        }
+        assert_eq!(native_drop_table_state(&*connection, table)?, before);
+    }
+
+    drop(connection);
+    std::fs::remove_file(&db_path).map_err(|error| {
+        DbError::query_failed(format!("failed to remove the test database: {error}"))
+    })?;
+    Ok(())
+}
+
+#[test]
+fn sqlite_native_drop_keeps_dropping_a_column_whose_only_check_is_its_own() -> Result<(), DbError> {
+    let (connection, _, db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE own_check (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty > 0), note TEXT); \
+         INSERT INTO own_check VALUES (1, 3, 'a')",
+    ))?;
+
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&native_drop_request("own_check", "qty"))?
+        .execute()?;
+
+    assert_eq!(
+        native_drop_table_state(&*connection, "own_check")?,
+        (
+            vec![vec![Value::Text(
+                "CREATE TABLE own_check (id INTEGER PRIMARY KEY, note TEXT)".to_string()
+            )]],
+            vec![vec![Value::Int(1), Value::Text("a".to_string())]],
+        )
+    );
+
+    drop(connection);
+    std::fs::remove_file(&db_path).map_err(|error| {
+        DbError::query_failed(format!("failed to remove the test database: {error}"))
+    })?;
+    Ok(())
+}
+
+#[test]
+fn sqlite_native_drop_outside_the_rebuild_grammar_still_runs_natively() -> Result<(), DbError> {
+    let (connection, _, db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE outside (id INTEGER PRIMARY KEY AUTOINCREMENT, qty INTEGER CHECK (qty > 0), note TEXT); \
+         INSERT INTO outside (qty, note) VALUES (3, 'a')",
+    ))?;
+
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&native_drop_request("outside", "note"))?
+        .execute()?;
+
+    assert_eq!(
+        native_drop_table_state(&*connection, "outside")?,
+        (
+            vec![vec![Value::Text(
+                "CREATE TABLE outside (id INTEGER PRIMARY KEY AUTOINCREMENT, qty INTEGER CHECK (qty > 0))"
+                    .to_string()
+            )]],
+            vec![vec![Value::Int(1), Value::Int(3)]],
+        )
+    );
+
+    drop(connection);
+    std::fs::remove_file(&db_path).map_err(|error| {
+        DbError::query_failed(format!("failed to remove the test database: {error}"))
+    })?;
+    Ok(())
+}
+
+#[test]
+fn sqlite_native_drop_ignores_function_names_and_keywords_in_retained_checks() -> Result<(), DbError>
+{
+    for (setup, column, expected_sql) in [
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, date TEXT, created TEXT CHECK (date(created) IS NOT NULL)); INSERT INTO t VALUES (1, 'd', '2024-01-01')",
+            "date",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, created TEXT CHECK (date(created) IS NOT NULL))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, length INTEGER, name TEXT, CHECK (length(name) > 0)); INSERT INTO t VALUES (1, 3, 'abc')",
+            "length",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, CHECK (length(name) > 0))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, abs INTEGER, x INTEGER CHECK (abs(x) < 10)); INSERT INTO t VALUES (1, 3, 5)",
+            "abs",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER CHECK (abs(x) < 10))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, text TEXT, x INTEGER CHECK (CAST(x AS text) <> '')); INSERT INTO t VALUES (1, 'a', 5)",
+            "text",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER CHECK (CAST(x AS text) <> ''))",
+        ),
+    ] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(setup))?;
+        connection
+            .table_alter_planner()
+            .expect("planner")
+            .prepare(&native_drop_request("t", column))?
+            .execute()?;
+        let (sql, rows) = native_drop_table_state(&*connection, "t")?;
+        assert_eq!(sql, vec![vec![Value::Text(expected_sql.to_string())]]);
+        assert_eq!(rows.len(), 1);
+        drop(connection);
+        std::fs::remove_file(&db_path).map_err(|error| {
+            DbError::query_failed(format!("failed to remove the test database: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_native_drop_ignores_quoted_cast_types_collations_and_function_names()
+-> Result<(), DbError> {
+    for (setup, column, expected_sql) in [
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \"text\" INTEGER, CHECK (CAST(a AS \"text\") <> '')); INSERT INTO t VALUES (1, 1, 2)",
+            "text",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, CHECK (CAST(a AS \"text\") <> ''))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, \"text\" INTEGER, CHECK (CAST(a AS [text]) <> '')); INSERT INTO t VALUES (1, 1, 2)",
+            "text",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, CHECK (CAST(a AS [text]) <> ''))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, \"nocase\" INTEGER, CHECK (a COLLATE \"nocase\" <> '')); INSERT INTO t VALUES (1, 'q', 2)",
+            "nocase",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, CHECK (a COLLATE \"nocase\" <> ''))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, \"abs\" INTEGER, e INTEGER CHECK (\"abs\"(e) >= 0)); INSERT INTO t VALUES (1, 1, 2)",
+            "abs",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, e INTEGER CHECK (\"abs\"(e) >= 0))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, \"abs\" INTEGER, e INTEGER CHECK ([abs](e) >= 0)); INSERT INTO t VALUES (1, 1, 2)",
+            "abs",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, e INTEGER CHECK ([abs](e) >= 0))",
+        ),
+    ] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(setup))?;
+        connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&native_drop_request("t", column))?
+            .execute()?;
+        let (sql, rows) = native_drop_table_state(&*connection, "t")?;
+        assert_eq!(
+            sql,
+            vec![vec![Value::Text(expected_sql.to_string())]],
+            "{column}"
+        );
+        assert_eq!(rows.len(), 1, "{column}");
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_native_drop_still_refuses_quoted_references_beside_casts_and_collations()
+-> Result<(), DbError> {
+    for check in [
+        "CAST(a AS \"text\") || \"x\" <> ''",
+        "CAST(a AS [text])||[x] <> ''",
+        "CAST(a AS \"long\" \"text\") || \"x\" <> ''",
+        "CAST(\"x\" AS \"text\") <> ''",
+        "\"x\" COLLATE \"nocase\" <> ''",
+        "a COLLATE \"nocase\" <> \"x\"",
+        "\"length\"([x]) > 0",
+    ] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, x TEXT, CHECK ({check})); INSERT INTO t VALUES (1, '5', 'q')"
+        )))?;
+        let before = native_drop_table_state(&*connection, "t")?;
+        match connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&native_drop_request("t", "x"))
+        {
+            Err(DbError::NotSupported(message)) => {
+                assert!(
+                    message.ends_with("uses selected column x"),
+                    "{check}: {message}"
+                )
+            }
+            Err(other) => panic!("{check}: expected NotSupported, got {other:?}"),
+            Ok(_) => panic!("{check} must be refused at prepare"),
+        }
+        assert_eq!(
+            native_drop_table_state(&*connection, "t")?,
+            before,
+            "{check}"
+        );
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
+
+fn remove_test_database(connection: Box<dyn dbflux_core::Connection>, db_path: std::path::PathBuf) {
+    drop(connection);
+    if let Err(error) = std::fs::remove_file(&db_path) {
+        eprintln!("failed to remove the test database: {error}");
+    }
+}
+
+#[test]
+fn sqlite_native_drop_ignores_blob_literal_prefix_and_hex_tail_in_retained_checks()
+-> Result<(), DbError> {
+    for (setup, column, expected_sql) in [
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, a BLOB CHECK (a <> X'00')); INSERT INTO t VALUES (1, 'x', X'01')",
+            "x",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a BLOB CHECK (a <> X'00'))",
+        ),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x1F TEXT, a INTEGER CHECK (a < 0x1F)); INSERT INTO t VALUES (1, 'x', 1)",
+            "x1F",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a < 0x1F))",
+        ),
+    ] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(setup))?;
+        connection
+            .table_alter_planner()
+            .expect("planner")
+            .prepare(&native_drop_request("t", column))?
+            .execute()?;
+        let (sql, rows) = native_drop_table_state(&*connection, "t")?;
+        assert_eq!(sql, vec![vec![Value::Text(expected_sql.to_string())]]);
+        assert_eq!(rows.len(), 1);
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_refuses_changes_to_keyword_named_columns_a_check_uses() -> Result<(), DbError> {
+    for column in ["end", "match", "like", "glob", "regexp"] {
+        let (connection, _, db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, start TEXT, \"{column}\" TEXT, CHECK (start < {column})); INSERT INTO t VALUES (1, 'a', 'b')"
+        )))?;
+        let expected = format!(
+            "table CHECK constraint CHECK (start < {column}) on main.t uses selected column {column}"
+        );
+        let before = native_drop_table_state(&*connection, "t")?;
+        let retype = TableAlterRequest {
+            table: TableRef::new("t"),
+            operations: vec![TableAlterOperation::AlterColumn {
+                name: column.into(),
+                new_type: Some("VARCHAR(8)".into()),
+                nullable: None,
+                default: None,
+            }],
+            expected_before: Vec::new(),
+        };
+        for request in [native_drop_request("t", column), retype] {
+            match connection
+                .table_alter_planner()
+                .expect("planner")
+                .prepare(&request)
+            {
+                Err(DbError::NotSupported(message)) => {
+                    assert!(message.ends_with(&expected), "{column}: {message}")
+                }
+                Err(other) => panic!("{column}: {other:?}"),
+                Ok(_) => panic!("{column}: must be refused at prepare"),
+            }
+            assert_eq!(native_drop_table_state(&*connection, "t")?, before);
+        }
+        remove_test_database(connection, db_path);
+    }
+    Ok(())
+}
