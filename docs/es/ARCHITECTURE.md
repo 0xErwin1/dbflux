@@ -508,6 +508,13 @@ crates/
     src/connection.rs       # Query execution and system-catalog discovery
     src/types.rs            # ClickHouse type parsing and value decoding
     src/dialect.rs          # SQL generation dialect
+  dbflux_driver_trino/      # Trino coordinator driver over the REST client protocol
+    src/driver.rs           # Metadata, connection form, URL and password validation, connect
+    src/connection.rs       # Query execution, read-only gate, cancellation, result mapping
+    src/introspection.rs    # Catalog, schema, table, and column discovery from information_schema
+    src/protocol/           # Statement POST, nextUri polling, retries, session headers, cancel
+    src/types.rs            # Trino type parsing and value decoding
+    src/dialect.rs          # SQL generation dialect
   dbflux_driver_turso/      # TursoDB / libSQL remote driver over Hrana HTTP
     src/driver.rs           # Metadata, connection form, URL validation, connect
     src/connection.rs       # Tokio bridge, batch execution, schema discovery, CRUD, error mapping
@@ -1612,6 +1619,19 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
   - Soporta SQL orientado a lectura y generación visual de SELECT; mutations
     estructuradas, DDL, transactions, SSH tunneling y parámetros de query
     genéricos no están expuestos
+- **Trino**: `crates/dbflux_driver_trino/` — driver
+  `DatabaseCategory::Relational` y `QueryLanguage::Sql` para un coordinator
+  Trino:
+  - Habla el protocolo REST de cliente con `reqwest`: envía la sentencia,
+    sigue `nextUri` hasta completar el resultado, reintenta 429/502/503/504 un
+    número acotado de veces y cancela con `DELETE` sobre el último `nextUri`
+  - Los catalogs son databases y los schemas agrupan tables y views bajo
+    `SchemaLoadingStrategy::LazyPerDatabase`, descubiertos desde el
+    `information_schema` de cada catalog; `USE` y `SET SESSION` cambian la
+    sesión para las peticiones siguientes
+  - No declara contrato de mutation, DDL ni transactions, porque las
+    escrituras dependen del conector de cada catalog; una petición que exige
+    ejecución de solo lectura solo envía sentencias clasificadas como lecturas
 - **TursoDB**: `crates/dbflux_driver_turso/` — driver
   `DatabaseCategory::Relational` y `QueryLanguage::Sql` para Turso Cloud y
   `sqld` autoalojado:
@@ -1978,6 +1998,10 @@ IA con una capa completa de gobernanza:
   JSON, descubrimiento de database/table, y soporte de SQL orientado a lectura
   para ClickHouse self-hosted y ClickHouse Cloud
   (crates/dbflux_driver_clickhouse/src/driver.rs).
+- Trino: driver del protocolo REST de cliente usando `reqwest` con sondeo de
+  `nextUri`, cancelación, descubrimiento de catalog/schema desde
+  `information_schema`, y soporte de SQL orientado a lectura para un
+  coordinator Trino (crates/dbflux_driver_trino/src/driver.rs).
 - TursoDB: driver `turso_serverless` sobre Hrana HTTP con puente Tokio por
   perfil, descubrimiento de schema basado en PRAGMA, CRUD tipado y sesiones de
   ejecución por stream para transactions interactivas
@@ -2029,7 +2053,7 @@ IA con una capa completa de gobernanza:
   dependencias compartidas.
 - Features de la app: `crates/dbflux/Cargo.toml` activa `sqlite`, `postgres`,
   `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`,
-  `redshift`, `clickhouse`, `s3`, `aws_secrets`, `lua`, `aws`, y `mcp` (habilitadas por defecto
+  `redshift`, `clickhouse`, `trino`, `s3`, `aws_secrets`, `lua`, `aws`, y `mcp` (habilitadas por defecto
   en esta branch).
 - Datos de runtime: toda la configuración de runtime se almacena en
   `~/.local/share/dbflux/dbflux.db` (un único archivo SQLite).

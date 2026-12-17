@@ -199,7 +199,7 @@ git clone https://github.com/0xErwin1/dbflux.git
 cd dbflux
 
 # 推荐：使用完整的默认特性集构建
-cargo build --release --features sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,lua,aws,mcp
+cargo build --release --features sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,lua,aws,mcp
 
 # 最小构建（仅关系型驱动，无 AI/MCP，无 Lua）
 cargo build --release --no-default-features --features sqlite,postgres,mysql
