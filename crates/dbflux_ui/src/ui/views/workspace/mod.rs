@@ -381,6 +381,8 @@ pub struct Workspace {
 
     /// S8 modals — rendered as full-screen overlays via `Modal`.
     modal_delete_connection: Entity<crate::ui::overlays::modals::ModalDeleteConnection>,
+    /// Where a linked machine's confirmation is asked.
+    remote_confirmation: Entity<crate::ui::overlays::remote_confirmation::RemoteConfirmationModal>,
     /// "Active query running" prompt shown before a disconnect or quit that
     /// would abandon a running query.
     modal_active_query: Entity<crate::ui::overlays::modals::ModalActiveQuery>,
@@ -671,6 +673,16 @@ impl Workspace {
 
         let modal_delete_connection =
             cx.new(crate::ui::overlays::modals::ModalDeleteConnection::new);
+        let remote_confirmation = cx.new({
+            let app_state = app_state.clone();
+            |cx| {
+                crate::ui::overlays::remote_confirmation::RemoteConfirmationModal::new(
+                    app_state, cx,
+                )
+            }
+        });
+        let confirmations = app_state.read(cx).remote_confirmations().clone();
+        remote_confirmation.update(cx, |modal, cx| modal.listen(&confirmations, window, cx));
         let modal_active_query = cx.new(crate::ui::overlays::modals::ModalActiveQuery::new);
         let modal_unsaved_changes = cx.new(crate::ui::overlays::modals::ModalUnsavedChanges::new);
         let modal_drop_table =
@@ -1961,6 +1973,7 @@ impl Workspace {
             key_hints_document_slot,
             key_hints_bar_slot,
             modal_delete_connection,
+            remote_confirmation,
             modal_active_query,
             pending_active_query: None,
             modal_unsaved_changes,

@@ -7140,16 +7140,17 @@ machines:
     runs_on: "Runs on %{machine}."
     runs_on_detail: "Queries, schema and results travel over SSH from %{machine}. Nothing runs on this computer."
   result:
-    hard_cap_title: "The machine cut this result"
-    hard_cap_body: "%{machine} keeps at most %{rows} rows of one result and stopped there. Narrow the query to see the rest."
-    cursor_unavailable_title: "Only the first rows are available"
-    cursor_unavailable_body: "%{machine} could not keep the rest of this result for paging (%{reason}). Close other results or narrow the query."
+    footer:
+      stopped_at_rows: "Stopped at %{rows} rows on %{machine} — refine the query to see the rest"
+      stopped_at_bytes: "Stopped at %{size} on %{machine} — refine the query to see the rest"
+      first_page_only: "Only the first %{rows} rows are available — %{machine} could not keep more pages (%{reason}). Rerun the query, or add LIMIT / OFFSET, to see more."
+      loading_rows: "Loading rows %{from}–%{to} from %{machine}…"
   profiles:
-    load_failed: "Could not list the connections of %{machine}"
-    unexpected_reply: "The machine answered with something that is not a list of connections"
+    listing_failed: "Could not list the profiles on %{machine}"
+    list_failed_detail: "list_profiles failed: %{cause}"
+    unexpected_reply: "The machine answered with something that is not a list of profiles"
   confirm:
-    expired: "The confirmation expired. Run the statement again to get a new one."
-    not_pending: "That confirmation is no longer waiting. Run the statement again."
+    confirmed_on: "Confirmed on %{machine}. The machine checks the phrase and runs it once."
   group:
     local: "This computer"
   section:

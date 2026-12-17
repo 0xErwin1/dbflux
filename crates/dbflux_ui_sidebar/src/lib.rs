@@ -2884,6 +2884,26 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_profile_nobody_describes_says_which_machine_did_not() {
+        let error = PrepareConnectError::RemoteDriverUnknown {
+            driver_id: "oracle".to_string(),
+            machine_name: "vps-agents".to_string(),
+        };
+
+        let toast = connect_prepare_error_toast(&error, None);
+
+        assert!(toast.is_error);
+        assert!(
+            toast
+                .message
+                .starts_with("vps-agents did not describe the driver 'oracle'"),
+            "{}",
+            toast.message
+        );
+        assert!(toast.message.contains("this build does not have it"));
+    }
+
+    #[test]
     fn metric_leaf_node_id_roundtrips() {
         // Validates that MetricLeaf node IDs parse correctly so execute_item can
         // route them to the OpenMetricChart event branch.

@@ -379,3 +379,78 @@ fn the_profiles_of_a_machine_are_offered_only_while_its_link_is_connected() {
             .is_empty()
     );
 }
+
+fn connected_row() -> MachineRow {
+    row(Some(LinkState::Connected {
+        server_version: "1.0.0".to_string(),
+        capabilities: Vec::new(),
+    }))
+}
+
+#[test]
+fn a_connected_machine_that_could_not_list_keeps_its_version_and_dot_and_gets_a_block() {
+    let failed = connected_row().with_listing_failure(Some(
+        "internal: profile file /etc/dbflux/profiles.toml, line 14: expected a string".to_string(),
+    ));
+
+    assert!(failed.is_connected());
+    assert_eq!(failed.tone(), RowTone::Connected, "the dot is the link's");
+    assert_eq!(failed.badge_text(), "v1.0.0");
+    assert_eq!(failed.block_tone(), RowTone::Danger);
+    assert!(failed.has_block());
+    assert_eq!(failed.detail_title_lines(), 1);
+    assert!(failed.visible_profiles().is_empty());
+    assert_eq!(
+        failed.detail_text().expect("the block's text"),
+        format!(
+            "{}\n{}",
+            dbflux_i18n::t!(
+                "machines.profiles.listing_failed",
+                machine = failed.name.clone()
+            ),
+            "list_profiles failed: internal: profile file /etc/dbflux/profiles.toml, line 14: expected a string"
+        )
+    );
+}
+
+#[test]
+fn check_again_is_offered_on_the_block_and_first_in_the_menu_of_a_failed_listing() {
+    let failed = connected_row().with_listing_failure(Some("internal: x".to_string()));
+
+    assert_eq!(failed.inline_actions(), vec![MachineAction::CheckAgain]);
+    assert_eq!(
+        failed.menu_actions(),
+        vec![
+            MachineAction::CheckAgain,
+            MachineAction::Disconnect,
+            MachineAction::Unlink
+        ]
+    );
+}
+
+#[test]
+fn a_connected_machine_that_listed_fine_is_unchanged() {
+    let fine = connected_row();
+
+    assert!(!fine.has_block());
+    assert_eq!(fine.block_tone(), RowTone::Connected);
+    assert_eq!(fine.detail_title_lines(), 0);
+    assert!(fine.inline_actions().is_empty());
+    assert_eq!(
+        fine.menu_actions(),
+        vec![MachineAction::Disconnect, MachineAction::Unlink]
+    );
+}
+
+#[test]
+fn a_listing_failure_says_nothing_of_a_link_that_is_not_connected() {
+    let stopped =
+        row(Some(LinkState::Stopped)).with_listing_failure(Some("internal: x".to_string()));
+
+    assert_eq!(stopped.detail_title_lines(), 0);
+    assert_eq!(stopped.block_tone(), stopped.tone());
+    assert_eq!(
+        stopped.detail_text(),
+        Some(dbflux_i18n::t!("machines.hint.disconnected"))
+    );
+}

@@ -7140,16 +7140,17 @@ machines:
     runs_on: "Se ejecuta en %{machine}."
     runs_on_detail: "Las consultas, el esquema y los resultados viajan por SSH desde %{machine}. Nada se ejecuta en este equipo."
   result:
-    hard_cap_title: "La máquina cortó este resultado"
-    hard_cap_body: "%{machine} conserva como máximo %{rows} filas de un resultado y se detuvo ahí. Acota la consulta para ver el resto."
-    cursor_unavailable_title: "Solo están disponibles las primeras filas"
-    cursor_unavailable_body: "%{machine} no pudo conservar el resto de este resultado para paginarlo (%{reason}). Cierra otros resultados o acota la consulta."
+    footer:
+      stopped_at_rows: "Se detuvo en %{rows} filas en %{machine} — afina la consulta para ver el resto"
+      stopped_at_bytes: "Se detuvo en %{size} en %{machine} — afina la consulta para ver el resto"
+      first_page_only: "Solo están disponibles las primeras %{rows} filas — %{machine} no pudo conservar más páginas (%{reason}). Vuelve a ejecutar la consulta, o añade LIMIT / OFFSET, para ver más."
+      loading_rows: "Cargando filas %{from}–%{to} de %{machine}…"
   profiles:
-    load_failed: "No se pudieron listar las conexiones de %{machine}"
-    unexpected_reply: "La máquina respondió con algo que no es una lista de conexiones"
+    listing_failed: "No se pudieron listar los perfiles en %{machine}"
+    list_failed_detail: "list_profiles falló: %{cause}"
+    unexpected_reply: "La máquina respondió con algo que no es una lista de perfiles"
   confirm:
-    expired: "La confirmación caducó. Ejecuta la sentencia otra vez para obtener una nueva."
-    not_pending: "Esa confirmación ya no está esperando. Ejecuta la sentencia otra vez."
+    confirmed_on: "Confirmado en %{machine}. La máquina comprueba la frase y la ejecuta una sola vez."
   group:
     local: "Este equipo"
   section:

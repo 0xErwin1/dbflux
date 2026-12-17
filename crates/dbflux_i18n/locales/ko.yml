@@ -7139,16 +7139,17 @@ machines:
     runs_on: "%{machine}에서 실행됩니다."
     runs_on_detail: "쿼리, 스키마, 결과는 %{machine}에서 SSH를 통해 전달됩니다. 이 컴퓨터에서는 아무것도 실행되지 않습니다."
   result:
-    hard_cap_title: "머신이 이 결과를 잘랐습니다"
-    hard_cap_body: "%{machine}은(는) 한 결과에서 최대 %{rows}개의 행만 보관하며 거기서 멈췄습니다. 나머지를 보려면 쿼리를 좁히세요."
-    cursor_unavailable_title: "처음 몇 개의 행만 사용할 수 있습니다"
-    cursor_unavailable_body: "%{machine}이(가) 페이징을 위해 이 결과의 나머지를 보관하지 못했습니다(%{reason}). 다른 결과를 닫거나 쿼리를 좁히세요."
+    footer:
+      stopped_at_rows: "%{machine}에서 %{rows}행에서 멈췄습니다 — 나머지를 보려면 쿼리를 좁히세요"
+      stopped_at_bytes: "%{machine}에서 %{size}에서 멈췄습니다 — 나머지를 보려면 쿼리를 좁히세요"
+      first_page_only: "처음 %{rows}행만 사용할 수 있습니다 — %{machine}이(가) 더 많은 페이지를 보관하지 못했습니다(%{reason}). 더 보려면 쿼리를 다시 실행하거나 LIMIT / OFFSET을 추가하세요."
+      loading_rows: "%{machine}에서 %{from}–%{to}행을 불러오는 중…"
   profiles:
-    load_failed: "%{machine}의 연결 목록을 가져오지 못했습니다"
-    unexpected_reply: "머신이 연결 목록이 아닌 응답을 보냈습니다"
+    listing_failed: "%{machine}의 프로필을 나열하지 못했습니다"
+    list_failed_detail: "list_profiles 실패: %{cause}"
+    unexpected_reply: "머신이 프로필 목록이 아닌 응답을 보냈습니다"
   confirm:
-    expired: "확인이 만료되었습니다. 문을 다시 실행하여 새 확인을 받으세요."
-    not_pending: "해당 확인은 더 이상 대기 중이 아닙니다. 문을 다시 실행하세요."
+    confirmed_on: "%{machine}에서 확인됩니다. 머신이 문구를 검사하고 한 번만 실행합니다."
   group:
     local: "이 컴퓨터"
   section:

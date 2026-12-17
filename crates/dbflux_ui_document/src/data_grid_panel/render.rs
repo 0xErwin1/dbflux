@@ -940,11 +940,25 @@ impl DataGridPanel {
             d.child(self.render_document_view(&theme, cx))
         });
 
-        content.when(matches!(content_mode, DataGridContentMode::Table), |d| {
+        let loading_rows = self.render_remote_loading_rows(cx);
+        let content = content.when(matches!(content_mode, DataGridContentMode::Table), |d| {
             d.when_some(self.grid_table.data_table.clone(), |d, data_table| {
                 d.child(data_table)
             })
-        })
+        });
+
+        match loading_rows {
+            Some(rows) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(content)
+                .child(rows)
+                .into_any_element(),
+            None => content.into_any_element(),
+        }
     }
 }
 
@@ -3744,9 +3758,10 @@ impl DataGridPanel {
                     self.rows_footer(row_count)
                 },
             ))
-            .when(self.limited_rows.loading_next, |d| {
-                d.child(Text::caption(crate::labels::loading_next_rows_label()))
-            })
+            .when(
+                self.limited_rows.loading_next && self.result_machine().is_none(),
+                |d| d.child(Text::caption(crate::labels::loading_next_rows_label())),
+            )
             // A result with rows has no room for the notices in its body, so
             // the footer carries them, cut to the space it has.
             .when(!self.is_statement_without_result_set(), |d| {
@@ -3853,6 +3868,12 @@ impl DataGridPanel {
             .text_color(muted)
             .child(left_group)
             .when_some(pager, |d, pager| d.child(pager.flex_shrink_0()))
+            .when_some(self.remote_next_rows_label(cx), |d, label| {
+                d.child(self.render_remote_next_rows(label, cx))
+            })
+            .when_some(self.render_remote_result_notice(), |d, notice| {
+                d.child(notice)
+            })
             .child(right_group)
     }
 

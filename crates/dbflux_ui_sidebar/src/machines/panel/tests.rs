@@ -135,16 +135,16 @@ fn every_text_the_panel_draws_exists_in_every_shipped_locale() {
         "machines.action.enroll",
         "machines.action.unlink",
         "machines.menu.unlink",
-        "machines.profiles.load_failed",
+        "machines.profiles.listing_failed",
+        "machines.profiles.list_failed_detail",
         "machines.profiles.unexpected_reply",
-        "machines.confirm.expired",
-        "machines.confirm.not_pending",
+        "machines.confirm.confirmed_on",
         "machines.editor.runs_on",
         "machines.editor.runs_on_detail",
-        "machines.result.hard_cap_title",
-        "machines.result.hard_cap_body",
-        "machines.result.cursor_unavailable_title",
-        "machines.result.cursor_unavailable_body",
+        "machines.result.footer.stopped_at_rows",
+        "machines.result.footer.stopped_at_bytes",
+        "machines.result.footer.first_page_only",
+        "machines.result.footer.loading_rows",
     ];
 
     for key in keys {
@@ -285,4 +285,96 @@ fn a_machine_whose_link_leaves_connected_is_asked_again_for_its_profiles_when_it
             "the link left: forgotten"
         );
     });
+}
+
+fn connected_panel(cx: &mut TestAppContext) -> (Entity<MachinesPanel>, &mut VisualTestContext) {
+    let (panel, window) = cx.add_window_view(|_, _| gpui::Empty);
+    let panel = panel.update(window, |_, cx| {
+        cx.new(|cx| MachinesPanel::with_host(Err("no host in this test".to_string()), cx))
+    });
+    panel.update(window, |panel, cx| {
+        panel.records = vec![record("m1", "vps-agents")];
+        panel.apply_listing("m1", "vps-agents", vec![summary("p1", "shop-eu")], cx);
+        panel.listed_for_link.insert("m1".to_string());
+    });
+    (panel, window)
+}
+
+#[gpui::test]
+fn a_machine_that_cannot_list_its_profiles_keeps_what_it_answered_and_loses_its_profiles(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = connected_panel(cx);
+
+    panel.update(window, |panel, cx| {
+        panel.fail_listing(
+            "m1",
+            "internal: profile file /etc/dbflux/profiles.toml, line 14: expected a string"
+                .to_string(),
+            cx,
+        );
+    });
+
+    let rows = panel.update(window, |panel, _| panel.rows());
+    assert_eq!(
+        rows[0].listing_failure.as_deref(),
+        Some("internal: profile file /etc/dbflux/profiles.toml, line 14: expected a string")
+    );
+    assert!(rows[0].profiles.is_empty(), "no profile rows appear");
+    assert!(
+        panel.update(window, |panel, _| panel.listed_for_link.contains("m1")),
+        "nothing asks again by itself"
+    );
+}
+
+#[gpui::test]
+fn check_again_on_a_failed_listing_asks_for_the_list_and_does_not_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = connected_panel(cx);
+    panel.update(window, |panel, cx| {
+        panel.fail_listing("m1", "internal: x".to_string(), cx);
+        panel.run_action("m1", MachineAction::CheckAgain, cx);
+    });
+
+    assert!(
+        panel.update(window, |panel, _| panel.listing_failures.is_empty()),
+        "the failure is cleared while the list is asked for again"
+    );
+}
+
+#[gpui::test]
+fn a_failed_listing_is_forgotten_when_the_link_leaves_connected_and_when_the_machine_is_unlinked(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = connected_panel(cx);
+
+    panel.update(window, |panel, cx| {
+        panel.fail_listing("m1", "internal: x".to_string(), cx);
+        panel.note_listing("m1", Some(&LinkState::Stopped), cx);
+        assert!(panel.listing_failures.is_empty(), "the link left");
+
+        panel.fail_listing("m1", "internal: x".to_string(), cx);
+        panel.apply(Vec::new(), cx);
+        assert!(
+            panel.listing_failures.is_empty(),
+            "the machine was unlinked"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_machine_text_with_control_characters_cannot_reach_the_row(cx: &mut TestAppContext) {
+    let (panel, window) = connected_panel(cx);
+
+    panel.update(window, |panel, cx| {
+        panel.fail_listing(
+            "m1",
+            dbflux_driver_remote::sanitize_machine_text("bad\u{1b}[31m\u{202e}text"),
+            cx,
+        );
+    });
+
+    let failure = panel.update(window, |panel, _| panel.rows()[0].listing_failure.clone());
+    assert_eq!(failure.as_deref(), Some("bad [31m text"));
 }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry};
+use dbflux_driver_remote::sanitize_machine_text;
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, ProfileSummary};
 use dbflux_machine_link::{LinkState, LinksError, MachineRecord};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
@@ -40,6 +41,10 @@ pub struct MachinesPanel {
     listings: HashMap<String, Vec<RemoteProfileEntry>>,
     /// Machines whose connected link has been asked for its profiles.
     listed_for_link: HashSet<String>,
+    /// What a machine answered when it could not list its profiles, until it
+    /// lists them or its link leaves the connected state. Nothing asks again
+    /// by itself: the machine's row offers Check again.
+    listing_failures: HashMap<String, String>,
     /// Bumped by every listing request, so a slow answer cannot replace a
     /// newer one.
     listing_generation: u64,
@@ -84,6 +89,7 @@ impl MachinesPanel {
             records: Vec::new(),
             listings: HashMap::new(),
             listed_for_link: HashSet::new(),
+            listing_failures: HashMap::new(),
             listing_generation: 0,
             watchers: HashMap::new(),
             retry_deadlines: HashMap::new(),
@@ -159,9 +165,10 @@ impl MachinesPanel {
     }
 
     fn apply(&mut self, machines: Vec<MachineRecord>, cx: &mut Context<Self>) {
-        let unlinked: Vec<String> = self
+        let unlinked: HashSet<String> = self
             .listings
             .keys()
+            .chain(self.listing_failures.keys())
             .filter(|id| !machines.iter().any(|machine| machine.id() == id.as_str()))
             .cloned()
             .collect();
@@ -246,6 +253,7 @@ impl MachinesPanel {
     ) {
         if !matches!(state, Some(LinkState::Connected { .. })) {
             self.listed_for_link.remove(machine_id);
+            self.listing_failures.remove(machine_id);
             return;
         }
         if self.listed_for_link.insert(machine_id.to_string()) {
@@ -276,32 +284,38 @@ impl MachinesPanel {
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(error.to_string()),
             };
-            match summaries {
-                Ok(summaries) => {
-                    this.update(cx, |this, cx| {
-                        if this.listing_generation == generation {
-                            this.apply_listing(&machine_id, &name, summaries, cx);
-                        }
-                    })
-                    .ok();
+            this.update(cx, |this, cx| {
+                if this.listing_generation != generation {
+                    return;
                 }
-                Err(cause) => {
-                    this.update(cx, |this, _| {
-                        this.listed_for_link.remove(&machine_id);
-                    })
-                    .ok();
-                    report_error_async(
-                        UserFacingError::new(
-                            ErrorKind::Network,
-                            dbflux_i18n::t!("machines.profiles.load_failed", machine = name),
-                        )
-                        .with_cause(cause),
-                        cx,
-                    );
+                match summaries {
+                    Ok(summaries) => {
+                        this.listing_failures.remove(&machine_id);
+                        this.apply_listing(&machine_id, &name, summaries, cx);
+                    }
+                    Err(cause) => {
+                        this.fail_listing(&machine_id, sanitize_machine_text(&cause), cx);
+                    }
                 }
-            }
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// The machine could not list its profiles: the row says so, with what
+    /// the machine answered, and the profiles it listed before are gone.
+    fn fail_listing(&mut self, machine_id: &str, cause: String, cx: &mut Context<Self>) {
+        self.listing_failures.insert(machine_id.to_string(), cause);
+        self.drop_listing(machine_id, cx);
+        cx.notify();
+    }
+
+    /// Asks the machine for its profiles once more, from its row's Check again.
+    fn list_again(&mut self, machine_id: String, cx: &mut Context<Self>) {
+        self.listing_failures.remove(&machine_id);
+        self.load_profiles(machine_id, cx);
+        cx.notify();
     }
 
     fn apply_listing(
@@ -328,8 +342,14 @@ impl MachinesPanel {
     }
 
     fn forget_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
-        self.listings.remove(machine_id);
         self.listed_for_link.remove(machine_id);
+        self.listing_failures.remove(machine_id);
+        self.drop_listing(machine_id, cx);
+    }
+
+    /// Forgets the profiles a machine listed, here and in the app state.
+    fn drop_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        self.listings.remove(machine_id);
         if let Some(app_state) = &self.app_state {
             let id = machine_id.to_string();
             app_state.update(cx, |state, cx| {
@@ -386,7 +406,9 @@ impl MachinesPanel {
                             .collect()
                     })
                     .unwrap_or_default();
-                let row = MachineRow::new(record, link).with_profiles(profiles);
+                let row = MachineRow::new(record, link)
+                    .with_profiles(profiles)
+                    .with_listing_failure(self.listing_failures.get(record.id()).cloned());
                 match (&row.state, self.retry_deadlines.get(record.id())) {
                     (RowState::Unreachable { attempt, .. }, Some((noted, deadline)))
                         if attempt == noted =>
@@ -417,6 +439,9 @@ impl MachinesPanel {
             MachineAction::Enroll => cx.emit(MachinesPanelEvent::EnrollRequested { machine_id }),
             MachineAction::Details => cx.emit(MachinesPanelEvent::DetailsRequested { machine_id }),
             MachineAction::Unlink => cx.emit(MachinesPanelEvent::UnlinkRequested { machine_id }),
+            MachineAction::CheckAgain if self.listing_failures.contains_key(&machine_id) => {
+                self.list_again(machine_id, cx);
+            }
             MachineAction::Connect | MachineAction::CheckAgain => self.reconnect(machine_id, cx),
             MachineAction::Disconnect => self.disconnect(machine_id, cx),
         }

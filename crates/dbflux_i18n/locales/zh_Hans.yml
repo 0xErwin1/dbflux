@@ -7138,16 +7138,17 @@ machines:
     runs_on: "在 %{machine} 上运行。"
     runs_on_detail: "查询、架构和结果通过 SSH 从 %{machine} 传输。此计算机上不运行任何内容。"
   result:
-    hard_cap_title: "机器截断了此结果"
-    hard_cap_body: "%{machine} 每个结果最多保留 %{rows} 行，已在此处停止。请缩小查询范围以查看其余内容。"
-    cursor_unavailable_title: "只有前几行可用"
-    cursor_unavailable_body: "%{machine} 无法保留此结果的其余部分用于分页（%{reason}）。请关闭其他结果或缩小查询范围。"
+    footer:
+      stopped_at_rows: "已在 %{machine} 上于 %{rows} 行处停止 — 请缩小查询范围以查看其余内容"
+      stopped_at_bytes: "已在 %{machine} 上于 %{size} 处停止 — 请缩小查询范围以查看其余内容"
+      first_page_only: "只有前 %{rows} 行可用 — %{machine} 无法保留更多分页（%{reason}）。请重新运行查询，或添加 LIMIT / OFFSET 以查看更多。"
+      loading_rows: "正在从 %{machine} 加载第 %{from}–%{to} 行…"
   profiles:
-    load_failed: "无法列出 %{machine} 的连接"
-    unexpected_reply: "机器返回的内容不是连接列表"
+    listing_failed: "无法列出 %{machine} 上的配置文件"
+    list_failed_detail: "list_profiles 失败：%{cause}"
+    unexpected_reply: "机器返回的内容不是配置文件列表"
   confirm:
-    expired: "确认已过期。请重新执行该语句以获取新的确认。"
-    not_pending: "该确认已不再等待。请重新执行该语句。"
+    confirmed_on: "在 %{machine} 上确认。机器会检查该短语并仅运行一次。"
   group:
     local: "这台电脑"
   section:

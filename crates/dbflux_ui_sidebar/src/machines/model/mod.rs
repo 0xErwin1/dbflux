@@ -123,6 +123,10 @@ pub(crate) struct MachineRow {
     /// What the machine listed when its link connected, in the machine's own
     /// order. Shown only while the link is connected.
     pub(crate) profiles: Vec<RemoteProfileRow>,
+    /// What the machine answered when its profiles were asked for and it could
+    /// not list them, unchanged. The link is up, so the row keeps its version
+    /// and its dot; the failure is the block under it.
+    pub(crate) listing_failure: Option<String>,
 }
 
 impl MachineRow {
@@ -141,6 +145,33 @@ impl MachineRow {
             address: format!("{}@{}:{}", record.user(), record.host(), record.port()),
             state,
             profiles: Vec::new(),
+            listing_failure: None,
+        }
+    }
+
+    pub(crate) fn with_listing_failure(mut self, failure: Option<String>) -> Self {
+        self.listing_failure = failure;
+        self
+    }
+
+    /// Whether the block under the row reports that the profiles could not be
+    /// listed: only a connected link has asked for them.
+    fn lists_failed(&self) -> bool {
+        self.is_connected() && self.listing_failure.is_some()
+    }
+
+    /// How many leading lines of the block are its title.
+    pub(crate) fn detail_title_lines(&self) -> usize {
+        usize::from(self.lists_failed())
+    }
+
+    /// The tone of the block under the row. The row's own dot keeps the link's
+    /// tone: a machine whose list failed is still connected.
+    pub(crate) fn block_tone(&self) -> RowTone {
+        if self.lists_failed() {
+            RowTone::Danger
+        } else {
+            self.tone()
         }
     }
 
@@ -225,7 +256,19 @@ impl MachineRow {
             RowState::Connecting { attempt } => {
                 Some(dbflux_i18n::t!("machines.row.attempt", attempt = attempt))
             }
-            RowState::Connected { .. } => None,
+            RowState::Connected { .. } => self.listing_failure.as_ref().map(|cause| {
+                format!(
+                    "{}\n{}",
+                    dbflux_i18n::t!(
+                        "machines.profiles.listing_failed",
+                        machine = self.name.clone()
+                    ),
+                    dbflux_i18n::t!(
+                        "machines.profiles.list_failed_detail",
+                        cause = cause.clone()
+                    )
+                )
+            }),
             RowState::Unreachable {
                 detail,
                 attempt,
@@ -271,7 +314,9 @@ impl MachineRow {
         match &self.state {
             RowState::NotEnrolled => vec![MachineAction::Enroll, MachineAction::Unlink],
             RowState::Disconnected => vec![MachineAction::Connect, MachineAction::Unlink],
-            RowState::Connecting { .. } | RowState::Connected { .. } => Vec::new(),
+            RowState::Connecting { .. } => Vec::new(),
+            RowState::Connected { .. } if self.lists_failed() => vec![MachineAction::CheckAgain],
+            RowState::Connected { .. } => Vec::new(),
             RowState::Unreachable { .. } | RowState::NoEd25519Key { .. } => {
                 vec![MachineAction::Unlink]
             }
@@ -288,6 +333,11 @@ impl MachineRow {
     pub(crate) fn menu_actions(&self) -> Vec<MachineAction> {
         match &self.state {
             RowState::NotEnrolled => vec![MachineAction::Enroll, MachineAction::Unlink],
+            RowState::Connected { .. } if self.lists_failed() => vec![
+                MachineAction::CheckAgain,
+                MachineAction::Disconnect,
+                MachineAction::Unlink,
+            ],
             RowState::Connecting { .. } | RowState::Connected { .. } => {
                 vec![MachineAction::Disconnect, MachineAction::Unlink]
             }
