@@ -32,7 +32,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize, de::Deserializer, de::Visitor, ser::Serializer};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
+use crate::driver_protocol::{
+    DriverRequestBody, DriverResponseBody, QueryRequestDto, QueryResultSetsDto,
+};
 
 /// The operator protocol version this build speaks.
 ///
@@ -83,6 +85,11 @@ pub enum OperatorCapability {
     /// the operator confirms it is answered with a challenge, and
     /// `execute_statement` takes the confirmation that answers it.
     TypedConfirmation,
+    /// The driver tunnel: `driver_request` carries one request of the driver
+    /// protocol (`DriverRequestBody`) to the session's connection and answers
+    /// with its `DriverResponseBody`, so a linked machine serves every
+    /// `Connection` call a local connection does, under the operator policy.
+    DriverTunnel,
 }
 
 /// Every capability this build advertises.
@@ -184,7 +191,7 @@ pub struct OperatorSecret {
 
 /// One remote profile, as `list_profiles` reports it: enough for the desktop
 /// to group and label it, and never a secret value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileSummary {
     pub id: String,
     pub name: String,
@@ -195,7 +202,38 @@ pub struct ProfileSummary {
     /// `credentials`, `forbidden`, `literal`, `mixed` (more than one of the
     /// secret sources), or `none`. A summary never carries the secret itself.
     pub secret_source: String,
+    /// What the profile's driver is and can do on this daemon: category, query
+    /// language, capabilities and the rest of the driver's own metadata, the
+    /// same value a local connection reads from its driver. It holds nothing
+    /// of the profile and no secret. Absent for a daemon that predates the
+    /// field, and for a profile whose driver this daemon does not have: the
+    /// desktop then knows only the driver id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_metadata: Option<dbflux_core::DriverMetadata>,
 }
+
+/// Two summaries are equal when they say the same on the wire. The driver's
+/// metadata has no equality of its own (it carries a driver-owned classifier
+/// that is never serialized), so it is compared as what it serializes to.
+impl PartialEq for ProfileSummary {
+    fn eq(&self, other: &Self) -> bool {
+        fn wire(metadata: &Option<dbflux_core::DriverMetadata>) -> Option<serde_json::Value> {
+            metadata
+                .as_ref()
+                .map(|metadata| serde_json::to_value(metadata).unwrap_or(serde_json::Value::Null))
+        }
+
+        self.id == other.id
+            && self.name == other.name
+            && self.driver == other.driver
+            && self.environment == other.environment
+            && self.read_only == other.read_only
+            && self.secret_source == other.secret_source
+            && wire(&self.driver_metadata) == wire(&other.driver_metadata)
+    }
+}
+
+impl Eq for ProfileSummary {}
 
 /// What the daemon asks the operator to type before it runs a statement it
 /// would otherwise refuse, issued in a `confirmation_required` or
@@ -355,6 +393,26 @@ pub enum OperatorOp {
         schema: Option<String>,
         table: String,
     },
+    /// One request of the driver protocol, served on the session's connection.
+    ///
+    /// The daemon classifies every request itself and never reads a class from
+    /// the client: reads and metadata calls run under the profile's rules, and
+    /// whatever can change data meets the same read-only, environment,
+    /// dangerous-statement and typed-confirmation rules as `execute_statement`
+    /// and is audited the same way. A request the daemon cannot classify is
+    /// refused. `Hello`, `OpenSession` and `CloseSession` of the driver
+    /// protocol never open or close anything here: the operator session is the
+    /// only session. Needs [`OperatorCapability::DriverTunnel`].
+    DriverRequest {
+        session_id: String,
+        /// Boxed so this heavyweight request does not widen every other
+        /// variant of the enum; the wire shape is unchanged.
+        body: Box<DriverRequestBody>,
+        /// The answer to a challenge from an earlier refusal of this same
+        /// request. Needs [`OperatorCapability::TypedConfirmation`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<StatementConfirmation>,
+    },
     /// The next page of a paged statement result. The cursor comes from the
     /// `page` of the statement reply or of the previous page; it is good once
     /// and only on the session that ran the statement. Needs
@@ -420,6 +478,7 @@ impl OperatorOp {
             | Self::SchemaForDatabase { .. }
             | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
             Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
+            Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
             Self::ExecuteStatement {
                 confirmation: Some(_),
                 ..
@@ -487,6 +546,23 @@ pub enum OperatorReply {
     PageFetched {
         rows: Vec<Vec<dbflux_core::Value>>,
         page: PageInfo,
+    },
+    /// The answer to a tunnelled driver request: the driver protocol's own
+    /// response body. A failure of the driver itself is a
+    /// `DriverResponseBody::Error`; a refusal by the daemon's rules is an
+    /// [`OperatorReply::Error`] with its code, as for any other operation.
+    DriverResponse {
+        body: Box<DriverResponseBody>,
+        /// The classification the rules were checked at, debug name.
+        classification: String,
+        /// What the profile's environment rule decided: `allow`, `warn`,
+        /// `confirm_typed`, `require_approval`.
+        environment: String,
+        /// Present for a client that declared
+        /// [`OperatorCapability::ResultPaging`] when the body carries a result
+        /// set: where its first page sits and the cursor for the rest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<PageInfo>,
     },
     Schema {
         schema: dbflux_core::SchemaSnapshot,
@@ -652,6 +728,11 @@ pub mod error_code {
     pub const OBJECT_NOT_FOUND: &str = "object_not_found";
     /// The driver does not implement the call.
     pub const NOT_SUPPORTED: &str = "not_supported";
+    /// A tunnelled request the daemon cannot classify as a read or as a
+    /// mutation of a known class, so it runs nothing: an action the driver
+    /// does not declare, a row write that names no row. The daemon fails
+    /// closed instead of guessing.
+    pub const UNCLASSIFIABLE_REQUEST: &str = "unclassifiable_request";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -1244,5 +1325,211 @@ mod tests {
             serde_json::to_string(&OperatorCapability::TypedConfirmation).expect("serialize"),
             r#""typed_confirmation""#
         );
+    }
+
+    #[test]
+    fn the_driver_tunnel_capability_is_named_in_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::DriverTunnel).expect("serialize"),
+            r#""driver_tunnel""#
+        );
+    }
+
+    fn driver_request_line(body: &str, extra: &str) -> String {
+        format!(
+            r#"{{"id":3,"sequence":2,"op":"driver_request","session_id":"s","body":{body}{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn a_driver_request_carries_a_driver_protocol_body_and_needs_the_tunnel() {
+        let parsed: OperatorRequest = serde_json::from_str(&driver_request_line(
+            r#"{"TableDetails":{"database":"d","schema":null,"table":"t"}}"#,
+            "",
+        ))
+        .expect("the frame parses");
+
+        match &parsed.op {
+            OperatorOp::DriverRequest {
+                session_id,
+                body,
+                confirmation,
+            } => {
+                assert_eq!(session_id, "s");
+                assert!(matches!(**body, DriverRequestBody::TableDetails { .. }));
+                assert_eq!(confirmation, &None);
+            }
+            other => panic!("unexpected operation: {other:?}"),
+        }
+        assert_eq!(
+            parsed.op.required_capability(),
+            Some(OperatorCapability::DriverTunnel)
+        );
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!again.contains("confirmation"), "{again}");
+    }
+
+    #[test]
+    fn a_driver_request_takes_the_confirmation_of_an_execute() {
+        let line = driver_request_line(
+            r#""RootSections""#,
+            r#","confirmation":{"token":"abc","phrase":"prod"}"#,
+        );
+
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parses");
+
+        match parsed.op {
+            OperatorOp::DriverRequest { confirmation, .. } => assert_eq!(
+                confirmation,
+                Some(StatementConfirmation {
+                    token: "abc".to_string(),
+                    phrase: "prod".to_string(),
+                })
+            ),
+            other => panic!("unexpected operation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_driver_bodies_that_use_custom_encodings_survive_one_json_line() {
+        use dbflux_core::{
+            DocumentDelete, DocumentFilter, KeySetRequest, RowIdentity, RowInsert, RowPatch, Value,
+        };
+
+        use crate::driver_protocol::DocumentDeleteDto;
+
+        let bodies = vec![
+            DriverRequestBody::UpdateRow {
+                patch: RowPatch::new(
+                    RowIdentity::composite(vec!["id".to_string()], vec![Value::Int(1)]),
+                    "orders".to_string(),
+                    Some("public".to_string()),
+                    vec![("status".to_string(), Value::Text("shipped".to_string()))],
+                ),
+            },
+            DriverRequestBody::InsertRow {
+                insert: RowInsert::new(
+                    "orders".to_string(),
+                    None,
+                    vec!["id".to_string()],
+                    vec![Value::Int(2)],
+                ),
+            },
+            DriverRequestBody::DeleteDocument {
+                delete: DocumentDeleteDto::from(DocumentDelete::new(
+                    "orders".to_string(),
+                    DocumentFilter::new(serde_json::json!({"status": "lost"})),
+                )),
+            },
+            DriverRequestBody::KvSetKey {
+                request: KeySetRequest {
+                    key: "k".to_string(),
+                    value: vec![1, 2, 3],
+                    repr: dbflux_core::ValueRepr::Text,
+                    keyspace: Some(1),
+                    ttl_seconds: None,
+                    condition: dbflux_core::SetCondition::Always,
+                    keep_ttl: false,
+                },
+            },
+            DriverRequestBody::ExecuteRootSectionAction {
+                section_id: "buckets".to_string(),
+                item_id: "b".to_string(),
+                action_id: "delete".to_string(),
+            },
+        ];
+
+        for body in bodies {
+            let request = request(
+                5,
+                Some(1),
+                OperatorOp::DriverRequest {
+                    session_id: "s".to_string(),
+                    body: Box::new(body.clone()),
+                    confirmation: None,
+                },
+            );
+            let line = serde_json::to_string(&request).expect("serialize");
+            let parsed: OperatorRequest = serde_json::from_str(&line)
+                .unwrap_or_else(|error| panic!("{body:?} did not parse back: {error}: {line}"));
+            match parsed.op {
+                OperatorOp::DriverRequest { body: parsed, .. } => assert_eq!(
+                    serde_json::to_value(&*parsed).expect("value"),
+                    serde_json::to_value(&body).expect("value"),
+                    "{body:?}"
+                ),
+                other => panic!("unexpected operation: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_response_round_trips_and_omits_an_absent_page() {
+        let response = OperatorResponse {
+            id: 8,
+            reply: OperatorReply::DriverResponse {
+                body: Box::new(DriverResponseBody::CountResult { count: 12 }),
+                classification: "Read".to_string(),
+                environment: "allow".to_string(),
+                page: None,
+            },
+        };
+
+        let line = serde_json::to_string(&response).expect("serialize");
+
+        assert!(line.contains(r#""type":"driver_response""#), "{line}");
+        assert!(!line.contains("\"page\""), "{line}");
+        let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse back");
+        assert!(matches!(
+            parsed.reply,
+            OperatorReply::DriverResponse { ref body, .. }
+                if matches!(**body, DriverResponseBody::CountResult { count: 12 })
+        ));
+    }
+
+    fn summary_line(extra: &str) -> String {
+        format!(
+            r#"{{"id":"p","name":"prod","driver":"postgres","environment":null,"read_only":false,"secret_source":"store"{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn a_profile_summary_without_metadata_is_the_summary_old_daemons_send() {
+        let parsed: ProfileSummary =
+            serde_json::from_str(&summary_line("")).expect("an old summary still parses");
+
+        assert!(parsed.driver_metadata.is_none());
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!again.contains("driver_metadata"), "{again}");
+    }
+
+    #[test]
+    fn a_profile_summary_carries_the_drivers_metadata_through_json() {
+        use dbflux_core::{DatabaseCategory, DriverMetadataBuilder, QueryLanguage};
+
+        let metadata = DriverMetadataBuilder::new(
+            "redis",
+            "Redis",
+            DatabaseCategory::KeyValue,
+            QueryLanguage::RedisCommands,
+        )
+        .build();
+        let summary = ProfileSummary {
+            id: "p".to_string(),
+            name: "cache".to_string(),
+            driver: "redis".to_string(),
+            environment: None,
+            read_only: false,
+            secret_source: "store".to_string(),
+            driver_metadata: Some(metadata),
+        };
+
+        let line = serde_json::to_string(&summary).expect("serialize");
+        let parsed: ProfileSummary = serde_json::from_str(&line).expect("parse back");
+
+        let metadata = parsed.driver_metadata.expect("the metadata came back");
+        assert_eq!(metadata.id, "redis");
+        assert_eq!(metadata.category, DatabaseCategory::KeyValue);
+        assert_eq!(metadata.query_language, QueryLanguage::RedisCommands);
     }
 }

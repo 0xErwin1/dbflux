@@ -277,6 +277,22 @@ issued a challenge), `confirmed` (the execution), or `refused:<why>` (`unknown_o
 `expired`, `statement_mismatch`, `wrong_phrase`, `not_declared`). The token and the
 typed phrase are never written.
 
+**Codes are the contract; messages are informational.** A client must branch on the `code` field of an error (`confirmation_required`, `confirmation_refused`, `cursor_not_found`, …) and never on its `message`. Messages may be reworded between releases. In particular, a client that did not declare `typed_confirmation` still receives `confirmation_required` for a statement that needs a typed confirmation or an approval, but the message text is now different from earlier builds. Show it to the operator, but do not parse it.
+
+**A confirmation on a statement that needs none is refused.** If a request carries a `confirmation` but the daemon's own rules say the statement needs none, the daemon answers `confirmation_refused` and does not run the statement. The token is spent, and the refusal is audited. A client sends a confirmation only in reply to a `confirmation_required` challenge for that exact statement.
+
+### Profile listing
+
+`list_profiles` answers one summary per profile: `id`, `name`, `driver`,
+`environment`, `read_only` and `secret_source`, and never a secret value. A summary
+also carries `driver_metadata`, the driver's own metadata on this daemon: its
+category, query language, capabilities and the rest of what a local connection reads
+from its driver. It describes the driver, not the profile, and holds no secret. A
+desktop that needs to know what a remote connection can do (a document store, a
+key-value store, which grid actions exist) reads it from there instead of guessing
+from the driver id. The field is absent when the daemon does not have the profile's
+driver, and from daemons that predate it.
+
 ### Operator protocol capabilities
 
 The operator protocol is version 2 and stays so: new features are added as new
@@ -360,6 +376,8 @@ valid between calls.
 
 Fetching a page is not a statement: it writes no audit row, because the statement
 that produced the rows was audited, and it draws on the same request rate limit.
+
+**Retained-result budget.** Rows kept behind cursors share one daemon-wide budget of 128 MiB. Each operator connection may hold at most its share of it: the budget divided by `max_connections_per_uid`, the cap on concurrent operator connections. One connection (one desktop's sessions) therefore cannot starve another connection of the same operator, and every admitted connection can always keep a cursor. When a result does not fit, either in the daemon budget or in the connection's share, its first page is still delivered, with `cursor_unavailable: "memory_budget"` and no `next_cursor`. Cursors expire after 300 s. Their bytes are returned when a cursor is fetched, dropped by the session's next statement, or released when its session or connection closes. When a new result does not fit, the daemon first drops the expired cursors of every session and tries once more, so an idle session cannot keep budget that nobody can use. A larger `max_connections_per_uid` means a smaller share per connection.
 
 ### Limits and error codes
 

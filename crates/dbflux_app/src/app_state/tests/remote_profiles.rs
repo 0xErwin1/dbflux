@@ -22,6 +22,7 @@ fn summary(id: &str, driver: &str) -> ProfileSummary {
         environment: Some("production".to_string()),
         read_only: false,
         secret_source: "store".to_string(),
+        driver_metadata: None,
     }
 }
 

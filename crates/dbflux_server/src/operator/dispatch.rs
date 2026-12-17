@@ -216,7 +216,9 @@ impl OperatorServer {
         op: OperatorOp,
     ) -> OperatorResponse {
         let result = match op {
-            OperatorOp::Hello { .. } | OperatorOp::ExecuteStatement { .. } => {
+            OperatorOp::Hello { .. }
+            | OperatorOp::ExecuteStatement { .. }
+            | OperatorOp::DriverRequest { .. } => {
                 Err(ChannelError::new(
                     error_code::INTERNAL,
                     "this operation is not dispatched here",

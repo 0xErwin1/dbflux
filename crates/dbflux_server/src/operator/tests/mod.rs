@@ -17,6 +17,8 @@ mod profile_copy;
 #[cfg(feature = "postgres")]
 mod schema;
 mod tasks;
+#[cfg(feature = "postgres")]
+mod tunnel;
 
 #[test]
 fn a_peer_supplied_name_cannot_forge_a_log_line() {
