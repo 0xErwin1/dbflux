@@ -7150,6 +7150,8 @@ machines:
     unexpected_reply: "机器返回的内容不是配置文件列表"
   confirm:
     confirmed_on: "在 %{machine} 上确认。机器会检查该短语并仅运行一次。"
+    expired_title: "确认已过期"
+    expired_body: "%{machine} 未及时收到该短语，未运行该语句。请再次运行以重新确认。"
   group:
     local: "这台电脑"
   section:

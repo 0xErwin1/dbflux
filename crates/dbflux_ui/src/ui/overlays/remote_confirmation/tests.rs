@@ -6,6 +6,7 @@ use dbflux_app::machine_links::RemoteConfirmations;
 use dbflux_core::ConnectionEnvironment;
 use dbflux_driver_remote::{ConfirmationPrompter, ConfirmationRequest};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
+use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
 use futures::StreamExt as _;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
@@ -23,6 +24,10 @@ fn open(cx: &mut TestAppContext) -> Harness<'_> {
     cx.update(gpui_component::init);
     cx.update(dbflux_components::theme::init);
     cx.update(dbflux_ui_base::keymap::init_keymap);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
     let app_state: Entity<AppStateEntity> = cx.update(|cx| {
         cx.new(|_| {
             let runtime =
@@ -101,6 +106,16 @@ impl Harness<'_> {
         self.window.run_until_parked();
     }
 
+    fn toasts(&mut self) -> usize {
+        self.window.update(|_, cx| {
+            cx.global::<ToastGlobal>()
+                .host
+                .clone()
+                .read(cx)
+                .toast_count()
+        })
+    }
+
     fn visible(&mut self) -> bool {
         let modal = self.modal.clone();
         self.window.update(|_, cx| modal.read(cx).is_visible())
@@ -123,6 +138,7 @@ fn a_question_opens_the_dialog_with_the_machine_line_the_rule_and_the_tag(cx: &m
         "remote-confirm-rule",
         "remote-confirm-environment",
         "remote-confirm-typed",
+        "remote-confirm-typed-field",
     ] {
         assert!(harness.window.debug_bounds(id).is_some(), "{id} is drawn");
     }
@@ -215,4 +231,134 @@ fn a_second_question_waits_for_the_first(cx: &mut TestAppContext) {
     harness.confirm();
     assert_eq!(second.join().unwrap(), Some("shop-eu".to_string()));
     assert!(!harness.visible());
+}
+
+#[gpui::test]
+fn the_typed_phrase_is_entered_in_the_field_that_carries_the_stable_id(cx: &mut TestAppContext) {
+    let mut harness = open(cx);
+    let asking = harness.ask(request("DROP TABLE t", &["dangerous:drop"]));
+
+    let input_bounds = harness.window.debug_bounds("remote-confirm-typed");
+    let wrapper_bounds = harness.window.debug_bounds("remote-confirm-typed-field");
+    let (input_bounds, wrapper_bounds) = (
+        input_bounds.expect("the field is drawn"),
+        wrapper_bounds.expect("the wrapper is drawn"),
+    );
+    assert!(
+        input_bounds.size.height < wrapper_bounds.size.height + gpui::px(1.0)
+            && input_bounds.size.width <= wrapper_bounds.size.width + gpui::px(1.0),
+        "the stable id sits on the input frame inside the wrapper"
+    );
+
+    harness.cancel();
+    assert_eq!(asking.join().unwrap(), None);
+}
+
+#[gpui::test]
+fn the_rule_is_a_warning_banner_with_the_environment_rule(cx: &mut TestAppContext) {
+    let mut harness = open(cx);
+    let asking = harness.ask(request(
+        "DELETE FROM sessions",
+        &["environment_confirm_typed", "dangerous:delete_no_where"],
+    ));
+
+    let banner = harness.window.debug_bounds("remote-confirm-rule");
+    assert!(banner.is_some(), "the rule is drawn as the banner");
+
+    harness.cancel();
+    assert_eq!(asking.join().unwrap(), None);
+}
+
+#[gpui::test]
+fn a_dialog_open_when_the_challenge_expires_closes_and_says_so(cx: &mut TestAppContext) {
+    let mut harness = open(cx);
+    let asking = harness.ask(request(
+        "DELETE FROM sessions",
+        &["dangerous:delete_no_where"],
+    ));
+    harness.type_text("shop-eu");
+    assert!(harness.visible());
+    assert_eq!(harness.toasts(), 0);
+
+    harness
+        .window
+        .executor()
+        .advance_clock(Duration::from_secs(31));
+    harness.window.run_until_parked();
+
+    assert!(!harness.visible(), "no Run button outlives the challenge");
+    assert_eq!(harness.toasts(), 1, "the operator is told it expired");
+    assert_eq!(asking.join().unwrap(), None);
+}
+
+#[gpui::test]
+fn the_next_question_takes_the_dialog_when_the_shown_one_expires(cx: &mut TestAppContext) {
+    let mut harness = open(cx);
+    let first = harness.ask(request("DELETE FROM a", &["dangerous:delete_no_where"]));
+    let second = harness.ask(request("DELETE FROM b", &["dangerous:delete_no_where"]));
+
+    harness
+        .window
+        .executor()
+        .advance_clock(Duration::from_secs(31));
+    harness.window.run_until_parked();
+
+    assert_eq!(first.join().unwrap(), None);
+    assert!(harness.visible(), "the queued question is shown in turn");
+    harness.cancel();
+    assert_eq!(second.join().unwrap(), None);
+}
+
+#[gpui::test]
+fn an_answered_question_never_fires_its_expiry(cx: &mut TestAppContext) {
+    let mut harness = open(cx);
+    let asking = harness.ask(request("DROP TABLE t", &["dangerous:drop"]));
+    harness.type_text("shop-eu");
+    harness.confirm();
+    assert_eq!(asking.join().unwrap(), Some("shop-eu".to_string()));
+
+    harness
+        .window
+        .executor()
+        .advance_clock(Duration::from_secs(31));
+    harness.window.run_until_parked();
+
+    assert_eq!(harness.toasts(), 0, "nothing expired: it was answered");
+}
+
+#[gpui::test]
+fn a_phrase_typed_after_the_challenge_ended_is_never_sent(cx: &mut TestAppContext) {
+    let mut harness = open(cx);
+    let mut expired = request("DELETE FROM sessions", &["dangerous:delete_no_where"]);
+    expired.expires_in = Duration::from_millis(400);
+    let asking = harness.ask(expired);
+    harness.type_text("shop-eu");
+
+    // The asking thread gave up at the deadline; the dialog's own clock is
+    // paused, so it is still open and its Run button still looks live.
+    assert_eq!(asking.join().unwrap(), None);
+    assert!(harness.visible());
+    harness.confirm();
+
+    assert!(!harness.visible());
+    assert_eq!(harness.toasts(), 1, "the operator is told it expired");
+}
+
+#[gpui::test]
+fn a_question_that_expired_in_the_queue_is_never_shown(cx: &mut TestAppContext) {
+    let mut harness = open(cx);
+    let first = harness.ask(request("DELETE FROM a", &["dangerous:delete_no_where"]));
+    let mut short = request("DELETE FROM b", &["dangerous:delete_no_where"]);
+    short.expires_in = Duration::from_millis(40);
+    let second = harness.ask(short);
+    assert_eq!(second.join().unwrap(), None, "its thread stopped waiting");
+
+    harness.cancel();
+
+    assert_eq!(first.join().unwrap(), None);
+    assert!(
+        !harness.visible(),
+        "the dead question is dropped, not shown"
+    );
+    assert_eq!(harness.toasts(), 1);
 }

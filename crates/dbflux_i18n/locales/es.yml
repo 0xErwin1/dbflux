@@ -7152,6 +7152,8 @@ machines:
     unexpected_reply: "La máquina respondió con algo que no es una lista de perfiles"
   confirm:
     confirmed_on: "Confirmado en %{machine}. La máquina comprueba la frase y la ejecuta una sola vez."
+    expired_title: "La confirmación venció"
+    expired_body: "%{machine} no recibió la frase a tiempo y no ejecutó la sentencia. Ejecútala de nuevo para que te lo pida otra vez."
   group:
     local: "Este equipo"
   section:

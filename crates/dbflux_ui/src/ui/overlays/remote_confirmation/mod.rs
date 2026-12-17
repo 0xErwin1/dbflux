@@ -7,6 +7,11 @@
 //! where the phrase is checked. It serves every write, not only statements:
 //! a row edit, a document edit, a key write and a root-section action are
 //! asked here the same way, one at a time.
+//!
+//! A challenge lives as long as the machine keeps it. When it ends the
+//! statement has already ended on the asking thread, so the dialog closes and
+//! says so rather than leaving a Run button that can no longer do anything,
+//! and a phrase typed after that moment is never sent.
 
 use std::collections::VecDeque;
 
@@ -15,9 +20,12 @@ use dbflux_components::controls::{Button, Input, InputState};
 use dbflux_components::fonts;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::modal::{Modal, ModalVariant};
-use dbflux_components::modals::{ModalFocus, modal_code, modal_field, modal_lead};
-use dbflux_components::primitives::EnvTag;
-use dbflux_components::tokens::{Fields, ModalMetrics};
+use dbflux_components::modals::{
+    ModalFocus, modal_code, modal_emphasised, modal_field, modal_lead,
+};
+use dbflux_components::primitives::Icon;
+use dbflux_components::primitives::{BannerBlock, BannerVariant, EnvTag};
+use dbflux_components::tokens::{Fields, ModalMetrics, Spacing};
 use dbflux_core::keymap_types::{Command, ContextId};
 use dbflux_core::{EnvironmentRef, EnvironmentRule};
 use futures::StreamExt as _;
@@ -26,15 +34,20 @@ use gpui::{Context, Entity, Focusable as _, Subscription, Task, Window, div};
 use gpui_component::ActiveTheme;
 use gpui_component::input::InputEvent;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::environment_gate::{environment_name, rule_label, typed_text_matches};
+use dbflux_ui_base::toast::Toast;
 
 /// The question on screen, with the field the phrase is typed in.
 struct Shown {
     pending: PendingConfirmation,
     input: Entity<InputState>,
     _subscription: Subscription,
+    /// Closes the dialog when the machine's challenge ends. Dropped with the
+    /// question, so an answered one never fires it.
+    _expiry: Task<()>,
 }
 
 pub struct RemoteConfirmationModal {
@@ -99,7 +112,7 @@ impl RemoteConfirmationModal {
         if self.shown.is_some() {
             return;
         }
-        let Some(pending) = self.waiting.pop_front() else {
+        let Some(pending) = self.next_alive(cx) else {
             return;
         };
 
@@ -114,13 +127,66 @@ impl RemoteConfirmationModal {
             }
         });
         let field_focus = input.read(cx).focus_handle(cx);
+        let expiry = self.watch_expiry(pending.remaining(), window, cx);
         self.shown = Some(Shown {
             pending,
             input,
             _subscription: subscription,
+            _expiry: expiry,
         });
         self.focus.focus(Some(&field_focus), window, cx);
         cx.notify();
+    }
+
+    /// The next waiting question whose challenge is still valid. One that
+    /// expired while it waited its turn is declined and reported: the
+    /// statement behind it has ended.
+    fn next_alive(&mut self, cx: &mut Context<Self>) -> Option<PendingConfirmation> {
+        while let Some(pending) = self.waiting.pop_front() {
+            if !pending.remaining().is_zero() {
+                return Some(pending);
+            }
+            let machine = pending.request.machine.clone();
+            pending.answer(None);
+            Self::report_expired(&machine, cx);
+        }
+        None
+    }
+
+    fn watch_expiry(
+        &self,
+        remaining: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(remaining).await;
+            this.update_in(cx, |this, window, cx| this.expire(window, cx))
+                .ok();
+        })
+    }
+
+    /// The challenge ended with the question on screen: the machine refuses
+    /// its token from now on, so nothing is sent and the dialog closes.
+    fn expire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown.take() else {
+            return;
+        };
+        let machine = shown.pending.request.machine.clone();
+        shown.pending.answer(None);
+        Self::report_expired(&machine, cx);
+        self.focus.restore(cx);
+        self.show_next(window, cx);
+        cx.notify();
+    }
+
+    fn report_expired(machine: &str, cx: &mut Context<Self>) {
+        Toast::warning(dbflux_i18n::t!("machines.confirm.expired_title"))
+            .body(dbflux_i18n::t!(
+                "machines.confirm.expired_body",
+                machine = machine
+            ))
+            .push(cx);
     }
 
     /// Types into the field the way the operator would, for tests that drive
@@ -168,7 +234,12 @@ impl RemoteConfirmationModal {
 
     fn finish(&mut self, typed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(shown) = self.shown.take() {
-            shown.pending.answer(typed);
+            let machine = shown.pending.request.machine.clone();
+            let phrase_sent = typed.is_some();
+            let delivered = shown.pending.answer(typed);
+            if phrase_sent && !delivered {
+                Self::report_expired(&machine, cx);
+            }
         }
         self.focus.restore(cx);
         self.show_next(window, cx);
@@ -177,7 +248,7 @@ impl RemoteConfirmationModal {
 }
 
 impl Render for RemoteConfirmationModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(shown) = self.shown.as_ref() else {
             return div().into_any_element();
         };
@@ -207,30 +278,67 @@ impl Render for RemoteConfirmationModal {
             .as_ref()
             .filter(|_| request.asks_for_environment_rule())
             .map(|definition| {
-                div()
-                    .id("remote-confirm-rule")
-                    .debug_selector(|| "remote-confirm-rule".to_string())
-                    .text_size(Fields::TEXT)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(dbflux_i18n::t!(
+                BannerBlock::new(
+                    BannerVariant::Warning,
+                    dbflux_i18n::t!(
                         "environment_safety.environment_rule_line",
                         environment = environment_name(definition),
                         rule = rule_label(EnvironmentRule::TypedConfirmation)
-                    ))
+                    ),
+                )
+                .id("remote-confirm-rule")
             });
 
         let typed_field = modal_field(
-            dbflux_i18n::t!(
-                "document.code.dangerous_query.typed_label",
-                name = request.phrase.clone()
+            modal_emphasised(
+                dbflux_i18n::t!(
+                    "document.code.dangerous_query.typed_label",
+                    name = request.phrase.clone()
+                ),
+                &request.phrase,
+                true,
+                window,
+                cx,
             ),
             div()
-                .id("remote-confirm-typed")
-                .debug_selector(|| "remote-confirm-typed".to_string())
+                .id("remote-confirm-typed-field")
+                .debug_selector(|| "remote-confirm-typed-field".to_string())
                 .font_family(fonts::editor_family(cx))
-                .child(Input::new(&shown.input).w_full()),
+                .child(
+                    Input::new(&shown.input)
+                        .id("remote-confirm-typed")
+                        .aria_label(dbflux_i18n::t!(
+                            "document.code.dangerous_query.typed_label",
+                            name = request.phrase.clone()
+                        ))
+                        .w_full(),
+                ),
             cx,
         );
+
+        let machine_line = div()
+            .id("remote-confirm-machine-line")
+            .debug_selector(|| "remote-confirm-machine-line".to_string())
+            .flex()
+            .items_start()
+            .gap(Spacing::SM)
+            .text_size(Fields::TEXT)
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                Icon::new(AppIcon::Server)
+                    .size(Fields::CHEVRON)
+                    .color(cx.theme().muted_foreground),
+            )
+            .child(modal_emphasised(
+                dbflux_i18n::t!(
+                    "machines.confirm.confirmed_on",
+                    machine = request.machine.clone()
+                ),
+                &request.machine,
+                false,
+                window,
+                cx,
+            ));
 
         let body = div()
             .flex()
@@ -258,17 +366,7 @@ impl Render for RemoteConfirmationModal {
                         )
                     }),
             )
-            .child(
-                div()
-                    .id("remote-confirm-machine-line")
-                    .debug_selector(|| "remote-confirm-machine-line".to_string())
-                    .text_size(Fields::TEXT)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(dbflux_i18n::t!(
-                        "machines.confirm.confirmed_on",
-                        machine = request.machine.clone()
-                    )),
-            );
+            .child(machine_line);
 
         let entity_cancel = cx.entity().clone();
         let entity_run = cx.entity().clone();

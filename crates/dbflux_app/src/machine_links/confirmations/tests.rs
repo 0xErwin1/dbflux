@@ -88,3 +88,53 @@ fn the_questions_can_be_taken_once() {
     assert!(confirmations.take_questions().is_some());
     assert!(confirmations.take_questions().is_none());
 }
+
+#[test]
+fn an_answer_says_whether_the_thread_that_asked_still_waits() {
+    let confirmations = RemoteConfirmations::new();
+    let mut questions = confirmations.take_questions().expect("the questions");
+
+    let asking = std::thread::spawn({
+        let confirmations = confirmations.clone();
+        move || confirmations.confirm(request(Duration::from_millis(50)))
+    });
+    let pending = futures::executor::block_on(questions.next()).expect("a question");
+    assert_eq!(asking.join().unwrap(), None);
+
+    assert!(
+        !pending.answer(Some("shop-eu".to_string())),
+        "the challenge expired: nobody receives the phrase"
+    );
+}
+
+#[test]
+fn a_waiting_thread_receives_the_answer_and_it_is_reported_delivered() {
+    let confirmations = RemoteConfirmations::new();
+    let mut questions = confirmations.take_questions().expect("the questions");
+
+    let asking = std::thread::spawn({
+        let confirmations = confirmations.clone();
+        move || confirmations.confirm(request(Duration::from_secs(5)))
+    });
+    let pending = futures::executor::block_on(questions.next()).expect("a question");
+
+    assert!(pending.answer(None));
+    assert_eq!(asking.join().unwrap(), None);
+}
+
+#[test]
+fn the_time_left_runs_from_the_moment_the_machine_asked() {
+    let confirmations = RemoteConfirmations::new();
+    let mut questions = confirmations.take_questions().expect("the questions");
+
+    let asking = std::thread::spawn({
+        let confirmations = confirmations.clone();
+        move || confirmations.confirm(request(Duration::from_millis(80)))
+    });
+    let pending = futures::executor::block_on(questions.next()).expect("a question");
+    assert!(pending.remaining() > Duration::ZERO);
+    assert!(pending.remaining() <= Duration::from_millis(80));
+
+    assert_eq!(asking.join().unwrap(), None);
+    assert_eq!(pending.remaining(), Duration::ZERO);
+}

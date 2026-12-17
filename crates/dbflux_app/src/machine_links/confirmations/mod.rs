@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use dbflux_driver_remote::{ConfirmationPrompter, ConfirmationRequest};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -17,16 +18,27 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 /// One question waiting for the operator.
 pub struct PendingConfirmation {
     pub request: ConfirmationRequest,
+    /// When the machine's challenge stops being valid. The thread that asked
+    /// stops waiting at the same moment.
+    deadline: Instant,
     answer: Sender<Option<String>>,
 }
 
 impl PendingConfirmation {
+    /// How long the challenge stays valid; zero once it expired.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
     /// Gives the thread that asked what the operator typed, or `None` when
-    /// they declined.
-    pub fn answer(self, typed: Option<String>) {
-        // The asking thread may have stopped waiting when the challenge
-        // expired; its receiver is gone and there is nobody left to tell.
-        self.answer.send(typed).ok();
+    /// they declined. Returns whether it was delivered: an answer after the
+    /// challenge expired, or after the thread stopped waiting, is dropped
+    /// rather than sent, because the machine would refuse its token.
+    pub fn answer(self, typed: Option<String>) -> bool {
+        if typed.is_some() && self.remaining().is_zero() {
+            return false;
+        }
+        self.answer.send(typed).is_ok()
     }
 }
 
@@ -68,13 +80,20 @@ impl ConfirmationPrompter for RemoteConfirmations {
             return None;
         }
 
-        let wait = request.expires_in;
+        let deadline = Instant::now() + request.expires_in;
         let (answer, answered) = channel();
         self.sender
-            .unbounded_send(PendingConfirmation { request, answer })
+            .unbounded_send(PendingConfirmation {
+                request,
+                deadline,
+                answer,
+            })
             .ok()?;
 
-        answered.recv_timeout(wait).ok().flatten()
+        answered
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+            .flatten()
     }
 }
 

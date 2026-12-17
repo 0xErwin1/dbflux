@@ -1568,7 +1568,7 @@ document:
         body: This query may be dangerous.
       dont_ask_again: "Don't ask again"
       cancel: Cancel
-      run_anyway: Run Anyway
+      run_anyway: Run anyway
       typed_title: "Confirm data change"
       typed_title_schema: "Confirm schema change"
       typed_body: "This statement changes data on %{connection}."
@@ -7152,6 +7152,8 @@ machines:
     unexpected_reply: "The machine answered with something that is not a list of profiles"
   confirm:
     confirmed_on: "Confirmed on %{machine}. The machine checks the phrase and runs it once."
+    expired_title: "Confirmation expired"
+    expired_body: "%{machine} did not receive the phrase in time and did not run the statement. Run it again to be asked once more."
   group:
     local: "This computer"
   section:

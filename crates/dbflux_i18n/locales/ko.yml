@@ -7151,6 +7151,8 @@ machines:
     unexpected_reply: "머신이 프로필 목록이 아닌 응답을 보냈습니다"
   confirm:
     confirmed_on: "%{machine}에서 확인됩니다. 머신이 문구를 검사하고 한 번만 실행합니다."
+    expired_title: "확인이 만료되었습니다"
+    expired_body: "%{machine}이(가) 제시간에 문구를 받지 못해 구문을 실행하지 않았습니다. 다시 실행하면 확인을 다시 요청합니다."
   group:
     local: "이 컴퓨터"
   section:
