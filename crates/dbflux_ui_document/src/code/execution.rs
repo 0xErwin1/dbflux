@@ -6832,30 +6832,233 @@ mod auto_refresh_tests {
         });
     }
 
+    fn on_vps_agents(profile: &mut ConnectionProfile, app: &mut AppStateEntity) {
+        on_machine(profile);
+        app.pin_machine_link_state("m1", connected_link());
+    }
+
+    fn connected_link() -> dbflux_app::machine_links::LinkState {
+        dbflux_app::machine_links::LinkState::Connected {
+            server_version: "0.13".to_string(),
+            capabilities: Vec::new(),
+        }
+    }
+
+    fn unreachable_link() -> dbflux_app::machine_links::LinkState {
+        dbflux_app::machine_links::LinkState::Unreachable {
+            reason: dbflux_app::machine_links::UnreachableReason::ConnectionLost(
+                "gone".to_string(),
+            ),
+            attempt: 1,
+            retry_in: std::time::Duration::from_secs(5),
+        }
+    }
+
+    /// The segment the connection chip draws for the machine, if any.
+    fn chip_segment(
+        window: &mut VisualTestContext,
+        document: &Entity<CodeDocument>,
+    ) -> Option<bolt::controls::LabelSegment> {
+        window.update(|_, cx| {
+            document
+                .read(cx)
+                .source
+                .connection_dropdown
+                .read(cx)
+                .label_segment()
+                .cloned()
+        })
+    }
+
+    fn chip_name(
+        window: &mut VisualTestContext,
+        document: &Entity<CodeDocument>,
+    ) -> Option<String> {
+        window.update(|_, cx| {
+            document
+                .read(cx)
+                .source
+                .connection_dropdown
+                .read(cx)
+                .aria_label_text()
+                .map(|name| name.to_string())
+        })
+    }
+
+    fn open_prod(
+        cx: &mut TestAppContext,
+        remote: bool,
+    ) -> (Entity<CodeDocument>, &mut VisualTestContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_configured(cx, &driver, "SELECT 1", move |profile, app| {
+                profile.name = "shop-prod".to_string();
+                profile.environment = Some(ConnectionEnvironment::Production);
+                if remote {
+                    on_vps_agents(profile, app);
+                }
+            });
+        (document, window)
+    }
+
     #[gpui::test]
-    fn a_connection_that_runs_on_a_machine_says_where_and_a_local_one_does_not(
+    fn a_connection_that_runs_on_a_machine_carries_it_as_a_muted_segment_of_its_chip(
         cx: &mut TestAppContext,
     ) {
-        let driver = FakeDriver::new(DbKind::SQLite);
-        let (remote, _toasts, window) =
-            open_connected_configured(cx, &driver, "SELECT 1", |profile, _| on_machine(profile));
-        let (banner, chip) = window.update(|_, cx| {
-            let document = remote.read(cx);
-            (
-                document.render_origin_banner(cx).is_some(),
-                document.render_machine_chip(cx).is_some(),
-            )
-        });
-        assert!(banner && chip);
+        let (document, window) = open_prod(cx, true);
 
-        let (local, _toasts, window) = open_connected(cx, &driver, "SELECT 1");
-        let (banner, chip) = window.update(|_, cx| {
-            let document = local.read(cx);
+        let segment = chip_segment(window, &document).expect("a remote connection has a segment");
+        assert_eq!(segment.text, "vps-agents");
+        assert_eq!(segment.tone, bolt::primitives::BadgeTone::Neutral);
+        assert!(window.debug_bounds("dropdown-label-segment").is_some());
+        assert!(
+            window.debug_bounds("exec-machine-chip").is_none(),
+            "the accent-filled machine chip is gone"
+        );
+    }
+
+    #[gpui::test]
+    fn a_local_connection_has_no_machine_segment(cx: &mut TestAppContext) {
+        let (document, window) = open_prod(cx, false);
+
+        assert!(chip_segment(window, &document).is_none());
+        assert!(window.debug_bounds("dropdown-label-segment").is_none());
+    }
+
+    #[gpui::test]
+    fn no_banner_is_drawn_above_the_editor_for_a_remote_or_a_production_connection(
+        cx: &mut TestAppContext,
+    ) {
+        for remote in [true, false] {
+            let (_document, window) = open_prod(cx, remote);
+
+            assert!(window.debug_bounds("origin-banner").is_none());
+            assert!(window.debug_bounds("production-banner").is_none());
+        }
+    }
+
+    #[gpui::test]
+    fn a_production_connection_chip_has_the_ring_and_a_development_one_does_not(
+        cx: &mut TestAppContext,
+    ) {
+        let (_document, window) = open_prod(cx, true);
+        assert!(
+            window
+                .debug_bounds("exec-connection-production-ring")
+                .is_some()
+        );
+
+        let (_document, window) = open_prod(cx, false);
+        assert!(
+            window
+                .debug_bounds("exec-connection-production-ring")
+                .is_some()
+        );
+
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (_document, _toasts, window) =
+            open_connected_configured(cx, &driver, "SELECT 1", |profile, _| {
+                profile.environment = Some(ConnectionEnvironment::Development);
+            });
+        assert!(
+            window
+                .debug_bounds("exec-connection-production-ring")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn the_chip_is_one_control_named_by_connection_environment_and_machine(
+        cx: &mut TestAppContext,
+    ) {
+        let (document, window) = open_prod(cx, true);
+        assert_eq!(
+            chip_name(window, &document).as_deref(),
+            Some("shop-prod, Production, on vps-agents")
+        );
+
+        let (document, window) = open_prod(cx, false);
+        assert_eq!(
+            chip_name(window, &document).as_deref(),
+            Some("shop-prod, Production")
+        );
+    }
+
+    #[gpui::test]
+    fn the_badge_and_the_segment_carry_the_old_banner_texts_as_tooltips(cx: &mut TestAppContext) {
+        let (document, window) = open_prod(cx, true);
+
+        let (badge, segment) = window.update(|_, cx| {
+            let dropdown = document.read(cx).source.connection_dropdown.read(cx);
             (
-                document.render_origin_banner(cx).is_some(),
-                document.render_machine_chip(cx).is_some(),
+                dropdown
+                    .label_badge()
+                    .and_then(|badge| badge.tooltip.clone()),
+                dropdown
+                    .label_segment()
+                    .and_then(|segment| segment.tooltip.clone()),
             )
         });
-        assert!(!banner && !chip);
+
+        assert_eq!(
+            badge.as_deref(),
+            Some(
+                "Production connection. Dangerous statements ask for confirmation before they run."
+            )
+        );
+        assert_eq!(
+            segment.as_deref(),
+            Some(
+                "Runs on vps-agents. Queries, schema and results travel over SSH from \
+                 vps-agents. Nothing runs on this computer."
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn an_unreachable_machine_turns_the_segment_red_and_it_recovers(cx: &mut TestAppContext) {
+        let (document, window) = open_prod(cx, true);
+        let app_state = window.update(|_, cx| document.read(cx).app_state.clone());
+
+        window.update(|_, cx| {
+            app_state.update(cx, |app, _| {
+                app.pin_machine_link_state("m1", unreachable_link())
+            });
+        });
+        window.run_until_parked();
+
+        let segment = chip_segment(window, &document).expect("segment");
+        assert_eq!(segment.text, "vps-agents · unreachable");
+        assert_eq!(segment.tone, bolt::primitives::BadgeTone::Danger);
+
+        window.update(|_, cx| {
+            app_state.update(cx, |app, _| {
+                app.pin_machine_link_state("m1", connected_link())
+            });
+        });
+        window.run_until_parked();
+
+        let segment = chip_segment(window, &document).expect("segment");
+        assert_eq!(segment.text, "vps-agents");
+        assert_eq!(segment.tone, bolt::primitives::BadgeTone::Neutral);
+    }
+
+    #[gpui::test]
+    fn a_machine_waiting_on_the_keyring_turns_the_segment_amber(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_configured(cx, &driver, "SELECT 1", |profile, app| {
+                on_machine(profile);
+                app.pin_machine_link_state(
+                    "m1",
+                    dbflux_app::machine_links::LinkState::PinMismatch(
+                        dbflux_app::machine_links::PinProblem::KeyringUnavailable,
+                    ),
+                );
+            });
+
+        let segment = chip_segment(window, &document).expect("segment");
+        assert_eq!(segment.text, "vps-agents · locked");
+        assert_eq!(segment.tone, bolt::primitives::BadgeTone::Warning);
     }
 }

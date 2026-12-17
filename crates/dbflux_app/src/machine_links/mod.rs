@@ -14,19 +14,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use dbflux_core::SecretStore;
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
+pub use dbflux_machine_link::LinkState;
 use dbflux_machine_link::{
-    EnrollmentError, LinkError, LinkState, LinksError, MachineLink, MachineLinks, MachineRecord,
-    NewMachine, PendingEnrollment,
+    EnrollmentError, LinkError, LinksError, MachineLink, MachineLinks, MachineRecord, NewMachine,
+    PendingEnrollment,
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 mod confirmations;
+mod health;
 mod remote;
 mod transport;
 
 pub use confirmations::{PendingConfirmation, RemoteConfirmations};
+pub use dbflux_machine_link::{PinProblem, UnreachableReason};
+pub use health::{MachineHealth, MachineHealthWatch};
 pub use remote::{RemoteProfileEntry, RemoteProfiles};
 pub use transport::MachineTransport;
 

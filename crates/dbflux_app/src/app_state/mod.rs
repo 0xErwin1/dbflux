@@ -156,6 +156,10 @@ pub struct AppState {
     machines_host: std::sync::OnceLock<
         Result<Arc<crate::machine_links::MachinesHost>, crate::machine_links::HostUnavailable>,
     >,
+    /// Link states a test pins for a machine, taking the place of a live link.
+    #[cfg(any(test, feature = "test-support"))]
+    machine_link_overrides:
+        HashMap<String, tokio::sync::watch::Sender<dbflux_machine_link::LinkState>>,
     /// The profiles linked machines reported, by the id the desktop gave them.
     remote_profiles: crate::machine_links::RemoteProfiles,
     /// The questions linked machines ask the operator before they run a
@@ -1334,6 +1338,54 @@ impl AppState {
                 .map(Arc::new)
             })
             .clone()
+    }
+
+    /// How the machine's link is doing, for the chips that name the machine.
+    /// Never starts the host: a machine that was never linked in this session
+    /// is [`crate::machine_links::MachineHealth::Normal`].
+    pub fn machine_health(&self, machine_id: &str) -> crate::machine_links::MachineHealth {
+        self.watch_machine_health(machine_id)
+            .map(|watch| watch.health())
+            .unwrap_or_default()
+    }
+
+    /// A handle that wakes when the machine's link changes, `None` while the
+    /// machine has no link in this session.
+    pub fn watch_machine_health(
+        &self,
+        machine_id: &str,
+    ) -> Option<crate::machine_links::MachineHealthWatch> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(sender) = self.machine_link_overrides.get(machine_id) {
+            return Some(crate::machine_links::MachineHealthWatch::new(
+                sender.subscribe(),
+            ));
+        }
+
+        self.machines_host
+            .get()
+            .and_then(|host| host.as_ref().ok())
+            .and_then(|host| host.subscribe(machine_id))
+            .map(crate::machine_links::MachineHealthWatch::new)
+    }
+
+    /// Pins the link state the machine health reads, and wakes its watchers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pin_machine_link_state(
+        &mut self,
+        machine_id: &str,
+        state: dbflux_machine_link::LinkState,
+    ) {
+        match self.machine_link_overrides.get(machine_id) {
+            Some(sender) => {
+                sender.send_replace(state);
+            }
+            None => {
+                let (sender, _receiver) = tokio::sync::watch::channel(state);
+                self.machine_link_overrides
+                    .insert(machine_id.to_string(), sender);
+            }
+        }
     }
 
     pub fn secret_store_available(&self) -> bool {

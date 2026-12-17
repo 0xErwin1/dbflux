@@ -45,10 +45,10 @@ impl DropdownEnvironment for Dropdown {
 /// The dropdown tag of a connection environment: its short label (PROD,
 /// STAGING, DEV) in the environment's tone.
 fn environment_badge(environment: ConnectionEnvironment) -> BadgeLabel {
-    BadgeLabel {
-        label: environment_short_label(environment).into(),
-        tone: environment_badge_tone(environment),
-    }
+    BadgeLabel::new(
+        environment_short_label(environment),
+        environment_badge_tone(environment),
+    )
 }
 
 /// The product's keymap action, for the bolt keymap seam: the command id it
