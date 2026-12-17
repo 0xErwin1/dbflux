@@ -603,7 +603,19 @@ async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: 
         };
         let response: OperatorResponse = match serde_json::from_slice(&frame) {
             Ok(response) => response,
-            Err(_) => break "the server sent a frame that is not a valid reply".to_string(),
+            Err(error) => {
+                // A reply never carries a secret, so the parser's own account
+                // of where and why it stopped is safe to keep for the log.
+                log::debug!(
+                    "the server sent a frame that is not a valid reply ({} bytes): {:?} error at line {} column {}: {}",
+                    frame.len(),
+                    error.classify(),
+                    error.line(),
+                    error.column(),
+                    printable(&error.to_string(), 300),
+                );
+                break "the server sent a frame that is not a valid reply".to_string();
+            }
         };
         let waiting = shared.pending().remove(&response.id);
         match waiting {

@@ -40,6 +40,10 @@ pub(crate) enum Script {
     /// Answers every request, advertising only these capabilities in the
     /// hello reply: a daemon that predates a feature.
     Capabilities(Vec<OperatorCapability>),
+    /// Answers a profile listing with the frame a real server wrote, byte for
+    /// byte except for the correlation id, instead of one built from this
+    /// build's own types.
+    CapturedProfiles,
 }
 
 #[derive(Default)]
@@ -128,6 +132,11 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             tokio::time::sleep(*delay).await;
         }
 
+        if script == Script::CapturedProfiles && matches!(request.op, OperatorOp::ListProfiles) {
+            write_raw(&mut writer, &captured_profiles_frame(request.id)).await;
+            continue;
+        }
+
         write_response(&mut writer, &response).await;
         match (&script, &request.op) {
             (Script::GarbageAfterHello, OperatorOp::Hello { .. }) => {
@@ -144,6 +153,17 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             _ => {}
         }
     }
+}
+
+/// The `list_profiles` reply a real server wrote, addressed to `id`.
+fn captured_profiles_frame(id: u64) -> Vec<u8> {
+    const CAPTURED: &str = include_str!("../../dbflux_ipc/tests/fixtures/list_profiles_frame.json");
+
+    let mut frame = CAPTURED
+        .trim()
+        .replacen("\"id\":2,", &format!("\"id\":{id},"), 1);
+    frame.push('\n');
+    frame.into_bytes()
 }
 
 fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse> {

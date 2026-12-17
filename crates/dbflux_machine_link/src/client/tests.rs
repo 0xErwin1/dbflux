@@ -180,6 +180,24 @@ async fn a_frame_that_is_not_json_closes_the_connection() {
 }
 
 #[tokio::test]
+async fn a_profile_listing_a_real_server_wrote_is_read_by_the_client() {
+    let (result, _log) = connect(Script::CapturedProfiles).await;
+    let (client, _) = connected(result);
+
+    let reply = client.request(OperatorOp::ListProfiles).await;
+
+    let Ok(OperatorReply::Profiles { profiles }) = reply else {
+        panic!("the captured listing was not read: {reply:?}");
+    };
+    assert_eq!(profiles.len(), 2);
+    assert!(
+        profiles
+            .iter()
+            .all(|profile| profile.driver_metadata.is_some())
+    );
+}
+
+#[tokio::test]
 async fn a_reply_nobody_asked_for_closes_the_connection() {
     let (result, _log) = connect(Script::UnknownReply).await;
     let (client, _) = connected(result);
