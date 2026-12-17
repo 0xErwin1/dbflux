@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dbflux_core::{
@@ -23,40 +23,12 @@ const STATEMENT_TIMEOUT_PROPERTY: &str = "query_max_run_time";
 
 pub struct TrinoConnection {
     client: Arc<ProtocolClient>,
-    /// The editor catalog a `USE` moved the session away from.
-    ///
-    /// The editor sends its document's catalog as `request.database` with
-    /// every statement. After a successful `USE other.schema` that value is a
-    /// carried default, not a request to leave `other`, so it is ignored until
-    /// the document selects a different catalog.
-    superseded_context: Mutex<Option<String>>,
 }
 
 impl TrinoConnection {
     pub(crate) fn new(client: ProtocolClient) -> Self {
         Self {
             client: Arc::new(client),
-            superseded_context: Mutex::new(None),
-        }
-    }
-
-    fn superseded_context(&self) -> MutexGuard<'_, Option<String>> {
-        self.superseded_context
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The catalog this statement selects for itself, or `None` to run in the
-    /// session catalog. See `superseded_context`.
-    fn statement_catalog(&self, requested: Option<&str>) -> Option<String> {
-        let mut superseded = self.superseded_context();
-        match requested {
-            Some(requested) if superseded.as_deref() == Some(requested) => None,
-            Some(requested) => {
-                *superseded = None;
-                Some(requested.to_string())
-            }
-            None => None,
         }
     }
 
@@ -114,10 +86,14 @@ impl TrinoConnection {
         // text is not enforcement, so a request that requires it is refused.
         request.refuse_read_only_enforcement("Trino")?;
 
-        let catalog = self.statement_catalog(request.database.as_deref());
-        let catalog_before = self.client.catalog();
+        // The document's own catalog and schema win for this statement; a
+        // `USE` only moves the session defaults of requests that carry none.
         let options = StatementOptions {
-            catalog,
+            catalog: request.database.clone(),
+            schema: request
+                .execution_context
+                .as_ref()
+                .and_then(|context| context.schema.clone()),
             row_limit: request.limit.map(|limit| limit as usize),
             stop_at_row_limit: is_read(&request.sql),
             session_properties: request
@@ -126,13 +102,7 @@ impl TrinoConnection {
                 .into_iter()
                 .collect(),
         };
-        let result = self.execute_user_sql(&request.sql, options, handle)?;
-        if let Some(requested) = request.database.as_deref()
-            && self.client.catalog() != catalog_before
-        {
-            *self.superseded_context() = Some(requested.to_string());
-        }
-        Ok(result)
+        self.execute_user_sql(&request.sql, options, handle)
     }
 }
 
@@ -290,7 +260,6 @@ impl Connection for TrinoConnection {
     fn set_active_database(&self, database: Option<&str>) -> Result<(), DbError> {
         if let Some(catalog) = database {
             self.client.set_catalog(Some(catalog.to_string()));
-            *self.superseded_context() = None;
         }
         Ok(())
     }
@@ -397,8 +366,8 @@ mod tests {
     use crate::protocol::tests::{client_with, page};
     use crate::protocol::{ResultColumn, StatementResult};
     use dbflux_core::{
-        ColumnKind, Connection, DbError, QueryRequest, ReadOnlyEnforcement, TableBrowseRequest,
-        TableCountRequest, TableRef, Value,
+        ColumnKind, Connection, DbError, ExecutionContext, QueryRequest, ReadOnlyEnforcement,
+        TableBrowseRequest, TableCountRequest, TableRef, Value,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -535,7 +504,44 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_use_sticks_for_the_next_statement_of_the_same_editor_context() {
+    fn a_use_changes_the_session_default_for_requests_that_carry_no_catalog() {
+        let server = use_server();
+        let connection = connection_to(&server, Some("first"));
+
+        connection
+            .execute(&in_catalog("USE second.tiny", "first"))
+            .unwrap();
+        connection.execute(&QueryRequest::new("SELECT 1")).unwrap();
+
+        let next = &server.requests()[1];
+        assert_eq!(next.header("X-Trino-Catalog"), Some("second"));
+        assert_eq!(next.header("X-Trino-Schema"), Some("tiny"));
+    }
+
+    #[test]
+    fn the_catalog_the_request_carries_wins_after_a_use() {
+        let server = use_server();
+        let connection = connection_to(&server, Some("first"));
+
+        connection
+            .execute(&in_catalog("USE second.tiny", "first"))
+            .unwrap();
+        connection
+            .execute(&in_catalog("SELECT 1", "first"))
+            .unwrap();
+        connection
+            .execute(&in_catalog("SELECT 2", "third"))
+            .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests[1].header("X-Trino-Catalog"), Some("first"));
+        assert_eq!(requests[1].header("X-Trino-Schema"), None);
+        assert_eq!(requests[2].header("X-Trino-Catalog"), Some("third"));
+        assert_eq!(connection.active_database().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_use_in_one_document_does_not_move_another_document_on_the_same_connection() {
         let server = use_server();
         let connection = connection_to(&server, Some("first"));
 
@@ -546,31 +552,45 @@ mod tests {
             .execute(&in_catalog("SELECT 1", "first"))
             .unwrap();
 
-        let next = &server.requests()[1];
-        assert_eq!(next.header("X-Trino-Catalog"), Some("second"));
-        assert_eq!(next.header("X-Trino-Schema"), Some("tiny"));
+        assert_eq!(
+            server.requests()[1].header("X-Trino-Catalog"),
+            Some("first")
+        );
     }
 
     #[test]
-    fn choosing_another_catalog_after_a_use_overrides_that_statement_only() {
+    fn the_schema_the_editor_selected_is_sent_with_the_statement() {
         let server = use_server();
-        let connection = connection_to(&server, Some("first"));
+        let connection = connection_to(&server, Some("tpch"));
+        let context = ExecutionContext {
+            database: Some("tpch".to_string()),
+            schema: Some("sf1".to_string()),
+            ..ExecutionContext::default()
+        };
 
         connection
-            .execute(&in_catalog("USE second.tiny", "first"))
+            .execute(
+                &in_catalog("SELECT count(*) FROM orders", "tpch")
+                    .with_execution_context(Some(context)),
+            )
             .unwrap();
-        connection
-            .execute(&in_catalog("SELECT 1", "third"))
-            .unwrap();
-        connection
-            .execute(&in_catalog("SELECT 2", "first"))
-            .unwrap();
+        connection.execute(&QueryRequest::new("SELECT 1")).unwrap();
 
         let requests = server.requests();
-        assert_eq!(requests[1].header("X-Trino-Catalog"), Some("third"));
+        assert_eq!(requests[0].header("X-Trino-Catalog"), Some("tpch"));
+        assert_eq!(requests[0].header("X-Trino-Schema"), Some("sf1"));
         assert_eq!(requests[1].header("X-Trino-Schema"), None);
-        assert_eq!(requests[2].header("X-Trino-Catalog"), Some("first"));
-        assert_eq!(connection.active_database().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn without_an_editor_schema_the_session_schema_still_applies() {
+        let server = use_server();
+        let connection =
+            TrinoConnection::new(client_with(server.base(), Some("tpch"), Some("tiny")));
+
+        connection.execute(&in_catalog("SELECT 1", "tpch")).unwrap();
+
+        assert_eq!(server.requests()[0].header("X-Trino-Schema"), Some("tiny"));
     }
 
     #[test]

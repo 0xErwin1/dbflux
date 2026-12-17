@@ -33,6 +33,8 @@ pub struct StatementOptions {
     /// Catalog for this statement only; replaces the session catalog and drops
     /// the session schema, which belongs to the session catalog.
     pub catalog: Option<String>,
+    /// Schema for this statement only; wins over the session schema.
+    pub schema: Option<String>,
     /// Rows to keep. Rows past it are dropped without being retained and the
     /// result is marked truncated; the statement still runs to completion
     /// unless `stop_at_row_limit` is set.
@@ -457,7 +459,8 @@ impl ProtocolClient {
         if let Some(catalog) = catalog {
             request = request.header(flavor.header_name("Catalog"), catalog);
         }
-        if let Some(schema) = session.schema.as_ref().filter(|_| !catalog_overridden) {
+        let session_schema = session.schema.as_ref().filter(|_| !catalog_overridden);
+        if let Some(schema) = options.schema.as_ref().or(session_schema) {
             request = request.header(flavor.header_name("Schema"), schema);
         }
         for (name, value) in &session.properties {

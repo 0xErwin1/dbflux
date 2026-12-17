@@ -15,8 +15,9 @@
 //! ```
 
 use dbflux_core::{
-    ColumnKind, Connection, ConnectionProfile, DbConfig, DbDriver, DbError, FormValues, Pagination,
-    QueryRequest, ReadOnlyEnforcement, TableBrowseRequest, TableCountRequest, TableRef, Value,
+    ColumnKind, Connection, ConnectionProfile, DbConfig, DbDriver, DbError, ExecutionContext,
+    FormValues, Pagination, QueryRequest, ReadOnlyEnforcement, TableBrowseRequest,
+    TableCountRequest, TableRef, Value,
 };
 use dbflux_driver_trino::TrinoDriver;
 use dbflux_test_support::containers::{self, TrinoConfig};
@@ -399,7 +400,11 @@ fn trino_schema_snapshot_feeds_the_schema_selector_for_the_session_catalog() -> 
 
         let snapshot = connection.schema()?;
 
-        let names: Vec<_> = snapshot.schemas().iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<_> = snapshot
+            .schemas()
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
         assert!(names.contains(&"tiny"), "{names:?}");
         assert!(names.contains(&"sf1"), "{names:?}");
         assert!(!names.contains(&"information_schema"), "{names:?}");
@@ -451,19 +456,54 @@ fn trino_starts_and_ends_a_transaction_typed_in_the_editor() -> Result<(), DbErr
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn trino_use_sticks_for_the_editor_catalog_that_keeps_being_sent() -> Result<(), DbError> {
+fn trino_use_changes_the_session_default_but_the_request_catalog_wins() -> Result<(), DbError> {
     containers::with_trino(|config| {
         let connection = connect(&config)?;
         let in_tpch = |sql: &str| QueryRequest::new(sql).with_database(Some("tpch".to_string()));
+        let current = "SELECT current_catalog, current_schema";
+        let text = |value: &str| Value::Text(value.to_string());
 
         connection.execute(&in_tpch("USE memory.default"))?;
-        let session = connection.execute(&in_tpch("SELECT current_catalog, current_schema"))?;
+
+        let without_catalog = connection.execute(&QueryRequest::new(current))?;
+        assert_eq!(
+            without_catalog.rows,
+            vec![vec![text("memory"), text("default")]]
+        );
+
+        let with_catalog = connection.execute(&in_tpch(current))?;
+        assert_eq!(with_catalog.rows[0][0], text("tpch"));
+
+        let table = TableRef::new("nation");
+        let count = connection
+            .count_table(&TableCountRequest::new(table).with_database(Some("tpch".to_string())));
+        assert!(count.is_err(), "a schema-less table has no schema in tpch");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn trino_runs_a_statement_in_the_schema_the_editor_selected() -> Result<(), DbError> {
+    containers::with_trino(|config| {
+        let connection = connect(&config)?;
+        let context = ExecutionContext {
+            database: Some("tpch".to_string()),
+            schema: Some("sf1".to_string()),
+            ..ExecutionContext::default()
+        };
+
+        let result = connection.execute(
+            &QueryRequest::new("SELECT current_catalog, current_schema")
+                .with_database(Some("tpch".to_string()))
+                .with_execution_context(Some(context)),
+        )?;
 
         assert_eq!(
-            session.rows,
+            result.rows,
             vec![vec![
-                Value::Text("memory".to_string()),
-                Value::Text("default".to_string())
+                Value::Text("tpch".to_string()),
+                Value::Text("sf1".to_string())
             ]]
         );
         Ok(())
