@@ -2074,17 +2074,29 @@ mod tests {
 
     #[test]
     fn expression_keywords_cannot_name_a_column_that_a_check_resolves() {
-        let connection = rusqlite::Connection::open_in_memory().expect("in-memory database");
-        for keyword in super::EXPRESSION_KEYWORDS {
-            let created = connection.execute_batch(&format!(
-                "CREATE TABLE probe (other INTEGER, {keyword} TEXT, CHECK ({keyword} = 'v'))"
-            ));
-            let resolves_to_column = created.is_ok()
+        // Each word gets its own database: a table left behind by one probe
+        // would make every later CREATE fail and the assertion pass unchecked.
+        let check_resolves_to_column = |word: &str| {
+            let connection = rusqlite::Connection::open_in_memory().expect("in-memory database");
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE probe (other INTEGER, {word} TEXT, CHECK ({word} = 'v'))"
+                ))
+                .is_ok()
                 && connection
                     .execute_batch("INSERT INTO probe VALUES (1, 'v')")
-                    .is_ok();
+                    .is_ok()
+        };
+
+        for word in ["LIKE", "END", "MATCH"] {
             assert!(
-                !resolves_to_column,
+                check_resolves_to_column(word),
+                "the probe must detect {word}, which SQLite resolves to a column"
+            );
+        }
+        for keyword in super::EXPRESSION_KEYWORDS {
+            assert!(
+                !check_resolves_to_column(keyword),
                 "{keyword} can name a column in SQLite, so expression_identifiers must count it as a reference"
             );
         }

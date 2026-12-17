@@ -292,9 +292,11 @@ Driver limits to know about:
   constraint {clause} on main.{table}" for a table-level one). A table outside
   the rebuild grammar (STRICT, AUTOINCREMENT, WITHOUT ROWID, or a CHECK that
   qualifies a column with the table name) is not checked at prepare time, and
-  neither is a column a retained generated column uses: the
-  drop still fails at execute time with SQLite's "no such column" error and
-  rolls back. Support is tracked in
+  neither is a column a retained generated column uses: the drop goes straight
+  to SQLite. When SQLite rejects it (for example with "no such column"), it
+  fails at execute time and rolls back; when SQLite accepts it, the drop stays,
+  even if a retained CHECK then reads a name differently (a CHECK that named a
+  column called `true` falls back to the literal). Support is tracked in
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL and MariaDB** rename a column with `RENAME COLUMN`, which needs MySQL
   8.0 or MariaDB 10.5.2. Check constraints need MySQL 8.0.16 to add and 8.0.19

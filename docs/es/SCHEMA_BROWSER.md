@@ -311,8 +311,12 @@ Límites de los drivers que conviene conocer:
   constraint {clause} on main.{table}» si es una restricción de tabla). Una tabla
   fuera de la gramática de reconstrucción (STRICT, AUTOINCREMENT, WITHOUT ROWID o
   un CHECK que califica una columna con el nombre de la tabla) no se comprueba al
-  preparar, ni tampoco una columna que usa una columna generada conservada: el drop sigue fallando al ejecutar con el error «no such column» de
-  SQLite y se revierte. El soporte se sigue en
+  preparar, ni tampoco una columna que usa una columna generada conservada: el
+  drop va directo a SQLite. Si SQLite lo rechaza (por ejemplo con «no such
+  column»), falla al ejecutar y se revierte; si SQLite lo acepta, el drop se
+  mantiene, aunque un CHECK conservado pase a leer un nombre de otra manera (un
+  CHECK que nombraba una columna llamada `true` pasa a usar el literal). El
+  soporte se sigue en
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita
   MySQL 8.0 o MariaDB 10.5.2. Las restricciones check necesitan MySQL 8.0.16

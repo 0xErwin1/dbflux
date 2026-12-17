@@ -230,8 +230,10 @@ NULL 허용 여부, 기본값, 키로 이루어진 그리드이고, **제약 조
   ("SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses
   selected column {column}", 테이블 수준 제약 조건이면 "table CHECK constraint {clause} on
   main.{table}"). 다시 만들기 문법 밖의 테이블(STRICT, AUTOINCREMENT, WITHOUT ROWID, 또는 열을
-  테이블 이름으로 한정하는 CHECK)과 유지되는 생성 열이 사용하는 열은 준비 단계에서 검사하지 않으므로, 삭제는 여전히 실행 시
-  SQLite의 "no such column" 오류로 실패하고 롤백됩니다. 지원은 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)에서 추적합니다.
+  테이블 이름으로 한정하는 CHECK)과 유지되는 생성 열이 사용하는 열은 준비 단계에서 검사하지 않으므로, 삭제는
+  바로 SQLite로 전달됩니다. SQLite가 거부하면(예: "no such column") 실행 시 실패하고 롤백되며, SQLite가
+  받아들이면 유지되는 CHECK가 이름을 다르게 해석하게 되더라도(`true`라는 열을 가리키던 CHECK는 리터럴을 사용하게 됨)
+  삭제가 그대로 남습니다. 지원은 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)에서 추적합니다.
 - **MySQL과 MariaDB**는 `RENAME COLUMN`으로 열 이름을 바꾸며, MySQL 8.0 또는 MariaDB
   10.5.2가 필요합니다. 체크 제약 조건은 추가에 MySQL 8.0.16, 삭제에 8.0.19 또는
   MariaDB 10.2.1이 필요하며, 더 오래된 서버는 자체 오류를 반환합니다. 이들의 DDL은
