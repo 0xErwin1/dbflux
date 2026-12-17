@@ -4602,15 +4602,18 @@ mod result_tab_keyboard_tests {
 
         window.update(|_, cx| {
             document.update(cx, |document, _| {
-                document.execution.execution_history.push(crate::code::ExecutionRecord {
-                    id: uuid::Uuid::new_v4(),
-                    started_at: std::time::Instant::now(),
-                    finished_at: None,
-                    result: None,
-                    error: Some("relation \"nope\" does not exist".to_string()),
-                    rows_affected: None,
-                    is_script: false,
-                });
+                document
+                    .execution
+                    .execution_history
+                    .push(crate::code::ExecutionRecord {
+                        id: uuid::Uuid::new_v4(),
+                        started_at: std::time::Instant::now(),
+                        finished_at: None,
+                        result: None,
+                        error: Some("relation \"nope\" does not exist".to_string()),
+                        rows_affected: None,
+                        is_script: false,
+                    });
                 document.execution.active_execution_index =
                     Some(document.execution.execution_history.len() - 1);
             });

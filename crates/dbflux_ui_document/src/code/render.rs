@@ -1143,7 +1143,11 @@ impl CodeDocument {
         }
     }
 
-    fn render_dangerous_query_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_dangerous_query_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let entity_run = cx.entity().clone();
         let entity_cancel = cx.entity().clone();
         let entity_toggle = cx.entity().clone();
@@ -1184,11 +1188,8 @@ impl CodeDocument {
         };
 
         let rule_line = notice.as_ref().map(|notice| {
-            div()
+            BannerBlock::new(BannerVariant::Warning, notice.rule_line.clone())
                 .id("dangerous-environment-rule")
-                .text_size(Fields::TEXT)
-                .text_color(cx.theme().muted_foreground)
-                .child(notice.rule_line.clone())
         });
 
         let typed_field = typed.map(|typed| {
@@ -1196,7 +1197,16 @@ impl CodeDocument {
             let mismatch = !matched && !typed.typed_text(cx).is_empty();
             let theme = cx.theme();
             let field = dbflux_components::modals::modal_field(
-                dbflux_i18n::t!("document.code.dangerous_query.typed_label", name = expected),
+                dbflux_components::modals::modal_emphasised(
+                    dbflux_i18n::t!(
+                        "document.code.dangerous_query.typed_label",
+                        name = expected.clone()
+                    ),
+                    &expected,
+                    true,
+                    window,
+                    cx,
+                ),
                 div()
                     .id("dangerous-typed-input")
                     .font_family(fonts::editor_family(cx))
@@ -1518,7 +1528,7 @@ impl Render for CodeDocument {
                 el.child(self.render_collapsed_results_bar(cx))
             })
             .when(self.pending.dangerous_query.is_some(), |el| {
-                el.child(self.render_dangerous_query_modal(cx))
+                el.child(self.render_dangerous_query_modal(window, cx))
             })
             .when(self.pending.script_confirm.is_some(), |el| {
                 el.child(self.render_script_confirm_modal(cx))
