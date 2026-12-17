@@ -65,6 +65,11 @@ For a pure `DROP COLUMN` request, DBFlux uses SQLite's native `DROP COLUMN`
 path first when the linked SQLite version supports it. Native drops keep SQLite's
 own acceptance rules; they are not limited by the rebuild grammar. DBFlux still
 preflights known dependencies and SQLite validates the request again at execution.
+A drop is refused at preparation, naming the CHECK, when a retained CHECK uses
+the dropped column ("SQLite native DROP found known dependency: CHECK constraint on
+main.{table}.{owner} uses selected column {column}", or "table CHECK constraint
+{clause} on main.{table}" for a table-level one). A table the rebuild grammar
+cannot parse skips this check, and a column's own CHECK never blocks dropping it.
 
 For selected type, nullability, or default changes, and for a pure drop when the
 linked SQLite version has no native `DROP COLUMN`, DBFlux uses a conservative
@@ -74,7 +79,9 @@ column changes with drops.
 The rebuild copies retained rows without casts, conversion, or backfill. It
 preserves the proven row identity and stored values exactly; a changed default
 applies only to future inserts. Making a column required can therefore fail when
-existing rows are incompatible.
+existing rows are incompatible. Rows that already violate a CHECK (possible when
+they were written under `PRAGMA ignore_check_constraints`) fail the copy; the
+rebuild rolls back with "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" and the hint "Fix or remove the rows that violate the CHECK constraint, then retry".
 
 Preparation is read-only. The preview exposed through the generic UI and MCP is
 an immutable, illustrative lifecycle description, not executable apply SQL. The
@@ -91,11 +98,21 @@ connection until reconnection. There is no cross-table atomicity.
 The rebuild route accepts only table shapes it can prove safe in the `main`
 schema. It carries column and table CHECK constraints and parenthesized
 DEFAULT expressions verbatim, and refuses a change when a retained CHECK uses a
-dropped or changed column or qualifies a column with a table name. It rejects,
-for example, generated columns, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, views or triggers, expression or
+dropped or changed column or qualifies a column with a table name. It also
+carries generated columns (`GENERATED ALWAYS AS (expr)` or `AS (expr)`, `STORED`
+or `VIRTUAL`) verbatim and leaves them out of the row copy, because SQLite
+recomputes them. Retained `STORED` values are compared with the source rows, so
+a rebuild that would change one fails and rolls back; `VIRTUAL` values are not
+stored and are not compared. A generated column can be dropped but not
+altered, and a column a retained generated column uses cannot be dropped or
+altered. A plain drop of such a column goes to SQLite's native `DROP COLUMN` (only retained CHECKs are checked first) and fails when it runs with "no such column". It rejects, for example, virtual-table hidden columns, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, views or triggers, expression or
 partial indexes, attached schemas, and active caller-owned transactions. These
 limits apply to rebuilds only: an otherwise applicable native pure drop is not
 rejected merely because it is outside the rebuild grammar.
+
+A default can be kept or removed, or set to a single literal (a number, string,
+blob, `NULL`, `TRUE`, `FALSE` or `CURRENT_*`). Setting it to an expression is
+refused before anything runs ("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}").
 
 ### Index Operations
 

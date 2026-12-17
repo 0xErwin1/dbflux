@@ -294,12 +294,29 @@ Límites de los drivers que conviene conocer:
   («SQLite rebuild found known dependency: CHECK constraint on
   main.{table}.{owner} uses selected column {column}», o «table CHECK
   constraint {clause} on main.{table}» si es una restricción de tabla). Las
-  tablas con columnas generadas se siguen rechazando («SQLite tables with
-  generated columns cannot be rebuilt yet»), y se rechaza un CHECK que califica una columna con el nombre de
-  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»). Estos rechazos ocurren antes de ejecutar nada. Un
+  columnas generadas (`GENERATED ALWAYS AS (expr)` o `AS (expr)`, `STORED` o
+  `VIRTUAL`) se conservan literalmente y se excluyen de la copia de filas, porque
+  SQLite las recalcula. Los valores `STORED` conservados se comparan con las
+  filas de origen, de modo que una reconstrucción que cambiaría alguno falla y
+  se revierte; se puede eliminar una, pero no modificarla («SQLite
+  rebuild cannot alter generated column main.{table}.{column}»), y no se puede
+  eliminar ni modificar una columna que usa una columna generada conservada
+  («SQLite rebuild found known dependency: generated column main.{table}.{owner}
+  uses selected column {column}»). Se rechaza un CHECK que califica una columna con el nombre de
+  la tabla («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}»), y también una columna generada que hace lo mismo («SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a generated column that qualifies a column with a table name: {clause}»). También se rechaza establecer un valor predeterminado como expresión («SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}»); solo se puede establecer un único literal, mientras que una expresión predeterminada existente se conserva tal cual. Estos rechazos ocurren antes de ejecutar nada. Si las filas existentes ya incumplen una restricción CHECK conservada, la copia falla y la reconstrucción se revierte con «SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}» (sugerencia: «Fix or remove the rows that violate the CHECK constraint, then retry»). Un
   drop simple de columna usa el `DROP COLUMN` nativo de SQLite en lugar de la
-  reconstrucción; si un CHECK usa esa columna, SQLite rechaza el drop al
-  ejecutarse («no such column») y el cambio se revierte. El soporte se sigue en
+  reconstrucción; si un CHECK conservado usa esa columna, el drop se rechaza antes
+  de ejecutar nada («SQLite native DROP found known dependency: CHECK constraint
+  on main.{table}.{owner} uses selected column {column}», o «table CHECK
+  constraint {clause} on main.{table}» si es una restricción de tabla). Una tabla
+  fuera de la gramática de reconstrucción (STRICT, AUTOINCREMENT, WITHOUT ROWID o
+  un CHECK que califica una columna con el nombre de la tabla) no se comprueba al
+  preparar, ni tampoco una columna que usa una columna generada conservada: el
+  drop va directo a SQLite. Si SQLite lo rechaza (por ejemplo con «no such
+  column»), falla al ejecutar y se revierte; si SQLite lo acepta, el drop se
+  mantiene, aunque un CHECK conservado pase a leer un nombre de otra manera (un
+  CHECK que nombraba una columna llamada `true` pasa a usar el literal). El
+  soporte se sigue en
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita
   MySQL 8.0 o MariaDB 10.5.2. Las restricciones check necesitan MySQL 8.0.16

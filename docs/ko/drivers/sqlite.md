@@ -60,7 +60,7 @@ ROLLBACK;  -- 문제가 생기면 롤백해도 안전합니다
 
 순수한 `DROP COLUMN` 요청에 대해서는, 링크된 SQLite 버전이 이를 지원하는 경우 DBFlux가 SQLite의 네이티브 `DROP COLUMN`
 경로를 먼저 사용합니다. 네이티브 삭제는 SQLite 자체의 수용 규칙을 따르며, 재구축 문법의 제한을 받지 않습니다. DBFlux는 여전히
-알려진 의존성을 사전 점검하고 SQLite가 실행 시점에 요청을 다시 검증합니다.
+알려진 의존성을 사전 점검하고 SQLite가 실행 시점에 요청을 다시 검증합니다. 유지되는 CHECK가 삭제할 열을 사용하면 준비 단계에서 CHECK를 지명하며 삭제를 거부합니다("SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}", 테이블 수준이면 "table CHECK constraint {clause} on main.{table}"). 재구축 문법이 파싱할 수 없는 테이블은 이 검사를 건너뛰며, 열 자신의 CHECK는 그 열의 삭제를 막지 않습니다.
 
 선택된 타입, nullability, 기본값 변경과, 링크된 SQLite 버전에 네이티브 `DROP COLUMN`이 없는 경우의 순수한 삭제에
 대해서는 DBFlux가 `main` 스키마의 단일 테이블에 대해 보수적인 재구축(rebuild)을 사용합니다. 재구축 요청은
@@ -68,7 +68,7 @@ ROLLBACK;  -- 문제가 생기면 롤백해도 안전합니다
 
 재구축은 캐스트, 변환, 백필 없이 유지되는 행을 복사합니다. 검증된 행 식별자와 저장된 값이 그대로 보존되며, 변경된
 기본값은 이후 삽입에만 적용됩니다. 따라서 기존 행이 호환되지 않으면 열을 필수로 만드는 작업이
-실패할 수 있습니다.
+실패할 수 있습니다. 이미 CHECK를 위반하는 행(`PRAGMA ignore_check_constraints` 상태에서 기록된 경우 가능)은 복사를 실패시키며, 재구축은 "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" 오류와 힌트 "Fix or remove the rows that violate the CHECK constraint, then retry"와 함께 롤백됩니다.
 
 준비는 읽기 전용입니다. 일반 UI와 MCP를 통해 노출되는 미리 보기는 실행 가능한 적용 SQL이 아니라 불변이고 예시를 위한
 수명 주기 설명입니다. 드라이버가 private 대체 테이블, 복사와 정확한 비교, 원본 교체, 검증된 명시적 인덱스 복원,
@@ -80,9 +80,11 @@ ROLLBACK;  -- 문제가 생기면 롤백해도 안전합니다
 
 #### 재구축 범위
 
-재구축 경로는 `main` 스키마에서 안전하다고 증명할 수 있는 테이블 형태만 받습니다. 열 및 테이블 CHECK 제약 조건과 괄호로 감싼 DEFAULT 식은 그대로 옮기며, 유지되는 CHECK가 삭제되거나 변경되는 열을 사용하거나 테이블 이름으로 열을 한정하면 변경을 거부합니다. 예를 들어 생성된 열(generated columns),
+재구축 경로는 `main` 스키마에서 안전하다고 증명할 수 있는 테이블 형태만 받습니다. 열 및 테이블 CHECK 제약 조건과 괄호로 감싼 DEFAULT 식은 그대로 옮기며, 유지되는 CHECK가 삭제되거나 변경되는 열을 사용하거나 테이블 이름으로 열을 한정하면 변경을 거부합니다. 생성 열(`GENERATED ALWAYS AS (expr)` 또는 `AS (expr)`, `STORED` 또는 `VIRTUAL`)도 그대로 옮기며
+SQLite가 다시 계산하므로 행 복사에서 제외합니다. 유지되는 `STORED` 값은 원본 행과 비교하므로 값을 바꾸게 되는 재구축은 실패하고 롤백됩니다. 생성 열은 삭제할 수 있지만 변경할 수는 없고,
+유지되는 생성 열이 사용하는 열은 삭제하거나 변경할 수 없습니다. 예를 들어 가상 테이블의 숨겨진 열,
 `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, 뷰나 트리거, 표현식 또는
-부분 인덱스, 연결된 스키마, 활성 상태의 호출자 소유 트랜잭션은 거부됩니다. 이러한
+부분 인덱스, 연결된 스키마, 활성 상태의 호출자 소유 트랜잭션은 거부됩니다. 기본값은 유지하거나 제거하거나 단일 리터럴(숫자, 문자열, 블롭, `NULL`, `TRUE`, `FALSE`, `CURRENT_*`)로 설정할 수 있으며, 식으로 설정하면 아무것도 실행되기 전에 거부됩니다("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"). 이러한
 제한은 재구축에만 적용됩니다: 그 외의 조건을 충족하는 네이티브 순수 삭제는 재구축 문법 밖이라는 이유만으로
 거부되지 않습니다.
 

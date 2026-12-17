@@ -271,13 +271,32 @@ Driver limits to know about:
   refuses a change when a retained CHECK constraint uses the column being
   dropped or changed ("SQLite rebuild found known dependency: CHECK constraint
   on main.{table}.{owner} uses selected column {column}", or "table CHECK
-  constraint {clause} on main.{table}" for a table-level one). Tables with
-  generated columns are still refused ("SQLite tables with generated columns
-  cannot be rebuilt yet"), and a CHECK that qualifies a column with a table
-  name is refused ("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"). These refusals happen before anything
-  runs. A plain column drop uses SQLite's native `DROP COLUMN` instead of the
-  rebuild; when a CHECK uses that column, SQLite rejects the drop when it runs
-  ("no such column") and the change is rolled back. Support is tracked in
+  constraint {clause} on main.{table}" for a table-level one). Generated
+  columns (`GENERATED ALWAYS AS (expr)` or `AS (expr)`, `STORED` or `VIRTUAL`)
+  are carried verbatim and left out of the row copy, because SQLite recomputes
+  them. Retained `STORED` values are compared with the source rows, so a rebuild
+  that would change one fails and rolls back; one can be dropped, but not altered ("SQLite rebuild cannot alter
+  generated column main.{table}.{column}"), and a column a retained generated
+  column uses cannot be dropped or altered ("SQLite rebuild found known
+  dependency: generated column main.{table}.{owner} uses selected column
+  {column}"). A CHECK that qualifies a column with a table
+  name is refused ("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"), and so is a generated column that does the same ("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a generated column that qualifies a column with a table name: {clause}"). Setting a default to an
+  expression is refused as well ("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}");
+  only a single literal can be set, while an existing expression default is
+  kept as it is. These refusals happen before anything
+  runs. If existing rows already violate a retained CHECK constraint, the copy
+  fails and the rebuild is rolled back with "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" (hint: "Fix or remove the rows that violate the CHECK constraint, then retry"). A plain column drop uses SQLite's native `DROP COLUMN` instead of the
+  rebuild; when a retained CHECK uses that column, the drop is refused before
+  anything runs ("SQLite native DROP found known dependency: CHECK constraint
+  on main.{table}.{owner} uses selected column {column}", or "table CHECK
+  constraint {clause} on main.{table}" for a table-level one). A table outside
+  the rebuild grammar (STRICT, AUTOINCREMENT, WITHOUT ROWID, or a CHECK that
+  qualifies a column with the table name) is not checked at prepare time, and
+  neither is a column a retained generated column uses: the drop goes straight
+  to SQLite. When SQLite rejects it (for example with "no such column"), it
+  fails at execute time and rolls back; when SQLite accepts it, the drop stays,
+  even if a retained CHECK then reads a name differently (a CHECK that named a
+  column called `true` falls back to the literal). Support is tracked in
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL and MariaDB** rename a column with `RENAME COLUMN`, which needs MySQL
   8.0 or MariaDB 10.5.2. Check constraints need MySQL 8.0.16 to add and 8.0.19

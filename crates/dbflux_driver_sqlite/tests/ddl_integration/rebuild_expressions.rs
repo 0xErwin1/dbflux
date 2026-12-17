@@ -543,6 +543,125 @@ fn sqlite_rebuild_sets_a_literal_over_a_named_expression_default() -> Result<(),
     Ok(())
 }
 
+fn set_default(table: &str, column: &str, value: &str) -> TableAlterRequest {
+    TableAlterRequest {
+        table: TableRef::new(table),
+        operations: vec![TableAlterOperation::AlterColumn {
+            name: column.to_string(),
+            new_type: None,
+            nullable: None,
+            default: Some(OwnedDefaultSpec::Set(value.to_string())),
+        }],
+        expected_before: Vec::new(),
+    }
+}
+
+#[test]
+fn sqlite_rebuild_refuses_a_default_change_set_to_an_expression() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, d INTEGER DEFAULT 3); \
+         INSERT INTO t VALUES (1, 3)",
+    ))?;
+
+    for expression in ["(1 + 2)", "abs(-1)", "random()"] {
+        assert_refused_and_unchanged(
+            &*connection,
+            &set_default("t", "d", expression),
+            &format!(
+                "SQLite rebuild cannot reconstruct main.t: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {expression}"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_still_sets_a_parenthesized_null_default() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, d INTEGER DEFAULT 3); \
+         INSERT INTO t VALUES (1, 3)",
+    ))?;
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&set_default("t", "d", "(NULL)"))?
+        .execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "t")?,
+        Value::Text(
+            "CREATE TABLE \"t\" (id INTEGER PRIMARY KEY, d INTEGER DEFAULT (NULL))".to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(&*connection, "SELECT * FROM t")?,
+        vec![vec![Value::Int(1), Value::Int(3)]]
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_names_the_check_that_existing_rows_violate() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE named (id INTEGER PRIMARY KEY, qty INTEGER, note TEXT, \
+         CONSTRAINT qty_positive CHECK (qty > 0)); \
+         CREATE TABLE unnamed (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty > 0), note TEXT); \
+         PRAGMA ignore_check_constraints = ON; \
+         INSERT INTO named VALUES (1, -5, 'a'); \
+         INSERT INTO unnamed VALUES (1, -5, 'a'); \
+         PRAGMA ignore_check_constraints = OFF",
+    ))?;
+
+    for (table, constraint) in [("named", "qty_positive"), ("unnamed", "qty > 0")] {
+        let sql_before = table_sql(&*connection, table)?;
+        let rows_before = all_rows(&*connection, &format!("SELECT * FROM {table}"))?;
+        let plan = connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&retype_column(table, "note", "VARCHAR(8)"))?;
+
+        let error = match plan.execute() {
+            Err(DbError::QueryFailed(error)) => error,
+            Err(other) => panic!("expected QueryFailed for {table}, got {other:?}"),
+            Ok(_) => panic!("{table}: the copy must fail on the violating row"),
+        };
+
+        assert_eq!(
+            error.message,
+            format!(
+                "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {constraint}"
+            )
+        );
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("Fix or remove the rows that violate the CHECK constraint, then retry")
+        );
+        assert_eq!(error.code.as_deref(), Some("275"));
+        let location = error.location.expect("the error must carry a location");
+        assert_eq!(location.schema.as_deref(), Some("main"));
+        assert_eq!(location.table.as_deref(), Some(table));
+        assert_eq!(location.constraint.as_deref(), Some(constraint));
+        assert!(!error.retriable);
+
+        assert_eq!(table_sql(&*connection, table)?, sql_before);
+        assert_eq!(
+            all_rows(&*connection, &format!("SELECT * FROM {table}"))?,
+            rows_before
+        );
+        assert_eq!(
+            all_rows(
+                &*connection,
+                "SELECT name FROM sqlite_master WHERE name LIKE '__dbflux_rebuild_%'"
+            )?,
+            Vec::<Vec<Value>>::new()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn sqlite_rebuild_accepts_default_expressions_padded_inside_their_parentheses()
 -> Result<(), DbError> {
@@ -571,6 +690,38 @@ fn sqlite_rebuild_accepts_default_expressions_padded_inside_their_parentheses()
             Value::Int(1),
             Value::Text(")(".to_string()),
             Value::Text("p".to_string()),
+        ]]
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_drops_a_column_named_like_a_quoted_cast_type() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, \"text\" TEXT, r TEXT, CHECK (CAST(a AS \"text\") <> '')); \
+         INSERT INTO t VALUES (1, 'a', 'b', 'c')",
+    ))?;
+
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&drop_and_retype("t", "text", "r"))?
+        .execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "t")?,
+        Value::Text(
+            "CREATE TABLE \"t\" (id INTEGER PRIMARY KEY, a TEXT, r VARCHAR(8), CHECK (CAST(a AS \"text\") <> ''))"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(&*connection, "SELECT id, a, r FROM t")?,
+        vec![vec![
+            Value::Int(1),
+            Value::Text("a".to_string()),
+            Value::Text("c".to_string()),
         ]]
     );
     Ok(())

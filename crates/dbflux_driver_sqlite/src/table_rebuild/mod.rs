@@ -362,9 +362,12 @@ fn prepare_rebuild_plan_typed(
         .map(|change| change.name.clone())
         .chain(changes.drops.iter().cloned())
         .collect::<Vec<_>>();
-    if let Some(column) = columns.iter().find(|column| column.hidden != 0) {
+    if let Some(column) = columns
+        .iter()
+        .find(|column| !rebuild_accepts_hidden_value(column.hidden))
+    {
         return Err(DbError::NotSupported(format!(
-            "SQLite rebuild for main.{table} rejects hidden or generated column {}",
+            "SQLite rebuild for main.{table} rejects hidden column {}",
             column.name
         )));
     }
@@ -431,18 +434,30 @@ fn prepare_rebuild_plan_typed(
     })?;
     validate_foreign_key_source_preservation(table, &parsed, &rewritten)?;
     validate_rebuild_semantic_delta(table, &parsed, &rewritten, &changes)?;
+    let is_retained = |name: &&str| {
+        !changes
+            .drops
+            .iter()
+            .any(|drop| name.eq_ignore_ascii_case(drop))
+            && !name.eq_ignore_ascii_case(&identity)
+    };
     let retained = parsed
         .column_names()
-        .filter(|name| {
-            !changes
-                .drops
-                .iter()
-                .any(|drop| name.eq_ignore_ascii_case(drop))
-        })
-        .filter(|name| !name.eq_ignore_ascii_case(&identity))
+        .filter(is_retained)
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let copy = RebuildCopyIntent::new(identity.clone(), retained.clone());
+    let copied = parsed
+        .copied_column_names()
+        .filter(is_retained)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let stored_generated = parsed
+        .stored_generated_column_names()
+        .filter(is_retained)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let copy =
+        RebuildCopyIntent::new(identity.clone(), copied).with_stored_generated(stored_generated);
     validate_rebuild_identity_after_rewrite(table, &identity, &rewritten, &copy)?;
     let statements = lifecycle_preview_statements(
         table,
@@ -510,9 +525,12 @@ fn obsolete_prepare_rebuild_plan_body(
         .chain(changes.drops.iter().cloned())
         .collect::<Vec<_>>();
     let columns = table_columns(connection, table)?;
-    if let Some(column) = columns.iter().find(|column| column.hidden != 0) {
+    if let Some(column) = columns
+        .iter()
+        .find(|column| !rebuild_accepts_hidden_value(column.hidden))
+    {
         return Err(DbError::NotSupported(format!(
-            "SQLite rebuild for main.{table} rejects hidden or generated column {}",
+            "SQLite rebuild for main.{table} rejects hidden column {}",
             column.name
         )));
     }
@@ -1372,6 +1390,7 @@ fn column_facts_match(left: &self::syntax::ColumnFacts, right: &self::syntax::Co
         && left.primary_key_descending == right.primary_key_descending
         && left.unique == right.unique
         && left.checks == right.checks
+        && left.generated == right.generated
         && match (&left.foreign_key, &right.foreign_key) {
             (Some(left), Some(right)) => {
                 left.columns == right.columns
@@ -1391,6 +1410,9 @@ struct RebuildCopyIntent {
     identity: String,
     source_projection: Vec<String>,
     replacement_projection: Vec<String>,
+    /// Copied columns plus retained STORED generated columns: the copy cannot
+    /// write the latter, but their values must still match to be preserved.
+    comparison_projection: Vec<String>,
     comparison: ExactStreamedComparisonPolicy,
 }
 
@@ -1413,6 +1435,7 @@ impl RebuildCopyIntent {
             .collect::<Vec<_>>();
         Self {
             replacement_projection: source_projection.clone(),
+            comparison_projection: source_projection.clone(),
             identity,
             source_projection,
             comparison: ExactStreamedComparisonPolicy {
@@ -1426,6 +1449,19 @@ impl RebuildCopyIntent {
                 invalid_utf8_and_nul: true,
             },
         }
+    }
+
+    fn with_stored_generated(mut self, stored_generated: Vec<String>) -> Self {
+        self.comparison_projection.extend(stored_generated);
+        self
+    }
+
+    fn quoted_comparison_projection(&self) -> String {
+        self.comparison_projection
+            .iter()
+            .map(|column| quote_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn quoted_projection(&self) -> String {
@@ -2196,7 +2232,7 @@ fn execute_rebuild(
             quote_identifier(&capture.replacement),
             quote_identifier(table),
         ))
-        .map_err(|error| rebuild_sqlite_execution_error("copy retained rows", &error))?;
+        .map_err(|error| rebuild_copy_error(table, &error))?;
     inject_rebuild_execution_fault(connection, RebuildExecutionStage::Copy)?;
     compare_rebuild_rows(connection, capture, cancelled)?;
     inject_rebuild_execution_fault(connection, RebuildExecutionStage::Compare)?;
@@ -2301,7 +2337,7 @@ fn compare_rebuild_rows(
     cancelled: &AtomicBool,
 ) -> Result<(), DbError> {
     let table = rebuild_table_name(capture)?;
-    let projection = capture.copy.quoted_projection();
+    let projection = capture.copy.quoted_comparison_projection();
     let source_sql = format!(
         "SELECT {projection} FROM main.{} ORDER BY {}",
         quote_identifier(table),
@@ -2316,7 +2352,7 @@ fn compare_rebuild_rows(
         connection,
         &source_sql,
         &replacement_sql,
-        capture.copy.source_projection.len(),
+        capture.copy.comparison_projection.len(),
         cancelled,
     )
 }
@@ -2746,7 +2782,12 @@ fn validate_prepared_final_facts(
         final_table,
         &metadata.rowid_aliases,
     )?;
-    if identity != capture.final_expected_facts.identity {
+    if !final_identity_matches(
+        &capture.final_expected_facts.identity,
+        &identity,
+        &final_observation.columns,
+        &metadata.rowid_aliases,
+    ) {
         return Err(rebuild_execution_error(
             "SQLite rebuild identity differs from the prepared expectation",
         ));
@@ -2759,6 +2800,35 @@ fn validate_prepared_final_facts(
         &final_observation.indexes,
     )?;
     validate_final_connection_settings(&capture.observation.settings, &final_observation.settings)
+}
+
+/// The prepared identity may be a rowid alias chosen because a column shadowed
+/// the preferred one (`rowid`). Once the rebuild drops that column, the final
+/// table prefers `rowid` again; both spellings still address the same physical
+/// rowid, so the prepared alias is accepted when it is still unshadowed.
+fn final_identity_matches(
+    expected: &str,
+    actual: &str,
+    final_columns: &[TableColumnCapture],
+    final_rowid_aliases: &[String],
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let is_rowid_alias = |name: &str| {
+        final_rowid_aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(name))
+    };
+    let is_shadowed = |name: &str| {
+        final_columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+    };
+    is_rowid_alias(expected)
+        && is_rowid_alias(actual)
+        && !is_shadowed(expected)
+        && !is_shadowed(actual)
 }
 
 fn validate_rebuild_final_observation(
@@ -2859,6 +2929,34 @@ fn rebuild_execution_error(message: &str) -> DbError {
             })
             .with_retriable(false),
     )
+}
+
+/// SQLite extended result code for a failed CHECK constraint.
+const SQLITE_CONSTRAINT_CHECK: i32 = 275;
+
+/// The copy runs the replacement table's CHECK constraints over every retained
+/// row, so a row that already violated one makes the rebuild fail here.
+fn rebuild_copy_error(table: &str, error: &rusqlite::Error) -> DbError {
+    if let rusqlite::Error::SqliteFailure(code, Some(detail)) = error
+        && code.extended_code == SQLITE_CONSTRAINT_CHECK
+        && let Some(constraint) = detail.strip_prefix("CHECK constraint failed: ")
+    {
+        return DbError::QueryFailed(
+            FormattedError::new(format!(
+                "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {constraint}"
+            ))
+            .with_code(code.extended_code.to_string())
+            .with_location(dbflux_core::ErrorLocation {
+                schema: Some("main".to_string()),
+                table: Some(table.to_string()),
+                column: None,
+                constraint: Some(constraint.to_string()),
+            })
+            .with_hint("Fix or remove the rows that violate the CHECK constraint, then retry")
+            .with_retriable(false),
+        );
+    }
+    rebuild_sqlite_execution_error("copy retained rows", error)
 }
 
 fn rebuild_sqlite_execution_error(action: &str, error: &rusqlite::Error) -> DbError {
@@ -2975,7 +3073,37 @@ fn capture_native_plan_once(
         schema_versions: capture_schema_versions(connection)?,
     };
     reject_known_native_dependencies(connection, table, selected_columns)?;
+    reject_native_check_dependencies(table, &capture.source_sql, selected_columns)?;
     Ok(capture)
+}
+
+/// SQLite fails a native `DROP COLUMN` at execute time with "no such column"
+/// when a retained CHECK uses the dropped column. A table outside the rebuild
+/// grammar is not parsed, so the native route keeps accepting it.
+fn reject_native_check_dependencies(
+    table: &str,
+    source_sql: &str,
+    selected_columns: &[String],
+) -> Result<(), DbError> {
+    let Ok(parsed) = syntax::parse_create_table(source_sql) else {
+        return Ok(());
+    };
+    for column in selected_columns {
+        match parsed.retained_check_using(column, selected_columns) {
+            Some(CheckOwner::Column(owner)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}"
+                )));
+            }
+            Some(CheckOwner::Table(clause)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite native DROP found known dependency: table CHECK constraint {clause} on main.{table} uses selected column {column}"
+                )));
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 fn capture_native_connection_settings(
@@ -3255,7 +3383,24 @@ fn reject_rebuild_check_dependencies(
         .iter()
         .map(|change| change.name.as_str())
         .chain(changes.drops.iter().map(String::as_str));
+    for change in &changes.alterations {
+        let generated = parsed
+            .column_facts()
+            .find(|facts| facts.name.eq_ignore_ascii_case(&change.name))
+            .is_some_and(|facts| facts.generated.is_some());
+        if generated {
+            return Err(DbError::NotSupported(format!(
+                "SQLite rebuild cannot alter generated column main.{table}.{}",
+                change.name
+            )));
+        }
+    }
     for column in selected {
+        if let Some(owner) = parsed.retained_generated_using(column, &changes.drops) {
+            return Err(DbError::NotSupported(format!(
+                "SQLite rebuild found known dependency: generated column main.{table}.{owner} uses selected column {column}"
+            )));
+        }
         match parsed.retained_check_using(column, &changes.drops) {
             Some(CheckOwner::Column(owner)) => {
                 return Err(DbError::NotSupported(format!(
@@ -3842,6 +3987,21 @@ struct TableColumnCapture {
     hidden: i64,
 }
 
+/// `table_xinfo.hidden` is 0 for an ordinary column, 2 for a VIRTUAL and 3
+/// for a STORED generated column. 1 marks a virtual-table hidden column, which
+/// no rebuild can reproduce.
+fn rebuild_accepts_hidden_value(hidden: i64) -> bool {
+    matches!(hidden, 0 | 2 | 3)
+}
+
+fn expected_hidden_value(generated: Option<&self::syntax::GeneratedFacts>) -> i64 {
+    match generated {
+        None => 0,
+        Some(generated) if generated.stored => 3,
+        Some(_) => 2,
+    }
+}
+
 fn validate_parsed_table_metadata(
     table: &str,
     parsed: &CreateTable,
@@ -3865,7 +4025,7 @@ fn validate_parsed_table_metadata(
                 catalog_column.default.as_deref(),
             )
             || parsed_column.primary_key_order != catalog_column.primary_key_order
-            || catalog_column.hidden != 0
+            || catalog_column.hidden != expected_hidden_value(parsed_column.generated.as_ref())
         {
             return Err(DbError::NotSupported(format!(
                 "SQLite rebuild catalog proof for main.{table} disagrees with table_xinfo for column {}",
@@ -4389,9 +4549,35 @@ mod tests {
         AFTER_REBUILD_OBSERVATION_CAPTURE, BEFORE_NATIVE_CAPTURE_SECOND_READ,
         BEFORE_NATIVE_DROP_BEGIN, BEFORE_REBUILD_CAPTURE_SECOND_READ, BEFORE_REBUILD_WRITE_LOCK,
         ForeignKeyCapture, REBUILD_TEST_HOOK_LOCK, SQLITE_ENGINE_VERSION_OVERRIDE,
-        TableColumnCapture, TableMetadataCapture, parsed_default_matches_catalog,
-        resolve_foreign_key_relationships,
+        TableColumnCapture, TableMetadataCapture, expected_hidden_value,
+        parsed_default_matches_catalog, rebuild_accepts_hidden_value,
+        resolve_foreign_key_relationships, syntax::GeneratedFacts,
     };
+
+    #[test]
+    fn rebuild_accepts_only_ordinary_and_generated_hidden_values() {
+        assert_eq!(expected_hidden_value(None), 0);
+        assert_eq!(
+            expected_hidden_value(Some(&GeneratedFacts {
+                text: "AS (1)".to_string(),
+                stored: false,
+            })),
+            2
+        );
+        assert_eq!(
+            expected_hidden_value(Some(&GeneratedFacts {
+                text: "AS (1) STORED".to_string(),
+                stored: true,
+            })),
+            3
+        );
+        for hidden in [0, 2, 3] {
+            assert!(rebuild_accepts_hidden_value(hidden), "{hidden}");
+        }
+        for hidden in [-1, 1, 4] {
+            assert!(!rebuild_accepts_hidden_value(hidden), "{hidden}");
+        }
+    }
 
     #[test]
     fn expression_default_proof_strips_exactly_one_outer_parenthesis_layer() {
@@ -5551,6 +5737,32 @@ mod tests {
             SqliteConnectionState::lock_checked(&shared).is_err(),
             "unfinished guard drop must quarantine aliases"
         );
+    }
+
+    #[test]
+    fn comparison_projection_adds_retained_stored_generated_columns_only() {
+        let parsed = super::parse_create_table(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, \
+             s INTEGER AS (a * 2) STORED, v INTEGER AS (a * 3), gone INTEGER AS (a) STORED)",
+        )
+        .expect("generated columns should parse");
+        let retained =
+            |name: &&str| !name.eq_ignore_ascii_case("gone") && !name.eq_ignore_ascii_case("id");
+        let copied = parsed
+            .copied_column_names()
+            .filter(retained)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let stored = parsed
+            .stored_generated_column_names()
+            .filter(retained)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let copy =
+            super::RebuildCopyIntent::new("id".to_string(), copied).with_stored_generated(stored);
+
+        assert_eq!(copy.quoted_projection(), "\"id\", \"a\"");
+        assert_eq!(copy.quoted_comparison_projection(), "\"id\", \"a\", \"s\"");
     }
 
     #[test]

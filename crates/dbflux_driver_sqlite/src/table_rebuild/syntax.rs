@@ -21,6 +21,15 @@ pub(super) struct ColumnFacts {
     pub unique: bool,
     pub foreign_key: Option<ForeignKeyFacts>,
     pub checks: Vec<String>,
+    pub generated: Option<GeneratedFacts>,
+}
+
+/// A generated column's clause, copied verbatim. `stored` distinguishes
+/// `STORED` (table_xinfo hidden 3) from `VIRTUAL` (hidden 2, the default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GeneratedFacts {
+    pub text: String,
+    pub stored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +111,7 @@ struct Column {
     removal_span: Range<usize>,
     facts: ColumnFacts,
     check_identifiers: Vec<String>,
+    generated_identifiers: Vec<String>,
     key_declarations: Vec<KeyDeclaration>,
 }
 
@@ -120,7 +130,6 @@ pub(super) struct ColumnChange {
 }
 
 const REFUSE_DEFAULT_SHAPE: &str = "DEFAULT must be a literal or a parenthesized expression";
-const REFUSE_GENERATED: &str = "SQLite tables with generated columns cannot be rebuilt yet";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
@@ -564,6 +573,51 @@ impl CreateTable {
         self.columns.iter().map(|column| &column.facts)
     }
 
+    /// Columns whose values are stored by the row and can be copied with
+    /// `INSERT ... SELECT`; SQLite recomputes generated columns itself.
+    pub(super) fn copied_column_names(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter(|column| column.facts.generated.is_none())
+            .map(|column| column.name.as_str())
+    }
+
+    /// STORED generated columns, whose values live in the row and so must be
+    /// proven unchanged by the rebuild even though the copy cannot write them.
+    pub(super) fn stored_generated_column_names(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter(|column| {
+                column
+                    .facts
+                    .generated
+                    .as_ref()
+                    .is_some_and(|generated| generated.stored)
+            })
+            .map(|column| column.name.as_str())
+    }
+
+    pub(super) fn retained_generated_using(
+        &self,
+        column: &str,
+        dropped: &[String],
+    ) -> Option<String> {
+        self.columns
+            .iter()
+            .filter(|owner| {
+                !dropped
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&owner.name))
+            })
+            .find(|owner| {
+                owner
+                    .generated_identifiers
+                    .iter()
+                    .any(|identifier| identifier.eq_ignore_ascii_case(column))
+            })
+            .map(|owner| owner.name.clone())
+    }
+
     pub(super) fn constraints(&self) -> &[TableConstraint] {
         &self.constraints
     }
@@ -654,6 +708,8 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
     let mut foreign_key = None;
     let mut checks = Vec::new();
     let mut check_identifiers = Vec::new();
+    let mut generated = None;
+    let mut generated_identifiers = Vec::new();
 
     if !cursor.is_finished() && !is_clause_start(source, cursor.peek()) {
         let start = cursor
@@ -720,10 +776,23 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
         } else if cursor.peek_keyword("CHECK") {
             let expression = parse_check_expression(&mut cursor)?;
             let clause = source[named_start..cursor.previous_end()?].to_string();
-            check_identifiers.extend(expression_identifiers(source, tokens, expression, &clause)?);
+            check_identifiers.extend(expression_identifiers(
+                source,
+                tokens,
+                expression,
+                "CHECK constraint",
+                &clause,
+            )?);
             checks.push(clause);
         } else if cursor.peek_keyword("GENERATED") || cursor.peek_keyword("AS") {
-            return Err(REFUSE_GENERATED.to_string());
+            if generated.is_some() {
+                return Err("column contains repeated generated column clauses".to_string());
+            }
+            let (expression, stored) = parse_generated_clause(&mut cursor)?;
+            let text = source[named_start..cursor.previous_end()?].to_string();
+            generated_identifiers =
+                expression_identifiers(source, tokens, expression, "generated column", &text)?;
+            generated = Some(GeneratedFacts { text, stored });
         } else if cursor.peek_keyword("COLLATE") {
             cursor.keyword("COLLATE")?;
             collation = parse_builtin_collation(&mut cursor, "rebuild supports only")?;
@@ -799,6 +868,7 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
             foreign_key
         }),
         checks,
+        generated,
     };
     Ok(Column {
         name,
@@ -816,8 +886,28 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
         removal_span: definition_span,
         facts,
         check_identifiers,
+        generated_identifiers,
         key_declarations,
     })
+}
+
+fn parse_generated_clause(cursor: &mut Cursor<'_>) -> Result<(Range<usize>, bool), String> {
+    if cursor.peek_keyword("GENERATED") {
+        cursor.keyword("GENERATED")?;
+        cursor.keyword("ALWAYS")?;
+    }
+    cursor.keyword("AS")?;
+    let expression = parse_parenthesized_expression(cursor, "GENERATED")?;
+    let stored = if cursor.peek_keyword("STORED") {
+        cursor.next();
+        true
+    } else {
+        if cursor.peek_keyword("VIRTUAL") {
+            cursor.next();
+        }
+        false
+    };
+    Ok((expression, stored))
 }
 
 fn parse_type(cursor: &mut Cursor<'_>) -> Result<(), String> {
@@ -890,11 +980,20 @@ fn expression_identifiers(
     source: &str,
     tokens: &[Token],
     range: Range<usize>,
+    kind: &str,
     clause: &str,
 ) -> Result<Vec<String>, String> {
     let mut identifiers = Vec::new();
     let expression = tokens.get(range).unwrap_or_default();
+    let mut in_cast_type = false;
+    let mut after_collate = false;
     for (index, token) in expression.iter().enumerate() {
+        let is_word = token.kind == TokenKind::Word;
+        let is_name = is_word || token.kind == TokenKind::QuotedIdentifier;
+        let was_after_collate = std::mem::take(&mut after_collate);
+        if !is_name {
+            in_cast_type = false;
+        }
         let is_identifier = match token.kind {
             TokenKind::QuotedIdentifier => true,
             TokenKind::Word => !token.text(source).starts_with(|c: char| c.is_ascii_digit()),
@@ -903,17 +1002,110 @@ fn expression_identifiers(
         if !is_identifier {
             continue;
         }
-        if expression
-            .get(index + 1)
-            .is_some_and(|next| next.symbol('.'))
-        {
+        let next = expression.get(index + 1);
+        if is_word {
+            let text = token.text(source);
+            if text.eq_ignore_ascii_case("AS") {
+                in_cast_type = true;
+                continue;
+            }
+            if text.eq_ignore_ascii_case("COLLATE") {
+                after_collate = true;
+                continue;
+            }
+            if is_expression_keyword(text)
+                || is_blob_prefix(source, token, next)
+                || is_glued_to_number(source, expression, index)
+            {
+                continue;
+            }
+        }
+        // A CAST type, a collation name and a function name are never column
+        // references, whether they are written bare or quoted.
+        let is_function_call = next.is_some_and(|next| next.symbol('('));
+        if in_cast_type || was_after_collate || is_function_call {
+            continue;
+        }
+        if next.is_some_and(|next| next.symbol('.')) {
             return Err(format!(
-                "cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"
+                "cannot carry a {kind} that qualifies a column with a table name: {clause}"
             ));
         }
         identifiers.push(unquote_identifier(token.text(source))?);
     }
     Ok(identifiers)
+}
+
+/// Words that cannot be a bare column reference inside an expression. A word
+/// SQLite lets a column carry (LIKE, GLOB, REGEXP, MATCH, END, TRUE, FALSE)
+/// must stay out: `expression_identifiers` has to count it as a reference.
+const EXPRESSION_KEYWORDS: &[&str] = &[
+    "AND",
+    "OR",
+    "NOT",
+    "IS",
+    "NULL",
+    "IN",
+    "ESCAPE",
+    "BETWEEN",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "CAST",
+    "AS",
+    "COLLATE",
+    "EXISTS",
+    "DISTINCT",
+    "FROM",
+    "ISNULL",
+    "NOTNULL",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+];
+
+fn is_expression_keyword(word: &str) -> bool {
+    EXPRESSION_KEYWORDS
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+/// The `X` of `X'00'`: a word glued to the string it prefixes.
+fn is_blob_prefix(source: &str, token: &Token, next: Option<&Token>) -> bool {
+    token.text(source).eq_ignore_ascii_case("X")
+        && next
+            .is_some_and(|next| next.kind == TokenKind::String && next.span.start == token.span.end)
+}
+
+/// The tail of a numeric literal the tokenizer split, such as the `x1F` of
+/// `0x1F` or the `e5` of `1e5`.
+fn is_glued_to_number(source: &str, tokens: &[Token], index: usize) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    let starts_number = |candidate: &Token| {
+        candidate.kind == TokenKind::Word
+            && candidate
+                .text(source)
+                .starts_with(|c: char| c.is_ascii_digit())
+    };
+    let Some(previous) = index.checked_sub(1).and_then(|index| tokens.get(index)) else {
+        return false;
+    };
+    if previous.span.end != token.span.start {
+        return false;
+    }
+    if starts_number(previous) {
+        return true;
+    }
+    if !previous.symbol('.') {
+        return false;
+    }
+    index
+        .checked_sub(2)
+        .and_then(|index| tokens.get(index))
+        .is_some_and(|before| before.span.end == previous.span.start && starts_number(before))
 }
 
 fn parse_default_atom(cursor: &mut Cursor<'_>) -> Result<(), String> {
@@ -1048,11 +1240,84 @@ fn parse_numeric_default(cursor: &mut Cursor<'_>) -> Result<(), String> {
 fn validate_default_atom(value: &str) -> Result<(), String> {
     let tokens = tokenize(value)?;
     let mut cursor = Cursor::new(value, &tokens);
-    parse_default_atom(&mut cursor)?;
-    if !cursor.is_finished() {
-        return Err("DEFAULT must contain exactly one bounded atom".to_string());
+    let outcome = parse_default_atom(&mut cursor).and_then(|()| {
+        if cursor.is_finished() {
+            Ok(())
+        } else {
+            Err("DEFAULT must contain exactly one bounded atom".to_string())
+        }
+    });
+    match outcome {
+        Err(_) if is_default_expression(value, &tokens) => Err(format!(
+            "a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"
+        )),
+        outcome => outcome,
     }
-    Ok(())
+}
+
+/// Whether a rejected DEFAULT value is an expression rather than a malformed
+/// literal: it uses an operator, calls a function, or names a bare word.
+fn is_default_expression(source: &str, tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        let previous = index.checked_sub(1).and_then(|index| tokens.get(index));
+        let next = tokens.get(index + 1);
+        match token.kind {
+            TokenKind::Operator => true,
+            TokenKind::Symbol('+' | '-') => {
+                let leading = previous.is_none_or(|previous| previous.symbol('('));
+                if leading {
+                    next.is_some_and(|next| {
+                        next.symbol('(') || is_non_literal_word(source, tokens, index + 1)
+                    })
+                } else {
+                    !is_exponent_sign(source, tokens, index)
+                }
+            }
+            TokenKind::Word => {
+                next.is_some_and(|next| next.symbol('('))
+                    || is_non_literal_word(source, tokens, index)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// An unquoted word that is neither a literal keyword, a blob prefix, nor the
+/// tail of a numeric literal.
+fn is_non_literal_word(source: &str, tokens: &[Token], index: usize) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    if token.kind != TokenKind::Word {
+        return false;
+    }
+    let text = token.text(source);
+    !(text.starts_with(|c: char| c.is_ascii_digit())
+        || [
+            "NULL",
+            "TRUE",
+            "FALSE",
+            "CURRENT_TIME",
+            "CURRENT_DATE",
+            "CURRENT_TIMESTAMP",
+        ]
+        .iter()
+        .any(|keyword| text.eq_ignore_ascii_case(keyword))
+        || is_blob_prefix(source, token, tokens.get(index + 1))
+        || is_glued_to_number(source, tokens, index))
+}
+
+/// The sign of `1e+5`: glued to a lone `e` that is glued to a number.
+fn is_exponent_sign(source: &str, tokens: &[Token], index: usize) -> bool {
+    let Some(sign) = tokens.get(index) else {
+        return false;
+    };
+    let Some(exponent) = index.checked_sub(1).and_then(|index| tokens.get(index)) else {
+        return false;
+    };
+    exponent.span.end == sign.span.start
+        && exponent.text(source).eq_ignore_ascii_case("e")
+        && is_glued_to_number(source, tokens, index - 1)
 }
 
 fn parse_references(cursor: &mut Cursor<'_>) -> Result<ForeignKeyFacts, String> {
@@ -1278,7 +1543,13 @@ fn parse_table_constraint(source: &str, tokens: &[Token]) -> Result<TableConstra
             .start;
         let text = source[start..cursor.previous_end()?].to_string();
         TableConstraint::Check(CheckConstraint {
-            identifiers: expression_identifiers(source, tokens, expression, &text)?,
+            identifiers: expression_identifiers(
+                source,
+                tokens,
+                expression,
+                "CHECK constraint",
+                &text,
+            )?,
             text,
         })
     };
@@ -1599,7 +1870,10 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ColumnChange, DefaultChange, KeyKind, parse_create_index, parse_create_table};
+    use super::{
+        ColumnChange, DefaultChange, GeneratedFacts, KeyKind, parse_create_index,
+        parse_create_table,
+    };
 
     #[test]
     fn parses_ordinary_create_table_with_quoted_identifier() {
@@ -1636,6 +1910,218 @@ mod tests {
             "CREATE TABLE main.people (id INTEGER, name VARCHAR(32) DEFAULT (NULL))"
         );
         assert!(parse_create_table(&rewritten).is_ok());
+    }
+
+    #[test]
+    fn rewrite_refuses_a_default_change_set_to_an_expression() {
+        let parsed = parse_create_table("CREATE TABLE t (id INTEGER, d INTEGER DEFAULT 1)")
+            .expect("source should parse");
+        for expression in ["(1 + 2)", "abs(-1)", "random()", "1 + 2"] {
+            let error = parsed
+                .rewrite(&[ColumnChange {
+                    name: "d".to_string(),
+                    new_type: None,
+                    nullable: None,
+                    default: Some(DefaultChange::Set(expression.to_string())),
+                }])
+                .expect_err("an expression default must be refused");
+            assert_eq!(
+                error,
+                format!(
+                    "a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {expression}"
+                )
+            );
+        }
+        for literal in [
+            "7",
+            "-1.5",
+            "'x'",
+            "X'0A'",
+            "(NULL)",
+            "NULL",
+            "CURRENT_TIMESTAMP",
+        ] {
+            assert!(
+                parsed
+                    .rewrite(&[ColumnChange {
+                        name: "d".to_string(),
+                        new_type: None,
+                        nullable: None,
+                        default: Some(DefaultChange::Set(literal.to_string())),
+                    }])
+                    .is_ok(),
+                "{literal} must stay accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_keeps_specific_messages_for_malformed_default_literals() {
+        let parsed =
+            parse_create_table("CREATE TABLE t (id INTEGER, d INTEGER DEFAULT 1)").expect("parse");
+        let expression_message = |value: &str| {
+            format!(
+                "a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"
+            )
+        };
+        let mut cases: Vec<(&str, String)> = Vec::new();
+        for value in [
+            "(1 + 2)",
+            "abs(-1)",
+            "random()",
+            "x",
+            "(x)",
+            "e5",
+            "CAST(1 AS TEXT)",
+            "date('now')",
+            "(abs(1))",
+            "1 + 2",
+            "'a' || 'b'",
+            "(7) + 1",
+            "true + 1",
+            "-x",
+            "-(1)",
+        ] {
+            cases.push((value, expression_message(value)));
+        }
+        for (messages, values) in [
+            (
+                "DEFAULT must use a bounded literal atom",
+                &["\"\"", "\"x\""][..],
+            ),
+            (
+                "DEFAULT must contain exactly one bounded atom",
+                &[
+                    "0x1F",
+                    "0X1f",
+                    "-0x10",
+                    "0x",
+                    "0x1G",
+                    "1.2.3",
+                    "1x",
+                    "7)",
+                    "7 7",
+                    "NULL NULL",
+                    "'a' 'b'",
+                    "(1)(2)",
+                ][..],
+            ),
+            ("expected punctuation )", &["(7", "((7)"][..]),
+            (
+                "blob DEFAULT requires an even number of hexadecimal digits",
+                &["X'0'", "X'ZZ'"][..],
+            ),
+            ("DEFAULT exponent requires digits", &["1e", "1e+"][..]),
+            (
+                "DEFAULT numeric literal requires digits",
+                &["-", ".", "+", "(-)"][..],
+            ),
+            ("DEFAULT requires an atom", &["", " "][..]),
+            ("unterminated quoted token", &["'unterminated", "X'0A"][..]),
+            (
+                "comments are outside the bounded rebuild grammar",
+                &["--1", "7 -- c", "7 /* c */"][..],
+            ),
+        ] {
+            for value in values {
+                cases.push((value, messages.to_string()));
+            }
+        }
+        for (value, expected) in cases {
+            let error = parsed
+                .rewrite(&[ColumnChange {
+                    name: "d".into(),
+                    new_type: None,
+                    nullable: None,
+                    default: Some(DefaultChange::Set(value.into())),
+                }])
+                .expect_err("invalid default");
+            assert_eq!(error, expected, "value {value:?}");
+        }
+        for literal in [
+            "7",
+            "-1.5",
+            "(7)",
+            "((7))",
+            "(NULL)",
+            "- 1",
+            "(+ 2)",
+            "X''",
+            "1.",
+            "'it''s'",
+            "X'0A'",
+            "NULL",
+            "TRUE",
+            "CURRENT_TIMESTAMP",
+            "1e5",
+            "1e+5",
+            "-.5",
+            "0",
+        ] {
+            assert!(
+                parsed
+                    .rewrite(&[ColumnChange {
+                        name: "d".into(),
+                        new_type: None,
+                        nullable: None,
+                        default: Some(DefaultChange::Set(literal.into())),
+                    }])
+                    .is_ok(),
+                "{literal} must stay accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn expression_keywords_cannot_name_a_column_that_a_check_resolves() {
+        // Each word gets its own database: a table left behind by one probe
+        // would make every later CREATE fail and the assertion pass unchecked.
+        let check_resolves_to_column = |word: &str| {
+            let connection = rusqlite::Connection::open_in_memory().expect("in-memory database");
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE probe (other INTEGER, {word} TEXT, CHECK ({word} = 'v'))"
+                ))
+                .is_ok()
+                && connection
+                    .execute_batch("INSERT INTO probe VALUES (1, 'v')")
+                    .is_ok()
+        };
+
+        for word in ["LIKE", "END", "MATCH"] {
+            assert!(
+                check_resolves_to_column(word),
+                "the probe must detect {word}, which SQLite resolves to a column"
+            );
+        }
+        for keyword in super::EXPRESSION_KEYWORDS {
+            assert!(
+                !check_resolves_to_column(keyword),
+                "{keyword} can name a column in SQLite, so expression_identifiers must count it as a reference"
+            );
+        }
+    }
+
+    #[test]
+    fn expression_identifiers_skip_blob_prefixes_and_hex_tails_only() {
+        let identifiers = |expression: &str| {
+            let source = format!("CHECK ({expression})");
+            let tokens = super::tokenize(&source).expect("tokenize");
+            super::expression_identifiers(
+                &source,
+                &tokens,
+                2..tokens.len() - 1,
+                "CHECK constraint",
+                &source,
+            )
+            .expect("identifiers")
+        };
+        assert_eq!(identifiers("a <> X'00'"), ["a"]);
+        assert_eq!(identifiers("a < 0x1F"), ["a"]);
+        assert_eq!(identifiers("a < 1e5"), ["a"]);
+        assert_eq!(identifiers("x < y"), ["x", "y"]);
+        assert_eq!(identifiers("start < end"), ["start", "end"]);
+        assert_eq!(identifiers("x 'a'"), ["x"]);
     }
 
     #[test]
@@ -1966,7 +2452,6 @@ mod tests {
             "CREATE TABLE sample (value TEXT DEFAULT +NULL)",
             "CREATE TABLE sample (value TEXT DEFAULT 1e)",
             "CREATE TABLE sample (value TEXT DEFAULT \"string\")",
-            "CREATE TABLE sample (value TEXT GENERATED ALWAYS AS (1))",
             "CREATE TABLE sample (value TEXT) STRICT",
             "CREATE TABLE sample (value TEXT) WITHOUT ROWID",
             "CREATE TABLE sample AS SELECT 1",
@@ -2090,7 +2575,7 @@ mod tests {
             identifiers,
             vec![
                 vec!["id".to_string(), "total_cents".to_string()],
-                vec!["length".to_string(), "name".to_string()],
+                vec!["name".to_string()],
             ]
         );
     }
@@ -2126,6 +2611,32 @@ mod tests {
             None
         );
         assert_eq!(parsed.retained_check_using("missing", none), None);
+    }
+
+    #[test]
+    fn function_names_cast_types_and_collations_are_not_check_references() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (a INTEGER CHECK (length(b) > 0 AND CAST(c AS text) <> '' AND d COLLATE nocase IS NOT NULL AND \"abs\"(e) > 0 AND e BETWEEN 1 AND 2 AND CAST(f AS \"real\") > 0 AND CAST(f AS [blob]) <> '' AND g COLLATE \"rtrim\" <> '' AND [round](g) > 0 AND \"h\" > 0))",
+        )
+        .expect("source should parse");
+        let none: &[String] = &[];
+
+        for referenced in ["b", "c", "d", "e", "f", "g", "h"] {
+            assert!(
+                parsed.retained_check_using(referenced, none).is_some(),
+                "{referenced} must stay a reference"
+            );
+        }
+        for ignored in [
+            "length", "text", "nocase", "abs", "real", "blob", "rtrim", "round", "CAST", "AS",
+            "AND", "IS", "NOT", "NULL", "BETWEEN",
+        ] {
+            assert_eq!(
+                parsed.retained_check_using(ignored, none),
+                None,
+                "{ignored} must not be a reference"
+            );
+        }
     }
 
     #[test]
@@ -2205,17 +2716,97 @@ mod tests {
     }
 
     #[test]
-    fn refuses_generated_columns_with_a_clear_reason() {
-        for source in [
-            "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)",
-            "CREATE TABLE t (a INTEGER, b INTEGER AS (a + 1))",
-            "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a >= 1))",
+    fn parses_generated_columns_as_verbatim_expressions() {
+        let source = "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, \
+                      c AS (a >= 1), d TEXT CONSTRAINT shown GENERATED ALWAYS AS (upper(\"a\")) VIRTUAL NOT NULL)";
+        let parsed = parse_create_table(source).expect("generated columns should parse");
+        let generated = parsed
+            .column_facts()
+            .map(|facts| facts.generated.clone())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            generated,
+            vec![
+                None,
+                Some(GeneratedFacts {
+                    text: "GENERATED ALWAYS AS (a * 2) STORED".to_string(),
+                    stored: true,
+                }),
+                Some(GeneratedFacts {
+                    text: "AS (a >= 1)".to_string(),
+                    stored: false,
+                }),
+                Some(GeneratedFacts {
+                    text: "CONSTRAINT shown GENERATED ALWAYS AS (upper(\"a\")) VIRTUAL".to_string(),
+                    stored: false,
+                }),
+            ]
+        );
+        assert_eq!(parsed.copied_column_names().collect::<Vec<_>>(), vec!["a"]);
+    }
+
+    #[test]
+    fn finds_retained_generated_columns_that_use_a_column() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (a INTEGER, b INTEGER AS (a + 1), c INTEGER AS (\"B\" * 2), d TEXT)",
+        )
+        .expect("source should parse");
+
+        assert_eq!(
+            parsed.retained_generated_using("a", &[]),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            parsed.retained_generated_using("b", &[]),
+            Some("c".to_string())
+        );
+        assert_eq!(
+            parsed.retained_generated_using("a", &["b".to_string()]),
+            None
+        );
+        assert_eq!(parsed.retained_generated_using("d", &[]), None);
+    }
+
+    #[test]
+    fn dropping_a_column_keeps_generated_text_verbatim() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, legacy TEXT)",
+        )
+        .expect("source should parse");
+
+        let rewritten = parsed
+            .rewrite_rebuild(&[], &["legacy".to_string()], "t_new")
+            .expect("drop should rewrite");
+
+        assert_eq!(
+            rewritten,
+            "CREATE TABLE main.\"t_new\" (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)"
+        );
+    }
+
+    #[test]
+    fn refuses_generated_column_shapes_outside_the_grammar() {
+        for (source, expected) in [
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER GENERATED AS (a))",
+                "expected keyword ALWAYS",
+            ),
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER AS ())",
+                "GENERATED expression must not be empty",
+            ),
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER AS (a) AS (a))",
+                "column contains repeated generated column clauses",
+            ),
+            (
+                "CREATE TABLE t (a INTEGER, b INTEGER AS (t.a))",
+                "cannot carry a generated column that qualifies a column with a table name: AS (t.a)",
+            ),
         ] {
-            let error = parse_create_table(source).expect_err("generated column must be refused");
-            assert_eq!(
-                error, "SQLite tables with generated columns cannot be rebuilt yet",
-                "{source}"
-            );
+            let error = parse_create_table(source).expect_err("shape must be refused");
+            assert!(error.contains(expected), "{source}: {error}");
         }
     }
 

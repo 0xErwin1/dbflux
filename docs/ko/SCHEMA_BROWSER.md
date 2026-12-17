@@ -218,12 +218,22 @@ NULL 허용 여부, 기본값, 키로 이루어진 그리드이고, **제약 조
   옮깁니다. 유지되는 CHECK 제약 조건이 삭제하거나 변경하는 열을 사용하면 변경을 거부합니다
   ("SQLite rebuild found known dependency: CHECK constraint on main.{table}.{owner} uses
   selected column {column}", 테이블 수준 제약 조건이면 "table CHECK constraint {clause} on
-  main.{table}"). 생성 열이 있는 테이블은 여전히 거부됩니다("SQLite tables with generated
-  columns cannot be rebuilt yet"). 테이블 이름으로 열을 한정하는 CHECK도
-  거부됩니다("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"). 이러한 거부는 아무것도 실행되기 전에
-  일어납니다. 단순 열 삭제는 다시 만들기 대신 SQLite의 네이티브 `DROP COLUMN`을 사용하며,
-  CHECK가 그 열을 사용하면 SQLite가 실행 시점에 삭제를 거부("no such column")하고 변경은
-  롤백됩니다. 지원은 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)에서 추적합니다.
+  main.{table}"). 생성 열(`GENERATED ALWAYS AS (expr)` 또는 `AS (expr)`, `STORED` 또는
+  `VIRTUAL`)은 그대로 옮기며 SQLite가 다시 계산하므로 행 복사에서 제외됩니다. 유지되는 `STORED` 값은 원본 행과 비교하므로 값을 바꾸게 되는 재구축은 실패하고 롤백됩니다. 생성 열은
+  삭제할 수 있지만 변경할 수는 없고("SQLite rebuild cannot alter generated column
+  main.{table}.{column}"), 유지되는 생성 열이 사용하는 열은 삭제하거나 변경할 수 없습니다
+  ("SQLite rebuild found known dependency: generated column main.{table}.{owner} uses
+  selected column {column}"). 테이블 이름으로 열을 한정하는 CHECK도
+  거부됩니다("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"), 같은 일을 하는 생성 열도 거부됩니다("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a generated column that qualifies a column with a table name: {clause}"). 기본값을 식으로 설정하는 것도 거부됩니다("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"). 설정할 수 있는 것은 단일 리터럴뿐이며, 기존 식 기본값은 그대로 유지됩니다. 이러한 거부는 아무것도 실행되기 전에
+  일어납니다. 기존 행이 이미 유지되는 CHECK 제약 조건을 위반하면 복사가 실패하고 다시 만들기는 "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" 오류(힌트: "Fix or remove the rows that violate the CHECK constraint, then retry")와 함께 롤백됩니다. 단순 열 삭제는 다시 만들기 대신 SQLite의 네이티브 `DROP COLUMN`을 사용하며,
+  유지되는 CHECK가 그 열을 사용하면 아무것도 실행되기 전에 삭제를 거부합니다
+  ("SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses
+  selected column {column}", 테이블 수준 제약 조건이면 "table CHECK constraint {clause} on
+  main.{table}"). 다시 만들기 문법 밖의 테이블(STRICT, AUTOINCREMENT, WITHOUT ROWID, 또는 열을
+  테이블 이름으로 한정하는 CHECK)과 유지되는 생성 열이 사용하는 열은 준비 단계에서 검사하지 않으므로, 삭제는
+  바로 SQLite로 전달됩니다. SQLite가 거부하면(예: "no such column") 실행 시 실패하고 롤백되며, SQLite가
+  받아들이면 유지되는 CHECK가 이름을 다르게 해석하게 되더라도(`true`라는 열을 가리키던 CHECK는 리터럴을 사용하게 됨)
+  삭제가 그대로 남습니다. 지원은 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)에서 추적합니다.
 - **MySQL과 MariaDB**는 `RENAME COLUMN`으로 열 이름을 바꾸며, MySQL 8.0 또는 MariaDB
   10.5.2가 필요합니다. 체크 제약 조건은 추가에 MySQL 8.0.16, 삭제에 8.0.19 또는
   MariaDB 10.2.1이 필요하며, 더 오래된 서버는 자체 오류를 반환합니다. 이들의 DDL은
