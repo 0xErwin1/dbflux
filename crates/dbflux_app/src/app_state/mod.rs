@@ -5727,6 +5727,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "trino")]
+    fn trino_registration_present_when_feature_enabled() {
+        let drivers = AppState::build_builtin_drivers();
+        assert!(
+            drivers.contains_key("trino"),
+            "driver map must contain the 'trino' key when the trino feature is enabled"
+        );
+
+        let driver = drivers
+            .get("trino")
+            .expect("trino driver must be registered");
+        assert_eq!(driver.driver_key(), "builtin:trino");
+    }
+
+    #[test]
     fn appstate_new_with_storage_runtime_returns_result_and_propagates_viz_failure() {
         // Uses a directory as the DB path. open_dbflux_db will succeed (migrations
         // ran during StorageRuntime construction on the real path), but viz_connection()

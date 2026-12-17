@@ -1,8 +1,8 @@
 # Driver live integration tests
 
-All 13 first-party feature drivers (clickhouse, cloudwatch, dynamodb, influxdb,
-mongodb, mssql, mysql, postgres, redis, redshift, s3, sqlite, turso) ship a
-live integration suite. Twelve of them run against a local backend:
+All 14 first-party feature drivers (clickhouse, cloudwatch, dynamodb, influxdb,
+mongodb, mssql, mysql, postgres, redis, redshift, s3, sqlite, trino, turso) ship
+a live integration suite. Thirteen of them run against a local backend:
 `testcontainers` starts an isolated container per test with a dynamic host port
 and tears it down automatically; SQLite uses a temporary local file. No real
 cloud credentials are needed anywhere in the local suite. Redshift is the
@@ -33,7 +33,7 @@ cargo nextest run \
   -p dbflux_driver_mysql -p dbflux_driver_mongodb -p dbflux_driver_redis \
   -p dbflux_driver_dynamodb -p dbflux_driver_s3 -p dbflux_driver_sqlite \
   -p dbflux_driver_mssql -p dbflux_driver_influxdb -p dbflux_driver_clickhouse \
-  -p dbflux_driver_turso -p dbflux_driver_cloudwatch \
+  -p dbflux_driver_trino -p dbflux_driver_turso -p dbflux_driver_cloudwatch \
   --run-ignored all --test-threads=1
 
 # PostgreSQL is run separately because its crate also contains the
@@ -70,6 +70,7 @@ parallel groups (`postgres`, `mssql`, `mysql-mongodb-redis`, `analytics-cloud`).
 | SQL Server | `live_integration`, `ddl_integration`, `instance_catalog` | `mcr.microsoft.com/mssql/server:2022-latest` | amd64 image; single-threaded (one ~2 GB container per test). See specifics below. |
 | InfluxDB | `live_integration` | `influxdb:2.7` and `influxdb:1.8` | Covers both the v2 API and v1 (InfluxQL) code paths; single-threaded. |
 | ClickHouse | `live_integration` | `clickhouse/clickhouse-server:25.8.30.16` | Single-threaded. See specifics below. |
+| Trino | `live_integration` | `trinodb/trino:484` | Single-threaded. See specifics below. |
 | Turso | `live_integration` | `ghcr.io/tursodatabase/libsql-server` (pinned tag) or `TURSO_TEST_URL` | Single-threaded. |
 | CloudWatch | `live_integration` | LocalStack (`localstack/localstack:3`) | Single-threaded. Community-tier boundaries below. |
 | Redshift | `live_integration` | real Amazon Redshift cluster | Credential-gated; excluded from the local suite. See below. |
@@ -161,6 +162,22 @@ The ClickHouse suite pulls `clickhouse/clickhouse-server:25.8.30.16` (25.8
 LTS). Every ignored test launches its own container through `testcontainers`,
 maps HTTP port 8123 to a dynamic host port, and initializes database
 `dbflux_test` with user/password `dbflux`/`dbflux`.
+
+## Trino specifics
+
+The Trino suite pulls `trinodb/trino:484`. Every ignored test launches its own
+single-node server through `testcontainers`, maps HTTP port 8080 to a dynamic
+host port and waits until `GET /v1/info` reports `"starting":false`. The
+server runs without authentication, so the suite connects as user `dbflux`
+over plain HTTP; the password-over-HTTP refusal is covered by a test that
+needs no container.
+
+Reads use the built-in `tpch` catalog (`tiny` for browsing, paging and
+truncation, `sf100` for the long query the cancellation test interrupts).
+Writes use the `memory` catalog (`memory.default`): create, insert, select
+back and drop, plus a read-only request that must be refused before the
+`INSERT` reaches the server. Which catalogs accept writes depends on their
+connector, so the suite makes no write claim beyond `memory`.
 
 ## SQL Server specifics
 
