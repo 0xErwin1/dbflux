@@ -3572,6 +3572,8 @@ impl Connection for MssqlConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
+        request.read_only.refuse_unsupported("SQL Server")?;
+
         // SQL Server requires SET SHOWPLAN_XML to be the only statement in
         // its batch. `run_showplan` issues ON, the query (which compiles but
         // does not execute, returning the plan as one nvarchar(max) row) and
@@ -8395,6 +8397,24 @@ mod query_safety_tests {
         let request = QueryRequest::new("SELECT 1")
             .with_read_only(dbflux_core::ReadOnlyEnforcement::Required);
         let outcome = connection.execute(&request);
+
+        assert!(
+            matches!(outcome, Err(DbError::NotSupported(_))),
+            "expected NotSupported, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn mssql_explain_refuses_a_required_read_only_enforcement_before_the_client_lock() {
+        let connection = lockless_connection();
+        connection
+            .poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let request = dbflux_core::ExplainRequest::new(dbflux_core::TableRef::new("orders"))
+            .with_query("SELECT 1")
+            .with_read_only(dbflux_core::ReadOnlyEnforcement::Required);
+
+        let outcome = connection.explain(&request);
 
         assert!(
             matches!(outcome, Err(DbError::NotSupported(_))),
