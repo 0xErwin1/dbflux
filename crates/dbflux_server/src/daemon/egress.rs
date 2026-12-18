@@ -114,6 +114,43 @@ pub(crate) fn check_available(profile: &ConnectionProfile) -> Result<(), EgressR
     })
 }
 
+/// A profile that reaches its database through a proxy, which the daemon does
+/// not dial through (C1').
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProxyRefusal;
+
+impl fmt::Display for ProxyRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "the profile reaches its database through a proxy, and this daemon does not dial \
+             through proxies yet: it opens no local listener (C1') and has no way to verify \
+             a proxy hop end to end, so the profile is kept but does not connect",
+        )
+    }
+}
+
+impl std::error::Error for ProxyRefusal {}
+
+/// Whether the profile names a proxy to reach its database through.
+fn names_a_proxy(profile: &ConnectionProfile) -> bool {
+    profile.proxy_profile_id.is_some()
+        || matches!(
+            profile.access_kind,
+            Some(dbflux_core::AccessKind::Proxy { .. })
+        )
+}
+
+/// Refuses a profile that goes through a proxy: connecting it directly would
+/// skip the hop the operator asked for, and the daemon cannot make the hop
+/// without a local listener.
+pub(crate) fn check_proxy_egress(profile: &ConnectionProfile) -> Result<(), ProxyRefusal> {
+    if names_a_proxy(profile) {
+        Err(ProxyRefusal)
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether the profile asks for the bastion-loopback exception and is shaped
 /// for it: an SSH tunnel whose database target is the bastion's loopback.
 fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {
@@ -178,6 +215,14 @@ pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
         match (harden_profile(profile), existing) {
             (_, Some(error)) => {
                 load_errors.insert(profile.id, error);
+            }
+            (Ok(()), None) if check_proxy_egress(profile).is_err() => {
+                log::warn!(
+                    "profile '{}' ({}) goes through a proxy and does not connect in daemon mode",
+                    profile.name,
+                    profile.id
+                );
+                load_errors.insert(profile.id, ProxyRefusal.to_string());
             }
             (Err(refusal), None) => {
                 log::warn!(

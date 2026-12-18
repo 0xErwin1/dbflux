@@ -6,7 +6,8 @@ use dbflux_ipc::daemon_socket::OperatorSecret;
 use dbflux_ipc::daemon_socket::error_code;
 use secrecy::SecretString;
 
-use super::copy::{NormalizedCopy, normalize_copied_profile};
+use super::copy::{NormalizedCopy, normalize_with_inline_access};
+use super::inline_access::InlineAccess;
 use super::tasks::run_to_completion;
 use super::{ChannelError, OperatorServer, audit};
 use crate::store::{SecretStoreHandle, StoreError, StoreStatus};
@@ -25,6 +26,34 @@ pub(super) enum Publication {
     NotDurable(String),
 }
 
+/// The saved profiles a copy frame carries beside the profile, still as JSON,
+/// and whether the connection may send them.
+#[derive(Debug, Default)]
+pub(super) struct InlineFrames {
+    pub(super) ssh_tunnel_profile: Option<serde_json::Value>,
+    pub(super) proxy_profile: Option<serde_json::Value>,
+    pub(super) declared: bool,
+}
+
+impl InlineFrames {
+    fn carries_any(&self) -> bool {
+        self.ssh_tunnel_profile.is_some() || self.proxy_profile.is_some()
+    }
+}
+
+/// Reads one carried saved profile out of its frame field.
+fn parse_carried<T: serde::de::DeserializeOwned>(
+    value: Option<serde_json::Value>,
+    field: &str,
+) -> Result<Option<T>, String> {
+    value
+        .map(|value| {
+            serde_json::from_value(value)
+                .map_err(|error| format!("'{field}' is not a saved profile: {error}"))
+        })
+        .transpose()
+}
+
 impl OperatorServer {
     pub(super) async fn copy_profile(
         &self,
@@ -32,6 +61,7 @@ impl OperatorServer {
         profile_json: serde_json::Value,
         secrets: Vec<OperatorSecret>,
         bastion_host_key: Option<String>,
+        inline: InlineFrames,
     ) -> Result<CopiedProfile, ChannelError> {
         let profile: dbflux_core::ConnectionProfile = serde_json::from_value(profile_json)
             .map_err(|error| {
@@ -42,15 +72,41 @@ impl OperatorServer {
             })?;
         let source_id = profile.id.to_string();
 
-        let mut normalized =
-            match normalize_copied_profile(profile, secrets, bastion_host_key.as_deref()) {
-                Ok(normalized) => normalized,
-                Err(reason) => {
-                    return Err(self
-                        .refuse_copy(uid, &source_id, error_code::FORBIDDEN_REFERENCE, reason)
-                        .await);
-                }
-            };
+        if inline.carries_any() && !inline.declared {
+            return Err(self
+                .refuse_copy(
+                    uid,
+                    &source_id,
+                    error_code::NOT_SUPPORTED,
+                    "this connection did not declare the copy_inline_access capability in its \
+                     hello, so the daemon does not take saved SSH tunnel or proxy profiles on \
+                     it"
+                    .to_string(),
+                )
+                .await);
+        }
+        let access = match parse_access(inline) {
+            Ok(access) => access,
+            Err(reason) => {
+                return Err(self
+                    .refuse_copy(uid, &source_id, error_code::INVALID_PROFILE, reason)
+                    .await);
+            }
+        };
+
+        let mut normalized = match normalize_with_inline_access(
+            profile,
+            secrets,
+            bastion_host_key.as_deref(),
+            access,
+        ) {
+            Ok(normalized) => normalized,
+            Err(refusal) => {
+                return Err(self
+                    .refuse_copy(uid, &source_id, refusal.code, refusal.reason)
+                    .await);
+            }
+        };
 
         // C1': a copy reaches its database over verified TLS like every
         // profile the daemon serves, or the daemon does not take it.
@@ -129,17 +185,20 @@ impl OperatorServer {
             warning.as_deref(),
         );
         if let Err(failure) = audit::write_required(&self.state, event, "the operator copy").await {
-            let cleanup = self.undo_copy(&normalized.profile).await;
+            let cleanup = self.undo_copy(&normalized).await;
             return Err(ChannelError::new(
                 error_code::AUDIT_UNAVAILABLE,
                 copy_failure_message(&failure, &cleanup, &new_id.to_string()),
             ));
         }
-        self.state
-            .profile_manager
-            .write()
-            .await
-            .add(normalized.profile);
+        let mut manager = self.state.profile_manager.write().await;
+        match crate::daemon::egress::check_proxy_egress(&normalized.profile) {
+            // The agent socket connects through the same manager and reads
+            // the load error, so a profile that would skip its proxy is
+            // refused there as well.
+            Err(refusal) => manager.add_with_load_error(normalized.profile, refusal.to_string()),
+            Ok(()) => manager.add(normalized.profile),
+        }
 
         Ok(CopiedProfile {
             profile_id: new_id.to_string(),
@@ -199,9 +258,10 @@ impl OperatorServer {
             .collect();
         let store = self.store.clone();
         let profile = normalized.profile.clone();
+        let proxy = normalized.proxy.clone();
         let db_path = self.state.profile_store_path.clone();
         let published = tokio::task::spawn_blocking(move || {
-            publish_blocking(&store, &profile, &entries, db_path.as_deref())
+            publish_blocking(&store, &profile, proxy.as_ref(), &entries, db_path.as_deref())
         })
         .await
         .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
@@ -237,10 +297,11 @@ impl OperatorServer {
 
     /// Takes a published copy back: its store entries and its profile row.
     /// Returns what could not be removed; empty is a clean rollback.
-    async fn undo_copy(&self, profile: &dbflux_core::ConnectionProfile) -> Vec<String> {
+    async fn undo_copy(&self, normalized: &NormalizedCopy) -> Vec<String> {
         let store = self.store.clone();
         let db_path = self.state.profile_store_path.clone();
-        let profile_id = profile.id;
+        let profile_id = normalized.profile.id;
+        let proxy_id = normalized.proxy.as_ref().map(|proxy| proxy.id);
         let undone = tokio::task::spawn_blocking(move || {
             let mut failures = Vec::new();
             if let Err(error) = store.remove_profile(&profile_id.to_string()) {
@@ -252,6 +313,12 @@ impl OperatorServer {
                         dbflux_app::config_loader::delete_profile_at(path, profile_id)
                     {
                         failures.push(format!("the profile row: {error}"));
+                    }
+                    if let Some(proxy_id) = proxy_id
+                        && let Err(error) =
+                            dbflux_app::config_loader::delete_proxy_profile_at(path, proxy_id)
+                    {
+                        failures.push(format!("the proxy row: {error}"));
                     }
                 }
                 None => failures.push("no profile store path on this daemon state".to_string()),
@@ -298,14 +365,33 @@ pub(super) fn copy_failure_message(
 fn publish_blocking(
     store: &SecretStoreHandle,
     profile: &dbflux_core::ConnectionProfile,
+    proxy: Option<&dbflux_core::ProxyProfile>,
     entries: &[(String, SecretString)],
     db_path: Option<&std::path::Path>,
 ) -> Result<Publication, PublishFailure> {
     publish_with(store, profile, entries, || {
         let db_path =
             db_path.ok_or_else(|| "no profile store path on this daemon state".to_string())?;
-        dbflux_app::config_loader::save_profile_at(db_path, profile)
-            .map_err(|error| error.to_string())
+        // The proxy row goes first, so a profile row never references a proxy
+        // that is not there; a failed profile save takes the proxy row back.
+        if let Some(proxy) = proxy {
+            dbflux_app::config_loader::save_proxy_profile_at(db_path, proxy)
+                .map_err(|error| format!("the proxy profile was not saved: {error}"))?;
+        }
+        if let Err(error) = dbflux_app::config_loader::save_profile_at(db_path, profile) {
+            let mut message = error.to_string();
+            if let Some(proxy) = proxy
+                && let Err(cleanup) =
+                    dbflux_app::config_loader::delete_proxy_profile_at(db_path, proxy.id)
+            {
+                message.push_str(&format!(
+                    "; the proxy row {} could not be removed: {cleanup}",
+                    proxy.id
+                ));
+            }
+            return Err(message);
+        }
+        Ok(())
     })
 }
 
@@ -420,6 +506,15 @@ impl Drop for PublishedBatch<'_> {
             );
         }
     }
+}
+
+/// Reads the carried saved profiles out of their frame fields.
+fn parse_access(inline: InlineFrames) -> Result<InlineAccess, String> {
+    Ok(InlineAccess {
+        ssh_tunnel: parse_carried(inline.ssh_tunnel_profile, "ssh_tunnel_profile")?,
+        proxy: parse_carried(inline.proxy_profile, "proxy_profile")?,
+        declared: inline.declared,
+    })
 }
 
 /// The reason a copy's batch cannot be published, when one entry is larger

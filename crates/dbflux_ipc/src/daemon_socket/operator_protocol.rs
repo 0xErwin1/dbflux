@@ -90,6 +90,13 @@ pub enum OperatorCapability {
     /// with its `DriverResponseBody`, so a linked machine serves every
     /// `Connection` call a local connection does, under the operator policy.
     DriverTunnel,
+    /// Saved SSH tunnel and proxy profiles carried inline by `copy_profile`:
+    /// the frame may carry the profile a copied connection references, and the
+    /// daemon stores an SSH tunnel with the copy (as its inline tunnel, under
+    /// the validation and egress rules of any inline tunnel) or refuses it
+    /// with a typed reason. A client that did not declare it gets the refusals
+    /// it always got.
+    CopyInlineAccess,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -99,7 +106,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 9] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 10] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -109,6 +116,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 9] = [
     OperatorCapability::ResultPaging,
     OperatorCapability::TypedConfirmation,
     OperatorCapability::DriverTunnel,
+    OperatorCapability::CopyInlineAccess,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -462,6 +470,20 @@ pub enum OperatorOp {
         secrets: Vec<OperatorSecret>,
         #[serde(default)]
         bastion_host_key: Option<String>,
+        /// The saved SSH tunnel profile (`SshTunnelProfile` as JSON) the copied
+        /// profile references. The daemon stores it as the copy's inline
+        /// tunnel; its password or key passphrase travels as the
+        /// `ssh_secret` entry of `secrets`. Needs
+        /// [`OperatorCapability::CopyInlineAccess`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh_tunnel_profile: Option<serde_json::Value>,
+        /// The saved proxy profile (`ProxyProfile` as JSON) the copied profile
+        /// references. The daemon cannot dial through a proxy it can verify,
+        /// so it answers `egress_unverifiable`; carrying it lets the refusal
+        /// name the proxy instead of an id. Needs
+        /// [`OperatorCapability::CopyInlineAccess`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy_profile: Option<serde_json::Value>,
     },
     ListPendingApprovals,
     ApproveExecution {
@@ -503,6 +525,13 @@ impl OperatorOp {
             | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
             Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
+            Self::CopyProfile {
+                ssh_tunnel_profile,
+                proxy_profile,
+                ..
+            } if ssh_tunnel_profile.is_some() || proxy_profile.is_some() => {
+                Some(OperatorCapability::CopyInlineAccess)
+            }
             Self::ExecuteStatement {
                 confirmation: Some(_),
                 ..
@@ -757,6 +786,9 @@ pub mod error_code {
     /// does not declare, a row write that names no row. The daemon fails
     /// closed instead of guessing.
     pub const UNCLASSIFIABLE_REQUEST: &str = "unclassifiable_request";
+    /// The copy reaches its database through something the daemon cannot
+    /// verify end to end (a proxy hop), so it does not take the copy.
+    pub const EGRESS_UNVERIFIABLE: &str = "egress_unverifiable";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -1119,6 +1151,58 @@ mod tests {
         assert!(line.contains(r#""type":"session_opened""#), "{line}");
         let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse it back");
         assert_eq!(parsed.id, 4);
+    }
+
+    fn copy_op(ssh_tunnel_profile: bool, proxy_profile: bool) -> OperatorOp {
+        OperatorOp::CopyProfile {
+            profile: serde_json::json!({}),
+            secrets: Vec::new(),
+            bastion_host_key: None,
+            ssh_tunnel_profile: ssh_tunnel_profile.then(|| serde_json::json!({"name": "t"})),
+            proxy_profile: proxy_profile.then(|| serde_json::json!({"name": "p"})),
+        }
+    }
+
+    #[test]
+    fn a_copy_that_carries_saved_profiles_needs_copy_inline_access() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::CopyInlineAccess));
+        assert_eq!(copy_op(false, false).required_capability(), None);
+        for op in [copy_op(true, false), copy_op(false, true), copy_op(true, true)] {
+            assert_eq!(
+                op.required_capability(),
+                Some(OperatorCapability::CopyInlineAccess)
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_frame_without_the_inline_fields_still_parses_and_serializes_without_them() {
+        let old = r#"{"id":3,"sequence":2,"session_nonce":"n","op":"copy_profile","profile":{},"secrets":[],"bastion_host_key":null}"#;
+        let parsed: OperatorRequest = serde_json::from_str(old).expect("the old shape parses");
+        assert!(matches!(
+            parsed.op,
+            OperatorOp::CopyProfile {
+                ssh_tunnel_profile: None,
+                proxy_profile: None,
+                ..
+            }
+        ));
+
+        let line = serde_json::to_string(&request(3, Some(2), copy_op(false, false)))
+            .expect("serialize");
+        assert!(!line.contains("ssh_tunnel_profile"), "{line}");
+        assert!(!line.contains("proxy_profile"), "{line}");
+
+        let line =
+            serde_json::to_string(&request(3, Some(2), copy_op(true, true))).expect("serialize");
+        assert!(line.contains(r#""ssh_tunnel_profile""#), "{line}");
+        assert!(line.contains(r#""proxy_profile""#), "{line}");
+    }
+
+    #[test]
+    fn the_new_capability_has_its_snake_case_name_and_an_older_peer_reads_it_as_unknown() {
+        let line = serde_json::to_string(&OperatorCapability::CopyInlineAccess).expect("name");
+        assert_eq!(line, r#""copy_inline_access""#);
     }
 
     #[test]

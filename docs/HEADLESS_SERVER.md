@@ -214,6 +214,51 @@ only to a bastion presenting that key. A tunnel copied without a pin is accepted
 but its connections are refused for an unknown host, so it connects only when the
 daemon's own known-hosts file already holds the bastion's key.
 
+### Copying a profile that uses a saved tunnel or proxy
+
+On the desktop a connection can reference a saved SSH tunnel profile or a saved
+proxy profile. The daemon has no such objects to reference, so a client that
+declared `copy_inline_access` sends them with the copy, and the daemon keeps them
+with the profile it stores. `copy_profile` takes two more optional fields:
+
+```json
+{"op": "copy_profile", "profile": {…}, "secrets": [{"field": "ssh_secret", "value": "…"}],
+ "bastion_host_key": "SHA256:…",
+ "ssh_tunnel_profile": {"id": "…", "name": "…", "config": {…}, "save_secret": true},
+ "proxy_profile": {"id": "…", "name": "…", "kind": "Socks5", "host": "…", "port": 1080,
+                   "auth": {"Basic": {"username": "…"}}, "no_proxy": null, "enabled": true}}
+```
+
+Each must be the profile the copied connection references (by its access kind, its
+config or its proxy id); a carried profile nothing references, or one with another
+id, is refused, and so is a reference to a saved profile that was not carried
+(`forbidden_reference`, naming the id and the field to send it in). Everything else
+a profile can reference stays refused with its own reason: an auth profile, managed
+access, and every environment, dotenv, file, secret-provider and parameter ref,
+each naming its field.
+
+- **SSH tunnel.** It becomes the copy's own inline tunnel, so it meets every rule
+  an inline tunnel meets: an alias into the desktop's SSH config is refused, a
+  password tunnel needs its password as the `ssh_secret` entry (kept in the
+  encrypted store, never a value ref), `bastion_host_key` is checked by the SSH
+  layer's parser, and the copy goes through strict egress like any other. A driver
+  with no tunnel slot refuses it.
+- **Proxy.** It is validated (a usable host, a port, enabled — a proxy that is
+  disabled on the desktop means "connect directly", so it is refused — and a
+  well-formed user name and no-proxy list) and stored in the daemon's own proxy
+  profiles under a fresh id that the copy references. A proxy that authenticates
+  needs its password as the `proxy_secret` entry, kept in the store. The copy
+  completes. The daemon does not yet dial through a proxy, because that needs a
+  local listener, which daemon mode forbids (C1'), and a proxy hop it cannot verify
+  end to end: a session on such a profile answers `egress_unverifiable` on its
+  first statement, and the agent socket refuses the profile the same way, instead
+  of connecting directly and skipping the hop.
+
+A client that did not declare the capability and sends either field gets
+`not_supported`; its copy of a profile that references a saved profile gets the
+refusal it always got. The copy is audited, undone when its audit row cannot be
+written (the proxy row included), and its values are zeroized like any other.
+
 ### Operator statements
 
 A statement through the operator channel follows the profile's read-only flag, its
@@ -315,6 +360,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
 | `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
 | `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
+| `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 
 ### The driver tunnel
 
@@ -513,6 +559,7 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
 | `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
+| `egress_unverifiable` | The profile reaches its database through a proxy, which the daemon cannot yet dial through; the profile is kept and does not connect. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 

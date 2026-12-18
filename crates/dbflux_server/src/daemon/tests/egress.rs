@@ -357,3 +357,25 @@ fn hardening_leaves_the_pinned_bastion_key_intact() {
         "the waiver is still stripped"
     );
 }
+
+#[test]
+fn a_profile_that_names_a_proxy_is_refused_by_the_proxy_check_and_nothing_else_is() {
+    use crate::daemon::egress::check_proxy_egress;
+
+    let plain = postgres("db.example.com");
+    assert_eq!(check_proxy_egress(&plain), Ok(()));
+
+    let mut by_id = postgres("db.example.com");
+    by_id.proxy_profile_id = Some(uuid::Uuid::new_v4());
+    assert!(check_proxy_egress(&by_id).is_err());
+
+    let mut by_access = postgres("db.example.com");
+    by_access.access_kind = Some(dbflux_core::AccessKind::Proxy {
+        proxy_profile_id: uuid::Uuid::new_v4(),
+    });
+    let refusal = check_proxy_egress(&by_access).expect_err("an access through a proxy");
+    assert!(
+        refusal.to_string().contains("does not dial through proxies"),
+        "{refusal}"
+    );
+}

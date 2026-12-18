@@ -145,7 +145,7 @@ impl OperatorServer {
                         .await
                 }
                 op => {
-                    let response = self.handle(identity, id, op).await;
+                    let response = self.handle(identity, features, id, op).await;
                     send(writer, response).await
                 }
             };
@@ -285,6 +285,7 @@ impl OperatorServer {
     async fn handle(
         &self,
         identity: ConnectionIdentity,
+        features: ClientFeatures,
         id: u64,
         op: OperatorOp,
     ) -> OperatorResponse {
@@ -304,7 +305,7 @@ impl OperatorServer {
             | OperatorOp::FetchPage { .. }
             | OperatorOp::CancelStatement { .. }
             | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
-            op => self.handle_governance_op(identity.uid, op).await,
+            op => self.handle_governance_op(identity.uid, features, op).await,
         };
         match result {
             Ok(reply) => OperatorResponse { id, reply },
@@ -379,6 +380,7 @@ impl OperatorServer {
     async fn handle_governance_op(
         &self,
         uid: u32,
+        features: ClientFeatures,
         op: OperatorOp,
     ) -> Result<OperatorReply, ChannelError> {
         match op {
@@ -386,9 +388,16 @@ impl OperatorServer {
                 profile,
                 secrets,
                 bastion_host_key,
+                ssh_tunnel_profile,
+                proxy_profile,
             } => {
+                let inline = super::profile_copy::InlineFrames {
+                    ssh_tunnel_profile,
+                    proxy_profile,
+                    declared: features.copy_inline_access,
+                };
                 let copied = self
-                    .copy_profile(uid, profile, secrets, bastion_host_key)
+                    .copy_profile(uid, profile, secrets, bastion_host_key, inline)
                     .await?;
                 Ok(OperatorReply::ProfileCopied {
                     profile_id: copied.profile_id,

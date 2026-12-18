@@ -278,6 +278,7 @@ impl OperatorServer {
             return Ok(Arc::clone(connection));
         }
         refuse_unavailable_egress(profile)?;
+        refuse_proxy_egress(profile)?;
         let connection = connect_profile(&self.state, &self.store, profile).await?;
         *slot = Some(Arc::clone(&connection));
         Ok(connection)
@@ -325,6 +326,13 @@ fn refuse_session_over_cap(
 fn refuse_unavailable_egress(profile: &ConnectionProfile) -> Result<(), ChannelError> {
     crate::daemon::egress::check_available(profile)
         .map_err(|refusal| ChannelError::new(error_code::DRIVER_UNAVAILABLE, refusal.to_string()))
+}
+
+/// A profile that goes through a proxy is not connected directly: that would
+/// skip the hop it asked for.
+fn refuse_proxy_egress(profile: &ConnectionProfile) -> Result<(), ChannelError> {
+    crate::daemon::egress::check_proxy_egress(profile)
+        .map_err(|refusal| ChannelError::new(error_code::EGRESS_UNVERIFIABLE, refusal.to_string()))
 }
 
 pub(super) async fn close_session_connection(session: Arc<OperatorSession>) {

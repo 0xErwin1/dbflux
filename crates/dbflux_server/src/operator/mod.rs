@@ -37,6 +37,7 @@ mod connect;
 mod copy;
 mod dispatch;
 mod governance;
+mod inline_access;
 mod limits;
 mod listing;
 mod paging;
@@ -108,6 +109,7 @@ struct ClientFeatures {
     result_paging: bool,
     typed_confirmation: bool,
     driver_tunnel: bool,
+    copy_inline_access: bool,
 }
 
 impl ClientFeatures {
@@ -117,6 +119,7 @@ impl ClientFeatures {
             result_paging: capabilities.contains(&OperatorCapability::ResultPaging),
             typed_confirmation: capabilities.contains(&OperatorCapability::TypedConfirmation),
             driver_tunnel: capabilities.contains(&OperatorCapability::DriverTunnel),
+            copy_inline_access: capabilities.contains(&OperatorCapability::CopyInlineAccess),
         }
     }
 }

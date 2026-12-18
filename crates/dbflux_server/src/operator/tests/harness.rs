@@ -537,6 +537,8 @@ pub(super) struct ProfileSetup {
     /// How long a confirmation challenge lives; the server's default when
     /// `None`.
     pub(super) confirmation_ttl: Option<Duration>,
+    /// Whether the profile reaches its database through a saved proxy.
+    pub(super) via_proxy: bool,
 }
 
 /// The operator uid every peer connects as.
@@ -577,6 +579,13 @@ impl Harness {
         );
         profile.read_only_flag = setup.read_only;
         profile.environment_rule_override = setup.environment_rule;
+        if setup.via_proxy {
+            let proxy_id = uuid::Uuid::new_v4();
+            profile.proxy_profile_id = Some(proxy_id);
+            profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
+                proxy_profile_id: proxy_id,
+            });
+        }
         let profile_id = profile.id.to_string();
 
         let audit_service =
