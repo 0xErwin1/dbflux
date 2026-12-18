@@ -35,7 +35,7 @@ pub enum DbKind {
 
 impl DbKind {
     /// Every kind, in declaration order.
-    pub const ALL: [DbKind; 16] = [
+    pub const ALL: [DbKind; 17] = [
         DbKind::Postgres,
         DbKind::SQLite,
         DbKind::MySQL,
@@ -49,6 +49,7 @@ impl DbKind {
         DbKind::Redshift,
         DbKind::S3,
         DbKind::ClickHouse,
+        DbKind::Trino,
         DbKind::Turso,
         DbKind::DuckDB,
         DbKind::AwsSecrets,
@@ -2452,6 +2453,7 @@ mod tests {
                 | DbKind::Redshift
                 | DbKind::S3
                 | DbKind::ClickHouse
+                | DbKind::Trino
                 | DbKind::Turso
                 | DbKind::DuckDB
                 | DbKind::AwsSecrets => {}
