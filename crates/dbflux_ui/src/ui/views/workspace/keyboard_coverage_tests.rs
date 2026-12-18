@@ -288,6 +288,23 @@ const ROOT_SECTION_ACTION_CONFIRM: SurfaceRegistry = SurfaceRegistry {
     ],
 };
 
+/// The dialog a linked machine's confirmation is asked in: Enter runs the
+/// request once the phrase matches, Escape declines.
+const REMOTE_CONFIRMATION: SurfaceRegistry = SurfaceRegistry {
+    name: "remote confirmation dialog",
+    contexts: &[ContextId::ConfirmModal],
+    entries: &[
+        (
+            "remote-confirm-run",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "remote-confirm-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+    ],
+};
+
 const PANE_ACTIONS_MENU: SurfaceRegistry = SurfaceRegistry {
     name: "pane actions menu",
     contexts: &[ContextId::ContextMenu],
@@ -546,6 +563,75 @@ fn the_root_section_action_confirmation_is_covered(cx: &mut TestAppContext) {
             .update(|_, cx| sidebar.read(cx).has_delete_modal()),
         "Enter confirms and closes the confirmation"
     );
+}
+
+#[gpui::test]
+fn the_remote_confirmation_dialog_is_covered(cx: &mut TestAppContext) {
+    let mut harness = open_workspace(cx);
+    let modal = harness
+        .window
+        .update(|_, cx| harness.workspace.read(cx).remote_confirmation.clone());
+
+    // The question comes from a queue of its own: the test scheduler does not
+    // let another thread wake the workspace's listener, and what is under test
+    // is the dialog the workspace draws for a question, not the wake-up.
+    let confirmations = dbflux_app::machine_links::RemoteConfirmations::new();
+    let mut questions = confirmations.take_questions().expect("the questions");
+    let asking = std::thread::spawn({
+        let confirmations = confirmations.clone();
+        move || {
+            use dbflux_driver_remote::ConfirmationPrompter as _;
+            confirmations.confirm(dbflux_driver_remote::ConfirmationRequest {
+                machine: "vps-agents".to_string(),
+                profile_name: "shop-eu".to_string(),
+                environment: Some(dbflux_core::ConnectionEnvironment::Production),
+                operation: "DELETE FROM sessions".to_string(),
+                phrase: "shop-eu".to_string(),
+                reasons: vec!["environment_confirm_typed".to_string()],
+                expires_in: std::time::Duration::from_secs(30),
+            })
+        }
+    });
+    let pending = {
+        use futures::StreamExt as _;
+        futures::executor::block_on(questions.next()).expect("a question")
+    };
+    harness.window.update(|window, cx| {
+        modal.update(cx, |modal, cx| modal.ask(pending, window, cx));
+    });
+    harness.window.run_until_parked();
+    assert!(
+        harness.window.update(|_, cx| modal.read(cx).is_visible()),
+        "the workspace shows the machine's question"
+    );
+    // Run anyway is enabled by the phrase, and a disabled button is not
+    // something to click.
+    harness.window.update(|window, cx| {
+        modal.update(cx, |modal, cx| modal.type_for_test("shop-eu", window, cx));
+    });
+    harness.window.update(|window, _| window.refresh());
+    harness.window.run_until_parked();
+
+    let frame = harness.capture.frame(harness.window);
+    let covered = shell_coverage()
+        .with_surface(dbflux_ui_base::keyboard_coverage::MODAL_CHROME)
+        .with_surface(REMOTE_CONFIRMATION)
+        .assert_covered(&frame);
+    assert!(
+        covered.iter().any(|id| id == "remote-confirm-run"),
+        "{covered:?}"
+    );
+    assert!(
+        covered.iter().any(|id| id == "remote-confirm-cancel"),
+        "{covered:?}"
+    );
+
+    harness.keys("escape");
+    assert!(
+        !harness.window.update(|_, cx| modal.read(cx).is_visible()),
+        "Escape declines"
+    );
+    assert_eq!(asking.join().unwrap(), None);
 }
 
 #[gpui::test]

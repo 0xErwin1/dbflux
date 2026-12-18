@@ -4,7 +4,23 @@ use dbflux_core::{
     DangerousQueryKind, EnvironmentDecision, EnvironmentRefusal, ExecutionClassification,
 };
 
-use crate::operator::policy::statement_refusal;
+use crate::operator::policy::statement_requirement;
+
+fn requirement_of(
+    classification: ExecutionClassification,
+    read_only: bool,
+    environment: EnvironmentDecision,
+    dangerous: Option<DangerousQueryKind>,
+) -> Result<Vec<String>, &'static str> {
+    statement_requirement(
+        "profile",
+        classification,
+        read_only,
+        &environment,
+        dangerous,
+    )
+    .map_err(|failure| failure.code)
+}
 
 fn code_of(
     classification: ExecutionClassification,
@@ -12,40 +28,61 @@ fn code_of(
     environment: EnvironmentDecision,
     dangerous: Option<DangerousQueryKind>,
 ) -> Option<&'static str> {
-    statement_refusal(
-        "profile",
-        classification,
-        read_only,
-        &environment,
-        dangerous,
-    )
-    .err()
-    .map(|failure| failure.code)
+    requirement_of(classification, read_only, environment, dangerous).err()
 }
 
 #[test]
-fn an_environment_that_asks_a_human_refuses_with_confirmation_required() {
-    for decision in [
-        EnvironmentDecision::ConfirmTyped,
-        EnvironmentDecision::RequireApproval,
-    ] {
-        assert_eq!(
-            code_of(ExecutionClassification::Write, false, decision, None),
-            Some("confirmation_required")
-        );
-    }
+fn an_environment_that_asks_for_a_typed_confirmation_lists_it_as_a_reason() {
+    assert_eq!(
+        requirement_of(
+            ExecutionClassification::Write,
+            false,
+            EnvironmentDecision::ConfirmTyped,
+            None
+        ),
+        Ok(vec!["environment_confirm_typed".to_string()])
+    );
 }
 
 #[test]
-fn a_dangerous_statement_refuses_with_confirmation_required_even_when_the_environment_allows() {
+fn an_environment_that_requires_approval_is_a_refusal_no_confirmation_lists() {
     assert_eq!(
         code_of(
+            ExecutionClassification::Write,
+            false,
+            EnvironmentDecision::RequireApproval,
+            None
+        ),
+        Some("confirmation_required")
+    );
+}
+
+#[test]
+fn a_dangerous_statement_lists_its_kind_even_when_the_environment_allows() {
+    assert_eq!(
+        requirement_of(
             ExecutionClassification::Destructive,
             false,
             EnvironmentDecision::Allow,
             Some(DangerousQueryKind::DeleteNoWhere),
         ),
-        Some("confirmation_required")
+        Ok(vec!["dangerous:delete_no_where".to_string()])
+    );
+}
+
+#[test]
+fn the_reasons_are_sorted_so_one_statement_always_lists_the_same_ones() {
+    assert_eq!(
+        requirement_of(
+            ExecutionClassification::Destructive,
+            false,
+            EnvironmentDecision::ConfirmTyped,
+            Some(DangerousQueryKind::Truncate),
+        ),
+        Ok(vec![
+            "dangerous:truncate".to_string(),
+            "environment_confirm_typed".to_string()
+        ])
     );
 }
 
@@ -53,8 +90,8 @@ fn a_dangerous_statement_refuses_with_confirmation_required_even_when_the_enviro
 fn the_decisions_that_ask_nobody_let_the_statement_run() {
     for decision in [EnvironmentDecision::Allow, EnvironmentDecision::Warn] {
         assert_eq!(
-            code_of(ExecutionClassification::Write, false, decision, None),
-            None
+            requirement_of(ExecutionClassification::Write, false, decision, None),
+            Ok(Vec::new())
         );
     }
 }

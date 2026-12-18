@@ -7,6 +7,8 @@
 //! failed-connection block is: [`DETAIL_SLICES`] entries, each drawing its
 //! slice of one block. With no machine linked the tree is untouched.
 
+use std::collections::HashMap;
+
 use dbflux_core::SchemaNodeId;
 use gpui_component::tree::TreeItem;
 
@@ -79,7 +81,18 @@ pub(crate) fn is_detail_row_id(id: &str) -> bool {
 
 /// The tree with the machines in it: `local` are the connection tree's own
 /// roots.
+#[cfg(test)]
 pub(crate) fn with_machines(local: Vec<TreeItem>, machines: &[MachineRow]) -> Vec<TreeItem> {
+    with_machines_and_profiles(local, machines, &HashMap::new())
+}
+
+/// [`with_machines`] with the profile items of each connected machine, nested
+/// under its row. A machine with none keeps a row with no chevron.
+pub(crate) fn with_machines_and_profiles(
+    local: Vec<TreeItem>,
+    machines: &[MachineRow],
+    profile_items: &HashMap<String, Vec<TreeItem>>,
+) -> Vec<TreeItem> {
     if machines.is_empty() {
         return local;
     }
@@ -94,10 +107,17 @@ pub(crate) fn with_machines(local: Vec<TreeItem>, machines: &[MachineRow]) -> Ve
     ];
 
     for machine in machines {
-        items.push(TreeItem::new(
-            machine_item_id(&machine.id),
-            machine.name.clone(),
-        ));
+        let children = profile_items
+            .get(&machine.id)
+            .filter(|_| machine.is_connected())
+            .cloned()
+            .unwrap_or_default();
+        let item = TreeItem::new(machine_item_id(&machine.id), machine.name.clone());
+        items.push(if children.is_empty() {
+            item
+        } else {
+            item.expanded(true).children(children)
+        });
         if machine.has_block() {
             items.extend(
                 (0..detail_slices(machine)).map(|slice| {

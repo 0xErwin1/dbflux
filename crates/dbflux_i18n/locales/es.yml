@@ -1663,6 +1663,7 @@ document:
         connecting: "Conectando a la base de datos '%{database}', espera…"
         redis_flush_disabled: FLUSHALL / FLUSHDB está deshabilitado en la configuración
         read_only_profile: "El perfil de esta conexión está configurado como solo lectura. Aquí solo se ejecutan sentencias que leen datos."
+      result_tab_failed: falló
       result_title:
         query_failed: Consulta fallida
         script_failed: Script fallido
@@ -7136,6 +7137,27 @@ connection_diagnostics:
     request_privileges: "Pide a un administrador que otorgue los privilegios que faltan."
     retry_later: "Reintenta más tarde o comprueba la carga del servidor."
 machines:
+  editor:
+    runs_on: "Se ejecuta en %{machine}."
+    runs_on_detail: "Las consultas, el esquema y los resultados viajan por SSH desde %{machine}. Nada se ejecuta en este equipo."
+    on_machine: "en %{machine}"
+    state:
+      unreachable: "inaccesible"
+      keyring_locked: "bloqueado"
+  result:
+    footer:
+      stopped_at_rows: "Se detuvo en %{rows} filas en %{machine} — afina la consulta para ver el resto"
+      stopped_at_bytes: "Se detuvo en %{size} en %{machine} — afina la consulta para ver el resto"
+      first_page_only: "Solo están disponibles las primeras %{rows} filas — %{machine} no pudo conservar más páginas (%{reason}). Vuelve a ejecutar la consulta, o añade LIMIT / OFFSET, para ver más."
+      loading_rows: "Cargando filas %{from}–%{to} de %{machine}…"
+  profiles:
+    listing_failed: "No se pudieron listar los perfiles en %{machine}"
+    list_failed_detail: "list_profiles falló: %{cause}"
+    unexpected_reply: "La máquina respondió con algo que no es una lista de perfiles"
+  confirm:
+    confirmed_on: "Confirmado en %{machine}. La máquina comprueba la frase y la ejecuta una sola vez."
+    expired_title: "La confirmación venció"
+    expired_body: "%{machine} no recibió la frase a tiempo y no ejecutó la sentencia. Ejecútala de nuevo para que te lo pida otra vez."
   group:
     local: "Este equipo"
   section:

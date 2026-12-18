@@ -7,8 +7,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dbflux_ipc::daemon_socket::{
-    ALL_CAPABILITIES, Handshake, HandshakeViolation, OPERATOR_PROTOCOL_VERSION, OperatorOp,
-    OperatorReply, OperatorRequest, OperatorResponse, error_code,
+    ALL_CAPABILITIES, Handshake, HandshakeViolation, OPERATOR_PROTOCOL_VERSION, OperatorCapability,
+    OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, error_code,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
@@ -37,6 +37,16 @@ pub(crate) enum Script {
     /// Answers the hello at once and the first request after it only after
     /// this long.
     SlowFirstReply(std::time::Duration),
+    /// Answers every request, advertising only these capabilities in the
+    /// hello reply: a daemon that predates a feature.
+    Capabilities(Vec<OperatorCapability>),
+    /// Answers a profile listing with the frame a real server wrote, byte for
+    /// byte except for the correlation id, instead of one built from this
+    /// build's own types.
+    CapturedProfiles,
+    /// Answers a statement with a result whose rows hold NaN and both
+    /// infinities, as a query over `'NaN'::float8` returns.
+    NonFiniteRows,
 }
 
 #[derive(Default)]
@@ -125,6 +135,11 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             tokio::time::sleep(*delay).await;
         }
 
+        if script == Script::CapturedProfiles && matches!(request.op, OperatorOp::ListProfiles) {
+            write_raw(&mut writer, &captured_profiles_frame(request.id)).await;
+            continue;
+        }
+
         write_response(&mut writer, &response).await;
         match (&script, &request.op) {
             (Script::GarbageAfterHello, OperatorOp::Hello { .. }) => {
@@ -143,6 +158,17 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
     }
 }
 
+/// The `list_profiles` reply a real server wrote, addressed to `id`.
+fn captured_profiles_frame(id: u64) -> Vec<u8> {
+    const CAPTURED: &str = include_str!("../tests/fixtures/list_profiles_frame.json");
+
+    let mut frame = CAPTURED
+        .trim()
+        .replacen("\"id\":2,", &format!("\"id\":{id},"), 1);
+    frame.push('\n');
+    frame.into_bytes()
+}
+
 fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse> {
     let reply = match (&request.op, script) {
         (_, Script::Silent) => return None,
@@ -150,6 +176,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
         (OperatorOp::Hello { .. }, Script::RefuseHello) => OperatorReply::Error {
             code: error_code::VERSION_MISMATCH.to_string(),
             message: "no".to_string(),
+            confirmation: None,
         },
         (OperatorOp::Hello { .. }, script) => OperatorReply::Hello {
             protocol_version: match script {
@@ -161,7 +188,43 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
                 Script::BadNonce => "bad\u{1b}[31mnonce".to_string(),
                 _ => "fake-nonce-1".to_string(),
             },
-            capabilities: ALL_CAPABILITIES.to_vec(),
+            capabilities: match script {
+                Script::Capabilities(capabilities) => capabilities.clone(),
+                _ => ALL_CAPABILITIES.to_vec(),
+            },
+        },
+        (OperatorOp::ExecuteStatement { .. }, Script::NonFiniteRows) => {
+            let result = dbflux_core::QueryResult::table(
+                vec![dbflux_core::ColumnMeta {
+                    name: "x".to_string(),
+                    type_name: "float8".to_string(),
+                    kind: dbflux_core::ColumnKind::Float,
+                    nullable: true,
+                    is_primary_key: false,
+                }],
+                vec![vec![
+                    dbflux_core::Value::Float(f64::NAN),
+                    dbflux_core::Value::Float(f64::INFINITY),
+                    dbflux_core::Value::Float(f64::NEG_INFINITY),
+                ]],
+                Some(1),
+                std::time::Duration::ZERO,
+            );
+            OperatorReply::StatementExecuted {
+                results: dbflux_ipc::driver_protocol::QueryResultSetsDto::from(&result),
+                classification: "Read".to_string(),
+                environment: "allow".to_string(),
+                page: None,
+            }
+        }
+        (OperatorOp::ListDatabases { .. }, _) => OperatorReply::Databases {
+            databases: Vec::new(),
+        },
+        (OperatorOp::DriverRequest { .. }, _) => OperatorReply::DriverResponse {
+            body: Box::new(dbflux_ipc::driver_protocol::DriverResponseBody::Pong),
+            classification: "Metadata".to_string(),
+            environment: "allow".to_string(),
+            page: None,
         },
         (OperatorOp::ListProfiles, _) => OperatorReply::Profiles {
             profiles: Vec::new(),
@@ -172,6 +235,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
         _ => OperatorReply::Error {
             code: error_code::INTERNAL.to_string(),
             message: "the fake server does not implement this".to_string(),
+            confirmation: None,
         },
     };
     Some(OperatorResponse {

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{DefaultSqlDialect, SemanticFilter, SqlDialect};
+use crate::{DefaultSqlDialect, ReadOnlyEnforcement, SemanticFilter, SqlDialect};
 
 /// Sort direction for ORDER BY clauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -392,6 +392,19 @@ pub struct TableBrowseRequest {
     /// `TableViewFeatures::COLUMN_PROJECTION`.
     #[serde(default)]
     pub columns: Vec<String>,
+    /// Whether the database itself must refuse writes while the call runs.
+    ///
+    /// The raw SQL of a filter reaches the database as text, and the text
+    /// classifier cannot see a write hidden in a function call, so a server
+    /// that serves this request to a remote peer decides here, never the peer:
+    /// the field is not on the wire (`serde(skip)`), so a request that arrives
+    /// carries `None` and the server sets what its policy calls for. With
+    /// `Required` a driver runs the call where every write is refused before
+    /// it reaches storage, or refuses the call; see
+    /// [`QueryRequest::read_only`](crate::QueryRequest::read_only). Local
+    /// callers leave it `None`.
+    #[serde(skip)]
+    pub read_only: ReadOnlyEnforcement,
 }
 
 impl TableBrowseRequest {
@@ -404,11 +417,17 @@ impl TableBrowseRequest {
             filter: None,
             semantic_filter: None,
             columns: Vec::new(),
+            read_only: ReadOnlyEnforcement::None,
         }
     }
 
     pub fn with_database(mut self, database: Option<String>) -> Self {
         self.database = database;
+        self
+    }
+
+    pub fn with_read_only(mut self, read_only: ReadOnlyEnforcement) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -566,6 +585,19 @@ pub struct TableCountRequest {
     /// Always encoded; see `TableBrowseRequest::semantic_filter`.
     #[serde(default)]
     pub semantic_filter: Option<SemanticFilter>,
+    /// Whether the database itself must refuse writes while the call runs.
+    ///
+    /// The raw SQL of a filter reaches the database as text, and the text
+    /// classifier cannot see a write hidden in a function call, so a server
+    /// that serves this request to a remote peer decides here, never the peer:
+    /// the field is not on the wire (`serde(skip)`), so a request that arrives
+    /// carries `None` and the server sets what its policy calls for. With
+    /// `Required` a driver runs the call where every write is refused before
+    /// it reaches storage, or refuses the call; see
+    /// [`QueryRequest::read_only`](crate::QueryRequest::read_only). Local
+    /// callers leave it `None`.
+    #[serde(skip)]
+    pub read_only: ReadOnlyEnforcement,
 }
 
 impl TableCountRequest {
@@ -575,7 +607,13 @@ impl TableCountRequest {
             database: None,
             filter: None,
             semantic_filter: None,
+            read_only: ReadOnlyEnforcement::None,
         }
+    }
+
+    pub fn with_read_only(mut self, read_only: ReadOnlyEnforcement) -> Self {
+        self.read_only = read_only;
+        self
     }
 
     pub fn with_database(mut self, database: Option<String>) -> Self {
@@ -643,11 +681,33 @@ pub struct CollectionCountEstimate {
 pub struct ExplainRequest {
     pub table: TableRef,
     pub query: Option<String>,
+    /// Whether the database itself must refuse writes while the call runs.
+    ///
+    /// The raw SQL of a filter reaches the database as text, and the text
+    /// classifier cannot see a write hidden in a function call, so a server
+    /// that serves this request to a remote peer decides here, never the peer:
+    /// the field is not on the wire (`serde(skip)`), so a request that arrives
+    /// carries `None` and the server sets what its policy calls for. With
+    /// `Required` a driver runs the call where every write is refused before
+    /// it reaches storage, or refuses the call; see
+    /// [`QueryRequest::read_only`](crate::QueryRequest::read_only). Local
+    /// callers leave it `None`.
+    #[serde(skip)]
+    pub read_only: ReadOnlyEnforcement,
 }
 
 impl ExplainRequest {
     pub fn new(table: TableRef) -> Self {
-        Self { table, query: None }
+        Self {
+            table,
+            query: None,
+            read_only: ReadOnlyEnforcement::None,
+        }
+    }
+
+    pub fn with_read_only(mut self, read_only: ReadOnlyEnforcement) -> Self {
+        self.read_only = read_only;
+        self
     }
 
     pub fn with_query(mut self, query: impl Into<String>) -> Self {
@@ -677,6 +737,64 @@ impl DescribeRequest {
 mod tests {
     use super::*;
     use crate::DefaultSqlDialect;
+
+    #[test]
+    fn the_read_only_enforcement_never_travels_on_the_wire() {
+        let table = TableRef::new("orders");
+        let browse = TableBrowseRequest::new(table.clone())
+            .with_read_only(crate::ReadOnlyEnforcement::Required);
+        let count = TableCountRequest::new(table.clone())
+            .with_read_only(crate::ReadOnlyEnforcement::Required);
+        let explain =
+            ExplainRequest::new(table).with_read_only(crate::ReadOnlyEnforcement::Required);
+
+        for json in [
+            serde_json::to_value(&browse).expect("browse"),
+            serde_json::to_value(&count).expect("count"),
+            serde_json::to_value(&explain).expect("explain"),
+        ] {
+            assert!(json.get("read_only").is_none(), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_names_the_read_only_enforcement_is_not_believed() {
+        let mut json =
+            serde_json::to_value(ExplainRequest::new(TableRef::new("orders"))).expect("explain");
+        json["read_only"] = serde_json::json!("Required");
+        let explain: ExplainRequest = serde_json::from_value(json).expect("explain");
+        assert_eq!(explain.read_only, crate::ReadOnlyEnforcement::None);
+
+        let mut json =
+            serde_json::to_value(TableBrowseRequest::new(TableRef::new("orders"))).expect("browse");
+        json["read_only"] = serde_json::json!("Required");
+        let browse: TableBrowseRequest = serde_json::from_value(json).expect("browse");
+        assert_eq!(browse.read_only, crate::ReadOnlyEnforcement::None);
+
+        let mut json =
+            serde_json::to_value(TableCountRequest::new(TableRef::new("orders"))).expect("count");
+        json["read_only"] = serde_json::json!("Required");
+        let count: TableCountRequest = serde_json::from_value(json).expect("count");
+        assert_eq!(count.read_only, crate::ReadOnlyEnforcement::None);
+    }
+
+    #[test]
+    fn a_new_request_asks_for_no_enforcement() {
+        let table = TableRef::new("orders");
+
+        assert_eq!(
+            TableBrowseRequest::new(table.clone()).read_only,
+            crate::ReadOnlyEnforcement::None
+        );
+        assert_eq!(
+            TableCountRequest::new(table.clone()).read_only,
+            crate::ReadOnlyEnforcement::None
+        );
+        assert_eq!(
+            ExplainRequest::new(table).read_only,
+            crate::ReadOnlyEnforcement::None
+        );
+    }
 
     #[test]
     fn test_pagination_next_prev() {

@@ -20,6 +20,7 @@ mod nearest_neighbors;
 mod primary_key;
 mod query;
 mod refresh;
+mod remote_notices;
 mod render;
 mod result_search;
 pub(crate) mod row_inspector;

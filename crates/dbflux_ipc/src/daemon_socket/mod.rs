@@ -66,6 +66,7 @@
 
 #[cfg(unix)]
 mod activation;
+mod connection_call;
 #[cfg(unix)]
 mod directory;
 #[cfg(unix)]
@@ -86,6 +87,7 @@ pub use activation::{
     clear_activation_variables, inherited_sockets, prepare_inherited_fds,
     take_inherited_channel_listeners,
 };
+pub use connection_call::{ConnectionCallOptions, call_connection, db_error_response};
 #[cfg(unix)]
 pub use directory::{SocketDirectory, SocketDirectoryPolicy, verify_socket_directory};
 #[cfg(unix)]
@@ -101,10 +103,12 @@ pub use listener::{
     validate_socket_name,
 };
 pub use operator_protocol::{
-    ALL_CAPABILITIES, AuditEventSummary, DEFAULT_AUDIT_EVENTS, Handshake, HandshakeViolation,
-    MAX_AUDIT_EVENTS, MAX_FRAME_BYTES, OPERATOR_PROTOCOL_VERSION, OperatorCapability, OperatorOp,
-    OperatorReply, OperatorRequest, OperatorResponse, OperatorSecret, PendingApprovalSummary,
-    ProfileSummary, SecretValue, error_code,
+    ALL_CAPABILITIES, AuditEventSummary, ConfirmationChallenge, DEFAULT_AUDIT_EVENTS, Handshake,
+    HandshakeViolation, MAX_AUDIT_EVENTS, MAX_FRAME_BYTES, MAX_PAGE_BYTES, MAX_PAGE_ROWS,
+    MAX_RETAINED_BYTES, MAX_RETAINED_ROWS, OPERATOR_PROTOCOL_VERSION, OperatorCapability,
+    OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, OperatorSecret, PageInfo,
+    PendingApprovalSummary, ProfileSummary, SecretValue, StatementConfirmation, TruncatedBy,
+    error_code,
 };
 #[cfg(unix)]
 pub use peer::{

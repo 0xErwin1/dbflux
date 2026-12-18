@@ -289,6 +289,10 @@ impl AppState {
             metric_catalog_cache: crate::metric_catalog_cache::MetricCatalogCache::new(),
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
             machines_host: std::sync::OnceLock::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            machine_link_overrides: HashMap::new(),
+            remote_profiles: crate::machine_links::RemoteProfiles::default(),
+            remote_confirmations: crate::machine_links::RemoteConfirmations::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
             #[cfg(feature = "mcp")]

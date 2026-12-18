@@ -3,13 +3,17 @@ use crate::result_view::ResultViewMode;
 use dbflux_components::composites::control_shell;
 use dbflux_components::controls::{BadgeLabel, Button};
 use dbflux_components::icons::DriverIconTone;
+use dbflux_components::primitives::Chamfer;
 use dbflux_components::primitives::{
     FocusShape, Icon, Text, environment_definition_tag_text, environment_tone_badge, focus_ring,
 };
-use dbflux_components::tokens::{ChamferCut, EditorMetrics, Fields};
+use dbflux_components::tokens::{ChamferCut, ChromeColors, EditorMetrics, Fields};
 use dbflux_components::typography::AppFonts;
 use dbflux_core::{ConnectionEnvironment, EnvironmentDefinition, EnvironmentRef};
 use dbflux_ui_base::AsyncUpdateResultExt;
+use dbflux_ui_base::connection_context::{
+    connection_accessible_name, is_production, machine_segment, production_ring, production_tooltip,
+};
 use dbflux_ui_base::keymap::{RunCommand, shortcut_label};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
@@ -134,13 +138,22 @@ fn resolve_effective_language(
     }
 }
 
+/// Selector of the production ring on the connection chip.
+pub(super) const CONNECTION_RING_ID: &str = "exec-connection-production-ring";
+
+/// Follows one machine's link for the connection chip.
+pub(super) struct MachineWatch {
+    machine_id: String,
+    _task: Task<()>,
+}
+
 /// The tag the connection selector draws for an environment: its short label
 /// or custom name, in the environment's tone.
 fn environment_badge(definition: &EnvironmentDefinition) -> BadgeLabel {
-    BadgeLabel {
-        label: environment_definition_tag_text(definition).into(),
-        tone: environment_tone_badge(definition.tone),
-    }
+    BadgeLabel::new(
+        environment_definition_tag_text(definition),
+        environment_tone_badge(definition.tone),
+    )
 }
 
 impl CodeDocument {
@@ -692,13 +705,11 @@ impl CodeDocument {
             .connection_id
             .is_some_and(|id| self.app_state.read(cx).connections().contains_key(&id));
 
-        let environment = self.connection_environment(cx);
-
         self.source.connection_dropdown.update(cx, |dd, cx| {
             dd.set_items(connection_items, cx);
             dd.set_selected_index(selected_connection_index, cx);
-            dd.set_label_badge(environment.as_ref().map(environment_badge), cx);
         });
+        self.sync_connection_chip(cx);
 
         if has_selected_connection {
             if let Some(connection_id) = self.connection_id {
@@ -1512,8 +1523,8 @@ impl CodeDocument {
 
     /// The open connection's environment, shown as an EnvTag in the
     /// connection selector (built-in or custom); a production environment
-    /// also raises the production banner. `None` while no connection is open
-    /// or when it has no environment.
+    /// also rings the chip. `None` while no connection is open or when it has
+    /// no environment.
     pub(super) fn connection_environment(&self, cx: &App) -> Option<EnvironmentDefinition> {
         let profile_id = self.connected_profile(cx)?.id;
 
@@ -1523,53 +1534,100 @@ impl CodeDocument {
         )
     }
 
-    /// The production banner under the context bar (AppByzEditor): a danger
-    /// stripe warning that dangerous statements ask for confirmation.
-    pub(super) fn render_production_banner(&self, cx: &App) -> Option<AnyElement> {
-        if self.connection_environment(cx)?.reference
-            != EnvironmentRef::BuiltIn(ConnectionEnvironment::Production)
-        {
-            return None;
+    /// The machine the open connection runs on, `None` for a connection that
+    /// runs on this computer.
+    pub(super) fn connection_origin(&self, cx: &App) -> Option<dbflux_core::ConnectionOrigin> {
+        self.connected_profile(cx)?.runtime.origin.clone()
+    }
+
+    /// Dresses the connection chip: the environment badge, the muted machine
+    /// segment of a connection that runs on a linked machine, their tooltips
+    /// and the name a screen reader announces. Runs again when the machine's
+    /// link changes state.
+    pub(super) fn sync_connection_chip(&mut self, cx: &mut Context<Self>) {
+        let environment = self.connection_environment(cx);
+        let origin = self.connection_origin(cx);
+        let connection = self
+            .connected_profile(cx)
+            .map(|profile| profile.name.clone());
+        let health = origin
+            .as_ref()
+            .map(|origin| self.app_state.read(cx).machine_health(&origin.machine_id))
+            .unwrap_or_default();
+
+        let badge = environment.as_ref().map(|definition| {
+            let badge = environment_badge(definition);
+            if is_production(definition) {
+                badge.tooltip(production_tooltip())
+            } else {
+                badge
+            }
+        });
+        let segment = origin
+            .as_ref()
+            .map(|origin| machine_segment(&origin.machine_name, health));
+        let name = connection.map(|connection| {
+            connection_accessible_name(
+                &connection,
+                environment.as_ref(),
+                origin.as_ref().map(|origin| origin.machine_name.as_str()),
+            )
+            .into()
+        });
+
+        self.source.connection_dropdown.update(cx, |dropdown, cx| {
+            dropdown.set_label_badge(badge, cx);
+            dropdown.set_label_segment(segment, cx);
+            dropdown.set_aria_label(name, cx);
+        });
+
+        self.watch_machine_link(origin.map(|origin| origin.machine_id), cx);
+    }
+
+    /// Follows the link of `machine_id` so the chip redraws when it fails or
+    /// recovers; replaced when the connection moves to another machine.
+    fn watch_machine_link(&mut self, machine_id: Option<String>, cx: &mut Context<Self>) {
+        if self.machine_watch.as_ref().map(|watch| &watch.machine_id) == machine_id.as_ref() {
+            return;
         }
 
-        let theme = cx.theme();
+        self.machine_watch = None;
 
-        Some(
-            div()
-                .id("production-banner")
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(EditorMetrics::BANNER_GAP)
-                .h(EditorMetrics::BANNER_HEIGHT)
-                .px(EditorMetrics::BANNER_PADDING_X)
-                .bg(theme.danger.opacity(EditorMetrics::BANNER_FILL_ALPHA))
-                .border_b_1()
-                .border_color(theme.danger.opacity(EditorMetrics::BANNER_LINE_ALPHA))
-                .text_size(Fields::TEXT)
-                .child(
-                    Icon::new(AppIcon::TriangleAlert)
-                        .size(EditorMetrics::BANNER_ICON)
-                        .color(theme.danger),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.danger)
-                        .child(dbflux_i18n::t!(
-                            "document.code.context_bar.production.title"
-                        )),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme.foreground)
-                        .child(dbflux_i18n::t!("document.code.context_bar.production.body")),
-                )
-                .into_any_element(),
-        )
+        let Some(machine_id) = machine_id else {
+            return;
+        };
+        let Some(mut watch) = self.app_state.read(cx).watch_machine_health(&machine_id) else {
+            return;
+        };
+
+        let task = cx.spawn(async move |this, cx| {
+            while watch.changed().await {
+                let Ok(()) = this.update(cx, |this, cx| {
+                    this.sync_connection_chip(cx);
+                    cx.notify();
+                }) else {
+                    return;
+                };
+            }
+        });
+
+        self.machine_watch = Some(MachineWatch {
+            machine_id,
+            _task: task,
+        });
+    }
+
+    /// The connection chip's shell: the select field shape, with the
+    /// production ring when the connection's environment is production.
+    fn connection_chip_shell(&self, child: impl IntoElement, cx: &App) -> gpui::Div {
+        let shell = control_shell(child, cx);
+
+        match self.connection_environment(cx) {
+            Some(definition) if is_production(&definition) => {
+                shell.child(production_ring(CONNECTION_RING_ID, cx))
+            }
+            _ => shell,
+        }
     }
 
     /// The script file readout at the end of the context bar (AppByzEditor):
@@ -1814,7 +1872,7 @@ impl CodeDocument {
                         ),
                         FocusShape::Chamfer(ChamferCut::CONTROL),
                         Some(theme.ring),
-                        control_shell(
+                        self.connection_chip_shell(
                             context_selector(
                                 Icon::new(connection_icon)
                                     .size(EditorMetrics::SELECTOR_ICON)

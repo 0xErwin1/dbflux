@@ -34,9 +34,10 @@ impl Sidebar {
         let active_id = state.active_connection_id();
         let connections = state.connections().keys().copied().collect::<Vec<_>>();
 
-        let profile_icons: HashMap<Uuid, AppIcon> = state
-            .profiles()
-            .iter()
+        let remote_profiles = state.remote_display_profiles();
+        let all_profiles = || state.profiles().iter().chain(remote_profiles.iter());
+
+        let profile_icons: HashMap<Uuid, AppIcon> = all_profiles()
             .filter_map(|p| {
                 state.drivers().get(&p.driver_id()).map(|driver| {
                     let metadata = driver.metadata();
@@ -45,9 +46,7 @@ impl Sidebar {
             })
             .collect();
 
-        let profile_icon_tones: HashMap<Uuid, DriverIconTone> = state
-            .profiles()
-            .iter()
+        let profile_icon_tones: HashMap<Uuid, DriverIconTone> = all_profiles()
             .filter_map(|p| {
                 state.drivers().get(&p.driver_id()).map(|driver| {
                     let metadata = driver.metadata();
@@ -59,9 +58,7 @@ impl Sidebar {
             })
             .collect();
 
-        let connect_failures: HashMap<Uuid, SharedString> = state
-            .profiles()
-            .iter()
+        let connect_failures: HashMap<Uuid, SharedString> = all_profiles()
             .filter_map(|profile| {
                 state.connect_failure(profile.id).map(|error| {
                     (
@@ -72,9 +69,7 @@ impl Sidebar {
             })
             .collect();
 
-        let failure_details: HashMap<Uuid, ConnectionFailure> = state
-            .profiles()
-            .iter()
+        let failure_details: HashMap<Uuid, ConnectionFailure> = all_profiles()
             .filter_map(|profile| {
                 state
                     .connect_failure(profile.id)
@@ -82,9 +77,7 @@ impl Sidebar {
             })
             .collect();
 
-        let connecting: HashSet<Uuid> = state
-            .profiles()
-            .iter()
+        let connecting: HashSet<Uuid> = all_profiles()
             .map(|profile| profile.id)
             .filter(|profile_id| {
                 state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(*profile_id))
@@ -598,9 +591,11 @@ fn measured_latencies(
 pub(crate) fn profile_environments(
     state: &dbflux_app::AppState,
 ) -> HashMap<Uuid, dbflux_core::EnvironmentDefinition> {
+    let remote_profiles = state.remote_display_profiles();
     state
         .profiles()
         .iter()
+        .chain(remote_profiles.iter())
         .filter_map(|profile| {
             let definition = state
                 .environment_catalog()

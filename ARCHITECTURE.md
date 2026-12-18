@@ -136,6 +136,7 @@ crates/
     src/launcher/           # Focus or open scripts in the running instance, spawn the GUI
   dbflux_server/            # GPUI-free `dbflux-server` binary: the headless commands without the UI crates
   dbflux_agent/             # `dbflux-agent`: the forced command an agent's SSH key runs, forwarding stdio to the daemon's agent socket over tokio alone
+  dbflux_driver_remote/     # A Connection that runs on a linked machine over the operator protocol: lazy schema, paged results, typed confirmation (the transport is a trait, implemented by `dbflux_app::machine_links`)
   dbflux_machine_link/      # Desktop side of a linked machine, GPUI-free: machine records, the hardened `ssh` bridge, the pin store with its keyring copy, fingerprint enrollment and one supervised operator connection
   dbflux_components/        # Domain-free leaf: theme, tokens, icons, primitives, composites,
     src/                    # controls, typography, data_table, document_tree, tree_nav,

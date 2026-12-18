@@ -136,6 +136,7 @@ crates/
     src/launcher/           # 聚焦正在运行的实例或在其中打开脚本，启动 GUI
   dbflux_server/            # 无 GPUI 的 `dbflux-server` 二进制：不依赖 UI crate 的无窗口命令
   dbflux_agent/             # `dbflux-agent`：智能体 SSH 密钥执行的强制命令，仅用 tokio 把 stdio 转发到守护进程的智能体套接字
+  dbflux_driver_remote/     # 通过操作员协议在已链接机器上运行的 Connection：惰性架构、分页结果、输入确认（传输是一个 trait，由 `dbflux_app::machine_links` 实现）
   dbflux_machine_link/      # 已链接机器的桌面端，无 GPUI：机器记录、加固的 `ssh` 桥、带钥匙串副本的固定密钥存储、指纹登记和一条受监督的操作员连接
   dbflux_components/        # 与领域无关的叶子 crate：主题、设计令牌、图标、基础组件、复合组件、
     src/                    # 控件、排版、数据表格、文档树、树形导航、

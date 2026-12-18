@@ -21,6 +21,7 @@ dbflux_proxy.workspace = true
 dbflux_audit.workspace = true
 dbflux_ipc.workspace = true
 dbflux_driver_ipc.workspace = true
+dbflux_driver_remote.workspace = true
 dbflux_driver_sqlite = { workspace = true, optional = true }
 dbflux_driver_postgres = { workspace = true, optional = true }
 dbflux_driver_mysql = { workspace = true, optional = true }

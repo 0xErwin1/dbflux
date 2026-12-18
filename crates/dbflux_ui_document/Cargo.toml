@@ -20,6 +20,7 @@ dbflux_components.workspace = true
 dbflux_diagram.workspace = true
 dbflux_core.workspace = true
 dbflux_app.workspace = true
+dbflux_driver_remote.workspace = true
 dbflux_audit.workspace = true
 dbflux_storage.workspace = true
 dbflux_export.workspace = true
@@ -68,6 +69,7 @@ dbflux_driver_mssql = { workspace = true }
 dbflux_driver_sqlite = { workspace = true }
 dbflux_driver_mongodb = { workspace = true }
 dbflux_test_support = { workspace = true }
+dbflux_ipc = { workspace = true }
 flate2.workspace = true
 rmp-serde.workspace = true
 parquet.workspace = true

@@ -13,13 +13,26 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dbflux_core::SecretStore;
+use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
+pub use dbflux_machine_link::LinkState;
 use dbflux_machine_link::{
-    EnrollmentError, LinkState, LinksError, MachineLink, MachineLinks, MachineRecord, NewMachine,
+    EnrollmentError, LinkError, LinksError, MachineLink, MachineLinks, MachineRecord, NewMachine,
     PendingEnrollment,
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+mod confirmations;
+mod health;
+mod remote;
+mod transport;
+
+pub use confirmations::{PendingConfirmation, RemoteConfirmations};
+pub use dbflux_machine_link::{PinProblem, UnreachableReason};
+pub use health::{MachineHealth, MachineHealthWatch};
+pub use remote::{RemoteProfileEntry, RemoteProfiles};
+pub use transport::MachineTransport;
 
 #[cfg(test)]
 mod tests;
@@ -27,9 +40,14 @@ mod tests;
 /// The directory under the database's directory that holds the pin files.
 const PIN_DIRECTORY: &str = "machine-pins";
 
+/// How long a link waits for the requests in flight before it is released.
+const RETIRE_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+const RETIRE_ATTEMPTS: u32 = 100;
+
 struct LiveLink {
-    /// `None` once the link was shut down on purpose.
-    link: Option<MachineLink>,
+    /// `None` once the link was shut down on purpose. Shared with the
+    /// requests in flight, so a statement never holds the registry's lock.
+    link: Option<Arc<MachineLink>>,
     state: watch::Receiver<LinkState>,
 }
 
@@ -140,11 +158,47 @@ impl MachinesHost {
         self.live().insert(
             id.to_string(),
             LiveLink {
-                link: Some(link),
+                link: Some(Arc::new(link)),
                 state,
             },
         );
         Ok(())
+    }
+
+    /// Ends a link. A statement still in flight holds the link, so it is
+    /// given a moment to finish; after that the link is released and ends
+    /// with the last request that holds it.
+    fn retire(&self, link: Arc<MachineLink>) {
+        self.runtime().block_on(async move {
+            let mut link = link;
+            for _ in 0..RETIRE_ATTEMPTS {
+                match Arc::try_unwrap(link) {
+                    Ok(owned) => return owned.shutdown().await,
+                    Err(shared) => link = shared,
+                }
+                tokio::time::sleep(RETIRE_STEP).await;
+            }
+            log::warn!("a machine link is still serving a request and ends when it finishes");
+        });
+    }
+
+    /// Sends one operator request on a machine's link. The handle resolves on
+    /// the host's runtime and can be awaited from any executor.
+    pub fn request(
+        &self,
+        machine_id: &str,
+        op: OperatorOp,
+    ) -> JoinHandle<Result<OperatorReply, LinkError>> {
+        let link = self
+            .live()
+            .get(machine_id)
+            .and_then(|live| live.link.clone());
+        self.runtime().spawn(async move {
+            match link {
+                Some(link) => link.request(op).await,
+                None => Err(LinkError::NotConnected),
+            }
+        })
     }
 
     /// Closes the machine's link, if it has one, and starts a new one, so the
@@ -155,7 +209,7 @@ impl MachinesHost {
         let _lifecycle = self.lifecycle();
         let link = self.live().get_mut(id).and_then(|live| live.link.take());
         if let Some(link) = link {
-            self.runtime().block_on(link.shutdown());
+            self.retire(link);
         }
         self.connect_locked(id)
     }
@@ -165,7 +219,17 @@ impl MachinesHost {
         let _lifecycle = self.lifecycle();
         let link = self.live().get_mut(id).and_then(|live| live.link.take());
         if let Some(link) = link {
-            self.runtime().spawn(link.shutdown());
+            let runtime = self.runtime().handle().clone();
+            runtime.spawn(async move {
+                let mut link = link;
+                for _ in 0..RETIRE_ATTEMPTS {
+                    match Arc::try_unwrap(link) {
+                        Ok(owned) => return owned.shutdown().await,
+                        Err(shared) => link = shared,
+                    }
+                    tokio::time::sleep(RETIRE_STEP).await;
+                }
+            });
         }
     }
 
@@ -227,7 +291,7 @@ impl MachinesHost {
         };
         let had_link = link.is_some();
         if let Some(link) = link {
-            self.runtime().block_on(link.shutdown());
+            self.retire(link);
         }
         let result = self.links.unlink(id);
         if result.is_err() {

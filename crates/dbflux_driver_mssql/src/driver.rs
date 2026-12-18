@@ -3304,7 +3304,7 @@ impl Connection for MssqlConnection {
     /// which is what lets a table in another database be read without a `USE`
     /// and without depending on where the session happens to be.
     fn browse_table(&self, request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
-        self.execute(&QueryRequest::new(browse_sql(request)?))
+        self.execute(&QueryRequest::new(browse_sql(request)?).with_read_only(request.read_only))
     }
 
     /// SQL Server-specific count implementation.
@@ -3314,7 +3314,8 @@ impl Connection for MssqlConnection {
     /// database when it has one, are part of the `FROM` clause — never the
     /// active database.
     fn count_table(&self, request: &TableCountRequest) -> Result<u64, DbError> {
-        let result = self.execute(&QueryRequest::new(count_sql(request)?))?;
+        let result = self
+            .execute(&QueryRequest::new(count_sql(request)?).with_read_only(request.read_only))?;
         Ok(result
             .rows
             .first()
@@ -3571,6 +3572,8 @@ impl Connection for MssqlConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
+        request.read_only.refuse_unsupported("SQL Server")?;
+
         // SQL Server requires SET SHOWPLAN_XML to be the only statement in
         // its batch. `run_showplan` issues ON, the query (which compiles but
         // does not execute, returning the plan as one nvarchar(max) row) and
@@ -8394,6 +8397,24 @@ mod query_safety_tests {
         let request = QueryRequest::new("SELECT 1")
             .with_read_only(dbflux_core::ReadOnlyEnforcement::Required);
         let outcome = connection.execute(&request);
+
+        assert!(
+            matches!(outcome, Err(DbError::NotSupported(_))),
+            "expected NotSupported, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn mssql_explain_refuses_a_required_read_only_enforcement_before_the_client_lock() {
+        let connection = lockless_connection();
+        connection
+            .poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let request = dbflux_core::ExplainRequest::new(dbflux_core::TableRef::new("orders"))
+            .with_query("SELECT 1")
+            .with_read_only(dbflux_core::ReadOnlyEnforcement::Required);
+
+        let outcome = connection.explain(&request);
 
         assert!(
             matches!(outcome, Err(DbError::NotSupported(_))),

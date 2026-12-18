@@ -1568,7 +1568,7 @@ document:
         body: This query may be dangerous.
       dont_ask_again: "Don't ask again"
       cancel: Cancel
-      run_anyway: Run Anyway
+      run_anyway: Run anyway
       typed_title: "Confirm data change"
       typed_title_schema: "Confirm schema change"
       typed_body: "This statement changes data on %{connection}."
@@ -1663,6 +1663,7 @@ document:
         connecting: "Connecting to database '%{database}', please wait…"
         redis_flush_disabled: FLUSHALL / FLUSHDB is disabled in settings
         read_only_profile: "This connection's profile is set to read-only. Only statements that read data run here."
+      result_tab_failed: failed
       result_title:
         query_failed: Query failed
         script_failed: Script failed
@@ -7136,6 +7137,27 @@ connection_diagnostics:
     request_privileges: "Ask an administrator to grant the missing privileges."
     retry_later: "Retry later or check the server load."
 machines:
+  editor:
+    runs_on: "Runs on %{machine}."
+    runs_on_detail: "Queries, schema and results travel over SSH from %{machine}. Nothing runs on this computer."
+    on_machine: "on %{machine}"
+    state:
+      unreachable: "unreachable"
+      keyring_locked: "locked"
+  result:
+    footer:
+      stopped_at_rows: "Stopped at %{rows} rows on %{machine} — refine the query to see the rest"
+      stopped_at_bytes: "Stopped at %{size} on %{machine} — refine the query to see the rest"
+      first_page_only: "Only the first %{rows} rows are available — %{machine} could not keep more pages (%{reason}). Rerun the query, or add LIMIT / OFFSET, to see more."
+      loading_rows: "Loading rows %{from}–%{to} from %{machine}…"
+  profiles:
+    listing_failed: "Could not list the profiles on %{machine}"
+    list_failed_detail: "list_profiles failed: %{cause}"
+    unexpected_reply: "The machine answered with something that is not a list of profiles"
+  confirm:
+    confirmed_on: "Confirmed on %{machine}. The machine checks the phrase and runs it once."
+    expired_title: "Confirmation expired"
+    expired_body: "%{machine} did not receive the phrase in time and did not run the statement. Run it again to be asked once more."
   group:
     local: "This computer"
   section:

@@ -940,6 +940,7 @@ pub struct FieldInfo {
     pub common_type: String,
 
     /// Percentage of documents containing this field (0.0-1.0).
+    #[serde(default, with = "crate::core::json_float::f32_option")]
     pub occurrence_rate: Option<f32>,
 
     /// Nested fields if this is an embedded document.

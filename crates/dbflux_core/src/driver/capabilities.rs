@@ -950,7 +950,46 @@ impl Serialize for DriverCapabilities {
     where
         S: serde::Serializer,
     {
-        self.bits().serialize(serializer)
+        let bits = self.bits();
+
+        // JSON has no 128-bit integer a buffering reader can recover, so a
+        // value past `u64` travels as a decimal string; every smaller value
+        // stays the plain number older peers already read.
+        if serializer.is_human_readable()
+            && let Err(_) = u64::try_from(bits)
+        {
+            return serializer.collect_str(&bits);
+        }
+
+        bits.serialize(serializer)
+    }
+}
+
+struct CapabilityBitsVisitor;
+
+impl serde::de::Visitor<'_> for CapabilityBitsVisitor {
+    type Value = u128;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a non-negative integer of capability bits")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u128, E> {
+        Ok(u128::from(value))
+    }
+
+    fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<u128, E> {
+        Ok(value)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u128, E> {
+        value
+            .parse()
+            .map_err(|_| E::custom("capability bits are not a decimal integer"))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<u128, E> {
+        u128::try_from(value).map_err(|_| E::custom("capability bits cannot be negative"))
     }
 }
 
@@ -959,7 +998,16 @@ impl<'de> Deserialize<'de> for DriverCapabilities {
     where
         D: serde::Deserializer<'de>,
     {
-        let bits = u128::deserialize(deserializer)?;
+        // A self-describing format may buffer this value first (a flattened
+        // enum does), and the buffer cannot hand out a `u128`: it holds the
+        // number as the narrowest integer it fits. Read it through the
+        // format's own integer so it works behind a buffer. Postcard has no
+        // `deserialize_any` and reads the `u128` directly.
+        let bits = if deserializer.is_human_readable() {
+            deserializer.deserialize_any(CapabilityBitsVisitor)?
+        } else {
+            u128::deserialize(deserializer)?
+        };
         Ok(Self::from_bits(bits).unwrap_or_else(Self::empty))
     }
 }

@@ -83,7 +83,7 @@ pub use connection::{
     execute_streaming_process, host_matches_no_proxy, output_channel, ssl_mode_from_id,
     ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert, ssl_mode_requires_root_cert,
 };
-pub use connection::{ConnectionRuntime, GeneratedPassword};
+pub use connection::{ConnectionOrigin, ConnectionRuntime, GeneratedPassword};
 
 pub use connection::{
     CheckOutcome, CheckResult, CheckSummary, DiagnosticGroup, DiagnosticProbe, DiagnosticReport,

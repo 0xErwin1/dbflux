@@ -67,6 +67,15 @@ mod types;
 
 pub use instance_inspector::InspectorPanel;
 
+/// The title and the explanation the dangerous-statement dialog shows for a
+/// kind of statement, for a dialog that asks about one outside an editor.
+pub fn dangerous_query_dialog_text(kind: dbflux_core::DangerousQueryKind) -> (String, String) {
+    (
+        labels::dangerous_query_title(kind),
+        labels::dangerous_query_body(kind),
+    )
+}
+
 pub use audit::AuditDocument;
 pub use buckets_table::BucketsTableDocument;
 pub use chart_document::ChartDocument;

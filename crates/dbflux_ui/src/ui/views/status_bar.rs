@@ -7,6 +7,7 @@ use dbflux_components::primitives::{
 };
 use dbflux_components::tokens::ShellMetrics;
 use dbflux_core::{TaskKind, TaskManager, TaskSnapshot, TaskStatus};
+use dbflux_ui_base::connection_context::{is_production, machine_segment, production_ring};
 use dbflux_ui_document::StatusSegment;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -24,6 +25,9 @@ pub struct StatusBar {
     tab_manager: Entity<TabManager>,
     /// 100 ms notify loop that keeps the elapsed time of running tasks live.
     _timer: Option<Task<()>>,
+    /// Redraws the connection chip when the link of the machine the active
+    /// connection runs on changes state.
+    machine_watch: Option<(String, Task<()>)>,
 }
 
 impl EventEmitter<ToggleTasksPanel> for StatusBar {}
@@ -56,7 +60,8 @@ impl StatusBar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.subscribe(&app_state, |_this, _, _: &AppStateChanged, cx| {
+        cx.subscribe(&app_state, |this, _, _: &AppStateChanged, cx| {
+            this.sync_machine_watch(cx);
             cx.notify();
         })
         .detach();
@@ -74,11 +79,46 @@ impl StatusBar {
             Self::timer_loop(this, cx).await;
         });
 
-        Self {
+        let mut status_bar = Self {
             app_state,
             tab_manager,
             _timer: Some(timer),
+            machine_watch: None,
+        };
+        status_bar.sync_machine_watch(cx);
+        status_bar
+    }
+
+    /// Follows the link of the machine the active connection runs on, so a
+    /// failing link is visible on the chip without any other event.
+    fn sync_machine_watch(&mut self, cx: &mut Context<Self>) {
+        let machine_id = self
+            .app_state
+            .read(cx)
+            .active_connection()
+            .and_then(|connection| connection.profile.runtime.origin.as_ref())
+            .map(|origin| origin.machine_id.clone());
+
+        if self.machine_watch.as_ref().map(|(id, _)| id) == machine_id.as_ref() {
+            return;
         }
+        self.machine_watch = None;
+
+        let Some(machine_id) = machine_id else {
+            return;
+        };
+        let Some(mut watch) = self.app_state.read(cx).watch_machine_health(&machine_id) else {
+            return;
+        };
+
+        let task = cx.spawn(async move |this, cx| {
+            while watch.changed().await {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
+        self.machine_watch = Some((machine_id, task));
     }
 
     async fn timer_loop(this: WeakEntity<Self>, cx: &mut AsyncApp) {
@@ -286,6 +326,13 @@ impl StatusBar {
             .and_then(|reference| app_state.environment_catalog().definition(reference));
         let accent = Self::connection_accent(environment, theme);
 
+        let origin = connection.profile.runtime.origin.clone();
+        let production = environment.is_some_and(is_production);
+        let health = origin
+            .as_ref()
+            .map(|origin| app_state.machine_health(&origin.machine_id))
+            .unwrap_or_default();
+
         StatusChip::new("status-bar-connection")
             .tone(accent)
             .wash(true)
@@ -298,6 +345,12 @@ impl StatusBar {
             .child(connection.profile.name.clone())
             .when_some(environment, |chip, definition| {
                 chip.child(EnvTag::for_definition(definition))
+            })
+            .when_some(origin, |chip, origin| {
+                chip.child(machine_segment(&origin.machine_name, health))
+            })
+            .when(production, |chip| {
+                chip.child(production_ring("status-bar-production-ring", cx))
             })
             .into_any_element()
     }
@@ -793,6 +846,124 @@ mod tests {
         });
 
         (app_state, window)
+    }
+
+    fn connect_fake(
+        app_state: &gpui::Entity<AppStateEntity>,
+        window: &mut gpui::VisualTestContext,
+        on_machine: bool,
+        production: bool,
+    ) {
+        let driver = dbflux_test_support::fake_driver::FakeDriver::new(dbflux_core::DbKind::SQLite);
+        let mut profile = dbflux_core::ConnectionProfile::new(
+            "shop-eu",
+            dbflux_core::DbConfig::SQLite {
+                path: ":memory:".into(),
+                connection_id: None,
+            },
+        );
+        if production {
+            profile.environment = Some(dbflux_core::ConnectionEnvironment::Production);
+        }
+        if on_machine {
+            profile.runtime.origin = Some(dbflux_core::ConnectionOrigin {
+                machine_id: "m1".to_string(),
+                machine_name: "vps-agents".to_string(),
+                profile_id: "p1".to_string(),
+            });
+        }
+        let connection = driver.connect_arc(&profile).expect("fake connection");
+        app_state.update(window, |state, cx| {
+            state.apply_connect_profile(
+                profile,
+                connection,
+                None,
+                None,
+                false,
+                dbflux_core::WritePrivilege::Unknown,
+            );
+            cx.emit(AppStateChanged);
+        });
+        window.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_connection_on_a_machine_shows_the_machine_inside_its_chip(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("dropdown-label-segment").is_none());
+
+        connect_fake(&app_state, window, true, false);
+
+        let chip = window
+            .debug_bounds("status-bar-connection")
+            .expect("the connection chip is drawn");
+        let machine = window
+            .debug_bounds("dropdown-label-segment")
+            .expect("the machine is a segment of the chip");
+
+        assert!(chip.contains(&machine.origin) && chip.contains(&machine.bottom_right()));
+        assert!(
+            window.debug_bounds("status-bar-machine").is_none(),
+            "the separate accent-filled machine chip is gone"
+        );
+    }
+
+    #[gpui::test]
+    fn a_local_connection_shows_no_machine(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+
+        connect_fake(&app_state, window, false, false);
+
+        assert!(window.debug_bounds("status-bar-connection").is_some());
+        assert!(window.debug_bounds("dropdown-label-segment").is_none());
+    }
+
+    #[gpui::test]
+    fn a_production_connection_is_ringed_and_a_development_one_is_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app_state, window) = status_bar_window(cx);
+        connect_fake(&app_state, window, false, false);
+        assert!(window.debug_bounds("status-bar-production-ring").is_none());
+
+        let (app_state, window) = status_bar_window(cx);
+        connect_fake(&app_state, window, true, true);
+        assert!(window.debug_bounds("status-bar-production-ring").is_some());
+    }
+
+    #[gpui::test]
+    fn a_machine_that_recovers_redraws_the_chip_without_its_state_word(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app_state, window) = status_bar_window(cx);
+        app_state.update(window, |state, _| {
+            state.pin_machine_link_state("m1", dbflux_app::machine_links::LinkState::Stopped);
+        });
+        connect_fake(&app_state, window, true, false);
+        let calm = window
+            .debug_bounds("dropdown-label-segment")
+            .expect("segment")
+            .size
+            .width;
+
+        app_state.update(window, |state, _| {
+            state.pin_machine_link_state(
+                "m1",
+                dbflux_app::machine_links::LinkState::Connecting { attempt: 1 },
+            );
+        });
+        window.run_until_parked();
+
+        let back = window
+            .debug_bounds("dropdown-label-segment")
+            .expect("segment")
+            .size
+            .width;
+        assert!(
+            back < calm,
+            "the state word leaves the chip when the machine recovers"
+        );
     }
 
     #[gpui::test]

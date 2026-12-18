@@ -32,21 +32,25 @@
 //! `refusals` bound and stop all of it.
 
 mod audit;
+mod confirmation;
 mod connect;
 mod copy;
 mod dispatch;
 mod governance;
 mod limits;
 mod listing;
+mod paging;
 mod policy;
 mod profile_copy;
 mod refusals;
+mod schema;
 mod server;
 mod sessions;
 mod shutdown;
 mod statement;
 mod tasks;
 mod transport;
+mod tunnel;
 mod unlock;
 
 #[cfg(test)]
@@ -68,8 +72,10 @@ pub use limits::{
 pub use server::OperatorServer;
 pub use unlock::UNLOCK_FREE_ATTEMPTS;
 
-/// How many rows one statement may return; a larger request is clamped.
-const MAX_RETURNED_ROWS: u32 = 500;
+/// How many rows one statement returns to a client that did not declare
+/// result paging; a larger request is clamped. A paging client's `limit` is
+/// its page size, clamped to the same number.
+const MAX_RETURNED_ROWS: u32 = dbflux_ipc::daemon_socket::MAX_PAGE_ROWS;
 
 /// How many statements one connection may have in flight before the next is
 /// refused with a busy reply: a slow database must not turn one connection
@@ -93,10 +99,35 @@ struct ConnectionIdentity {
     connection_id: u64,
 }
 
+/// What one connection's client declared in its hello, for the features that
+/// change the shape of a reply. A feature is on for a connection only when the
+/// client declared it: a client that predates it gets the replies it always
+/// got.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClientFeatures {
+    result_paging: bool,
+    typed_confirmation: bool,
+    driver_tunnel: bool,
+}
+
+impl ClientFeatures {
+    fn declared(capabilities: &[dbflux_ipc::daemon_socket::OperatorCapability]) -> Self {
+        use dbflux_ipc::daemon_socket::OperatorCapability;
+        Self {
+            result_paging: capabilities.contains(&OperatorCapability::ResultPaging),
+            typed_confirmation: capabilities.contains(&OperatorCapability::TypedConfirmation),
+            driver_tunnel: capabilities.contains(&OperatorCapability::DriverTunnel),
+        }
+    }
+}
+
 /// One refusal the channel answers with: a code and a message.
 struct ChannelError {
     code: &'static str,
     message: String,
+    /// The challenge that lets the operator answer this refusal, when it can
+    /// be answered.
+    confirmation: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
 }
 
 impl ChannelError {
@@ -104,6 +135,25 @@ impl ChannelError {
         Self {
             code,
             message: message.into(),
+            confirmation: None,
+        }
+    }
+
+    fn with_challenge(
+        mut self,
+        challenge: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
+    ) -> Self {
+        self.confirmation = challenge;
+        self
+    }
+
+    /// The reply that carries this refusal for request `id`.
+    fn into_response(self, id: u64) -> OperatorResponse {
+        match self.confirmation {
+            Some(challenge) => {
+                OperatorResponse::error_with_confirmation(id, self.code, self.message, challenge)
+            }
+            None => OperatorResponse::error(id, self.code, self.message),
         }
     }
 }
@@ -122,10 +172,15 @@ async fn send(writer: &SharedWriter, response: OperatorResponse) -> bool {
     }
 }
 
-fn session_nonce() -> Option<String> {
+/// 128 random bits as hex: a session nonce, a result cursor.
+fn random_token() -> Option<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn session_nonce() -> Option<String> {
+    random_token()
 }
 
 fn fresh_connection_id() -> u64 {

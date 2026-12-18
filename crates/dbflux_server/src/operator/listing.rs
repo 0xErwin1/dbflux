@@ -19,6 +19,11 @@ impl OperatorServer {
                 environment: profile.environment.as_ref().map(|e| e.as_str().to_string()),
                 read_only: profile.read_only_flag,
                 secret_source: secret_source_of(profile),
+                driver_metadata: self
+                    .state
+                    .driver_registry
+                    .get(&profile.driver_id())
+                    .map(|driver| driver.metadata().clone()),
             })
             .collect()
     }

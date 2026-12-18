@@ -647,6 +647,9 @@ pub struct CodeDocument {
     /// The Insert snippet picker, while it is open.
     snippet_picker: Option<snippet_insert::OpenSnippetPicker>,
     context_bar_slot: ContextBarSlot,
+    /// Redraws the connection chip when the link of the machine the
+    /// connection runs on changes state.
+    machine_watch: Option<context_bar::MachineWatch>,
     results_maximized: bool,
 
     // Task runner (query execution)
@@ -1329,6 +1332,7 @@ impl CodeDocument {
             snippet_picker: None,
             dangerous_query_focus: ModalFocus::new(cx),
             context_bar_slot: ContextBarSlot::Connection,
+            machine_watch: None,
             results_maximized: false,
             runner,
             refresh: RefreshState {
@@ -4004,7 +4008,7 @@ mod tests {
 
     /// A tab restored with a profile that is not connected reads "No
     /// connection": it must not keep that profile's environment badge or
-    /// production banner, and its selector shows the neutral database icon.
+    /// production ring, and its selector shows the neutral database icon.
     #[gpui::test]
     fn a_disconnected_profile_leaves_the_context_bar_neutral(cx: &mut TestAppContext) {
         init_test_runtime(cx);
@@ -4041,17 +4045,20 @@ mod tests {
 
         let doc = doc_holder.borrow().clone().expect("doc should be created");
 
-        let (environment, banner, icon) = window.update(|_, cx| {
+        let (environment, icon) = window.update(|_, cx| {
             let doc = doc.read(cx);
             (
                 doc.connection_environment(cx),
-                doc.render_production_banner(cx).is_some(),
                 doc.connection_driver_icon(cx),
             )
         });
 
         assert_eq!(environment, None);
-        assert!(!banner);
+        assert!(
+            window
+                .debug_bounds("exec-connection-production-ring")
+                .is_none()
+        );
         assert_eq!(icon.0, dbflux_components::icons::AppIcon::Database);
     }
 

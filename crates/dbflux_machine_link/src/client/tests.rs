@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use dbflux_ipc::daemon_socket::{ALL_CAPABILITIES, OperatorOp, OperatorReply};
+use dbflux_ipc::daemon_socket::{ALL_CAPABILITIES, OperatorCapability, OperatorOp, OperatorReply};
 
 use super::*;
 use crate::fake_server::{Script, spawn};
@@ -177,6 +177,46 @@ async fn a_frame_that_is_not_json_closes_the_connection() {
     let reason = client.closed().await;
 
     assert_eq!(reason, "the server sent a frame that is not a valid reply");
+}
+
+#[tokio::test]
+async fn a_profile_listing_a_real_server_wrote_is_read_by_the_client() {
+    let (result, _log) = connect(Script::CapturedProfiles).await;
+    let (client, _) = connected(result);
+
+    let reply = client.request(OperatorOp::ListProfiles).await;
+
+    let Ok(OperatorReply::Profiles { profiles }) = reply else {
+        panic!("the captured listing was not read: {reply:?}");
+    };
+    assert_eq!(profiles.len(), 2);
+    assert!(
+        profiles
+            .iter()
+            .all(|profile| profile.driver_metadata.is_some())
+    );
+}
+
+#[tokio::test]
+async fn a_result_holding_nan_and_infinity_does_not_close_the_link() {
+    let (result, _log) = connect(Script::NonFiniteRows).await;
+    let (client, _) = connected(result);
+
+    let reply = client.request(execute(None)).await;
+
+    let Ok(OperatorReply::StatementExecuted { results, .. }) = reply else {
+        panic!("the result was not read: {reply:?}");
+    };
+    let row = &results.primary.result.rows[0];
+    assert!(matches!(row[0], dbflux_core::Value::Float(f) if f.is_nan()));
+    assert!(matches!(row[1], dbflux_core::Value::Float(f) if f == f64::INFINITY));
+    assert!(matches!(row[2], dbflux_core::Value::Float(f) if f == f64::NEG_INFINITY));
+
+    let next = client.request(OperatorOp::ListProfiles).await;
+    assert!(
+        matches!(next, Ok(OperatorReply::Profiles { .. })),
+        "the link stayed open: {next:?}"
+    );
 }
 
 #[tokio::test]
@@ -434,4 +474,241 @@ async fn a_request_dropped_mid_write_closes_the_connection_instead_of_corrupting
     );
     let next = client.request(OperatorOp::ListProfiles).await;
     assert!(matches!(next, Err(ClientError::Closed(_))), "{next:?}");
+}
+
+fn list_databases() -> OperatorOp {
+    OperatorOp::ListDatabases {
+        session_id: "session".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_granular_schema_call_is_sent_when_the_server_advertised_it() {
+    let (result, log) = connect(Script::Normal).await;
+    let (client, _) = connected(result);
+
+    assert!(client.supports(OperatorCapability::SchemaGranular));
+    let reply = client.request(list_databases()).await.expect("reply");
+
+    assert!(
+        matches!(reply, OperatorReply::Databases { .. }),
+        "{reply:?}"
+    );
+    assert!(
+        log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ListDatabases { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_granular_schema_call_is_refused_locally_when_the_server_did_not_advertise_it() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, hello) = connected(result);
+    assert_eq!(hello.capabilities, vec![OperatorCapability::Sessions]);
+
+    let error = client
+        .request(list_databases())
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::SchemaGranular
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ListDatabases { .. })),
+        "nothing was written for the refused operation"
+    );
+    let reply = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("an old operation still works");
+    assert!(matches!(reply, OperatorReply::Profiles { .. }));
+    assert_eq!(
+        log.violations(),
+        Vec::new(),
+        "the refused request used no sequence number"
+    );
+}
+
+#[tokio::test]
+async fn fetching_a_page_is_refused_locally_when_the_server_did_not_advertise_paging() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    let error = client
+        .request(OperatorOp::FetchPage {
+            session_id: "session".to_string(),
+            cursor: "cursor".to_string(),
+        })
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::ResultPaging
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::FetchPage { .. })),
+        "nothing was written for the refused operation"
+    );
+}
+
+#[tokio::test]
+async fn the_hello_declares_every_capability_the_client_understands() {
+    let (result, log) = connect(Script::Normal).await;
+    let _ = connected(result);
+
+    let requests = log.requests();
+    match &requests.first().expect("the hello").op {
+        OperatorOp::Hello { capabilities, .. } => {
+            assert!(capabilities.contains(&OperatorCapability::ResultPaging));
+            assert!(capabilities.contains(&OperatorCapability::SchemaGranular));
+        }
+        other => panic!("not a hello: {other:?}"),
+    }
+}
+
+fn execute(confirmation: Option<dbflux_ipc::daemon_socket::StatementConfirmation>) -> OperatorOp {
+    OperatorOp::ExecuteStatement {
+        session_id: "session".to_string(),
+        request: Box::new(dbflux_ipc::driver_protocol::QueryRequestDto {
+            sql: "DELETE FROM t".to_string(),
+            params: Vec::new(),
+            limit: None,
+            offset: None,
+            statement_timeout_ms: None,
+            database: None,
+            execution_context: None,
+        }),
+        confirmation,
+    }
+}
+
+#[tokio::test]
+async fn a_confirmation_is_refused_locally_when_the_server_did_not_advertise_typed_confirmation() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    let error = client
+        .request(execute(Some(
+            dbflux_ipc::daemon_socket::StatementConfirmation {
+                token: "t".to_string(),
+                phrase: "prod".to_string(),
+            },
+        )))
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::TypedConfirmation
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ExecuteStatement { .. })),
+        "a confirmation never reaches a daemon that does not know it"
+    );
+}
+
+#[tokio::test]
+async fn a_statement_without_a_confirmation_is_sent_to_a_server_without_the_capability() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    // The fake answers an unknown operation with an error reply; what matters
+    // is that the request went out: statements work against every daemon.
+    let reply = client.request(execute(None)).await.expect("a reply");
+
+    assert!(matches!(reply, OperatorReply::Error { .. }), "{reply:?}");
+    assert!(
+        log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ExecuteStatement { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_driver_request_is_sent_through_the_tunnel_when_the_server_advertised_it() {
+    use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
+
+    let (result, log) = connect(Script::Normal).await;
+    let (client, _) = connected(result);
+
+    assert!(client.supports(OperatorCapability::DriverTunnel));
+    let reply = client
+        .driver_request("session", DriverRequestBody::Ping, None)
+        .await
+        .expect("a reply");
+
+    match reply {
+        OperatorReply::DriverResponse { body, .. } => {
+            assert!(matches!(*body, DriverResponseBody::Pong), "{body:?}");
+        }
+        other => panic!("not a driver response: {other:?}"),
+    }
+    assert!(log.requests().iter().any(|request| matches!(
+        &request.op,
+        OperatorOp::DriverRequest { session_id, .. } if session_id == "session"
+    )));
+}
+
+#[tokio::test]
+async fn a_driver_request_is_refused_locally_when_the_server_did_not_advertise_the_tunnel() {
+    use dbflux_ipc::driver_protocol::DriverRequestBody;
+
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    let error = client
+        .driver_request("session", DriverRequestBody::Ping, None)
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::DriverTunnel
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::DriverRequest { .. })),
+        "nothing was written for the refused request"
+    );
+    client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("an old operation still works");
+    assert_eq!(
+        log.violations(),
+        Vec::new(),
+        "the refused request used no sequence number"
+    );
+}
+
+#[tokio::test]
+async fn the_hello_declares_the_driver_tunnel() {
+    let (result, log) = connect(Script::Normal).await;
+    let _ = connected(result);
+
+    match &log.requests().first().expect("the hello").op {
+        OperatorOp::Hello { capabilities, .. } => {
+            assert!(capabilities.contains(&OperatorCapability::DriverTunnel));
+        }
+        other => panic!("not a hello: {other:?}"),
+    }
 }

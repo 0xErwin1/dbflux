@@ -720,6 +720,18 @@ impl Sidebar {
 
                 let mut items = Vec::new();
 
+                // A machine's profile is kept on that machine: it is opened,
+                // refreshed and closed here, and edited, moved or deleted
+                // there.
+                let is_remote = matches!(
+                    parse_node_id(item_id),
+                    Some(SchemaNodeId::Profile { profile_id })
+                        if self.app_state.read(cx).is_remote_profile(profile_id)
+                );
+                if is_remote {
+                    return Self::remote_profile_menu(is_connected, connect_failed);
+                }
+
                 if is_connected {
                     Self::append_menu_section(
                         &mut items,

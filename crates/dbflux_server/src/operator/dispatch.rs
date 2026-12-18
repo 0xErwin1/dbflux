@@ -20,8 +20,8 @@ use super::limits::{
 use super::tasks::StatementTasks;
 use super::transport::FrameReader;
 use super::{
-    ChannelError, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter,
-    lock_or_recover, send,
+    ChannelError, ClientFeatures, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer,
+    SharedWriter, lock_or_recover, send,
 };
 
 /// What one connection's statements need from it: where replies go, which
@@ -32,6 +32,7 @@ struct ConnectionRefs<'a> {
     statements: &'a StatementTasks,
     dispatch_ended: &'a Arc<AtomicBool>,
     identity: ConnectionIdentity,
+    features: ClientFeatures,
 }
 
 /// The refusal of a request whose uid has no token left for it.
@@ -69,6 +70,7 @@ impl OperatorServer {
         dispatch_ended: &Arc<AtomicBool>,
         identity: ConnectionIdentity,
     ) {
+        let mut features = ClientFeatures::default();
         loop {
             let request = match next_request(
                 reader,
@@ -98,8 +100,9 @@ impl OperatorServer {
                 OperatorOp::Hello {
                     protocol_version,
                     client_name,
-                    ..
+                    capabilities,
                 } => {
+                    features = ClientFeatures::declared(&capabilities);
                     answer_hello(
                         writer,
                         &handshake,
@@ -113,16 +116,33 @@ impl OperatorServer {
                 OperatorOp::ExecuteStatement {
                     session_id,
                     request,
+                    confirmation,
                 } => {
                     let connection = ConnectionRefs {
                         writer,
                         statements,
                         dispatch_ended,
                         identity,
+                        features,
                     };
-                    self.spawn_statement(&connection, id, session_id, *request)
+                    self.spawn_statement(&connection, id, session_id, *request, confirmation)
                         .await;
                     true
+                }
+                OperatorOp::DriverRequest {
+                    session_id,
+                    body,
+                    confirmation,
+                } => {
+                    let connection = ConnectionRefs {
+                        writer,
+                        statements,
+                        dispatch_ended,
+                        identity,
+                        features,
+                    };
+                    self.serve_driver_request(&connection, id, session_id, *body, confirmation)
+                        .await
                 }
                 op => {
                     let response = self.handle(identity, id, op).await;
@@ -145,26 +165,89 @@ impl OperatorServer {
         }
     }
 
+    /// Answers a tunnelled request: refused for a client that did not declare
+    /// the tunnel, answered at once when it only controls the session's own
+    /// work, and admitted as a task of its own otherwise, so a cancel that
+    /// arrives while it runs is read and acted on instead of queued behind it.
+    async fn serve_driver_request(
+        &self,
+        connection: &ConnectionRefs<'_>,
+        id: u64,
+        session_id: String,
+        body: dbflux_ipc::driver_protocol::DriverRequestBody,
+        confirmation: Option<dbflux_ipc::daemon_socket::StatementConfirmation>,
+    ) -> bool {
+        if !connection.features.driver_tunnel {
+            return send(
+                connection.writer,
+                OperatorResponse::error(
+                    id,
+                    error_code::NOT_SUPPORTED,
+                    "this connection did not declare the driver_tunnel capability in its hello, \
+                     so the daemon does not serve driver requests on it",
+                ),
+            )
+            .await;
+        }
+        if super::tunnel::is_control(&body) {
+            let response = match self
+                .driver_control(connection.identity.connection_id, &session_id, body)
+                .await
+            {
+                Ok(reply) => OperatorResponse { id, reply },
+                Err(failure) => failure.into_response(id),
+            };
+            return send(connection.writer, response).await;
+        }
+        let identity = connection.identity;
+        let features = connection.features;
+        self.spawn_admitted(connection, id, move |server| async move {
+            server
+                .execute_driver_request(identity, id, &session_id, body, features, confirmation)
+                .await
+        })
+        .await;
+        true
+    }
+
     /// Admits one statement and runs it as its own task, so a cancel that
     /// arrives while it runs is read and acted on instead of queued behind
     /// it.
-    ///
-    /// The admission limit is checked before the task is spawned, so a
-    /// connection cannot pile up statements against a slow database (C11);
-    /// the refusal is a reply like any other and the reader keeps going, so a
-    /// cancel behind the pile is still read.
     async fn spawn_statement(
         &self,
         connection: &ConnectionRefs<'_>,
         id: u64,
         session_id: String,
         request: dbflux_ipc::driver_protocol::QueryRequestDto,
+        confirmation: Option<dbflux_ipc::daemon_socket::StatementConfirmation>,
     ) {
+        let identity = connection.identity;
+        let features = connection.features;
+        self.spawn_admitted(connection, id, move |server| async move {
+            server
+                .execute_statement(identity, id, &session_id, request, features, confirmation)
+                .await
+        })
+        .await;
+    }
+
+    /// Admits one piece of work that answers request `id` and runs it as a
+    /// task of its own.
+    ///
+    /// The admission limit is checked before the task is spawned, so a
+    /// connection cannot pile up work against a slow database (C11); the
+    /// refusal is a reply like any other and the reader keeps going, so a
+    /// cancel behind the pile is still read.
+    async fn spawn_admitted<F, Fut>(&self, connection: &ConnectionRefs<'_>, id: u64, work: F)
+    where
+        F: FnOnce(Arc<OperatorServer>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = OperatorResponse> + Send + 'static,
+    {
         let ConnectionRefs {
             writer,
             statements,
             dispatch_ended,
-            identity,
+            ..
         } = *connection;
         let Some(admission) = statements.try_admit() else {
             send(
@@ -186,13 +269,10 @@ impl OperatorServer {
         let dispatch_ended = Arc::clone(dispatch_ended);
         let task = tokio::spawn(async move {
             let _admission = admission;
-            // Only the driver call and its audit row outlive this wrapper
-            // (see `execute_statement`); everything before the hand-off stops
-            // with the connection. The connection's end sends the driver's
-            // own cancel first.
-            let response = server
-                .execute_statement(identity, id, &session_id, request)
-                .await;
+            // Only the driver call and its audit row outlive this wrapper;
+            // everything before the hand-off stops with the connection. The
+            // connection's end sends the driver's own cancel first.
+            let response = work(server).await;
             if !send(&writer, response).await {
                 // The reply could not be written; a later request must not
                 // run on a connection whose replies are already unreliable.
@@ -209,22 +289,26 @@ impl OperatorServer {
         op: OperatorOp,
     ) -> OperatorResponse {
         let result = match op {
-            OperatorOp::Hello { .. } | OperatorOp::ExecuteStatement { .. } => {
-                Err(ChannelError::new(
-                    error_code::INTERNAL,
-                    "this operation is not dispatched here",
-                ))
-            }
+            OperatorOp::Hello { .. }
+            | OperatorOp::ExecuteStatement { .. }
+            | OperatorOp::DriverRequest { .. } => Err(ChannelError::new(
+                error_code::INTERNAL,
+                "this operation is not dispatched here",
+            )),
             OperatorOp::ListProfiles
             | OperatorOp::OpenSession { .. }
             | OperatorOp::BrowseSchema { .. }
+            | OperatorOp::ListDatabases { .. }
+            | OperatorOp::SchemaForDatabase { .. }
+            | OperatorOp::TableDetails { .. }
+            | OperatorOp::FetchPage { .. }
             | OperatorOp::CancelStatement { .. }
             | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
             op => self.handle_governance_op(identity.uid, op).await,
         };
         match result {
             Ok(reply) => OperatorResponse { id, reply },
-            Err(failure) => OperatorResponse::error(id, failure.code, failure.message),
+            Err(failure) => failure.into_response(id),
         }
     }
 
@@ -245,6 +329,34 @@ impl OperatorServer {
             OperatorOp::BrowseSchema { session_id } => {
                 let schema = self.browse_schema(connection_id, &session_id).await?;
                 Ok(OperatorReply::Schema { schema })
+            }
+            OperatorOp::ListDatabases { session_id } => {
+                let databases = self.list_databases(connection_id, &session_id).await?;
+                Ok(OperatorReply::Databases { databases })
+            }
+            OperatorOp::SchemaForDatabase {
+                session_id,
+                database,
+            } => {
+                let schema = self
+                    .schema_for_database(connection_id, &session_id, database)
+                    .await?;
+                Ok(OperatorReply::DatabaseSchema { schema })
+            }
+            OperatorOp::TableDetails {
+                session_id,
+                database,
+                schema,
+                table,
+            } => {
+                let table = self
+                    .table_details(connection_id, &session_id, database, schema, table)
+                    .await?;
+                Ok(OperatorReply::TableDetails { table })
+            }
+            OperatorOp::FetchPage { session_id, cursor } => {
+                let (rows, page) = self.fetch_page(connection_id, &session_id, &cursor)?;
+                Ok(OperatorReply::PageFetched { rows, page })
             }
             OperatorOp::CancelStatement { session_id } => {
                 let outcome = self.cancel_statement(connection_id, &session_id).await?;

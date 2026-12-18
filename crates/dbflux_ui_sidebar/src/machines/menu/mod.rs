@@ -39,6 +39,45 @@ impl Sidebar {
             .collect()
     }
 
+    /// The menu of a profile that lives on a machine: only what the desktop
+    /// does with it. The profile itself is kept on the machine.
+    pub(crate) fn remote_profile_menu(
+        is_connected: bool,
+        connect_failed: bool,
+    ) -> Vec<ContextMenuItem> {
+        let mut items = Vec::new();
+        if is_connected {
+            Self::append_menu_section(
+                &mut items,
+                [
+                    ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.disconnect"),
+                        ContextMenuAction::Disconnect,
+                    ),
+                    ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.refresh"),
+                        ContextMenuAction::Refresh,
+                    ),
+                ],
+            );
+        } else {
+            let label = if connect_failed {
+                dbflux_i18n::t!("sidebar.menu.retry_connect")
+            } else {
+                dbflux_i18n::t!("sidebar.menu.connect")
+            };
+            let mut section = vec![ContextMenuItem::item(label, ContextMenuAction::Connect)];
+            if connect_failed {
+                section.push(ContextMenuItem::item(
+                    dbflux_i18n::t!("sidebar.menu.dismiss_error"),
+                    ContextMenuAction::DismissConnectError,
+                ));
+            }
+            Self::append_menu_section(&mut items, section);
+        }
+        items
+    }
+
     pub(crate) fn run_machine_action(
         &mut self,
         machine_id: &str,

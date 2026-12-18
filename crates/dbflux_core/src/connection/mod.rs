@@ -17,7 +17,7 @@ pub use metric_catalog::{
 };
 mod generated_password;
 pub(crate) mod profile;
-pub use generated_password::{ConnectionRuntime, GeneratedPassword};
+pub use generated_password::{ConnectionOrigin, ConnectionRuntime, GeneratedPassword};
 pub mod profile_manager;
 pub(crate) mod proxy;
 pub mod proxy_manager;

@@ -163,6 +163,7 @@ crates/
     src/launcher/           # Focus or open scripts in the running instance, spawn the GUI
   dbflux_server/            # Binario `dbflux-server` sin GPUI: los comandos sin ventana, sin las crates de UI
   dbflux_agent/             # `dbflux-agent`: el comando forzado que ejecuta la clave SSH de un agente; reenvía stdio al socket de agentes del daemon solo con tokio
+  dbflux_driver_remote/     # Una Connection que se ejecuta en una máquina enlazada por el protocolo de operador: esquema perezoso, resultados paginados y confirmación escrita (el transporte es un trait que implementa `dbflux_app::machine_links`)
   dbflux_machine_link/      # Lado escritorio de una máquina enlazada, sin GPUI: registros de máquinas, el puente `ssh` endurecido, el almacén de claves fijadas con su copia en el llavero, el alta por huella y una conexión de operador supervisada
   dbflux_components/        # Domain-free leaf: theme, tokens, icons, primitives, composites,
     src/                    # controls, typography, data_table, document_tree, tree_nav,
