@@ -366,6 +366,71 @@ where
     })
 }
 
+/// Connection parameters for a Trino test container.
+pub struct TrinoConfig {
+    pub endpoint: String,
+    pub user: String,
+}
+
+/// Spin up a single-node Trino coordinator and wait until it finished
+/// starting. The image ships the `tpch` catalog for reads and the `memory`
+/// catalog for writes, and accepts unauthenticated requests over HTTP.
+pub fn with_trino<T, E, F>(run: F) -> Result<T, E>
+where
+    E: From<dbflux_core::DbError>,
+    F: FnOnce(TrinoConfig) -> Result<T, E>,
+{
+    let image = hub_image("trinodb/trino", "484")
+        .with_exposed_port(ContainerPort::Tcp(8080))
+        .with_wait_for(WaitFor::seconds(1));
+
+    let container = image
+        .start()
+        .map_err(|error| {
+            dbflux_core::DbError::connection_failed(format!(
+                "failed to start trino container: {error}"
+            ))
+        })
+        .map_err(E::from)?;
+    let port = container
+        .get_host_port_ipv4(8080)
+        .map_err(|error| {
+            dbflux_core::DbError::connection_failed(format!(
+                "failed to get trino HTTP host port: {error}"
+            ))
+        })
+        .map_err(E::from)?;
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|error| dbflux_core::DbError::connection_failed(error.to_string()))
+        .map_err(E::from)?;
+
+    retry_db_operation(Duration::from_secs(120), || {
+        client
+            .get(format!("{endpoint}/v1/info"))
+            .send()
+            .and_then(reqwest::blocking::Response::text)
+            .map_err(|error| dbflux_core::DbError::connection_failed(error.to_string()))
+            .map_err(E::from)
+            .and_then(|body| {
+                if body.contains("\"starting\":false") {
+                    Ok(())
+                } else {
+                    Err(E::from(dbflux_core::DbError::connection_failed(format!(
+                        "Trino is still starting: {body}"
+                    ))))
+                }
+            })
+    })?;
+
+    run(TrinoConfig {
+        endpoint,
+        user: "dbflux".to_string(),
+    })
+}
+
 /// Spin up a libSQL server (`sqld`, the engine behind Turso) and wait for its
 /// health endpoint. The container serves the Hrana HTTP protocol without
 /// authentication.

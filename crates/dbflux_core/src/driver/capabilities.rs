@@ -149,6 +149,11 @@ pub enum Icon {
 
     // Generic database icon (fallback)
     Database,
+
+    // Appended after `Database`: `Icon` crosses the driver RPC inside
+    // `DriverMetadata` as a postcard enum, so a new variant goes last to keep
+    // the indices of every variant a peer built earlier already sends.
+    Trino,
 }
 
 /// High-level category of database.
@@ -3596,6 +3601,21 @@ mod tests {
         assert!(matches!(Icon::Clickhouse, Icon::Clickhouse));
         assert!(matches!(Icon::Turso, Icon::Turso));
         assert!(matches!(Icon::Database, Icon::Database));
+        assert!(matches!(Icon::Trino, Icon::Trino));
+    }
+
+    /// `Icon` crosses the driver RPC as a postcard enum, whose wire index is
+    /// the declaration order. A peer built before a variant existed still sends
+    /// these indices, so they must never move; new variants are appended.
+    #[test]
+    fn icon_wire_indices_are_stable() {
+        assert_eq!(Icon::Clickhouse as usize, 9);
+        assert_eq!(Icon::Turso as usize, 10);
+        assert_eq!(Icon::Duckdb as usize, 11);
+        assert_eq!(Icon::Influxdb as usize, 12);
+        assert_eq!(Icon::Logs as usize, 13);
+        assert_eq!(Icon::Database as usize, 14);
+        assert_eq!(Icon::Trino as usize, 15);
     }
 
     // --- DatabaseCategory Tests ---

@@ -177,9 +177,10 @@ pub struct QueryRequest {
 
     /// Deadline for the statement.
     ///
-    /// No built-in driver can currently enforce one, so every driver refuses a
-    /// request that sets it with [`DbError::NotSupported`](crate::DbError::NotSupported)
-    /// before executing anything, and so do external RPC drivers.
+    /// Trino enforces it through the `query_max_run_time` session property.
+    /// Every other driver refuses a request that sets it with
+    /// [`DbError::NotSupported`](crate::DbError::NotSupported) before executing
+    /// anything, and so do external RPC drivers.
     pub statement_timeout: Option<Duration>,
 
     /// Target database for query execution (MySQL/MariaDB).

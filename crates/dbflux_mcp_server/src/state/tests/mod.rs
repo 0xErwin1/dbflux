@@ -29,6 +29,18 @@ fn clickhouse_is_available_to_mcp_when_feature_enabled() {
     assert_eq!(driver.driver_key(), "builtin:clickhouse");
 }
 
+#[test]
+#[cfg(feature = "trino")]
+fn trino_is_available_to_mcp_when_feature_enabled() {
+    assert_eq!(str_to_db_kind("Trino"), Some(dbflux_core::DbKind::Trino));
+
+    let registry = build_driver_registry();
+    let driver = registry
+        .get("trino")
+        .expect("trino driver must be registered");
+    assert_eq!(driver.driver_key(), "builtin:trino");
+}
+
 struct ReflectingAuthProvider {
     provider_id: &'static str,
     reflected: Vec<AuthProfile>,

@@ -166,6 +166,114 @@ pub(super) static CLICKHOUSE_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| Dr
     }],
 });
 
+pub(super) static FAKE_TRINO_METADATA: LazyLock<DriverMetadata> =
+    LazyLock::new(|| DriverMetadata {
+        id: "fake-trino".into(),
+        display_name: "Fake Trino".into(),
+        description: "Deterministic fake driver for tests".into(),
+        category: DatabaseCategory::Relational,
+        transfer_family: TransferFamily::Incompatible,
+        deployment_class: None,
+        query_language: QueryLanguage::Sql,
+        capabilities: DriverCapabilities::from_bits_truncate(
+            DriverCapabilities::MULTIPLE_DATABASES.bits()
+                | DriverCapabilities::SCHEMAS.bits()
+                | DriverCapabilities::SSL.bits()
+                | DriverCapabilities::AUTHENTICATION.bits()
+                | DriverCapabilities::VIEWS.bits()
+                | DriverCapabilities::PAGINATION.bits()
+                | DriverCapabilities::SORTING.bits()
+                | DriverCapabilities::FILTERING.bits()
+                | DriverCapabilities::EXPORT_CSV.bits()
+                | DriverCapabilities::EXPORT_JSON.bits()
+                | DriverCapabilities::CHART_AUTHORING.bits(),
+        ),
+        default_port: Some(8080),
+        uri_scheme: "http".into(),
+        icon: Icon::Database,
+        syntax: Some(SyntaxInfo {
+            identifier_quote: '"',
+            string_quote: '\'',
+            placeholder_style: dbflux_core::PlaceholderStyle::QuestionMark,
+            supports_schemas: true,
+            default_schema: None,
+            case_sensitive_identifiers: false,
+            misreads_unknown_quoted_identifiers: false,
+        }),
+        query: Some(QueryCapabilities {
+            pagination: vec![dbflux_core::PaginationStyle::Offset],
+            where_operators: vec![
+                dbflux_core::WhereOperator::Eq,
+                dbflux_core::WhereOperator::Ne,
+                dbflux_core::WhereOperator::Gt,
+                dbflux_core::WhereOperator::Gte,
+                dbflux_core::WhereOperator::Lt,
+                dbflux_core::WhereOperator::Lte,
+                dbflux_core::WhereOperator::Like,
+                dbflux_core::WhereOperator::Null,
+                dbflux_core::WhereOperator::In,
+                dbflux_core::WhereOperator::NotIn,
+                dbflux_core::WhereOperator::And,
+                dbflux_core::WhereOperator::Or,
+                dbflux_core::WhereOperator::Not,
+            ],
+            supports_order_by: true,
+            order_by_mode: dbflux_core::OrderByMode::AnyColumns,
+            supports_group_by: true,
+            supports_having: true,
+            supports_distinct: true,
+            supports_limit: true,
+            supports_offset: true,
+            supports_joins: true,
+            supports_subqueries: true,
+            supports_union: true,
+            supports_intersect: true,
+            supports_except: true,
+            supports_case_expressions: true,
+            supports_window_functions: true,
+            supports_ctes: true,
+            supports_explain: true,
+            supports_explain_analyze: true,
+            max_query_parameters: 0,
+            max_order_by_columns: 0,
+            max_group_by_columns: 0,
+        }),
+        mutation: None,
+        ddl: None,
+        transactions: None,
+        limits: None,
+        ssl_modes: None,
+        ssl_cert_fields: None,
+        classification_override: None,
+        default_chunk_size: None,
+        supports_lock_timeout: false,
+        editor_profile: None,
+    });
+
+pub(super) static TRINO_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
+    tabs: vec![FormTab {
+        id: "main".into(),
+        label: "Main".into(),
+        sections: vec![FormSection {
+            title: "Connection".into(),
+            icon: None,
+            fields: vec![
+                field_required("url", "URL", FormFieldKind::Text, "http://localhost:8080"),
+                field_required("user", "User", FormFieldKind::Text, "dbflux"),
+                field("password", "Password", FormFieldKind::Password, ""),
+                field("catalog", "Catalog", FormFieldKind::Text, "optional"),
+                field("schema", "Schema", FormFieldKind::Text, "optional"),
+                field(
+                    "request_timeout_seconds",
+                    "Request timeout (seconds)",
+                    FormFieldKind::Number,
+                    "optional",
+                ),
+            ],
+        }],
+    }],
+});
+
 pub(super) static FAKE_TURSO_METADATA: LazyLock<DriverMetadata> =
     LazyLock::new(|| DriverMetadata {
         id: "fake-turso".into(),

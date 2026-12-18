@@ -3307,6 +3307,7 @@ dependencies = [
  "dbflux_driver_remote",
  "dbflux_driver_s3",
  "dbflux_driver_sqlite",
+ "dbflux_driver_trino",
  "dbflux_driver_turso",
  "dbflux_ipc",
  "dbflux_lua",
@@ -3775,6 +3776,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_driver_trino"
+version = "0.13.0-dev.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "dbflux_core",
+ "dbflux_test_support",
+ "log",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dbflux_driver_turso"
 version = "0.13.0-dev.0"
 dependencies = [
@@ -3914,6 +3930,7 @@ dependencies = [
  "dbflux_driver_redis",
  "dbflux_driver_redshift",
  "dbflux_driver_sqlite",
+ "dbflux_driver_trino",
  "dbflux_driver_turso",
  "dbflux_ipc",
  "dbflux_mcp",
