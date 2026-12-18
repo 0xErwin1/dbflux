@@ -24,6 +24,7 @@ log = "0.4"
 native-tls = "0.2"
 postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 postgres-native-tls = "0.5"
+tokio = { workspace = true, features = ["net"] }
 ryu = "1"
 serde_json = { workspace = true }
 url.workspace = true
@@ -31,8 +32,8 @@ urlencoding.workspace = true
 uuid = { workspace = true }
 
 [dev-dependencies]
+dbflux_proxy.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
-tokio.workspace = true
 dbflux_test_support.workspace = true
 
 [lints]

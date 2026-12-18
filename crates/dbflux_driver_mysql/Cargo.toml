@@ -25,7 +25,11 @@ serde_json = { workspace = true }
 urlencoding = "2"
 
 [dev-dependencies]
+dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
+# The fake MySQL server of the transport tests terminates TLS itself, with the
+# provider the client already uses.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [lints]
 workspace = true

@@ -63,6 +63,7 @@ pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>
         client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
         notices,
         ssh_tunnel: None,
+        route: None,
         cancel_token,
         cancel_tls: Some(tls),
         active_query: Arc::new(RwLock::new(None)),

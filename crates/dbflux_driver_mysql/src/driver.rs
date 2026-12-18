@@ -39,6 +39,8 @@ use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mysql::prelude::*;
 use mysql::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts};
 
+mod transport;
+
 /// MySQL driver metadata.
 pub static MYSQL_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata {
     id: "mysql".into(),
@@ -53,6 +55,7 @@ pub static MYSQL_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMet
             | DriverCapabilities::NATIVE_CONSOLE.bits()
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -220,6 +223,7 @@ pub static MARIADB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
             | DriverCapabilities::NATIVE_CONSOLE.bits()
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -934,6 +938,16 @@ impl DbDriver for MysqlDriver {
         }
     }
 
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        transport::connect(self, profile, password, transport)
+    }
+
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let conn = self.connect_with_secrets(profile, None, None)?;
         conn.ping()
@@ -1499,6 +1513,7 @@ impl MysqlDriver {
             }),
             ssh_catalog_tunnel: None,
             ssh_query_tunnel: None,
+            route: None,
             query_connection_id,
             kill_opts: opts,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -1589,6 +1604,7 @@ impl MysqlDriver {
             }),
             ssh_catalog_tunnel: None,
             ssh_query_tunnel: None,
+            route: None,
             query_connection_id,
             kill_opts: opts,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -1750,6 +1766,7 @@ impl MysqlDriver {
             }),
             ssh_catalog_tunnel: Some(ssh_catalog_tunnel),
             ssh_query_tunnel: Some(ssh_query_tunnel),
+            route: None,
             query_connection_id,
             kill_opts: query_opts, // Use query tunnel's opts for KILL
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -1989,6 +2006,11 @@ pub struct MysqlConnection {
     #[allow(dead_code)]
     ssh_query_tunnel: Option<Arc<std::sync::Mutex<SshTunnel>>>,
 
+    /// The provided-stream route the sessions were made over, when they were:
+    /// the session a `KILL QUERY` is sent on is opened through it, and it
+    /// keeps the hop alive.
+    route: Option<transport::StreamRoute>,
+
     /// Connection ID of the query connection (for KILL QUERY).
     query_connection_id: u64,
 
@@ -1998,6 +2020,7 @@ pub struct MysqlConnection {
 }
 
 struct MysqlCancelHandle {
+    route: Option<transport::StreamRoute>,
     kill_opts: Opts,
     query_connection_id: u64,
     cancelled: Arc<AtomicBool>,
@@ -2008,8 +2031,17 @@ impl QueryCancelHandle for MysqlCancelHandle {
         self.cancelled.store(true, Ordering::SeqCst);
 
         // Open a separate connection to send KILL QUERY
-        let mut kill_conn = Conn::new(self.kill_opts.clone())
-            .map_err(|e| DbError::query_failed(format!("Failed to open kill connection: {}", e)))?;
+        let mut kill_conn = match &self.route {
+            // A session made over a provided stream is cancelled over one too:
+            // the hop is the only way to the server, and no direct socket may
+            // open.
+            Some(route) => route.open(self.kill_opts.clone()).map_err(|e| {
+                DbError::query_failed(format!("Failed to open kill connection: {}", e))
+            })?,
+            None => Conn::new(self.kill_opts.clone()).map_err(|e| {
+                DbError::query_failed(format!("Failed to open kill connection: {}", e))
+            })?,
+        };
 
         // Try KILL QUERY first (just cancels the query)
         let kill_query = format!("KILL QUERY {}", self.query_connection_id);
@@ -2511,6 +2543,7 @@ impl Connection for MysqlConnection {
 
     fn cancel_active(&self) -> Result<(), DbError> {
         let handle = MysqlCancelHandle {
+            route: self.route.clone(),
             kill_opts: self.kill_opts.clone(),
             query_connection_id: self.query_connection_id,
             cancelled: self.cancelled.clone(),
@@ -2520,6 +2553,7 @@ impl Connection for MysqlConnection {
 
     fn cancel_handle(&self) -> Arc<dyn QueryCancelHandle> {
         Arc::new(MysqlCancelHandle {
+            route: self.route.clone(),
             kill_opts: self.kill_opts.clone(),
             query_connection_id: self.query_connection_id,
             cancelled: self.cancelled.clone(),
@@ -5833,6 +5867,7 @@ mod tests {
                 }),
                 ssh_catalog_tunnel: None,
                 ssh_query_tunnel: None,
+                route: None,
                 query_connection_id: 0,
                 kill_opts: opts,
                 cancelled: cancelled.clone(),

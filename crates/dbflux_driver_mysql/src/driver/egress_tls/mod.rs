@@ -284,6 +284,24 @@ pub(crate) fn enforce_verified_tls(
     })
 }
 
+/// The strict gate for a connection made over a provided stream.
+///
+/// Unlike a loopback listener, the stream leads to the real host and the
+/// session's options name it, so `VERIFY_IDENTITY` verifies the database
+/// itself and is accepted. Every other mode is refused unless the
+/// bastion-loopback exception applies, which only an SSH tunnel can carry.
+pub(crate) fn enforce_verified_tls_over_stream(
+    policy: &EgressTlsPolicy,
+    ssl_mode: &str,
+    db_host: &str,
+    via_tunnel: bool,
+) -> Result<(), MysqlStrictRefusal> {
+    if policy.strict && ssl_mode.eq_ignore_ascii_case("VERIFY_IDENTITY") {
+        return Ok(());
+    }
+    enforce_verified_tls(policy, ssl_mode, db_host, via_tunnel)
+}
+
 /// Why the requested exception did not apply to a connection that is not
 /// `VERIFY_IDENTITY`.
 fn loopback_exception_miss(db_host: &str, via_tunnel: bool) -> LoopbackExceptionMiss {

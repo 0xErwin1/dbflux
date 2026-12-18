@@ -203,6 +203,7 @@ fn cancel_reuses_the_tls_connector_for_a_required_tls_session() {
     super::send_cancel(
         &client.cancel_token(),
         tls.as_ref(),
+        None,
         &super::CancelState::default(),
         uuid::Uuid::new_v4(),
     )
