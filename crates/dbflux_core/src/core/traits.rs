@@ -539,6 +539,31 @@ pub trait DbDriver: Send + Sync {
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError>;
 
+    /// Create a connection whose every byte goes through a stream the caller
+    /// provides, so the driver opens no socket of its own and no local port
+    /// exists for another process to use (C6).
+    ///
+    /// `transport` is the hop (an SSH tunnel or a proxy). The driver dials its
+    /// real target through it, verifies TLS against the real host name, and
+    /// keeps the dialer for as long as the connection lives, because a cancel
+    /// request opens a new stream the same way. The profile is a direct one:
+    /// the caller has already taken the tunnel and proxy out of it.
+    ///
+    /// The default refuses. A driver that implements this advertises
+    /// `DriverCapabilities::PROVIDED_STREAM`, and daemon mode serves a
+    /// proxied or tunnelled profile on no other driver.
+    fn connect_with_transport(
+        &self,
+        _profile: &ConnectionProfile,
+        _password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        _transport: Arc<dyn crate::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        Err(DbError::NotSupported(
+            "this driver cannot connect through a provided stream".to_string(),
+        ))
+    }
+
     /// Create a connection using pipeline-resolved overrides.
     ///
     /// Called by the connect pipeline after value resolution. The overrides
@@ -3046,6 +3071,39 @@ mod tests {
     stub_driver!(TextDriver, STUB_DRIVER_TEXT_FORM);
     stub_driver!(CheckboxDriver, STUB_DRIVER_CHECKBOX_FORM);
     stub_driver!(AuthRefDriver, STUB_DRIVER_AUTHREF_FORM);
+
+    struct NoRoute;
+
+    impl crate::StreamDialer for NoRoute {
+        fn dial(&self, _: &str, _: u16) -> Result<crate::ProvidedStream, crate::DbError> {
+            Err(crate::DbError::NotSupported("no route".to_string()))
+        }
+
+        fn route(&self) -> crate::TransportRoute {
+            crate::TransportRoute {
+                kind: crate::TransportKind::Proxy,
+                via: "test".to_string(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_that_takes_no_provided_stream_refuses_a_transport() {
+        let profile = crate::ConnectionProfile::new("p", crate::DbConfig::default_sqlite());
+        let result = PasswordDriver.connect_with_transport(
+            &profile,
+            None,
+            None,
+            std::sync::Arc::new(NoRoute),
+        );
+
+        match result {
+            Err(crate::DbError::NotSupported(reason)) => {
+                assert!(reason.contains("provided stream"), "{reason}");
+            }
+            other => panic!("expected NotSupported, got {:?}", other.map(|_| ())),
+        }
+    }
 
     #[test]
     fn export_field_hint_default_password_is_secret() {

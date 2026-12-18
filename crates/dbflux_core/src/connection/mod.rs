@@ -24,6 +24,7 @@ pub mod proxy_manager;
 pub(crate) mod root_section;
 pub(crate) mod secret_store;
 pub mod ssh_tunnel_manager;
+pub(crate) mod transport;
 pub(crate) mod tree;
 pub mod tree_manager;
 pub(crate) mod uri;
@@ -97,6 +98,10 @@ pub use profile_manager::ProfileManager;
 pub use proxy::{ProxyAuth, ProxyKind, ProxyProfile, host_matches_no_proxy};
 pub use proxy_manager::ProxyManager;
 pub use ssh_tunnel_manager::SshTunnelManager;
+pub use transport::{
+    EgressFailure, EgressPlan, EgressTransport, ProvidedStream, StreamDialer, TransportKind,
+    TransportRoute, own_listening_tcp_sockets,
+};
 pub use tree::{ConnectionTree, ConnectionTreeNode, ConnectionTreeNodeKind};
 pub use tree_manager::{ConnectionTreeManager, TreeSnapshotSink};
 pub use uri::{decode_uri_component, split_uri_host_port, uri_host};

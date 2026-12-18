@@ -91,6 +91,10 @@ pub use connection::{
     ReportLabel, ReportText, SuggestedFix, TlsObservation, redact_text as redact_diagnostic_text,
 };
 
+pub use connection::{
+    EgressFailure, EgressPlan, EgressTransport, ProvidedStream, StreamDialer, TransportKind,
+    TransportRoute, own_listening_tcp_sockets,
+};
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
 
 pub use connection::{

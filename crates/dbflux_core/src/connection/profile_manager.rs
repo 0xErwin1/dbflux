@@ -1,10 +1,16 @@
-use crate::ConnectionProfile;
+use crate::{ConnectionProfile, EgressTransport};
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub struct ProfileManager {
     pub profiles: Vec<ConnectionProfile>,
     profile_load_errors: HashMap<Uuid, String>,
+    /// How a daemon reaches the databases of these profiles (C6). Every
+    /// connect path reads the profile from this manager, so the seam travels
+    /// with it; a desktop manager has none and its drivers open their own
+    /// tunnels.
+    egress_transport: Option<Arc<dyn EgressTransport>>,
 }
 
 impl ProfileManager {
@@ -21,7 +27,18 @@ impl ProfileManager {
         Self {
             profiles,
             profile_load_errors,
+            egress_transport: None,
         }
+    }
+
+    /// Installs the daemon's egress transport.
+    pub fn set_egress_transport(&mut self, transport: Arc<dyn EgressTransport>) {
+        self.egress_transport = Some(transport);
+    }
+
+    /// The daemon's egress transport, when this manager belongs to a daemon.
+    pub fn egress_transport(&self) -> Option<Arc<dyn EgressTransport>> {
+        self.egress_transport.clone()
     }
 
     /// Creates an empty in-memory manager.
@@ -34,6 +51,7 @@ impl ProfileManager {
         Self {
             profiles: Vec::new(),
             profile_load_errors: HashMap::new(),
+            egress_transport: None,
         }
     }
 
