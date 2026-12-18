@@ -1523,30 +1523,32 @@ impl DbConfig {
                 database: database.to_string(),
                 request_timeout_seconds,
             }),
+            // A schema belongs to its catalog, so it is kept only when the
+            // catalog stays the same.
             DbConfig::Trino {
                 url,
                 user,
+                catalog,
                 schema,
                 request_timeout_seconds,
-                ..
             } => Ok(DbConfig::Trino {
                 url,
                 user,
+                schema: schema.filter(|_| catalog.as_deref() == Some(database)),
                 catalog: Some(database.to_string()),
-                schema,
                 request_timeout_seconds,
             }),
             DbConfig::Presto {
                 url,
                 user,
+                catalog,
                 schema,
                 request_timeout_seconds,
-                ..
             } => Ok(DbConfig::Presto {
                 url,
                 user,
+                schema: schema.filter(|_| catalog.as_deref() == Some(database)),
                 catalog: Some(database.to_string()),
-                schema,
                 request_timeout_seconds,
             }),
             _ => Err("Changing database is not supported for this database type".to_string()),
@@ -2304,6 +2306,44 @@ mod tests {
             .expect("Trino supports switching catalog");
 
         assert_eq!(config.database().as_deref(), Some("hive"));
+    }
+
+    #[test]
+    fn coordinator_with_database_keeps_the_schema_only_within_its_catalog() {
+        let configs = [
+            DbConfig::Trino {
+                url: "http://localhost:8080".to_string(),
+                user: "dbflux".to_string(),
+                catalog: Some("tpch".to_string()),
+                schema: Some("tiny".to_string()),
+                request_timeout_seconds: None,
+            },
+            DbConfig::Presto {
+                url: "http://localhost:8080".to_string(),
+                user: "dbflux".to_string(),
+                catalog: Some("tpch".to_string()),
+                schema: Some("tiny".to_string()),
+                request_timeout_seconds: None,
+            },
+        ];
+
+        for config in configs {
+            let same_catalog = config
+                .clone()
+                .with_database("tpch")
+                .expect("coordinators support switching catalog");
+            let other_catalog = config
+                .with_database("memory")
+                .expect("coordinators support switching catalog");
+
+            let schema_of = |config: &DbConfig| match config {
+                DbConfig::Trino { schema, .. } | DbConfig::Presto { schema, .. } => schema.clone(),
+                _ => panic!("expected a coordinator config"),
+            };
+            assert_eq!(schema_of(&same_catalog).as_deref(), Some("tiny"));
+            assert_eq!(schema_of(&other_catalog), None);
+            assert_eq!(other_catalog.database().as_deref(), Some("memory"));
+        }
     }
 
     #[test]
