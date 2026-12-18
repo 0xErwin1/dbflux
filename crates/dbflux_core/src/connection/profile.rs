@@ -36,7 +36,7 @@ pub enum DbKind {
 
 impl DbKind {
     /// Every kind, in declaration order.
-    pub const ALL: [DbKind; 17] = [
+    pub const ALL: [DbKind; 18] = [
         DbKind::Postgres,
         DbKind::SQLite,
         DbKind::MySQL,
@@ -54,6 +54,7 @@ impl DbKind {
         DbKind::Turso,
         DbKind::DuckDB,
         DbKind::AwsSecrets,
+        DbKind::Presto,
     ];
 
     pub fn display_name(&self) -> &'static str {
@@ -2551,7 +2552,8 @@ mod tests {
                 | DbKind::Trino
                 | DbKind::Turso
                 | DbKind::DuckDB
-                | DbKind::AwsSecrets => {}
+                | DbKind::AwsSecrets
+                | DbKind::Presto => {}
             }
             let id = ConnectionProfile::builtin_driver_id_for_kind(kind);
             assert_eq!(
