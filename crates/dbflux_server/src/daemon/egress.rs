@@ -18,8 +18,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
-use dbflux_core::{ConnectionProfile, DbConfig, FormValues, ProfileManager};
+use dbflux_core::{
+    ConnectionProfile, DbConfig, DbDriver, DriverCapabilities, FormValues, ProfileManager,
+};
 use dbflux_mcp_server::state::ServerState;
 
 /// The drivers that have a strict verified-TLS gate in this build, for the
@@ -114,22 +117,54 @@ pub(crate) fn check_available(profile: &ConnectionProfile) -> Result<(), EgressR
     })
 }
 
-/// A profile that reaches its database through a proxy, which the daemon does
-/// not dial through (C1').
+/// A profile whose hop the daemon will not open.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProxyRefusal;
+pub(crate) enum HopRefusal {
+    /// The profile names a proxy and an SSH tunnel. Which one applies first,
+    /// and which hop verifies the other, is a decision the profile does not
+    /// make, so the daemon does not guess.
+    Ambiguous,
+    /// The driver cannot run over a provided stream, so its proxy or tunnel
+    /// would have to be a listener on a local port, which the daemon never
+    /// opens (C6): any local uid could use it to reach the database past
+    /// policy, confirmation, approvals and audit.
+    DriverCannotTakeStream {
+        driver_id: String,
+        hop: &'static str,
+        served: Vec<String>,
+    },
+}
 
-impl fmt::Display for ProxyRefusal {
+impl fmt::Display for HopRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(
-            "the profile reaches its database through a proxy, and this daemon does not dial \
-             through proxies yet: it opens no local listener (C1') and has no way to verify \
-             a proxy hop end to end, so the profile is kept but does not connect",
-        )
+        match self {
+            Self::Ambiguous => formatter.write_str(
+                "the profile names both a proxy and an SSH tunnel, and the daemon does not chain \
+                 them: it is ambiguous which hop applies first and which one verifies the other, \
+                 so keep one of them",
+            ),
+            Self::DriverCannotTakeStream {
+                driver_id,
+                hop,
+                served,
+            } => write!(
+                formatter,
+                "the profile reaches its database through {hop}, and the driver '{driver_id}' \
+                 cannot run over a provided stream, so the hop would need a listener on a local \
+                 port, which the daemon never opens (C6) and cannot verify end to end (C1'); \
+                 proxied and tunnelled profiles are served only on drivers with a \
+                 provided-stream transport ({})",
+                if served.is_empty() {
+                    "none in this build".to_string()
+                } else {
+                    served.join(", ")
+                }
+            ),
+        }
     }
 }
 
-impl std::error::Error for ProxyRefusal {}
+impl std::error::Error for HopRefusal {}
 
 /// Whether the profile names a proxy to reach its database through.
 pub(crate) fn names_a_proxy(profile: &ConnectionProfile) -> bool {
@@ -140,15 +175,62 @@ pub(crate) fn names_a_proxy(profile: &ConnectionProfile) -> bool {
         )
 }
 
-/// Refuses a profile that goes through a proxy: connecting it directly would
-/// skip the hop the operator asked for, and the daemon cannot make the hop
-/// without a local listener.
-pub(crate) fn check_proxy_egress(profile: &ConnectionProfile) -> Result<(), ProxyRefusal> {
-    if names_a_proxy(profile) {
-        Err(ProxyRefusal)
-    } else {
-        Ok(())
+/// Whether the profile names an SSH tunnel to reach its database through,
+/// inline or by reference.
+pub(crate) fn names_an_ssh_tunnel(profile: &ConnectionProfile) -> bool {
+    profile.config.ssh_tunnel().is_some()
+        || profile.config.ssh_tunnel_profile_id().is_some()
+        || matches!(
+            profile.access_kind,
+            Some(dbflux_core::AccessKind::Ssh { .. })
+        )
+}
+
+/// Decides whether the daemon can give the profile's hop a stream.
+///
+/// A profile that goes direct always passes. One that names a proxy or an SSH
+/// tunnel passes only when its driver advertises
+/// [`DriverCapabilities::PROVIDED_STREAM`]: every other driver would open the
+/// hop as a local listener, so it is refused as unverifiable. One that names
+/// both hops is refused as ambiguous.
+pub(crate) fn check_hop_egress(
+    drivers: &HashMap<String, Arc<dyn DbDriver>>,
+    profile: &ConnectionProfile,
+) -> Result<(), HopRefusal> {
+    let proxy = names_a_proxy(profile);
+    let tunnel = names_an_ssh_tunnel(profile);
+    if !proxy && !tunnel {
+        return Ok(());
     }
+    if proxy && tunnel {
+        return Err(HopRefusal::Ambiguous);
+    }
+    let driver_id = profile.driver_id();
+    let takes_stream = drivers.get(&driver_id).is_some_and(|driver| {
+        driver
+            .metadata()
+            .capabilities
+            .contains(DriverCapabilities::PROVIDED_STREAM)
+    });
+    if takes_stream {
+        return Ok(());
+    }
+    let mut served: Vec<String> = drivers
+        .iter()
+        .filter(|(_, driver)| {
+            driver
+                .metadata()
+                .capabilities
+                .contains(DriverCapabilities::PROVIDED_STREAM)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    served.sort();
+    Err(HopRefusal::DriverCannotTakeStream {
+        driver_id,
+        hop: if proxy { "a proxy" } else { "an SSH tunnel" },
+        served,
+    })
 }
 
 /// Whether the profile asks for the bastion-loopback exception and is shaped
@@ -208,6 +290,7 @@ pub(crate) fn harden_profile(profile: &mut ConnectionProfile) -> Result<(), Egre
 /// connect path already reports, so no session can open on it.
 pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
     let mut manager = state.profile_manager.write().await;
+    let egress_transport = manager.egress_transport();
     let mut profiles = manager.profiles.clone();
     let mut load_errors = HashMap::new();
     for profile in &mut profiles {
@@ -215,14 +298,6 @@ pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
         match (harden_profile(profile), existing) {
             (_, Some(error)) => {
                 load_errors.insert(profile.id, error);
-            }
-            (Ok(()), None) if check_proxy_egress(profile).is_err() => {
-                log::warn!(
-                    "profile '{}' ({}) goes through a proxy and does not connect in daemon mode",
-                    profile.name,
-                    profile.id
-                );
-                load_errors.insert(profile.id, ProxyRefusal.to_string());
             }
             (Err(refusal), None) => {
                 log::warn!(
@@ -232,8 +307,20 @@ pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
                 );
                 load_errors.insert(profile.id, refusal.to_string());
             }
-            (Ok(()), None) => {}
+            (Ok(()), None) => {
+                if let Err(refusal) = check_hop_egress(&state.driver_registry, profile) {
+                    log::warn!(
+                        "profile '{}' ({}) does not connect in daemon mode: {refusal}",
+                        profile.name,
+                        profile.id
+                    );
+                    load_errors.insert(profile.id, refusal.to_string());
+                }
+            }
         }
     }
     *manager = ProfileManager::with_profiles_and_errors(profiles, load_errors);
+    if let Some(transport) = egress_transport {
+        manager.set_egress_transport(transport);
+    }
 }

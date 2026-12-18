@@ -2760,11 +2760,15 @@ fn a_saved_proxy_is_copied_with_the_profile_and_refuses_to_connect_as_unverifiab
         PLANTED_SECRET
     );
 
-    // Connecting is refused by name: going direct would skip the hop.
+    // Connecting dials the stored proxy, with its stored password, through a
+    // stream the daemon provides (C6). The proxy host does not resolve, so the
+    // connect fails naming the proxy: a direct connection that skipped the hop
+    // would have failed on the database host instead.
     let session = client.open_session(&new_id);
     let (answer, raw) = client.execute(&session, "SELECT 1");
     assert_eq!(answer["type"], "error", "{raw}");
-    assert_eq!(answer["code"], "egress_unverifiable", "{raw}");
+    assert_eq!(answer["code"], "connect_failed", "{raw}");
+    assert!(raw.contains("proxy.corp.invalid"), "{raw}");
     assert!(!raw.contains(PLANTED_SECRET), "{raw}");
     drop(daemon);
 }

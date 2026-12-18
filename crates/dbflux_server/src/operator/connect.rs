@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dbflux_core::{
-    CompositeValueResolver, Connection, ConnectionProfile, ResolveContext, ValueCache,
-    resolve_profile_values,
+    CompositeValueResolver, Connection, ConnectionProfile, DbError, EgressFailure, EgressPlan,
+    ResolveContext, ValueCache, resolve_profile_values,
 };
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_mcp_server::state::ServerState;
@@ -17,11 +17,20 @@ use super::ChannelError;
 use super::copy::SSH_SECRET_ENTRY;
 use crate::store::{SecretStoreHandle, StoreError, StoreSecretProvider};
 
-/// Connects one remote profile for an operator session.
+/// Why a connection did not open: the hop could not be given a stream, or the
+/// driver failed once it had one.
+enum ConnectFailure {
+    Egress(EgressFailure),
+    Driver(Box<DbError>),
+}
+
+/// Connects one remote profile for an operator session. `requester` names the
+/// operator for the audit row of the profile's proxy or tunnel hop.
 pub(super) async fn connect_profile(
     state: &ServerState,
     store: &SecretStoreHandle,
     profile: &ConnectionProfile,
+    requester: &str,
 ) -> Result<Arc<dyn Connection>, ChannelError> {
     let driver = state.driver_registry.get(&profile.driver_id()).cloned();
     let Some(driver) = driver else {
@@ -38,15 +47,61 @@ pub(super) async fn connect_profile(
 
     let (resolved, password) = resolve_values(state, store, profile).await?;
     let ssh_secret = tunnel_secret(store, profile)?;
+    let transport = state.profile_manager.read().await.egress_transport();
+    // A daemon that cannot plan a hop must not connect a profile that names
+    // one: the driver would open the hop itself, as a listener (C6), or skip
+    // it. The daemon installs its transport at startup, so this is a guard
+    // against a wiring mistake, not a state a running daemon reaches.
+    let names_a_hop = crate::daemon::egress::names_a_proxy(&resolved)
+        || crate::daemon::egress::names_an_ssh_tunnel(&resolved);
+    if transport.is_none() && names_a_hop {
+        return Err(ChannelError::new(
+            error_code::EGRESS_UNVERIFIABLE,
+            "this daemon has no egress transport, so a profile that goes through a proxy or an \
+             SSH tunnel cannot be connected without a local listener",
+        ));
+    }
+    let requester = requester.to_string();
 
+    // The hop (an SSH session, a proxy's login) is opened here, off the async
+    // task, and the driver connects over the stream it provides: the daemon
+    // opens no listener for it (C6).
     let connect = tokio::task::spawn_blocking(move || {
-        driver
-            .connect_with_secrets(&resolved, password.as_ref(), ssh_secret.as_ref())
-            .map_err(Box::new)
+        let plan = match &transport {
+            Some(transport) => transport
+                .plan(&resolved, &requester)
+                .map_err(ConnectFailure::Egress)?,
+            None => EgressPlan {
+                profile: resolved,
+                dialer: None,
+            },
+        };
+        match plan.dialer {
+            Some(dialer) => {
+                driver.connect_with_transport(&plan.profile, password.as_ref(), None, dialer)
+            }
+            None => {
+                driver.connect_with_secrets(&plan.profile, password.as_ref(), ssh_secret.as_ref())
+            }
+        }
+        .map_err(|error| ConnectFailure::Driver(Box::new(error)))
     })
     .await
     .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
-    .map_err(|error| ChannelError::new(error_code::CONNECT_FAILED, error.to_string()))?;
+    .map_err(|failure| match failure {
+        ConnectFailure::Egress(EgressFailure::SecretsLocked(reason)) => {
+            ChannelError::new(error_code::SECRETS_LOCKED, reason)
+        }
+        ConnectFailure::Egress(EgressFailure::Unverifiable(reason)) => {
+            ChannelError::new(error_code::EGRESS_UNVERIFIABLE, reason)
+        }
+        ConnectFailure::Egress(EgressFailure::Failed(reason)) => {
+            ChannelError::new(error_code::CONNECT_FAILED, reason)
+        }
+        ConnectFailure::Driver(error) => {
+            ChannelError::new(error_code::CONNECT_FAILED, error.to_string())
+        }
+    })?;
 
     Ok(Arc::from(connect))
 }

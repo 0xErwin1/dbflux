@@ -193,7 +193,12 @@ impl OperatorServer {
             return Preview::unavailable(reason);
         }
 
-        let connect = connect_profile(&self.state, &self.store, profile);
+        let connect = connect_profile(
+            &self.state,
+            &self.store,
+            profile,
+            "operator-approval-preview",
+        );
         let connection = match tokio::time::timeout(PREVIEW_TIMEOUT, connect).await {
             Ok(Ok(connection)) => connection,
             Ok(Err(failure)) => {
@@ -234,7 +239,7 @@ impl OperatorServer {
     /// The reasons the daemon will not run any read for this profile at all.
     fn refuse_preview(&self, profile: &ConnectionProfile) -> Result<(), String> {
         crate::daemon::egress::check_available(profile).map_err(|refusal| refusal.to_string())?;
-        crate::daemon::egress::check_proxy_egress(profile)
+        crate::daemon::egress::check_hop_egress(&self.state.driver_registry, profile)
             .map_err(|refusal| format!("{}: {refusal}", error_code::EGRESS_UNVERIFIABLE))?;
         let driver = self
             .state

@@ -1,45 +1,407 @@
-//! A profile that goes through a proxy is kept and never connected directly:
-//! the daemon cannot dial through a proxy it can verify (C1'), and a direct
-//! connection would skip the hop the operator asked for.
+//! A profile that goes through a proxy or an SSH tunnel is connected over a
+//! stream the daemon provides, never through a local listener (C1', C6): the
+//! proxy row and its password come from the daemon's own storage, `no_proxy`
+//! is honoured, and what the daemon cannot verify is refused with its reason.
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use dbflux_core::{ProxyKind, own_listening_tcp_sockets};
 use serde_json::json;
 
-use super::harness::{FakeDatabase, Harness, ProfileSetup};
+use super::harness::{FakeDatabase, Harness, ProfileSetup, ProxyRow};
 
-async fn proxied() -> Harness {
+/// A proxy that records the head of each request it receives and answers it
+/// with `answer`.
+struct FakeProxy {
+    port: u16,
+    requests: Receiver<String>,
+}
+
+impl FakeProxy {
+    fn answering(answer: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fake proxy");
+        let port = listener.local_addr().expect("address").port();
+        let (sender, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read_exact(&mut byte).is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    sender
+                        .send(String::from_utf8_lossy(&head).into_owned())
+                        .ok();
+                    stream.write_all(answer.as_bytes()).ok();
+                    // Holds the stream the way a relay would, until the
+                    // daemon's driver lets go of it.
+                    let mut sink = [0_u8; 64];
+                    while stream.read(&mut sink).is_ok_and(|count| count > 0) {}
+                });
+            }
+        });
+        Self { port, requests }
+    }
+
+    fn established() -> Self {
+        Self::answering("HTTP/1.1 200 Connection established\r\n\r\n")
+    }
+
+    fn request(&self) -> String {
+        self.requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the proxy received a request")
+    }
+
+    fn saw_nothing(&self) -> bool {
+        self.requests
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
+    }
+}
+
+async fn through(row: ProxyRow, setup: ProfileSetup) -> Harness {
     Harness::start_with(
         FakeDatabase::new(),
         ProfileSetup {
-            via_proxy: true,
-            ..ProfileSetup::default()
+            proxy_row: Some(row),
+            ..setup
         },
     )
     .await
 }
 
+fn basic_row(proxy: &FakeProxy) -> ProxyRow {
+    ProxyRow {
+        port: proxy.port,
+        username: Some("alice"),
+        password: Some("s3cret-proxy-password"),
+        ..ProxyRow::default()
+    }
+}
+
 #[tokio::test]
-async fn a_statement_on_a_proxied_profile_is_refused_as_unverifiable_and_nothing_reaches_the_database()
- {
-    let harness = proxied().await;
+async fn a_proxied_profile_connects_through_the_proxy_with_its_stored_password() {
+    let proxy = FakeProxy::established();
+    let harness = through(basic_row(&proxy), ProfileSetup::default()).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+    let listening_before = own_listening_tcp_sockets();
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_ne!(answer["type"], "error", "{answer}");
+    assert_eq!(harness.database.executed().len(), 1);
+    let request = proxy.request();
+    assert!(
+        request.starts_with("CONNECT localhost:5432 HTTP/1.1"),
+        "{request}"
+    );
+    // base64("alice:s3cret-proxy-password")
+    assert!(
+        request.contains("Proxy-Authorization: Basic YWxpY2U6czNjcmV0LXByb3h5LXBhc3N3b3Jk"),
+        "{request}"
+    );
+    let transported = harness.database.transported.lock().expect("transported");
+    assert_eq!(transported.len(), 1, "the driver was given the stream");
+    assert_eq!(
+        transported[0].dialled,
+        Ok(()),
+        "the proxy opened the tunnel"
+    );
+    assert_eq!(
+        transported[0].password, None,
+        "the proxy's password goes to the proxy, never to the database driver"
+    );
+    assert_eq!(transported[0].profile.proxy_profile_id, None);
+    assert_eq!(transported[0].profile.access_kind, None);
+    assert!(
+        transported[0]
+            .route
+            .starts_with("HTTP CONNECT proxy 127.0.0.1:")
+    );
+    assert_eq!(
+        harness
+            .database
+            .own_connects
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the driver opened no connection of its own"
+    );
+    assert_eq!(
+        own_listening_tcp_sockets(),
+        listening_before,
+        "the daemon bound no listening socket for the hop"
+    );
+}
+
+#[tokio::test]
+async fn the_hop_is_audited_without_its_credentials() {
+    let proxy = FakeProxy::established();
+    let harness = through(basic_row(&proxy), ProfileSetup::default()).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+    peer.execute(&session, "SELECT 1").await;
+
+    let rows = harness.audit_rows().await;
+    let hop = rows
+        .iter()
+        .find(|row| row.action.as_deref() == Some("egress_hop"))
+        .expect("the hop was audited");
+
+    let summary = hop.summary.clone().expect("a summary");
+    assert!(summary.contains("operator-uid-4242"), "{summary}");
+    assert!(summary.contains("localhost"), "{summary}");
+    assert!(
+        summary.contains(&format!("HTTP CONNECT proxy 127.0.0.1:{}", proxy.port)),
+        "{summary}"
+    );
+    let everything = format!("{hop:?}");
+    for secret in ["s3cret-proxy-password", "alice", "YWxpY2U6"] {
+        assert!(
+            !everything.contains(secret),
+            "{secret} leaked into {everything}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bad_proxy_credentials_are_refused_and_the_password_is_never_echoed() {
+    let proxy = FakeProxy::answering(
+        "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\n\r\n",
+    );
+    let harness = through(basic_row(&proxy), ProfileSetup::default()).await;
     let mut peer = harness.full_peer().await;
     let session = peer.open_session(&harness.profile_id).await;
 
     let answer = peer.execute(&session, "SELECT 1").await;
 
     assert_eq!(answer["type"], "error", "{answer}");
+    assert_eq!(answer["code"], "connect_failed", "{answer}");
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("credentials"), "{message}");
+    assert!(!message.contains("s3cret-proxy-password"), "{message}");
+    assert!(harness.database.executed().is_empty());
+}
+
+#[tokio::test]
+async fn a_locked_store_refuses_with_the_unlock_guidance_before_the_proxy_is_dialled() {
+    let proxy = FakeProxy::established();
+    let harness = through(
+        ProxyRow {
+            store_locked: true,
+            ..basic_row(&proxy)
+        },
+        ProfileSetup::default(),
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "secrets_locked", "{answer}");
+    assert!(proxy.saw_nothing(), "the proxy was never dialled");
+    assert!(harness.database.executed().is_empty());
+}
+
+#[tokio::test]
+async fn a_target_the_no_proxy_list_matches_connects_directly() {
+    let proxy = FakeProxy::established();
+    let harness = through(
+        ProxyRow {
+            no_proxy: Some("localhost, .internal"),
+            ..basic_row(&proxy)
+        },
+        ProfileSetup::default(),
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_ne!(answer["type"], "error", "{answer}");
+    assert!(
+        proxy.saw_nothing(),
+        "no_proxy keeps the proxy out of the way"
+    );
+    assert!(
+        harness
+            .database
+            .transported
+            .lock()
+            .expect("transported")
+            .is_empty()
+    );
+    assert_eq!(
+        harness
+            .database
+            .own_connects
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the connection is direct, with the proxy taken out of the profile"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_proxy_is_refused_instead_of_connecting_directly() {
+    let proxy = FakeProxy::established();
+    let harness = through(
+        ProxyRow {
+            enabled: false,
+            ..basic_row(&proxy)
+        },
+        ProfileSetup::default(),
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
     assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
     assert!(
         answer["message"]
             .as_str()
-            .is_some_and(|message| message.contains("proxy")),
+            .is_some_and(|m| m.contains("disabled")),
+        "{answer}"
+    );
+    assert!(proxy.saw_nothing());
+}
+
+#[tokio::test]
+async fn an_https_proxy_is_refused_with_its_reason() {
+    let proxy = FakeProxy::established();
+    let harness = through(
+        ProxyRow {
+            kind: ProxyKind::Https,
+            ..basic_row(&proxy)
+        },
+        ProfileSetup::default(),
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("HTTPS proxy")),
+        "{answer}"
+    );
+    assert!(proxy.saw_nothing());
+}
+
+#[tokio::test]
+async fn a_proxy_the_daemon_has_no_row_for_is_refused() {
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            via_proxy: true,
+            with_profile_store: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("not on this daemon")),
         "{answer}"
     );
     assert!(harness.database.executed().is_empty());
 }
 
 #[tokio::test]
+async fn a_profile_that_names_a_proxy_and_a_tunnel_is_refused_as_ambiguous() {
+    let proxy = FakeProxy::established();
+    let harness = through(
+        basic_row(&proxy),
+        ProfileSetup {
+            with_tunnel: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("ambiguous")),
+        "{answer}"
+    );
+    assert!(proxy.saw_nothing());
+}
+
+#[tokio::test]
+async fn a_driver_that_cannot_take_a_stream_is_refused_for_a_proxy_and_for_a_tunnel() {
+    for setup in [
+        ProfileSetup {
+            driver_without_streams: true,
+            ..ProfileSetup::default()
+        },
+        ProfileSetup {
+            driver_without_streams: true,
+            with_tunnel: true,
+            ..ProfileSetup::default()
+        },
+    ] {
+        let proxy = FakeProxy::established();
+        let named_tunnel = setup.with_tunnel;
+        let harness = if named_tunnel {
+            Harness::start_with(FakeDatabase::new(), setup).await
+        } else {
+            through(basic_row(&proxy), setup).await
+        };
+        let mut peer = harness.full_peer().await;
+        let session = peer.open_session(&harness.profile_id).await;
+
+        let answer = peer.execute(&session, "SELECT 1").await;
+
+        assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
+        let message = answer["message"].as_str().expect("a message");
+        assert!(message.contains("provided stream"), "{message}");
+        assert!(message.contains("local port"), "{message}");
+        assert!(proxy.saw_nothing(), "nothing was dialled");
+        assert!(harness.database.executed().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn the_schema_calls_refuse_a_proxied_profile_the_same_way() {
-    let harness = proxied().await;
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            via_proxy: true,
+            driver_without_streams: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
     let mut peer = harness.full_peer().await;
     let session = peer.open_session(&harness.profile_id).await;
 
@@ -52,8 +414,62 @@ async fn the_schema_calls_refuse_a_proxied_profile_the_same_way() {
 }
 
 #[tokio::test]
-async fn startup_hardening_records_why_a_proxied_profile_does_not_connect() {
-    let harness = proxied().await;
+async fn a_tunnel_the_bastion_refuses_fails_the_connect_and_opens_no_listener() {
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            with_tunnel: true,
+            unlocked_store: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+    let listening_before = own_listening_tcp_sockets();
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "connect_failed", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("127.0.0.1:1")),
+        "the refusal names the bastion: {answer}"
+    );
+    assert_eq!(own_listening_tcp_sockets(), listening_before);
+    assert!(harness.database.executed().is_empty());
+}
+
+#[tokio::test]
+async fn a_tunnel_that_needs_its_stored_password_refuses_while_the_store_is_locked() {
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            with_tunnel: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "secrets_locked", "{answer}");
+}
+
+#[tokio::test]
+async fn startup_hardening_records_why_an_ambiguous_profile_does_not_connect() {
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            via_proxy: true,
+            with_tunnel: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
 
     crate::daemon::egress::harden_loaded_profiles(&harness.server.state).await;
 
@@ -62,8 +478,39 @@ async fn startup_hardening_records_why_a_proxied_profile_does_not_connect() {
     assert!(
         manager
             .profile_load_error(id)
-            .is_some_and(|error| error.contains("proxy")),
+            .is_some_and(|error| error.contains("ambiguous")),
         "the agent path reads this error and refuses the profile"
     );
     assert_eq!(manager.profiles.len(), 1, "the profile is kept");
+    assert!(
+        manager.egress_transport().is_some(),
+        "hardening keeps the daemon's egress transport"
+    );
+}
+
+#[tokio::test]
+async fn a_daemon_without_an_egress_transport_never_connects_a_profile_that_names_a_hop() {
+    let proxy = FakeProxy::established();
+    let harness = through(basic_row(&proxy), ProfileSetup::default()).await;
+    {
+        let mut manager = harness.server.state.profile_manager.write().await;
+        let profiles = manager.profiles.clone();
+        *manager =
+            dbflux_core::ProfileManager::with_profiles_and_errors(profiles, Default::default());
+    }
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
+    assert!(proxy.saw_nothing());
+    assert_eq!(
+        harness
+            .database
+            .own_connects
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the driver was not left to open the hop itself"
+    );
 }

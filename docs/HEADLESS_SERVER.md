@@ -173,8 +173,8 @@ loopback exception below.
   a way around verification for a driver that has the gate.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
-- **Loopback exception.** A profile of another driver is served only when all of
-  these hold: it reaches its database through an SSH tunnel; it sets
+- **Loopback exception.** A profile of another driver is admitted by this TLS rule only
+  when all of these hold: it reaches its database through an SSH tunnel; it sets
   `egress_tunnel_loopback = "true"` in its connection settings; and the one
   `host:port` the driver dials is the bastion's own loopback (`127.0.0.1`, `::1`
   or `localhost`), with no value ref on `host` that could replace it before the
@@ -185,8 +185,62 @@ loopback exception below.
   addresses the server advertises, outside the tunnel, and the profile cannot prove
   what the server will advertise. The exception does not verify TLS: the SSH
   tunnel protects the hop to the bastion's loopback, but the database connection
-  itself uses whatever the profile asks for. A Redshift profile with
-  `ssl_mode=disable` is served and connects without TLS.
+  itself uses whatever the profile asks for. The exception relaxes TLS only. It
+  never lets a driver open a listener: a profile that goes through an SSH tunnel is
+  also subject to the next section, and only a driver that can take a provided
+  stream is served through one, so today the exception is taken by PostgreSQL,
+  MySQL and MariaDB, which have the gate and need no exception to be served.
+
+### Proxies and SSH tunnels without a local listener
+
+The daemon opens no TCP listener for an SSH tunnel or a proxy (the C6 row of the
+threat model, now enforced for SSH as well as for proxies). On a shared host a
+port on `127.0.0.1` is a door any local uid, an agent's included, could use to
+reach the database past the read-only flag, the environment rules, typed
+confirmation, approvals and audit. Instead the daemon hands the driver a
+connected stream to the database and the driver runs its whole protocol over it,
+TLS included, with the certificate verified against the real database host name:
+the hop only relays bytes.
+
+- **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
+  a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
+  PostgreSQL, MySQL and MariaDB. Every other driver is refused with
+  `egress_unverifiable` naming the driver and the drivers that are served, instead of
+  opening a listener. A profile that names both a proxy and a tunnel is refused as
+  ambiguous: which hop applies first and which one verifies the other is not
+  something the daemon guesses.
+- **Proxies.** HTTP CONNECT and SOCKS5, with no authentication or Basic /
+  username-and-password authentication. The proxy row is read from the daemon's own
+  database and its password from the encrypted store (`proxy_secret`); a locked
+  store refuses with `secrets_locked` before the proxy is dialled. The whole
+  handshake is bounded (15 s), header lines and counts are capped, SOCKS5 sends host
+  names for the proxy to resolve, and the answer is trusted for nothing but "the
+  tunnel is open": a non-2xx answer, a redirect, bad credentials (without echoing
+  them) and an NTLM or Negotiate challenge are refused with their reason. `no_proxy`
+  is honoured: a target it matches connects directly, with the proxy taken out of
+  the profile. A disabled proxy is refused, never connected around. **HTTPS proxies
+  are refused**: the stream a driver gets is a connected socket, and TLS to the proxy
+  itself cannot be part of one.
+- **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
+  host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is
+  never trusted on first use. The channel is bridged onto one end of a socket pair
+  inside the daemon, so there is no port and no forwarding thread bound to one. A
+  password or key passphrase comes from the store (`ssh_secret`).
+- **Cancel.** A cancel request (PostgreSQL's cancel packet, MySQL's `KILL QUERY`)
+  opens its own stream through the same hop and is verified the same way.
+- **Audit.** Every hop writes a `connection` row, `egress_hop`, naming who asked (the
+  operator's uid or the agent's client id), the profile, the target and the hop's
+  address. It never carries a proxy login, a password or a key.
+- **No listener, checked.** `dbflux_core::own_listening_tcp_sockets` lists the
+  listening sockets a process holds from the kernel's table; the daemon's tests
+  compare it before and after a connect through a proxy, a tunnel and a cancel.
+- **The desktop is unchanged.** Its connections keep opening the loopback tunnel
+  and proxy listener they always did; this applies to the daemon only.
+
+PostgreSQL and MySQL/MariaDB run over a provided stream through patched copies of
+the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and 130
+added lines; see each `VENDOR.md`), because the published crates only dial their
+own socket. The patches are meant to be replaced by an upstream entry point.
 
 ### Copying a profile with an SSH tunnel
 
@@ -248,11 +302,11 @@ each naming its field.
   well-formed user name and no-proxy list) and stored in the daemon's own proxy
   profiles under a fresh id that the copy references. A proxy that authenticates
   needs its password as the `proxy_secret` entry, kept in the store. The copy
-  completes. The daemon does not yet dial through a proxy, because that needs a
-  local listener, which daemon mode forbids (C1'), and a proxy hop it cannot verify
-  end to end: a session on such a profile answers `egress_unverifiable` on its
-  first statement, and the agent socket refuses the profile the same way, instead
-  of connecting directly and skipping the hop.
+  completes. The daemon dials through it without a local listener (see
+  [Proxies and SSH tunnels without a local listener](#proxies-and-ssh-tunnels-without-a-local-listener)),
+  on a driver that can take a provided stream; a profile of another driver
+  answers `egress_unverifiable` on its first statement, and the agent socket
+  refuses it the same way, instead of connecting directly and skipping the hop.
 
 A client that did not declare the capability and sends either field gets
 `not_supported`; its copy of a profile that references a saved profile gets the
@@ -404,7 +458,8 @@ frame, answers the ones with an `id` by id, and hands the rest to its event stre
   read-only, that part is `{"status": "unavailable", "reason": "…"}` and says why: the tool
   has no preview here, the connection is not a profile of this daemon, the driver cannot
   enforce read-only, the store is locked (`secrets_locked`), the profile goes through a
-  proxy (`egress_unverifiable`), the connection failed, the driver is not relational. The
+  proxy or tunnel it cannot give a stream (`egress_unverifiable`), the connection failed, the
+  driver is not relational. The
   daemon never fills a part in with a guess.
 
 The call is rate limited like any other operation, and **audited before it returns**: an
@@ -718,7 +773,7 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
 | `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
-| `egress_unverifiable` | The profile reaches its database through a proxy, which the daemon cannot yet dial through; the profile is kept and does not connect. |
+| `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, an HTTPS proxy, or not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 

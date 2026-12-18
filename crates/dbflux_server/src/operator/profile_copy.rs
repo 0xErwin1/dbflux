@@ -192,10 +192,13 @@ impl OperatorServer {
             ));
         }
         let mut manager = self.state.profile_manager.write().await;
-        match crate::daemon::egress::check_proxy_egress(&normalized.profile) {
+        match crate::daemon::egress::check_hop_egress(
+            &self.state.driver_registry,
+            &normalized.profile,
+        ) {
             // The agent socket connects through the same manager and reads
-            // the load error, so a profile that would skip its proxy is
-            // refused there as well.
+            // the load error, so a profile whose hop the daemon cannot give a
+            // stream is refused there as well.
             Err(refusal) => manager.add_with_load_error(normalized.profile, refusal.to_string()),
             Ok(()) => manager.add(normalized.profile),
         }

@@ -62,6 +62,21 @@ pub(super) struct FakeDatabase {
     /// The read-only enforcement each raw-SQL read call carried, by the name
     /// of the call, in order.
     pub(super) enforcements: Mutex<Vec<(String, ReadOnlyEnforcement)>>,
+    /// The connections the driver was given a provided stream for, with what
+    /// it was handed.
+    pub(super) transported: Mutex<Vec<TransportedConnect>>,
+    /// How many connections the driver opened on its own, without a stream.
+    pub(super) own_connects: AtomicUsize,
+}
+
+/// One connection made over a provided stream.
+pub(super) struct TransportedConnect {
+    /// The profile the driver was handed: the hop is already out of it.
+    pub(super) profile: ConnectionProfile,
+    pub(super) password: Option<String>,
+    pub(super) route: String,
+    /// What dialling the profile's target through the stream answered.
+    pub(super) dialled: Result<(), String>,
 }
 
 impl FakeDatabase {
@@ -77,6 +92,8 @@ impl FakeDatabase {
             cannot_enforce_read_only: false,
             calls: Mutex::new(Vec::new()),
             enforcements: Mutex::new(Vec::new()),
+            transported: Mutex::new(Vec::new()),
+            own_connects: AtomicUsize::new(0),
         }
     }
 
@@ -227,6 +244,46 @@ impl DbDriver for FakeDriver {
         _password: Option<&secrecy::SecretString>,
         _ssh_secret: Option<&secrecy::SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        self.database.own_connects.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeConnection {
+            database: Arc::clone(&self.database),
+        }))
+    }
+
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "test driver: mutex poisoning makes the fixture's recorded state untrustworthy, \
+            so aborting the test is intentional"
+    )]
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&secrecy::SecretString>,
+        _ssh_secret: Option<&secrecy::SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        // Dials the target the way a real driver would, so the hop is really
+        // exercised: the bytes of the handshake travel the stream.
+        let host = profile.config.single_dial_host().unwrap_or("db.internal");
+        let dialled = transport
+            .dial(host, 5432)
+            .map(drop)
+            .map_err(|error| error.to_string());
+        let failed = dialled.clone().err();
+        self.database
+            .transported
+            .lock()
+            .expect("transported")
+            .push(TransportedConnect {
+                profile: profile.clone(),
+                password: password
+                    .map(|value| secrecy::ExposeSecret::expose_secret(value).to_string()),
+                route: transport.route().via,
+                dialled,
+            });
+        if let Some(reason) = failed {
+            return Err(DbError::connection_failed(reason));
+        }
         Ok(Box::new(FakeConnection {
             database: Arc::clone(&self.database),
         }))
@@ -587,8 +644,17 @@ pub(super) struct ProfileSetup {
     /// How long a confirmation challenge lives; the server's default when
     /// `None`.
     pub(super) confirmation_ttl: Option<Duration>,
-    /// Whether the profile reaches its database through a saved proxy.
+    /// Whether the profile reaches its database through a saved proxy the
+    /// daemon does not have a row for.
     pub(super) via_proxy: bool,
+    /// A saved proxy the daemon has a row for, and what it keeps in its store.
+    pub(super) proxy_row: Option<ProxyRow>,
+    /// Whether the profile also names an inline SSH tunnel.
+    pub(super) with_tunnel: bool,
+    /// Whether the fake driver declares it cannot run over a provided stream.
+    pub(super) driver_without_streams: bool,
+    /// Whether the encrypted store exists and is unlocked.
+    pub(super) unlocked_store: bool,
     /// Whether the profile's password resolves through the encrypted store.
     pub(super) via_store: bool,
     /// How often the daemon looks for events to push; the server's default
@@ -596,6 +662,33 @@ pub(super) struct ProfileSetup {
     pub(super) event_poll: Option<Duration>,
     /// Whether the server has a profile database a copy can be saved into.
     pub(super) with_profile_store: bool,
+}
+
+/// A saved proxy the harness writes into the daemon's database, with its
+/// password in the encrypted store.
+pub(super) struct ProxyRow {
+    pub(super) kind: dbflux_core::ProxyKind,
+    pub(super) port: u16,
+    pub(super) username: Option<&'static str>,
+    pub(super) password: Option<&'static str>,
+    pub(super) no_proxy: Option<&'static str>,
+    pub(super) enabled: bool,
+    /// Leaves the store locked, so the proxy's password cannot be read.
+    pub(super) store_locked: bool,
+}
+
+impl Default for ProxyRow {
+    fn default() -> Self {
+        Self {
+            kind: dbflux_core::ProxyKind::Http,
+            port: 3128,
+            username: None,
+            password: None,
+            no_proxy: None,
+            enabled: true,
+            store_locked: false,
+        }
+    }
 }
 
 /// The passphrase of the store [`Harness::initialize_store`] creates.
@@ -660,6 +753,63 @@ impl Harness {
                 proxy_profile_id: proxy_id,
             });
         }
+        if setup.with_tunnel {
+            profile.config.assign_ssh_tunnel(
+                Some(dbflux_core::SshTunnelConfig {
+                    // A closed loopback port: the dial is refused at once.
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                    user: "ops".to_string(),
+                    auth_method: dbflux_core::SshAuthMethod::Password,
+                    ssh_config_host: None,
+                }),
+                None,
+            );
+        }
+        let profile_database = (setup.with_profile_store || setup.proxy_row.is_some()).then(|| {
+            let path = scratch.path().join("dbflux.db");
+            dbflux_storage::StorageRuntime::for_path(path.clone())
+                .expect("open the profile database");
+            path
+        });
+        let store_path = scratch.path().join("store.bin");
+        if let (Some(row), Some(database)) = (&setup.proxy_row, &profile_database) {
+            let mut proxy = dbflux_core::ProxyProfile::new("corp-proxy", row.kind);
+            proxy.host = "127.0.0.1".to_string();
+            proxy.port = row.port;
+            proxy.auth = match row.username {
+                Some(username) => dbflux_core::ProxyAuth::Basic {
+                    username: username.to_string(),
+                },
+                None => dbflux_core::ProxyAuth::None,
+            };
+            proxy.no_proxy = row.no_proxy.map(str::to_string);
+            proxy.enabled = row.enabled;
+            dbflux_app::config_loader::save_proxy_profile_at(database, &proxy)
+                .expect("save the proxy row");
+            profile.proxy_profile_id = Some(proxy.id);
+            profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
+                proxy_profile_id: proxy.id,
+            });
+            if let Some(password) = row.password {
+                let passphrase = crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec());
+                crate::store::Store::init(
+                    &store_path,
+                    &passphrase,
+                    &crate::store::Argon2Params::new(8, 1, 1),
+                )
+                .expect("initialize the store");
+                let writer = SecretStoreHandle::open(&store_path);
+                writer.unlock(&passphrase).expect("unlock the store");
+                writer
+                    .set(
+                        &profile.id.to_string(),
+                        crate::operator::PROXY_SECRET_ENTRY,
+                        &secrecy::SecretString::from(password.to_string()),
+                    )
+                    .expect("keep the proxy's password");
+            }
+        }
         let profile_id = profile.id.to_string();
 
         let audit_service =
@@ -678,6 +828,11 @@ impl Harness {
                 database: Arc::clone(&database),
                 metadata: {
                     let mut metadata = dbflux_driver_postgres::METADATA.clone();
+                    if setup.driver_without_streams {
+                        metadata
+                            .capabilities
+                            .remove(dbflux_core::DriverCapabilities::PROVIDED_STREAM);
+                    }
                     if database.cannot_enforce_read_only
                         && let Some(transactions) = metadata.transactions.as_mut()
                     {
@@ -709,21 +864,43 @@ impl Harness {
                 dbflux_core::NoopSecretStore,
             ))),
             mcp_enabled_by_default: true,
-            profile_store_path: setup.with_profile_store.then(|| {
-                let path = scratch.path().join("dbflux.db");
-                dbflux_storage::StorageRuntime::for_path(path.clone())
-                    .expect("open the profile database");
-                path
-            }),
+            profile_store_path: profile_database.clone(),
             closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hooks_enabled: false,
         };
 
-        let mut server = OperatorServer::new(
-            state,
-            SecretStoreHandle::open(scratch.path().join("store.bin")),
-            DaemonLimits::new(8, Duration::from_secs(120)),
-        );
+        // The daemon wires its egress transport once at startup; the harness
+        // does it the same way, so every connect path meets the real planner.
+        let store = SecretStoreHandle::open(&store_path);
+        let proxy_password_kept = setup
+            .proxy_row
+            .as_ref()
+            .is_some_and(|row| row.password.is_some());
+        if setup.unlocked_store && !proxy_password_kept {
+            crate::store::Store::init(
+                &store_path,
+                &crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()),
+                &crate::store::Argon2Params::new(8, 1, 1),
+            )
+            .expect("initialize the store");
+        }
+        let proxy_store_locked = setup.proxy_row.as_ref().is_some_and(|row| row.store_locked);
+        if setup.unlocked_store || (proxy_password_kept && !proxy_store_locked) {
+            store
+                .unlock(&crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()))
+                .expect("unlock the store");
+        }
+        let transports = Arc::new(crate::daemon::transport::DaemonTransports::new(
+            &state,
+            store.clone(),
+        ));
+        state
+            .profile_manager
+            .write()
+            .await
+            .set_egress_transport(transports);
+        let mut server =
+            OperatorServer::new(state, store, DaemonLimits::new(8, Duration::from_secs(120)));
         if let Some(ttl) = setup.cursor_ttl {
             server = server.with_cursor_ttl(ttl);
         }

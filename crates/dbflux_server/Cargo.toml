@@ -93,6 +93,8 @@ dbflux_cli.workspace = true
 # `parse_host_key_pin` validates the bastion pin a copied profile carries, with
 # the same parser the drivers apply when they connect (C1).
 dbflux_ssh.workspace = true
+# The proxy hop the daemon dials without a local listener (C6).
+dbflux_proxy.workspace = true
 # rustls 0.23 refuses to auto-select a crypto provider when more than one
 # backend is linked. The workspace links several (the AWS SDK pulls `ring`,
 # reqwest and the TLS drivers pull `aws-lc-rs`), so this binary installs a

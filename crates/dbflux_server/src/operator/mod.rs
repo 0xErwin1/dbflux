@@ -69,6 +69,8 @@ use dbflux_mcp_server::daemon::IdleTimeout;
 use tokio::io::WriteHalf;
 use tokio::net::UnixStream;
 
+pub(crate) use copy::SSH_SECRET_ENTRY;
+pub(crate) use inline_access::PROXY_SECRET_ENTRY;
 pub use limits::{
     CANCEL_BURST, CANCELS_PER_SECOND, MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID,
     REQUEST_BURST, REQUESTS_PER_SECOND,

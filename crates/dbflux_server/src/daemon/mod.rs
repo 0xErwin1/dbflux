@@ -23,6 +23,7 @@
 
 mod config;
 pub(crate) mod egress;
+pub(crate) mod transport;
 
 use std::fmt;
 use std::io;
@@ -238,6 +239,16 @@ async fn start_serving(
             message: conflict.message,
         })
     })?;
+
+    // C6: a proxy or an SSH tunnel is never a listener on this host. Every
+    // connect path, the agents' and the operator's, asks this transport how a
+    // profile reaches its database and hands the driver a stream.
+    let transports = std::sync::Arc::new(transport::DaemonTransports::new(&state, store.clone()));
+    state
+        .profile_manager
+        .write()
+        .await
+        .set_egress_transport(transports);
 
     let agent_policy = PeerPolicy::from_identity_map(settings.identities());
     let limits: DaemonLimits = settings.limits().clone();
