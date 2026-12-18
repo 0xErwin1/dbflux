@@ -2822,3 +2822,45 @@ fn a_saved_tunnel_copy_whose_audit_row_cannot_be_written_is_rolled_back_with_its
     assert!(remaining.is_empty(), "the proxy row left with the copy: {remaining:?}");
     drop(daemon);
 }
+
+// ---------------------------------------------------------------------------
+// The store's status and the hints of a refused unlock (store_status)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_store_status_follows_the_lock_and_names_no_one() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, _) = start_with_locked_store(scratch.path());
+    let (mut client, hello) =
+        OperatorClient::connect_declaring(&daemon.operator_socket_path(), &["store_status"]);
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .expect("the capabilities")
+            .contains(&json!("store_status")),
+        "{hello}"
+    );
+
+    let (answer, raw) = client.request(json!({"op": "store_status"}));
+    assert_eq!(answer["type"], "store_status", "{raw}");
+    assert_eq!(answer["state"], "locked", "{raw}");
+    assert_eq!(answer["unavailable_profiles"], 1, "the store-backed profile: {raw}");
+    assert_eq!(answer["agent_calls_refused"], 0, "{raw}");
+    assert!(
+        answer["started_at_epoch_ms"].as_i64().expect("a start time") > 1_700_000_000_000,
+        "{raw}"
+    );
+
+    // Wrong passphrases report the attempts left; a client that did not
+    // declare the capability sees the plain refusal.
+    let (answer, raw) = unlock(&mut client, "a wrong passphrase");
+    assert_eq!(answer["type"], "unlock_refused", "{raw}");
+    assert_eq!(answer["attempts_left"], 2, "{raw}");
+    let (mut plain, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = unlock(&mut plain, "a wrong passphrase");
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert!(answer.get("attempts_left").is_none(), "{raw}");
+
+    let (answer, raw) = client.request(json!({"op": "store_status"}));
+    assert_eq!(answer["state"], "locked", "{raw}");
+}

@@ -36,13 +36,20 @@ pub const STORE_PROVIDER_ID: &str = "store";
 pub struct StoreSecretProvider {
     store: SecretStoreHandle,
     lock_observed: Option<Arc<AtomicBool>>,
+    /// Whether a refusal because the store cannot resolve is counted on the
+    /// store handle as a refusal of the agent socket.
+    counts_agent_refusals: bool,
 }
 
 impl StoreSecretProvider {
+    /// The provider the agent socket resolves through: every resolution the
+    /// locked or missing store refuses is counted on the handle, which is what
+    /// the operator's store status reports.
     pub fn new(store: SecretStoreHandle) -> Self {
         Self {
             store,
             lock_observed: None,
+            counts_agent_refusals: true,
         }
     }
 
@@ -56,6 +63,7 @@ impl StoreSecretProvider {
         Self {
             store,
             lock_observed: Some(observed),
+            counts_agent_refusals: false,
         }
     }
 }
@@ -103,6 +111,9 @@ impl DynSecretProvider for StoreSecretProvider {
             if let Some(refusal) = super::secrets_locked_message(&error) {
                 if let Some(observed) = &self.lock_observed {
                     observed.store(true, Ordering::SeqCst);
+                }
+                if self.counts_agent_refusals {
+                    self.store.note_agent_refusal();
                 }
                 // The typed refusal the MCP layer surfaces verbatim: the lock
                 // itself, and the stale unlocked slot whose store was removed

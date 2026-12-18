@@ -49,6 +49,7 @@ mod server;
 mod sessions;
 mod shutdown;
 mod statement;
+mod store_status;
 mod tasks;
 mod transport;
 mod tunnel;
@@ -110,6 +111,7 @@ struct ClientFeatures {
     typed_confirmation: bool,
     driver_tunnel: bool,
     copy_inline_access: bool,
+    store_status: bool,
 }
 
 impl ClientFeatures {
@@ -120,6 +122,7 @@ impl ClientFeatures {
             typed_confirmation: capabilities.contains(&OperatorCapability::TypedConfirmation),
             driver_tunnel: capabilities.contains(&OperatorCapability::DriverTunnel),
             copy_inline_access: capabilities.contains(&OperatorCapability::CopyInlineAccess),
+            store_status: capabilities.contains(&OperatorCapability::StoreStatus),
         }
     }
 }
@@ -131,6 +134,16 @@ struct ChannelError {
     /// The challenge that lets the operator answer this refusal, when it can
     /// be answered.
     confirmation: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
+    /// How many unlock attempts are left and how long to wait, on a refused
+    /// unlock.
+    unlock_hints: Option<UnlockHints>,
+}
+
+/// What a refused unlock tells a client that declared `store_status`.
+#[derive(Debug, Clone, Copy)]
+struct UnlockHints {
+    attempts_left: u32,
+    retry_after_ms: u64,
 }
 
 impl ChannelError {
@@ -139,7 +152,16 @@ impl ChannelError {
             code,
             message: message.into(),
             confirmation: None,
+            unlock_hints: None,
         }
+    }
+
+    fn with_unlock_hints(mut self, attempts_left: u32, retry_after_ms: u64) -> Self {
+        self.unlock_hints = Some(UnlockHints {
+            attempts_left,
+            retry_after_ms,
+        });
+        self
     }
 
     fn with_challenge(
@@ -148,6 +170,22 @@ impl ChannelError {
     ) -> Self {
         self.confirmation = challenge;
         self
+    }
+
+    /// The reply that carries this refusal for request `id`, to a client with
+    /// `features`: a refused unlock reaches one that declared `store_status`
+    /// with its hints, and every other client with the error it always got.
+    fn into_response_for(self, id: u64, features: ClientFeatures) -> OperatorResponse {
+        match self.unlock_hints {
+            Some(hints) if features.store_status => OperatorResponse::unlock_refused(
+                id,
+                self.code,
+                self.message,
+                hints.attempts_left,
+                hints.retry_after_ms,
+            ),
+            _ => self.into_response(id),
+        }
     }
 
     /// The reply that carries this refusal for request `id`.

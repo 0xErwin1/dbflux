@@ -97,6 +97,10 @@ pub enum OperatorCapability {
     /// with a typed reason. A client that did not declare it gets the refusals
     /// it always got.
     CopyInlineAccess,
+    /// The store's status: `store_status` answers whether the encrypted store
+    /// is locked, when the daemon started and what the lock has cost, and an
+    /// unlock refusal carries `attempts_left` and `retry_after_ms`.
+    StoreStatus,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -106,7 +110,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 10] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 11] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -117,6 +121,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 10] = [
     OperatorCapability::TypedConfirmation,
     OperatorCapability::DriverTunnel,
     OperatorCapability::CopyInlineAccess,
+    OperatorCapability::StoreStatus,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -335,6 +340,19 @@ pub struct PageInfo {
     pub cursor_unavailable: Option<String>,
 }
 
+/// Whether the encrypted store can resolve right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreState {
+    /// The store file exists and no key is held: nothing resolves until the
+    /// operator unlocks it.
+    Locked,
+    /// A key is held and entries resolve.
+    Unlocked,
+    /// No store file exists; `dbflux-server store init` has not run.
+    NotInitialized,
+}
+
 /// One pending agent execution, as the approvals list reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApprovalSummary {
@@ -505,6 +523,9 @@ pub enum OperatorOp {
     UnlockStore {
         passphrase: SecretValue,
     },
+    /// The store's state, the daemon's start time and what a locked store has
+    /// cost so far. Needs [`OperatorCapability::StoreStatus`].
+    StoreStatus,
 }
 
 fn default_audit_limit() -> u32 {
@@ -524,6 +545,7 @@ impl OperatorOp {
             | Self::SchemaForDatabase { .. }
             | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
             Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
+            Self::StoreStatus => Some(OperatorCapability::StoreStatus),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
             Self::CopyProfile {
                 ssh_tunnel_profile,
@@ -656,6 +678,20 @@ pub enum OperatorReply {
         events: Vec<AuditEventSummary>,
     },
     StoreUnlocked,
+    /// The answer to `store_status`.
+    StoreStatus {
+        state: StoreState,
+        /// When the daemon started, in milliseconds since the Unix epoch: the
+        /// desktop shows "restarted N ago" from it.
+        started_at_epoch_ms: i64,
+        /// How many profiles cannot resolve a value or a tunnel password while
+        /// the store is not unlocked; zero once it is.
+        unavailable_profiles: u32,
+        /// How many store resolutions were refused since the daemon started
+        /// because the store was locked or missing, on behalf of the agent
+        /// socket. A count: it names no agent and no call.
+        agent_calls_refused: u64,
+    },
     Error {
         code: String,
         message: String,
@@ -664,6 +700,21 @@ pub enum OperatorReply {
         /// and whose statement the operator can still confirm.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation: Option<ConfirmationChallenge>,
+    },
+    /// An unlock the daemon did not accept (`wrong_passphrase` or
+    /// `unlock_throttled`), sent instead of an `error` reply to a client that
+    /// declared [`OperatorCapability::StoreStatus`]. It is a reply of its own
+    /// so that no existing `error` shape grows: a client that did not declare
+    /// the capability is sent the `error` it always got.
+    UnlockRefused {
+        code: String,
+        message: String,
+        /// How many wrong passphrases are left before the daemon makes the uid
+        /// wait; `0` once it does.
+        attempts_left: u32,
+        /// How long until the next attempt is checked, in milliseconds; `0`
+        /// when it may try now.
+        retry_after_ms: u64,
     },
 }
 
@@ -684,6 +735,26 @@ impl OperatorResponse {
                 code: code.into(),
                 message: message.into(),
                 confirmation: None,
+            },
+        }
+    }
+
+    /// A refused unlock for `id` that tells the operator how many attempts are
+    /// left and how long to wait.
+    pub fn unlock_refused(
+        id: u64,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        attempts_left: u32,
+        retry_after_ms: u64,
+    ) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::UnlockRefused {
+                code: code.into(),
+                message: message.into(),
+                attempts_left,
+                retry_after_ms,
             },
         }
     }
@@ -1203,6 +1274,53 @@ mod tests {
     fn the_new_capability_has_its_snake_case_name_and_an_older_peer_reads_it_as_unknown() {
         let line = serde_json::to_string(&OperatorCapability::CopyInlineAccess).expect("name");
         assert_eq!(line, r#""copy_inline_access""#);
+    }
+
+    #[test]
+    fn the_store_status_operation_needs_its_capability_and_round_trips() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::StoreStatus));
+        assert_eq!(
+            OperatorOp::StoreStatus.required_capability(),
+            Some(OperatorCapability::StoreStatus)
+        );
+        let line = serde_json::to_string(&request(5, Some(1), OperatorOp::StoreStatus))
+            .expect("serialize");
+        assert!(line.contains(r#""op":"store_status""#), "{line}");
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parse");
+        assert!(matches!(parsed.op, OperatorOp::StoreStatus));
+
+        let reply = serde_json::to_string(&OperatorResponse {
+            id: 5,
+            reply: OperatorReply::StoreStatus {
+                state: StoreState::NotInitialized,
+                started_at_epoch_ms: 1_700_000_000_000,
+                unavailable_profiles: 2,
+                agent_calls_refused: 9,
+            },
+        })
+        .expect("serialize");
+        assert!(reply.contains(r#""type":"store_status""#), "{reply}");
+        assert!(reply.contains(r#""state":"not_initialized""#), "{reply}");
+    }
+
+    #[test]
+    fn a_refused_unlock_reply_carries_the_hints_and_the_plain_error_does_not() {
+        let refused = serde_json::to_value(OperatorResponse::unlock_refused(
+            3,
+            error_code::WRONG_PASSPHRASE,
+            "no",
+            2,
+            0,
+        ))
+        .expect("serialize");
+        assert_eq!(refused["type"], "unlock_refused");
+        assert_eq!(refused["attempts_left"], 2);
+        assert_eq!(refused["retry_after_ms"], 0);
+
+        let plain = serde_json::to_value(OperatorResponse::error(3, "wrong_passphrase", "no"))
+            .expect("serialize");
+        assert_eq!(plain["type"], "error");
+        assert!(plain.get("attempts_left").is_none(), "{plain}");
     }
 
     #[test]

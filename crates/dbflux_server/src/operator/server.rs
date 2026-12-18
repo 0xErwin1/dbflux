@@ -59,6 +59,8 @@ pub struct OperatorServer {
     pub(super) retained_budget: Arc<RetainedBudget>,
     /// How long a confirmation challenge stays good after it is issued.
     pub(super) confirmation_ttl: Duration,
+    /// When the daemon started, in milliseconds since the Unix epoch.
+    pub(super) started_at_epoch_ms: i64,
 }
 
 impl OperatorServer {
@@ -80,6 +82,7 @@ impl OperatorServer {
             cursor_ttl: DEFAULT_CURSOR_TTL,
             retained_budget: RetainedBudget::new(RETAINED_BYTES_BUDGET, max_connections),
             confirmation_ttl: DEFAULT_CONFIRMATION_TTL,
+            started_at_epoch_ms: now_epoch_ms(),
         }
     }
 
@@ -123,6 +126,7 @@ impl OperatorServer {
             cursor_ttl: self.cursor_ttl,
             retained_budget: Arc::clone(&self.retained_budget),
             confirmation_ttl: self.confirmation_ttl,
+            started_at_epoch_ms: self.started_at_epoch_ms,
         }
     }
 
@@ -256,4 +260,12 @@ impl OperatorServer {
         statements.stop_all().await;
         self.close_owned_sessions(connection_id).await;
     }
+}
+
+/// The wall clock as milliseconds since the Unix epoch; zero for a clock set
+/// before it.
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }

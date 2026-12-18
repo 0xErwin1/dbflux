@@ -259,6 +259,46 @@ A client that did not declare the capability and sends either field gets
 refusal it always got. The copy is audited, undone when its audit row cannot be
 written (the proxy row included), and its values are zeroized like any other.
 
+### The store's status
+
+`store_status`, advertised as `store_status`, tells the desktop what an unlock
+prompt and its notices need without sending a passphrase:
+
+```json
+{"op": "store_status"}
+{"id": 7, "type": "store_status", "state": "locked",
+ "started_at_epoch_ms": 1765843200000, "unavailable_profiles": 3, "agent_calls_refused": 12}
+```
+
+- `state` is `locked`, `unlocked` or `not_initialized` (no store file: `dbflux-server
+  store init` has not run).
+- `started_at_epoch_ms` is when the daemon started; the desktop shows "restarted N ago"
+  from it, which is how an operator learns the daemon restarted and the store is locked
+  again.
+- `unavailable_profiles` counts the profiles that need the store to connect (a value
+  that resolves through it, or an inline tunnel that authenticates with a password)
+  while it is not unlocked; it is `0` once it is.
+- `agent_calls_refused` counts, since the daemon started, the resolutions the agent
+  socket asked of the store and was refused because it was locked or missing. It is a
+  count and names no agent and no call. A call that needs several entries counts each
+  one the store refused.
+
+A refused unlock tells a client that declared `store_status` how it stands. Instead
+of an `error`, the daemon answers `unlock_refused`:
+
+```json
+{"id": 9, "type": "unlock_refused", "code": "wrong_passphrase", "message": "…",
+ "attempts_left": 2, "retry_after_ms": 0}
+```
+
+`code` is `wrong_passphrase` or `unlock_throttled`. `attempts_left` is how many wrong
+passphrases remain before the uid has to wait (the first three are free; `0` once the
+wait has started), and `retry_after_ms` is how long until an attempt is checked again
+(`0` while attempts are free). Both are the daemon's own throttle, so the desktop shows
+them and never counts for itself. A client that did not declare the capability gets the
+`error` reply it always got, and `store_status` itself is refused with `not_supported`
+on its connection.
+
 ### Operator statements
 
 A statement through the operator channel follows the profile's read-only flag, its
@@ -360,6 +400,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
 | `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
 | `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
+| `store_status` | `store_status`, and `unlock_refused` replies with the attempts left and the wait. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 
 ### The driver tunnel

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use dbflux_ipc::daemon_socket::SecretValue;
 use dbflux_ipc::daemon_socket::error_code;
 
+use super::limits::retry_millis;
 use super::{ChannelError, OperatorServer, audit, lock_or_recover};
 use crate::store::{Passphrase, Store, StoreError, StoreStatus};
 
@@ -72,6 +73,11 @@ impl UnlockThrottle {
     }
 }
 
+/// A wait in whole milliseconds, rounded up, as the hints carry it.
+fn wait_millis(wait: Duration) -> u64 {
+    u64::try_from(retry_millis(wait)).unwrap_or(u64::MAX)
+}
+
 impl OperatorServer {
     /// Unlocks the encrypted secret store with the operator's passphrase
     /// (C9'). A wrong passphrase is refused and counted; the count is what the
@@ -126,7 +132,8 @@ impl OperatorServer {
                  checked, retry in {} s",
                 wait.as_secs().max(1)
             ),
-        ))
+        )
+        .with_unlock_hints(0, wait_millis(wait)))
     }
 
     /// Derives the store's keys from `passphrase` on the blocking pool and
@@ -173,7 +180,12 @@ impl OperatorServer {
 
     /// Counts and audits one wrong passphrase.
     async fn refuse_wrong_passphrase(&self, uid: u32) -> ChannelError {
-        let count = lock_or_recover(&self.unlock_throttle).record_failure(uid, Instant::now());
+        let (count, wait) = {
+            let mut throttle = lock_or_recover(&self.unlock_throttle);
+            let now = Instant::now();
+            let count = throttle.record_failure(uid, now);
+            (count, throttle.wait_remaining(uid, now))
+        };
         audit::write(
             &self.state,
             audit::unlock_refused_event(uid, self.store.path(), count),
@@ -186,6 +198,10 @@ impl OperatorServer {
                 "the passphrase is wrong (refusal {count} in a row); the store keeps its \
                  state"
             ),
+        )
+        .with_unlock_hints(
+            UNLOCK_FREE_ATTEMPTS.saturating_sub(count),
+            wait.map_or(0, wait_millis),
         )
     }
 }

@@ -309,7 +309,7 @@ impl OperatorServer {
         };
         match result {
             Ok(reply) => OperatorResponse { id, reply },
-            Err(failure) => failure.into_response(id),
+            Err(failure) => failure.into_response_for(id, features),
         }
     }
 
@@ -426,6 +426,16 @@ impl OperatorServer {
             OperatorOp::UnlockStore { passphrase } => {
                 self.unlock_store(uid, passphrase).await?;
                 Ok(OperatorReply::StoreUnlocked)
+            }
+            OperatorOp::StoreStatus => {
+                if !features.store_status {
+                    return Err(ChannelError::new(
+                        error_code::NOT_SUPPORTED,
+                        "this connection did not declare the store_status capability in its \
+                         hello, so the daemon does not serve the store's status on it",
+                    ));
+                }
+                Ok(self.store_status().await)
             }
             _ => Err(ChannelError::new(
                 error_code::INTERNAL,

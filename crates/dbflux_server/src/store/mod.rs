@@ -282,6 +282,9 @@ struct HandleInner {
     /// The newest generation this process read, kept across lock and unlock so
     /// an older copy put back under the daemon stays refused (threat model).
     floor: GenerationFloor,
+    /// How many resolutions the agent socket's provider had refused because
+    /// the store could not resolve, since the handle was opened.
+    agent_refusals: std::sync::atomic::AtomicU64,
 }
 
 impl SecretStoreHandle {
@@ -292,8 +295,25 @@ impl SecretStoreHandle {
                 path: path.into(),
                 unlocked: RwLock::new(None),
                 floor: GenerationFloor::default(),
+                agent_refusals: std::sync::atomic::AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Counts one resolution the agent socket's provider was refused because
+    /// the store was locked or missing.
+    pub(crate) fn note_agent_refusal(&self) {
+        self.inner
+            .agent_refusals
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many resolutions the agent socket's provider was refused since the
+    /// daemon started: a count, never a name.
+    pub fn agent_refusals(&self) -> u64 {
+        self.inner
+            .agent_refusals
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn path(&self) -> &Path {

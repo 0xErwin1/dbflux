@@ -539,7 +539,12 @@ pub(super) struct ProfileSetup {
     pub(super) confirmation_ttl: Option<Duration>,
     /// Whether the profile reaches its database through a saved proxy.
     pub(super) via_proxy: bool,
+    /// Whether the profile's password resolves through the encrypted store.
+    pub(super) via_store: bool,
 }
+
+/// The passphrase of the store [`Harness::initialize_store`] creates.
+pub(super) const STORE_PASSPHRASE: &[u8] = b"a passphrase for the harness store";
 
 /// The operator uid every peer connects as.
 const PEER_UID: u32 = 4242;
@@ -554,6 +559,8 @@ const FULL_CAPABILITIES: &[&str] = &[
     "result_paging",
     "typed_confirmation",
     "driver_tunnel",
+    "copy_inline_access",
+    "store_status",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -579,6 +586,16 @@ impl Harness {
         );
         profile.read_only_flag = setup.read_only;
         profile.environment_rule_override = setup.environment_rule;
+        if setup.via_store {
+            profile.value_refs.insert(
+                "password".to_string(),
+                dbflux_core::ValueRef::Secret {
+                    provider: crate::store::STORE_PROVIDER_ID.to_string(),
+                    locator: format!("{}/password", profile.id),
+                    json_key: None,
+                },
+            );
+        }
         if setup.via_proxy {
             let proxy_id = uuid::Uuid::new_v4();
             profile.proxy_profile_id = Some(proxy_id);
@@ -702,6 +719,17 @@ impl Harness {
             vec!["environment_confirm_typed".to_string()],
         );
         token
+    }
+
+    /// Creates the encrypted store under the server's handle and leaves it
+    /// locked; the passphrase is [`STORE_PASSPHRASE`].
+    pub(super) fn initialize_store(&self) {
+        crate::store::Store::init(
+            self.server.store.path(),
+            &crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()),
+            &crate::store::Argon2Params::new(8, 1, 1),
+        )
+        .expect("initialize the store");
     }
 
     /// The audit rows the daemon has written, newest first.
