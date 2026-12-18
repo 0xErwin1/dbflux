@@ -29,6 +29,7 @@
 | InfluxDB | 时序 | InfluxQuery | 认证、多数据库、分页、CSV/JSON 导出 | 同一个 crate 同时支持 v1 与 v2；两者都支持 InfluxQL，仅 v2 支持 Flux；只读（不支持 INSERT/UPDATE/DELETE）；不支持事务。 |
 | ClickHouse | 关系型 | SQL | 多数据库、视图、认证、分页、排序、筛选、分组、join、CTE、窗口函数、CSV/JSON 导出 | 走 HTTP(S)，包括 ClickHouse Cloud；DBFlux 的集成以读取为主，不支持结构化变更、DDL、事务、SSH 隧道或查询参数。 |
 | Trino | 关系型 | SQL | 多数据库（目录）、Schema、视图、认证（经 HTTPS 的密码）、分页、排序、筛选、分组、join、CTE、窗口函数、CSV/JSON 导出、查询取消、行数限制 | 通过 REST 客户端协议连接协调器；写入取决于各目录背后的连接器，因此不提供结构化变更、DDL 或事务；不支持 SSH 隧道、查询参数、Kerberos/OAuth/JWT 或 spooling 协议。 |
+| Presto | 关系型 | SQL | 多数据库（目录）、Schema、视图、认证（经 HTTPS 的密码）、分页、排序、筛选、分组、join、CTE、窗口函数、CSV/JSON 导出、查询取消、行数限制 | 通过 REST 客户端协议连接协调器；已在 Presto 0.300 上验证；写入取决于各目录背后的连接器，因此不提供结构化变更、DDL 或事务；不支持 SSH 隧道、查询参数、Kerberos/OAuth/JWT 或实例仪表板。 |
 | TursoDB | 关系型 | SQL | 认证令牌、视图、索引、外键、CHECK/唯一约束、预编译语句、插入/更新/删除、分页、排序、筛选、CSV/JSON 导出、事务、事务性 DDL、多语句 | 走 HTTP 的远程 Turso / libSQL（`libsql://`，本地 `sqld` 用 `http://`）；交互式事务在每个文档独立的服务端流上运行；不支持查询取消、SSH 隧道、副本或切换数据库。 |
 | DuckDB | 关系型 | SQL | 多数据库、schema、视图、索引、外键、CHECK/唯一约束、预编译语句、带 RETURNING 的插入/更新/删除、分页、排序、筛选、CSV/JSON 导出、事务、事务性 DDL、查询取消、行数限制、只读强制、多语句 | 嵌入式文件或内存数据库；连接时挂载 DuckLake 目录；同一文件只能由一个进程以写模式打开；不支持语句超时。 |
 | Amazon S3 | 对象存储 | Custom("S3") | 认证（profile/SSO 或静态凭据、自定义端点）、存储桶浏览、分页的对象导航、预览、完整 CRUD、预签名 URL | 兼容 S3（Cloudflare R2、MinIO）；不支持分段上传/传输面板，不支持内嵌 PDF 查看器，不支持生命周期/ACL 管理或 S3 Select。 |
@@ -83,6 +84,10 @@ AWS CloudWatch Logs 驱动程序，通过 `StartQuery` 执行查询，时间范�
 ### Trino
 
 面向 Trino 协调器的关系型 SQL 驱动程序，走其 REST 客户端协议。目录显示为数据库，Schema 把各自的表和视图分组；元数据从每个目录的 `information_schema` 读取。它会跟随 `nextUri` 分页，可取消正在运行的查询，遵守请求的行数限制，并把 Trino 类型映射为列类型，使排序、筛选与图表可用。写入取决于各目录背后的连接器，因此数据网格不提供结构化变更，DBFlux 也不声明 DDL 或事务契约；在编辑器中输入的语句仍会执行。参见 [`crates/dbflux_driver_trino/README.md`](../crates/dbflux_driver_trino/README.md)。
+
+### Presto
+
+面向 Presto 协调器的关系型 SQL 驱动程序，与 Trino 使用同一套 REST 客户端协议，并建立在 Trino 驱动程序的客户端之上，而不是复制它。目录、Schema、分页、取消、行数限制与列类型的行为与 Trino 相同。差异在驱动程序内部处理：`X-Presto-` 请求头、通过会话属性 `offset_clause_enabled` 逐条语句启用的 `OFFSET`、Presto 以语法错误形式报告的缺失对象，以及以 JSON 文本到达的 array、map 与 row 值。已在 Presto 0.300 上验证。写入取决于各目录背后的连接器，因此数据网格不提供结构化变更，DBFlux 也不声明 DDL 或事务契约。参见 [`crates/dbflux_driver_presto/README.md`](../crates/dbflux_driver_presto/README.md)。
 
 ### TursoDB
 

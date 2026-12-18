@@ -27,7 +27,7 @@ Abre el Connection Manager para crear o editar conexiones:
 El Connection Manager muestra un selector de drivers. Los drivers disponibles
 dependen de los features con los que se compiló el binario; el build estándar
 incluye SQLite, PostgreSQL, MySQL/MariaDB, Microsoft SQL Server, Amazon
-Redshift, ClickHouse, Trino, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch
+Redshift, ClickHouse, Trino, Presto, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch
 Logs, Amazon S3 y AWS Secrets. El selector agrupa los drivers por categoría:
 Relacional, Documentos, Clave-valor, Series temporales y logs, Almacenamiento de
 objetos, y Almacenes de secretos.

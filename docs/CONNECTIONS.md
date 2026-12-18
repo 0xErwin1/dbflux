@@ -27,7 +27,7 @@ Open the Connection Manager to create or edit connections:
 The Connection Manager presents a driver picker. Available drivers depend on the
 features the binary was built with; the standard build includes SQLite,
 PostgreSQL, MySQL/MariaDB, Microsoft SQL Server, Amazon Redshift, ClickHouse,
-Trino, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, and
+Trino, Presto, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, and
 AWS Secrets. The picker groups drivers by category: Relational, Document,
 Key-value, Time series and logs, Object storage, and Secret stores. Externally registered RPC drivers also appear here
 when configured (see `docs/RPC_SERVICES_CONFIG.md`).

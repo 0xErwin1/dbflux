@@ -33,6 +33,7 @@
 | InfluxDB | 시계열 | InfluxQuery | 인증, 여러 데이터베이스, 페이지 나누기, CSV/JSON 내보내기 | v1과 v2를 하나의 크레이트에서 지원, 두 버전 모두 InfluxQL, Flux는 v2 전용, 읽기 전용(INSERT/UPDATE/DELETE 없음), 트랜잭션 없음. |
 | ClickHouse | 관계형 | SQL | 여러 데이터베이스, 뷰, 인증, 페이지 나누기, 정렬, 필터, 그룹화, 조인, CTE, 윈도우, CSV/JSON 내보내기 | HTTP(S), ClickHouse Cloud 포함, 구조화된 변경, DDL, 트랜잭션, SSH 터널링, 쿼리 매개변수가 없는 읽기 중심 DBFlux 통합. |
 | Trino | 관계형 | SQL | 여러 데이터베이스(카탈로그), 스키마, 뷰, 인증(HTTPS를 통한 비밀번호), 페이지 나누기, 정렬, 필터, 그룹화, 조인, CTE, 윈도우, CSV/JSON 내보내기, 쿼리 취소, 행 제한 | 코디네이터에 대한 REST 클라이언트 프로토콜, 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 구조화된 변경, DDL, 트랜잭션을 제공하지 않으며 SSH 터널링, 쿼리 매개변수, Kerberos/OAuth/JWT, 스풀링 프로토콜은 없음. |
+| Presto | 관계형 | SQL | 여러 데이터베이스(카탈로그), 스키마, 뷰, 인증(HTTPS를 통한 비밀번호), 페이지 나누기, 정렬, 필터, 그룹화, 조인, CTE, 윈도우, CSV/JSON 내보내기, 쿼리 취소, 행 제한 | 코디네이터에 대한 REST 클라이언트 프로토콜, Presto 0.300에서 검증됨, 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 구조화된 변경, DDL, 트랜잭션을 제공하지 않으며 SSH 터널링, 쿼리 매개변수, Kerberos/OAuth/JWT, 인스턴스 대시보드는 없음. |
 | TursoDB | 관계형 | SQL | 인증 토큰, 뷰, 인덱스, 외래 키, CHECK/UNIQUE 제약 조건, 프리페어드 스테이트먼트, 삽입/업데이트/삭제, 페이지 나누기, 정렬, 필터, CSV/JSON 내보내기, 트랜잭션, 트랜잭션 DDL, 다중 문 | HTTP를 통한 원격 Turso / libSQL(`libsql://`, 로컬 `sqld`는 `http://`), 대화형 트랜잭션은 문서별 서버 스트림에서 실행, 쿼리 취소, SSH 터널, 복제본, 데이터베이스 전환 없음. |
 | Amazon S3 | 개체 스토리지 | Custom("S3") | 인증(프로필/SSO 또는 정적 자격 증명, 사용자 지정 엔드포인트), 버킷 탐색, 페이지 나누기 기반 개체 탐색, 미리 보기, 전체 CRUD, 사전 서명된 URL | S3 호환(Cloudflare R2, MinIO), 멀티파트 업로드/전송 패널 없음, 내장 PDF 뷰어 없음, 수명 주기/ACL 관리 및 S3 Select 없음. |
 | AWS Secrets | 시크릿 저장소 | Custom("AWS Secrets") | 인증(프로필/SSO 또는 정적 자격 증명, 사용자 지정 엔드포인트), 한 연결에서 Secrets Manager와 Parameter Store, 이름 검색이 있는 페이지 나누기 목록, 파라미터 경로 계층, 세부 정보, 명시적 값 조회 | 값을 편집해 새 버전으로 저장하고 버전 기록을 탐색할 수 있으며, UI에서 시크릿을 생성, 롤백, 삭제, 복원, 교체하고 태그와 설명을 지정할 수 있음(모두 관리되는 쓰기 경로를 거침), 연결당 리전 하나, LocalStack은 Parameter Store 페이지 크기를 따르지 않음. |
@@ -86,6 +87,10 @@ HTTP(S)를 통해 자체 호스팅 ClickHouse와 ClickHouse Cloud를 다루는 �
 ### Trino
 
 REST 클라이언트 프로토콜을 통해 Trino 코디네이터를 다루는 관계형 SQL 드라이버입니다. 카탈로그는 데이터베이스로 표시되고 스키마는 해당 테이블과 뷰를 묶으며, 메타데이터는 각 카탈로그의 `information_schema`에서 읽습니다. `nextUri` 페이지를 따라가고, 실행 중인 쿼리를 취소하며, 요청의 행 제한을 지키고, Trino 타입을 열 종류로 매핑해 정렬, 필터, 차트가 동작하게 합니다. 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 데이터 그리드는 구조화된 변경을 제공하지 않고 DBFlux는 DDL이나 트랜잭션 계약을 선언하지 않습니다. 편집기에 입력한 문은 그대로 실행됩니다. 자세한 내용은 [`crates/dbflux_driver_trino/README.md`](../crates/dbflux_driver_trino/README.md)를 참조하세요.
+
+### Presto
+
+Trino와 같은 REST 클라이언트 프로토콜로 Presto 코디네이터를 다루는 관계형 SQL 드라이버로, Trino 드라이버를 복사하지 않고 그 클라이언트 위에 만들었습니다. 카탈로그, 스키마, 페이지 나누기, 취소, 행 제한, 열 종류는 Trino와 같게 동작합니다. 차이점은 드라이버 안에서 처리합니다: `X-Presto-` 헤더, `offset_clause_enabled` 세션 속성을 통해 문마다 활성화하는 `OFFSET`, Presto가 구문 오류로 보고하는 존재하지 않는 객체, JSON 텍스트로 도착하는 array, map, row 값입니다. Presto 0.300에서 검증했습니다. 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 데이터 그리드는 구조화된 변경을 제공하지 않고 DBFlux는 DDL이나 트랜잭션 계약을 선언하지 않습니다. 자세한 내용은 [`crates/dbflux_driver_presto/README.md`](../crates/dbflux_driver_presto/README.md)를 참고하세요.
 
 ### TursoDB
 
