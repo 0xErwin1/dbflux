@@ -218,22 +218,290 @@ daemon's own known-hosts file already holds the bastion's key.
 
 A statement through the operator channel follows the profile's read-only flag, its
 environment rule and the dangerous-query check, in the same order as the headless
-commands. The channel has no field to type a confirmation, so a statement that
-needs one is refused with `confirmation_required`: an environment rule of typed
-confirmation or approval, or a dangerous statement such as `DELETE` without
-`WHERE`. For SQL the refusal comes before any connection is made. For other
-languages (MongoDB) the environment rule is checked first, but a dangerous
-statement is judged by the driver's language service after the connection opens,
-so the tunnel and database session are used before the refusal; nothing runs. A typed-confirmation field is future work.
+commands. Two things can stand between the statement and the database that the
+operator can answer, and the rest are refusals nothing answers:
+
+- **A typed confirmation** is what the environment rule "typed confirmation" and a
+  dangerous statement (such as `DELETE` without `WHERE`) ask for. See "Typed
+  confirmation" below.
+- **No confirmation changes** a read-only profile (`read_only`), an environment that
+  refuses mutations or destructive statements (`environment_refused`), an
+  environment that requires an approval (`confirmation_required`, with no challenge:
+  a typed phrase is not an approval and the operator channel does not grant
+  approvals), or a read on a driver that cannot enforce read-only execution
+  (`read_only_unenforceable`). These are answered the same with or without a
+  confirmation attached.
+
+For SQL the refusal comes before any connection is made. For other languages
+(MongoDB) the environment rule is checked first, but a dangerous statement is judged
+by the driver's language service after the connection opens, so the tunnel and
+database session are used before the refusal; nothing runs.
 
 A read runs where the database itself refuses writes. A driver that cannot enforce
 that is refused for reads with `read_only_unenforceable`, naming the driver.
+
+### Typed confirmation
+
+A client that declares `typed_confirmation` is offered a way to run a statement the
+rules would otherwise refuse for a confirmation. The daemon decides everything; the
+client only answers.
+
+1. The statement is sent without a confirmation. The daemon refuses it with
+   `confirmation_required` and a `confirmation` challenge in the error:
+   `token` (128 random bits), `phrase` (the profile's name, which the operator must
+   type), `reasons` (`environment_confirm_typed`, `dangerous:<kind>`) and
+   `expires_in_ms` (120 s).
+2. The client shows the reasons and asks the operator to type the phrase, then sends
+   the same `execute_statement` with `confirmation: {token, phrase}`.
+3. The daemon recomputes the rules itself, from the statement, the profile and the
+   environment (nothing about the statement's class or the profile's rules is read
+   from the client), and looks the token up **in that session's store, removing it
+   whatever follows**: a token is single-use, so a wrong phrase, a guess or a replay
+   costs it. It accepts only a token that has not expired, was issued for exactly
+   this statement (a SHA-256 over the profile and every field of the request) and a
+   phrase equal to the profile's current name, byte for byte.
+4. A refused confirmation answers `confirmation_refused`, the statement does not run,
+   and the error carries a fresh challenge when the statement can still be confirmed.
+5. The reasons the daemon finds once the connection is open (the driver's own
+   dangerous-query detection, a higher classification) must be covered by what the
+   operator was shown. If the statement grew a requirement, it is challenged again
+   with the whole set.
+
+A session keeps at most 8 unspent challenges and drops the oldest. A client that did
+not declare the capability is never offered a challenge, gets the refusal it always
+got, and a confirmation it sends anyway is refused.
+
+Every statement row in the audit log names what confirmation did in
+`details_json.confirmation`: `not_required`, `challenge_issued` (the refusal that
+issued a challenge), `confirmed` (the execution), or `refused:<why>` (`unknown_or_used`,
+`expired`, `statement_mismatch`, `wrong_phrase`, `not_declared`). The token and the
+typed phrase are never written.
+
+**Codes are the contract; messages are informational.** A client must branch on the `code` field of an error (`confirmation_required`, `confirmation_refused`, `cursor_not_found`, …) and never on its `message`. Messages may be reworded between releases. In particular, a client that did not declare `typed_confirmation` still receives `confirmation_required` for a statement that needs a typed confirmation or an approval, but the message text is now different from earlier builds. Show it to the operator, but do not parse it.
+
+**A confirmation on a statement that needs none is refused.** If a request carries a `confirmation` but the daemon's own rules say the statement needs none, the daemon answers `confirmation_refused` and does not run the statement. The token is spent, and the refusal is audited. A client sends a confirmation only in reply to a `confirmation_required` challenge for that exact statement.
+
+### Profile listing
+
+`list_profiles` answers one summary per profile: `id`, `name`, `driver`,
+`environment`, `read_only` and `secret_source`, and never a secret value. A summary
+also carries `driver_metadata`, the driver's own metadata on this daemon: its
+category, query language, capabilities and the rest of what a local connection reads
+from its driver. It describes the driver, not the profile, and holds no secret. A
+desktop that needs to know what a remote connection can do (a document store, a
+key-value store, which grid actions exist) reads it from there instead of guessing
+from the driver id. The field is absent when the daemon does not have the profile's
+driver, and from daemons that predate it.
+
+### Operator protocol capabilities
+
+The operator protocol is version 2 and stays so: new features are added as new
+operations and optional fields, never by changing a shape a version-2 peer already
+sends. The daemon's `hello` reply lists what it can do in `capabilities`, and a
+client uses a feature only when the daemon advertised it. The desktop client
+(`OperatorClient::request`) enforces that: an operation that needs a capability the
+daemon did not advertise fails locally with `CapabilityUnavailable` and nothing is
+written, because a daemon that does not know an operation answers by closing the
+connection.
+
+A peer newer than this build can list a capability this build does not know. It
+reads as `unknown` instead of failing the `hello`, so a `hello` from a newer peer
+still parses; `unknown` is never advertised and no operation needs it.
+
+| Capability | Adds |
+|---|---|
+| `sessions`, `copy_profile`, `approvals`, `audit`, `unlock` | The operations of the first version-2 daemons. |
+| `schema_granular` | `list_databases`, `schema_for_database` and `table_details`. |
+| `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
+| `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
+| `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
+
+### The driver tunnel
+
+`execute_statement` and the schema calls serve a relational SQL client. A linked
+machine serves every driver it has, with the same calls a local connection makes,
+because `driver_request` carries the driver protocol's own request and response
+types (`DriverRequestBody` and `DriverResponseBody`, the types an external driver
+host speaks): statements, schema, browsing and counting tables and collections,
+explain and describe, row and document edits, key-value operations, code
+generation, and the root sections of object stores with their item actions. It is
+advertised as `driver_tunnel`, and a connection uses it only when its client
+declared the capability in its `hello`; a client that did not declare it gets
+`not_supported` and sees nothing else change. Everything that existed before is
+kept: the tunnel adds an operation and a reply, and the older operations are a
+subset of it.
+
+```json
+{"id": 9, "sequence": 8, "session_nonce": "…", "op": "driver_request",
+ "session_id": "…", "body": {"KvKeyCount": {"keyspace": null}}}
+```
+
+```json
+{"id": 9, "type": "driver_response", "body": {"KvKeyCountResult": {"count": 7}},
+ "classification": "Read", "environment": "allow"}
+```
+
+`body` is the JSON form of the driver protocol's request, and the reply's `body` is
+its response. A failure of the driver itself (a missing table, a driver without the
+call) is a `DriverResponseBody::Error` inside a `driver_response`, with the driver
+protocol's own error codes; a refusal by the daemon's rules is an operator `error`
+with one of the codes below, as for every other operation. `classification` and
+`environment` say what the daemon rated the request at and what the profile's
+environment decided, as in a statement reply.
+
+**The daemon classifies every request itself.** Nothing about a request's class, or
+whether it only reads, is taken from the client; the class comes from the request
+kind and, for text, from the language's classifier and the driver's own language
+service. The classifier has no default for a request kind it does not know, so a
+request kind the driver protocol gains later is not served until the daemon is
+taught what it is.
+
+| Request | Treated as |
+|---|---|
+| `Ping`, `Schema`, `ListDatabases`, `SchemaForDatabase`, `TableDetails`, `ViewDetails`, `SchemaTypes`, `SchemaIndexes`, `SchemaForeignKeys`, `SchemaColumns`, `ActiveDatabase`, `SetActiveDatabase`, `PlanSemantic`, `CodeGenerators`, `GenerateCode`, `RootSections` | Metadata: no row of data is read or written, no audit row. `SetActiveDatabase` moves the session's own connection and no other. Code generators write text from a table's description and run nothing. |
+| `BrowseTable`, `CountTable`, `BrowseCollection`, `CountCollection`, `DescribeTable`, `Explain`, `RootSectionItems`, `KvScanKeys`, `KvGetKey`, `KvExistsKey`, `KvKeyType`, `KvKeyTtl`, `KvBulkGet`, `KvKeyCount` | Read, audited as `operator_driver_request` with `details_json.request_kind`. |
+| `Execute`, `ExecuteWithHandle` | Rated by the language's classifier exactly as `execute_statement` rates the text, and audited as a statement. |
+| `Hello`, `OpenSession` | Never open anything. `Hello` answers the driver's description (kind, metadata, form definition) and `OpenSession` the session's own facts, with the operator session's id as the session id. An `OpenSession` that carries a profile or a secret is `invalid_request`: a tunnel cannot switch the session to another profile. |
+| `CloseSession` | `invalid_request`; close the operator session with `close_session`. |
+| `Cancel`, `CancelActive`, `CleanupAfterCancel` | The session's own cancel, answered at once on the cancel bucket. |
+
+A read that carries raw SQL the driver splices into a query of its own (the `filter`
+of `BrowseTable` and `CountTable`, the `query` of `Explain`) is rated at the higher
+of a read and what the text itself is, by the shared classifier. A text classifier
+cannot see a write hidden in a function call, so the text runs where the database
+itself refuses writes, as a statement the rules let run as a read does: a driver
+that enforces read-only execution is asked to, and the enforcement is the daemon's
+to set, never the client's (it is not part of the request on the wire). A driver
+that cannot enforce it is refused with `read_only_unenforceable` when the profile's
+rules gate writes (the read-only flag, or an environment rule that confirms,
+approves, blocks or refuses a change), because the text could write without the
+confirmation, approval or block the rules ask for; where writes are allowed the text
+runs as it is. An explained query is also refused when it holds more than one
+statement. The structured form of the same requests, which carries no raw SQL, is
+not affected.
+
+**Requests that change data meet the rules of a statement.** Every request that can
+write goes through the one gate `execute_statement` uses: the profile's read-only
+flag, the environment's decision at the request's class, the dangerous-request check,
+the typed confirmation and, where the driver rates text, the driver's own language
+service. The same refusals no confirmation changes apply (`read_only`,
+`environment_refused`, `confirmation_required` without a challenge when the
+environment requires an approval), the same challenge is issued for what a typed
+confirmation can answer, and the request runs only when it is sent again with
+`confirmation: {token, phrase}`. The token is bound to the exact request, every field
+of it and the profile (a tunnelled statement has the identity `execute_statement`
+gives the same statement), so a token issued for one key, row or document is refused
+for another, and it is single-use. A client that did not declare `typed_confirmation`
+gets the refusal and never a challenge. Rate limits, the cap on sessions and the cap on
+requests in flight apply as to every other operation.
+
+| Request | Class | Dangerous when |
+|---|---|---|
+| `InsertRow`, `InsertRowV2`, `UpdateRow`, `UpdateRowV2` | Write | an update's row identity names no column (`dangerous:update_no_where`), or a cell is a raw SQL expression (`dangerous:raw_expression_in_set`) |
+| `DeleteRow` | Destructive | the identity names no column (`dangerous:delete_no_where`) |
+| `InsertDocument`, `UpdateDocument` | Write | an `updateMany` has an empty filter (`dangerous:mongo_update_many`) |
+| `DeleteDocument` | Destructive | a `deleteMany` has an empty filter (`dangerous:mongo_delete_many`) |
+| `KvSetKey`, `KvExpireKey`, `KvPersistKey`, `KvRenameKey`, `KvHashSet`, `KvListSet`, `KvListPush`, `KvSetAdd`, `KvZSetAdd`, `KvStreamAdd` | Write | |
+| `KvDeleteKey`, `KvHashDelete`, `KvListRemove`, `KvSetRemove`, `KvZSetRemove`, `KvStreamDelete` | Destructive | |
+| `ExecuteRootSectionAction` | the `classification` the driver declares for that action | |
+| `Execute`, `ExecuteWithHandle`, `Explain` with a `query`, a raw `filter` | what the shared classifier and the driver's language service rate the text at, never below a read | whatever the dangerous-query detection finds in the text |
+
+A root section action is rated by what the driver declares for it, so its connection
+opens before the rules are checked. An action or section the driver does not
+declare, and a row identity whose columns and values do not pair up, cannot be rated:
+the request is refused with `unclassifiable_request` and runs nothing, never guessed
+at. Every request that reads data or changes it is a row of the audit log
+(`operator_driver_request`, with `details_json.request_kind`, `classification`,
+`environment` and `confirmation`; a tunnelled statement is a statement row), including
+the refusals and the challenges, and neither the token, the phrase nor the request's
+contents are written.
+
+**Results are paged like a statement's.** The driver protocol's `QueryChunk` is never
+sent: the rows of an `Execute*` or a browse come in the `driver_response`'s body as
+`ExecuteResultSets`, `ExecuteWithHandleResultSets` or `BrowseResultSets`, and a client
+that declared `result_paging` gets the first page with a `page` and fetches the rest
+with `fetch_page`. Without paging, a statement keeps its 500-row clamp, and a reply
+that would not fit the 16 MiB frame is replaced by `response_too_large`.
+
+### Granular schema calls
+
+`browse_schema` returns the whole server's snapshot in one frame, which a server
+with many databases or tables cannot always fit. With `schema_granular` a client
+asks for one node at a time, as a sidebar expands it. All three run on the
+session's connection, which opens on first use like any other call of the session:
+
+| Operation | Request fields | Reply |
+|---|---|---|
+| `list_databases` | `session_id` | `databases`: each `name` and `is_current`. |
+| `schema_for_database` | `session_id`, `database` | `database_schema`: the schema's tables and views, without column details. |
+| `table_details` | `session_id`, `database`, optional `schema`, `table` | `table_details`: the table's `columns`, `indexes` and `foreign_keys`. |
+
+They are reads that touch no row of data and, like `browse_schema`, write no audit
+row; the request rate limit applies to them as to every other operation. An unknown
+database, schema or table answers `object_not_found`, a driver without the call
+answers `not_supported`, and an empty, NUL-containing or over-512-byte name is
+`invalid_request` before the driver is reached. Whatever the operation, a reply
+larger than the 16 MiB frame cap is never sent: it is replaced by
+`response_too_large` with the same id and the connection stays open, so ask for one
+database or one table instead. `browse_schema` is unchanged.
+
+### Paged results
+
+Without paging, a statement's result is cut at 500 rows and the cut is only a
+`rows_truncated` flag. A client that declares `result_paging` in its `hello` gets
+every row the daemon keeps, a page at a time, and the cut, when there is one, is
+reported explicitly. The daemon turns the feature on for a connection only when
+that connection's client declared it, so a client that predates it keeps the 500-row
+clamp and a reply without a `page`.
+
+How it works: **the statement runs once.** The daemon asks the driver for up to
+10,000 rows, answers the first page, and keeps the rest in the session behind a
+cursor. It never runs the statement again for a later page, because a second run can
+see different rows or repeat a write, and only some drivers have a cursor that stays
+valid between calls.
+
+- **The page.** The request's `limit` is the page size, clamped to 500 (500 when
+  absent). A page also stops at 4 MiB of serialized rows, so a page of wide rows holds
+  fewer, and a single row wider than that goes out alone. The reply's `page` says
+  where the page sits: `page_size`, `rows_in_page`, `rows_before`, `rows_retained`
+  (the rows the result has after the cap), `truncated_at_hard_cap` and `next_cursor`.
+  The reply of a result that fits one page carries a `page` with no cursor.
+- **The hard cap.** One result keeps at most 10,000 rows and 8 MiB of serialized
+  rows. When the result is longer, or the driver says it dropped rows,
+  `truncated_at_hard_cap` is true on every page: the statement may have more rows
+  than the daemon holds. A result of exactly 10,000 rows reports it too, because the
+  driver was asked for no more. `truncated_by` names the limit that cut it, and is
+  present exactly when `truncated_at_hard_cap` is true: `rows` (the 10,000-row cap,
+  reached or exceeded), `bytes` (the 8 MiB cap, reached first) or `driver` (the driver
+  dropped rows below both caps). It is sent only to clients that declared
+  `result_paging`, like the rest of `page`; a client must not guess a cause when it
+  is absent. Only the first result set of a batch is paged; the
+  others come back cut to the page size with their `rows_truncated` set.
+- **Cursors.** `next_cursor` is 128 random bits, opaque, and works only on the
+  session that ran the statement. `fetch_page` (`session_id`, `cursor`) answers
+  `page_fetched` with `rows` and a `page`, and spends the cursor: the page's own
+  `next_cursor` is the next one. A cursor that was already used, has expired (5
+  minutes after it was issued), was dropped, or never existed all answer
+  `cursor_not_found`, the same for every cause. A session's next statement, closing
+  the session, and the end of its connection (including the idle timeout) drop its
+  cursors.
+- **Bounds.** A session keeps at most 4 results (more than one only when its
+  statements run at the same time) and all sessions together keep at most 128 MiB.
+  A result that does not fit still delivers its first page, with no `next_cursor` and
+  `cursor_unavailable` set to `too_many_cursors` or `memory_budget`, so the missing
+  rows are never silent.
+
+Fetching a page is not a statement: it writes no audit row, because the statement
+that produced the rows was audited, and it draws on the same request rate limit.
+
+**Retained-result budget.** Rows kept behind cursors share one daemon-wide budget of 128 MiB. Each operator connection may hold at most its share of it: the budget divided by `max_connections_per_uid`, the cap on concurrent operator connections. One connection (one desktop's sessions) therefore cannot starve another connection of the same operator, and every admitted connection can always keep a cursor. When a result does not fit, either in the daemon budget or in the connection's share, its first page is still delivered, with `cursor_unavailable: "memory_budget"` and no `next_cursor`. Cursors expire after 300 s. Their bytes are returned when a cursor is fetched, dropped by the session's next statement, or released when its session or connection closes. When a new result does not fit, the daemon first drops the expired cursors of every session and tries once more, so an idle session cannot keep budget that nobody can use. A larger `max_connections_per_uid` means a smaller share per connection.
 
 ### Limits and error codes
 
 | Code | Meaning |
 |---|---|
-| `confirmation_required` | The statement needs a confirmation the channel cannot carry. |
+| `confirmation_required` | The statement needs a typed confirmation (the error carries a challenge for a client that declared `typed_confirmation`), or needs an approval, which no confirmation replaces. |
+| `confirmation_refused` | The confirmation sent was refused and the statement did not run; its token is spent. |
 | `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. |
 | `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
 | `too_many_statements` | 32 statements already in flight on the connection. |
@@ -241,6 +509,12 @@ that is refused for reads with `read_only_unenforceable`, naming the driver.
 | `rate_limited` | The uid's request bucket is empty; the connection stays open. |
 | `unlock_throttled` | The uid is waiting out an unlock backoff. |
 | `audit_unavailable` | The action's audit row could not be written within 6 s. |
+| `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
+| `not_supported` | The driver does not implement the granular schema call. |
+| `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
+| `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
+| `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
+| `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 
 Requests are limited per uid with a token bucket of 100 requests that refills at
 50 per second. Cancelling a statement draws on a bucket of its own, 10 cancels
@@ -558,9 +832,10 @@ for the agent socket and `660 dbflux:dbflux-operator` for the operator socket.
 The desktop reaches a daemon's operator socket over SSH. The `dbflux_machine_link`
 crate is the core of that link: the machine records, the pinned host key, the `ssh`
 bridge and one supervised connection per machine. It has no window code; the
-sidebar section and dialogs described in "In the sidebar" below sit on top of it.
-Querying through a link, copying a connection to a machine, unlocking its secrets
-and its approvals are not in the desktop yet.
+sidebar section and dialogs described in "In the sidebar" below sit on top of it, and
+"Querying through a link" describes the connections a machine's profiles become.
+Copying a connection to a machine, unlocking its secrets and its approvals are not in
+the desktop yet.
 
 ### In the sidebar
 
@@ -615,6 +890,74 @@ keyring copy; the connections, secrets and audit on the machine are not touched.
 If the pin file or the record cannot be removed the machine stays linked and the
 dialog shows the error and offers **Try again**. Linking the machine again is a new
 enrollment, which is also how a changed server key is accepted.
+
+### Querying through a link
+
+When a machine's link connects, DBFlux asks it for its profiles (`list_profiles`)
+and lists them under the machine's row, with the driver's logo and the environment
+tag of each. They are the machine's connections, not copies: they are opened,
+refreshed and closed from the desktop, and edited, moved and deleted on the machine,
+so their menu offers only **Connect**, **Disconnect** and **Refresh**. The list is
+read again each time the link reconnects, and a profile exists on the desktop only
+while the machine lists it: it is never saved, and its id on the desktop is derived
+from the machine and the machine's own id together, so it cannot collide with a local
+connection or another machine's. A machine that cannot list its profiles keeps its
+version and its green dot, and a block under its row shows what it answered
+(`list_profiles failed: …`) with **Check again**, which asks once more; nothing
+retries by itself.
+
+**A remote connection has everything a local one of the same driver has.** The
+machine tunnels the driver protocol (§ The driver tunnel), so the desktop's
+connection to a remote profile is the driver protocol's own client over the link,
+for every driver the machine has: the connections tree opens as a local one does
+(databases, tables and views with their columns, indexes and foreign keys, types
+and routines, collections, keys, buckets and other root sections), and the data
+grid, the document and key editors and the object browsers read, edit and run
+actions through the machine. Nothing runs on this computer. What a profile's driver
+is and can do comes from `driver_metadata` in its summary; a machine that sends none
+falls back to the driver this desktop has registered under the same id, and a
+profile with neither says that the machine did not describe the driver when you
+connect. Dashboards, instance metrics, bulk import and the other features the
+driver protocol has no request for are not offered on a remote connection.
+
+A query tab bound to such a connection says where it runs without taking any room
+above the editor: the machine is a muted segment at the end of the connection chip
+in the context bar (`shop-prod PROD | vps-agents`), and the status bar's connection
+chip carries the same segment. Hovering the segment, or focusing the chip with the
+keyboard, shows "Runs on <machine>. Queries, schema and results travel over SSH from
+<machine>. Nothing runs on this computer." The segment stays muted while the link is
+healthy, turns red with "unreachable" when the machine cannot be reached, and amber
+with "locked" when the machine waits for the keyring to be unlocked, the colours the
+machine's row has in the sidebar. A screen reader announces the chip as one control
+named by the connection, its environment and the machine ("shop-prod, Production, on
+vps-agents"). The machine applies the profile's own rules, read-only and environment
+included, and the desktop does not apply its own environment rules a second time.
+
+**Confirmations.** Everything the machine would refuse until the operator confirms it
+is answered with a challenge: a dangerous statement, an environment that asks for a
+typed confirmation, and every write that can change data (a row or document edit, a
+key write, a bucket action). The desktop shows one dialog for all of them, the
+dangerous-statement dialog with the machine's reasons and a line saying where the
+phrase is checked ("Confirmed on <machine>…"); typing the profile's name sends the
+same request again with the machine's token, and declining sends nothing. The machine
+checks everything again; a wrong or expired confirmation runs nothing and a refused
+one asks again. A request the machine refuses outright, such as one on a read-only
+profile, or one that needs an approval, shows the machine's own message; approvals
+from the desktop are not available yet.
+
+**Results.** They arrive a page at a time. The desktop fetches the pages it needs
+(`fetch_page`) up to the row limit the editor asks for, and scrolling to the end of a
+limited result loads the next rows, with the footer naming the range and the machine
+("Loading rows 501–1,000 from vps-agents…"). The machine keeps at most 10,000 rows
+(or 8 MiB) of one result: a result cut there says so in its footer ("Stopped at
+10,000 rows on vps-agents — refine the query to see the rest"; the byte wording is
+shown only when the machine's `truncated_by` is `bytes`, and a cut the database made
+below the caps reads as a row stop at the rows kept), and a result the
+machine had no room to keep past its first page says why ("Only the first 500 rows
+are available — vps-agents could not keep more pages (memory budget)…"). The protocol
+has no ping, so the latency shown beside a connection is a database listing. A server
+older than the `driver_tunnel`, `result_paging` and `typed_confirmation` capabilities
+has to be updated first.
 
 ### Machine records
 

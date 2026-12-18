@@ -3355,3 +3355,112 @@ fn postgres_script_error_position_is_relative_to_the_whole_script() -> Result<()
         Ok(())
     })
 }
+
+// ---------------------------------------------------------------------------
+// Raw SQL of a browse, a count and an explain under read-only enforcement
+// ---------------------------------------------------------------------------
+
+/// A table and a function that deletes its rows: a filter that calls it
+/// writes, which no text classifier can see.
+fn create_purgeable_orders(connection: &dyn dbflux_core::Connection) -> Result<(), DbError> {
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE purgeable_orders (id int); \
+         INSERT INTO purgeable_orders VALUES (1), (2), (3); \
+         CREATE FUNCTION purge_purgeable_orders() RETURNS int LANGUAGE plpgsql AS $$ \
+         BEGIN DELETE FROM purgeable_orders; RETURN 1; END $$",
+    ))?;
+    Ok(())
+}
+
+fn purgeable_orders_left(connection: &dyn dbflux_core::Connection) -> Result<usize, DbError> {
+    Ok(connection
+        .execute(&QueryRequest::new("SELECT id FROM purgeable_orders"))?
+        .rows
+        .len())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_browse_filter_calling_a_writing_function_fails_under_required_read_only()
+-> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        create_purgeable_orders(connection.as_ref())?;
+        let browse = |read_only| {
+            let mut request = TableBrowseRequest::new(TableRef::new("purgeable_orders"));
+            request.filter = Some("purge_purgeable_orders() > 0".to_string());
+            request.read_only = read_only;
+            request
+        };
+
+        let refused = connection.browse_table(&browse(ReadOnlyEnforcement::Required));
+
+        assert!(
+            refused.is_err(),
+            "a write inside a required read-only browse must fail: {refused:?}"
+        );
+        assert_eq!(purgeable_orders_left(connection.as_ref())?, 3);
+
+        // Without the enforcement the same filter really writes, which is what
+        // makes the refusal above a proof and not a coincidence.
+        connection.browse_table(&browse(ReadOnlyEnforcement::None))?;
+        assert_eq!(purgeable_orders_left(connection.as_ref())?, 0);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_count_filter_calling_a_writing_function_fails_under_required_read_only()
+-> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        create_purgeable_orders(connection.as_ref())?;
+        let count = |read_only| {
+            let mut request = TableCountRequest::new(TableRef::new("purgeable_orders"));
+            request.filter = Some("purge_purgeable_orders() > 0".to_string());
+            request.read_only = read_only;
+            request
+        };
+
+        let refused = connection.count_table(&count(ReadOnlyEnforcement::Required));
+
+        assert!(
+            refused.is_err(),
+            "a write inside a required read-only count must fail: {refused:?}"
+        );
+        assert_eq!(purgeable_orders_left(connection.as_ref())?, 3);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_explain_refuses_a_second_statement_and_never_runs_it() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        create_purgeable_orders(connection.as_ref())?;
+
+        for read_only in [ReadOnlyEnforcement::None, ReadOnlyEnforcement::Required] {
+            let refused = connection.explain(
+                &ExplainRequest::new(TableRef::new("purgeable_orders"))
+                    .with_query("SELECT 1; SELECT purge_purgeable_orders()")
+                    .with_read_only(read_only),
+            );
+
+            assert!(
+                refused.is_err(),
+                "{read_only:?}: a stacked statement is not one plan: {refused:?}"
+            );
+            assert_eq!(purgeable_orders_left(connection.as_ref())?, 3);
+        }
+
+        let plan = connection.explain(
+            &ExplainRequest::new(TableRef::new("purgeable_orders"))
+                .with_query("SELECT id FROM purgeable_orders;")
+                .with_read_only(ReadOnlyEnforcement::Required),
+        )?;
+        assert!(!plan.rows.is_empty());
+        Ok(())
+    })
+}

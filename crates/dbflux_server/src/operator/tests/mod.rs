@@ -4,11 +4,25 @@
 //! `tests/daemon_operator_socket.rs`.
 
 mod audit;
+#[cfg(feature = "postgres")]
+mod confirmation;
 mod copy;
+#[cfg(feature = "postgres")]
+mod harness;
 mod limits;
+#[cfg(feature = "postgres")]
+mod paging;
 mod policy;
 mod profile_copy;
+#[cfg(feature = "postgres")]
+mod schema;
+#[cfg(feature = "postgres")]
+mod t9b3_probes;
 mod tasks;
+#[cfg(feature = "postgres")]
+mod tunnel;
+#[cfg(feature = "postgres")]
+mod tunnel_policy;
 
 #[test]
 fn a_peer_supplied_name_cannot_forge_a_log_line() {
@@ -19,6 +33,8 @@ fn a_peer_supplied_name_cannot_forge_a_log_line() {
 }
 mod transport;
 mod unlock;
+#[cfg(feature = "postgres")]
+mod verifier_probes;
 
 use dbflux_core::{
     ConnectionProfile, DbConfig, EnvironmentDecision, ExecutionClassification, ValueRef,

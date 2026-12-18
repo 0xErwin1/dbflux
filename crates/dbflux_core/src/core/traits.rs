@@ -1720,7 +1720,7 @@ pub trait Connection: Send + Sync {
             request.build_sql_with(self.dialect())
         };
 
-        let mut query_request = QueryRequest::new(sql);
+        let mut query_request = QueryRequest::new(sql).with_read_only(request.read_only);
 
         if let Some(ref schema) = request.table.schema {
             query_request = query_request.with_database(Some(schema.clone()));
@@ -1751,7 +1751,7 @@ pub trait Connection: Send + Sync {
             format!("SELECT COUNT(*) FROM {}", quoted_table)
         };
 
-        let query_request = QueryRequest::new(sql);
+        let query_request = QueryRequest::new(sql).with_read_only(request.read_only);
         let result = self.execute(&query_request)?;
 
         let count = result
@@ -3581,6 +3581,113 @@ mod tests {
         assert_eq!(
             cascading.executed()[0],
             "DROP TABLE IF EXISTS \"public\".\"orders\" CASCADE"
+        );
+    }
+
+    /// Connection stub that records the read-only enforcement of every
+    /// statement the default browse and count build.
+    struct EnforcementProbe {
+        seen: std::sync::Mutex<Vec<crate::ReadOnlyEnforcement>>,
+    }
+
+    impl Connection for EnforcementProbe {
+        #[expect(
+            clippy::unimplemented,
+            reason = "test stub: this Connection method is never called by the tests using this stub"
+        )]
+        fn metadata(&self) -> &DriverMetadata {
+            unimplemented!("EnforcementProbe::metadata not needed for this test")
+        }
+
+        fn ping(&self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "a poisoned fixture lock must fail the test"
+        )]
+        fn execute(&self, request: &QueryRequest) -> Result<QueryResult, DbError> {
+            self.seen.lock().expect("lock").push(request.read_only);
+            Ok(QueryResult::empty())
+        }
+
+        fn cancel(&self, _handle: &crate::QueryHandle) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+            Err(DbError::NotSupported("stub".to_string()))
+        }
+
+        fn kind(&self) -> DbKind {
+            DbKind::SQLite
+        }
+
+        fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+            SchemaLoadingStrategy::SingleDatabase
+        }
+
+        fn dialect(&self) -> &dyn crate::sql::dialect::SqlDialect {
+            &crate::DefaultSqlDialect
+        }
+    }
+
+    #[test]
+    fn the_default_browse_and_count_run_under_the_enforcement_the_request_carries() {
+        use crate::{ReadOnlyEnforcement, TableBrowseRequest, TableCountRequest, TableRef};
+
+        for enforcement in [ReadOnlyEnforcement::None, ReadOnlyEnforcement::Required] {
+            let connection = EnforcementProbe {
+                seen: std::sync::Mutex::new(Vec::new()),
+            };
+            let table = TableRef::new("orders");
+
+            connection
+                .browse_table(
+                    &TableBrowseRequest::new(table.clone())
+                        .with_filter("purge_orders() > 0")
+                        .with_read_only(enforcement),
+                )
+                .expect("browse");
+            connection
+                .count_table(
+                    &TableCountRequest::new(table)
+                        .with_filter("purge_orders() > 0")
+                        .with_read_only(enforcement),
+                )
+                .expect("count");
+
+            assert_eq!(
+                *connection.seen.lock().expect("lock"),
+                vec![enforcement, enforcement]
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_browse_and_count_ask_for_no_enforcement() {
+        use crate::{ReadOnlyEnforcement, TableBrowseRequest, TableCountRequest, TableRef};
+
+        let connection = EnforcementProbe {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let table = TableRef::new("orders");
+
+        connection
+            .browse_table(&TableBrowseRequest::new(table.clone()))
+            .expect("browse");
+        connection
+            .count_table(&TableCountRequest::new(table))
+            .expect("count");
+
+        assert_eq!(
+            *connection.seen.lock().expect("lock"),
+            vec![ReadOnlyEnforcement::None, ReadOnlyEnforcement::None]
         );
     }
 }

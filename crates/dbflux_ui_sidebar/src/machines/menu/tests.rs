@@ -387,3 +387,30 @@ fn a_click_resolves_its_row_against_the_tree_that_is_installed(cx: &mut TestAppC
 
     assert_eq!(resolved, Some(installed_index));
 }
+
+fn remote_profile_actions(connected: bool, failed: bool) -> Vec<&'static str> {
+    Sidebar::remote_profile_menu(connected, failed)
+        .into_iter()
+        .filter(|item| !item.is_separator)
+        .map(|item| match item.action {
+            ContextMenuAction::Connect => "connect",
+            ContextMenuAction::Disconnect => "disconnect",
+            ContextMenuAction::Refresh => "refresh",
+            ContextMenuAction::DismissConnectError => "dismiss",
+            _ => "other",
+        })
+        .collect()
+}
+
+#[test]
+fn a_machines_profile_menu_offers_what_the_desktop_does_with_it_and_nothing_that_edits_it() {
+    assert_eq!(remote_profile_actions(false, false), ["connect"]);
+    assert_eq!(remote_profile_actions(false, true), ["connect", "dismiss"]);
+    assert_eq!(
+        remote_profile_actions(true, false),
+        ["disconnect", "refresh"]
+    );
+    for connected in [false, true] {
+        assert!(!remote_profile_actions(connected, true).contains(&"other"));
+    }
+}

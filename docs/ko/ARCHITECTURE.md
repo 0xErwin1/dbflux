@@ -136,6 +136,7 @@ crates/
     src/launcher/           # 실행 중인 인스턴스에 포커스하거나 스크립트를 열고, GUI를 실행
   dbflux_server/            # GPUI가 없는 `dbflux-server` 바이너리: UI 크레이트 없이 실행하는 창 없는 명령
   dbflux_agent/             # `dbflux-agent`: 에이전트의 SSH 키가 실행하는 강제 명령으로, 토키오만으로 stdio를 데몬의 에이전트 소켓으로 전달
+  dbflux_driver_remote/     # 운영자 프로토콜로 연결된 머신에서 실행되는 Connection: 지연 스키마, 페이지 단위 결과, 입력 확인 (전송은 trait이며 `dbflux_app::machine_links`가 구현)
   dbflux_machine_link/      # 연결된 머신의 데스크톱 쪽, GPUI 없음: 머신 레코드, 강화된 `ssh` 브리지, 키링 사본을 가진 핀 저장소, 지문 등록, 감독되는 단일 운영자 연결
   dbflux_components/        # 도메인 독립 리프: 테마, 토큰, 아이콘, 프리미티브, 컴포지트,
     src/                    # 컨트롤, 타이포그래피, data_table, document_tree, tree_nav,

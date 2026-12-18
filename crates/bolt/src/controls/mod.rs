@@ -19,7 +19,7 @@ pub use button::{
 };
 pub use checkbox::Checkbox;
 pub use dropdown::{
-    BadgeLabel, Dropdown, DropdownDismissed, DropdownItem, DropdownSelectionChanged,
+    BadgeLabel, Dropdown, DropdownDismissed, DropdownItem, DropdownSelectionChanged, LabelSegment,
 };
 pub use input::{
     CodeActionProvider, CompletionProvider, GpuiInput, INPUT_CONTEXT, Input, InputContentType,

@@ -34,6 +34,27 @@ pub enum DbKind {
 }
 
 impl DbKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [DbKind; 17] = [
+        DbKind::Postgres,
+        DbKind::SQLite,
+        DbKind::MySQL,
+        DbKind::MariaDB,
+        DbKind::MongoDB,
+        DbKind::Redis,
+        DbKind::DynamoDB,
+        DbKind::CloudWatchLogs,
+        DbKind::InfluxDB,
+        DbKind::SqlServer,
+        DbKind::Redshift,
+        DbKind::S3,
+        DbKind::ClickHouse,
+        DbKind::Trino,
+        DbKind::Turso,
+        DbKind::DuckDB,
+        DbKind::AwsSecrets,
+    ];
+
     pub fn display_name(&self) -> &'static str {
         match self {
             DbKind::Postgres => "PostgreSQL",
@@ -1922,6 +1943,15 @@ impl ConnectionProfile {
             .or(self.environment.map(EnvironmentRef::BuiltIn))
     }
 
+    /// The built-in kind whose driver id is `driver_id`, for a driver this
+    /// build may not have registered: a linked machine reports the id and the
+    /// metadata of its profile's driver, and the profile still needs a kind.
+    pub fn builtin_kind_for_driver_id(driver_id: &str) -> Option<DbKind> {
+        DbKind::ALL
+            .into_iter()
+            .find(|kind| Self::builtin_driver_id_for_kind(*kind) == driver_id)
+    }
+
     pub fn builtin_driver_id_for_kind(kind: DbKind) -> &'static str {
         match kind {
             DbKind::Postgres => "postgres",
@@ -2402,6 +2432,39 @@ mod tests {
 
         assert!(profile.kind.is_none());
         assert_eq!(profile.kind(), DbKind::Postgres);
+    }
+
+    #[test]
+    fn every_kind_is_listed_and_found_by_its_builtin_driver_id() {
+        // The match has no wildcard: a kind added to the enum must be named
+        // here, which is what keeps `DbKind::ALL` complete.
+        for kind in DbKind::ALL {
+            match kind {
+                DbKind::Postgres
+                | DbKind::SQLite
+                | DbKind::MySQL
+                | DbKind::MariaDB
+                | DbKind::MongoDB
+                | DbKind::Redis
+                | DbKind::DynamoDB
+                | DbKind::CloudWatchLogs
+                | DbKind::InfluxDB
+                | DbKind::SqlServer
+                | DbKind::Redshift
+                | DbKind::S3
+                | DbKind::ClickHouse
+                | DbKind::Trino
+                | DbKind::Turso
+                | DbKind::DuckDB
+                | DbKind::AwsSecrets => {}
+            }
+            let id = ConnectionProfile::builtin_driver_id_for_kind(kind);
+            assert_eq!(
+                ConnectionProfile::builtin_kind_for_driver_id(id),
+                Some(kind)
+            );
+        }
+        assert_eq!(ConnectionProfile::builtin_kind_for_driver_id("rpc:x"), None);
     }
 
     #[test]

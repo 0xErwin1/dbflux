@@ -108,22 +108,45 @@ impl Sidebar {
             .iter()
             .map(|(item, (key, _, _))| (item.clone(), key.clone()))
             .collect();
-        let items = items
-            .into_iter()
-            .map(|item| {
-                Self::with_table_details_status(
-                    item,
-                    state,
-                    &retries,
-                    &self.table_details_recovery,
-                    &self.recovered_table_databases,
-                    &known,
-                    state.metric_catalog_cache(),
-                    &self.metric_fetch_errors,
-                )
+        let decorate = |item| {
+            Self::with_table_details_status(
+                item,
+                state,
+                &retries,
+                &self.table_details_recovery,
+                &self.recovered_table_databases,
+                &known,
+                state.metric_catalog_cache(),
+                &self.metric_fetch_errors,
+            )
+        };
+        let items = items.into_iter().map(&decorate).collect();
+        let profile_items: HashMap<String, Vec<TreeItem>> = machine_rows
+            .iter()
+            .filter(|machine| machine.is_connected())
+            .map(|machine| {
+                let items = machine
+                    .visible_profiles()
+                    .iter()
+                    .flat_map(|profile| {
+                        Self::remote_profile_items(
+                            profile.local_id,
+                            &profile.name,
+                            state,
+                            &self.metric_fetch_errors,
+                            &self.instance_metrics_cache,
+                            &self.instance_inspectors_cache,
+                            &self.root_section_cache,
+                            &self.secret_path_cache,
+                        )
+                    })
+                    .map(&decorate)
+                    .collect();
+                (machine.id.clone(), items)
             })
             .collect();
-        let items = crate::machines::tree::with_machines(items, machine_rows);
+        let items =
+            crate::machines::tree::with_machines_and_profiles(items, machine_rows, &profile_items);
         let items = self.apply_expansion_overrides(items);
 
         if self.connections_search_query.trim().is_empty() {
@@ -131,6 +154,42 @@ impl Sidebar {
         }
 
         Self::apply_tree_filter(items, self.connections_search_query.trim())
+    }
+
+    /// The tree entries of one profile of a linked machine: the profile, with
+    /// its databases once connected, and the failed-connection block after a
+    /// failed attempt. They are the entries a local profile gets.
+    #[allow(clippy::too_many_arguments)]
+    fn remote_profile_items(
+        local_id: Uuid,
+        name: &str,
+        state: &AppStateEntity,
+        metric_fetch_errors: &HashMap<String, String>,
+        instance_metrics_cache: &HashMap<Uuid, Vec<dbflux_core::InstanceMetricDef>>,
+        instance_inspectors_cache: &HashMap<Uuid, Vec<dbflux_core::InstanceInspectorDef>>,
+        root_sections: &crate::root_sections::RootSectionCache,
+        secret_path_cache: &crate::secret_store::SecretPathCache,
+    ) -> Vec<TreeItem> {
+        let mut items = vec![match state.connections().get(&local_id) {
+            Some(connected) => Self::build_profile_item_with_errors(
+                &connected.profile,
+                state,
+                metric_fetch_errors,
+                instance_metrics_cache,
+                instance_inspectors_cache,
+                root_sections,
+                secret_path_cache,
+            ),
+            None => TreeItem::new(
+                SchemaNodeId::Profile {
+                    profile_id: local_id,
+                }
+                .to_string(),
+                name.to_string(),
+            ),
+        }];
+        items.extend(Self::build_connect_failure_rows(local_id, state));
+        items
     }
 
     fn contains_tree_item(item: &TreeItem, id: &str) -> bool {
@@ -4459,6 +4518,81 @@ mod tests {
             .remove(&profile_id)
             .expect("connected");
         children
+    }
+
+    #[test]
+    fn a_machines_profile_is_one_row_named_after_it_until_it_is_connected() {
+        let state = dbflux_ui_base::app_state_entity::AppStateEntity::new_with_storage_runtime(
+            dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage"),
+        )
+        .expect("app state");
+        let id = Uuid::new_v4();
+
+        let items = Sidebar::remote_profile_items(
+            id,
+            "shop-eu",
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &Default::default(),
+            &Default::default(),
+        );
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].id.to_string(),
+            dbflux_core::SchemaNodeId::Profile { profile_id: id }.to_string()
+        );
+        assert_eq!(items[0].label.as_ref(), "shop-eu");
+        assert!(items[0].children.is_empty());
+    }
+
+    #[test]
+    fn a_connected_machine_profile_lists_its_databases_like_a_local_one() {
+        use dbflux_core::{DatabaseInfo, DriverCapabilities, RelationalSchema, SchemaSnapshot};
+
+        let id = Uuid::new_v4();
+        let mut connected = make_connected_profile(id, DriverCapabilities::SCHEMAS);
+        connected.profile.id = id;
+        connected.profile.name = "shop-eu".to_string();
+        connected.schema = Some(SchemaSnapshot::relational(RelationalSchema {
+            databases: ["shop", "analytics"]
+                .into_iter()
+                .map(|name| DatabaseInfo {
+                    name: name.to_string(),
+                    is_current: name == "shop",
+                })
+                .collect(),
+            current_database: None,
+            schemas: Vec::new(),
+            tables: Vec::new(),
+            views: Vec::new(),
+        }));
+        let profile = connected.profile.clone();
+        let mut state = dbflux_ui_base::app_state_entity::AppStateEntity::new_with_storage_runtime(
+            dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage"),
+        )
+        .expect("app state");
+        state.connections_mut().insert(id, connected);
+        let _ = profile;
+
+        let items = Sidebar::remote_profile_items(
+            id,
+            "shop-eu",
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &Default::default(),
+            &Default::default(),
+        );
+
+        assert_eq!(items.len(), 1);
+        assert!(
+            !items[0].children.is_empty(),
+            "the connected profile shows its databases"
+        );
     }
 
     #[test]

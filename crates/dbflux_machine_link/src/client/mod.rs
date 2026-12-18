@@ -26,8 +26,9 @@ use std::time::Duration;
 
 use dbflux_ipc::daemon_socket::{
     ALL_CAPABILITIES, MAX_FRAME_BYTES, OPERATOR_PROTOCOL_VERSION, OperatorCapability, OperatorOp,
-    OperatorReply, OperatorRequest, OperatorResponse,
+    OperatorReply, OperatorRequest, OperatorResponse, StatementConfirmation,
 };
+use dbflux_ipc::driver_protocol::DriverRequestBody;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -64,6 +65,12 @@ pub enum ClientError {
     RequestTimeout {
         after: Duration,
     },
+    /// The server did not advertise the capability the operation needs, so the
+    /// operation was not sent: a server that does not know it would answer by
+    /// closing the connection.
+    CapabilityUnavailable {
+        capability: OperatorCapability,
+    },
     /// The connection is closed, and why.
     Closed(String),
 }
@@ -88,6 +95,11 @@ impl fmt::Display for ClientError {
                 formatter,
                 "the server did not answer within {} seconds",
                 after.as_secs()
+            ),
+            Self::CapabilityUnavailable { capability } => write!(
+                formatter,
+                "the server does not advertise the {capability:?} capability; update the server \
+                 to use this feature"
             ),
             Self::Closed(reason) => {
                 write!(formatter, "the operator connection is closed: {reason}")
@@ -149,6 +161,8 @@ struct Shared {
     closed: watch::Sender<Option<String>>,
     nonce: String,
     request_timeout: Duration,
+    /// What the server advertised in its hello reply.
+    capabilities: Vec<OperatorCapability>,
 }
 
 impl Shared {
@@ -281,6 +295,7 @@ impl OperatorClient {
             closed,
             nonce,
             request_timeout: config.request_timeout,
+            capabilities: hello.capabilities.clone(),
         });
         let reader_task = tokio::spawn(read_replies(frames, shared.clone()));
         Ok((
@@ -292,11 +307,29 @@ impl OperatorClient {
         ))
     }
 
+    /// What the server advertised in its hello reply.
+    pub fn capabilities(&self) -> &[OperatorCapability] {
+        &self.shared.capabilities
+    }
+
+    /// Whether the server advertised `capability`.
+    pub fn supports(&self, capability: OperatorCapability) -> bool {
+        self.shared.capabilities.contains(&capability)
+    }
+
     /// Sends one request and waits for its reply. An error reply from the
     /// server is a reply like any other: the caller reads its code.
+    ///
+    /// An operation that needs a capability the server did not advertise is
+    /// refused here, before anything is written.
     pub async fn request(&self, op: OperatorOp) -> Result<OperatorReply, ClientError> {
         if let Some(reason) = self.shared.closed_reason() {
             return Err(ClientError::Closed(reason));
+        }
+        if let Some(capability) = op.required_capability()
+            && !self.supports(capability)
+        {
+            return Err(ClientError::CapabilityUnavailable { capability });
         }
 
         let (sender, receiver) = oneshot::channel();
@@ -323,6 +356,31 @@ impl OperatorClient {
                 ))
             }
         }
+    }
+
+    /// Sends one request of the driver protocol through the session's tunnel.
+    ///
+    /// The reply is [`OperatorReply::DriverResponse`] with the driver
+    /// protocol's own response (a failure of the driver is a
+    /// `DriverResponseBody::Error` inside it), or an error reply carrying the
+    /// code of the daemon's refusal; a `confirmation_required` error carries
+    /// the challenge to answer by sending the same `body` again with
+    /// `confirmation`. A daemon that did not advertise
+    /// [`OperatorCapability::DriverTunnel`] is never sent the request:
+    /// [`ClientError::CapabilityUnavailable`] comes back before anything is
+    /// written.
+    pub async fn driver_request(
+        &self,
+        session_id: &str,
+        body: DriverRequestBody,
+        confirmation: Option<StatementConfirmation>,
+    ) -> Result<OperatorReply, ClientError> {
+        self.request(OperatorOp::DriverRequest {
+            session_id: session_id.to_string(),
+            body: Box::new(body),
+            confirmation,
+        })
+        .await
     }
 
     async fn send(
@@ -511,7 +569,7 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
                 },
             ))
         }
-        OperatorReply::Error { code, message } => Err(ClientError::Refused {
+        OperatorReply::Error { code, message, .. } => Err(ClientError::Refused {
             code: printable(&code, 64),
             message: printable(&message, 200),
         }),
@@ -545,7 +603,19 @@ async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: 
         };
         let response: OperatorResponse = match serde_json::from_slice(&frame) {
             Ok(response) => response,
-            Err(_) => break "the server sent a frame that is not a valid reply".to_string(),
+            Err(error) => {
+                // A reply never carries a secret, so the parser's own account
+                // of where and why it stopped is safe to keep for the log.
+                log::debug!(
+                    "the server sent a frame that is not a valid reply ({} bytes): {:?} error at line {} column {}: {}",
+                    frame.len(),
+                    error.classify(),
+                    error.line(),
+                    error.column(),
+                    printable(&error.to_string(), 300),
+                );
+                break "the server sent a frame that is not a valid reply".to_string();
+            }
         };
         let waiting = shared.pending().remove(&response.id);
         match waiting {

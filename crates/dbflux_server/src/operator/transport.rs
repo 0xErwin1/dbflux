@@ -13,7 +13,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
 
-use dbflux_ipc::daemon_socket::{MAX_FRAME_BYTES, OperatorResponse};
+use dbflux_ipc::daemon_socket::{MAX_FRAME_BYTES, OperatorResponse, error_code};
 
 /// The message a refused frame carries.
 pub(super) const FRAME_LIMIT_MESSAGE: &str =
@@ -215,12 +215,31 @@ fn find_newline(bytes: &[u8], from: usize) -> Option<usize> {
 /// The bytes are serialized into zeroizing memory through a writer whose
 /// growth never releases an unwiped allocation: a response carries query
 /// results, and every intermediate buffer is cleared, not just the final one.
+///
+/// A response larger than [`MAX_FRAME_BYTES`] is never written: the peer's
+/// reader refuses such a frame by closing the connection, which would also
+/// lose every other request in flight. It is replaced by a
+/// `response_too_large` error carrying the same id, so the peer learns what
+/// happened and the connection stays usable.
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &OperatorResponse,
 ) -> io::Result<()> {
     let mut frame = ZeroizingBuffer::new();
     serde_json::to_writer(&mut frame, response).map_err(io::Error::other)?;
+    if frame.as_slice().len() > MAX_FRAME_BYTES {
+        let oversized = frame.as_slice().len();
+        frame = ZeroizingBuffer::new();
+        let replacement = OperatorResponse::error(
+            response.id,
+            error_code::RESPONSE_TOO_LARGE,
+            format!(
+                "the reply is {oversized} bytes, over the {MAX_FRAME_BYTES}-byte frame cap; \
+                 ask for something narrower"
+            ),
+        );
+        serde_json::to_writer(&mut frame, &replacement).map_err(io::Error::other)?;
+    }
     frame.push(b'\n');
     writer.write_all(frame.as_slice()).await?;
     writer.flush().await

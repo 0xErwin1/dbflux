@@ -32,7 +32,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize, de::Deserializer, de::Visitor, ser::Serializer};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
+use crate::driver_protocol::{
+    DriverRequestBody, DriverResponseBody, QueryRequestDto, QueryResultSetsDto,
+};
 
 /// The operator protocol version this build speaks.
 ///
@@ -71,16 +73,60 @@ pub enum OperatorCapability {
     Audit,
     /// Unlock the encrypted secret store with a passphrase.
     Unlock,
+    /// The granular schema calls: list databases, the schema of one database
+    /// and the details of one table, each answered on its own instead of one
+    /// whole-server snapshot.
+    SchemaGranular,
+    /// Paged results: a statement's rows come back a page at a time, with a
+    /// cursor for the rest. A client that declares it in its hello must read
+    /// the `page` of a statement reply and fetch the pages it wants.
+    ResultPaging,
+    /// Typed confirmation: a statement the profile's rules would refuse until
+    /// the operator confirms it is answered with a challenge, and
+    /// `execute_statement` takes the confirmation that answers it.
+    TypedConfirmation,
+    /// The driver tunnel: `driver_request` carries one request of the driver
+    /// protocol (`DriverRequestBody`) to the session's connection and answers
+    /// with its `DriverResponseBody`, so a linked machine serves every
+    /// `Connection` call a local connection does, under the operator policy.
+    DriverTunnel,
+    /// A capability this build does not know. A peer newer than this build
+    /// can list capabilities this one lacks; reading them as this variant
+    /// keeps its hello parseable instead of refusing the handshake. It is
+    /// never advertised and never required by an operation.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 5] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 9] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
     OperatorCapability::Audit,
     OperatorCapability::Unlock,
+    OperatorCapability::SchemaGranular,
+    OperatorCapability::ResultPaging,
+    OperatorCapability::TypedConfirmation,
+    OperatorCapability::DriverTunnel,
 ];
+
+/// The most rows one page of a statement's result holds; a request's `limit`
+/// is the page size, clamped to this.
+pub const MAX_PAGE_ROWS: u32 = 500;
+
+/// The most rows the daemon keeps of one statement's result, first page
+/// included. A result with more is cut here and says so
+/// ([`PageInfo::truncated_at_hard_cap`]).
+pub const MAX_RETAINED_ROWS: u32 = 10_000;
+
+/// The most bytes (as serialized rows) the daemon keeps of one statement's
+/// result, first page included; the cut is reported like the row cap.
+pub const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most serialized bytes one page carries: a page of wide rows holds fewer
+/// than [`MAX_PAGE_ROWS`] so that it fits a frame.
+pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A secret one frame carries, held zeroized from the parse to the seal (C11).
 ///
@@ -152,7 +198,7 @@ pub struct OperatorSecret {
 
 /// One remote profile, as `list_profiles` reports it: enough for the desktop
 /// to group and label it, and never a secret value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileSummary {
     pub id: String,
     pub name: String,
@@ -163,6 +209,122 @@ pub struct ProfileSummary {
     /// `credentials`, `forbidden`, `literal`, `mixed` (more than one of the
     /// secret sources), or `none`. A summary never carries the secret itself.
     pub secret_source: String,
+    /// What the profile's driver is and can do on this daemon: category, query
+    /// language, capabilities and the rest of the driver's own metadata, the
+    /// same value a local connection reads from its driver. It holds nothing
+    /// of the profile and no secret. Absent for a daemon that predates the
+    /// field, and for a profile whose driver this daemon does not have: the
+    /// desktop then knows only the driver id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_metadata: Option<dbflux_core::DriverMetadata>,
+}
+
+/// Two summaries are equal when they say the same on the wire. The driver's
+/// metadata has no equality of its own (it carries a driver-owned classifier
+/// that is never serialized), so it is compared as what it serializes to.
+impl PartialEq for ProfileSummary {
+    fn eq(&self, other: &Self) -> bool {
+        fn wire(metadata: &Option<dbflux_core::DriverMetadata>) -> Option<serde_json::Value> {
+            metadata
+                .as_ref()
+                .map(|metadata| serde_json::to_value(metadata).unwrap_or(serde_json::Value::Null))
+        }
+
+        self.id == other.id
+            && self.name == other.name
+            && self.driver == other.driver
+            && self.environment == other.environment
+            && self.read_only == other.read_only
+            && self.secret_source == other.secret_source
+            && wire(&self.driver_metadata) == wire(&other.driver_metadata)
+    }
+}
+
+impl Eq for ProfileSummary {}
+
+/// What the daemon asks the operator to type before it runs a statement it
+/// would otherwise refuse, issued in a `confirmation_required` or
+/// `confirmation_refused` error to a client that declared
+/// [`OperatorCapability::TypedConfirmation`].
+///
+/// The token is the daemon's own record of this one statement on this one
+/// session: nothing in it is a decision, and the daemon recomputes every rule
+/// when the confirmation comes back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationChallenge {
+    /// Opaque, single-use, bound to the session, the statement and the
+    /// profile that were refused. Sent back in
+    /// [`StatementConfirmation::token`].
+    pub token: String,
+    /// The exact text the operator must type: the profile's name.
+    pub phrase: String,
+    /// Why the statement needs confirming, machine-readable:
+    /// `environment_confirm_typed` and `dangerous:<kind>`.
+    pub reasons: Vec<String>,
+    /// How long the token stays good, in milliseconds from this reply.
+    pub expires_in_ms: u64,
+}
+
+/// A confirmation sent with `execute_statement` to answer a
+/// [`ConfirmationChallenge`]. The statement must be the one that was refused,
+/// byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementConfirmation {
+    /// The challenge's token.
+    pub token: String,
+    /// What the operator typed.
+    pub phrase: String,
+}
+
+/// What stopped a result short of its statement's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncatedBy {
+    /// The daemon stopped at [`MAX_RETAINED_ROWS`].
+    Rows,
+    /// The daemon stopped at [`MAX_RETAINED_BYTES`], before the row cap.
+    Bytes,
+    /// The driver reported dropping rows below both caps.
+    Driver,
+}
+
+/// Where one page of a paged result sits, and what the daemon did to the rest.
+///
+/// A statement reply carries it for a client that declared
+/// [`OperatorCapability::ResultPaging`], and so does every page fetched
+/// afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageInfo {
+    /// The rows a page may hold: the request's `limit` clamped to
+    /// [`MAX_PAGE_ROWS`]. A page of wide rows can hold fewer.
+    pub page_size: u32,
+    /// How many rows this page holds.
+    pub rows_in_page: u32,
+    /// How many rows of the result precede this page.
+    pub rows_before: u64,
+    /// How many rows the result has after the hard cap, first page included.
+    /// They are fetchable through the cursors only while a cursor is issued:
+    /// with `cursor_unavailable` set, the rows past the first page are gone.
+    pub rows_retained: u64,
+    /// The daemon stopped at [`MAX_RETAINED_ROWS`] or [`MAX_RETAINED_BYTES`],
+    /// or the driver reported dropping rows: the statement may have more rows
+    /// than `rows_retained`. This is the explicit report of the cap; rows are
+    /// never dropped without it.
+    pub truncated_at_hard_cap: bool,
+    /// Which limit cut the result; present exactly when `truncated_at_hard_cap`
+    /// is set. Absent from a daemon that predates it, whose clients must not
+    /// guess a cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_by: Option<TruncatedBy>,
+    /// The cursor of the next page, absent on the last page. Opaque, bound to
+    /// its session and good once: fetching it returns the page after the one
+    /// it names, with a new cursor.
+    pub next_cursor: Option<String>,
+    /// Why more rows exist but no cursor was issued: `too_many_cursors` (the
+    /// session already holds its allowance) or `memory_budget` (the daemon
+    /// holds as many rows as it keeps for all sessions). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_unavailable: Option<String>,
 }
 
 /// One pending agent execution, as the approvals list reports it.
@@ -226,10 +388,62 @@ pub enum OperatorOp {
         /// Boxed so this one heavyweight request does not widen every other
         /// variant of the enum; the wire shape is unchanged.
         request: Box<QueryRequestDto>,
+        /// The answer to a challenge from an earlier refusal of this same
+        /// statement. Needs [`OperatorCapability::TypedConfirmation`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<StatementConfirmation>,
     },
     /// The schema of a session's database.
     BrowseSchema {
         session_id: String,
+    },
+    /// The databases the session's server holds, without their contents.
+    /// Needs [`OperatorCapability::SchemaGranular`].
+    ListDatabases {
+        session_id: String,
+    },
+    /// The tables and views of one database, without column details.
+    /// Needs [`OperatorCapability::SchemaGranular`].
+    SchemaForDatabase {
+        session_id: String,
+        database: String,
+    },
+    /// One table's columns, indexes and foreign keys. Needs
+    /// [`OperatorCapability::SchemaGranular`].
+    TableDetails {
+        session_id: String,
+        database: String,
+        #[serde(default)]
+        schema: Option<String>,
+        table: String,
+    },
+    /// One request of the driver protocol, served on the session's connection.
+    ///
+    /// The daemon classifies every request itself and never reads a class from
+    /// the client: reads and metadata calls run under the profile's rules, and
+    /// whatever can change data meets the same read-only, environment,
+    /// dangerous-statement and typed-confirmation rules as `execute_statement`
+    /// and is audited the same way. A request the daemon cannot classify is
+    /// refused. `Hello`, `OpenSession` and `CloseSession` of the driver
+    /// protocol never open or close anything here: the operator session is the
+    /// only session. Needs [`OperatorCapability::DriverTunnel`].
+    DriverRequest {
+        session_id: String,
+        /// Boxed so this heavyweight request does not widen every other
+        /// variant of the enum; the wire shape is unchanged.
+        body: Box<DriverRequestBody>,
+        /// The answer to a challenge from an earlier refusal of this same
+        /// request. Needs [`OperatorCapability::TypedConfirmation`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<StatementConfirmation>,
+    },
+    /// The next page of a paged statement result. The cursor comes from the
+    /// `page` of the statement reply or of the previous page; it is good once
+    /// and only on the session that ran the statement. Needs
+    /// [`OperatorCapability::ResultPaging`].
+    FetchPage {
+        session_id: String,
+        cursor: String,
     },
     /// Cancels whatever statement a session is running, best effort.
     CancelStatement {
@@ -273,6 +487,29 @@ pub enum OperatorOp {
 
 fn default_audit_limit() -> u32 {
     DEFAULT_AUDIT_EVENTS
+}
+
+impl OperatorOp {
+    /// The capability a peer must have seen advertised before it sends this
+    /// operation, or `None` for an operation every version-2 daemon serves.
+    ///
+    /// A client checks this against the capabilities of the hello reply and
+    /// refuses locally instead of sending an operation the daemon does not
+    /// know, which a daemon would answer by closing the connection.
+    pub fn required_capability(&self) -> Option<OperatorCapability> {
+        match self {
+            Self::ListDatabases { .. }
+            | Self::SchemaForDatabase { .. }
+            | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
+            Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
+            Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
+            Self::ExecuteStatement {
+                confirmation: Some(_),
+                ..
+            } => Some(OperatorCapability::TypedConfirmation),
+            _ => None,
+        }
+    }
 }
 
 /// One request frame: the correlation id, the replay sequence, the session
@@ -322,9 +559,46 @@ pub enum OperatorReply {
         /// What the profile's environment rule decided: `allow`, `warn`,
         /// `confirm_typed`, `require_approval`.
         environment: String,
+        /// Present for a client that declared
+        /// [`OperatorCapability::ResultPaging`]: where this first page sits
+        /// and the cursor for the rest. A client that did not declare it gets
+        /// at most [`MAX_PAGE_ROWS`] rows and no field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<PageInfo>,
+    },
+    /// One later page of a paged result: the rows of the first result set.
+    PageFetched {
+        rows: Vec<Vec<dbflux_core::Value>>,
+        page: PageInfo,
+    },
+    /// The answer to a tunnelled driver request: the driver protocol's own
+    /// response body. A failure of the driver itself is a
+    /// `DriverResponseBody::Error`; a refusal by the daemon's rules is an
+    /// [`OperatorReply::Error`] with its code, as for any other operation.
+    DriverResponse {
+        body: Box<DriverResponseBody>,
+        /// The classification the rules were checked at, debug name.
+        classification: String,
+        /// What the profile's environment rule decided: `allow`, `warn`,
+        /// `confirm_typed`, `require_approval`.
+        environment: String,
+        /// Present for a client that declared
+        /// [`OperatorCapability::ResultPaging`] when the body carries a result
+        /// set: where its first page sits and the cursor for the rest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<PageInfo>,
     },
     Schema {
         schema: dbflux_core::SchemaSnapshot,
+    },
+    Databases {
+        databases: Vec<dbflux_core::DatabaseInfo>,
+    },
+    DatabaseSchema {
+        schema: dbflux_core::DbSchemaInfo,
+    },
+    TableDetails {
+        table: dbflux_core::TableInfo,
     },
     StatementCancelled {
         session_id: String,
@@ -356,6 +630,11 @@ pub enum OperatorReply {
     Error {
         code: String,
         message: String,
+        /// Present on `confirmation_required` and `confirmation_refused` for
+        /// a client that declared [`OperatorCapability::TypedConfirmation`]
+        /// and whose statement the operator can still confirm.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<ConfirmationChallenge>,
     },
 }
 
@@ -375,6 +654,25 @@ impl OperatorResponse {
             reply: OperatorReply::Error {
                 code: code.into(),
                 message: message.into(),
+                confirmation: None,
+            },
+        }
+    }
+
+    /// An error reply for `id` that carries a challenge the operator can
+    /// answer.
+    pub fn error_with_confirmation(
+        id: u64,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        confirmation: ConfirmationChallenge,
+    ) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::Error {
+                code: code.into(),
+                message: message.into(),
+                confirmation: Some(confirmation),
             },
         }
     }
@@ -394,12 +692,18 @@ pub mod error_code {
     pub const READ_ONLY: &str = "read_only";
     /// The profile's environment rule refuses the statement.
     pub const ENVIRONMENT_REFUSED: &str = "environment_refused";
-    /// The statement needs a confirmation the channel cannot carry: the
-    /// environment asks for a typed confirmation or an approval, or the
-    /// statement is a dangerous one. There is no confirmation field in the
-    /// protocol yet (a typed-confirmation field is future work), so the
-    /// statement is refused before any connection is made.
+    /// The statement needs a confirmation: the environment asks for a typed
+    /// confirmation, or the statement is a dangerous one. A client that
+    /// declared [`OperatorCapability::TypedConfirmation`] gets a challenge to
+    /// answer; any other gets the refusal alone, and so does a statement that
+    /// needs an approval, which no confirmation replaces.
     pub const CONFIRMATION_REQUIRED: &str = "confirmation_required";
+    /// The confirmation sent with a statement was refused, and the statement
+    /// did not run: it was not issued for this session and statement, was
+    /// already used, had expired, or the phrase was not the one required. The
+    /// token is spent either way; the error carries a fresh challenge when the
+    /// statement can still be confirmed.
+    pub const CONFIRMATION_REFUSED: &str = "confirmation_refused";
     pub const CONNECT_FAILED: &str = "connect_failed";
     pub const EXECUTION_FAILED: &str = "execution_failed";
     /// The encrypted store is locked; the operator must unlock it first.
@@ -432,6 +736,27 @@ pub mod error_code {
     /// applied; an approve or reject cannot be taken back, so for those the
     /// decision is applied but not audited, and the message says so.
     pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
+    /// The cursor is unknown to this session: it was already fetched, expired,
+    /// dropped by the session's next statement, or never issued. All of them
+    /// answer the same, so a caller learns nothing about other sessions'
+    /// cursors.
+    pub const CURSOR_NOT_FOUND: &str = "cursor_not_found";
+    /// A reply would not fit in one frame. The reply is replaced by this
+    /// error instead of being sent, so the peer's frame cap never closes the
+    /// connection; ask for something narrower (one database, one table).
+    pub const RESPONSE_TOO_LARGE: &str = "response_too_large";
+    /// The request names something the daemon refuses to look up: an empty or
+    /// oversized database, schema or table name.
+    pub const INVALID_REQUEST: &str = "invalid_request";
+    /// The driver has no such object: an unknown database, schema or table.
+    pub const OBJECT_NOT_FOUND: &str = "object_not_found";
+    /// The driver does not implement the call.
+    pub const NOT_SUPPORTED: &str = "not_supported";
+    /// A tunnelled request the daemon cannot classify as a read or as a
+    /// mutation of a known class, so it runs nothing: an action the driver
+    /// does not declare, a row write that names no row. The daemon fails
+    /// closed instead of guessing.
+    pub const UNCLASSIFIABLE_REQUEST: &str = "unclassifiable_request";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -751,6 +1076,7 @@ mod tests {
                     database: None,
                     execution_context: None,
                 }),
+                confirmation: None,
             },
         );
 
@@ -839,5 +1165,476 @@ mod tests {
             }
             other => panic!("unexpected operation: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_granular_schema_operations_have_their_wire_names_and_need_their_capability() {
+        let lines = [
+            r#"{"id":1,"sequence":1,"op":"list_databases","session_id":"s"}"#,
+            r#"{"id":2,"sequence":2,"op":"schema_for_database","session_id":"s","database":"d"}"#,
+            r#"{"id":3,"sequence":3,"op":"table_details","session_id":"s","database":"d","table":"t"}"#,
+        ];
+        for line in lines {
+            let parsed: OperatorRequest = serde_json::from_str(line).expect(line);
+            assert_eq!(
+                parsed.op.required_capability(),
+                Some(OperatorCapability::SchemaGranular),
+                "{line}"
+            );
+        }
+
+        let table: OperatorRequest = serde_json::from_str(lines[2]).expect("table details");
+        match table.op {
+            OperatorOp::TableDetails { schema, .. } => {
+                assert_eq!(schema, None, "the schema is optional on the wire");
+            }
+            other => panic!("unexpected operation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_operations_every_version_two_daemon_serves_need_no_capability() {
+        for op in [
+            OperatorOp::ListProfiles,
+            OperatorOp::BrowseSchema {
+                session_id: "s".to_string(),
+            },
+            OperatorOp::CloseSession {
+                session_id: "s".to_string(),
+            },
+        ] {
+            assert_eq!(op.required_capability(), None, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn the_schema_granular_capability_is_advertised_and_named_in_snake_case() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::SchemaGranular));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::SchemaGranular).expect("serialize"),
+            r#""schema_granular""#
+        );
+    }
+
+    #[test]
+    fn a_statement_reply_without_a_page_is_the_reply_old_daemons_send() {
+        let old = r#"{"id":5,"type":"statement_executed","results":{"primary":{"result":{"shape":"Table","columns":[],"rows":[],"affected_rows":null,"execution_time_ms":0,"text_body":null,"raw_bytes":null,"next_page_token":null},"rows_truncated":false},"additional":[]},"classification":"Read","environment":"allow"}"#;
+
+        let parsed: OperatorResponse =
+            serde_json::from_str(old).expect("an old reply still parses");
+        match &parsed.reply {
+            OperatorReply::StatementExecuted { page, .. } => assert_eq!(page, &None),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(
+            !again.contains("\"page\""),
+            "an absent page is not written: {again}"
+        );
+    }
+
+    #[test]
+    fn the_cause_of_a_cut_is_written_by_name_and_an_old_page_without_it_parses() {
+        for (cause, name) in [
+            (TruncatedBy::Rows, "rows"),
+            (TruncatedBy::Bytes, "bytes"),
+            (TruncatedBy::Driver, "driver"),
+        ] {
+            let info = PageInfo {
+                page_size: 500,
+                rows_in_page: 500,
+                rows_before: 0,
+                rows_retained: 700,
+                truncated_at_hard_cap: true,
+                truncated_by: Some(cause),
+                next_cursor: None,
+                cursor_unavailable: None,
+            };
+            let line = serde_json::to_string(&info).expect("serialize");
+            assert!(
+                line.contains(&format!("\"truncated_by\":\"{name}\"")),
+                "{line}"
+            );
+            assert_eq!(
+                serde_json::from_str::<PageInfo>(&line).expect("parse"),
+                info
+            );
+        }
+
+        let old = r#"{"page_size":500,"rows_in_page":500,"rows_before":0,"rows_retained":700,"truncated_at_hard_cap":true,"next_cursor":null}"#;
+        let parsed: PageInfo = serde_json::from_str(old).expect("an old page parses");
+        assert_eq!(parsed.truncated_by, None);
+    }
+
+    #[test]
+    fn a_page_round_trips_and_fetching_one_needs_result_paging() {
+        let info = PageInfo {
+            page_size: 500,
+            rows_in_page: 500,
+            rows_before: 500,
+            rows_retained: 1200,
+            truncated_at_hard_cap: false,
+            truncated_by: None,
+            next_cursor: Some("c".to_string()),
+            cursor_unavailable: None,
+        };
+        let line = serde_json::to_string(&info).expect("serialize");
+        assert!(!line.contains("cursor_unavailable"), "{line}");
+        assert!(
+            !line.contains("truncated_by"),
+            "an absent cause is not written: {line}"
+        );
+        assert_eq!(
+            serde_json::from_str::<PageInfo>(&line).expect("parse"),
+            info
+        );
+
+        let fetch: OperatorRequest = serde_json::from_str(
+            r#"{"id":1,"sequence":1,"op":"fetch_page","session_id":"s","cursor":"c"}"#,
+        )
+        .expect("fetch_page");
+        assert_eq!(
+            fetch.op.required_capability(),
+            Some(OperatorCapability::ResultPaging)
+        );
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::ResultPaging).expect("serialize"),
+            r#""result_paging""#
+        );
+    }
+
+    fn execute_line(confirmation: &str) -> String {
+        format!(
+            r#"{{"id":9,"sequence":4,"op":"execute_statement","session_id":"s","request":{{"sql":"DELETE FROM t","params":[],"limit":null,"offset":null,"statement_timeout_ms":null,"database":null,"execution_context":null}}{confirmation}}}"#
+        )
+    }
+
+    #[test]
+    fn an_execute_without_a_confirmation_is_the_frame_old_clients_send() {
+        let parsed: OperatorRequest =
+            serde_json::from_str(&execute_line("")).expect("the old shape parses");
+        match &parsed.op {
+            OperatorOp::ExecuteStatement { confirmation, .. } => assert_eq!(confirmation, &None),
+            other => panic!("unexpected operation: {other:?}"),
+        }
+        assert_eq!(parsed.op.required_capability(), None);
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!again.contains("confirmation"), "{again}");
+    }
+
+    #[test]
+    fn an_execute_with_a_confirmation_needs_typed_confirmation() {
+        let line = execute_line(r#","confirmation":{"token":"abc","phrase":"prod"}"#);
+
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parses");
+
+        match &parsed.op {
+            OperatorOp::ExecuteStatement { confirmation, .. } => assert_eq!(
+                confirmation,
+                &Some(StatementConfirmation {
+                    token: "abc".to_string(),
+                    phrase: "prod".to_string(),
+                })
+            ),
+            other => panic!("unexpected operation: {other:?}"),
+        }
+        assert_eq!(
+            parsed.op.required_capability(),
+            Some(OperatorCapability::TypedConfirmation)
+        );
+    }
+
+    #[test]
+    fn an_error_reply_carries_its_challenge_only_when_it_has_one() {
+        let plain = serde_json::to_string(&OperatorResponse::error(1, "read_only", "no"))
+            .expect("serialize");
+        assert!(!plain.contains("confirmation"), "{plain}");
+        let old_shape: OperatorResponse =
+            serde_json::from_str(r#"{"id":1,"type":"error","code":"c","message":"m"}"#)
+                .expect("an old error parses");
+        assert!(matches!(
+            old_shape.reply,
+            OperatorReply::Error {
+                confirmation: None,
+                ..
+            }
+        ));
+
+        let challenge = ConfirmationChallenge {
+            token: "t".to_string(),
+            phrase: "prod".to_string(),
+            reasons: vec!["environment_confirm_typed".to_string()],
+            expires_in_ms: 120_000,
+        };
+        let line = serde_json::to_string(&OperatorResponse::error_with_confirmation(
+            2,
+            error_code::CONFIRMATION_REQUIRED,
+            "confirm it",
+            challenge.clone(),
+        ))
+        .expect("serialize");
+        let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse");
+        match parsed.reply {
+            OperatorReply::Error { confirmation, .. } => assert_eq!(confirmation, Some(challenge)),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_confirmation_is_advertised_and_named_in_snake_case() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::TypedConfirmation));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::TypedConfirmation).expect("serialize"),
+            r#""typed_confirmation""#
+        );
+    }
+
+    #[test]
+    fn the_driver_tunnel_capability_is_named_in_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::DriverTunnel).expect("serialize"),
+            r#""driver_tunnel""#
+        );
+    }
+
+    fn driver_request_line(body: &str, extra: &str) -> String {
+        format!(
+            r#"{{"id":3,"sequence":2,"op":"driver_request","session_id":"s","body":{body}{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn a_driver_request_carries_a_driver_protocol_body_and_needs_the_tunnel() {
+        let parsed: OperatorRequest = serde_json::from_str(&driver_request_line(
+            r#"{"TableDetails":{"database":"d","schema":null,"table":"t"}}"#,
+            "",
+        ))
+        .expect("the frame parses");
+
+        match &parsed.op {
+            OperatorOp::DriverRequest {
+                session_id,
+                body,
+                confirmation,
+            } => {
+                assert_eq!(session_id, "s");
+                assert!(matches!(**body, DriverRequestBody::TableDetails { .. }));
+                assert_eq!(confirmation, &None);
+            }
+            other => panic!("unexpected operation: {other:?}"),
+        }
+        assert_eq!(
+            parsed.op.required_capability(),
+            Some(OperatorCapability::DriverTunnel)
+        );
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!again.contains("confirmation"), "{again}");
+    }
+
+    #[test]
+    fn a_driver_request_takes_the_confirmation_of_an_execute() {
+        let line = driver_request_line(
+            r#""RootSections""#,
+            r#","confirmation":{"token":"abc","phrase":"prod"}"#,
+        );
+
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parses");
+
+        match parsed.op {
+            OperatorOp::DriverRequest { confirmation, .. } => assert_eq!(
+                confirmation,
+                Some(StatementConfirmation {
+                    token: "abc".to_string(),
+                    phrase: "prod".to_string(),
+                })
+            ),
+            other => panic!("unexpected operation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_driver_bodies_that_use_custom_encodings_survive_one_json_line() {
+        use dbflux_core::{
+            DocumentDelete, DocumentFilter, KeySetRequest, RowIdentity, RowInsert, RowPatch, Value,
+        };
+
+        use crate::driver_protocol::DocumentDeleteDto;
+
+        let bodies = vec![
+            DriverRequestBody::UpdateRow {
+                patch: RowPatch::new(
+                    RowIdentity::composite(vec!["id".to_string()], vec![Value::Int(1)]),
+                    "orders".to_string(),
+                    Some("public".to_string()),
+                    vec![("status".to_string(), Value::Text("shipped".to_string()))],
+                ),
+            },
+            DriverRequestBody::InsertRow {
+                insert: RowInsert::new(
+                    "orders".to_string(),
+                    None,
+                    vec!["id".to_string()],
+                    vec![Value::Int(2)],
+                ),
+            },
+            DriverRequestBody::DeleteDocument {
+                delete: DocumentDeleteDto::from(DocumentDelete::new(
+                    "orders".to_string(),
+                    DocumentFilter::new(serde_json::json!({"status": "lost"})),
+                )),
+            },
+            DriverRequestBody::KvSetKey {
+                request: KeySetRequest {
+                    key: "k".to_string(),
+                    value: vec![1, 2, 3],
+                    repr: dbflux_core::ValueRepr::Text,
+                    keyspace: Some(1),
+                    ttl_seconds: None,
+                    condition: dbflux_core::SetCondition::Always,
+                    keep_ttl: false,
+                },
+            },
+            DriverRequestBody::ExecuteRootSectionAction {
+                section_id: "buckets".to_string(),
+                item_id: "b".to_string(),
+                action_id: "delete".to_string(),
+            },
+        ];
+
+        for body in bodies {
+            let request = request(
+                5,
+                Some(1),
+                OperatorOp::DriverRequest {
+                    session_id: "s".to_string(),
+                    body: Box::new(body.clone()),
+                    confirmation: None,
+                },
+            );
+            let line = serde_json::to_string(&request).expect("serialize");
+            let parsed: OperatorRequest = serde_json::from_str(&line)
+                .unwrap_or_else(|error| panic!("{body:?} did not parse back: {error}: {line}"));
+            match parsed.op {
+                OperatorOp::DriverRequest { body: parsed, .. } => assert_eq!(
+                    serde_json::to_value(&*parsed).expect("value"),
+                    serde_json::to_value(&body).expect("value"),
+                    "{body:?}"
+                ),
+                other => panic!("unexpected operation: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_response_round_trips_and_omits_an_absent_page() {
+        let response = OperatorResponse {
+            id: 8,
+            reply: OperatorReply::DriverResponse {
+                body: Box::new(DriverResponseBody::CountResult { count: 12 }),
+                classification: "Read".to_string(),
+                environment: "allow".to_string(),
+                page: None,
+            },
+        };
+
+        let line = serde_json::to_string(&response).expect("serialize");
+
+        assert!(line.contains(r#""type":"driver_response""#), "{line}");
+        assert!(!line.contains("\"page\""), "{line}");
+        let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse back");
+        assert!(matches!(
+            parsed.reply,
+            OperatorReply::DriverResponse { ref body, .. }
+                if matches!(**body, DriverResponseBody::CountResult { count: 12 })
+        ));
+    }
+
+    fn summary_line(extra: &str) -> String {
+        format!(
+            r#"{{"id":"p","name":"prod","driver":"postgres","environment":null,"read_only":false,"secret_source":"store"{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn a_profile_summary_without_metadata_is_the_summary_old_daemons_send() {
+        let parsed: ProfileSummary =
+            serde_json::from_str(&summary_line("")).expect("an old summary still parses");
+
+        assert!(parsed.driver_metadata.is_none());
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!again.contains("driver_metadata"), "{again}");
+    }
+
+    #[test]
+    fn a_profile_summary_carries_the_drivers_metadata_through_json() {
+        use dbflux_core::{DatabaseCategory, DriverMetadataBuilder, QueryLanguage};
+
+        let metadata = DriverMetadataBuilder::new(
+            "redis",
+            "Redis",
+            DatabaseCategory::KeyValue,
+            QueryLanguage::RedisCommands,
+        )
+        .build();
+        let summary = ProfileSummary {
+            id: "p".to_string(),
+            name: "cache".to_string(),
+            driver: "redis".to_string(),
+            environment: None,
+            read_only: false,
+            secret_source: "store".to_string(),
+            driver_metadata: Some(metadata),
+        };
+
+        let line = serde_json::to_string(&summary).expect("serialize");
+        let parsed: ProfileSummary = serde_json::from_str(&line).expect("parse back");
+
+        let metadata = parsed.driver_metadata.expect("the metadata came back");
+        assert_eq!(metadata.id, "redis");
+        assert_eq!(metadata.category, DatabaseCategory::KeyValue);
+        assert_eq!(metadata.query_language, QueryLanguage::RedisCommands);
+    }
+
+    #[test]
+    fn a_hello_that_lists_a_capability_this_build_lacks_still_parses() {
+        let line = r#"{"op":"hello","protocol_version":2,"client_name":"newer","capabilities":["sessions","a_capability_from_the_future","driver_tunnel"]}"#;
+
+        let parsed: OperatorOp = serde_json::from_str(line).expect("the hello parses");
+
+        let OperatorOp::Hello { capabilities, .. } = parsed else {
+            panic!("not a hello: {parsed:?}");
+        };
+        assert_eq!(
+            capabilities,
+            vec![
+                OperatorCapability::Sessions,
+                OperatorCapability::Unknown,
+                OperatorCapability::DriverTunnel,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hello_reply_that_lists_a_capability_this_build_lacks_still_parses() {
+        let line = r#"{"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":["sessions","a_capability_from_the_future"]}"#;
+
+        let parsed: OperatorReply = serde_json::from_str(line).expect("the reply parses");
+
+        let OperatorReply::Hello { capabilities, .. } = parsed else {
+            panic!("not a hello: {parsed:?}");
+        };
+        assert_eq!(
+            capabilities,
+            vec![OperatorCapability::Sessions, OperatorCapability::Unknown]
+        );
+    }
+
+    #[test]
+    fn the_unknown_capability_is_never_advertised() {
+        assert!(!ALL_CAPABILITIES.contains(&OperatorCapability::Unknown));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::Unknown).expect("serialize"),
+            "\"unknown\""
+        );
     }
 }

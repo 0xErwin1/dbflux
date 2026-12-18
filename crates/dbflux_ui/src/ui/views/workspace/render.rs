@@ -789,6 +789,9 @@ impl Render for Workspace {
             .when(self.modal_delete_connection.read(cx).is_visible(), |root| {
                 root.child(self.modal_delete_connection.clone())
             })
+            .when(self.remote_confirmation.read(cx).is_visible(), |root| {
+                root.child(self.remote_confirmation.clone())
+            })
             .when(self.modal_unsaved_changes.read(cx).is_visible(), |root| {
                 root.child(self.modal_unsaved_changes.clone())
             })

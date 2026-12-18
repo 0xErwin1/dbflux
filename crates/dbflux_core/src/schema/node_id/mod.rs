@@ -1536,7 +1536,7 @@ mod tests {
     #[test]
     fn machine_and_group_rows_are_clickable_and_only_the_group_expands() {
         assert!(SchemaNodeKind::Machine.needs_click_handler());
-        assert!(!SchemaNodeKind::Machine.is_expandable_folder());
+        assert!(SchemaNodeKind::Machine.is_expandable_folder());
         assert!(SchemaNodeKind::Machine.shows_pointer_cursor());
 
         assert!(SchemaNodeKind::LocalGroup.needs_click_handler());

@@ -331,6 +331,7 @@ pub(super) fn render_tree_item(
                 | SchemaNodeKind::InstanceInspectorsFolder
                 | SchemaNodeKind::InstanceFolder
                 | SchemaNodeKind::LocalGroup
+                | SchemaNodeKind::Machine
         ));
 
     let chevron_icon: Option<AppIcon> = if needs_chevron {
@@ -1555,9 +1556,9 @@ fn render_machine_block_slice(
 
     // Red and amber blocks wash in their tone; the quiet states wash in the
     // text color and take the line color for their edge (06).
-    let (accent, wash) = match row.tone() {
+    let (accent, wash) = match row.block_tone() {
         RowTone::Danger | RowTone::Warning | RowTone::Connected => {
-            let accent = machine_tone_color(row.tone(), theme);
+            let accent = machine_tone_color(row.block_tone(), theme);
             (accent, accent.opacity(ShellMetrics::FAILURE_ALPHA))
         }
         RowTone::Busy | RowTone::Idle => (theme.border, theme.foreground.opacity(0.04)),
@@ -1568,6 +1569,8 @@ fn render_machine_block_slice(
         .detail_text()
         .map(|text| text.lines().map(str::to_string).collect())
         .unwrap_or_default();
+    let title_lines = row.detail_title_lines();
+    let strong = ChromeColors::strong(theme);
 
     let buttons = row
         .inline_actions()
@@ -1616,7 +1619,16 @@ fn render_machine_block_slice(
                 .text_size(ShellMetrics::FAILURE_FONT)
                 .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
                 .text_color(muted)
-                .children(lines.into_iter().map(|line| div().child(line))),
+                .children(lines.into_iter().enumerate().map(|(index, line)| {
+                    if index < title_lines {
+                        div()
+                            .text_color(strong)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(line)
+                    } else {
+                        div().child(line)
+                    }
+                })),
         )
         .child(
             div()

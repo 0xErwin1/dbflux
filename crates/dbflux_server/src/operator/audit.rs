@@ -114,9 +114,15 @@ async fn write_bounded(state: &ServerState, event: EventRecord) -> Result<(), St
 pub(crate) struct StatementOutcome<'a> {
     pub classification: &'a str,
     pub environment: &'a str,
+    /// What typed confirmation did for the statement: `not_required`,
+    /// `confirmed`, `challenge_issued` or `refused:<why>`.
+    pub confirmation: &'a str,
     pub outcome: EventOutcome,
     pub error_code: Option<&'a str>,
     pub error_message: Option<&'a str>,
+    /// The kind of a request of the driver tunnel that is not a statement
+    /// (`kv_set_key`, `update_row`, …); `None` for a statement.
+    pub driver_request: Option<&'a str>,
 }
 
 /// One statement an operator executed through the channel, succeeded or
@@ -142,23 +148,38 @@ pub(crate) fn statement_event(
     // No `actions::` constant exists for the operator channel and the catalog
     // lives in `dbflux_core`, outside this crate's change; the name is written
     // here, as the daemon's own rows do for their actions.
-    .with_action("operator_execute_statement")
+    .with_action(if facts.driver_request.is_some() {
+        "operator_driver_request"
+    } else {
+        "operator_execute_statement"
+    })
     .with_origin(EventOrigin::local())
     .with_actor_id(operator_actor(uid))
     .with_object_ref("connection_profile", &profile_id)
     .with_summary(format!(
-        "Operator uid {uid} ran a statement on profile '{}' ({profile_id}) \
-         classified {} under environment decision {}",
-        profile.name, facts.classification, facts.environment
+        "Operator uid {uid} ran {} on profile '{}' ({profile_id}) classified {} under \
+         environment decision {} (confirmation: {})",
+        match facts.driver_request {
+            Some(kind) => format!("the driver request '{kind}'"),
+            None => "a statement".to_string(),
+        },
+        profile.name,
+        facts.classification,
+        facts.environment,
+        facts.confirmation
     ))
-    .with_details_json(
-        serde_json::json!({
+    .with_details_json({
+        let mut details = serde_json::json!({
             "profile_id": profile_id,
             "classification": facts.classification,
             "environment": facts.environment,
-        })
-        .to_string(),
-    );
+            "confirmation": facts.confirmation,
+        });
+        if let (Some(kind), Some(object)) = (facts.driver_request, details.as_object_mut()) {
+            object.insert("request_kind".to_string(), serde_json::json!(kind));
+        }
+        details.to_string()
+    });
     // A Query row is only valid with its connection context; without it the
     // sink's validation drops the event silently.
     AuditContext::new()

@@ -10,17 +10,19 @@ use dbflux_ipc::daemon_socket::error_code;
 use super::{ChannelError, OperatorServer};
 
 impl OperatorServer {
-    /// The profile's rules for one statement, in the order the headless gate
-    /// applies them: read-only, then the environment's decision, then the
-    /// dangerous-query dispatcher. `Err` carries the code and a message naming
-    /// the rule.
-    pub(super) async fn check_profile_rules(
+    /// What the profile's rules ask of one statement before it may run, in the
+    /// order the headless gate applies them: read-only, then the environment's
+    /// decision, then the dangerous-query dispatcher.
+    ///
+    /// `Err` is a refusal no confirmation changes. `Ok` lists what the
+    /// operator must confirm (empty when nothing).
+    pub(super) async fn profile_requirement(
         &self,
         profile: &ConnectionProfile,
         classification: ExecutionClassification,
         environment: &EnvironmentDecision,
         dangerous: Option<DangerousQueryKind>,
-    ) -> Result<(), ChannelError> {
+    ) -> Result<Vec<String>, ChannelError> {
         let is_mutation = classification_rank(classification)
             > classification_rank(ExecutionClassification::Read);
         let read_only = is_mutation
@@ -28,7 +30,7 @@ impl OperatorServer {
                 .state
                 .is_read_only_connection(&profile.id.to_string())
                 .await;
-        statement_refusal(
+        statement_requirement(
             &profile.name,
             classification,
             read_only,
@@ -38,21 +40,37 @@ impl OperatorServer {
     }
 }
 
+/// The reason a dangerous statement lists, `dangerous:delete_no_where`.
+fn dangerous_reason(kind: DangerousQueryKind) -> String {
+    let mut reason = String::from("dangerous:");
+    for (index, character) in format!("{kind:?}").chars().enumerate() {
+        if character.is_ascii_uppercase() && index > 0 {
+            reason.push('_');
+        }
+        reason.push(character.to_ascii_lowercase());
+    }
+    reason
+}
+
 /// The rules for one statement as a pure decision.
 ///
-/// The operator has no way to type a confirmation or to approve a statement
-/// (the protocol has no confirmation field yet; carrying one is future work),
-/// so every outcome that asks a human for one refuses, exactly as the
-/// headless gate refuses them for a caller with nobody to ask. The settings
-/// that let the desktop skip a dangerous-query confirmation do not apply
-/// here: they relax a prompt this channel cannot show.
-pub(super) fn statement_refusal(
+/// Refusals that no confirmation can change are errors: a read-only profile, an
+/// environment that refuses mutations or destructive statements, and an
+/// environment that requires an approval, which a typed confirmation never
+/// replaces and the operator channel cannot grant. What is left is a list of
+/// reasons the operator can confirm by typing — an environment rule of typed
+/// confirmation, a dangerous statement — sorted so the same statement always
+/// lists the same reasons. An empty list means the statement may run as it is.
+///
+/// The settings that let the desktop skip a dangerous-query confirmation do not
+/// apply here: they relax a prompt this channel does not own.
+pub(super) fn statement_requirement(
     profile_name: &str,
     classification: ExecutionClassification,
     read_only_profile: bool,
     environment: &EnvironmentDecision,
     dangerous: Option<DangerousQueryKind>,
-) -> Result<(), ChannelError> {
+) -> Result<Vec<String>, ChannelError> {
     let is_mutation =
         classification_rank(classification) > classification_rank(ExecutionClassification::Read);
     if is_mutation && read_only_profile {
@@ -62,24 +80,19 @@ pub(super) fn statement_refusal(
         ));
     }
 
+    let mut reasons = Vec::new();
     match environment {
         EnvironmentDecision::Allow => {}
         EnvironmentDecision::Warn => {
             log::warn!("Environment safety rule: running a statement that changes data");
         }
-        EnvironmentDecision::ConfirmTyped => {
-            return Err(ChannelError::new(
-                error_code::CONFIRMATION_REQUIRED,
-                "the profile's environment rules require a typed confirmation for this \
-                 statement, and the operator channel has no confirmation field yet; the \
-                 statement was refused",
-            ));
-        }
+        EnvironmentDecision::ConfirmTyped => reasons.push("environment_confirm_typed".to_string()),
         EnvironmentDecision::RequireApproval => {
             return Err(ChannelError::new(
                 error_code::CONFIRMATION_REQUIRED,
-                "the profile's environment rules require approval for this statement, and the \
-                 operator channel has no confirmation field yet; the statement was refused",
+                "the profile's environment rules require approval for this statement; the \
+                 operator channel does not grant approvals and a typed confirmation does not \
+                 replace one, so the statement was refused",
             ));
         }
         EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly) => {
@@ -97,16 +110,11 @@ pub(super) fn statement_refusal(
     }
 
     if let Some(kind) = dangerous {
-        return Err(ChannelError::new(
-            error_code::CONFIRMATION_REQUIRED,
-            format!(
-                "the statement is dangerous ({}) and needs a confirmation, and the operator \
-                 channel has no confirmation field yet; the statement was refused",
-                kind.message()
-            ),
-        ));
+        reasons.push(dangerous_reason(kind));
     }
-    Ok(())
+    reasons.sort();
+    reasons.dedup();
+    Ok(reasons)
 }
 
 /// A read runs under `ReadOnlyEnforcement::Required`: the database itself

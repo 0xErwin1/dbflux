@@ -23,9 +23,11 @@ dbflux_ui_sidebar.workspace = true
 dbflux_core.workspace = true
 dbflux_storage.workspace = true
 dbflux_app.workspace = true
+dbflux_driver_remote.workspace = true
 dbflux_ipc.workspace = true
 dbflux_ssh.workspace = true
 dbflux_mcp = { workspace = true, optional = true }
+futures = "0.3"
 uuid.workspace = true
 chrono.workspace = true
 log.workspace = true

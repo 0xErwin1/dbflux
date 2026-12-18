@@ -615,16 +615,42 @@ impl CodeDocument {
         self.has_results_header() && self.layout != SqlQueryLayout::EditorOnly
     }
 
+    /// The error the results area shows in place of the active result: the
+    /// active execution's, unless the plan tab is on screen.
+    fn shown_error(&self) -> Option<String> {
+        self.execution
+            .active_execution_index
+            .and_then(|i| self.execution.execution_history.get(i))
+            .and_then(|r| r.error.clone())
+            .filter(|_| !self.plan_shown())
+    }
+
+    /// What each result tab says next to its title. The active tab holds the
+    /// previous run's grid while its panel shows the current run's error, so
+    /// it says the run failed rather than the old row count.
+    pub(super) fn result_tab_metas(&self, cx: &App) -> Vec<String> {
+        let failed = self.shown_error().is_some();
+        let active_index = self.result_tabs.active_result_index;
+
+        self.result_tabs
+            .result_tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                if failed && active_index == Some(index) {
+                    dbflux_i18n::t!("document.code.execution.result_tab_failed")
+                } else {
+                    crate::labels::row_count_label(tab.grid.read(cx).result().row_count())
+                }
+            })
+            .collect()
+    }
+
     fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let is_executing = self.state == DocumentState::Executing;
 
-        let error = self
-            .execution
-            .active_execution_index
-            .and_then(|i| self.execution.execution_history.get(i))
-            .and_then(|r| r.error.clone())
-            .filter(|_| !self.plan_shown());
+        let error = self.shown_error();
 
         let has_error = error.is_some();
         let has_live_output = self.execution.live_output.is_some() && !has_error;
@@ -732,20 +758,21 @@ impl CodeDocument {
         let refresh = (!self.read_only && self.supports_connection_context())
             .then(|| self.render_results_refresh(window, cx));
 
+        let metas = self.result_tab_metas(cx);
         let tabs: Vec<AnyElement> = self
             .result_tabs
             .result_tabs
             .iter()
+            .zip(metas)
             .enumerate()
-            .map(|(i, tab)| {
+            .map(|(i, (tab, meta))| {
                 let is_active = active_index == Some(i);
                 let tab_id = tab.id;
-                let row_count = tab.grid.read(cx).result().row_count();
 
                 result_tab(
                     ElementId::Name(format!("result-tab-{}", tab.id).into()),
                     tab.title.clone(),
-                    Some(crate::labels::row_count_label(row_count).into()),
+                    Some(meta.into()),
                     is_active,
                     cx,
                 )
@@ -1116,7 +1143,11 @@ impl CodeDocument {
         }
     }
 
-    fn render_dangerous_query_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_dangerous_query_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let entity_run = cx.entity().clone();
         let entity_cancel = cx.entity().clone();
         let entity_toggle = cx.entity().clone();
@@ -1157,11 +1188,8 @@ impl CodeDocument {
         };
 
         let rule_line = notice.as_ref().map(|notice| {
-            div()
+            BannerBlock::new(BannerVariant::Warning, notice.rule_line.clone())
                 .id("dangerous-environment-rule")
-                .text_size(Fields::TEXT)
-                .text_color(cx.theme().muted_foreground)
-                .child(notice.rule_line.clone())
         });
 
         let typed_field = typed.map(|typed| {
@@ -1169,7 +1197,16 @@ impl CodeDocument {
             let mismatch = !matched && !typed.typed_text(cx).is_empty();
             let theme = cx.theme();
             let field = dbflux_components::modals::modal_field(
-                dbflux_i18n::t!("document.code.dangerous_query.typed_label", name = expected),
+                dbflux_components::modals::modal_emphasised(
+                    dbflux_i18n::t!(
+                        "document.code.dangerous_query.typed_label",
+                        name = expected.clone()
+                    ),
+                    &expected,
+                    true,
+                    window,
+                    cx,
+                ),
                 div()
                     .id("dangerous-typed-input")
                     .font_family(fonts::editor_family(cx))
@@ -1392,7 +1429,6 @@ impl Render for CodeDocument {
         }
 
         let context_bar = self.render_context_bar(cx).into_any_element();
-        let production_banner = self.render_production_banner(cx);
 
         let editor_view = if self.routine_definition_pending {
             self.render_awaiting_connection(cx).into_any_element()
@@ -1428,7 +1464,6 @@ impl Render for CodeDocument {
             .bg(bg)
             .track_focus(&self.focus_handle)
             .child(context_bar)
-            .when_some(production_banner, |el, banner| el.child(banner))
             .child(
                 div()
                     .flex_1()
@@ -1489,7 +1524,7 @@ impl Render for CodeDocument {
                 el.child(self.render_collapsed_results_bar(cx))
             })
             .when(self.pending.dangerous_query.is_some(), |el| {
-                el.child(self.render_dangerous_query_modal(cx))
+                el.child(self.render_dangerous_query_modal(window, cx))
             })
             .when(self.pending.script_confirm.is_some(), |el| {
                 el.child(self.render_script_confirm_modal(cx))

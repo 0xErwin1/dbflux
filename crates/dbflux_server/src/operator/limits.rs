@@ -107,6 +107,9 @@ impl RequestKind {
     pub(super) fn of(op: &OperatorOp) -> Self {
         match op {
             OperatorOp::CancelStatement { .. } => Self::Cancel,
+            OperatorOp::DriverRequest { body, .. } if super::tunnel::is_control(body) => {
+                Self::Cancel
+            }
             _ => Self::Ordinary,
         }
     }

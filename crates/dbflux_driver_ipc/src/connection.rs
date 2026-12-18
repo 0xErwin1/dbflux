@@ -43,6 +43,24 @@ pub struct IpcConnection {
     /// sections once per connection, and the sidebar reads them on every
     /// rebuild, so a round trip per read would block it on the socket.
     root_sections: OnceLock<Vec<RootSectionDef>>,
+    /// What this client does with SQL text: the default ANSI dialect and SQL
+    /// language service unless the host of the connection supplies its own.
+    sql_services: SqlServices,
+    snapshot_authority: dbflux_core::SchemaSnapshotAuthority,
+}
+
+struct SqlServices {
+    dialect: Box<dyn SqlDialect>,
+    language: Box<dyn LanguageService>,
+}
+
+impl Default for SqlServices {
+    fn default() -> Self {
+        Self {
+            dialect: Box::new(dbflux_core::DefaultSqlDialect),
+            language: Box::new(dbflux_core::SqlLanguageService),
+        }
+    }
 }
 
 impl IpcConnection {
@@ -90,7 +108,33 @@ impl IpcConnection {
             forwards_row_limit,
             exposes_root_sections,
             root_sections: OnceLock::new(),
+            sql_services: SqlServices::default(),
+            snapshot_authority: dbflux_core::SchemaSnapshotAuthority::Unknown,
         }
+    }
+
+    /// Declares what `schema()` of the remote driver describes, for a host
+    /// that knows it: the protocol does not carry it, and an external driver
+    /// host leaves it unknown.
+    pub fn with_snapshot_authority(
+        mut self,
+        authority: dbflux_core::SchemaSnapshotAuthority,
+    ) -> Self {
+        self.snapshot_authority = authority;
+        self
+    }
+
+    /// Replaces the dialect and the language service this connection hands to
+    /// the editor, for a host that knows more about the remote driver than the
+    /// generic ANSI defaults do (the quoting its metadata declares, and
+    /// whether the desktop should flag dangerous text at all).
+    pub fn with_sql_services(
+        mut self,
+        dialect: Box<dyn SqlDialect>,
+        language: Box<dyn LanguageService>,
+    ) -> Self {
+        self.sql_services = SqlServices { dialect, language };
+        self
     }
 
     #[allow(clippy::result_large_err)]
@@ -200,8 +244,7 @@ impl Connection for IpcConnection {
     }
 
     fn schema_snapshot_authority(&self) -> dbflux_core::SchemaSnapshotAuthority {
-        // The current RPC protocol does not declare primary snapshot authority.
-        dbflux_core::SchemaSnapshotAuthority::Unknown
+        self.snapshot_authority
     }
 
     fn schema(&self) -> Result<SchemaSnapshot, DbError> {
@@ -410,17 +453,16 @@ impl Connection for IpcConnection {
     }
 
     fn dialect(&self) -> &dyn SqlDialect {
-        // The IPC connection uses the default ANSI SQL dialect.
         // The driver-host does all SQL generation server-side via browse/count/CRUD
         // methods, so the client-side dialect is only used as a fallback.
-        &dbflux_core::DefaultSqlDialect
+        self.sql_services.dialect.as_ref()
     }
 
     fn language_service(&self) -> &dyn LanguageService {
-        // For IPC connections to external drivers, we use the default SQL language service.
-        // The actual driver provides its own language service for in-process connections.
-        // Client-side dangerous-query detection is limited for external drivers.
-        &dbflux_core::SqlLanguageService
+        // The actual driver provides its own language service for in-process
+        // connections, so client-side dangerous-query detection is limited for
+        // external drivers unless the host supplies one.
+        self.sql_services.language.as_ref()
     }
 
     fn code_gen_capabilities(&self) -> CodeGenCapabilities {

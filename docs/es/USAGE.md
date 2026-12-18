@@ -39,7 +39,9 @@ a tu primera query; si no, elige la página de lo que estás haciendo.
   construir dashboards.
 - [Máquinas enlazadas](../HEADLESS_SERVER.md#linking-a-machine-from-the-desktop) —
   servidores headless en la barra lateral: enlazar uno, comparar la huella de su
-  clave de host, qué significa cada estado y desenlazarlo (página en inglés).
+  clave de host, qué significa cada estado, consultar y explorar las conexiones
+  de la máquina (todos los drivers que tenga), la confirmación escrita de las
+  escrituras y desenlazarla (página en inglés).
 - [Referencia de teclado](KEYBOARD.md) — todos los atajos por defecto, incluido
   el modo Vim.
 - [Settings](SETTINGS.md) — cada sección de Settings y los connection hooks.

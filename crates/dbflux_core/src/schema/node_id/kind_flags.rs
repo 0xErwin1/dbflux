@@ -96,6 +96,7 @@ impl SchemaNodeKind {
                 | Self::SecretStore
                 | Self::SecretPath
                 | Self::LocalGroup
+                | Self::Machine
         )
     }
 
