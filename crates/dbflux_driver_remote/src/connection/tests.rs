@@ -1,0 +1,400 @@
+//! What a connection over the tunnel is, per the category the machine reports.
+
+use std::sync::Arc;
+
+use dbflux_core::{
+    DatabaseCategory, DbDriver, DriverCapabilities, QueryLanguage, SchemaLoadingStrategy,
+    SchemaSnapshotAuthority,
+};
+use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
+
+use crate::test_support::replies::driver_response;
+use crate::test_support::{FakeMachine, driver, metadata, remote_profile};
+
+fn connect_as(
+    category: DatabaseCategory,
+    language: QueryLanguage,
+    capabilities: DriverCapabilities,
+    strategy: SchemaLoadingStrategy,
+) -> (Arc<FakeMachine>, Box<dyn dbflux_core::Connection>) {
+    let mut declared = metadata();
+    declared.category = category;
+    declared.query_language = language;
+    declared.capabilities = capabilities;
+    let machine =
+        FakeMachine::describing(declared, strategy, |body, _| panic!("unexpected {body:?}"));
+    let connection = driver(&machine, None)
+        .connect_with_secrets(&remote_profile(), None, None)
+        .expect("the connection opens");
+    (machine, connection)
+}
+
+#[test]
+fn a_document_profile_is_a_document_connection() {
+    let (_, connection) = connect_as(
+        DatabaseCategory::Document,
+        QueryLanguage::MongoQuery,
+        DriverCapabilities::NESTED_DOCUMENTS,
+        SchemaLoadingStrategy::LazyPerDatabase,
+    );
+
+    assert_eq!(connection.metadata().category, DatabaseCategory::Document);
+    assert_eq!(
+        connection.metadata().query_language,
+        QueryLanguage::MongoQuery
+    );
+    assert_eq!(
+        connection.schema_loading_strategy(),
+        SchemaLoadingStrategy::LazyPerDatabase
+    );
+    assert!(connection.key_value_api().is_none());
+}
+
+#[test]
+fn a_key_value_profile_has_the_key_value_surface() {
+    let (_, connection) = connect_as(
+        DatabaseCategory::KeyValue,
+        QueryLanguage::RedisCommands,
+        DriverCapabilities::KV_SCAN,
+        SchemaLoadingStrategy::SingleDatabase,
+    );
+
+    assert!(connection.key_value_api().is_some());
+    assert_eq!(
+        connection.schema_snapshot_authority(),
+        SchemaSnapshotAuthority::Authoritative
+    );
+}
+
+#[test]
+fn an_object_store_profile_declares_its_root_sections() {
+    let (_, connection) = connect_as(
+        DatabaseCategory::ObjectStorage,
+        QueryLanguage::Custom("s3".to_string()),
+        DriverCapabilities::ROOT_SECTIONS,
+        SchemaLoadingStrategy::SingleDatabase,
+    );
+
+    assert!(
+        connection
+            .metadata()
+            .supports(DriverCapabilities::ROOT_SECTIONS)
+    );
+    assert!(connection.root_section_source().is_some());
+}
+
+#[test]
+fn a_relational_profile_lists_databases_lazily_like_a_local_one() {
+    let (_, connection) = connect_as(
+        DatabaseCategory::Relational,
+        QueryLanguage::Sql,
+        DriverCapabilities::SCHEMAS | DriverCapabilities::REQUEST_ROW_LIMIT,
+        SchemaLoadingStrategy::LazyPerDatabase,
+    );
+
+    assert_eq!(
+        connection.schema_snapshot_authority(),
+        SchemaSnapshotAuthority::EnumerationOnly
+    );
+    assert!(
+        connection
+            .metadata()
+            .supports(DriverCapabilities::REQUEST_ROW_LIMIT)
+    );
+}
+
+#[test]
+fn the_database_listing_and_the_table_details_are_asked_of_the_machine() {
+    let machine = FakeMachine::new(|body, _| match body {
+        DriverRequestBody::ListDatabases => driver_response(
+            DriverResponseBody::Databases {
+                databases: vec![dbflux_core::DatabaseInfo {
+                    name: "shop".to_string(),
+                    is_current: true,
+                }],
+            },
+            None,
+        ),
+        other => panic!("unexpected {other:?}"),
+    });
+    let connection = driver(&machine, None)
+        .connect_with_secrets(&remote_profile(), None, None)
+        .expect("the connection opens");
+
+    let databases = connection.list_databases().expect("listed");
+
+    assert_eq!(databases.len(), 1);
+    assert_eq!(databases[0].name, "shop");
+}
+
+#[test]
+fn the_desktop_does_not_flag_dangerous_text_a_second_time() {
+    let (_, connection) = connect_as(
+        DatabaseCategory::Relational,
+        QueryLanguage::Sql,
+        DriverCapabilities::SCHEMAS,
+        SchemaLoadingStrategy::LazyPerDatabase,
+    );
+
+    assert!(
+        connection
+            .language_service()
+            .detect_dangerous("DELETE FROM sessions")
+            .is_none()
+    );
+}
+
+#[test]
+fn text_of_another_language_is_not_checked_as_sql() {
+    let (_, connection) = connect_as(
+        DatabaseCategory::Document,
+        QueryLanguage::MongoQuery,
+        DriverCapabilities::NESTED_DOCUMENTS,
+        SchemaLoadingStrategy::LazyPerDatabase,
+    );
+
+    assert!(matches!(
+        connection
+            .language_service()
+            .validate("db.orders.find({status: 'paid'})"),
+        dbflux_core::ValidationResult::Valid
+    ));
+}
+
+mod tree_parity {
+    //! The calls the connections tree makes for each category, through the
+    //! tunnel: what it asks and what it gets are what a local connection's.
+
+    use dbflux_core::{
+        CustomTypeInfo, CustomTypeKind, DbSchemaInfo, ExecutionClassification, KeyEntry,
+        KeyScanPage, KeyScanRequest, LocalizedText, RootItemPresentation, RootSectionAction,
+        RootSectionDef, RootSectionPage, RootSectionPresentation, ViewInfo,
+    };
+
+    use super::*;
+
+    fn connect_scripted(
+        category: DatabaseCategory,
+        language: QueryLanguage,
+        capabilities: DriverCapabilities,
+        strategy: SchemaLoadingStrategy,
+        script: impl FnMut(
+            &DriverRequestBody,
+            Option<&dbflux_ipc::daemon_socket::StatementConfirmation>,
+        ) -> dbflux_ipc::daemon_socket::OperatorReply
+        + Send
+        + 'static,
+    ) -> Box<dyn dbflux_core::Connection> {
+        let mut declared = metadata();
+        declared.category = category;
+        declared.query_language = language;
+        declared.capabilities = capabilities;
+        let machine = FakeMachine::describing(declared, strategy, script);
+        driver(&machine, None)
+            .connect_with_secrets(&remote_profile(), None, None)
+            .expect("the connection opens")
+    }
+
+    #[test]
+    fn a_relational_database_lists_its_tables_views_and_custom_types() {
+        let connection = connect_scripted(
+            DatabaseCategory::Relational,
+            QueryLanguage::Sql,
+            DriverCapabilities::SCHEMAS,
+            SchemaLoadingStrategy::LazyPerDatabase,
+            |body, _| match body {
+                DriverRequestBody::SchemaForDatabase { database } => driver_response(
+                    DriverResponseBody::SchemaForDatabase {
+                        schema: DbSchemaInfo {
+                            name: database.clone(),
+                            tables: Vec::new(),
+                            views: vec![ViewInfo {
+                                name: "recent_orders".to_string(),
+                                schema: Some("public".to_string()),
+                            }],
+                            custom_types: Some(vec![CustomTypeInfo {
+                                name: "order_status".to_string(),
+                                schema: Some("public".to_string()),
+                                kind: CustomTypeKind::Enum,
+                                enum_values: Some(vec!["new".to_string(), "paid".to_string()]),
+                                base_type: None,
+                            }]),
+                        },
+                    },
+                    None,
+                ),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+
+        let schema = connection.schema_for_database("shop").expect("loaded");
+
+        assert_eq!(schema.name, "shop");
+        assert_eq!(schema.views[0].name, "recent_orders");
+        let types = schema
+            .custom_types
+            .expect("the types folder has its entries");
+        assert_eq!(types[0].name, "order_status");
+        assert_eq!(types[0].kind, CustomTypeKind::Enum);
+    }
+
+    #[test]
+    fn the_types_of_a_schema_are_loaded_on_demand() {
+        let connection = connect_scripted(
+            DatabaseCategory::Relational,
+            QueryLanguage::Sql,
+            DriverCapabilities::SCHEMAS,
+            SchemaLoadingStrategy::LazyPerDatabase,
+            |body, _| match body {
+                DriverRequestBody::SchemaTypes { database, schema } => {
+                    assert_eq!(database, "shop");
+                    assert_eq!(schema.as_deref(), Some("public"));
+                    driver_response(
+                        DriverResponseBody::SchemaTypes {
+                            types: vec![CustomTypeInfo {
+                                name: "money".to_string(),
+                                schema: Some("public".to_string()),
+                                kind: CustomTypeKind::Domain,
+                                enum_values: None,
+                                base_type: Some("numeric".to_string()),
+                            }],
+                        },
+                        None,
+                    )
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+
+        let types = connection
+            .schema_types("shop", Some("public"))
+            .expect("loaded");
+
+        assert_eq!(types[0].name, "money");
+    }
+
+    #[test]
+    fn an_object_store_lists_its_declared_sections_and_their_items() {
+        let connection = connect_scripted(
+            DatabaseCategory::ObjectStorage,
+            QueryLanguage::Custom("s3".to_string()),
+            DriverCapabilities::ROOT_SECTIONS,
+            SchemaLoadingStrategy::SingleDatabase,
+            |body, _| match body {
+                DriverRequestBody::RootSections => driver_response(
+                    DriverResponseBody::RootSections {
+                        sections: vec![RootSectionDef {
+                            id: "buckets".into(),
+                            label: LocalizedText::plain("Buckets"),
+                            counted_label_key: None,
+                            empty_label: LocalizedText::plain("No buckets"),
+                            presentation: Some(RootSectionPresentation::ObjectContainerTable),
+                            item_presentation: RootItemPresentation::ObjectBrowser,
+                            opens_on_profile_activation: true,
+                            item_actions: vec![RootSectionAction {
+                                id: "delete".into(),
+                                label: LocalizedText::plain("Delete bucket"),
+                                description: None,
+                                classification: ExecutionClassification::AdminDestructive,
+                            }],
+                        }],
+                    },
+                    None,
+                ),
+                DriverRequestBody::RootSectionItems { section_id, .. } => {
+                    assert_eq!(section_id, "buckets");
+                    driver_response(
+                        DriverResponseBody::RootSectionPage {
+                            page: RootSectionPage {
+                                items: Vec::new(),
+                                next_page_token: Some("next".to_string()),
+                            },
+                        },
+                        None,
+                    )
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        let source = connection.root_section_source().expect("declares sections");
+
+        let sections = source.sections().expect("declared");
+        let page = source.list_items("buckets", None).expect("listed");
+
+        assert_eq!(sections[0].id, "buckets");
+        assert_eq!(sections[0].item_actions[0].id, "delete");
+        assert_eq!(page.next_page_token.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_key_value_store_scans_its_keys() {
+        let connection = connect_scripted(
+            DatabaseCategory::KeyValue,
+            QueryLanguage::RedisCommands,
+            DriverCapabilities::KV_SCAN,
+            SchemaLoadingStrategy::SingleDatabase,
+            |body, _| match body {
+                DriverRequestBody::KvScanKeys { request } => {
+                    assert_eq!(request.limit, 100);
+                    driver_response(
+                        DriverResponseBody::KvScanResult {
+                            page: KeyScanPage {
+                                entries: vec![KeyEntry::new("session:1")],
+                                next_cursor: None,
+                                scanned_keys: None,
+                            },
+                        },
+                        None,
+                    )
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+
+        let page = connection
+            .key_value_api()
+            .expect("a key-value store")
+            .scan_keys(&KeyScanRequest {
+                cursor: None,
+                filter: None,
+                limit: 100,
+                keyspace: None,
+                type_filter: None,
+            })
+            .expect("scanned");
+
+        assert_eq!(page.entries[0].key, "session:1");
+    }
+
+    #[test]
+    fn a_document_database_lists_its_collections_like_tables() {
+        let connection = connect_scripted(
+            DatabaseCategory::Document,
+            QueryLanguage::MongoQuery,
+            DriverCapabilities::NESTED_DOCUMENTS,
+            SchemaLoadingStrategy::LazyPerDatabase,
+            |body, _| match body {
+                DriverRequestBody::SchemaForDatabase { database } => driver_response(
+                    DriverResponseBody::SchemaForDatabase {
+                        schema: DbSchemaInfo {
+                            name: database.clone(),
+                            tables: Vec::new(),
+                            views: Vec::new(),
+                            custom_types: None,
+                        },
+                    },
+                    None,
+                ),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+
+        let schema = connection.schema_for_database("app").expect("loaded");
+
+        assert_eq!(schema.name, "app");
+        assert_eq!(
+            connection.collection_facets(&dbflux_core::CollectionRef::new("app", "users")),
+            dbflux_core::category_collection_facets(DatabaseCategory::Document)
+        );
+    }
+}

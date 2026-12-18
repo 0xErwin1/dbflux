@@ -320,6 +320,11 @@ pub(super) fn admit_connect(
         .iter()
         .find(|profile| profile.id == profile_id)
         .map(|profile| profile.name.clone())
+        .or_else(|| {
+            state
+                .remote_profile(profile_id)
+                .map(|entry| entry.summary.name.clone())
+        })
     else {
         let error = format!("Profile {} not found", profile_id);
         state.record_connect_failure(profile_id, error.clone());

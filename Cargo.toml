@@ -20,6 +20,7 @@ members = [
     "crates/dbflux_ipc",
     "crates/dbflux_machine_link",
     "crates/dbflux_driver_ipc",
+    "crates/dbflux_driver_remote",
     "crates/dbflux_test_support",
     "crates/dbflux_driver_sqlite",
     "crates/dbflux_driver_postgres",
@@ -31,6 +32,7 @@ members = [
     "crates/dbflux_driver_mssql",
     "crates/dbflux_driver_redshift",
     "crates/dbflux_driver_clickhouse",
+    "crates/dbflux_driver_trino",
     "crates/dbflux_driver_turso",
     "crates/dbflux_driver_duckdb",
     "crates/dbflux_ssh",
@@ -109,6 +111,7 @@ dbflux_driver_cloudwatch = { path = "crates/dbflux_driver_cloudwatch" }
 dbflux_driver_mssql = { path = "crates/dbflux_driver_mssql" }
 dbflux_driver_redshift = { path = "crates/dbflux_driver_redshift" }
 dbflux_driver_clickhouse = { path = "crates/dbflux_driver_clickhouse" }
+dbflux_driver_trino = { path = "crates/dbflux_driver_trino" }
 dbflux_driver_turso = { path = "crates/dbflux_driver_turso" }
 dbflux_driver_duckdb = { path = "crates/dbflux_driver_duckdb" }
 dbflux_ssh = { path = "crates/dbflux_ssh" }
@@ -120,6 +123,7 @@ dbflux_parquet = { path = "crates/dbflux_parquet" }
 dbflux_spreadsheet = { path = "crates/dbflux_spreadsheet" }
 dbflux_ipc = { path = "crates/dbflux_ipc" }
 dbflux_driver_ipc = { path = "crates/dbflux_driver_ipc" }
+dbflux_driver_remote = { path = "crates/dbflux_driver_remote" }
 dbflux_aws = { path = "crates/dbflux_aws" }
 dbflux_ssm = { path = "crates/dbflux_ssm" }
 dbflux_mcp = { path = "crates/dbflux_mcp" }

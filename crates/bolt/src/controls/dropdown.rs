@@ -25,6 +25,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas,
     deferred, div, point, px,
 };
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, IconName};
 
 use crate::controls::select_trigger::{SelectField, select_field};
@@ -129,6 +130,90 @@ pub struct BadgeLabel {
     /// The tag text, uppercased when drawn.
     pub label: SharedString,
     pub tone: BadgeTone,
+    /// Explains the tag. Shown as a tooltip on hover, and by the dropdown
+    /// while it has keyboard focus.
+    pub tooltip: Option<SharedString>,
+}
+
+impl BadgeLabel {
+    pub fn new(label: impl Into<SharedString>, tone: BadgeTone) -> Self {
+        Self {
+            label: label.into(),
+            tone,
+            tooltip: None,
+        }
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+}
+
+/// A quiet secondary attribute of a toolbar trigger's value, drawn after the
+/// badge and before the chevron behind a thin divider: an icon and a short
+/// text in a tone (the muted text of a neutral tone until the owner says
+/// something is wrong). The owner decides what it means.
+#[derive(Clone, PartialEq, IntoElement)]
+pub struct LabelSegment {
+    pub icon: IconSource,
+    pub text: SharedString,
+    pub tone: BadgeTone,
+    /// Explains the segment. Shown as a tooltip on hover, and by the dropdown
+    /// while it has keyboard focus.
+    pub tooltip: Option<SharedString>,
+}
+
+impl LabelSegment {
+    pub fn new(icon: impl Into<IconSource>, text: impl Into<SharedString>) -> Self {
+        Self {
+            icon: icon.into(),
+            text: text.into(),
+            tone: BadgeTone::Neutral,
+            tooltip: None,
+        }
+    }
+
+    pub fn tone(mut self, tone: BadgeTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+}
+
+impl RenderOnce for LabelSegment {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let color = self.tone.text_color(theme);
+        let tooltip = self.tooltip;
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(Fields::GAP)
+            .child(div().w(px(1.0)).h(Fields::CHEVRON).bg(theme.border))
+            .child(
+                div()
+                    .id("dropdown-label-segment")
+                    .debug_selector(|| "dropdown-label-segment".to_string())
+                    .flex()
+                    .items_center()
+                    .gap(Spacing::XS)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(color)
+                    .child(Icon::new(self.icon).size(Fields::CHEVRON).color(color))
+                    .child(div().whitespace_nowrap().child(self.text))
+                    .when_some(tooltip, |element, text| {
+                        element
+                            .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    }),
+            )
+    }
 }
 
 impl RenderOnce for BadgeLabel {
@@ -138,13 +223,20 @@ impl RenderOnce for BadgeLabel {
         let text_color = self.tone.text_color(theme);
         let label: SharedString = self.label.to_uppercase().into();
 
+        let tooltip = self.tooltip;
+
         div()
+            .id("dropdown-label-badge")
+            .debug_selector(|| "dropdown-label-badge".to_string())
             .relative()
             .flex()
             .flex_shrink_0()
             .items_center()
             .px(Feedback::ENV_TAG_PADDING_X)
             .py(Feedback::ENV_TAG_PADDING_Y)
+            .when_some(tooltip, |element, text| {
+                element.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            })
             .child(Chamfer::new(ChamferCut::KEYCAP).fill(fill))
             .child(
                 div()
@@ -294,6 +386,7 @@ pub struct Dropdown {
     mono_label: bool,
     leading_icon: Option<IconSource>,
     label_badge: Option<BadgeLabel>,
+    label_segment: Option<LabelSegment>,
     menu_scroll_handle: ScrollHandle,
     /// The trigger's laid-out width, recorded while it paints. The menu is
     /// anchored and sizes to its content, so it cannot resolve a percentage
@@ -344,6 +437,7 @@ impl Dropdown {
             mono_label: false,
             leading_icon: None,
             label_badge: None,
+            label_segment: None,
             menu_scroll_handle: ScrollHandle::new(),
             trigger_width: Rc::new(Cell::new(px(0.0))),
             on_select: None,
@@ -505,6 +599,88 @@ impl Dropdown {
 
     pub fn label_badge(&self) -> Option<&BadgeLabel> {
         self.label_badge.as_ref()
+    }
+
+    /// Draws `segment` after the badge and before the chevron of the toolbar
+    /// trigger, or removes it with `None`.
+    pub fn set_label_segment(&mut self, segment: Option<LabelSegment>, cx: &mut Context<Self>) {
+        if self.label_segment != segment {
+            self.label_segment = segment;
+            cx.notify();
+        }
+    }
+
+    pub fn label_segment(&self) -> Option<&LabelSegment> {
+        self.label_segment.as_ref()
+    }
+
+    /// Names the control for assistive technology, replacing the name set at
+    /// construction (or the one taken from the label) while the owner's state
+    /// changes, `None` returns to the label.
+    pub fn set_aria_label(&mut self, label: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.aria_label != label {
+            self.aria_label = label;
+            cx.notify();
+        }
+    }
+
+    pub fn aria_label_text(&self) -> Option<&SharedString> {
+        self.aria_label.as_ref()
+    }
+
+    /// The explanations of the badge and the segment, in reading order.
+    fn label_tooltips(&self) -> Vec<SharedString> {
+        self.label_badge
+            .iter()
+            .filter_map(|badge| badge.tooltip.clone())
+            .chain(
+                self.label_segment
+                    .iter()
+                    .filter_map(|segment| segment.tooltip.clone()),
+            )
+            .collect()
+    }
+
+    /// The tooltip a keyboard user gets: hover tooltips never open for focus,
+    /// so the focused trigger shows the same texts below itself.
+    fn render_focus_tooltip(&self, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
+        let visible = !self.open && (self.focus_ring_visible || self.is_focused(window));
+        let texts = self.label_tooltips();
+
+        if !visible || texts.is_empty() {
+            return div().into_any_element();
+        }
+
+        let theme = cx.theme();
+
+        deferred(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .offset(point(
+                    px(0.0),
+                    Heights::BUTTON.to_pixels(window.rem_size()) + Spacing::XS,
+                ))
+                .snap_to_window()
+                .child(
+                    div()
+                        .id("dropdown-focus-tooltip")
+                        .debug_selector(|| "dropdown-focus-tooltip".to_string())
+                        .flex()
+                        .flex_col()
+                        .gap(Spacing::XS)
+                        .max_w(px(320.0))
+                        .px(Spacing::SM)
+                        .py(Spacing::XS)
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_color(theme.popover_foreground)
+                        .text_size(density::font_sm(cx))
+                        .children(texts),
+                ),
+        )
+        .with_priority(2)
+        .into_any_element()
     }
 
     /// The index of the item the keyboard highlight sits on while the menu
@@ -1027,6 +1203,9 @@ impl Dropdown {
                     .when_some(self.label_badge.clone(), |trigger, badge| {
                         trigger.child(badge)
                     })
+                    .when_some(self.label_segment.clone(), |trigger, segment| {
+                        trigger.child(segment)
+                    })
                     .child(
                         Icon::new(IconName::ChevronDown)
                             .size(Fields::CHEVRON)
@@ -1118,6 +1297,7 @@ impl Render for Dropdown {
                 |el| el.h_full(),
             )
             .child(trigger)
+            .child(self.render_focus_tooltip(window, cx))
             .child(self.render_menu(cx));
 
         // The product's keymap seam, installed once per app: the dropdown

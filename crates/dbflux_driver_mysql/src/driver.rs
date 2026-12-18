@@ -3152,16 +3152,21 @@ impl Connection for MysqlConnection {
         Ok(CrudResult::new(affected, returning_row))
     }
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        let query = match &request.query {
-            Some(q) => q.clone(),
-            None => format!(
-                "SELECT * FROM {} LIMIT 100",
-                request.table.quoted_with(self.dialect())
-            ),
+        // A query of the caller's goes through the single-statement guard: the
+        // text is sent as one string, so a second statement after the first
+        // would run, EXPLAIN or not.
+        let (sql, query) = match &request.query {
+            Some(query) => (crate::plan::explain_statement(query)?, query.clone()),
+            None => {
+                let query = format!(
+                    "SELECT * FROM {} LIMIT 100",
+                    request.table.quoted_with(self.dialect())
+                );
+                (format!("EXPLAIN FORMAT=JSON {query}"), query)
+            }
         };
 
-        let sql = format!("EXPLAIN FORMAT=JSON {}", query);
-        self.execute_plan_statement(&sql, &query)
+        self.execute_plan_statement(&sql, &query, request.read_only)
     }
 
     fn query_plan(
@@ -3171,7 +3176,11 @@ impl Connection for MysqlConnection {
         match request.mode {
             dbflux_core::QueryPlanMode::Estimate => {
                 let sql = crate::plan::explain_statement(&request.query)?;
-                let result = self.execute_plan_statement(&sql, &request.query)?;
+                let result = self.execute_plan_statement(
+                    &sql,
+                    &request.query,
+                    dbflux_core::ReadOnlyEnforcement::None,
+                )?;
                 crate::plan::parse_explain_json(&dbflux_core::plan_text_from_result(&result)?)
             }
             dbflux_core::QueryPlanMode::Analyze => {
@@ -4812,13 +4821,21 @@ impl MysqlConnection {
     /// explained write cannot, because the server refuses to explain a write in
     /// a read-only transaction; it runs in a read-write transaction that is
     /// rolled back, which undoes the writes of transactional tables.
-    fn execute_plan_statement(&self, sql: &str, explained: &str) -> Result<QueryResult, DbError> {
-        let access = if ensure_read_only_statements(&QueryLanguage::Sql.split_statements(explained))
-            .is_ok()
-        {
-            TransactionAccess::ReadOnly
-        } else {
-            TransactionAccess::ReadWrite
+    ///
+    /// With `Required` an explained text that is not read-only is refused
+    /// before anything runs instead of being explained in a read-write
+    /// transaction.
+    fn execute_plan_statement(
+        &self,
+        sql: &str,
+        explained: &str,
+        read_only: dbflux_core::ReadOnlyEnforcement,
+    ) -> Result<QueryResult, DbError> {
+        let statements = QueryLanguage::Sql.split_statements(explained);
+        let access = match ensure_read_only_statements(&statements) {
+            Ok(()) => TransactionAccess::ReadOnly,
+            Err(error) if read_only.is_required() => return Err(error),
+            Err(_) => TransactionAccess::ReadWrite,
         };
 
         self.execute_plan_in_transaction(sql, access)

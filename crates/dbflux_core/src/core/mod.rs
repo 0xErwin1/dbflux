@@ -3,6 +3,7 @@ pub(crate) mod error;
 pub(crate) mod error_formatter;
 pub(crate) mod error_position;
 pub(crate) mod execution_session;
+pub(crate) mod json_float;
 pub(crate) mod log_err;
 pub(crate) mod shutdown;
 pub(crate) mod task;

@@ -710,6 +710,11 @@ impl Sidebar {
     }
 
     pub(crate) fn edit_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
+        // A machine's profile is edited on the machine.
+        if self.app_state.read(cx).is_remote_profile(profile_id) {
+            return;
+        }
+
         let profile_exists = self
             .app_state
             .read(cx)

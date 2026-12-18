@@ -1,0 +1,138 @@
+//! The profiles of linked machines inside the app state: what the connect
+//! pipeline needs to open one, and where a machine's questions go.
+
+use std::sync::Arc;
+
+use dbflux_core::{
+    ConnectProfileParams, ConnectionProfile, DbKind, DriverMetadata, PrepareConnectError,
+};
+use dbflux_driver_remote::{ConfirmationPrompter, RemoteDriver};
+use dbflux_ipc::daemon_socket::ProfileSummary;
+use uuid::Uuid;
+
+use super::AppState;
+use crate::machine_links::{
+    MachineTransport, RemoteConfirmations, RemoteProfileEntry, RemoteProfiles,
+};
+
+impl AppState {
+    pub fn remote_profiles(&self) -> &RemoteProfiles {
+        &self.remote_profiles
+    }
+
+    pub fn remote_profile(&self, profile_id: Uuid) -> Option<&RemoteProfileEntry> {
+        self.remote_profiles.get(profile_id)
+    }
+
+    /// Whether `profile_id` names a profile of a linked machine.
+    pub fn is_remote_profile(&self, profile_id: Uuid) -> bool {
+        self.remote_profiles.get(profile_id).is_some()
+    }
+
+    /// Stores what a machine reported when its link connected.
+    pub fn replace_remote_profiles(
+        &mut self,
+        machine_id: &str,
+        machine_name: &str,
+        summaries: Vec<ProfileSummary>,
+    ) {
+        self.remote_profiles
+            .replace(machine_id, machine_name, summaries);
+    }
+
+    /// Forgets a machine's profiles, for a machine that was unlinked, and
+    /// closes the connections it had open: their sessions lived on a link that
+    /// no longer exists.
+    pub fn clear_remote_profiles(&mut self, machine_id: &str) {
+        for profile_id in self.remote_profiles.clear(machine_id) {
+            if self.connections().contains_key(&profile_id) {
+                let _teardown = self.disconnect(profile_id);
+            }
+        }
+    }
+
+    /// The in-memory profiles of every listed remote profile whose driver
+    /// this desktop can place, for the places that draw a profile by its
+    /// driver and environment. Never saved.
+    pub fn remote_display_profiles(&self) -> Vec<ConnectionProfile> {
+        self.remote_profiles
+            .all()
+            .filter_map(|entry| Some(entry.profile(self.remote_driver_kind(entry)?)))
+            .collect()
+    }
+
+    /// The questions the linked machines ask the operator. The foreground that
+    /// shows the dialog takes them from here.
+    pub fn remote_confirmations(&self) -> &Arc<RemoteConfirmations> {
+        &self.remote_confirmations
+    }
+
+    /// What a remote profile's driver is and can do: what the machine reported
+    /// for it, and only when it did not, what this desktop's own driver of that
+    /// id declares.
+    pub(crate) fn remote_driver_metadata(
+        &self,
+        entry: &RemoteProfileEntry,
+    ) -> Option<DriverMetadata> {
+        entry.summary.driver_metadata.clone().or_else(|| {
+            self.drivers()
+                .get(&entry.summary.driver)
+                .map(|driver| driver.metadata().clone())
+        })
+    }
+
+    /// The kind a remote profile is drawn with: its driver's own when this
+    /// desktop has it, and otherwise the built-in kind of the id the machine
+    /// reported.
+    pub(crate) fn remote_driver_kind(&self, entry: &RemoteProfileEntry) -> Option<DbKind> {
+        self.drivers()
+            .get(&entry.summary.driver)
+            .map(|driver| driver.kind())
+            .or_else(|| ConnectionProfile::builtin_kind_for_driver_id(&entry.summary.driver))
+    }
+
+    /// What connecting a remote profile needs: its profile, held in memory
+    /// only, and a driver that opens the session on the machine. The metadata
+    /// is what the machine reported for the profile's driver; a machine that
+    /// reported none falls back to the driver this desktop has registered for
+    /// the same id, and a profile with neither cannot be opened.
+    pub fn prepare_connect_remote_profile(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<ConnectProfileParams, PrepareConnectError> {
+        let entry = self
+            .remote_profiles
+            .get(profile_id)
+            .ok_or(PrepareConnectError::ProfileNotFound)?;
+        if self.connections().contains_key(&profile_id) {
+            return Err(PrepareConnectError::AlreadyConnected);
+        }
+        let unknown = || PrepareConnectError::RemoteDriverUnknown {
+            driver_id: entry.summary.driver.clone(),
+            machine_name: entry.machine_name.clone(),
+        };
+        let metadata = self.remote_driver_metadata(entry).ok_or_else(unknown)?;
+        let kind = self.remote_driver_kind(entry).ok_or_else(unknown)?;
+        let host = self
+            .machines_host()
+            .map_err(|_| PrepareConnectError::ProfileNotFound)?;
+
+        let prompter: Arc<dyn ConfirmationPrompter> = self.remote_confirmations.clone();
+        let driver = RemoteDriver::new(
+            Arc::new(MachineTransport::new(host, entry.machine_id.clone())),
+            entry.machine_name.clone(),
+            kind,
+            &metadata,
+            Some(prompter),
+        );
+
+        Ok(ConnectProfileParams {
+            profile: entry.profile(kind),
+            driver: Arc::new(driver),
+            secret_store: None,
+            ssh_secret: None,
+            proxy: None,
+            password_override: None,
+        })
+    }
+}

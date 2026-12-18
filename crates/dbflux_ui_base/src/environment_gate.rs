@@ -347,7 +347,13 @@ pub fn environment_notice(
     profile_id: Uuid,
 ) -> Option<EnvironmentNotice> {
     let definition = environment_definition(state, profile_id)?;
-    let connection_rule = profile_of(state, profile_id)?.environment_rule_override;
+    let profile = profile_of(state, profile_id)?;
+    // The machine applies its own rule, which this catalog does not know, so
+    // a line about the local rule would say something untrue.
+    if profile.runtime.origin.is_some() {
+        return None;
+    }
+    let connection_rule = profile.environment_rule_override;
 
     Some(EnvironmentNotice {
         rule_line: environment_rule_line(&definition, connection_rule),

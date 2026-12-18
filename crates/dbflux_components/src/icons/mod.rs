@@ -153,6 +153,7 @@ pub enum AppIcon {
     BrandMongodb,
     BrandRedis,
     BrandClickhouse,
+    BrandTrino,
     BrandTurso,
     BrandDuckdb,
 
@@ -287,6 +288,7 @@ impl AppIcon {
             Self::BrandMongodb => "icons/brand/mongodb.svg",
             Self::BrandRedis => "icons/brand/redis.svg",
             Self::BrandClickhouse => "icons/brand/clickhouse.svg",
+            Self::BrandTrino => "icons/brand/trino.svg",
             Self::BrandTurso => "icons/brand/turso.svg",
             Self::BrandDuckdb => "icons/brand/duckdb.svg",
             Self::BrandLua => "icons/brand/lua.svg",
@@ -356,6 +358,7 @@ impl AppIcon {
             Icon::Redshift => Self::ChartNoAxesColumn,
             Icon::S3 => Self::Boxes,
             Icon::Clickhouse => Self::BrandClickhouse,
+            Icon::Trino => Self::BrandTrino,
             Icon::Turso => Self::BrandTurso,
             Icon::Duckdb => Self::BrandDuckdb,
             Icon::Influxdb => Self::BrandInfluxDb,
@@ -388,6 +391,7 @@ impl DriverIconTone {
             | Icon::Sqlite
             | Icon::Redshift
             | Icon::Clickhouse
+            | Icon::Trino
             | Icon::Turso
             | Icon::Duckdb => Self::Info,
             Icon::Mongodb | Icon::Dynamodb => Self::Success,
@@ -491,6 +495,10 @@ mod tests {
         assert_eq!(
             AppIcon::for_driver(Icon::Clickhouse, DatabaseCategory::Relational),
             AppIcon::BrandClickhouse
+        );
+        assert_eq!(
+            AppIcon::for_driver(Icon::Trino, DatabaseCategory::Relational),
+            AppIcon::BrandTrino
         );
         assert_eq!(
             AppIcon::for_driver(Icon::Turso, DatabaseCategory::Relational),

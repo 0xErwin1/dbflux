@@ -228,6 +228,11 @@ impl Sidebar {
 
         // Handle profile rename
         if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(item_id) {
+            // A machine's profile is named on the machine.
+            if self.app_state.read(cx).is_remote_profile(profile_id) {
+                return;
+            }
+
             let current_name = self
                 .app_state
                 .read(cx)

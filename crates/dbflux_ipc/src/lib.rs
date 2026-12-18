@@ -38,6 +38,7 @@ pub use auth_provider_protocol::{
     LoginUrlProgress, ResolveCredentialsRequest, ResolvedCredentialsDto, ValidateSessionRequest,
     parse_auth_profile,
 };
+pub use daemon_socket::{ConnectionCallOptions, call_connection, db_error_response};
 pub use driver_protocol::{
     DriverCapability, DriverHelloRequest, DriverHelloResponse, DriverRequestBody,
     DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope, DriverRpcError,

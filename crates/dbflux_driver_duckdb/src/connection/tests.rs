@@ -427,10 +427,9 @@ fn explain_never_executes_the_explained_statement() {
         .unwrap();
 
     let explain = |query: &str| {
-        connection.explain(&dbflux_core::ExplainRequest {
-            table: dbflux_core::TableRef::new("t"),
-            query: Some(query.to_string()),
-        })
+        connection.explain(
+            &dbflux_core::ExplainRequest::new(dbflux_core::TableRef::new("t")).with_query(query),
+        )
     };
 
     for query in [

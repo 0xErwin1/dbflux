@@ -377,7 +377,7 @@ pub enum PredicateValue {
 pub enum LiteralValue {
     Text(String),
     Integer(i64),
-    Float(f64),
+    Float(#[serde(with = "crate::core::json_float::f64_value")] f64),
     Bool(bool),
     /// ISO-8601 string; the driver parses the format it expects.
     Timestamp(String),
@@ -424,7 +424,7 @@ pub enum SpecError {
 pub enum ScalarLiteral {
     Text(String),
     Integer(i64),
-    Float(f64),
+    Float(#[serde(with = "crate::core::json_float::f64_value")] f64),
     Bool(bool),
     Timestamp(String),
     Null,

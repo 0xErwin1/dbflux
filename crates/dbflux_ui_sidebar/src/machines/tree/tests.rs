@@ -4,9 +4,11 @@ use dbflux_machine_link::{
 };
 use gpui_component::tree::TreeItem;
 
+use std::collections::HashMap;
+
 use super::{
     MAX_DETAIL_SLICES, detail_row_id, detail_slices, is_detail_row_id, machine_item_id,
-    parse_detail_row_id, with_machines,
+    parse_detail_row_id, with_machines, with_machines_and_profiles,
 };
 use crate::machines::model::MachineRow;
 
@@ -200,4 +202,69 @@ fn searching_for_a_machine_keeps_its_block_and_drops_the_others() {
         1 + detail_slices(&row("m1", "vps-agents", None, false))
     );
     assert!(filtered[1..].iter().all(|item| item.is_disabled()));
+}
+
+fn profile_items(machine_id: &str, names: &[&str]) -> HashMap<String, Vec<TreeItem>> {
+    HashMap::from([(
+        machine_id.to_string(),
+        names
+            .iter()
+            .map(|name| TreeItem::new(format!("profile-{name}"), name.to_string()))
+            .collect(),
+    )])
+}
+
+#[test]
+fn a_connected_machine_nests_its_profiles_under_its_row_expanded() {
+    let machine = row("m1", "vps-agents", Some(connected()), true);
+
+    let items = with_machines_and_profiles(
+        local(),
+        std::slice::from_ref(&machine),
+        &profile_items("m1", &["shop-eu", "orders-mongo"]),
+    );
+
+    let machine_item = &items[1];
+    assert_eq!(
+        ids(&machine_item.children),
+        ["profile-shop-eu", "profile-orders-mongo"]
+    );
+    assert!(machine_item.is_expanded());
+    assert_eq!(items.len(), 2, "the profiles are children, not siblings");
+}
+
+#[test]
+fn a_machine_whose_link_is_down_shows_no_profiles() {
+    let machine = row("m1", "vps-agents", None, true);
+
+    let items = with_machines_and_profiles(
+        local(),
+        std::slice::from_ref(&machine),
+        &profile_items("m1", &["shop-eu"]),
+    );
+
+    assert!(items[1].children.is_empty());
+}
+
+#[test]
+fn a_connected_machine_with_no_profiles_has_no_chevron_to_open() {
+    let machine = row("m1", "vps-agents", Some(connected()), true);
+
+    let items =
+        with_machines_and_profiles(local(), std::slice::from_ref(&machine), &HashMap::new());
+
+    assert!(items[1].children.is_empty());
+}
+
+#[test]
+fn a_machines_profiles_never_land_under_another_machine() {
+    let machines = [
+        row("m1", "a", Some(connected()), true),
+        row("m2", "b", Some(connected()), true),
+    ];
+
+    let items = with_machines_and_profiles(local(), &machines, &profile_items("m2", &["shop-eu"]));
+
+    assert!(items[1].children.is_empty());
+    assert_eq!(ids(&items[2].children), ["profile-shop-eu"]);
 }

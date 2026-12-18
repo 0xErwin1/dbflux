@@ -93,6 +93,7 @@ macOS와 Linux에서는 Homebrew로 `brew install --cask 0xErwin1/dbflux/dbflux`
 - 테이블 탐색, 항목 CRUD, AWS 인증을 지원하는 **DynamoDB**
 - **InfluxDB** v1 및 v2 (v1은 InfluxQL, v2는 InfluxQL + Flux)
 - HTTP(S)를 통한 **ClickHouse** 및 ClickHouse Cloud: 데이터베이스/테이블 탐색, 시각적 SELECT, 명시적 원시 SQL 실행을 지원합니다
+- REST 클라이언트 프로토콜을 통한 **Trino** 코디네이터: 카탈로그/스키마 탐색, 페이지 단위 결과, 취소, 명시적 원시 SQL 실행을 지원합니다
 - HTTP를 통한 **TursoDB** 및 libSQL (`sqld`): 스키마 탐색, 타입이 지정된 CRUD, 편집기 탭별 대화형 트랜잭션을 지원합니다
 - 로그 그룹/스트림 탐색과 이벤트 스트리밍을 지원하는 **CloudWatch Logs**
 - 버킷 탐색, 개체 미리 보기/편집, 전체 CRUD, 사전 서명된 URL을 지원하는 **Amazon S3** — S3 호환 엔드포인트(Cloudflare R2, MinIO) 포함

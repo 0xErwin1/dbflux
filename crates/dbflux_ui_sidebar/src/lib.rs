@@ -2205,7 +2205,12 @@ impl Sidebar {
                 _ => false,
             };
 
-            if is_key_value_db || is_object_storage_root {
+            // A machine row opens and closes its profiles and also runs the
+            // action its state asks for, as Enter does, so a double click on a
+            // disconnected machine still connects it.
+            let is_machine = node_kind == SchemaNodeKind::Machine;
+
+            if is_key_value_db || is_object_storage_root || is_machine {
                 self.toggle_item_expansion(item_id, cx);
                 self.execute_item(item_id, cx);
             } else if node_kind.is_expandable_folder() {
@@ -2876,6 +2881,26 @@ mod tests {
 
         assert!(toast.is_error);
         assert_eq!(toast.message, "No driver registered for 'sqlite'");
+    }
+
+    #[test]
+    fn a_remote_profile_nobody_describes_says_which_machine_did_not() {
+        let error = PrepareConnectError::RemoteDriverUnknown {
+            driver_id: "oracle".to_string(),
+            machine_name: "vps-agents".to_string(),
+        };
+
+        let toast = connect_prepare_error_toast(&error, None);
+
+        assert!(toast.is_error);
+        assert!(
+            toast
+                .message
+                .starts_with("vps-agents did not describe the driver 'oracle'"),
+            "{}",
+            toast.message
+        );
+        assert!(toast.message.contains("this build does not have it"));
     }
 
     #[test]

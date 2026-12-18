@@ -1067,14 +1067,19 @@ impl Connection for TursoConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        let query = match &request.query {
-            Some(q) => q.clone(),
+        request.read_only.refuse_unsupported("Turso")?;
+
+        // A query of the caller's goes through the single-statement guard: the
+        // text is sent as one string, so a second statement after the first
+        // would run, EXPLAIN or not.
+        let sql = match &request.query {
+            Some(query) => crate::plan::explain_statement(query)?,
             None => format!(
-                "SELECT * FROM {} LIMIT 100",
+                "EXPLAIN QUERY PLAN SELECT * FROM {} LIMIT 100",
                 request.table.quoted_with(&TURSO_DIALECT)
             ),
         };
-        self.run_sql(&format!("EXPLAIN QUERY PLAN {query}"))
+        self.run_sql(&sql)
     }
 
     fn query_plan(
@@ -1359,6 +1364,45 @@ fn classify_sql_message(message: &str, formatted: FormattedError) -> DbError {
 mod tests {
     use super::*;
     use turso_serverless::Error as E;
+
+    /// An explain that the driver refuses before it runs anything reaches no
+    /// server, so a never-contacted local URL proves the refusal came first.
+    fn unreachable_connection() -> TursoConnection {
+        let builder = turso_serverless::Builder::new_remote("wss://127.0.0.1:1");
+        TursoConnection::open_root(builder)
+            .expect("open_root performs no I/O against a closed local URL")
+    }
+
+    #[test]
+    fn explain_refuses_a_required_read_only_enforcement_it_cannot_provide() {
+        let request = dbflux_core::ExplainRequest::new(dbflux_core::TableRef::new("orders"))
+            .with_query("SELECT 1")
+            .with_read_only(dbflux_core::ReadOnlyEnforcement::Required);
+
+        let refusal = unreachable_connection()
+            .explain(&request)
+            .expect_err("Turso cannot enforce read-only execution");
+
+        assert!(
+            matches!(refusal, DbError::NotSupported(_)),
+            "the refusal is NotSupported: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn explain_refuses_a_second_statement_before_anything_runs() {
+        let request = dbflux_core::ExplainRequest::new(dbflux_core::TableRef::new("orders"))
+            .with_query("SELECT 1; DELETE FROM orders");
+
+        let refusal = unreachable_connection()
+            .explain(&request)
+            .expect_err("a stacked statement is not one plan");
+
+        assert!(
+            refusal.to_string().contains("exactly one statement"),
+            "{refusal}"
+        );
+    }
 
     /// The generated truncate, drop-index and version statements must stay
     /// byte-for-byte identical while the trait defaults move to `Result`.

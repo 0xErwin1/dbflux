@@ -67,7 +67,11 @@ fn admit_direct_connect(
         )));
     }
 
-    let result = state.prepare_connect_profile_with_secrets(profile_id, passphrase, password);
+    let result = if state.is_remote_profile(profile_id) {
+        state.prepare_connect_remote_profile(profile_id)
+    } else {
+        state.prepare_connect_profile_with_secrets(profile_id, passphrase, password)
+    };
 
     let params = match result {
         Ok(params) => params,

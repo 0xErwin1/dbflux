@@ -655,6 +655,7 @@ fn db_kind_to_str(kind: DbKind) -> String {
         DbKind::Redshift => "Redshift",
         DbKind::S3 => "S3",
         DbKind::ClickHouse => "ClickHouse",
+        DbKind::Trino => "Trino",
         DbKind::Turso => "Turso",
         DbKind::DuckDB => "DuckDB",
         DbKind::AwsSecrets => "AwsSecrets",
@@ -677,6 +678,7 @@ fn str_to_db_kind(s: &str) -> Option<DbKind> {
         "Redshift" => Some(DbKind::Redshift),
         "S3" => Some(DbKind::S3),
         "ClickHouse" => Some(DbKind::ClickHouse),
+        "Trino" => Some(DbKind::Trino),
         "Turso" => Some(DbKind::Turso),
         "DuckDB" => Some(DbKind::DuckDB),
         "AwsSecrets" => Some(DbKind::AwsSecrets),
@@ -698,6 +700,7 @@ fn default_db_config_for_kind(kind: DbKind) -> dbflux_core::DbConfig {
         DbKind::Redshift => dbflux_core::DbConfig::default_redshift(),
         DbKind::S3 => dbflux_core::DbConfig::default_s3(),
         DbKind::ClickHouse => dbflux_core::DbConfig::default_clickhouse(),
+        DbKind::Trino => dbflux_core::DbConfig::default_trino(),
         DbKind::Turso => dbflux_core::DbConfig::default_turso(),
         DbKind::DuckDB => dbflux_core::DbConfig::default_duckdb(),
         DbKind::AwsSecrets => dbflux_core::DbConfig::default_aws_secrets(),
@@ -3286,6 +3289,22 @@ mod tests {
                 ref database,
                 request_timeout_seconds: None,
             } if url == "http://localhost:8123" && user == "default" && database == "default"
+        ));
+    }
+
+    #[test]
+    fn trino_kind_and_default_config_use_canonical_storage_name() {
+        assert_eq!(db_kind_to_str(DbKind::Trino), "Trino");
+        assert_eq!(str_to_db_kind("Trino"), Some(DbKind::Trino));
+        assert!(matches!(
+            default_db_config_for_kind(DbKind::Trino),
+            DbConfig::Trino {
+                ref url,
+                ref user,
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            } if url == "http://localhost:8080" && user == "dbflux"
         ));
     }
 

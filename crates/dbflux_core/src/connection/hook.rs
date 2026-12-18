@@ -538,6 +538,9 @@ fn profile_config_context(config: &DbConfig) -> (Option<String>, Option<u16>, Op
         DbConfig::ClickHouse { url, database, .. } => {
             (credential_free_authority(url), None, Some(database.clone()))
         }
+        DbConfig::Trino { url, catalog, .. } => {
+            (credential_free_authority(url), None, catalog.clone())
+        }
         DbConfig::Turso { url } => (credential_free_authority(url), None, None),
         DbConfig::SqlServer {
             host,
@@ -2178,6 +2181,29 @@ mod tests {
             context.host.as_deref(),
             Some("https://clickhouse.example.com:8443")
         );
+        assert!(!format!("{context:?}").contains("secret"));
+    }
+
+    #[test]
+    fn hook_context_removes_trino_url_credentials_and_uses_catalog() {
+        let profile = ConnectionProfile::new(
+            "trino",
+            DbConfig::Trino {
+                url: "https://alice:secret@trino.example.com:8443/v1".to_string(),
+                user: "alice".to_string(),
+                catalog: Some("hive".to_string()),
+                schema: None,
+                request_timeout_seconds: None,
+            },
+        );
+
+        let context = HookContext::from_profile(&profile);
+
+        assert_eq!(
+            context.host.as_deref(),
+            Some("https://trino.example.com:8443")
+        );
+        assert_eq!(context.database.as_deref(), Some("hive"));
         assert!(!format!("{context:?}").contains("secret"));
     }
 

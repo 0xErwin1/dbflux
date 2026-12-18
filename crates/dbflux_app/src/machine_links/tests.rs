@@ -214,3 +214,22 @@ fn a_failed_unlink_keeps_a_machine_that_was_stopped_on_purpose_stopped() {
         Some(dbflux_machine_link::LinkState::Stopped)
     );
 }
+
+#[tokio::test]
+async fn a_request_for_a_machine_with_no_link_is_not_connected() {
+    let fixture = fixture();
+
+    let reply = fixture
+        .host
+        .request(
+            "no-such-machine",
+            dbflux_ipc::daemon_socket::OperatorOp::ListProfiles,
+        )
+        .await
+        .expect("the request task runs");
+
+    assert_eq!(
+        reply.unwrap_err(),
+        dbflux_machine_link::LinkError::NotConnected
+    );
+}

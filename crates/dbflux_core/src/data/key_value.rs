@@ -498,6 +498,7 @@ pub struct SetRemoveRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZSetAddRequest {
     pub key: String,
+    #[serde(with = "crate::core::json_float::f64_pairs")]
     pub members: Vec<(String, f64)>,
     pub keyspace: Option<u32>,
 }
@@ -646,6 +647,7 @@ pub struct ZSetRangeRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZSetMember {
     pub member: String,
+    #[serde(with = "crate::core::json_float::f64_value")]
     pub score: f64,
 }
 

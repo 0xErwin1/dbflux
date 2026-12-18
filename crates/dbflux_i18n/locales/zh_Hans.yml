@@ -1663,6 +1663,7 @@ document:
         connecting: "正在连接数据库 %{database}，请稍候…"
         redis_flush_disabled: FLUSHALL / FLUSHDB 已在设置中禁用
         read_only_profile: "此连接的配置文件设为只读。此处只执行读取数据的语句。"
+      result_tab_failed: 失败
       result_title:
         query_failed: 查询失败
         script_failed: 脚本失败
@@ -7134,6 +7135,27 @@ connection_diagnostics:
     request_privileges: "请让管理员授予缺少的权限。"
     retry_later: "请稍后重试，或检查服务器负载。"
 machines:
+  editor:
+    runs_on: "在 %{machine} 上运行。"
+    runs_on_detail: "查询、架构和结果通过 SSH 从 %{machine} 传输。此计算机上不运行任何内容。"
+    on_machine: "在 %{machine} 上"
+    state:
+      unreachable: "无法访问"
+      keyring_locked: "已锁定"
+  result:
+    footer:
+      stopped_at_rows: "已在 %{machine} 上于 %{rows} 行处停止 — 请缩小查询范围以查看其余内容"
+      stopped_at_bytes: "已在 %{machine} 上于 %{size} 处停止 — 请缩小查询范围以查看其余内容"
+      first_page_only: "只有前 %{rows} 行可用 — %{machine} 无法保留更多分页（%{reason}）。请重新运行查询，或添加 LIMIT / OFFSET 以查看更多。"
+      loading_rows: "正在从 %{machine} 加载第 %{from}–%{to} 行…"
+  profiles:
+    listing_failed: "无法列出 %{machine} 上的配置文件"
+    list_failed_detail: "list_profiles 失败：%{cause}"
+    unexpected_reply: "机器返回的内容不是配置文件列表"
+  confirm:
+    confirmed_on: "在 %{machine} 上确认。机器会检查该短语并仅运行一次。"
+    expired_title: "确认已过期"
+    expired_body: "%{machine} 未及时收到该短语，未运行该语句。请再次运行以重新确认。"
   group:
     local: "这台电脑"
   section:
