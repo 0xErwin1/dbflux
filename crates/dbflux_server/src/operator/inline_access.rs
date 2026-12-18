@@ -191,9 +191,11 @@ pub(crate) fn refuse_cross_profile_references(
         return Err(not_carried("SSH tunnel", *tunnel, "ssh_tunnel_profile"));
     }
     if let Some(AccessKind::Managed { .. }) = profile.access_kind {
-        return Err("the profile uses managed access, which the daemon does not serve"
-            .to_string()
-            .into());
+        return Err(
+            "the profile uses managed access, which the daemon does not serve"
+                .to_string()
+                .into(),
+        );
     }
     Ok(())
 }

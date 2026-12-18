@@ -309,6 +309,51 @@ pub(crate) fn copy_rollback_failed_event(
     )
 }
 
+/// One read of a pending execution's detail: its redacted plan and a sample of
+/// the rows it would touch. The row names what was read and how much came
+/// back, never a value of it.
+pub(crate) fn approval_detail_event(
+    uid: u32,
+    execution: &dbflux_approval::PendingExecution,
+    detail: &dbflux_ipc::daemon_socket::ApprovalDetail,
+) -> EventRecord {
+    use dbflux_ipc::daemon_socket::{RowEstimate, RowSample};
+
+    let (sample, sample_rows) = match &detail.sample {
+        RowSample::Available { rows, .. } => ("available", rows.len()),
+        RowSample::Unavailable { .. } => ("unavailable", 0),
+    };
+    let estimate = match &detail.estimate {
+        RowEstimate::Available { .. } => "available",
+        RowEstimate::Unavailable { .. } => "unavailable",
+    };
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Info,
+        EventCategory::Governance,
+        EventOutcome::Success,
+    )
+    .with_action("operator_approval_detail_read")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("pending_execution", execution.id.to_string())
+    .with_summary(format!(
+        "Operator uid {uid} read the detail of pending execution {} ({} on connection {})",
+        execution.id, execution.plan.tool_id, execution.plan.connection_id
+    ))
+    .with_details_json(
+        serde_json::json!({
+            "tool_id": execution.plan.tool_id,
+            "connection_id": execution.plan.connection_id,
+            "requested_by": execution.plan.actor_id,
+            "estimate": estimate,
+            "sample": sample,
+            "sample_rows": sample_rows,
+        })
+        .to_string(),
+    )
+}
+
 /// One successful unlock of the encrypted store by an operator (C9').
 pub(crate) fn unlock_event(uid: u32, store_path: &std::path::Path) -> EventRecord {
     EventRecord::new(

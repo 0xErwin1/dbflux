@@ -106,6 +106,10 @@ pub enum OperatorCapability {
     /// decided or expires and when the store's status changes. A connection
     /// that did not declare it is sent none.
     PushEvents,
+    /// `get_pending_approval`: the redacted plan of one pending execution, who
+    /// asked, which rule sent it to approval, what it runs as, and an estimate
+    /// and a sample of the rows it would affect, read without writing.
+    ApprovalDetail,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -115,7 +119,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 12] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 13] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -128,6 +132,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 12] = [
     OperatorCapability::CopyInlineAccess,
     OperatorCapability::StoreStatus,
     OperatorCapability::PushEvents,
+    OperatorCapability::ApprovalDetail,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -371,6 +376,107 @@ pub struct PendingApprovalSummary {
     pub classification: String,
     pub status: String,
     pub created_at_epoch_ms: i64,
+}
+
+/// Who asked for a pending execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalClient {
+    pub id: String,
+    /// The name the client is registered under, when it is a registered
+    /// trusted client.
+    pub label: Option<String>,
+}
+
+/// The connection a pending execution targets. The fields after `id` are
+/// absent when the connection is not a profile of this daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalConnection {
+    pub id: String,
+    pub profile_name: Option<String>,
+    pub driver: Option<String>,
+    pub environment: Option<String>,
+}
+
+/// Why the call was queued instead of run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRule {
+    /// `policy` (a policy assigned to the client asks for approval),
+    /// `environment` (the profile's environment rule requires it) or
+    /// `unknown` (neither does any more: the rule was changed after the call
+    /// was queued).
+    pub kind: String,
+    /// The policies that ask, for `policy`; empty otherwise.
+    pub policy_ids: Vec<String>,
+    pub summary: String,
+}
+
+/// What the pending execution would run, redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalPlan {
+    /// The language of `text`, when the daemon could generate it.
+    pub language: Option<String>,
+    /// The statement the tool would run, as its driver plans it from the
+    /// redacted arguments, so a secret value in them reads `[REDACTED]`.
+    /// `None` when the daemon cannot generate it for this tool or this
+    /// connection.
+    pub text: Option<String>,
+    /// The tool's arguments with every secret-looking value replaced.
+    pub arguments: serde_json::Value,
+    /// How many values were replaced in `arguments`.
+    pub redactions: u32,
+}
+
+/// The rows the call would touch, counted without writing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RowEstimate {
+    Available {
+        rows: u64,
+        /// Whether `rows` is an exact count; false for a driver's own
+        /// estimate.
+        exact: bool,
+        /// How it was worked out: `count`, a read of the same predicate.
+        method: String,
+    },
+    /// The daemon could not work it out read-only, and says why instead of
+    /// guessing.
+    Unavailable { reason: String },
+}
+
+/// A few of the rows the call would touch, read without writing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RowSample {
+    Available {
+        columns: Vec<String>,
+        rows: Vec<Vec<dbflux_core::Value>>,
+        /// More rows matched than the sample holds, or a cell was cut.
+        truncated: bool,
+        /// The columns whose values read `[REDACTED]` because their names
+        /// look like secrets.
+        redacted_columns: Vec<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// Everything the operator needs to decide one pending execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDetail {
+    pub approval: PendingApprovalSummary,
+    pub expires_at_epoch_ms: Option<i64>,
+    pub client: ApprovalClient,
+    pub connection: ApprovalConnection,
+    pub rule: ApprovalRule,
+    /// The database user the profile connects as, when it names one.
+    pub runs_as: Option<String>,
+    /// How the call runs: `single_statement` (one statement in the
+    /// database's own implicit transaction) or `unknown`.
+    pub transaction_mode: String,
+    pub plan: ApprovalPlan,
+    pub estimate: RowEstimate,
+    pub sample: RowSample,
 }
 
 /// What happened, as a push event reports it. Every payload is the summary of
@@ -627,6 +733,13 @@ pub enum OperatorOp {
     /// The store's state, the daemon's start time and what a locked store has
     /// cost so far. Needs [`OperatorCapability::StoreStatus`].
     StoreStatus,
+    /// The redacted plan of one pending execution with an estimate and a
+    /// sample of the rows it would affect, computed read-only on the daemon.
+    /// The pending statement itself is never run. Needs
+    /// [`OperatorCapability::ApprovalDetail`].
+    GetPendingApproval {
+        pending_id: String,
+    },
 }
 
 fn default_audit_limit() -> u32 {
@@ -647,6 +760,7 @@ impl OperatorOp {
             | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
             Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
             Self::StoreStatus => Some(OperatorCapability::StoreStatus),
+            Self::GetPendingApproval { .. } => Some(OperatorCapability::ApprovalDetail),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
             Self::CopyProfile {
                 ssh_tunnel_profile,
@@ -779,6 +893,10 @@ pub enum OperatorReply {
         events: Vec<AuditEventSummary>,
     },
     StoreUnlocked,
+    /// The answer to `get_pending_approval`.
+    PendingApprovalDetail {
+        detail: Box<ApprovalDetail>,
+    },
     /// The answer to `store_status`.
     StoreStatus {
         state: StoreState,
@@ -1339,7 +1457,11 @@ mod tests {
     fn a_copy_that_carries_saved_profiles_needs_copy_inline_access() {
         assert!(ALL_CAPABILITIES.contains(&OperatorCapability::CopyInlineAccess));
         assert_eq!(copy_op(false, false).required_capability(), None);
-        for op in [copy_op(true, false), copy_op(false, true), copy_op(true, true)] {
+        for op in [
+            copy_op(true, false),
+            copy_op(false, true),
+            copy_op(true, true),
+        ] {
             assert_eq!(
                 op.required_capability(),
                 Some(OperatorCapability::CopyInlineAccess)
@@ -1360,8 +1482,8 @@ mod tests {
             }
         ));
 
-        let line = serde_json::to_string(&request(3, Some(2), copy_op(false, false)))
-            .expect("serialize");
+        let line =
+            serde_json::to_string(&request(3, Some(2), copy_op(false, false))).expect("serialize");
         assert!(!line.contains("ssh_tunnel_profile"), "{line}");
         assert!(!line.contains("proxy_profile"), "{line}");
 
@@ -1470,6 +1592,34 @@ mod tests {
             serde_json::to_string(&OperatorCapability::PushEvents).expect("name"),
             r#""push_events""#
         );
+    }
+
+    #[test]
+    fn the_approval_detail_operation_needs_its_capability_and_its_parts_name_their_status() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::ApprovalDetail));
+        let op = OperatorOp::GetPendingApproval {
+            pending_id: "p".to_string(),
+        };
+        assert_eq!(
+            op.required_capability(),
+            Some(OperatorCapability::ApprovalDetail)
+        );
+        let line = serde_json::to_string(&request(5, Some(1), op)).expect("serialize");
+        assert!(line.contains(r#""op":"get_pending_approval""#), "{line}");
+
+        let available = serde_json::to_value(RowEstimate::Available {
+            rows: 12,
+            exact: true,
+            method: "count".to_string(),
+        })
+        .expect("serialize");
+        assert_eq!(available["status"], "available");
+        let unavailable = serde_json::to_value(RowSample::Unavailable {
+            reason: "no".to_string(),
+        })
+        .expect("serialize");
+        assert_eq!(unavailable["status"], "unavailable");
+        assert_eq!(unavailable["reason"], "no");
     }
 
     #[test]

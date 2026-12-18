@@ -103,13 +103,12 @@ impl OperatorServer {
                     capabilities,
                 } => {
                     features = ClientFeatures::declared(&capabilities);
-                    let subscription = if features.push_events
-                        && protocol_version == OPERATOR_PROTOCOL_VERSION
-                    {
-                        Some(self.register_events(identity.connection_id).await)
-                    } else {
-                        None
-                    };
+                    let subscription =
+                        if features.push_events && protocol_version == OPERATOR_PROTOCOL_VERSION {
+                            Some(self.register_events(identity.connection_id).await)
+                        } else {
+                            None
+                        };
                     let answered = answer_hello(
                         writer,
                         &handshake,
@@ -441,6 +440,20 @@ impl OperatorServer {
             OperatorOp::UnlockStore { passphrase } => {
                 self.unlock_store(uid, passphrase).await?;
                 Ok(OperatorReply::StoreUnlocked)
+            }
+            OperatorOp::GetPendingApproval { pending_id } => {
+                if !features.approval_detail {
+                    return Err(ChannelError::new(
+                        error_code::NOT_SUPPORTED,
+                        "this connection did not declare the approval_detail capability in its \
+                         hello, so the daemon does not serve the detail of a pending execution \
+                         on it",
+                    ));
+                }
+                let detail = self.pending_approval_detail(uid, &pending_id).await?;
+                Ok(OperatorReply::PendingApprovalDetail {
+                    detail: Box::new(detail),
+                })
             }
             OperatorOp::StoreStatus => {
                 if !features.store_status {

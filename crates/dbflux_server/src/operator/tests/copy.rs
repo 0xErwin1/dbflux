@@ -730,9 +730,7 @@ fn profile_through(saved: &dbflux_core::SshTunnelProfile) -> ConnectionProfile {
     profile.access_kind = Some(dbflux_core::AccessKind::Ssh {
         ssh_tunnel_profile_id: saved.id,
     });
-    profile
-        .config
-        .assign_ssh_tunnel(None, Some(saved.id));
+    profile.config.assign_ssh_tunnel(None, Some(saved.id));
     profile
 }
 
@@ -752,13 +750,9 @@ fn a_saved_tunnel_is_stored_as_the_copys_inline_tunnel() {
     let saved = saved_tunnel();
     let profile = profile_through(&saved);
 
-    let normalized = normalize_with_inline_access(
-        profile,
-        vec![],
-        None,
-        declared(Some(saved.clone()), None),
-    )
-    .expect("a saved tunnel the profile references is carried inline");
+    let normalized =
+        normalize_with_inline_access(profile, vec![], None, declared(Some(saved.clone()), None))
+            .expect("a saved tunnel the profile references is carried inline");
 
     assert_eq!(
         normalized.profile.config.ssh_tunnel(),
@@ -789,7 +783,11 @@ fn a_saved_tunnel_meets_the_inline_tunnels_password_rule() {
         declared(Some(saved.clone()), None),
     )
     .expect_err("a password tunnel without its password is refused like an inline one");
-    assert!(refusal.reason.contains(SSH_SECRET_ENTRY), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains(SSH_SECRET_ENTRY),
+        "{}",
+        refusal.reason
+    );
 
     let normalized = normalize_with_inline_access(
         profile,
@@ -863,7 +861,11 @@ fn a_saved_tunnel_that_is_not_the_one_referenced_is_refused() {
     let refusal = normalize_with_inline_access(profile, vec![], None, declared(Some(saved), None))
         .expect_err("the carried tunnel must be the referenced one");
 
-    assert!(refusal.reason.contains(&other.id.to_string()), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains(&other.id.to_string()),
+        "{}",
+        refusal.reason
+    );
 }
 
 #[test]
@@ -878,7 +880,11 @@ fn a_reference_to_a_saved_tunnel_that_was_not_carried_is_refused_naming_it() {
         refusal.code,
         dbflux_ipc::daemon_socket::error_code::FORBIDDEN_REFERENCE
     );
-    assert!(refusal.reason.contains(&saved.id.to_string()), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains(&saved.id.to_string()),
+        "{}",
+        refusal.reason
+    );
     assert!(refusal.reason.contains("not carried"), "{}", refusal.reason);
 }
 
@@ -922,10 +928,18 @@ fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
     };
     let profile = profile_through_proxy(&saved);
 
-    let refusal =
-        normalize_with_inline_access(profile.clone(), vec![], None, declared(None, Some(saved.clone())))
-            .expect_err("an authenticated proxy needs its password");
-    assert!(refusal.reason.contains(PROXY_SECRET_ENTRY), "{}", refusal.reason);
+    let refusal = normalize_with_inline_access(
+        profile.clone(),
+        vec![],
+        None,
+        declared(None, Some(saved.clone())),
+    )
+    .expect_err("an authenticated proxy needs its password");
+    assert!(
+        refusal.reason.contains(PROXY_SECRET_ENTRY),
+        "{}",
+        refusal.reason
+    );
 
     let normalized = normalize_with_inline_access(
         profile,
@@ -937,7 +951,10 @@ fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
     assert_eq!(normalized.store_entries.len(), 1);
     assert_eq!(normalized.store_entries[0].name, PROXY_SECRET_ENTRY);
     assert!(
-        !normalized.profile.value_refs.contains_key(PROXY_SECRET_ENTRY),
+        !normalized
+            .profile
+            .value_refs
+            .contains_key(PROXY_SECRET_ENTRY),
         "a connect parameter, not a config field"
     );
 }
@@ -945,11 +962,17 @@ fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
 #[test]
 fn a_saved_proxy_the_daemon_cannot_keep_is_refused_with_its_reason() {
     for (change, expected) in [
-        ((|proxy: &mut dbflux_core::ProxyProfile| proxy.host = String::new()) as fn(&mut _), "usable host"),
+        (
+            (|proxy: &mut dbflux_core::ProxyProfile| proxy.host = String::new()) as fn(&mut _),
+            "usable host",
+        ),
         (|proxy| proxy.host = "bad host/x".to_string(), "usable host"),
         (|proxy| proxy.port = 0, "port 0"),
         (|proxy| proxy.enabled = false, "disabled"),
-        (|proxy| proxy.no_proxy = Some("a\nb".to_string()), "no-proxy"),
+        (
+            |proxy| proxy.no_proxy = Some("a\nb".to_string()),
+            "no-proxy",
+        ),
     ] {
         let mut saved = saved_proxy();
         change(&mut saved);
@@ -959,7 +982,11 @@ fn a_saved_proxy_the_daemon_cannot_keep_is_refused_with_its_reason() {
             normalize_with_inline_access(profile, vec![], None, declared(None, Some(saved)))
                 .expect_err("the proxy is not one the daemon keeps");
 
-        assert!(refusal.reason.contains(expected), "{expected}: {}", refusal.reason);
+        assert!(
+            refusal.reason.contains(expected),
+            "{expected}: {}",
+            refusal.reason
+        );
     }
 }
 
@@ -988,7 +1015,11 @@ fn a_saved_proxy_nothing_references_is_refused() {
     )
     .expect_err("a proxy nothing references is not stored");
 
-    assert!(refusal.reason.contains("does not reference"), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains("does not reference"),
+        "{}",
+        refusal.reason
+    );
 }
 
 #[test]
@@ -1003,8 +1034,16 @@ fn a_reference_to_a_saved_proxy_that_was_not_carried_is_refused_naming_it() {
         refusal.code,
         dbflux_ipc::daemon_socket::error_code::FORBIDDEN_REFERENCE
     );
-    assert!(refusal.reason.contains(&saved.id.to_string()), "{}", refusal.reason);
-    assert!(refusal.reason.contains("proxy_profile"), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains(&saved.id.to_string()),
+        "{}",
+        refusal.reason
+    );
+    assert!(
+        refusal.reason.contains("proxy_profile"),
+        "{}",
+        refusal.reason
+    );
 }
 
 #[test]
@@ -1013,7 +1052,11 @@ fn auth_profiles_and_managed_access_stay_refused_with_a_declared_client() {
     profile.auth_profile_id = Some(Uuid::new_v4());
     let refusal = normalize_with_inline_access(profile, vec![], None, declared(None, None))
         .expect_err("an auth profile is another local object");
-    assert!(refusal.reason.contains("auth profile"), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains("auth profile"),
+        "{}",
+        refusal.reason
+    );
 
     let mut profile = postgres_profile();
     profile.access_kind = Some(dbflux_core::AccessKind::Managed {
@@ -1022,7 +1065,11 @@ fn auth_profiles_and_managed_access_stay_refused_with_a_declared_client() {
     });
     let refusal = normalize_with_inline_access(profile, vec![], None, declared(None, None))
         .expect_err("managed access is not served");
-    assert!(refusal.reason.contains("managed access"), "{}", refusal.reason);
+    assert!(
+        refusal.reason.contains("managed access"),
+        "{}",
+        refusal.reason
+    );
 }
 
 #[test]

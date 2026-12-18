@@ -39,7 +39,10 @@ async fn the_hello_advertises_the_store_status_capability() {
     let peer = harness.full_peer().await;
 
     let capabilities = peer.hello["capabilities"].as_array().expect("a list");
-    assert!(capabilities.contains(&json!("store_status")), "{capabilities:?}");
+    assert!(
+        capabilities.contains(&json!("store_status")),
+        "{capabilities:?}"
+    );
 }
 
 #[tokio::test]
@@ -54,8 +57,13 @@ async fn a_store_that_was_never_initialized_reports_not_initialized() {
     assert_eq!(answer["state"], "not_initialized", "{answer}");
     assert_eq!(answer["unavailable_profiles"], 1, "{answer}");
     assert_eq!(answer["agent_calls_refused"], 0, "{answer}");
-    let started = answer["started_at_epoch_ms"].as_i64().expect("a start time");
-    assert!(started <= before + 1_000 && started > before - 60_000, "{started} vs {before}");
+    let started = answer["started_at_epoch_ms"]
+        .as_i64()
+        .expect("a start time");
+    assert!(
+        started <= before + 1_000 && started > before - 60_000,
+        "{started} vs {before}"
+    );
 }
 
 #[tokio::test]
@@ -168,7 +176,10 @@ async fn wrong_passphrases_report_the_attempts_left_and_then_the_wait() {
     assert_eq!(answer["type"], "unlock_refused", "{answer}");
     assert_eq!(answer["code"], "unlock_throttled", "{answer}");
     assert_eq!(answer["attempts_left"], 0, "{answer}");
-    assert!(answer["retry_after_ms"].as_u64().expect("a wait") > 0, "{answer}");
+    assert!(
+        answer["retry_after_ms"].as_u64().expect("a wait") > 0,
+        "{answer}"
+    );
 }
 
 #[tokio::test]

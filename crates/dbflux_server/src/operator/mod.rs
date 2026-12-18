@@ -31,6 +31,7 @@
 //! `unlock` serve approvals and the store's lock, and `tasks`, `shutdown` and
 //! `refusals` bound and stop all of it.
 
+mod approval_detail;
 mod audit;
 mod confirmation;
 mod connect;
@@ -114,6 +115,7 @@ struct ClientFeatures {
     copy_inline_access: bool,
     store_status: bool,
     push_events: bool,
+    approval_detail: bool,
 }
 
 impl ClientFeatures {
@@ -126,6 +128,7 @@ impl ClientFeatures {
             copy_inline_access: capabilities.contains(&OperatorCapability::CopyInlineAccess),
             store_status: capabilities.contains(&OperatorCapability::StoreStatus),
             push_events: capabilities.contains(&OperatorCapability::PushEvents),
+            approval_detail: capabilities.contains(&OperatorCapability::ApprovalDetail),
         }
     }
 }
@@ -136,10 +139,10 @@ struct ChannelError {
     message: String,
     /// The challenge that lets the operator answer this refusal, when it can
     /// be answered.
-    confirmation: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
+    confirmation: Option<Box<dbflux_ipc::daemon_socket::ConfirmationChallenge>>,
     /// How many unlock attempts are left and how long to wait, on a refused
     /// unlock.
-    unlock_hints: Option<UnlockHints>,
+    unlock_hints: Option<Box<UnlockHints>>,
 }
 
 /// What a refused unlock tells a client that declared `store_status`.
@@ -160,10 +163,10 @@ impl ChannelError {
     }
 
     fn with_unlock_hints(mut self, attempts_left: u32, retry_after_ms: u64) -> Self {
-        self.unlock_hints = Some(UnlockHints {
+        self.unlock_hints = Some(Box::new(UnlockHints {
             attempts_left,
             retry_after_ms,
-        });
+        }));
         self
     }
 
@@ -171,7 +174,7 @@ impl ChannelError {
         mut self,
         challenge: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
     ) -> Self {
-        self.confirmation = challenge;
+        self.confirmation = challenge.map(Box::new);
         self
     }
 
@@ -195,7 +198,7 @@ impl ChannelError {
     fn into_response(self, id: u64) -> OperatorResponse {
         match self.confirmation {
             Some(challenge) => {
-                OperatorResponse::error_with_confirmation(id, self.code, self.message, challenge)
+                OperatorResponse::error_with_confirmation(id, self.code, self.message, *challenge)
             }
             None => OperatorResponse::error(id, self.code, self.message),
         }

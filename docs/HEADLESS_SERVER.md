@@ -345,6 +345,65 @@ frame, answers the ones with an `id` by id, and hands the rest to its event stre
   is sent exactly the frames it was before. A frame that does not fit the 16 MiB cap
   closes the connection (an event is a summary, so this is a bug, not a case).
 
+### The detail of a pending approval
+
+`list_pending_approvals` gives a summary. `get_pending_approval`, advertised as
+`approval_detail`, gives what an operator needs to decide one:
+
+```json
+{"op": "get_pending_approval", "pending_id": "…"}
+{"id": 11, "type": "pending_approval_detail", "detail": {
+  "approval": {…the summary…}, "expires_at_epoch_ms": null,
+  "client": {"id": "agent-a", "label": "Claude on the build box"},
+  "connection": {"id": "…", "profile_name": "shop-prod", "driver": "postgres", "environment": "production"},
+  "rule": {"kind": "policy", "policy_ids": ["ask-before-delete"], "summary": "…"},
+  "runs_as": "app", "transaction_mode": "single_statement",
+  "plan": {"language": "Sql", "text": "DELETE FROM \"orders\" WHERE …",
+           "arguments": {…redacted…}, "redactions": 1},
+  "estimate": {"status": "available", "rows": 214, "exact": true, "method": "count"},
+  "sample": {"status": "available", "columns": ["id", "status"], "rows": [[…]],
+             "truncated": true, "redacted_columns": []}}}
+```
+
+- **`rule`** says why the call was queued: `policy` names the policies assigned to the
+  client that ask for approval of this tool and class, `environment` says the profile's
+  environment rule requires it, `unknown` says neither does any more (the rules changed
+  after the call was queued). `client.label` is the name the client is registered under.
+- **`runs_as`** is the database user the profile connects as, by the driver's own account
+  of its configuration, and `null` when the profile names none. `transaction_mode` is
+  `single_statement` for the tools that run one statement in the database's own implicit
+  transaction (inserts, updates, upserts, deletes, truncate, drops and the DDL tools) and
+  `unknown` for any other.
+- **`plan.arguments`** are the tool's arguments with every credential-looking value (the
+  audit log's redaction: passwords, tokens, keys, credentials in URLs, long hex and base64
+  strings) replaced by `[REDACTED]`, and `redactions` counts them. **`plan.text`** is the
+  statement the tool would run, planned by the connection's driver from those redacted
+  arguments, so such a value in a `set` reads `[REDACTED]` in it too; it is `null` when the
+  daemon cannot plan it for this tool or driver.
+- **`estimate` and `sample`** are computed on the daemon, read-only: a `count` of the rows
+  the call's predicate selects, and up to 5 of those rows (at most 24 columns, text cells
+  cut at 200 characters, bytes shown by size; columns whose names look like credentials read
+  `[REDACTED]` and are listed in `redacted_columns`). Both are reads under
+  `ReadOnlyEnforcement::Required`, so the database itself refuses a write while they run, and
+  a driver that cannot enforce that is never asked. **The pending statement itself is never
+  executed**: only planning and these two reads reach the connection. They are bounded to
+  20 seconds in all.
+- **What it covers.** `delete_records`, `update_records` and `truncate_table` on a
+  relational connection. For every other tool, and whenever the daemon cannot do a part
+  read-only, that part is `{"status": "unavailable", "reason": "…"}` and says why: the tool
+  has no preview here, the connection is not a profile of this daemon, the driver cannot
+  enforce read-only, the store is locked (`secrets_locked`), the profile goes through a
+  proxy (`egress_unverifiable`), the connection failed, the driver is not relational. The
+  daemon never fills a part in with a guess.
+
+The call is rate limited like any other operation, and **audited before it returns**: an
+`operator_approval_detail_read` row names the pending execution, the tool, the connection,
+who asked, whether the estimate and the sample were available and how many rows the sample
+holds, and never a value; a row that cannot be written within its bound answers
+`audit_unavailable` and returns no detail, so the operator never sees rows the audit
+trail does not know about. An unknown or malformed id answers `pending_not_found`; a
+client that did not declare the capability is refused with `not_supported`.
+
 ### Operator statements
 
 A statement through the operator channel follows the profile's read-only flag, its
@@ -447,6 +506,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
 | `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
 | `store_status` | `store_status`, and `unlock_refused` replies with the attempts left and the wait. |
+| `approval_detail` | `get_pending_approval`: the redacted plan of a pending execution, its rule, what it runs as, and a read-only estimate and sample of the rows it touches. |
 | `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 

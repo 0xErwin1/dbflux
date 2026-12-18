@@ -32,9 +32,10 @@ fn needs_the_store(profile: &ConnectionProfile) -> bool {
             ValueRef::Secret { provider, .. } if provider == STORE_PROVIDER_ID
         )
     });
-    let tunnel_password = profile.config.ssh_tunnel().is_some_and(|tunnel| {
-        matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password)
-    });
+    let tunnel_password = profile
+        .config
+        .ssh_tunnel()
+        .is_some_and(|tunnel| matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password));
     through_a_ref || tunnel_password
 }
 

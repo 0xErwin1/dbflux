@@ -3,6 +3,8 @@
 //! and the socket's behavior against the real daemon in
 //! `tests/daemon_operator_socket.rs`.
 
+#[cfg(feature = "postgres")]
+mod approval_detail;
 mod audit;
 #[cfg(feature = "postgres")]
 mod confirmation;
@@ -19,9 +21,9 @@ mod profile_copy;
 #[cfg(feature = "postgres")]
 mod proxy;
 #[cfg(feature = "postgres")]
-mod store_status;
-#[cfg(feature = "postgres")]
 mod schema;
+#[cfg(feature = "postgres")]
+mod store_status;
 #[cfg(feature = "postgres")]
 mod t9b3_probes;
 mod tasks;

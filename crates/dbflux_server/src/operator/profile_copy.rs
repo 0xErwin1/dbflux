@@ -261,7 +261,13 @@ impl OperatorServer {
         let proxy = normalized.proxy.clone();
         let db_path = self.state.profile_store_path.clone();
         let published = tokio::task::spawn_blocking(move || {
-            publish_blocking(&store, &profile, proxy.as_ref(), &entries, db_path.as_deref())
+            publish_blocking(
+                &store,
+                &profile,
+                proxy.as_ref(),
+                &entries,
+                db_path.as_deref(),
+            )
         })
         .await
         .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;

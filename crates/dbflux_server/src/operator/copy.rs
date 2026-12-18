@@ -90,13 +90,8 @@ pub(crate) fn normalize_copied_profile(
     secrets: Vec<OperatorSecret>,
     bastion_host_key: Option<&str>,
 ) -> Result<NormalizedCopy, String> {
-    normalize_with_inline_access(
-        profile,
-        secrets,
-        bastion_host_key,
-        InlineAccess::default(),
-    )
-    .map_err(|refusal| refusal.reason)
+    normalize_with_inline_access(profile, secrets, bastion_host_key, InlineAccess::default())
+        .map_err(|refusal| refusal.reason)
 }
 
 /// [`normalize_copied_profile`] for a copy that also carries the saved SSH

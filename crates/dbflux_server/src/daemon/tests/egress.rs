@@ -375,7 +375,9 @@ fn a_profile_that_names_a_proxy_is_refused_by_the_proxy_check_and_nothing_else_i
     });
     let refusal = check_proxy_egress(&by_access).expect_err("an access through a proxy");
     assert!(
-        refusal.to_string().contains("does not dial through proxies"),
+        refusal
+            .to_string()
+            .contains("does not dial through proxies"),
         "{refusal}"
     );
 }

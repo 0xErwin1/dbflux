@@ -180,8 +180,10 @@ impl EventHub {
     }
 
     fn publish(&self, event: &OperatorEvent) {
-        let subscribers: Vec<Arc<Subscription>> =
-            lock_or_recover(&self.subscribers).values().cloned().collect();
+        let subscribers: Vec<Arc<Subscription>> = lock_or_recover(&self.subscribers)
+            .values()
+            .cloned()
+            .collect();
         for subscription in subscribers {
             subscription.push(event.clone());
         }
@@ -206,8 +208,7 @@ impl OperatorServer {
     pub(super) async fn register_events(&self, connection_id: u64) -> Arc<Subscription> {
         let subscription = Arc::new(Subscription::new(self.events.queue_cap));
         let mut polling = self.events.polling.lock().await;
-        lock_or_recover(&self.events.subscribers)
-            .insert(connection_id, Arc::clone(&subscription));
+        lock_or_recover(&self.events.subscribers).insert(connection_id, Arc::clone(&subscription));
         if !*polling {
             let primed = self.prime_events().await;
             *polling = true;
@@ -346,5 +347,7 @@ async fn send_event(writer: &SharedWriter, frame: &OperatorEventFrame) -> bool {
 fn now_epoch_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }

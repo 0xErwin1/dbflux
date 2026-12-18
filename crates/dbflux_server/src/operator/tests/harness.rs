@@ -351,6 +351,56 @@ impl Connection for FakeConnection {
         Ok(42)
     }
 
+    fn plan_semantic_request(
+        &self,
+        request: &dbflux_core::SemanticRequest,
+    ) -> Result<dbflux_core::SemanticPlan, DbError> {
+        use dbflux_core::{MutationRequest, SemanticPlan, SemanticPlanKind, SemanticRequest};
+
+        self.database.record("plan_semantic_request");
+        let dialect = self.dialect();
+        let table = |schema: Option<&str>, name: &str| dialect.qualified_table(schema, name);
+        let text = match request {
+            SemanticRequest::Mutation(MutationRequest::SqlDeleteMany(delete)) => format!(
+                "DELETE FROM {} WHERE {}",
+                table(delete.schema.as_deref(), &delete.table),
+                dbflux_core::render_semantic_filter_sql(&delete.filter, dialect)?
+            ),
+            SemanticRequest::Mutation(MutationRequest::SqlUpdateMany(update)) => format!(
+                "UPDATE {} SET {} WHERE {}",
+                table(update.schema.as_deref(), &update.table),
+                update
+                    .changes
+                    .iter()
+                    .map(|change| format!(
+                        "{} = {}",
+                        dialect.quote_identifier(&change.name),
+                        dialect.value_to_literal(&change.value)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                dbflux_core::render_semantic_filter_sql(&update.filter, dialect)?
+            ),
+            _ => {
+                return Err(DbError::NotSupported(
+                    "the fake connection plans only deletes and updates".to_string(),
+                ));
+            }
+        };
+        Ok(SemanticPlan::single_query(
+            SemanticPlanKind::MutationPreview,
+            dbflux_core::PlannedQuery::new(dbflux_core::QueryLanguage::Sql, text),
+        ))
+    }
+
+    fn build_truncate_sql(&self, table: &str) -> Result<String, DbError> {
+        self.database.record("build_truncate_sql");
+        Ok(format!(
+            "TRUNCATE TABLE {}",
+            self.dialect().qualified_table(None, table)
+        ))
+    }
+
     fn explain(&self, request: &dbflux_core::ExplainRequest) -> Result<QueryResult, DbError> {
         self.database.record(&format!(
             "explain:{}",
@@ -565,6 +615,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "copy_inline_access",
     "store_status",
     "push_events",
+    "approval_detail",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -739,6 +790,12 @@ impl Harness {
         .expect("initialize the store");
     }
 
+    /// Where the daemon's audit rows live, for the tests that make writing one
+    /// fail.
+    pub(super) fn audit_path(&self) -> std::path::PathBuf {
+        self._scratch.path().join("audit.sqlite")
+    }
+
     /// The audit rows the daemon has written, newest first.
     pub(super) async fn audit_rows(&self) -> Vec<dbflux_audit::AuditEventDto> {
         let runtime = self.server.state.runtime.read().await;
@@ -822,7 +879,10 @@ impl Peer {
     /// The next event frame, whether it was read while waiting for an answer
     /// or arrives now.
     pub(super) async fn next_event(&mut self) -> Value {
-        if let Some(position) = self.unclaimed.iter().position(|frame| frame["type"] == "event")
+        if let Some(position) = self
+            .unclaimed
+            .iter()
+            .position(|frame| frame["type"] == "event")
         {
             return self.unclaimed.remove(position);
         }

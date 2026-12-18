@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use dbflux_approval::{ExecutionPlan, PendingExecutionStore};
+use dbflux_approval::ExecutionPlan;
 use dbflux_core::ExecutionClassification;
 use serde_json::{Value, json};
 
@@ -75,7 +75,10 @@ async fn the_hello_advertises_push_events() {
     let peer = event_peer(&harness).await;
 
     let capabilities = peer.hello["capabilities"].as_array().expect("a list");
-    assert!(capabilities.contains(&json!("push_events")), "{capabilities:?}");
+    assert!(
+        capabilities.contains(&json!("push_events")),
+        "{capabilities:?}"
+    );
 }
 
 #[tokio::test]
@@ -87,7 +90,10 @@ async fn an_approval_queued_after_the_hello_is_pushed_with_its_summary_and_nothi
     let frame = peer.next_event().await;
 
     assert!(is_event(&frame), "{frame}");
-    assert!(frame.get("id").is_none(), "an event answers nothing: {frame}");
+    assert!(
+        frame.get("id").is_none(),
+        "an event answers nothing: {frame}"
+    );
     assert_eq!(frame["event"], "approval_pending", "{frame}");
     assert_eq!(frame["sequence"], 1, "{frame}");
     assert_eq!(frame["lost"], 0, "{frame}");
@@ -162,7 +168,10 @@ async fn a_rejection_is_pushed_as_decided_with_its_status() {
     let frame = peer.next_event().await;
     assert_eq!(frame["event"], "approval_decided", "{frame}");
     assert_eq!(frame["approval"]["status"], "rejected", "{frame}");
-    assert!(!frame.to_string().contains("\"no\""), "the reason stays out: {frame}");
+    assert!(
+        !frame.to_string().contains("\"no\""),
+        "the reason stays out: {frame}"
+    );
 }
 
 #[tokio::test]
@@ -219,7 +228,10 @@ async fn the_refusals_the_agent_socket_met_while_locked_are_pushed_as_a_count() 
     assert_eq!(frame["event"], "store_status_changed", "{frame}");
     assert_eq!(frame["state"], "locked", "{frame}");
     assert_eq!(frame["agent_calls_refused"], 1, "{frame}");
-    assert!(frame.get("actor_id").is_none(), "a count names nobody: {frame}");
+    assert!(
+        frame.get("actor_id").is_none(),
+        "a count names nobody: {frame}"
+    );
 }
 
 #[tokio::test]
@@ -278,11 +290,13 @@ async fn the_poll_stops_when_the_last_connection_that_wanted_events_leaves() {
 fn a_full_queue_drops_the_oldest_events_and_counts_them() {
     let subscription = Subscription::new(3);
     for index in 0..5u32 {
-        subscription.push(dbflux_ipc::daemon_socket::OperatorEvent::StoreStatusChanged {
-            state: dbflux_ipc::daemon_socket::StoreState::Locked,
-            unavailable_profiles: index,
-            agent_calls_refused: 0,
-        });
+        subscription.push(
+            dbflux_ipc::daemon_socket::OperatorEvent::StoreStatusChanged {
+                state: dbflux_ipc::daemon_socket::StoreState::Locked,
+                unavailable_profiles: index,
+                agent_calls_refused: 0,
+            },
+        );
     }
 
     let frames = subscription.take_all();
@@ -291,11 +305,13 @@ fn a_full_queue_drops_the_oldest_events_and_counts_them() {
     assert_eq!(sequences, [3, 4, 5], "the newest three, in order");
     assert!(frames.iter().all(|frame| frame.lost == 2), "{frames:?}");
     let next = {
-        subscription.push(dbflux_ipc::daemon_socket::OperatorEvent::StoreStatusChanged {
-            state: dbflux_ipc::daemon_socket::StoreState::Locked,
-            unavailable_profiles: 9,
-            agent_calls_refused: 0,
-        });
+        subscription.push(
+            dbflux_ipc::daemon_socket::OperatorEvent::StoreStatusChanged {
+                state: dbflux_ipc::daemon_socket::StoreState::Locked,
+                unavailable_profiles: 9,
+                agent_calls_refused: 0,
+            },
+        );
         subscription.take_all()
     };
     assert_eq!(next[0].sequence, 6, "the sequence goes on past the gap");

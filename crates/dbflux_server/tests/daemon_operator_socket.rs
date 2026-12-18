@@ -2562,7 +2562,6 @@ fn a_daemon_with_a_statement_in_flight_stops_promptly_and_names_it() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // Saved SSH tunnel and proxy profiles carried inline (copy_inline_access)
 // ---------------------------------------------------------------------------
@@ -2650,7 +2649,10 @@ fn a_saved_ssh_tunnel_is_copied_inline_with_its_password_in_the_store() {
         !raw.contains(PLANTED_SECRET),
         "no frame carries a secret back: {raw}"
     );
-    let new_id = answer["profile_id"].as_str().expect("the new id").to_string();
+    let new_id = answer["profile_id"]
+        .as_str()
+        .expect("the new id")
+        .to_string();
 
     // The daemon's own database holds the tunnel with the profile, and no
     // reference to a tunnel profile it does not have.
@@ -2671,7 +2673,7 @@ fn a_saved_ssh_tunnel_is_copied_inline_with_its_password_in_the_store() {
         .all()
         .expect("read the stored profiles")
         .into_iter()
-        .find(|profile| profile.id.to_string() == new_id)
+        .find(|profile| profile.id.as_str() == new_id)
         .expect("the copy is stored");
     assert_eq!(stored.ssh_tunnel_profile_id, None);
     assert_eq!(stored.proxy_profile_id, None);
@@ -2705,8 +2707,14 @@ fn a_saved_proxy_is_copied_with_the_profile_and_refuses_to_connect_as_unverifiab
         "bastion_host_key": null,
         "proxy_profile": serde_json::to_value(&proxy).expect("serialize the proxy"),
     }));
-    assert_eq!(answer["type"], "profile_copied", "the copy itself is complete: {raw}");
-    let new_id = answer["profile_id"].as_str().expect("the new id").to_string();
+    assert_eq!(
+        answer["type"], "profile_copied",
+        "the copy itself is complete: {raw}"
+    );
+    let new_id = answer["profile_id"]
+        .as_str()
+        .expect("the new id")
+        .to_string();
 
     // The proxy is stored on the daemon under its own id, referenced by the
     // copy, and its password is in the store.
@@ -2719,13 +2727,17 @@ fn a_saved_proxy_is_copied_with_the_profile_and_refuses_to_connect_as_unverifiab
         .all()
         .expect("read the stored profiles")
         .into_iter()
-        .find(|profile| profile.id.to_string() == new_id)
+        .find(|profile| profile.id.as_str() == new_id)
         .expect("the copy is stored");
     let kept_id = stored
         .proxy_profile_id
         .clone()
         .expect("the copy references the proxy the daemon kept");
-    assert_ne!(kept_id, proxy.id.to_string(), "kept under the daemon's own id");
+    assert_ne!(
+        kept_id,
+        proxy.id.to_string(),
+        "kept under the daemon's own id"
+    );
     let row = dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(
         &daemon.database_path(),
     )
@@ -2819,7 +2831,10 @@ fn a_saved_tunnel_copy_whose_audit_row_cannot_be_written_is_rolled_back_with_its
     .expect("open the proxy repository")
     .all()
     .expect("read the proxy rows");
-    assert!(remaining.is_empty(), "the proxy row left with the copy: {remaining:?}");
+    assert!(
+        remaining.is_empty(),
+        "the proxy row left with the copy: {remaining:?}"
+    );
     drop(daemon);
 }
 
@@ -2844,10 +2859,16 @@ fn the_store_status_follows_the_lock_and_names_no_one() {
     let (answer, raw) = client.request(json!({"op": "store_status"}));
     assert_eq!(answer["type"], "store_status", "{raw}");
     assert_eq!(answer["state"], "locked", "{raw}");
-    assert_eq!(answer["unavailable_profiles"], 1, "the store-backed profile: {raw}");
+    assert_eq!(
+        answer["unavailable_profiles"], 1,
+        "the store-backed profile: {raw}"
+    );
     assert_eq!(answer["agent_calls_refused"], 0, "{raw}");
     assert!(
-        answer["started_at_epoch_ms"].as_i64().expect("a start time") > 1_700_000_000_000,
+        answer["started_at_epoch_ms"]
+            .as_i64()
+            .expect("a start time")
+            > 1_700_000_000_000,
         "{raw}"
     );
 
@@ -2885,13 +2906,16 @@ impl OperatorClient {
 #[test]
 fn an_approval_an_agent_queues_after_the_hello_is_pushed_and_a_plain_client_is_sent_nothing() {
     let daemon = start_operator(|_| {}, "");
-    let (mut watcher, _) =
-        OperatorClient::connect_declaring(&daemon.operator_socket_path(), &["approvals", "push_events"]);
+    let (mut watcher, _) = OperatorClient::connect_declaring(
+        &daemon.operator_socket_path(),
+        &["approvals", "push_events"],
+    );
     let (mut plain, _) = OperatorClient::connect(&daemon.operator_socket_path());
 
     // An agent's call is queued through the daemon's own pending store, as the
     // agent socket does it.
-    let runtime = StorageRuntime::for_path(daemon.database_path()).expect("open the daemon database");
+    let runtime =
+        StorageRuntime::for_path(daemon.database_path()).expect("open the daemon database");
     let pending_id = seed_pending(&runtime, "delete_records");
 
     let (event, raw) = watcher.next_event();
@@ -2916,4 +2940,42 @@ fn an_approval_an_agent_queues_after_the_hello_is_pushed_and_a_plain_client_is_s
     // The client that never declared the capability reads only its own answer.
     let (answer, raw) = plain.request(json!({"op": "list_pending_approvals"}));
     assert_eq!(answer["type"], "pending_approvals", "{raw}");
+}
+
+// ---------------------------------------------------------------------------
+// The detail of a pending approval (approval_detail)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_detail_of_a_pending_approval_is_audited_says_what_it_cannot_do_and_never_runs_it() {
+    let daemon = start_operator(|_| {}, "");
+    let runtime =
+        StorageRuntime::for_path(daemon.database_path()).expect("open the daemon database");
+    let pending_id = seed_pending(&runtime, "delete_records");
+    let (mut client, _) = OperatorClient::connect_declaring(
+        &daemon.operator_socket_path(),
+        &["approvals", "approval_detail"],
+    );
+
+    let (answer, raw) =
+        client.request(json!({"op": "get_pending_approval", "pending_id": pending_id}));
+
+    assert_eq!(answer["type"], "pending_approval_detail", "{raw}");
+    let detail = &answer["detail"];
+    assert_eq!(detail["approval"]["pending_id"], json!(pending_id), "{raw}");
+    assert_eq!(detail["client"]["id"], "an-agent", "{raw}");
+    // The seeded connection id is not a profile of this daemon: the detail
+    // says so instead of guessing, and nothing was connected to.
+    assert_eq!(detail["sample"]["status"], "unavailable", "{raw}");
+    assert_eq!(detail["estimate"]["status"], "unavailable", "{raw}");
+    assert_eq!(detail["rule"]["kind"], "unknown", "{raw}");
+    let rows = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_approval_detail_read")
+    });
+    assert_eq!(rows.len(), 1, "the read is one audit row");
+
+    let (mut plain, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) =
+        plain.request(json!({"op": "get_pending_approval", "pending_id": pending_id}));
+    assert_eq!(answer["code"], "not_supported", "{raw}");
 }
