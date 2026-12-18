@@ -28,12 +28,26 @@ pub struct ProtocolFlavor {
     pub header_prefix: &'static str,
     /// Value of the `Source` header, shown by the server next to the query.
     pub source: &'static str,
+    /// Value of the `Client-Capabilities` header, for a server that reports
+    /// `time` and `timestamp` values without their precision unless the
+    /// client declares it understands them. `None` sends no header.
+    pub client_capabilities: Option<&'static str>,
 }
 
 impl ProtocolFlavor {
     pub const TRINO: Self = Self {
         header_prefix: "X-Trino-",
         source: "dbflux",
+        client_capabilities: Some("PARAMETRIC_DATETIME"),
+    };
+
+    /// Presto 0.300 answers the same statement protocol under `X-Presto-`
+    /// headers. It has no parametric date and time types, so it needs no
+    /// capability declaration.
+    pub const PRESTO: Self = Self {
+        header_prefix: "X-Presto-",
+        source: "dbflux",
+        client_capabilities: None,
     };
 
     pub(crate) fn header_name(&self, suffix: &str) -> String {

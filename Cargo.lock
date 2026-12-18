@@ -3302,6 +3302,7 @@ dependencies = [
  "dbflux_driver_mssql",
  "dbflux_driver_mysql",
  "dbflux_driver_postgres",
+ "dbflux_driver_presto",
  "dbflux_driver_redis",
  "dbflux_driver_redshift",
  "dbflux_driver_remote",
@@ -3700,6 +3701,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_driver_presto"
+version = "0.13.0-dev.0"
+dependencies = [
+ "chrono",
+ "dbflux_core",
+ "dbflux_driver_trino",
+ "dbflux_test_support",
+ "serde_json",
+]
+
+[[package]]
 name = "dbflux_driver_redis"
 version = "0.13.0-dev.0"
 dependencies = [
@@ -3927,6 +3939,7 @@ dependencies = [
  "dbflux_driver_mongodb",
  "dbflux_driver_mysql",
  "dbflux_driver_postgres",
+ "dbflux_driver_presto",
  "dbflux_driver_redis",
  "dbflux_driver_redshift",
  "dbflux_driver_sqlite",
@@ -4167,6 +4180,7 @@ dependencies = [
  "dbflux_ipc",
  "interprocess",
  "reqwest 0.12.28",
+ "serde_json",
  "testcontainers",
 ]
 

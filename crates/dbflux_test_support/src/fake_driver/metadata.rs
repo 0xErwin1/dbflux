@@ -166,10 +166,12 @@ pub(super) static CLICKHOUSE_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| Dr
     }],
 });
 
-pub(super) static FAKE_TRINO_METADATA: LazyLock<DriverMetadata> =
-    LazyLock::new(|| DriverMetadata {
-        id: "fake-trino".into(),
-        display_name: "Fake Trino".into(),
+/// A Trino-family coordinator: the same read-only SQL contract for Trino and
+/// Presto, which differ only by name.
+fn fake_coordinator_metadata(id: &str, display_name: &str) -> DriverMetadata {
+    DriverMetadata {
+        id: id.into(),
+        display_name: display_name.into(),
         description: "Deterministic fake driver for tests".into(),
         category: DatabaseCategory::Relational,
         transfer_family: TransferFamily::Incompatible,
@@ -248,7 +250,14 @@ pub(super) static FAKE_TRINO_METADATA: LazyLock<DriverMetadata> =
         default_chunk_size: None,
         supports_lock_timeout: false,
         editor_profile: None,
-    });
+    }
+}
+
+pub(super) static FAKE_TRINO_METADATA: LazyLock<DriverMetadata> =
+    LazyLock::new(|| fake_coordinator_metadata("fake-trino", "Fake Trino"));
+
+pub(super) static FAKE_PRESTO_METADATA: LazyLock<DriverMetadata> =
+    LazyLock::new(|| fake_coordinator_metadata("fake-presto", "Fake Presto"));
 
 pub(super) static TRINO_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![FormTab {

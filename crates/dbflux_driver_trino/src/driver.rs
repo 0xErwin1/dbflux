@@ -12,103 +12,126 @@ use dbflux_core::{
     field_password, field_required, with_default, with_help,
 };
 
-use crate::connection::TrinoConnection;
+use crate::connection::CoordinatorConnection;
 use crate::dialect::TRINO_DIALECT;
-use crate::error_formatter::TrinoErrorFormatter;
-use crate::protocol::{ProtocolClient, ProtocolFlavor, ProtocolSettings, validate_endpoint};
+use crate::error_formatter::CoordinatorErrors;
+use crate::product::{Product, TRINO};
+use crate::protocol::{ProtocolClient, ProtocolSettings, validate_endpoint};
 
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
 const MAX_REQUEST_TIMEOUT_SECONDS: u64 = i32::MAX as u64;
-const PASSWORD_REQUIRES_HTTPS: &str = "A password requires an https:// URL: Trino rejects password authentication over plain HTTP, and the password would travel unencrypted";
 
-pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata {
-    id: "trino".to_string(),
-    display_name: "Trino".to_string(),
-    description: "Distributed SQL query engine over its REST client protocol".to_string(),
-    category: DatabaseCategory::Relational,
-    transfer_family: TransferFamily::Incompatible,
-    deployment_class: Some(DeploymentClass::SelfHosted),
-    query_language: QueryLanguage::Sql,
-    capabilities: DriverCapabilities::from_bits_truncate(
-        DriverCapabilities::MULTIPLE_DATABASES.bits()
-            | DriverCapabilities::SCHEMAS.bits()
-            | DriverCapabilities::SSL.bits()
-            | DriverCapabilities::AUTHENTICATION.bits()
-            | DriverCapabilities::VIEWS.bits()
-            | DriverCapabilities::PAGINATION.bits()
-            | DriverCapabilities::SORTING.bits()
-            | DriverCapabilities::FILTERING.bits()
-            | DriverCapabilities::CHART_AUTHORING.bits()
-            | DriverCapabilities::EXPORT_CSV.bits()
-            | DriverCapabilities::EXPORT_JSON.bits()
-            | DriverCapabilities::QUERY_CANCELLATION.bits()
-            | DriverCapabilities::REQUEST_ROW_LIMIT.bits(),
-    ),
-    default_port: Some(8080),
-    uri_scheme: "http".to_string(),
-    icon: Icon::Trino,
-    syntax: Some(SyntaxInfo {
-        identifier_quote: '"',
-        string_quote: '\'',
-        placeholder_style: PlaceholderStyle::QuestionMark,
-        supports_schemas: true,
-        default_schema: None,
-        case_sensitive_identifiers: false,
-        misreads_unknown_quoted_identifiers: false,
-    }),
-    query: Some(QueryCapabilities {
-        pagination: vec![PaginationStyle::Offset],
-        where_operators: vec![
-            WhereOperator::Eq,
-            WhereOperator::Ne,
-            WhereOperator::Gt,
-            WhereOperator::Gte,
-            WhereOperator::Lt,
-            WhereOperator::Lte,
-            WhereOperator::Like,
-            WhereOperator::Null,
-            WhereOperator::In,
-            WhereOperator::NotIn,
-            WhereOperator::And,
-            WhereOperator::Or,
-            WhereOperator::Not,
-        ],
-        supports_order_by: true,
-        order_by_mode: OrderByMode::AnyColumns,
-        supports_group_by: true,
-        supports_having: true,
-        supports_distinct: true,
-        supports_limit: true,
-        supports_offset: true,
-        supports_joins: true,
-        supports_subqueries: true,
-        supports_union: true,
-        supports_intersect: true,
-        supports_except: true,
-        supports_case_expressions: true,
-        supports_window_functions: true,
-        supports_ctes: true,
-        // The structured plan views call `Connection::query_plan`, which this
-        // driver does not implement. `EXPLAIN` still runs as plain SQL.
-        supports_explain: false,
-        supports_explain_analyze: false,
-        max_query_parameters: 0,
-        max_order_by_columns: 0,
-        max_group_by_columns: 0,
-    }),
-    // Writes depend on the connector behind each catalog, so the driver
-    // declares no mutation, DDL or transaction contract.
-    mutation: None,
-    ddl: None,
-    transactions: None,
-    limits: None,
-    ssl_modes: None,
-    ssl_cert_fields: None,
-    classification_override: None,
-    default_chunk_size: None,
-    supports_lock_timeout: false,
-    editor_profile: None,
+pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| {
+    coordinator_metadata(
+        "trino",
+        "Trino",
+        "Distributed SQL query engine over its REST client protocol",
+        Icon::Trino,
+    )
 });
+
+pub(crate) fn trino_metadata() -> &'static DriverMetadata {
+    &METADATA
+}
+
+/// The metadata every coordinator driver declares: a read-oriented SQL engine
+/// whose writes and transactions depend on the connector behind each catalog.
+/// Only the identity differs between products.
+pub fn coordinator_metadata(
+    id: &str,
+    display_name: &str,
+    description: &str,
+    icon: Icon,
+) -> DriverMetadata {
+    DriverMetadata {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        description: description.to_string(),
+        category: DatabaseCategory::Relational,
+        transfer_family: TransferFamily::Incompatible,
+        deployment_class: Some(DeploymentClass::SelfHosted),
+        query_language: QueryLanguage::Sql,
+        capabilities: DriverCapabilities::from_bits_truncate(
+            DriverCapabilities::MULTIPLE_DATABASES.bits()
+                | DriverCapabilities::SCHEMAS.bits()
+                | DriverCapabilities::SSL.bits()
+                | DriverCapabilities::AUTHENTICATION.bits()
+                | DriverCapabilities::VIEWS.bits()
+                | DriverCapabilities::PAGINATION.bits()
+                | DriverCapabilities::SORTING.bits()
+                | DriverCapabilities::FILTERING.bits()
+                | DriverCapabilities::CHART_AUTHORING.bits()
+                | DriverCapabilities::EXPORT_CSV.bits()
+                | DriverCapabilities::EXPORT_JSON.bits()
+                | DriverCapabilities::QUERY_CANCELLATION.bits()
+                | DriverCapabilities::REQUEST_ROW_LIMIT.bits(),
+        ),
+        default_port: Some(8080),
+        uri_scheme: "http".to_string(),
+        icon,
+        syntax: Some(SyntaxInfo {
+            identifier_quote: '"',
+            string_quote: '\'',
+            placeholder_style: PlaceholderStyle::QuestionMark,
+            supports_schemas: true,
+            default_schema: None,
+            case_sensitive_identifiers: false,
+            misreads_unknown_quoted_identifiers: false,
+        }),
+        query: Some(QueryCapabilities {
+            pagination: vec![PaginationStyle::Offset],
+            where_operators: vec![
+                WhereOperator::Eq,
+                WhereOperator::Ne,
+                WhereOperator::Gt,
+                WhereOperator::Gte,
+                WhereOperator::Lt,
+                WhereOperator::Lte,
+                WhereOperator::Like,
+                WhereOperator::Null,
+                WhereOperator::In,
+                WhereOperator::NotIn,
+                WhereOperator::And,
+                WhereOperator::Or,
+                WhereOperator::Not,
+            ],
+            supports_order_by: true,
+            order_by_mode: OrderByMode::AnyColumns,
+            supports_group_by: true,
+            supports_having: true,
+            supports_distinct: true,
+            supports_limit: true,
+            supports_offset: true,
+            supports_joins: true,
+            supports_subqueries: true,
+            supports_union: true,
+            supports_intersect: true,
+            supports_except: true,
+            supports_case_expressions: true,
+            supports_window_functions: true,
+            supports_ctes: true,
+            // The structured plan views call `Connection::query_plan`, which this
+            // driver does not implement. `EXPLAIN` still runs as plain SQL.
+            supports_explain: false,
+            supports_explain_analyze: false,
+            max_query_parameters: 0,
+            max_order_by_columns: 0,
+            max_group_by_columns: 0,
+        }),
+        // Writes depend on the connector behind each catalog, so the driver
+        // declares no mutation, DDL or transaction contract.
+        mutation: None,
+        ddl: None,
+        transactions: None,
+        limits: None,
+        ssl_modes: None,
+        ssl_cert_fields: None,
+        classification_override: None,
+        default_chunk_size: None,
+        supports_lock_timeout: false,
+        editor_profile: None,
+    }
+}
 
 pub static TRINO_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![FormTab {
@@ -165,6 +188,98 @@ pub static TRINO_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef 
     }],
 });
 
+/// The connection settings of a coordinator profile, whatever the product's
+/// `DbConfig` variant looks like.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionSettings {
+    pub url: String,
+    pub user: String,
+    pub catalog: Option<String>,
+    pub schema: Option<String>,
+    pub request_timeout_seconds: Option<u64>,
+}
+
+impl ConnectionSettings {
+    /// Reads and validates the connection form. A password needs an `https://`
+    /// URL for every product.
+    pub fn from_form(product: &Product, values: &FormValues) -> Result<Self, DbError> {
+        let url = required_value(values, "url", "Coordinator URL")?;
+        let endpoint =
+            validate_endpoint(&url).map_err(|error| DbError::InvalidProfile(error.to_string()))?;
+        if endpoint.scheme() != "https"
+            && values
+                .get("password")
+                .is_some_and(|password| !password.is_empty())
+        {
+            return Err(DbError::InvalidProfile(format!(
+                "A password requires an https:// URL: {}",
+                product.insecure_transport_reason
+            )));
+        }
+        Ok(Self {
+            url,
+            user: required_value(values, "user", "User")?,
+            catalog: optional_value(values, "catalog"),
+            schema: optional_value(values, "schema"),
+            request_timeout_seconds: request_timeout(values)?,
+        })
+    }
+
+    /// The form values that describe these settings; the password is never
+    /// part of them.
+    pub fn to_form(&self) -> FormValues {
+        let mut values = HashMap::new();
+        values.insert("url".to_string(), self.url.clone());
+        values.insert("user".to_string(), self.user.clone());
+        values.insert(
+            "catalog".to_string(),
+            self.catalog.clone().unwrap_or_default(),
+        );
+        values.insert(
+            "schema".to_string(),
+            self.schema.clone().unwrap_or_default(),
+        );
+        values.insert(
+            "request_timeout_seconds".to_string(),
+            self.request_timeout_seconds
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS)
+                .to_string(),
+        );
+        values
+    }
+
+    pub fn connect(
+        &self,
+        product: &'static Product,
+        password: Option<&SecretString>,
+    ) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
+        let errors = CoordinatorErrors::new(product);
+        let timeout = self
+            .request_timeout_seconds
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS);
+        if timeout == 0 || timeout > MAX_REQUEST_TIMEOUT_SECONDS {
+            return Err(DbError::InvalidProfile(format!(
+                "Request timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds"
+            )));
+        }
+        let client = ProtocolClient::new(ProtocolSettings {
+            flavor: product.flavor,
+            endpoint: self.url.clone(),
+            user: self.user.clone(),
+            password: password.cloned(),
+            catalog: self.catalog.clone(),
+            schema: self.schema.clone(),
+            timeout: Duration::from_secs(timeout),
+        })
+        .map_err(|error| errors.into_connection_error(&error))?;
+        let connection = CoordinatorConnection::new(client, product);
+        connection
+            .validate_connection()
+            .map_err(|error| errors.into_connection_error(&error))?;
+        Ok(Box::new(connection))
+    }
+}
+
 pub struct TrinoDriver;
 
 impl TrinoDriver {
@@ -197,45 +312,34 @@ impl DbDriver for TrinoDriver {
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
-        let url = required_value(values, "url", "Coordinator URL")?;
-        let endpoint =
-            validate_endpoint(&url).map_err(|error| DbError::InvalidProfile(error.to_string()))?;
-        if endpoint.scheme() != "https" && values.get("password").is_some_and(|p| !p.is_empty()) {
-            return Err(DbError::InvalidProfile(PASSWORD_REQUIRES_HTTPS.to_string()));
-        }
-        let user = required_value(values, "user", "User")?;
-        let request_timeout_seconds = request_timeout(values)?;
+        let settings = ConnectionSettings::from_form(&TRINO, values)?;
         Ok(DbConfig::Trino {
-            url,
-            user,
-            catalog: optional_value(values, "catalog"),
-            schema: optional_value(values, "schema"),
-            request_timeout_seconds,
+            url: settings.url,
+            user: settings.user,
+            catalog: settings.catalog,
+            schema: settings.schema,
+            request_timeout_seconds: settings.request_timeout_seconds,
         })
     }
 
     fn extract_values(&self, config: &DbConfig) -> FormValues {
-        let mut values = HashMap::new();
-        if let DbConfig::Trino {
-            url,
-            user,
-            catalog,
-            schema,
-            request_timeout_seconds,
-        } = config
-        {
-            values.insert("url".to_string(), url.clone());
-            values.insert("user".to_string(), user.clone());
-            values.insert("catalog".to_string(), catalog.clone().unwrap_or_default());
-            values.insert("schema".to_string(), schema.clone().unwrap_or_default());
-            values.insert(
-                "request_timeout_seconds".to_string(),
-                request_timeout_seconds
-                    .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS)
-                    .to_string(),
-            );
+        match config {
+            DbConfig::Trino {
+                url,
+                user,
+                catalog,
+                schema,
+                request_timeout_seconds,
+            } => ConnectionSettings {
+                url: url.clone(),
+                user: user.clone(),
+                catalog: catalog.clone(),
+                schema: schema.clone(),
+                request_timeout_seconds: *request_timeout_seconds,
+            }
+            .to_form(),
+            _ => HashMap::new(),
         }
-        values
     }
 
     fn connect_with_secrets(
@@ -256,27 +360,14 @@ impl DbDriver for TrinoDriver {
                 "Expected Trino configuration".to_string(),
             ));
         };
-        let timeout = request_timeout_seconds.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS);
-        if timeout == 0 || timeout > MAX_REQUEST_TIMEOUT_SECONDS {
-            return Err(DbError::InvalidProfile(format!(
-                "Request timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds"
-            )));
-        }
-        let client = ProtocolClient::new(ProtocolSettings {
-            flavor: ProtocolFlavor::TRINO,
-            endpoint: url.clone(),
+        ConnectionSettings {
+            url: url.clone(),
             user: user.clone(),
-            password: password.cloned(),
             catalog: catalog.clone(),
             schema: schema.clone(),
-            timeout: Duration::from_secs(timeout),
-        })
-        .map_err(|error| TrinoErrorFormatter::into_connection_error(&error))?;
-        let connection = TrinoConnection::new(client);
-        connection
-            .validate_connection()
-            .map_err(|error| TrinoErrorFormatter::into_connection_error(&error))?;
-        Ok(Box::new(connection))
+            request_timeout_seconds: *request_timeout_seconds,
+        }
+        .connect(&TRINO, password)
     }
 
     fn test_connection(&self, profile: &dbflux_core::ConnectionProfile) -> Result<(), DbError> {

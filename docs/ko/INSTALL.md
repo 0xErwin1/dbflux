@@ -199,7 +199,7 @@ git clone https://github.com/0xErwin1/dbflux.git
 cd dbflux
 
 # 권장: 전체 기본 기능 세트로 빌드
-cargo build --release --features sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,lua,aws,mcp
+cargo build --release --features sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,lua,aws,mcp
 
 # 최소 빌드 (관계형 드라이버만 포함, AI/MCP 및 Lua 없음)
 cargo build --release --no-default-features --features sqlite,postgres,mysql

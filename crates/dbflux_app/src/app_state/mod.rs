@@ -5807,6 +5807,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "presto")]
+    fn presto_registration_present_when_feature_enabled() {
+        let drivers = AppState::build_builtin_drivers();
+        assert!(
+            drivers.contains_key("presto"),
+            "driver map must contain the 'presto' key when the presto feature is enabled"
+        );
+
+        let driver = drivers
+            .get("presto")
+            .expect("presto driver must be registered");
+        assert_eq!(driver.driver_key(), "builtin:presto");
+    }
+
+    #[test]
     fn appstate_new_with_storage_runtime_returns_result_and_propagates_viz_failure() {
         // Uses a directory as the DB path. open_dbflux_db will succeed (migrations
         // ran during StorageRuntime construction on the real path), but viz_connection()

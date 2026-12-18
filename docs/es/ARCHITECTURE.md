@@ -516,6 +516,9 @@ crates/
     src/protocol/           # Statement POST, nextUri polling, retries, session headers, cancel
     src/types.rs            # Trino type parsing and value decoding
     src/dialect.rs          # SQL generation dialect
+  dbflux_driver_presto/     # Presto coordinator driver, built on the Trino driver's client
+    src/driver/mod.rs        # Metadata, connection form, and the Presto product definition
+    src/error_formatter.rs  # Presto error messages
   dbflux_driver_turso/      # TursoDB / libSQL remote driver over Hrana HTTP
     src/driver.rs           # Metadata, connection form, URL validation, connect
     src/connection.rs       # Tokio bridge, batch execution, schema discovery, CRUD, error mapping
@@ -1633,6 +1636,21 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
   - No declara contrato de mutation, DDL ni transactions, porque las
     escrituras dependen del conector de cada catalog; una petición que exige
     ejecución de solo lectura solo envía sentencias clasificadas como lecturas
+- **Presto**: `crates/dbflux_driver_presto/` — driver
+  `DatabaseCategory::Relational` y `QueryLanguage::Sql` para un coordinator
+  Presto, construido sobre el cliente de protocolo, la conexión, la
+  introspección, el mapeo de tipos y el dialecto de `dbflux_driver_trino`
+  mediante su descriptor `Product`:
+  - Habla el mismo protocolo REST de cliente con cabeceras `X-Presto-`, no envía
+    la cabecera de client-capabilities y habilita `OFFSET` en las sentencias que
+    lo usan mediante la propiedad de sesión `offset_clause_enabled`, porque
+    Presto 0.300 rechaza la cláusula en caso contrario
+  - Trata como objeto inexistente un catalog, schema, table o columna ausente,
+    que Presto informa como error de sintaxis; los valores array, map y row
+    llegan como texto JSON y se muestran como JSON
+  - Declara el mismo contrato orientado a lectura que Trino: sin contrato de
+    mutation, DDL ni transactions, y una petición que exige ejecución de solo
+    lectura se rechaza
 - **TursoDB**: `crates/dbflux_driver_turso/` — driver
   `DatabaseCategory::Relational` y `QueryLanguage::Sql` para Turso Cloud y
   `sqld` autoalojado:
@@ -2003,6 +2021,10 @@ IA con una capa completa de gobernanza:
   `nextUri`, cancelación, descubrimiento de catalog/schema desde
   `information_schema`, y soporte de SQL orientado a lectura para un
   coordinator Trino (crates/dbflux_driver_trino/src/driver.rs).
+- Presto: driver del protocolo REST de cliente que reutiliza el cliente del
+  driver Trino con las cabeceras, el manejo de `OFFSET` y la clasificación de
+  errores de Presto, para un coordinator Presto
+  (crates/dbflux_driver_presto/src/driver/mod.rs).
 - TursoDB: driver `turso_serverless` sobre Hrana HTTP con puente Tokio por
   perfil, descubrimiento de schema basado en PRAGMA, CRUD tipado y sesiones de
   ejecución por stream para transactions interactivas
@@ -2054,7 +2076,7 @@ IA con una capa completa de gobernanza:
   dependencias compartidas.
 - Features de la app: `crates/dbflux/Cargo.toml` activa `sqlite`, `postgres`,
   `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`,
-  `redshift`, `clickhouse`, `trino`, `s3`, `aws_secrets`, `lua`, `aws`, y `mcp` (habilitadas por defecto
+  `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, y `mcp` (habilitadas por defecto
   en esta branch).
 - Datos de runtime: toda la configuración de runtime se almacena en
   `~/.local/share/dbflux/dbflux.db` (un único archivo SQLite).

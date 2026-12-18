@@ -710,7 +710,7 @@ Rules:
 
 #### Column check in `select_data`
 
-On engines that read an unknown quoted identifier as a string, `select_data` checks the columns it names in `columns`, `where` and `order_by` before the query runs, on a relational table and on every call with `joins`. A column the table's metadata does not list is refused, and the query is not run. SQLite and Turso are such engines: SQLite reads an unknown double-quoted identifier as a string, so a misspelled column in `where` returns no rows instead of an error. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino and Redshift fail on an unknown column, so their calls run unchecked and a failure gets the not-found hint above.
+On engines that read an unknown quoted identifier as a string, `select_data` checks the columns it names in `columns`, `where` and `order_by` before the query runs, on a relational table and on every call with `joins`. A column the table's metadata does not list is refused, and the query is not run. SQLite and Turso are such engines: SQLite reads an unknown double-quoted identifier as a string, so a misspelled column in `where` returns no rows instead of an error. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Presto and Redshift fail on an unknown column, so their calls run unchecked and a failure gets the not-found hint above.
 
 ```text
 Column 'emial' is not listed among the columns of table 'users'.

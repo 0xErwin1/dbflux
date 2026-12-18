@@ -15,11 +15,13 @@ pub mod dialect;
 pub mod driver;
 pub mod error_formatter;
 mod introspection;
+pub mod product;
 pub mod protocol;
 pub mod types;
 
-pub use connection::TrinoConnection;
+pub use connection::{CoordinatorConnection, TrinoConnection};
 pub use dialect::TrinoDialect;
-pub use driver::{METADATA, TRINO_FORM, TrinoDriver};
-pub use error_formatter::TrinoErrorFormatter;
+pub use driver::{ConnectionSettings, METADATA, TRINO_FORM, TrinoDriver, coordinator_metadata};
+pub use error_formatter::{CoordinatorErrors, TrinoErrorFormatter};
+pub use product::{Product, TRINO};
 pub use types::{TrinoType, parse_trino_type, trino_type_to_column_kind};

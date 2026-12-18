@@ -215,7 +215,7 @@ pub(crate) fn json_to_value(value: &JsonValue, data_type: &TrinoType) -> Value {
         "time" => parse_time(value),
         "timestamp" => parse_timestamp(value),
         "timestamp with time zone" => parse_timestamp_with_zone(value),
-        "array" | "map" | "row" => Value::Json(value.to_string()),
+        "array" | "map" | "row" => structured_json(value),
         _ => match value {
             JsonValue::String(text) => Value::Text(text.clone()),
             JsonValue::Bool(boolean) => Value::Bool(*boolean),
@@ -227,6 +227,16 @@ pub(crate) fn json_to_value(value: &JsonValue, data_type: &TrinoType) -> Value {
             JsonValue::Array(_) | JsonValue::Object(_) => Value::Json(value.to_string()),
             JsonValue::Null => Value::Null,
         },
+    }
+}
+
+/// Trino sends an `array`, `map` or `row` as nested JSON. Presto sends the
+/// same value as a string that already holds its JSON text, which must not be
+/// quoted a second time.
+fn structured_json(value: &JsonValue) -> Value {
+    match value {
+        JsonValue::String(text) => Value::Json(text.clone()),
+        other => Value::Json(other.to_string()),
     }
 }
 
@@ -540,6 +550,46 @@ mod tests {
             value(json!("hello"), "varchar(10)"),
             Value::Text("hello".to_string())
         );
+    }
+
+    #[test]
+    fn structured_values_sent_as_json_text_are_not_quoted_again() {
+        assert_eq!(
+            value(json!("[ 1, 2 ]"), "array(integer)"),
+            Value::Json("[ 1, 2 ]".to_string())
+        );
+        assert_eq!(
+            value(json!("{\n  \"a\" : 1\n}"), "map(varchar(1),integer)"),
+            Value::Json("{\n  \"a\" : 1\n}".to_string())
+        );
+        assert_eq!(
+            value(json!("[ 1, \"x\" ]"), "row(a integer,b varchar)"),
+            Value::Json("[ 1, \"x\" ]".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_the_compact_type_names_presto_prints() {
+        let row = parse_trino_type("row(a integer,b varchar)");
+        assert_eq!(row.name, "row");
+        assert_eq!(
+            row.arguments,
+            vec![
+                TypeArgument::Field {
+                    name: "a".to_string(),
+                    data_type: parse_trino_type("integer")
+                },
+                TypeArgument::Field {
+                    name: "b".to_string(),
+                    data_type: parse_trino_type("varchar")
+                },
+            ]
+        );
+        assert_eq!(kind("map(varchar(1),integer)"), ColumnKind::Unknown);
+        assert_eq!(kind("timestamp with time zone"), ColumnKind::Timestamp);
+        assert_eq!(kind("timestamp"), ColumnKind::Timestamp);
+        assert_eq!(kind("unknown"), ColumnKind::Unknown);
+        assert_eq!(value(json!(null), "unknown"), Value::Null);
     }
 
     #[test]

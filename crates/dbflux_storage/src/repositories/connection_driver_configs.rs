@@ -410,6 +410,23 @@ impl ConnectionDriverConfigDto {
                         Some(serde_json::to_string(&extras).unwrap_or_default());
                 }
             }
+            DbConfig::Presto {
+                url,
+                user,
+                catalog,
+                schema,
+                request_timeout_seconds,
+            } => {
+                dto.uri = Some(url.clone());
+                dto.user = Some(user.clone());
+                dto.database_name = catalog.clone();
+                dto.connect_timeout_secs = persist_timeout_seconds(*request_timeout_seconds);
+                if let Some(schema) = schema {
+                    let extras = std::collections::HashMap::from([("schema", schema)]);
+                    dto.external_values_json =
+                        Some(serde_json::to_string(&extras).unwrap_or_default());
+                }
+            }
             DbConfig::Turso { url } => {
                 dto.uri = Some(url.clone());
             }
@@ -684,6 +701,25 @@ impl ConnectionDriverConfigDto {
                         .and_then(|timeout| u64::try_from(timeout).ok()),
                 })
             }
+            DbKind::Presto => {
+                let mut extras: std::collections::HashMap<String, String> = self
+                    .external_values_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str(json).ok())
+                    .unwrap_or_default();
+                Some(DbConfig::Presto {
+                    url: self
+                        .uri
+                        .clone()
+                        .unwrap_or_else(|| "http://localhost:8080".to_string()),
+                    user: self.user.clone().unwrap_or_else(|| "dbflux".to_string()),
+                    catalog: self.database_name.clone(),
+                    schema: extras.remove("schema"),
+                    request_timeout_seconds: self
+                        .connect_timeout_secs
+                        .and_then(|timeout| u64::try_from(timeout).ok()),
+                })
+            }
             DbKind::Turso => Some(DbConfig::Turso {
                 url: self.uri.clone().unwrap_or_default(),
             }),
@@ -724,6 +760,7 @@ fn db_kind_to_str(kind: DbKind) -> String {
         DbKind::S3 => "S3",
         DbKind::ClickHouse => "ClickHouse",
         DbKind::Trino => "Trino",
+        DbKind::Presto => "Presto",
         DbKind::Turso => "Turso",
         DbKind::DuckDB => "DuckDB",
         DbKind::AwsSecrets => "AwsSecrets",
@@ -747,6 +784,7 @@ fn str_to_db_kind(s: &str) -> Option<DbKind> {
         "S3" => Some(DbKind::S3),
         "ClickHouse" => Some(DbKind::ClickHouse),
         "Trino" => Some(DbKind::Trino),
+        "Presto" => Some(DbKind::Presto),
         "Turso" => Some(DbKind::Turso),
         "DuckDB" => Some(DbKind::DuckDB),
         "AwsSecrets" => Some(DbKind::AwsSecrets),
@@ -1460,6 +1498,54 @@ mod tests {
             config,
             "every Trino field must survive the DTO round trip"
         );
+    }
+
+    #[test]
+    fn presto_driver_config_roundtrips_through_repository() {
+        let (_temp_dir, repo) = temp_repo();
+        let profile_id = uuid::Uuid::new_v4().to_string();
+
+        repo.conn()
+            .execute(
+                r#"
+                INSERT INTO cfg_connection_profiles (
+                    id, name, driver_id, kind, created_at, updated_at
+                ) VALUES (?1, 'Presto', 'presto', 'Presto', datetime('now'), datetime('now'))
+                "#,
+                params![profile_id],
+            )
+            .expect("insert profile");
+
+        let config = DbConfig::Presto {
+            url: "https://presto.example.com:8443".to_string(),
+            user: "analytics".to_string(),
+            catalog: Some("hive".to_string()),
+            schema: Some("web".to_string()),
+            request_timeout_seconds: Some(45),
+        };
+
+        let dto = ConnectionDriverConfigDto::from_db_config(profile_id.clone(), &config);
+        repo.insert(&dto).expect("insert config");
+
+        let restored = repo
+            .get_for_profile(&profile_id)
+            .expect("load config")
+            .expect("stored config");
+
+        assert_eq!(
+            restored.to_db_config().expect("db config"),
+            config,
+            "every Presto field must survive the DTO round trip"
+        );
+    }
+
+    #[test]
+    fn presto_config_without_catalog_and_schema_roundtrips_as_none() {
+        let config = DbConfig::default_presto();
+
+        let dto = ConnectionDriverConfigDto::from_db_config("profile".to_string(), &config);
+
+        assert_eq!(dto.to_db_config().expect("db config"), config);
     }
 
     #[test]

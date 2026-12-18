@@ -31,11 +31,12 @@ pub enum DbKind {
     DuckDB,
     AwsSecrets,
     Trino,
+    Presto,
 }
 
 impl DbKind {
     /// Every kind, in declaration order.
-    pub const ALL: [DbKind; 17] = [
+    pub const ALL: [DbKind; 18] = [
         DbKind::Postgres,
         DbKind::SQLite,
         DbKind::MySQL,
@@ -53,6 +54,7 @@ impl DbKind {
         DbKind::Turso,
         DbKind::DuckDB,
         DbKind::AwsSecrets,
+        DbKind::Presto,
     ];
 
     pub fn display_name(&self) -> &'static str {
@@ -74,6 +76,7 @@ impl DbKind {
             DbKind::DuckDB => "DuckDB",
             DbKind::AwsSecrets => "AWS Secrets",
             DbKind::Trino => "Trino",
+            DbKind::Presto => "Presto",
         }
     }
 }
@@ -699,6 +702,22 @@ pub enum DbConfig {
         #[serde(default)]
         values: FormValues,
     },
+    /// Presto coordinator reached over its REST client protocol.
+    ///
+    /// Appended after `External` so the serialized variant indices of every
+    /// earlier variant stay as they were.
+    Presto {
+        url: String,
+        user: String,
+        /// Initial catalog, sent as `X-Presto-Catalog`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        /// Initial schema, sent as `X-Presto-Schema`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_timeout_seconds: Option<u64>,
+    },
 }
 
 impl DbConfig {
@@ -721,6 +740,7 @@ impl DbConfig {
             DbConfig::S3 { .. } => DbKind::S3,
             DbConfig::ClickHouse { .. } => DbKind::ClickHouse,
             DbConfig::Trino { .. } => DbKind::Trino,
+            DbConfig::Presto { .. } => DbKind::Presto,
             DbConfig::Turso { .. } => DbKind::Turso,
             DbConfig::DuckDB { .. } => DbKind::DuckDB,
             DbConfig::AwsSecrets { .. } => DbKind::AwsSecrets,
@@ -758,6 +778,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::AwsSecrets { .. }
@@ -949,6 +970,16 @@ impl DbConfig {
         }
     }
 
+    pub fn default_presto() -> Self {
+        DbConfig::Presto {
+            url: "http://localhost:8080".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        }
+    }
+
     pub fn default_trino() -> Self {
         DbConfig::Trino {
             url: "http://localhost:8080".to_string(),
@@ -975,6 +1006,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -1016,6 +1048,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -1070,6 +1103,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {}
@@ -1117,6 +1151,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => false,
@@ -1140,6 +1175,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -1197,6 +1233,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {}
@@ -1208,7 +1245,10 @@ impl DbConfig {
     /// Returns the extracted password when one was present and updates the
     /// stored URI in-place to a sanitized form without the password.
     pub fn strip_uri_password(&mut self) -> Option<String> {
-        if let DbConfig::ClickHouse { url, user, .. } | DbConfig::Trino { url, user, .. } = self {
+        if let DbConfig::ClickHouse { url, user, .. }
+        | DbConfig::Trino { url, user, .. }
+        | DbConfig::Presto { url, user, .. } = self
+        {
             let (sanitized_uri, extracted_password) = strip_password_from_uri(url);
             if extracted_password.is_some() {
                 if let Some(username) = uri_username(url) {
@@ -1234,6 +1274,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {
@@ -1271,7 +1312,7 @@ impl DbConfig {
             DbConfig::DynamoDB { .. } | DbConfig::CloudWatchLogs { .. } => None,
             DbConfig::InfluxDB { default_bucket, .. } => default_bucket.clone(),
             DbConfig::ClickHouse { database, .. } => Some(database.clone()),
-            DbConfig::Trino { catalog, .. } => catalog.clone(),
+            DbConfig::Trino { catalog, .. } | DbConfig::Presto { catalog, .. } => catalog.clone(),
             DbConfig::S3 { .. } | DbConfig::Turso { .. } => None,
             DbConfig::External { .. } => None,
         }
@@ -1482,17 +1523,32 @@ impl DbConfig {
                 database: database.to_string(),
                 request_timeout_seconds,
             }),
+            // A schema belongs to its catalog, so it is kept only when the
+            // catalog stays the same.
             DbConfig::Trino {
                 url,
                 user,
+                catalog,
                 schema,
                 request_timeout_seconds,
-                ..
             } => Ok(DbConfig::Trino {
                 url,
                 user,
+                schema: schema.filter(|_| catalog.as_deref() == Some(database)),
                 catalog: Some(database.to_string()),
+                request_timeout_seconds,
+            }),
+            DbConfig::Presto {
+                url,
+                user,
+                catalog,
                 schema,
+                request_timeout_seconds,
+            } => Ok(DbConfig::Presto {
+                url,
+                user,
+                schema: schema.filter(|_| catalog.as_deref() == Some(database)),
+                catalog: Some(database.to_string()),
                 request_timeout_seconds,
             }),
             _ => Err("Changing database is not supported for this database type".to_string()),
@@ -1968,6 +2024,7 @@ impl ConnectionProfile {
             DbKind::S3 => "s3",
             DbKind::ClickHouse => "clickhouse",
             DbKind::Trino => "trino",
+            DbKind::Presto => "presto",
             DbKind::Turso => "turso",
             DbKind::DuckDB => "duckdb",
             DbKind::AwsSecrets => "aws_secrets",
@@ -2203,12 +2260,90 @@ mod tests {
     }
 
     #[test]
+    fn default_presto_uses_coordinator_defaults_without_ssh() {
+        let config = DbConfig::default_presto();
+
+        let DbConfig::Presto {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
+        } = &config
+        else {
+            panic!("expected DbConfig::Presto");
+        };
+
+        assert_eq!(url, "http://localhost:8080");
+        assert_eq!(user, "dbflux");
+        assert_eq!(*catalog, None);
+        assert_eq!(*schema, None);
+        assert_eq!(*request_timeout_seconds, None);
+        assert_eq!(config.kind(), DbKind::Presto);
+        assert_eq!(DbKind::Presto.display_name(), "Presto");
+        assert!(!config.has_ssh_tunnel());
+        assert_eq!(config.host_port(), None);
+        assert_eq!(config.database(), None);
+        assert_eq!(
+            ConnectionProfile::builtin_driver_id_for_kind(DbKind::Presto),
+            "presto"
+        );
+    }
+
+    #[test]
+    fn presto_with_database_sets_the_catalog() {
+        let config = DbConfig::default_presto()
+            .with_database("hive")
+            .expect("Presto supports switching catalog");
+
+        assert_eq!(config.database().as_deref(), Some("hive"));
+    }
+
+    #[test]
     fn trino_with_database_sets_the_catalog() {
         let config = DbConfig::default_trino()
             .with_database("hive")
             .expect("Trino supports switching catalog");
 
         assert_eq!(config.database().as_deref(), Some("hive"));
+    }
+
+    #[test]
+    fn coordinator_with_database_keeps_the_schema_only_within_its_catalog() {
+        let configs = [
+            DbConfig::Trino {
+                url: "http://localhost:8080".to_string(),
+                user: "dbflux".to_string(),
+                catalog: Some("tpch".to_string()),
+                schema: Some("tiny".to_string()),
+                request_timeout_seconds: None,
+            },
+            DbConfig::Presto {
+                url: "http://localhost:8080".to_string(),
+                user: "dbflux".to_string(),
+                catalog: Some("tpch".to_string()),
+                schema: Some("tiny".to_string()),
+                request_timeout_seconds: None,
+            },
+        ];
+
+        for config in configs {
+            let same_catalog = config
+                .clone()
+                .with_database("tpch")
+                .expect("coordinators support switching catalog");
+            let other_catalog = config
+                .with_database("memory")
+                .expect("coordinators support switching catalog");
+
+            let schema_of = |config: &DbConfig| match config {
+                DbConfig::Trino { schema, .. } | DbConfig::Presto { schema, .. } => schema.clone(),
+                _ => panic!("expected a coordinator config"),
+            };
+            assert_eq!(schema_of(&same_catalog).as_deref(), Some("tiny"));
+            assert_eq!(schema_of(&other_catalog), None);
+            assert_eq!(other_catalog.database().as_deref(), Some("memory"));
+        }
     }
 
     #[test]
@@ -2284,6 +2419,7 @@ mod tests {
             DbConfig::default_s3(),
             DbConfig::default_clickhouse(),
             DbConfig::default_trino(),
+            DbConfig::default_presto(),
             DbConfig::default_turso(),
             DbConfig::External {
                 kind: DbKind::Postgres,
@@ -2456,7 +2592,8 @@ mod tests {
                 | DbKind::Trino
                 | DbKind::Turso
                 | DbKind::DuckDB
-                | DbKind::AwsSecrets => {}
+                | DbKind::AwsSecrets
+                | DbKind::Presto => {}
             }
             let id = ConnectionProfile::builtin_driver_id_for_kind(kind);
             assert_eq!(
@@ -2803,6 +2940,26 @@ mod tests {
             config,
             DbConfig::ClickHouse { ref url, ref user, .. }
                 if url == "https://clickhouse.example.com:8443" && user == "alice"
+        ));
+    }
+
+    #[test]
+    fn strip_uri_password_moves_presto_credentials_out_of_url() {
+        let mut config = DbConfig::Presto {
+            url: "https://alice:p%40ss@presto.example.com:8443".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        };
+
+        let extracted = config.strip_uri_password();
+
+        assert_eq!(extracted.as_deref(), Some("p@ss"));
+        assert!(matches!(
+            config,
+            DbConfig::Presto { ref url, ref user, .. }
+                if url == "https://presto.example.com:8443" && user == "alice"
         ));
     }
 

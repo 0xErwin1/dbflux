@@ -154,6 +154,7 @@ pub enum Icon {
     // `DriverMetadata` as a postcard enum, so a new variant goes last to keep
     // the indices of every variant a peer built earlier already sends.
     Trino,
+    Presto,
 }
 
 /// High-level category of database.
@@ -3602,6 +3603,7 @@ mod tests {
         assert!(matches!(Icon::Turso, Icon::Turso));
         assert!(matches!(Icon::Database, Icon::Database));
         assert!(matches!(Icon::Trino, Icon::Trino));
+        assert!(matches!(Icon::Presto, Icon::Presto));
     }
 
     /// `Icon` crosses the driver RPC as a postcard enum, whose wire index is
@@ -3616,6 +3618,7 @@ mod tests {
         assert_eq!(Icon::Logs as usize, 13);
         assert_eq!(Icon::Database as usize, 14);
         assert_eq!(Icon::Trino as usize, 15);
+        assert_eq!(Icon::Presto as usize, 16);
     }
 
     // --- DatabaseCategory Tests ---
