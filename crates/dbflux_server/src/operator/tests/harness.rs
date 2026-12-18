@@ -573,20 +573,7 @@ impl Harness {
 
         let mut profile = ConnectionProfile::new(
             setup.name.unwrap_or("prod-orders"),
-            DbConfig::Postgres {
-                use_uri: false,
-                uri: None,
-                host: "db.internal".to_string(),
-                port: 5432,
-                user: "app".to_string(),
-                database: "orders".to_string(),
-                ssl_mode: None,
-                ssl_root_cert_path: None,
-                ssl_client_cert_path: None,
-                ssl_client_key_path: None,
-                ssh_tunnel: None,
-                ssh_tunnel_profile_id: None,
-            },
+            DbConfig::default_postgres(),
         );
         profile.read_only_flag = setup.read_only;
         profile.environment_rule_override = setup.environment_rule;
