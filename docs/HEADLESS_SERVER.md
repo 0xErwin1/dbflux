@@ -276,8 +276,10 @@ prompt and its notices need without sending a passphrase:
   from it, which is how an operator learns the daemon restarted and the store is locked
   again.
 - `unavailable_profiles` counts the profiles that need the store to connect (a value
-  that resolves through it, or an inline tunnel that authenticates with a password)
-  while it is not unlocked; it is `0` once it is.
+  that resolves through it, an inline tunnel that authenticates with a password, or a
+  proxy, whose password is kept in the store) while it is not unlocked; it is `0` once it
+  is. A locked store cannot say whether a proxy has a password, so every profile that
+  names a proxy is counted.
 - `agent_calls_refused` counts, since the daemon started, the resolutions the agent
   socket asked of the store and was refused because it was locked or missing. It is a
   count and names no agent and no call. A call that needs several entries counts each
@@ -374,16 +376,25 @@ frame, answers the ones with an `id` by id, and hands the rest to its event stre
   `single_statement` for the tools that run one statement in the database's own implicit
   transaction (inserts, updates, upserts, deletes, truncate, drops and the DDL tools) and
   `unknown` for any other.
-- **`plan.arguments`** are the tool's arguments with every credential-looking value (the
-  audit log's redaction: passwords, tokens, keys, credentials in URLs, long hex and base64
-  strings) replaced by `[REDACTED]`, and `redactions` counts them. **`plan.text`** is the
-  statement the tool would run, planned by the connection's driver from those redacted
-  arguments, so such a value in a `set` reads `[REDACTED]` in it too; it is `null` when the
-  daemon cannot plan it for this tool or driver.
+- **`plan.arguments`** are the tool's arguments with every sensitive value replaced by
+  `[REDACTED]`, and `redactions` counts them. One rule decides, the audit log's
+  (`dbflux_audit::redaction`): a key is sensitive when its name contains `password`,
+  `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key`, `credential`,
+  `authorization` and the like, whatever its case or separators (`db_password`, `apiToken`,
+  `X-Api-Key`), at any depth, in a `set`, a `where` or anywhere else. In text (a raw SQL
+  `query`, a command line, a connection string) the quoted literal after `PASSWORD`,
+  `IDENTIFIED BY`, `SECRET` or `TOKEN`, a `key = 'value'` or `key=value` with such a name,
+  a `--password value` flag, URL credentials, and long hex and base64 strings are replaced
+  too, strings inside arrays included. **`plan.text`** is the statement the tool would run,
+  planned by the connection's driver from those redacted arguments and redacted again by the
+  same rule (those replacements count in `redactions` too); it is `null` when the daemon
+  cannot plan it for this tool or driver.
+- **A decided execution** (approved, rejected or consumed) has nothing left to decide: it
+  answers `pending_not_found` and no read reaches a database.
 - **`estimate` and `sample`** are computed on the daemon, read-only: a `count` of the rows
   the call's predicate selects, and up to 5 of those rows (at most 24 columns, text cells
-  cut at 200 characters, bytes shown by size; columns whose names look like credentials read
-  `[REDACTED]` and are listed in `redacted_columns`). Both are reads under
+  cut at 200 characters and redacted as text, bytes shown by size; columns whose names are
+  sensitive by the same rule read `[REDACTED]` and are listed in `redacted_columns`). Both are reads under
   `ReadOnlyEnforcement::Required`, so the database itself refuses a write while they run, and
   a driver that cannot enforce that is never asked. **The pending statement itself is never
   executed**: only planning and these two reads reach the connection. They are bounded to

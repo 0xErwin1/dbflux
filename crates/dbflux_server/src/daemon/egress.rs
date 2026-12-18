@@ -132,7 +132,7 @@ impl fmt::Display for ProxyRefusal {
 impl std::error::Error for ProxyRefusal {}
 
 /// Whether the profile names a proxy to reach its database through.
-fn names_a_proxy(profile: &ConnectionProfile) -> bool {
+pub(crate) fn names_a_proxy(profile: &ConnectionProfile) -> bool {
     profile.proxy_profile_id.is_some()
         || matches!(
             profile.access_kind,

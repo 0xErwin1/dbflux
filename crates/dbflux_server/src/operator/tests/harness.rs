@@ -594,6 +594,8 @@ pub(super) struct ProfileSetup {
     /// How often the daemon looks for events to push; the server's default
     /// when `None`.
     pub(super) event_poll: Option<Duration>,
+    /// Whether the server has a profile database a copy can be saved into.
+    pub(super) with_profile_store: bool,
 }
 
 /// The passphrase of the store [`Harness::initialize_store`] creates.
@@ -707,7 +709,12 @@ impl Harness {
                 dbflux_core::NoopSecretStore,
             ))),
             mcp_enabled_by_default: true,
-            profile_store_path: None,
+            profile_store_path: setup.with_profile_store.then(|| {
+                let path = scratch.path().join("dbflux.db");
+                dbflux_storage::StorageRuntime::for_path(path.clone())
+                    .expect("open the profile database");
+                path
+            }),
             closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hooks_enabled: false,
         };

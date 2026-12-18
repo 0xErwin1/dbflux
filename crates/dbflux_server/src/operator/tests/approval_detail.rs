@@ -491,3 +491,33 @@ async fn a_read_whose_audit_row_cannot_be_written_returns_no_detail() {
     assert!(answer.get("detail").is_none(), "{answer}");
     assert!(!answer.to_string().contains("cancelled"), "{answer}");
 }
+
+#[tokio::test]
+async fn a_decided_execution_has_no_detail_and_no_read_reaches_the_database() {
+    for decision in [
+        json!({"op": "approve_execution"}),
+        json!({"op": "reject_execution", "reason": "no"}),
+    ] {
+        let harness = Harness::start(database_with_orders(3)).await;
+        let plan = delete_plan(&harness.profile_id, orders_payload());
+        let pending_id = queue(&harness, &plan).await;
+        let mut peer = harness.full_peer().await;
+
+        let mut op = decision.clone();
+        op["pending_id"] = json!(pending_id);
+        let decided = peer.call(op).await;
+        assert_ne!(decided["type"], "error", "{decided}");
+
+        let answer = peer
+            .call(json!({"op": "get_pending_approval", "pending_id": pending_id}))
+            .await;
+        assert_eq!(answer["type"], "error", "{answer}");
+        assert_eq!(answer["code"], "pending_not_found", "{answer}");
+        assert!(
+            harness.database.calls().is_empty(),
+            "a decided execution is not previewed: {:?}",
+            harness.database.calls()
+        );
+        assert!(!answer.to_string().contains(PLANTED_SECRET), "{answer}");
+    }
+}

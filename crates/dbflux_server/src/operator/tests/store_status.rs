@@ -208,3 +208,31 @@ async fn a_missing_store_refuses_the_unlock_as_it_always_did() {
     assert_eq!(answer["type"], "error", "{answer}");
     assert_eq!(answer["code"], "store_not_initialized", "{answer}");
 }
+
+#[tokio::test]
+async fn a_proxied_profile_is_counted_while_the_store_is_locked_and_not_once_it_is_open() {
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            via_proxy: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    harness.initialize_store();
+    let mut peer = harness.full_peer().await;
+
+    let locked = peer.call(json!({"op": "store_status"})).await;
+    assert_eq!(locked["state"], "locked", "{locked}");
+    assert_eq!(
+        locked["unavailable_profiles"], 1,
+        "a saved proxy's credentials live in the store: {locked}"
+    );
+
+    let unlocked = peer
+        .call(unlock_op(&String::from_utf8_lossy(STORE_PASSPHRASE)))
+        .await;
+    assert_eq!(unlocked["type"], "store_unlocked", "{unlocked}");
+    let after = peer.call(json!({"op": "store_status"})).await;
+    assert_eq!(after["unavailable_profiles"], 0, "{after}");
+}

@@ -10,6 +10,8 @@ mod audit;
 mod confirmation;
 mod copy;
 #[cfg(feature = "postgres")]
+mod copy_secrets;
+#[cfg(feature = "postgres")]
 mod events;
 #[cfg(feature = "postgres")]
 mod harness;
@@ -26,6 +28,8 @@ mod schema;
 mod store_status;
 #[cfg(feature = "postgres")]
 mod t9b3_probes;
+#[cfg(feature = "postgres")]
+mod t9c_probes;
 mod tasks;
 #[cfg(feature = "postgres")]
 mod tunnel;

@@ -23,8 +23,11 @@ pub(super) fn state_of(status: StoreStatus) -> StoreState {
 }
 
 /// Whether `profile` reads something from the encrypted store when it
-/// connects: a value ref that resolves through it, or an inline tunnel that
-/// authenticates with the password kept under `ssh_secret`.
+/// connects: a value ref that resolves through it, an inline tunnel that
+/// authenticates with the password kept under `ssh_secret`, or a saved proxy,
+/// whose password is kept under `proxy_secret`. The store's entry names are
+/// encrypted with its values, so a locked store cannot say whether a proxy
+/// has a password: a profile that names one is counted.
 fn needs_the_store(profile: &ConnectionProfile) -> bool {
     let through_a_ref = profile.value_refs.values().any(|value_ref| {
         matches!(
@@ -36,7 +39,7 @@ fn needs_the_store(profile: &ConnectionProfile) -> bool {
         .config
         .ssh_tunnel()
         .is_some_and(|tunnel| matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password));
-    through_a_ref || tunnel_password
+    through_a_ref || tunnel_password || crate::daemon::egress::names_a_proxy(profile)
 }
 
 impl OperatorServer {
