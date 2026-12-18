@@ -36,27 +36,14 @@ const SAMPLE_CELL_CHARS: usize = 200;
 /// How long the daemon waits for the connection and the three calls together.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Column names that read as secrets, matched as fragments.
-const SECRET_NAME_FRAGMENTS: &[&str] = &[
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "access_key",
-    "private_key",
-    "credential",
-    "authorization",
-];
-
 const REDACTED: &str = "[REDACTED]";
 
 /// What the preview found out.
 pub(super) struct Preview {
     pub(super) language: Option<String>,
     pub(super) text: Option<String>,
+    /// How many secret values the planned text had removed.
+    pub(super) text_redactions: usize,
     pub(super) estimate: RowEstimate,
     pub(super) sample: RowSample,
 }
@@ -67,6 +54,7 @@ impl Preview {
         Self {
             language: None,
             text: None,
+            text_redactions: 0,
             estimate: unavailable_estimate(reason.clone()),
             sample: unavailable_sample(reason),
         }
@@ -283,10 +271,11 @@ fn run_preview(
              relational",
         );
     }
-    let (language, text) = plan_text(connection, kind, shown, redacted);
+    let (language, text, text_redactions) = plan_text(connection, kind, shown, redacted);
     Preview {
         language,
         text,
+        text_redactions,
         estimate: estimate_rows(connection, real),
         sample: sample_rows(connection, real),
     }
@@ -299,7 +288,7 @@ fn plan_text(
     kind: PreviewKind,
     shown: &Target,
     redacted: &serde_json::Value,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, usize) {
     let planned: Result<(Option<String>, String), String> = if kind == PreviewKind::Truncate {
         connection
             .build_truncate_sql(&shown.table.name)
@@ -309,10 +298,13 @@ fn plan_text(
         plan_mutation_text(connection, kind, shown, redacted)
     };
     match planned {
-        Ok((language, text)) => (language, Some(dbflux_core::redact_diagnostic_text(&text))),
+        Ok((language, text)) => {
+            let shown = dbflux_audit::redaction::redact_text(&text);
+            (language, Some(shown.redacted), shown.redaction_count)
+        }
         Err(error) => {
             log::debug!("an approval's statement could not be planned for display: {error}");
-            (None, None)
+            (None, None, 0)
         }
     }
 }
@@ -372,7 +364,10 @@ fn sample_rows(connection: &dyn Connection, target: &Target) -> RowSample {
         .take(SAMPLE_COLUMNS)
         .map(|column| column.name.clone())
         .collect();
-    let secret_columns: Vec<bool> = columns.iter().map(|name| looks_secret(name)).collect();
+    let secret_columns: Vec<bool> = columns
+        .iter()
+        .map(|name| dbflux_audit::redaction::is_secret_name(name))
+        .collect();
     let redacted_columns = columns
         .iter()
         .zip(&secret_columns)
@@ -405,18 +400,11 @@ fn sample_rows(connection: &dyn Connection, target: &Target) -> RowSample {
     }
 }
 
-fn looks_secret(column: &str) -> bool {
-    let lower = column.to_lowercase();
-    SECRET_NAME_FRAGMENTS
-        .iter()
-        .any(|fragment| lower.contains(fragment))
-}
-
 /// A cell as the sample carries it: text redacted of secret-looking content
 /// and cut, bytes by their size.
 fn bounded_cell(cell: Value, truncated: &mut bool) -> Value {
     let mut cut = |text: String| -> String {
-        let text = dbflux_core::redact_diagnostic_text(&text);
+        let text = dbflux_audit::redaction::redact_text(&text).redacted;
         if text.chars().count() > SAMPLE_CELL_CHARS {
             *truncated = true;
             let mut kept: String = text.chars().take(SAMPLE_CELL_CHARS).collect();

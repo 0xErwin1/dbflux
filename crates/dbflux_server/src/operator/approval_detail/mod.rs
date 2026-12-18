@@ -16,7 +16,7 @@
 
 mod preview;
 
-use dbflux_approval::{ExecutionPlan, PendingExecution};
+use dbflux_approval::{ExecutionPlan, PendingExecution, PendingStatus};
 use dbflux_core::{ConnectionProfile, EnvironmentDecision};
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{
@@ -65,7 +65,7 @@ impl OperatorServer {
         };
         let rule = self.approval_rule(plan, profile.as_ref(), policy_ids).await;
 
-        let (arguments, redactions) = redacted_arguments(&plan.payload);
+        let (arguments, argument_redactions) = redacted_arguments(&plan.payload);
         let preview = self.preview_plan(profile.as_ref(), plan, &arguments).await;
 
         let detail = ApprovalDetail {
@@ -91,7 +91,8 @@ impl OperatorServer {
                 language: preview.language,
                 text: preview.text,
                 arguments,
-                redactions,
+                redactions: argument_redactions
+                    .saturating_add(u32::try_from(preview.text_redactions).unwrap_or(u32::MAX)),
             },
             estimate: preview.estimate,
             sample: preview.sample,
@@ -119,11 +120,23 @@ impl OperatorServer {
             let runtime = self.state.runtime.read().await;
             runtime.approval_service().store()
         };
-        tokio::task::spawn_blocking(move || store.get_execution(id))
+        let execution = tokio::task::spawn_blocking(move || store.get_execution(id))
             .await
             .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
             .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
-            .ok_or_else(not_found)
+            .ok_or_else(not_found)?;
+        // A decided execution has nothing left to decide, and its detail would
+        // run reads against a database for no operator's decision.
+        if execution.status != PendingStatus::Pending {
+            return Err(ChannelError::new(
+                error_code::PENDING_NOT_FOUND,
+                format!(
+                    "pending execution {pending_id} is already {}",
+                    format!("{:?}", execution.status).to_lowercase()
+                ),
+            ));
+        }
+        Ok(execution)
     }
 
     /// The profile a plan's connection id names, when this daemon has it.
@@ -202,8 +215,9 @@ fn transaction_mode(tool_id: &str) -> &'static str {
     }
 }
 
-/// The tool's arguments with every secret-looking value replaced, and how
-/// many were.
+/// The tool's arguments with every secret value replaced, and how many were.
+/// Names are matched by fragment and text by its secret literals, by the same
+/// rule the audit log uses (`dbflux_audit::redaction`).
 fn redacted_arguments(payload: &serde_json::Value) -> (serde_json::Value, u32) {
     let redacted = dbflux_audit::redaction::redact_json(&payload.to_string(), true);
     let arguments = serde_json::from_str(&redacted.redacted).unwrap_or_else(|_| {
