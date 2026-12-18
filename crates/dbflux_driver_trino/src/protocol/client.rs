@@ -443,13 +443,12 @@ impl ProtocolClient {
             )
             .header(flavor.header_name("User"), &self.transport.user)
             .header(flavor.header_name("Source"), flavor.source)
-            // Without it the server rounds `time` and `timestamp` values to
-            // milliseconds and reports the types without their precision.
-            .header(
-                flavor.header_name("Client-Capabilities"),
-                "PARAMETRIC_DATETIME",
-            )
             .body(sql.to_string());
+        // Without it a Trino server rounds `time` and `timestamp` values to
+        // milliseconds and reports the types without their precision.
+        if let Some(capabilities) = flavor.client_capabilities {
+            request = request.header(flavor.header_name("Client-Capabilities"), capabilities);
+        }
 
         let catalog_overridden = options
             .catalog

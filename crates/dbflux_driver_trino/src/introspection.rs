@@ -3,14 +3,16 @@ use dbflux_core::{
     SqlDialect, TableInfo, Value, ViewInfo,
 };
 
-use crate::connection::TrinoConnection;
+use crate::connection::CoordinatorConnection;
 use crate::dialect::TRINO_DIALECT;
 use crate::protocol::StatementOptions;
 use dbflux_core::Connection;
 
 const CATALOGS_SQL: &str = "SHOW CATALOGS";
 
-pub(crate) fn list_catalogs(connection: &TrinoConnection) -> Result<Vec<DatabaseInfo>, DbError> {
+pub(crate) fn list_catalogs(
+    connection: &CoordinatorConnection,
+) -> Result<Vec<DatabaseInfo>, DbError> {
     let current = connection.active_database();
     let result = connection.execute_sql(CATALOGS_SQL, StatementOptions::default())?;
     Ok(result
@@ -38,7 +40,7 @@ fn literal(value: &str) -> String {
 /// The schema names of one catalog, `information_schema` excluded, without
 /// their tables: what the Schema selector lists.
 pub(crate) fn list_schemas(
-    connection: &TrinoConnection,
+    connection: &CoordinatorConnection,
     catalog: &str,
 ) -> Result<Vec<DbSchemaInfo>, DbError> {
     let sql = format!(
@@ -63,7 +65,7 @@ pub(crate) fn list_schemas(
 /// Every schema except `information_schema`, with its tables and views, in
 /// one query. Tables carry their schema so the sidebar can group them.
 pub(crate) fn schema_for_catalog(
-    connection: &TrinoConnection,
+    connection: &CoordinatorConnection,
     catalog: &str,
 ) -> Result<DbSchemaInfo, DbError> {
     let sql = format!(
@@ -98,7 +100,7 @@ pub(crate) fn schema_for_catalog(
 }
 
 pub(crate) fn table_details(
-    connection: &TrinoConnection,
+    connection: &CoordinatorConnection,
     catalog: &str,
     schema: &str,
     table: &str,
@@ -113,7 +115,8 @@ pub(crate) fn table_details(
     let result = connection.execute_sql(&sql, StatementOptions::default())?;
     if result.rows.is_empty() {
         return Err(DbError::ObjectNotFound(FormattedError::new(format!(
-            "Trino table {catalog}.{schema}.{table} was not found"
+            "{} table {catalog}.{schema}.{table} was not found",
+            connection.product_name()
         ))));
     }
     let columns = result

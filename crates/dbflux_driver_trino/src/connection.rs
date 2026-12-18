@@ -11,9 +11,10 @@ use dbflux_core::{
 
 use crate::browse::{browse_sql, count_sql, unqualified_catalog};
 use crate::dialect::TRINO_DIALECT;
-use crate::driver::{METADATA, READ_ONLY_GENERATOR};
-use crate::error_formatter::TrinoErrorFormatter;
+use crate::driver::READ_ONLY_GENERATOR;
+use crate::error_formatter::CoordinatorErrors;
 use crate::introspection;
+use crate::product::{Product, mentions_offset};
 use crate::protocol::{
     CancelHandle, ProtocolClient, ProtocolError, StatementOptions, StatementResult,
 };
@@ -21,15 +22,30 @@ use crate::types::{json_to_value, parse_trino_type, trino_type_to_column_kind};
 
 const STATEMENT_TIMEOUT_PROPERTY: &str = "query_max_run_time";
 
-pub struct TrinoConnection {
+/// A connection to a coordinator of one [`Product`]. The Trino driver and the
+/// drivers built on it share it; the product supplies the few differences.
+pub struct CoordinatorConnection {
     client: Arc<ProtocolClient>,
+    product: &'static Product,
 }
 
-impl TrinoConnection {
-    pub(crate) fn new(client: ProtocolClient) -> Self {
+/// The connection of the Trino driver.
+pub type TrinoConnection = CoordinatorConnection;
+
+impl CoordinatorConnection {
+    pub(crate) fn new(client: ProtocolClient, product: &'static Product) -> Self {
         Self {
             client: Arc::new(client),
+            product,
         }
+    }
+
+    pub(crate) fn product_name(&self) -> &'static str {
+        self.product.name
+    }
+
+    fn errors(&self) -> CoordinatorErrors {
+        CoordinatorErrors::new(self.product)
     }
 
     pub(crate) fn validate_connection(&self) -> Result<(), ProtocolError> {
@@ -52,7 +68,7 @@ impl TrinoConnection {
         let statement = self
             .client
             .execute(sql, &options)
-            .map_err(|error| TrinoErrorFormatter::into_query_error(&error))?;
+            .map_err(|error| self.errors().into_query_error(&error))?;
         Ok(query_result(statement, started.elapsed()))
     }
 
@@ -67,7 +83,7 @@ impl TrinoConnection {
         let statement = self
             .client
             .execute_tracked(sql, &options, handle)
-            .map_err(|error| TrinoErrorFormatter::into_query_error(&error))?;
+            .map_err(|error| self.errors().into_query_error(&error))?;
         Ok(query_result(statement, started.elapsed()))
     }
 
@@ -77,14 +93,15 @@ impl TrinoConnection {
         handle: &QueryHandle,
     ) -> Result<QueryResult, DbError> {
         if !request.params.is_empty() {
-            return Err(DbError::NotSupported(
-                "Trino statements sent through the REST protocol do not support QueryRequest parameters"
-                    .to_string(),
-            ));
+            return Err(DbError::NotSupported(format!(
+                "{} statements sent through the REST protocol do not support QueryRequest parameters",
+                self.product.name
+            )));
         }
-        // Trino has no per-request read-only mode and matching the statement
-        // text is not enforcement, so a request that requires it is refused.
-        request.refuse_read_only_enforcement("Trino")?;
+        // The server has no per-request read-only mode and matching the
+        // statement text is not enforcement, so a request that requires it is
+        // refused.
+        request.refuse_read_only_enforcement(self.product.name)?;
 
         // The document's own catalog and schema win for this statement; a
         // `USE` only moves the session defaults of requests that carry none.
@@ -100,9 +117,20 @@ impl TrinoConnection {
                 .statement_timeout
                 .map(timeout_session_property)
                 .into_iter()
+                .chain(self.offset_session_property(&request.sql))
                 .collect(),
         };
         self.execute_user_sql(&request.sql, options, handle)
+    }
+
+    /// The session property some servers need before they accept `OFFSET`,
+    /// unless the session already carries it.
+    fn offset_session_property(&self, sql: &str) -> Option<(String, String)> {
+        let property = self.product.offset_session_property?;
+        if !mentions_offset(sql) || self.client.session().properties.contains_key(property) {
+            return None;
+        }
+        Some((property.to_string(), "true".to_string()))
     }
 }
 
@@ -128,32 +156,35 @@ fn is_read(sql: &str) -> bool {
     )
 }
 
-fn protocol_cancel_error(error: &ProtocolError) -> DbError {
-    DbError::QueryFailed(TrinoErrorFormatter::format_protocol_error(error))
+fn protocol_cancel_error(errors: CoordinatorErrors, error: &ProtocolError) -> DbError {
+    DbError::QueryFailed(errors.format_protocol_error(error))
 }
 
-struct TrinoCancelHandle(CancelHandle);
+struct CoordinatorCancelHandle {
+    handle: CancelHandle,
+    errors: CoordinatorErrors,
+}
 
-impl QueryCancelHandle for TrinoCancelHandle {
+impl QueryCancelHandle for CoordinatorCancelHandle {
     fn cancel(&self) -> Result<(), DbError> {
-        self.0
+        self.handle
             .cancel()
-            .map_err(|error| protocol_cancel_error(&error))
+            .map_err(|error| protocol_cancel_error(self.errors, &error))
     }
 
     fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
+        self.handle.is_cancelled()
     }
 }
 
-impl Connection for TrinoConnection {
+impl Connection for CoordinatorConnection {
     fn metadata(&self) -> &DriverMetadata {
-        &METADATA
+        (self.product.metadata)()
     }
 
     fn ping(&self) -> Result<(), DbError> {
         self.validate_connection()
-            .map_err(|error| TrinoErrorFormatter::into_connection_error(&error))
+            .map_err(|error| self.errors().into_connection_error(&error))
     }
 
     fn close(&mut self) -> Result<(), DbError> {
@@ -177,7 +208,7 @@ impl Connection for TrinoConnection {
         let was_running = self
             .client
             .cancel_statement(handle)
-            .map_err(|error| protocol_cancel_error(&error))?;
+            .map_err(|error| protocol_cancel_error(self.errors(), &error))?;
         if was_running {
             Ok(())
         } else {
@@ -188,7 +219,7 @@ impl Connection for TrinoConnection {
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
-        TrinoCancelHandle(self.client.cancel_handle()).cancel()
+        self.cancel_handle().cancel()
     }
 
     fn active_query(&self) -> ActiveQuery {
@@ -202,11 +233,14 @@ impl Connection for TrinoConnection {
         self.client
             .cancel_statement(query)
             .map(|_| ())
-            .map_err(|error| protocol_cancel_error(&error))
+            .map_err(|error| protocol_cancel_error(self.errors(), &error))
     }
 
     fn cancel_handle(&self) -> Arc<dyn QueryCancelHandle> {
-        Arc::new(TrinoCancelHandle(self.client.cancel_handle()))
+        Arc::new(CoordinatorCancelHandle {
+            handle: self.client.cancel_handle(),
+            errors: self.errors(),
+        })
     }
 
     fn schema_snapshot_authority(&self) -> dbflux_core::SchemaSnapshotAuthority {
@@ -250,9 +284,10 @@ impl Connection for TrinoConnection {
             .map(str::to_string)
             .or_else(|| self.client.session().schema)
             .ok_or_else(|| {
-                DbError::QueryFailed(FormattedError::new(
-                    "Trino needs a schema to describe a table; none was given and the session has none",
-                ))
+                DbError::QueryFailed(FormattedError::new(format!(
+                    "{} needs a schema to describe a table; none was given and the session has none",
+                    self.product.name
+                )))
             })?;
         introspection::table_details(self, database, &schema, table)
     }
@@ -269,7 +304,7 @@ impl Connection for TrinoConnection {
     }
 
     fn kind(&self) -> DbKind {
-        DbKind::Trino
+        self.product.kind
     }
 
     fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
@@ -303,9 +338,9 @@ impl Connection for TrinoConnection {
     }
 }
 
-impl RelationalConnection for TrinoConnection {}
+impl RelationalConnection for CoordinatorConnection {}
 
-impl ConnectionExt for TrinoConnection {
+impl ConnectionExt for CoordinatorConnection {
     fn as_relational(&self) -> Option<&dyn RelationalConnection> {
         Some(self)
     }
@@ -361,7 +396,9 @@ pub(crate) fn query_result(statement: StatementResult, execution_time: Duration)
 
 #[cfg(test)]
 mod tests {
-    use super::{TrinoConnection, is_read, query_result, timeout_session_property};
+    use super::{CoordinatorConnection, is_read, query_result, timeout_session_property};
+    use crate::product::{Product, TRINO};
+    use crate::protocol::ProtocolFlavor;
     use crate::protocol::tests::stub::{Reply, StubServer};
     use crate::protocol::tests::{client_with, page};
     use crate::protocol::{ResultColumn, StatementResult};
@@ -372,8 +409,30 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
 
-    fn connection_to(server: &StubServer, catalog: Option<&str>) -> TrinoConnection {
-        TrinoConnection::new(client_with(server.base(), catalog, None))
+    fn trino_connection(client: crate::protocol::ProtocolClient) -> CoordinatorConnection {
+        CoordinatorConnection::new(client, &TRINO)
+    }
+
+    /// A product that needs every workaround a Presto-like server asks for.
+    const OFFSET_GATED: Product = Product {
+        name: "Gated",
+        kind: dbflux_core::DbKind::Presto,
+        flavor: ProtocolFlavor::PRESTO,
+        metadata: crate::driver::trino_metadata,
+        offset_session_property: Some("offset_clause_enabled"),
+        missing_objects_are_syntax_errors: true,
+        password_over_http_reason: "unused",
+    };
+
+    fn gated_connection_to(server: &StubServer) -> CoordinatorConnection {
+        CoordinatorConnection::new(
+            crate::protocol::tests::client_for_flavor(server.base(), ProtocolFlavor::PRESTO),
+            &OFFSET_GATED,
+        )
+    }
+
+    fn connection_to(server: &StubServer, catalog: Option<&str>) -> CoordinatorConnection {
+        trino_connection(client_with(server.base(), catalog, None))
     }
 
     fn in_catalog(sql: &str, catalog: &str) -> QueryRequest {
@@ -585,8 +644,7 @@ mod tests {
     #[test]
     fn without_an_editor_schema_the_session_schema_still_applies() {
         let server = use_server();
-        let connection =
-            TrinoConnection::new(client_with(server.base(), Some("tpch"), Some("tiny")));
+        let connection = trino_connection(client_with(server.base(), Some("tpch"), Some("tiny")));
 
         connection.execute(&in_catalog("SELECT 1", "tpch")).unwrap();
 
@@ -760,5 +818,145 @@ mod tests {
         ] {
             assert!(!is_read(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_statement_using_offset_enables_it_for_a_product_that_needs_it() {
+        let server = StubServer::start(|_, _| page(None, json!({})));
+        let connection = gated_connection_to(&server);
+
+        connection
+            .execute(&QueryRequest::new("SELECT 1 OFFSET 2 LIMIT 3"))
+            .unwrap();
+        connection.execute(&QueryRequest::new("SELECT 1")).unwrap();
+
+        let requests = server.requests();
+        assert_eq!(
+            requests[0].header_all("X-Presto-Session"),
+            vec!["offset_clause_enabled=true"]
+        );
+        assert!(requests[1].header_all("X-Presto-Session").is_empty());
+    }
+
+    #[test]
+    fn browsing_a_page_enables_offset_and_keeps_the_statement_timeout() {
+        let server = StubServer::start(|_, _| page(None, json!({})));
+        let connection = gated_connection_to(&server);
+        let request = TableBrowseRequest::new(TableRef::with_schema("tiny", "nation"))
+            .with_database(Some("tpch".to_string()))
+            .with_pagination(dbflux_core::Pagination::Offset {
+                limit: 10,
+                offset: 5,
+            });
+
+        connection.browse_table(&request).unwrap();
+        connection
+            .execute(&{
+                let mut timed = QueryRequest::new("SELECT 1 OFFSET 1");
+                timed.statement_timeout = Some(Duration::from_secs(9));
+                timed
+            })
+            .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(
+            requests[0].header_all("X-Presto-Session"),
+            vec!["offset_clause_enabled=true"]
+        );
+        let mut both = requests[1].header_all("X-Presto-Session");
+        both.sort_unstable();
+        assert_eq!(
+            both,
+            vec!["offset_clause_enabled=true", "query_max_run_time=9s"]
+        );
+    }
+
+    #[test]
+    fn offset_is_not_enabled_twice_when_the_session_already_did() {
+        let server = StubServer::start(|request, _| {
+            if request.body.starts_with("SET SESSION") {
+                Reply::json(json!({ "id": "q1" }))
+                    .with_header("X-Presto-Set-Session", "offset_clause_enabled=true")
+            } else {
+                page(None, json!({}))
+            }
+        });
+        let connection = gated_connection_to(&server);
+
+        connection
+            .execute(&QueryRequest::new(
+                "SET SESSION offset_clause_enabled = true",
+            ))
+            .unwrap();
+        connection
+            .execute(&QueryRequest::new("SELECT 1 OFFSET 1"))
+            .unwrap();
+
+        assert_eq!(
+            server.requests()[1].header_all("X-Presto-Session"),
+            vec!["offset_clause_enabled=true"]
+        );
+    }
+
+    #[test]
+    fn a_product_without_the_gate_never_sends_the_offset_property() {
+        let server = StubServer::start(|_, _| page(None, json!({})));
+        let connection = connection_to(&server, Some("tpch"));
+
+        connection
+            .execute(&QueryRequest::new("SELECT 1 OFFSET 2"))
+            .unwrap();
+
+        assert!(
+            server.requests()[0]
+                .header_all("X-Trino-Session")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_product_names_the_connection_and_its_refusals() {
+        let server = StubServer::start(|_, _| page(None, json!({})));
+        let connection = gated_connection_to(&server);
+
+        assert_eq!(connection.kind(), dbflux_core::DbKind::Presto);
+        let refused = connection
+            .execute(&QueryRequest::new("SELECT 1").with_read_only(ReadOnlyEnforcement::Required));
+        assert!(
+            matches!(&refused, Err(DbError::NotSupported(message)) if message.starts_with("Gated")),
+            "{refused:?}"
+        );
+        let mut parameterised = QueryRequest::new("SELECT ?");
+        parameterised.params = vec![Value::Int(1)];
+        let with_params = connection.execute(&parameterised);
+        assert!(
+            matches!(&with_params, Err(DbError::NotSupported(message)) if message.starts_with("Gated")),
+            "{with_params:?}"
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn a_missing_object_is_reported_as_not_found_for_a_product_that_hides_it_in_syntax_errors() {
+        let server = StubServer::start(|_, _| {
+            page(
+                None,
+                json!({ "error": {
+                    "message": "Table tpch.tiny.nope does not exist",
+                    "errorCode": 1,
+                    "errorName": "SYNTAX_ERROR",
+                    "errorType": "USER_ERROR"
+                } }),
+            )
+        });
+
+        let gated = gated_connection_to(&server).execute(&QueryRequest::new("SELECT * FROM nope"));
+        let plain = connection_to(&server, None).execute(&QueryRequest::new("SELECT * FROM nope"));
+
+        assert!(
+            matches!(gated, Err(DbError::ObjectNotFound(_))),
+            "{gated:?}"
+        );
+        assert!(matches!(plain, Err(DbError::SyntaxError(_))), "{plain:?}");
     }
 }

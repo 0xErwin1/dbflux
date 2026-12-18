@@ -2,36 +2,52 @@ use dbflux_core::{ConnectionErrorFormatter, DbError, FormattedError, QueryErrorF
 
 use crate::protocol::{ProtocolError, QueryFailure};
 
-pub struct TrinoErrorFormatter;
+use crate::product::{Product, TRINO, is_missing_object_message};
 
-impl TrinoErrorFormatter {
-    pub(crate) fn format_protocol_error(error: &ProtocolError) -> FormattedError {
+/// Turns protocol failures into the user-facing errors of one product, named
+/// after it.
+#[derive(Clone, Copy)]
+pub struct CoordinatorErrors {
+    product: &'static Product,
+}
+
+impl CoordinatorErrors {
+    pub const fn new(product: &'static Product) -> Self {
+        Self { product }
+    }
+
+    pub(crate) fn format_protocol_error(&self, error: &ProtocolError) -> FormattedError {
+        let name = self.product.name;
         match error {
             ProtocolError::Query(failure) => format_query_failure(failure),
             ProtocolError::Http { status, body } => {
                 let message = if body.is_empty() {
-                    format!("Trino returned HTTP {status}")
+                    format!("{name} returned HTTP {status}")
                 } else {
-                    format!("Trino returned HTTP {status}: {body}")
+                    format!("{name} returned HTTP {status}: {body}")
                 };
                 FormattedError::new(message).with_retriable(matches!(status, 429 | 502 | 503 | 504))
             }
             ProtocolError::Transport(message) => {
-                FormattedError::new(format!("Trino request failed: {message}")).with_retriable(true)
+                FormattedError::new(format!("{name} request failed: {message}"))
+                    .with_retriable(true)
             }
-            ProtocolError::Cancelled => FormattedError::new("Trino query cancelled"),
-            other => FormattedError::new(format!("Trino: {other}")),
+            ProtocolError::Cancelled => FormattedError::new(format!("{name} query cancelled")),
+            other => FormattedError::new(format!("{name}: {other}")),
         }
     }
 
     /// Maps a failure of a running statement to the matching `DbError`.
-    pub(crate) fn into_query_error(error: &ProtocolError) -> DbError {
-        let formatted = Self::format_protocol_error(error);
+    pub(crate) fn into_query_error(self, error: &ProtocolError) -> DbError {
+        let formatted = self.format_protocol_error(error);
         match error {
             ProtocolError::Cancelled => DbError::Cancelled,
             ProtocolError::Http { status: 401, .. } => DbError::AuthFailed(formatted),
             ProtocolError::Http { status: 403, .. } => DbError::PermissionDenied(formatted),
             ProtocolError::Query(failure) => match failure.error_name.as_deref().map(error_class) {
+                Some(ErrorClass::Syntax) if self.is_missing_object(failure) => {
+                    DbError::ObjectNotFound(formatted)
+                }
                 Some(ErrorClass::Syntax) => DbError::SyntaxError(formatted),
                 Some(ErrorClass::NotFound) => DbError::ObjectNotFound(formatted),
                 Some(ErrorClass::Permission) => DbError::PermissionDenied(formatted),
@@ -43,8 +59,8 @@ impl TrinoErrorFormatter {
         }
     }
 
-    pub(crate) fn into_connection_error(error: &ProtocolError) -> DbError {
-        let formatted = Self::format_protocol_error(error);
+    pub(crate) fn into_connection_error(self, error: &ProtocolError) -> DbError {
+        let formatted = self.format_protocol_error(error);
         match error {
             ProtocolError::Http {
                 status: 401 | 403, ..
@@ -52,6 +68,33 @@ impl TrinoErrorFormatter {
             ProtocolError::InvalidEndpoint(message) => DbError::InvalidProfile(message.clone()),
             _ => formatted.into_connection_error(),
         }
+    }
+
+    fn is_missing_object(&self, failure: &QueryFailure) -> bool {
+        self.product.missing_objects_are_syntax_errors
+            && is_missing_object_message(&failure.message)
+    }
+}
+
+/// The error formatter of the Trino driver.
+pub struct TrinoErrorFormatter;
+
+impl TrinoErrorFormatter {
+    const ERRORS: CoordinatorErrors = CoordinatorErrors::new(&TRINO);
+
+    #[cfg(test)]
+    pub(crate) fn format_protocol_error(error: &ProtocolError) -> FormattedError {
+        Self::ERRORS.format_protocol_error(error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_query_error(error: &ProtocolError) -> DbError {
+        Self::ERRORS.into_query_error(error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_connection_error(error: &ProtocolError) -> DbError {
+        Self::ERRORS.into_connection_error(error)
     }
 }
 
@@ -102,28 +145,31 @@ fn format_query_failure(failure: &QueryFailure) -> FormattedError {
     formatted
 }
 
-impl QueryErrorFormatter for TrinoErrorFormatter {
+impl QueryErrorFormatter for CoordinatorErrors {
     fn format_query_error(&self, error: &(dyn std::error::Error + 'static)) -> FormattedError {
         error
             .downcast_ref::<ProtocolError>()
-            .map(Self::format_protocol_error)
+            .map(|error| self.format_protocol_error(error))
             .unwrap_or_else(|| FormattedError::new(error.to_string()))
     }
 }
 
-impl ConnectionErrorFormatter for TrinoErrorFormatter {
+impl ConnectionErrorFormatter for CoordinatorErrors {
     fn format_connection_error(
         &self,
         error: &(dyn std::error::Error + 'static),
         host: &str,
         port: u16,
     ) -> FormattedError {
+        let name = self.product.name;
         let message = error.to_string();
         if message.contains("401") || message.contains("authentication") {
-            FormattedError::new("Trino authentication failed. Check the user and password.")
+            FormattedError::new(format!(
+                "{name} authentication failed. Check the user and password."
+            ))
         } else {
             FormattedError::new(format!(
-                "Could not connect to Trino at {host}:{port}: {message}"
+                "Could not connect to {name} at {host}:{port}: {message}"
             ))
         }
     }
@@ -135,10 +181,35 @@ impl ConnectionErrorFormatter for TrinoErrorFormatter {
     ) -> FormattedError {
         let formatted = self.format_query_error(error);
         FormattedError::new(format!(
-            "Trino connection to {sanitized_uri} failed: {}",
-            formatted.message
+            "{} connection to {sanitized_uri} failed: {}",
+            self.product.name, formatted.message
         ))
         .with_retriable(formatted.retriable)
+    }
+}
+
+impl QueryErrorFormatter for TrinoErrorFormatter {
+    fn format_query_error(&self, error: &(dyn std::error::Error + 'static)) -> FormattedError {
+        Self::ERRORS.format_query_error(error)
+    }
+}
+
+impl ConnectionErrorFormatter for TrinoErrorFormatter {
+    fn format_connection_error(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+        host: &str,
+        port: u16,
+    ) -> FormattedError {
+        Self::ERRORS.format_connection_error(error, host, port)
+    }
+
+    fn format_uri_error(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+        sanitized_uri: &str,
+    ) -> FormattedError {
+        Self::ERRORS.format_uri_error(error, sanitized_uri)
     }
 }
 

@@ -33,6 +33,19 @@ pub(crate) fn client_with(
     .unwrap()
 }
 
+pub(crate) fn client_for_flavor(endpoint: &str, flavor: ProtocolFlavor) -> ProtocolClient {
+    ProtocolClient::new(ProtocolSettings {
+        flavor,
+        endpoint: endpoint.to_string(),
+        user: "alice".to_string(),
+        password: None,
+        catalog: Some("hive".to_string()),
+        schema: None,
+        timeout: Duration::from_secs(10),
+    })
+    .unwrap()
+}
+
 pub(crate) fn page(next: Option<String>, extra: serde_json::Value) -> Reply {
     let mut body = json!({ "id": "q1", "stats": { "state": "RUNNING" } });
     if let Some(next) = next {
@@ -904,6 +917,7 @@ fn flavor_prefix_drives_the_header_names() {
     const OTHER: ProtocolFlavor = ProtocolFlavor {
         header_prefix: "X-Other-",
         source: "dbflux",
+        client_capabilities: None,
     };
     let server = StubServer::start(|_, _| page(None, json!({})));
     let client = ProtocolClient::new(ProtocolSettings {
@@ -925,4 +939,70 @@ fn flavor_prefix_drives_the_header_names() {
     assert_eq!(post.header("X-Other-User"), Some("alice"));
     assert_eq!(post.header("X-Other-Catalog"), Some("c"));
     assert!(post.header("X-Trino-User").is_none());
+}
+
+#[test]
+fn presto_flavor_sends_presto_headers_and_no_client_capabilities() {
+    let server = StubServer::start(|_, _| page(None, json!({})));
+    let client = ProtocolClient::new(ProtocolSettings {
+        flavor: ProtocolFlavor::PRESTO,
+        endpoint: server.base().to_string(),
+        user: "alice".to_string(),
+        password: None,
+        catalog: Some("tpch".to_string()),
+        schema: Some("tiny".to_string()),
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+
+    client
+        .execute("SELECT 1", &StatementOptions::default())
+        .unwrap();
+
+    let post = &server.requests()[0];
+    assert_eq!(post.header("X-Presto-User"), Some("alice"));
+    assert_eq!(post.header("X-Presto-Source"), Some("dbflux"));
+    assert_eq!(post.header("X-Presto-Catalog"), Some("tpch"));
+    assert_eq!(post.header("X-Presto-Schema"), Some("tiny"));
+    assert_eq!(post.header("X-Presto-Transaction-Id"), Some("NONE"));
+    assert!(post.header("X-Presto-Client-Capabilities").is_none());
+    assert!(post.header("X-Trino-User").is_none());
+}
+
+#[test]
+fn presto_flavor_applies_presto_session_headers() {
+    let server = StubServer::start(|request, _| match request.body.as_str() {
+        "USE tpch.tiny" => stub::Reply::json(json!({ "id": "q1" }))
+            .with_header("X-Presto-Set-Catalog", "tpch")
+            .with_header("X-Presto-Set-Schema", "tiny")
+            .with_header("X-Presto-Set-Session", "query_max_run_time=5m")
+            .with_header("X-Presto-Started-Transaction-Id", "tx1"),
+        _ => page(None, json!({})),
+    });
+    let client = ProtocolClient::new(ProtocolSettings {
+        flavor: ProtocolFlavor::PRESTO,
+        endpoint: server.base().to_string(),
+        user: "alice".to_string(),
+        password: None,
+        catalog: None,
+        schema: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+
+    client
+        .execute("USE tpch.tiny", &StatementOptions::default())
+        .unwrap();
+    client
+        .execute("SELECT 1", &StatementOptions::default())
+        .unwrap();
+
+    let select = &server.requests()[1];
+    assert_eq!(select.header("X-Presto-Catalog"), Some("tpch"));
+    assert_eq!(select.header("X-Presto-Schema"), Some("tiny"));
+    assert_eq!(
+        select.header_all("X-Presto-Session"),
+        vec!["query_max_run_time=5m"]
+    );
+    assert_eq!(select.header("X-Presto-Transaction-Id"), Some("tx1"));
 }
