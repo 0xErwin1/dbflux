@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dbflux_app::machine_links::RemoteConfirmations;
+use dbflux_app::machine_links::{PendingConfirmation, RemoteConfirmations};
 use dbflux_core::ConnectionEnvironment;
 use dbflux_driver_remote::{ConfirmationPrompter, ConfirmationRequest};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
@@ -73,6 +73,29 @@ impl Harness<'_> {
         });
         self.window.run_until_parked();
         asking
+    }
+
+    /// Hands the dialog a question directly, with no asking thread.
+    fn show(&mut self, pending: PendingConfirmation) {
+        let modal = self.modal.clone();
+        self.window.update(|window, cx| {
+            modal.update(cx, |modal, cx| modal.ask(pending, window, cx));
+        });
+        self.window.run_until_parked();
+    }
+
+    fn end_challenge(&mut self) {
+        let modal = self.modal.clone();
+        self.window.update(|_, cx| {
+            modal.update(cx, |modal, _| {
+                modal
+                    .shown
+                    .as_mut()
+                    .expect("a question on screen")
+                    .pending
+                    .end_challenge();
+            });
+        });
     }
 
     fn type_text(&mut self, text: &str) {
@@ -329,19 +352,28 @@ fn an_answered_question_never_fires_its_expiry(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_phrase_typed_after_the_challenge_ended_is_never_sent(cx: &mut TestAppContext) {
     let mut harness = open(cx);
-    let mut expired = request("DELETE FROM sessions", &["dangerous:delete_no_where"]);
-    expired.expires_in = Duration::from_millis(400);
-    let asking = harness.ask(expired);
+    // The deadline is far away while the question is shown and typed into, so
+    // no runner speed can expire it early; the test then ends it explicitly.
+    let (pending, answered) = PendingConfirmation::new(
+        request("DELETE FROM sessions", &["dangerous:delete_no_where"]),
+        Instant::now() + Duration::from_secs(3600),
+    );
+    harness.show(pending);
     harness.type_text("shop-eu");
 
-    // The asking thread gave up at the deadline; the dialog's own clock is
-    // paused, so it is still open and its Run button still looks live.
-    assert_eq!(asking.join().unwrap(), None);
+    // The challenge ended; the dialog's own clock is paused, so it is still
+    // open and its Run button still looks live.
+    harness.end_challenge();
     assert!(harness.visible());
     harness.confirm();
 
     assert!(!harness.visible());
     assert_eq!(harness.toasts(), 1, "the operator is told it expired");
+    assert_eq!(
+        answered.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected),
+        "nothing was delivered: the phrase is never sent"
+    );
 }
 
 #[gpui::test]

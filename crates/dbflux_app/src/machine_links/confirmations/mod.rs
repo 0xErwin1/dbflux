@@ -25,6 +25,30 @@ pub struct PendingConfirmation {
 }
 
 impl PendingConfirmation {
+    /// A question whose challenge ends at `deadline`, and the end its answer
+    /// arrives on. The asking thread owns the receiving end.
+    pub fn new(
+        request: ConfirmationRequest,
+        deadline: Instant,
+    ) -> (Self, std::sync::mpsc::Receiver<Option<String>>) {
+        let (answer, answered) = channel();
+        (
+            Self {
+                request,
+                deadline,
+                answer,
+            },
+            answered,
+        )
+    }
+
+    /// Ends the challenge now, as the machine does when its time runs out.
+    /// Lets a test cross the deadline without waiting for the wall clock.
+    #[doc(hidden)]
+    pub fn end_challenge(&mut self) {
+        self.deadline = Instant::now();
+    }
+
     /// How long the challenge stays valid; zero once it expired.
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
@@ -81,14 +105,8 @@ impl ConfirmationPrompter for RemoteConfirmations {
         }
 
         let deadline = Instant::now() + request.expires_in;
-        let (answer, answered) = channel();
-        self.sender
-            .unbounded_send(PendingConfirmation {
-                request,
-                deadline,
-                answer,
-            })
-            .ok()?;
+        let (pending, answered) = PendingConfirmation::new(request, deadline);
+        self.sender.unbounded_send(pending).ok()?;
 
         answered
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
