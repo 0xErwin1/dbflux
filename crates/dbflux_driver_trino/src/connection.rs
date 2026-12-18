@@ -29,7 +29,6 @@ pub struct CoordinatorConnection {
     product: &'static Product,
 }
 
-/// The connection of the Trino driver.
 pub type TrinoConnection = CoordinatorConnection;
 
 impl CoordinatorConnection {
@@ -421,7 +420,7 @@ mod tests {
         metadata: crate::driver::trino_metadata,
         offset_session_property: Some("offset_clause_enabled"),
         missing_objects_are_syntax_errors: true,
-        password_over_http_reason: "unused",
+        insecure_transport_reason: "unused",
     };
 
     fn gated_connection_to(server: &StubServer) -> CoordinatorConnection {

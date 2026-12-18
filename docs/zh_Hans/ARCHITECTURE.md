@@ -489,7 +489,7 @@ crates/
     src/types.rs            # Trino 类型解析与值解码
     src/dialect.rs          # SQL 生成方言
   dbflux_driver_presto/     # 基于 Trino 驱动程序客户端的 Presto 协调器驱动程序
-    src/driver.rs           # 元数据、连接表单与 Presto 产品定义
+    src/driver/mod.rs        # 元数据、连接表单与 Presto 产品定义
     src/error_formatter.rs  # Presto 错误信息
   dbflux_driver_turso/      # 基于 Hrana HTTP 的 TursoDB / libSQL 远程驱动程序
     src/driver.rs           # 元数据、连接表单、URL 校验与连接
@@ -1069,7 +1069,7 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 - DynamoDB：`aws-sdk-dynamodb` 驱动程序，支持 AWS 配置/区域以连接远端 DynamoDB，并可为本地模拟器与测试覆盖端点（crates/dbflux_driver_dynamodb/src/driver.rs）。
 - ClickHouse：使用 `reqwest` 的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
 - Trino：使用 `reqwest` 的 REST 客户端协议驱动程序，带 `nextUri` 轮询、取消、基于 `information_schema` 的目录/Schema 发现，以及面向 Trino 协调器的以读取为主的 SQL 支持（crates/dbflux_driver_trino/src/driver.rs）。
-- Presto：复用 Trino 驱动程序客户端的 REST 客户端协议驱动程序，带 Presto 的请求头、`OFFSET` 处理与错误分类，面向 Presto 协调器（crates/dbflux_driver_presto/src/driver.rs）。
+- Presto：复用 Trino 驱动程序客户端的 REST 客户端协议驱动程序，带 Presto 的请求头、`OFFSET` 处理与错误分类，面向 Presto 协调器（crates/dbflux_driver_presto/src/driver/mod.rs）。
 - TursoDB：基于 Hrana HTTP 的 `turso_serverless` 驱动程序，带按配置的 Tokio 桥接、基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
 - DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection.rs）。
 - Amazon S3：`aws-sdk-s3` 驱动程序，支持 AWS 配置/SSO 或静态凭据，对兼容 S3 的端点（Cloudflare R2、MinIO）支持端点覆盖与路径风格寻址，并支持存储桶/对象 CRUD、预签名 URL 与复制/版本（crates/dbflux_driver_s3/src/driver.rs）。

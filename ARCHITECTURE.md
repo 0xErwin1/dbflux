@@ -489,7 +489,7 @@ crates/
     src/types.rs            # Trino type parsing and value decoding
     src/dialect.rs          # SQL generation dialect
   dbflux_driver_presto/     # Presto coordinator driver, built on the Trino driver's client
-    src/driver.rs           # Metadata, connection form, and the Presto product definition
+    src/driver/mod.rs        # Metadata, connection form, and the Presto product definition
     src/error_formatter.rs  # Presto error messages
   dbflux_driver_turso/      # TursoDB / libSQL remote driver over Hrana HTTP
     src/driver.rs           # Metadata, connection form, URL validation, connect
@@ -1078,7 +1078,7 @@ DBFlux supports the Model Context Protocol (MCP) for AI client integration with 
 - DynamoDB: `aws-sdk-dynamodb` driver with AWS profile/region support for remote DynamoDB, plus optional endpoint override for local emulators and tests (crates/dbflux_driver_dynamodb/src/driver.rs).
 - ClickHouse: HTTP(S) driver using `reqwest` with dynamic JSON decoding, database/table discovery, and read-oriented SQL support for self-hosted ClickHouse and ClickHouse Cloud (crates/dbflux_driver_clickhouse/src/driver.rs).
 - Trino: REST client protocol driver using `reqwest` with `nextUri` polling, cancellation, catalog/schema discovery from `information_schema`, and read-oriented SQL support for a Trino coordinator (crates/dbflux_driver_trino/src/driver.rs).
-- Presto: REST client protocol driver that reuses the Trino driver's client with Presto's headers, `OFFSET` handling, and error classification, for a Presto coordinator (crates/dbflux_driver_presto/src/driver.rs).
+- Presto: REST client protocol driver that reuses the Trino driver's client with Presto's headers, `OFFSET` handling, and error classification, for a Presto coordinator (crates/dbflux_driver_presto/src/driver/mod.rs).
 - TursoDB: `turso_serverless` driver over Hrana HTTP with per-profile Tokio bridging, PRAGMA-based schema discovery, typed CRUD, and per-stream execution sessions for interactive transactions (crates/dbflux_driver_turso/src/connection.rs).
 - DuckDB: bundled `duckdb` driver for files, in-memory databases, and DuckLake catalogs, with one shared instance per file, catalog-per-database discovery, query cancellation, and read-only transactions (crates/dbflux_driver_duckdb/src/connection.rs).
 - Amazon S3: `aws-sdk-s3` driver with AWS profile/SSO or static credentials, endpoint override and path-style addressing for S3-compatible endpoints (Cloudflare R2, MinIO), bucket/object CRUD, presigned URLs, and copy/versions support (crates/dbflux_driver_s3/src/driver.rs).

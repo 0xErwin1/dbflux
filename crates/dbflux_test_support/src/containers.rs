@@ -372,7 +372,6 @@ pub struct TrinoConfig {
     pub user: String,
 }
 
-/// Connection parameters for a Presto test container.
 pub struct PrestoConfig {
     pub endpoint: String,
     pub user: String,
@@ -429,19 +428,24 @@ where
         .map_err(|error| dbflux_core::DbError::connection_failed(error.to_string()))
         .map_err(E::from)?;
 
+    let deadline = Instant::now() + Duration::from_secs(120);
     retry_db_operation(Duration::from_secs(120), || {
-        run_presto_statement(&client, endpoint, "SELECT count(*) FROM tpch.tiny.nation")
-            .map_err(dbflux_core::DbError::connection_failed)
-            .map_err(E::from)
+        run_presto_statement(
+            &client,
+            endpoint,
+            "SELECT count(*) FROM tpch.tiny.nation",
+            deadline,
+        )
+        .map_err(dbflux_core::DbError::connection_failed)
+        .map_err(E::from)
     })
 }
 
-/// Posts `sql` to a Presto coordinator and follows `nextUri` to the end,
-/// returning the error message the server reported, if any.
 fn run_presto_statement(
     client: &reqwest::blocking::Client,
     endpoint: &str,
     sql: &str,
+    deadline: Instant,
 ) -> Result<(), String> {
     let mut response = client
         .post(format!("{endpoint}/v1/statement"))
@@ -461,6 +465,11 @@ fn run_presto_statement(
         let Some(next) = page.get("nextUri").and_then(serde_json::Value::as_str) else {
             return Ok(());
         };
+        if Instant::now() >= deadline {
+            return Err(
+                "Presto readiness statement did not finish before the deadline".to_string(),
+            );
+        }
         response = client
             .get(next)
             .header("X-Presto-User", "dbflux")
@@ -469,8 +478,6 @@ fn run_presto_statement(
     }
 }
 
-/// Starts a Trino-family coordinator image on port 8080 and hands `run` its
-/// HTTP endpoint once `/v1/info` reports it is no longer starting.
 fn with_coordinator<T, E, F>(image: GenericImage, product: &str, run: F) -> Result<T, E>
 where
     E: From<dbflux_core::DbError>,

@@ -3,7 +3,6 @@ use dbflux_driver_trino::CoordinatorErrors;
 
 use crate::driver::PRESTO;
 
-/// The error formatter of the Presto driver.
 pub struct PrestoErrorFormatter;
 
 impl PrestoErrorFormatter {

@@ -206,10 +206,14 @@ impl ConnectionSettings {
         let url = required_value(values, "url", "Coordinator URL")?;
         let endpoint =
             validate_endpoint(&url).map_err(|error| DbError::InvalidProfile(error.to_string()))?;
-        if endpoint.scheme() != "https" && values.get("password").is_some_and(|p| !p.is_empty()) {
+        if endpoint.scheme() != "https"
+            && values
+                .get("password")
+                .is_some_and(|password| !password.is_empty())
+        {
             return Err(DbError::InvalidProfile(format!(
                 "A password requires an https:// URL: {}",
-                product.password_over_http_reason
+                product.insecure_transport_reason
             )));
         }
         Ok(Self {
@@ -244,7 +248,6 @@ impl ConnectionSettings {
         values
     }
 
-    /// Opens a connection to the coordinator and proves it answers.
     pub fn connect(
         &self,
         product: &'static Product,

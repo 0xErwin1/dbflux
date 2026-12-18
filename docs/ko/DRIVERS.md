@@ -86,11 +86,11 @@ HTTP(S)를 통해 자체 호스팅 ClickHouse와 ClickHouse Cloud를 다루는 �
 
 ### Trino
 
-REST 클라이언트 프로토콜을 통해 Trino 코디네이터를 다루는 관계형 SQL 드라이버입니다. 카탈로그는 데이터베이스로 표시되고 스키마는 해당 테이블과 뷰를 묶으며, 메타데이터는 각 카탈로그의 `information_schema`에서 읽습니다. `nextUri` 페이지를 따라가고, 실행 중인 쿼리를 취소하며, 요청의 행 제한을 지키고, Trino 타입을 열 종류로 매핑해 정렬, 필터, 차트가 동작하게 합니다. 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 데이터 그리드는 구조화된 변경을 제공하지 않고 DBFlux는 DDL이나 트랜잭션 계약을 선언하지 않습니다. 편집기에 입력한 문은 그대로 실행됩니다. 자세한 내용은 [`crates/dbflux_driver_trino/README.md`](../crates/dbflux_driver_trino/README.md)를 참조하세요.
+REST 클라이언트 프로토콜을 통해 Trino 코디네이터를 다루는 관계형 SQL 드라이버입니다. 카탈로그는 데이터베이스로 표시되고 스키마는 해당 테이블과 뷰를 묶으며, 메타데이터는 각 카탈로그의 `information_schema`에서 읽습니다. `nextUri` 페이지를 따라가고, 실행 중인 쿼리를 취소하며, 요청의 행 제한을 지키고, Trino 타입을 열 종류로 매핑해 정렬, 필터, 차트가 동작하게 합니다. 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 데이터 그리드는 구조화된 변경을 제공하지 않고 DBFlux는 DDL이나 트랜잭션 계약을 선언하지 않습니다. 편집기에 입력한 문은 그대로 실행됩니다. 자세한 내용은 [`crates/dbflux_driver_trino/README.md`](../../crates/dbflux_driver_trino/README.md)를 참조하세요.
 
 ### Presto
 
-Trino와 같은 REST 클라이언트 프로토콜로 Presto 코디네이터를 다루는 관계형 SQL 드라이버로, Trino 드라이버를 복사하지 않고 그 클라이언트 위에 만들었습니다. 카탈로그, 스키마, 페이지 나누기, 취소, 행 제한, 열 종류는 Trino와 같게 동작합니다. 차이점은 드라이버 안에서 처리합니다: `X-Presto-` 헤더, `offset_clause_enabled` 세션 속성을 통해 문마다 활성화하는 `OFFSET`, Presto가 구문 오류로 보고하는 존재하지 않는 객체, JSON 텍스트로 도착하는 array, map, row 값입니다. Presto 0.300에서 검증했습니다. 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 데이터 그리드는 구조화된 변경을 제공하지 않고 DBFlux는 DDL이나 트랜잭션 계약을 선언하지 않습니다. 자세한 내용은 [`crates/dbflux_driver_presto/README.md`](../crates/dbflux_driver_presto/README.md)를 참고하세요.
+Trino와 같은 REST 클라이언트 프로토콜로 Presto 코디네이터를 다루는 관계형 SQL 드라이버로, Trino 드라이버를 복사하지 않고 그 클라이언트 위에 만들었습니다. 카탈로그, 스키마, 페이지 나누기, 취소, 행 제한, 열 종류는 Trino와 같게 동작합니다. 차이점은 드라이버 안에서 처리합니다: `X-Presto-` 헤더, `offset_clause_enabled` 세션 속성을 통해 문마다 활성화하는 `OFFSET`, Presto가 구문 오류로 보고하는 존재하지 않는 객체, JSON 텍스트로 도착하는 array, map, row 값입니다. Presto 0.300에서 검증했습니다. 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 데이터 그리드는 구조화된 변경을 제공하지 않고 DBFlux는 DDL이나 트랜잭션 계약을 선언하지 않습니다. 자세한 내용은 [`crates/dbflux_driver_presto/README.md`](../../crates/dbflux_driver_presto/README.md)를 참고하세요.
 
 ### TursoDB
 

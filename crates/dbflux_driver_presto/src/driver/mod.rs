@@ -22,7 +22,7 @@ pub static PRESTO: Product = Product {
     // Presto 0.300 reports a missing catalog, schema, table or column as
     // `SYNTAX_ERROR`.
     missing_objects_are_syntax_errors: true,
-    password_over_http_reason: "a password sent over plain HTTP would travel unencrypted",
+    insecure_transport_reason: "a password sent over plain HTTP would travel unencrypted",
 };
 
 pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| {
@@ -38,9 +38,6 @@ fn presto_metadata() -> &'static DriverMetadata {
     &METADATA
 }
 
-/// The connection form is the coordinator form the Trino driver declares: a
-/// URL, an optional catalog and schema, a request timeout, a user and an
-/// optional password.
 pub static PRESTO_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| TRINO_FORM.clone());
 
 pub struct PrestoDriver;

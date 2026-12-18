@@ -635,29 +635,29 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_presto_fields_and_password() {
-        let mut refs = HashMap::new();
-        refs.insert(
+        let mut value_references = HashMap::new();
+        value_references.insert(
             "url".to_string(),
             ValueRef::literal("https://presto.example.com"),
         );
-        refs.insert("user".to_string(), ValueRef::literal("analytics"));
-        refs.insert("catalog".to_string(), ValueRef::literal("hive"));
-        refs.insert("schema".to_string(), ValueRef::literal("web"));
-        refs.insert(
+        value_references.insert("user".to_string(), ValueRef::literal("analytics"));
+        value_references.insert("catalog".to_string(), ValueRef::literal("hive"));
+        value_references.insert("schema".to_string(), ValueRef::literal("web"));
+        value_references.insert(
             "request_timeout_seconds".to_string(),
             ValueRef::literal("45"),
         );
-        refs.insert(
+        value_references.insert(
             "password".to_string(),
             ValueRef::secret("stub", "presto-pass", None),
         );
 
         let mut profile = ConnectionProfile::new("presto", DbConfig::default_presto());
-        profile.value_refs = refs;
+        profile.value_refs = value_references;
         let resolver = test_resolver();
-        let ctx = ResolveContext::default();
+        let resolve_context = ResolveContext::default();
 
-        let (patched, password) = resolve_profile_values(&profile, &resolver, &ctx)
+        let (patched, password) = resolve_profile_values(&profile, &resolver, &resolve_context)
             .await
             .unwrap();
 

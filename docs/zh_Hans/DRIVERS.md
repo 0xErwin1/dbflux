@@ -83,11 +83,11 @@ AWS CloudWatch Logs 驱动程序，通过 `StartQuery` 执行查询，时间范�
 
 ### Trino
 
-面向 Trino 协调器的关系型 SQL 驱动程序，走其 REST 客户端协议。目录显示为数据库，Schema 把各自的表和视图分组；元数据从每个目录的 `information_schema` 读取。它会跟随 `nextUri` 分页，可取消正在运行的查询，遵守请求的行数限制，并把 Trino 类型映射为列类型，使排序、筛选与图表可用。写入取决于各目录背后的连接器，因此数据网格不提供结构化变更，DBFlux 也不声明 DDL 或事务契约；在编辑器中输入的语句仍会执行。参见 [`crates/dbflux_driver_trino/README.md`](../crates/dbflux_driver_trino/README.md)。
+面向 Trino 协调器的关系型 SQL 驱动程序，走其 REST 客户端协议。目录显示为数据库，Schema 把各自的表和视图分组；元数据从每个目录的 `information_schema` 读取。它会跟随 `nextUri` 分页，可取消正在运行的查询，遵守请求的行数限制，并把 Trino 类型映射为列类型，使排序、筛选与图表可用。写入取决于各目录背后的连接器，因此数据网格不提供结构化变更，DBFlux 也不声明 DDL 或事务契约；在编辑器中输入的语句仍会执行。参见 [`crates/dbflux_driver_trino/README.md`](../../crates/dbflux_driver_trino/README.md)。
 
 ### Presto
 
-面向 Presto 协调器的关系型 SQL 驱动程序，与 Trino 使用同一套 REST 客户端协议，并建立在 Trino 驱动程序的客户端之上，而不是复制它。目录、Schema、分页、取消、行数限制与列类型的行为与 Trino 相同。差异在驱动程序内部处理：`X-Presto-` 请求头、通过会话属性 `offset_clause_enabled` 逐条语句启用的 `OFFSET`、Presto 以语法错误形式报告的缺失对象，以及以 JSON 文本到达的 array、map 与 row 值。已在 Presto 0.300 上验证。写入取决于各目录背后的连接器，因此数据网格不提供结构化变更，DBFlux 也不声明 DDL 或事务契约。参见 [`crates/dbflux_driver_presto/README.md`](../crates/dbflux_driver_presto/README.md)。
+面向 Presto 协调器的关系型 SQL 驱动程序，与 Trino 使用同一套 REST 客户端协议，并建立在 Trino 驱动程序的客户端之上，而不是复制它。目录、Schema、分页、取消、行数限制与列类型的行为与 Trino 相同。差异在驱动程序内部处理：`X-Presto-` 请求头、通过会话属性 `offset_clause_enabled` 逐条语句启用的 `OFFSET`、Presto 以语法错误形式报告的缺失对象，以及以 JSON 文本到达的 array、map 与 row 值。已在 Presto 0.300 上验证。写入取决于各目录背后的连接器，因此数据网格不提供结构化变更，DBFlux 也不声明 DDL 或事务契约。参见 [`crates/dbflux_driver_presto/README.md`](../../crates/dbflux_driver_presto/README.md)。
 
 ### TursoDB
 

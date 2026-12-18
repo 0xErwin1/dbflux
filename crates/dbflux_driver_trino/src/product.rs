@@ -24,7 +24,7 @@ pub struct Product {
     pub missing_objects_are_syntax_errors: bool,
     /// Why a password may not travel over plain `http://`, shown after
     /// "A password requires an https:// URL: ".
-    pub password_over_http_reason: &'static str,
+    pub insecure_transport_reason: &'static str,
 }
 
 pub static TRINO: Product = Product {
@@ -34,7 +34,7 @@ pub static TRINO: Product = Product {
     metadata: crate::driver::trino_metadata,
     offset_session_property: None,
     missing_objects_are_syntax_errors: false,
-    password_over_http_reason: "Trino rejects password authentication over plain HTTP, and the password would travel unencrypted",
+    insecure_transport_reason: "Trino rejects password authentication over plain HTTP, and the password would travel unencrypted",
 };
 
 /// Whether `sql` uses the `OFFSET` keyword. A column or alias with that name
@@ -46,10 +46,27 @@ pub(crate) fn mentions_offset(sql: &str) -> bool {
 
 /// Whether a syntax error's message says an object is missing rather than
 /// that the statement is malformed.
+///
+/// A missing-object diagnostic ends with the phrase, while a parser error
+/// quotes the offending token and then lists what it expected, so a phrase
+/// inside quoted SQL never ends the message.
 pub(crate) fn is_missing_object_message(message: &str) -> bool {
-    ["does not exist", "cannot be resolved", "not registered"]
-        .iter()
-        .any(|phrase| message.contains(phrase))
+    let message = message.trim();
+    let diagnostic = match message.strip_prefix("line ") {
+        Some(rest) => rest.split_once(": ").map_or(message, |(_, text)| text),
+        None => message,
+    };
+
+    [
+        "mismatched input",
+        "extraneous input",
+        "no viable alternative",
+    ]
+    .iter()
+    .all(|parser_error| !diagnostic.starts_with(parser_error))
+        && ["does not exist", "cannot be resolved", "not registered"]
+            .iter()
+            .any(|phrase| diagnostic.ends_with(phrase))
 }
 
 #[cfg(test)]
@@ -74,6 +91,18 @@ mod tests {
             assert!(is_missing_object_message(message), "{message}");
         }
         assert!(!is_missing_object_message("line 1:1: mismatched input"));
+    }
+
+    #[test]
+    fn quoted_parser_input_is_not_a_missing_object() {
+        for message in [
+            "line 1:15: mismatched input ''does not exist''. Expecting: <identifier>",
+            "line 1:15: mismatched input ''does not exist''",
+            "line 1:8: extraneous input 'x cannot be resolved' expecting {<EOF>, ','}",
+            "line 1:8: no viable alternative at input 'f not registered'",
+        ] {
+            assert!(!is_missing_object_message(message), "{message}");
+        }
     }
 
     #[test]

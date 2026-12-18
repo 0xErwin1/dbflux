@@ -488,7 +488,7 @@ crates/
     src/types.rs            # Trino 타입 파싱 및 값 디코딩
     src/dialect.rs          # SQL 생성 방언
   dbflux_driver_presto/     # Trino 드라이버의 클라이언트 위에 만든 Presto 코디네이터 드라이버
-    src/driver.rs           # 메타데이터, 연결 폼, Presto 제품 정의
+    src/driver/mod.rs        # 메타데이터, 연결 폼, Presto 제품 정의
     src/error_formatter.rs  # Presto 오류 메시지
   dbflux_driver_turso/      # Hrana HTTP 기반 TursoDB / libSQL 원격 드라이버
     src/driver.rs           # 메타데이터, 연결 폼, URL 검증, 연결
@@ -1052,7 +1052,7 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 - DynamoDB: `aws-sdk-dynamodb` 드라이버로, 원격 DynamoDB를 위한 AWS 프로필/리전 지원과 로컬 에뮬레이터 및 테스트를 위한 선택적 엔드포인트 재정의를 제공합니다 (crates/dbflux_driver_dynamodb/src/driver.rs).
 - ClickHouse: `reqwest`를 사용하는 HTTP(S) 드라이버로, 동적 JSON 디코딩, 데이터베이스/테이블 탐색, 셀프호스티드 ClickHouse와 ClickHouse Cloud를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_clickhouse/src/driver.rs).
 - Trino: `reqwest`를 사용하는 REST 클라이언트 프로토콜 드라이버로, `nextUri` 폴링, 취소, `information_schema` 기반 카탈로그/스키마 탐색, Trino 코디네이터를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_trino/src/driver.rs).
-- Presto: Trino 드라이버의 클라이언트를 Presto의 헤더, `OFFSET` 처리, 오류 분류와 함께 재사용하는 REST 클라이언트 프로토콜 드라이버로, Presto 코디네이터를 지원합니다 (crates/dbflux_driver_presto/src/driver.rs).
+- Presto: Trino 드라이버의 클라이언트를 Presto의 헤더, `OFFSET` 처리, 오류 분류와 함께 재사용하는 REST 클라이언트 프로토콜 드라이버로, Presto 코디네이터를 지원합니다 (crates/dbflux_driver_presto/src/driver/mod.rs).
 - TursoDB: Hrana HTTP 위의 `turso_serverless` 드라이버로, 프로필별 Tokio 브리징, PRAGMA 기반 스키마 탐색, 타입이 지정된 CRUD, 대화형 트랜잭션을 위한 스트림별 실행 세션을 제공합니다 (crates/dbflux_driver_turso/src/connection.rs).
 - Amazon S3: `aws-sdk-s3` 드라이버로, AWS 프로필/SSO 또는 정적 자격 증명, S3 호환 엔드포인트(Cloudflare R2, MinIO)를 위한 엔드포인트 재정의와 경로 스타일 주소 지정, 버킷/개체 CRUD, presigned URL, 복사/버전 지원을 제공합니다 (crates/dbflux_driver_s3/src/driver.rs).
 - AWS Secrets: `aws-sdk-secretsmanager`와 `aws-sdk-ssm` 드라이버로, AWS 프로필/SSO 또는 정적 자격 증명과 엔드포인트 재정의, 페이지 나누기 시크릿 및 파라미터 목록, 세부 정보, 명시적 값 조회를 제공합니다 (crates/dbflux_driver_aws_secrets/src/driver/mod.rs).

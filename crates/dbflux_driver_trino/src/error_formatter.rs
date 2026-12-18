@@ -4,8 +4,6 @@ use crate::protocol::{ProtocolError, QueryFailure};
 
 use crate::product::{Product, TRINO, is_missing_object_message};
 
-/// Turns protocol failures into the user-facing errors of one product, named
-/// after it.
 #[derive(Clone, Copy)]
 pub struct CoordinatorErrors {
     product: &'static Product,
@@ -76,7 +74,6 @@ impl CoordinatorErrors {
     }
 }
 
-/// The error formatter of the Trino driver.
 pub struct TrinoErrorFormatter;
 
 impl TrinoErrorFormatter {

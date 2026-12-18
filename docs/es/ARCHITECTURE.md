@@ -516,7 +516,7 @@ crates/
     src/types.rs            # Trino type parsing and value decoding
     src/dialect.rs          # SQL generation dialect
   dbflux_driver_presto/     # Presto coordinator driver, built on the Trino driver's client
-    src/driver.rs           # Metadata, connection form, and the Presto product definition
+    src/driver/mod.rs        # Metadata, connection form, and the Presto product definition
     src/error_formatter.rs  # Presto error messages
   dbflux_driver_turso/      # TursoDB / libSQL remote driver over Hrana HTTP
     src/driver.rs           # Metadata, connection form, URL validation, connect
@@ -2023,7 +2023,7 @@ IA con una capa completa de gobernanza:
 - Presto: driver del protocolo REST de cliente que reutiliza el cliente del
   driver Trino con las cabeceras, el manejo de `OFFSET` y la clasificación de
   errores de Presto, para un coordinator Presto
-  (crates/dbflux_driver_presto/src/driver.rs).
+  (crates/dbflux_driver_presto/src/driver/mod.rs).
 - TursoDB: driver `turso_serverless` sobre Hrana HTTP con puente Tokio por
   perfil, descubrimiento de schema basado en PRAGMA, CRUD tipado y sesiones de
   ejecución por stream para transactions interactivas

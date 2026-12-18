@@ -159,7 +159,7 @@ ordenamiento, el filtrado y los charts funcionen. Las escrituras dependen del
 conector de cada catalog, así que la grilla de datos no ofrece mutaciones
 estructuradas y DBFlux no declara un contrato de DDL ni de transactions; las
 sentencias escritas en el editor igualmente se ejecutan. Ver
-[`crates/dbflux_driver_trino/README.md`](../crates/dbflux_driver_trino/README.md).
+[`crates/dbflux_driver_trino/README.md`](../../crates/dbflux_driver_trino/README.md).
 
 ### Presto
 
@@ -174,7 +174,7 @@ errores de sintaxis, y los valores array, map y row que llegan como texto JSON.
 Verificado con Presto 0.300. Las escrituras dependen del conector de cada
 catalog, así que la grilla de datos no ofrece mutaciones estructuradas y DBFlux
 no declara un contrato de DDL ni de transactions. Ver
-[`crates/dbflux_driver_presto/README.md`](../crates/dbflux_driver_presto/README.md).
+[`crates/dbflux_driver_presto/README.md`](../../crates/dbflux_driver_presto/README.md).
 
 ### TursoDB
 
