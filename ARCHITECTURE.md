@@ -481,6 +481,13 @@ crates/
     src/connection.rs       # Query execution and system-catalog discovery
     src/types.rs            # ClickHouse type parsing and value decoding
     src/dialect.rs          # SQL generation dialect
+  dbflux_driver_trino/      # Trino coordinator driver over the REST client protocol
+    src/driver.rs           # Metadata, connection form, URL and password validation, connect
+    src/connection.rs       # Query execution, read-only gate, cancellation, result mapping
+    src/introspection.rs    # Catalog, schema, table, and column discovery from information_schema
+    src/protocol/           # Statement POST, nextUri polling, retries, session headers, cancel
+    src/types.rs            # Trino type parsing and value decoding
+    src/dialect.rs          # SQL generation dialect
   dbflux_driver_turso/      # TursoDB / libSQL remote driver over Hrana HTTP
     src/driver.rs           # Metadata, connection form, URL validation, connect
     src/connection.rs       # Tokio bridge, batch execution, schema discovery, CRUD, error mapping
@@ -929,6 +936,10 @@ The channel/branding model is a runtime seam: UI and app code read `ReleaseChann
   - Uses ClickHouse's HTTP(S) interface and dynamic JSON result decoding for arbitrary schemas
   - Discovers databases, tables, views, columns, and engine metadata without representing databases as schemas
   - Supports read-oriented SQL and visual SELECT generation; structured mutations, DDL, transactions, SSH tunneling, and generic query parameters are not exposed
+- **Trino**: `crates/dbflux_driver_trino/` — `DatabaseCategory::Relational` and `QueryLanguage::Sql` driver for a Trino coordinator:
+  - Speaks the REST client protocol with `reqwest`: posts the statement, follows `nextUri` until the result completes, retries 429/502/503/504 a bounded number of times, and cancels with `DELETE` on the latest `nextUri`
+  - Catalogs are databases and schemas group tables and views under `SchemaLoadingStrategy::LazyPerDatabase`, discovered from each catalog's `information_schema`; `USE` and `SET SESSION` change the session for the following requests
+  - Declares no mutation, DDL, or transaction contract, because writes depend on the connector behind each catalog; a request that requires read-only execution only sends statements classified as reads
 - **TursoDB**: `crates/dbflux_driver_turso/` — `DatabaseCategory::Relational` and `QueryLanguage::Sql` driver for Turso Cloud and self-hosted `sqld`:
   - Wraps the async `turso_serverless` SDK behind the synchronous `Connection` contract with one Tokio runtime per profile; futures are driven from a scoped thread when the caller is already inside a Tokio context
   - Implements `ExecutionSessionFactory` on the root connection: every isolated session is a fresh Hrana stream, so editor transactions, grid CRUD, and MCP operations never share server-side transaction state
@@ -1059,6 +1070,7 @@ DBFlux supports the Model Context Protocol (MCP) for AI client integration with 
 - Redis: `redis` driver with key-value API for all Redis types, variadic commands, keyspace support, key scanning, and command generation (crates/dbflux_driver_redis/src/driver.rs).
 - DynamoDB: `aws-sdk-dynamodb` driver with AWS profile/region support for remote DynamoDB, plus optional endpoint override for local emulators and tests (crates/dbflux_driver_dynamodb/src/driver.rs).
 - ClickHouse: HTTP(S) driver using `reqwest` with dynamic JSON decoding, database/table discovery, and read-oriented SQL support for self-hosted ClickHouse and ClickHouse Cloud (crates/dbflux_driver_clickhouse/src/driver.rs).
+- Trino: REST client protocol driver using `reqwest` with `nextUri` polling, cancellation, catalog/schema discovery from `information_schema`, and read-oriented SQL support for a Trino coordinator (crates/dbflux_driver_trino/src/driver.rs).
 - TursoDB: `turso_serverless` driver over Hrana HTTP with per-profile Tokio bridging, PRAGMA-based schema discovery, typed CRUD, and per-stream execution sessions for interactive transactions (crates/dbflux_driver_turso/src/connection.rs).
 - DuckDB: bundled `duckdb` driver for files, in-memory databases, and DuckLake catalogs, with one shared instance per file, catalog-per-database discovery, query cancellation, and read-only transactions (crates/dbflux_driver_duckdb/src/connection.rs).
 - Amazon S3: `aws-sdk-s3` driver with AWS profile/SSO or static credentials, endpoint override and path-style addressing for S3-compatible endpoints (Cloudflare R2, MinIO), bucket/object CRUD, presigned URLs, and copy/versions support (crates/dbflux_driver_s3/src/driver.rs).
@@ -1073,7 +1085,7 @@ DBFlux supports the Model Context Protocol (MCP) for AI client integration with 
 ## Configuration
 
 - Workspace settings: `Cargo.toml` defines workspace members and shared dependencies.
-- App features: `crates/dbflux/Cargo.toml` gates `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `s3`, `aws_secrets`, `lua`, `aws`, and `mcp` (enabled by default in this branch).
+- App features: `crates/dbflux/Cargo.toml` gates `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `trino`, `s3`, `aws_secrets`, `lua`, `aws`, and `mcp` (enabled by default in this branch).
 - Runtime data: All runtime configuration is stored in `~/.local/share/dbflux/dbflux.db` (single SQLite file).
   - `cfg_connection_profiles` + child tables (auth, proxy, SSH bindings)
   - `cfg_auth_profiles` (provider-agnostic auth profile storage)

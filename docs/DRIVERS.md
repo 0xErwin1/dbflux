@@ -44,6 +44,7 @@ The capability flags listed below are exactly the ones each driver's
 | CloudWatch Logs | Log Stream | Sql (metadata default) | Auth | AWS-managed; executes Logs Insights QL, OpenSearch PPL, and OpenSearch SQL via editor-managed source context; no query cancellation yet. |
 | InfluxDB | Time Series | InfluxQuery | Auth, multiple databases, pagination, CSV/JSON export | v1 and v2 in one crate; InfluxQL on both, Flux on v2 only; read-only (no INSERT/UPDATE/DELETE); no transactions. |
 | ClickHouse | Relational | SQL | Multiple databases, views, auth, pagination, sorting, filtering, grouping, joins, CTEs, windows, CSV/JSON export | HTTP(S), including ClickHouse Cloud; read-oriented DBFlux integration with no structured mutations, DDL, transactions, SSH tunneling, or query parameters. |
+| Trino | Relational | SQL | Multiple databases (catalogs), schemas, views, auth (password over HTTPS), pagination, sorting, filtering, grouping, joins, CTEs, windows, CSV/JSON export, query cancellation, row limits | REST client protocol to a coordinator; writes depend on the connector behind each catalog, so no structured mutations, DDL, or transactions are offered; no SSH tunneling, query parameters, Kerberos/OAuth/JWT, or spooling protocol. |
 | TursoDB | Relational | SQL | Auth token, views, indexes, foreign keys, check/unique constraints, prepared statements, insert/update/delete, pagination, sorting, filtering, CSV/JSON export, transactions, transactional DDL, multi-statement | Remote Turso / libSQL over HTTP (`libsql://`, or `http://` for a local `sqld`); interactive transactions run on per-document server streams; no query cancellation, SSH tunnel, replicas, or database switching. |
 | DuckDB | Relational | SQL | Multiple databases, schemas, views, indexes, foreign keys, check/unique constraints, prepared statements, insert/update/delete with RETURNING, pagination, sorting, filtering, CSV/JSON export, transactions, transactional DDL, query cancellation, row limits, read-only enforcement, multi-statement | Embedded file or in-memory database; attaches a DuckLake catalog on connect; only one process can hold a file for writing; no statement timeouts. |
 | Amazon S3 | Object Storage | Custom("S3") | Auth (profile/SSO or static credentials, custom endpoint), bucket browsing, paginated object navigation, preview, full CRUD, presigned URLs | S3-compatible (Cloudflare R2, MinIO); no multipart upload/transfers panel, no embedded PDF viewer, no lifecycle/ACL management or S3 Select. |
@@ -139,6 +140,18 @@ and supports read-oriented SQL workflows with pagination and visual SELECT
 generation. Structured mutations, DDL, transactions, SSH tunneling, and generic
 query parameters are not supported in this initial scope. See
 [`crates/dbflux_driver_clickhouse/README.md`](../crates/dbflux_driver_clickhouse/README.md).
+
+### Trino
+
+Relational SQL driver for a Trino coordinator over its REST client protocol.
+Catalogs appear as databases and schemas group their tables and views; metadata
+is read from each catalog's `information_schema`. It follows `nextUri` pages,
+cancels a running query, honours the request row limit, and maps Trino types to
+column kinds so sorting, filtering, and charts work. Writes depend on the
+connector behind each catalog, so the data grid offers no structured mutations
+and DBFlux declares no DDL or transaction contract; statements typed in the
+editor still run. See
+[`crates/dbflux_driver_trino/README.md`](../crates/dbflux_driver_trino/README.md).
 
 ### TursoDB
 

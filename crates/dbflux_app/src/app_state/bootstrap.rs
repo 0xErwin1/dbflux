@@ -65,6 +65,8 @@ use dbflux_driver_redshift::RedshiftDriver;
 use dbflux_driver_clickhouse::ClickHouseDriver;
 #[cfg(feature = "duckdb")]
 use dbflux_driver_duckdb::DuckDbDriver;
+#[cfg(feature = "trino")]
+use dbflux_driver_trino::TrinoDriver;
 #[cfg(feature = "turso")]
 use dbflux_driver_turso::TursoDriver;
 
@@ -1334,6 +1336,11 @@ impl AppState {
         #[cfg(feature = "clickhouse")]
         {
             drivers.insert("clickhouse".to_string(), Arc::new(ClickHouseDriver::new()));
+        }
+
+        #[cfg(feature = "trino")]
+        {
+            drivers.insert("trino".to_string(), Arc::new(TrinoDriver::new()));
         }
 
         #[cfg(feature = "turso")]

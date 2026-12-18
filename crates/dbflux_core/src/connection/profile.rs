@@ -30,6 +30,7 @@ pub enum DbKind {
     Turso,
     DuckDB,
     AwsSecrets,
+    Trino,
 }
 
 impl DbKind {
@@ -51,6 +52,7 @@ impl DbKind {
             DbKind::Turso => "TursoDB",
             DbKind::DuckDB => "DuckDB",
             DbKind::AwsSecrets => "AWS Secrets",
+            DbKind::Trino => "Trino",
         }
     }
 }
@@ -616,6 +618,19 @@ pub enum DbConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_timeout_seconds: Option<u64>,
     },
+    /// Trino coordinator reached over its REST client protocol.
+    Trino {
+        url: String,
+        user: String,
+        /// Initial catalog, sent as `X-Trino-Catalog`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        /// Initial schema, sent as `X-Trino-Schema`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_timeout_seconds: Option<u64>,
+    },
     /// Remote Turso endpoint; its auth token is only stored in the canonical keyring slot.
     Turso { url: String },
     /// Embedded DuckDB database, optionally with a DuckLake catalog attached.
@@ -684,6 +699,7 @@ impl DbConfig {
             DbConfig::Redshift { .. } => DbKind::Redshift,
             DbConfig::S3 { .. } => DbKind::S3,
             DbConfig::ClickHouse { .. } => DbKind::ClickHouse,
+            DbConfig::Trino { .. } => DbKind::Trino,
             DbConfig::Turso { .. } => DbKind::Turso,
             DbConfig::DuckDB { .. } => DbKind::DuckDB,
             DbConfig::AwsSecrets { .. } => DbKind::AwsSecrets,
@@ -720,6 +736,7 @@ impl DbConfig {
             | DbConfig::InfluxDB { .. }
             | DbConfig::S3 { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::AwsSecrets { .. }
@@ -911,6 +928,16 @@ impl DbConfig {
         }
     }
 
+    pub fn default_trino() -> Self {
+        DbConfig::Trino {
+            url: "http://localhost:8080".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        }
+    }
+
     pub fn ssh_tunnel(&self) -> Option<&SshTunnelConfig> {
         match self {
             DbConfig::Postgres { ssh_tunnel, .. }
@@ -926,6 +953,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -966,6 +994,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -1019,6 +1048,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {}
@@ -1065,6 +1095,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => false,
@@ -1087,6 +1118,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -1143,6 +1175,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {}
@@ -1154,7 +1187,7 @@ impl DbConfig {
     /// Returns the extracted password when one was present and updates the
     /// stored URI in-place to a sanitized form without the password.
     pub fn strip_uri_password(&mut self) -> Option<String> {
-        if let DbConfig::ClickHouse { url, user, .. } = self {
+        if let DbConfig::ClickHouse { url, user, .. } | DbConfig::Trino { url, user, .. } = self {
             let (sanitized_uri, extracted_password) = strip_password_from_uri(url);
             if extracted_password.is_some() {
                 if let Some(username) = uri_username(url) {
@@ -1179,6 +1212,7 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {
@@ -1216,6 +1250,7 @@ impl DbConfig {
             DbConfig::DynamoDB { .. } | DbConfig::CloudWatchLogs { .. } => None,
             DbConfig::InfluxDB { default_bucket, .. } => default_bucket.clone(),
             DbConfig::ClickHouse { database, .. } => Some(database.clone()),
+            DbConfig::Trino { catalog, .. } => catalog.clone(),
             DbConfig::S3 { .. } | DbConfig::Turso { .. } => None,
             DbConfig::External { .. } => None,
         }
@@ -1424,6 +1459,19 @@ impl DbConfig {
                 url,
                 user,
                 database: database.to_string(),
+                request_timeout_seconds,
+            }),
+            DbConfig::Trino {
+                url,
+                user,
+                schema,
+                request_timeout_seconds,
+                ..
+            } => Ok(DbConfig::Trino {
+                url,
+                user,
+                catalog: Some(database.to_string()),
+                schema,
                 request_timeout_seconds,
             }),
             _ => Err("Changing database is not supported for this database type".to_string()),
@@ -1889,6 +1937,7 @@ impl ConnectionProfile {
             DbKind::Redshift => "redshift",
             DbKind::S3 => "s3",
             DbKind::ClickHouse => "clickhouse",
+            DbKind::Trino => "trino",
             DbKind::Turso => "turso",
             DbKind::DuckDB => "duckdb",
             DbKind::AwsSecrets => "aws_secrets",
@@ -2093,6 +2142,46 @@ mod tests {
     }
 
     #[test]
+    fn default_trino_uses_coordinator_defaults_without_ssh() {
+        let config = DbConfig::default_trino();
+
+        let DbConfig::Trino {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
+        } = &config
+        else {
+            panic!("expected DbConfig::Trino");
+        };
+
+        assert_eq!(url, "http://localhost:8080");
+        assert_eq!(user, "dbflux");
+        assert_eq!(*catalog, None);
+        assert_eq!(*schema, None);
+        assert_eq!(*request_timeout_seconds, None);
+        assert_eq!(config.kind(), DbKind::Trino);
+        assert_eq!(DbKind::Trino.display_name(), "Trino");
+        assert!(!config.has_ssh_tunnel());
+        assert_eq!(config.host_port(), None);
+        assert_eq!(config.database(), None);
+        assert_eq!(
+            ConnectionProfile::builtin_driver_id_for_kind(DbKind::Trino),
+            "trino"
+        );
+    }
+
+    #[test]
+    fn trino_with_database_sets_the_catalog() {
+        let config = DbConfig::default_trino()
+            .with_database("hive")
+            .expect("Trino supports switching catalog");
+
+        assert_eq!(config.database().as_deref(), Some("hive"));
+    }
+
+    #[test]
     fn ssh_tunnel_config_without_alias_field_deserializes_with_none() {
         // A tunnel config serialized before migration 044 carries no
         // `ssh_config_host` field; it must still deserialize.
@@ -2164,6 +2253,7 @@ mod tests {
             DbConfig::default_influxdb(),
             DbConfig::default_s3(),
             DbConfig::default_clickhouse(),
+            DbConfig::default_trino(),
             DbConfig::default_turso(),
             DbConfig::External {
                 kind: DbKind::Postgres,
@@ -2650,6 +2740,26 @@ mod tests {
             config,
             DbConfig::ClickHouse { ref url, ref user, .. }
                 if url == "https://clickhouse.example.com:8443" && user == "alice"
+        ));
+    }
+
+    #[test]
+    fn strip_uri_password_moves_trino_credentials_out_of_url() {
+        let mut config = DbConfig::Trino {
+            url: "https://alice:p%40ss@trino.example.com:8443".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        };
+
+        let extracted = config.strip_uri_password();
+
+        assert_eq!(extracted.as_deref(), Some("p@ss"));
+        assert!(matches!(
+            config,
+            DbConfig::Trino { ref url, ref user, .. }
+                if url == "https://trino.example.com:8443" && user == "alice"
         ));
     }
 

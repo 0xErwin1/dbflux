@@ -199,7 +199,7 @@ impl Connection for FakeConnection {
             DbKind::DynamoDB | DbKind::CloudWatchLogs | DbKind::S3 | DbKind::AwsSecrets => {
                 SchemaLoadingStrategy::SingleDatabase
             }
-            DbKind::ClickHouse | DbKind::DuckDB | DbKind::InfluxDB => {
+            DbKind::ClickHouse | DbKind::Trino | DbKind::DuckDB | DbKind::InfluxDB => {
                 SchemaLoadingStrategy::LazyPerDatabase
             }
             DbKind::Turso => SchemaLoadingStrategy::SingleDatabase,

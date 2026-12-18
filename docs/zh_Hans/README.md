@@ -84,6 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/instal
 - **DynamoDB**，支持表浏览、条目增删改查与 AWS 身份验证
 - **InfluxDB** v1 与 v2（v1 为 InfluxQL，v2 为 InfluxQL + Flux）
 - **ClickHouse** 与 ClickHouse Cloud，基于 HTTP(S)，支持数据库 / 表发现、可视化 SELECT 与显式的原始 SQL 执行
+- **Trino** 协调器，基于 REST 客户端协议，支持目录 / Schema 浏览、分页结果、取消与显式的原始 SQL 执行
 - **TursoDB** 与 libSQL（`sqld`），基于 HTTP，支持 Schema 发现、类型化增删改查以及按编辑器标签页隔离的交互式事务
 - **DuckDB** 文件与内存数据库，连接时可挂载 DuckLake 目录
 - **CloudWatch Logs**，支持日志组 / 流浏览与事件流

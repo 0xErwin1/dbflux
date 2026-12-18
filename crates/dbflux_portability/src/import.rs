@@ -2185,6 +2185,7 @@ encryption = "none"
             (DbKind::Redshift, "Redshift", "redshift"),
             (DbKind::S3, "S3", "s3"),
             (DbKind::ClickHouse, "ClickHouse", "clickhouse"),
+            (DbKind::Trino, "Trino", "trino"),
             (DbKind::Turso, "Turso", "turso"),
         ];
 

@@ -480,6 +480,13 @@ crates/
     src/connection.rs       # 쿼리 실행 및 시스템 카탈로그 탐색
     src/types.rs            # ClickHouse 타입 파싱 및 값 디코딩
     src/dialect.rs          # SQL 생성 방언
+  dbflux_driver_trino/      # REST 클라이언트 프로토콜 기반 Trino 코디네이터 드라이버
+    src/driver.rs           # 메타데이터, 연결 폼, URL 및 비밀번호 검증, 연결
+    src/connection.rs       # 쿼리 실행, 읽기 전용 게이트, 취소, 결과 매핑
+    src/introspection.rs    # information_schema 기반 카탈로그, 스키마, 테이블, 열 탐색
+    src/protocol/           # 문 POST, nextUri 폴링, 재시도, 세션 헤더, 취소
+    src/types.rs            # Trino 타입 파싱 및 값 디코딩
+    src/dialect.rs          # SQL 생성 방언
   dbflux_driver_turso/      # Hrana HTTP 기반 TursoDB / libSQL 원격 드라이버
     src/driver.rs           # 메타데이터, 연결 폼, URL 검증, 연결
     src/connection.rs       # Tokio 브리지, 일괄 처리 실행, 스키마 탐색, CRUD, 오류 매핑
@@ -909,6 +916,10 @@ stateDiagram-v2
   - 임의의 스키마를 위해 ClickHouse의 HTTP(S) 인터페이스와 동적 JSON 결과 디코딩을 사용합니다
   - 데이터베이스를 스키마로 표현하지 않고 데이터베이스, 테이블, 뷰, 열, 엔진 메타데이터를 탐색합니다
   - 읽기 중심 SQL과 시각적 SELECT 생성을 지원하며, 구조화된 변경, DDL, 트랜잭션, SSH 터널링, 일반 쿼리 매개변수는 노출되지 않습니다
+- **Trino**: `crates/dbflux_driver_trino/` — Trino 코디네이터를 위한 `DatabaseCategory::Relational`, `QueryLanguage::Sql` 드라이버입니다:
+  - `reqwest`로 REST 클라이언트 프로토콜을 사용합니다: 문을 전송하고, 결과가 완료될 때까지 `nextUri`를 따라가며, 429/502/503/504를 제한된 횟수만큼 재시도하고, 마지막 `nextUri`에 `DELETE`를 보내 취소합니다
+  - 카탈로그는 데이터베이스이고 스키마는 `SchemaLoadingStrategy::LazyPerDatabase` 아래에서 테이블과 뷰를 묶으며, 각 카탈로그의 `information_schema`에서 탐색합니다; `USE`와 `SET SESSION`은 이후 요청의 세션을 바꿉니다
+  - 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 변경, DDL, 트랜잭션 계약을 선언하지 않으며, 읽기 전용 실행을 요구하는 요청은 읽기로 분류된 문만 전송합니다
 - **TursoDB**: `crates/dbflux_driver_turso/` — Turso Cloud와 자체 호스팅 `sqld`를 위한 `DatabaseCategory::Relational`, `QueryLanguage::Sql` 드라이버입니다:
   - 비동기 `turso_serverless` SDK를 프로필당 하나의 Tokio 런타임과 함께 동기 `Connection` 계약 뒤로 감쌉니다; 호출자가 이미 Tokio 컨텍스트 안에 있을 때는 스코프드 스레드에서 퓨처가 구동됩니다
   - 루트 연결에 `ExecutionSessionFactory`를 구현합니다: 격리된 세션마다 새로운 Hrana 스트림이므로, 편집기 트랜잭션, 그리드 CRUD, MCP 작업이 서버 측 트랜잭션 상태를 공유하지 않습니다
@@ -1033,6 +1044,7 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 - Redis: `redis` 드라이버로, 모든 Redis 타입에 대한 키-값 API, 가변 인자 명령, 키스페이스 지원, 키 스캔, 명령 생성을 제공합니다 (crates/dbflux_driver_redis/src/driver.rs).
 - DynamoDB: `aws-sdk-dynamodb` 드라이버로, 원격 DynamoDB를 위한 AWS 프로필/리전 지원과 로컬 에뮬레이터 및 테스트를 위한 선택적 엔드포인트 재정의를 제공합니다 (crates/dbflux_driver_dynamodb/src/driver.rs).
 - ClickHouse: `reqwest`를 사용하는 HTTP(S) 드라이버로, 동적 JSON 디코딩, 데이터베이스/테이블 탐색, 셀프호스티드 ClickHouse와 ClickHouse Cloud를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_clickhouse/src/driver.rs).
+- Trino: `reqwest`를 사용하는 REST 클라이언트 프로토콜 드라이버로, `nextUri` 폴링, 취소, `information_schema` 기반 카탈로그/스키마 탐색, Trino 코디네이터를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_trino/src/driver.rs).
 - TursoDB: Hrana HTTP 위의 `turso_serverless` 드라이버로, 프로필별 Tokio 브리징, PRAGMA 기반 스키마 탐색, 타입이 지정된 CRUD, 대화형 트랜잭션을 위한 스트림별 실행 세션을 제공합니다 (crates/dbflux_driver_turso/src/connection.rs).
 - Amazon S3: `aws-sdk-s3` 드라이버로, AWS 프로필/SSO 또는 정적 자격 증명, S3 호환 엔드포인트(Cloudflare R2, MinIO)를 위한 엔드포인트 재정의와 경로 스타일 주소 지정, 버킷/개체 CRUD, presigned URL, 복사/버전 지원을 제공합니다 (crates/dbflux_driver_s3/src/driver.rs).
 - AWS Secrets: `aws-sdk-secretsmanager`와 `aws-sdk-ssm` 드라이버로, AWS 프로필/SSO 또는 정적 자격 증명과 엔드포인트 재정의, 페이지 나누기 시크릿 및 파라미터 목록, 세부 정보, 명시적 값 조회를 제공합니다 (crates/dbflux_driver_aws_secrets/src/driver/mod.rs).
@@ -1046,7 +1058,7 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 ## 구성
 
 - 워크스페이스 설정: `Cargo.toml`은 워크스페이스 멤버와 공유 종속성을 정의합니다.
-- 앱 기능: `crates/dbflux/Cargo.toml`은 `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `s3`, `aws_secrets`, `lua`, `aws`, `mcp` 기능 플래그를 게이트합니다 (이 브랜치에서 기본 활성화).
+- 앱 기능: `crates/dbflux/Cargo.toml`은 `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `trino`, `s3`, `aws_secrets`, `lua`, `aws`, `mcp` 기능 플래그를 게이트합니다 (이 브랜치에서 기본 활성화).
 - 런타임 데이터: 모든 런타임 구성은 `~/.local/share/dbflux/dbflux.db`(단일 SQLite 파일)에 저장됩니다.
   - `cfg_connection_profiles` + 하위 테이블 (인증, 프록시, SSH 바인딩)
   - `cfg_auth_profiles` (제공자에 구애받지 않는 인증 프로필 저장소)
