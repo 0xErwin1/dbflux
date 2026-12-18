@@ -541,6 +541,9 @@ pub(super) struct ProfileSetup {
     pub(super) via_proxy: bool,
     /// Whether the profile's password resolves through the encrypted store.
     pub(super) via_store: bool,
+    /// How often the daemon looks for events to push; the server's default
+    /// when `None`.
+    pub(super) event_poll: Option<Duration>,
 }
 
 /// The passphrase of the store [`Harness::initialize_store`] creates.
@@ -561,6 +564,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "driver_tunnel",
     "copy_inline_access",
     "store_status",
+    "push_events",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -667,6 +671,9 @@ impl Harness {
         }
         if let Some(ttl) = setup.confirmation_ttl {
             server = server.with_confirmation_ttl(ttl);
+        }
+        if let Some(interval) = setup.event_poll {
+            server = server.with_event_poll_interval(interval);
         }
         if let Some(bytes) = setup.retained_budget {
             server = server.with_retained_budget(bytes);
@@ -810,6 +817,31 @@ impl Peer {
             return None;
         }
         Some(serde_json::from_str(&line).expect("the daemon sends valid JSON"))
+    }
+
+    /// The next event frame, whether it was read while waiting for an answer
+    /// or arrives now.
+    pub(super) async fn next_event(&mut self) -> Value {
+        if let Some(position) = self.unclaimed.iter().position(|frame| frame["type"] == "event")
+        {
+            return self.unclaimed.remove(position);
+        }
+        loop {
+            let frame = self
+                .read_line()
+                .await
+                .expect("the connection stays open until the event");
+            if frame["type"] == "event" {
+                return frame;
+            }
+            self.unclaimed.push(frame);
+        }
+    }
+
+    /// How many frames were read while waiting for an answer and not yet
+    /// claimed by anything.
+    pub(super) fn unclaimed_frames(&self) -> usize {
+        self.unclaimed.len()
     }
 
     /// Sends one operation without waiting for its answer; returns its id.

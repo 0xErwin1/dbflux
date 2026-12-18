@@ -13,7 +13,9 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
 
-use dbflux_ipc::daemon_socket::{MAX_FRAME_BYTES, OperatorResponse, error_code};
+use dbflux_ipc::daemon_socket::{
+    MAX_FRAME_BYTES, OperatorEventFrame, OperatorResponse, error_code,
+};
 
 /// The message a refused frame carries.
 pub(super) const FRAME_LIMIT_MESSAGE: &str =
@@ -221,6 +223,22 @@ fn find_newline(bytes: &[u8], from: usize) -> Option<usize> {
 /// lose every other request in flight. It is replaced by a
 /// `response_too_large` error carrying the same id, so the peer learns what
 /// happened and the connection stays usable.
+/// Writes one event frame. An event is a summary, so one that does not fit the
+/// frame cap is a bug and fails the write instead of being cut.
+pub(crate) async fn write_event_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &OperatorEventFrame,
+) -> io::Result<()> {
+    let mut bytes = ZeroizingBuffer::new();
+    serde_json::to_writer(&mut bytes, frame).map_err(io::Error::other)?;
+    if bytes.as_slice().len() > MAX_FRAME_BYTES {
+        return Err(io::Error::other("an event frame is over the frame cap"));
+    }
+    bytes.push(b'\n');
+    writer.write_all(bytes.as_slice()).await?;
+    writer.flush().await
+}
+
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &OperatorResponse,

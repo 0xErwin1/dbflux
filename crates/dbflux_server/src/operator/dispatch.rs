@@ -103,7 +103,14 @@ impl OperatorServer {
                     capabilities,
                 } => {
                     features = ClientFeatures::declared(&capabilities);
-                    answer_hello(
+                    let subscription = if features.push_events
+                        && protocol_version == OPERATOR_PROTOCOL_VERSION
+                    {
+                        Some(self.register_events(identity.connection_id).await)
+                    } else {
+                        None
+                    };
+                    let answered = answer_hello(
                         writer,
                         &handshake,
                         id,
@@ -111,7 +118,15 @@ impl OperatorServer {
                         &client_name,
                         identity.connection_id,
                     )
-                    .await
+                    .await;
+                    if answered && let Some(subscription) = subscription {
+                        statements.remember(Self::start_event_writer(
+                            subscription,
+                            writer,
+                            dispatch_ended,
+                        ));
+                    }
+                    answered
                 }
                 OperatorOp::ExecuteStatement {
                     session_id,

@@ -175,6 +175,7 @@ impl OperatorServer {
                 .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
         }
         lock_or_recover(&self.unlock_throttle).record_success(uid);
+        self.events.nudge();
         Ok(())
     }
 

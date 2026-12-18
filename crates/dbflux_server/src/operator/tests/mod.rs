@@ -8,6 +8,8 @@ mod audit;
 mod confirmation;
 mod copy;
 #[cfg(feature = "postgres")]
+mod events;
+#[cfg(feature = "postgres")]
 mod harness;
 mod limits;
 #[cfg(feature = "postgres")]

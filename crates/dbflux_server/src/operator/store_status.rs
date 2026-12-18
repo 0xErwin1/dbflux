@@ -10,6 +10,7 @@ use dbflux_core::{ConnectionProfile, ValueRef};
 use dbflux_ipc::daemon_socket::{OperatorReply, StoreState};
 
 use super::OperatorServer;
+use super::events::StoreSnapshot;
 use crate::store::{STORE_PROVIDER_ID, StoreStatus};
 
 /// What the store's state is, in the protocol's terms.
@@ -38,10 +39,8 @@ fn needs_the_store(profile: &ConnectionProfile) -> bool {
 }
 
 impl OperatorServer {
-    /// The `store_status` reply: the state, when the daemon started, how many
-    /// profiles the store's state makes unavailable, and how many resolutions
-    /// the agent socket was refused.
-    pub(super) async fn store_status(&self) -> OperatorReply {
+    /// What the store's state and its counters are now.
+    pub(super) async fn store_snapshot(&self) -> StoreSnapshot {
         let state = state_of(self.store.status());
         let unavailable_profiles = if state == StoreState::Unlocked {
             0
@@ -54,11 +53,23 @@ impl OperatorServer {
                 .count();
             u32::try_from(count).unwrap_or(u32::MAX)
         };
-        OperatorReply::StoreStatus {
+        StoreSnapshot {
             state,
-            started_at_epoch_ms: self.started_at_epoch_ms,
             unavailable_profiles,
             agent_calls_refused: self.store.agent_refusals(),
+        }
+    }
+
+    /// The `store_status` reply: the state, when the daemon started, how many
+    /// profiles the store's state makes unavailable, and how many resolutions
+    /// the agent socket was refused.
+    pub(super) async fn store_status(&self) -> OperatorReply {
+        let snapshot = self.store_snapshot().await;
+        OperatorReply::StoreStatus {
+            state: snapshot.state,
+            started_at_epoch_ms: self.started_at_epoch_ms,
+            unavailable_profiles: snapshot.unavailable_profiles,
+            agent_calls_refused: snapshot.agent_calls_refused,
         }
     }
 }

@@ -36,6 +36,7 @@ mod confirmation;
 mod connect;
 mod copy;
 mod dispatch;
+mod events;
 mod governance;
 mod inline_access;
 mod limits;
@@ -112,6 +113,7 @@ struct ClientFeatures {
     driver_tunnel: bool,
     copy_inline_access: bool,
     store_status: bool,
+    push_events: bool,
 }
 
 impl ClientFeatures {
@@ -123,6 +125,7 @@ impl ClientFeatures {
             driver_tunnel: capabilities.contains(&OperatorCapability::DriverTunnel),
             copy_inline_access: capabilities.contains(&OperatorCapability::CopyInlineAccess),
             store_status: capabilities.contains(&OperatorCapability::StoreStatus),
+            push_events: capabilities.contains(&OperatorCapability::PushEvents),
         }
     }
 }

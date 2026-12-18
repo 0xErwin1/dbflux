@@ -712,3 +712,63 @@ async fn the_hello_declares_the_driver_tunnel() {
         other => panic!("not a hello: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn events_arrive_on_their_own_stream_and_never_disturb_a_reply() {
+    use dbflux_ipc::daemon_socket::OperatorEvent;
+
+    let (result, log) = connect(Script::EventsAroundReplies).await;
+    let (client, _) = connected(result);
+    let mut events = client.events();
+
+    let reply = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("the reply is matched to its request");
+    assert!(matches!(reply, OperatorReply::Profiles { .. }), "{reply:?}");
+
+    let first = events.recv().await.expect("the first event");
+    assert_eq!(first.sequence, 1);
+    assert!(
+        matches!(first.event, OperatorEvent::ApprovalPending { .. }),
+        "{first:?}"
+    );
+    // The event this build does not know is not delivered; the sequence goes on.
+    let next = events.recv().await.expect("the next event");
+    assert_eq!(next.sequence, 3, "{next:?}");
+    assert!(
+        matches!(next.event, OperatorEvent::ApprovalExpired { .. }),
+        "{next:?}"
+    );
+    assert!(!client.is_closed());
+    assert_eq!(log.violations(), Vec::new());
+}
+
+#[tokio::test]
+async fn an_event_whose_sequence_does_not_advance_closes_the_connection() {
+    let (result, _log) = connect(Script::EventsOutOfOrder).await;
+    let (client, _) = connected(result);
+    let mut events = client.events();
+
+    let outcome = client.request(OperatorOp::ListProfiles).await;
+
+    assert!(outcome.is_err(), "{outcome:?}");
+    let reason = client.closed().await;
+    assert!(reason.contains("sequence"), "{reason}");
+    // The event that was in order was still delivered before the violation.
+    assert_eq!(events.recv().await.expect("the first").sequence, 5);
+}
+
+#[tokio::test]
+async fn the_client_declares_push_events_in_its_hello() {
+    let (result, log) = connect(Script::Normal).await;
+    let _ = connected(result);
+
+    let requests = log.requests();
+    match &requests.first().expect("the hello").op {
+        OperatorOp::Hello { capabilities, .. } => {
+            assert!(capabilities.contains(&OperatorCapability::PushEvents));
+        }
+        other => panic!("not a hello: {other:?}"),
+    }
+}

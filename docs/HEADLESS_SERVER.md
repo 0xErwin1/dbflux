@@ -299,6 +299,52 @@ them and never counts for itself. A client that did not declare the capability g
 `error` reply it always got, and `store_status` itself is refused with `not_supported`
 on its connection.
 
+### Push events
+
+A connection that declares `push_events` in its `hello` is sent unsolicited `event`
+frames, so the desktop learns that an approval arrived or was decided, and that the
+store was unlocked or locked again, without polling. An event has `"type": "event"` and
+**no `id`**, so it can never be taken for the reply to a request; a client reads every
+frame, answers the ones with an `id` by id, and hands the rest to its event stream:
+
+```json
+{"type":"event","sequence":3,"lost":0,"event":"approval_pending",
+ "approval":{"pending_id":"…","actor_id":"…","connection_id":"…","tool_id":"update_records",
+             "classification":"Write","status":"pending","created_at_epoch_ms":1765843200000}}
+```
+
+| `event` | When | Payload |
+|---|---|---|
+| `approval_pending` | An agent's call was queued for approval. | `approval`: the summary `list_pending_approvals` reports. |
+| `approval_decided` | A pending execution was approved or rejected, by this operator, another connection or another process. | `approval`, with `status` `approved` or `rejected`. |
+| `approval_expired` | A pending execution reached its deadline undecided. | `approval`. |
+| `store_status_changed` | The store's state or a counter of `store_status` changed. | `state`, `unavailable_profiles`, `agent_calls_refused`. |
+
+- **No secret.** An event carries only a summary that a request can read: ids, the tool,
+  its classification and its status. It never carries a statement, a plan, a value, a
+  rejection reason or an agent's arguments. `get_pending_approval` is the call that
+  returns the redacted plan.
+- **Order.** `sequence` counts the events queued for this connection from 1, and the
+  events arrive in that order. The hello reply is always the first frame. Approvals
+  that were already pending at the hello are not announced: subscribe first (declare
+  the capability), then call `list_pending_approvals` and `store_status`, and treat an
+  event for something the list already shows as a repeat.
+- **A slow client.** Each connection has its own queue of 64 events. When it is full
+  the **oldest** event is dropped and counted; the connection is never closed for being
+  slow. `lost` on every frame is the total dropped for that connection, and a gap in
+  `sequence` marks where. A client that sees `lost` grow, or a gap, reads the approvals
+  and the store's status again. The desktop client delivers events on a bounded stream
+  of its own and reports how many a lagging consumer missed.
+- **Timing.** The daemon reads the approval store and the store's status about once a
+  second while any connection wants events (it stops when none does), and at once after
+  a decision or an unlock the operator channel made itself. An approval queued and
+  expired between two reads is never announced, since a list never shows it either.
+  `store_status_changed` is sent when the state or a counter differs from the last one
+  sent, so a burst of refused agent calls is one event per read, not one per call.
+- **Who gets them.** Only connections that declared `push_events`; every other client
+  is sent exactly the frames it was before. A frame that does not fit the 16 MiB cap
+  closes the connection (an event is a summary, so this is a bug, not a case).
+
 ### Operator statements
 
 A statement through the operator channel follows the profile's read-only flag, its
@@ -401,6 +447,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
 | `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
 | `store_status` | `store_status`, and `unlock_refused` replies with the attempts left and the wait. |
+| `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 
 ### The driver tunnel

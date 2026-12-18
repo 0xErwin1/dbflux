@@ -101,6 +101,11 @@ pub enum OperatorCapability {
     /// is locked, when the daemon started and what the lock has cost, and an
     /// unlock refusal carries `attempts_left` and `retry_after_ms`.
     StoreStatus,
+    /// Push events: the daemon sends unsolicited `event` frames on the
+    /// connection (see [`OperatorEventFrame`]) when an approval is added,
+    /// decided or expires and when the store's status changes. A connection
+    /// that did not declare it is sent none.
+    PushEvents,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -110,7 +115,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 11] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 12] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -122,6 +127,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 11] = [
     OperatorCapability::DriverTunnel,
     OperatorCapability::CopyInlineAccess,
     OperatorCapability::StoreStatus,
+    OperatorCapability::PushEvents,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -365,6 +371,101 @@ pub struct PendingApprovalSummary {
     pub classification: String,
     pub status: String,
     pub created_at_epoch_ms: i64,
+}
+
+/// What happened, as a push event reports it. Every payload is the summary of
+/// something a request can already read; an event never carries a statement,
+/// a plan, a value or a name that is not in such a summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum OperatorEvent {
+    /// An agent's call was queued for approval.
+    ApprovalPending { approval: PendingApprovalSummary },
+    /// A pending execution was approved or rejected (`approval.status` says
+    /// which), by this operator, another connection or another process.
+    ApprovalDecided { approval: PendingApprovalSummary },
+    /// A pending execution reached its deadline undecided.
+    ApprovalExpired { approval: PendingApprovalSummary },
+    /// The store's state or its counters changed; the fields are those of
+    /// `store_status`.
+    StoreStatusChanged {
+        state: StoreState,
+        unavailable_profiles: u32,
+        agent_calls_refused: u64,
+    },
+    /// An event this build does not know, from a daemon newer than it. It is
+    /// never sent.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The `type` of an event frame: always `"event"`. A frame with this type and
+/// no `id` is not the answer to any request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventFrameType {
+    Event,
+}
+
+/// One unsolicited frame the daemon sends to a connection that declared
+/// [`OperatorCapability::PushEvents`]:
+///
+/// ```json
+/// {"type":"event","sequence":4,"lost":0,"event":"approval_pending","approval":{…}}
+/// ```
+///
+/// It has no `id`, so it can never be read as a reply. `sequence` counts the
+/// events queued for this connection from 1; the events it receives are in
+/// that order, and a gap in it is the events the connection's bounded queue
+/// dropped while the peer was too slow to read them. `lost` is how many
+/// events were dropped for this connection in all, so a client that sees it
+/// grow knows to read the approvals and the store's status again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorEventFrame {
+    #[serde(rename = "type")]
+    pub frame_type: EventFrameType,
+    pub sequence: u64,
+    pub lost: u64,
+    #[serde(flatten)]
+    pub event: OperatorEvent,
+}
+
+impl OperatorEventFrame {
+    pub fn new(sequence: u64, lost: u64, event: OperatorEvent) -> Self {
+        Self {
+            frame_type: EventFrameType::Event,
+            sequence,
+            lost,
+            event,
+        }
+    }
+}
+
+/// One frame the daemon sends: the answer to a request, or an event.
+#[derive(Debug, Clone)]
+pub enum ServerFrame {
+    Response(OperatorResponse),
+    Event(OperatorEventFrame),
+}
+
+impl ServerFrame {
+    /// Reads one frame the daemon sent. An event is told from a reply by its
+    /// `type`; a frame with an `id` is always a reply.
+    pub fn from_slice(frame: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Peek {
+            #[serde(rename = "type")]
+            frame_type: Option<String>,
+            id: Option<serde_json::Value>,
+        }
+
+        let peek: Peek = serde_json::from_slice(frame)?;
+        if peek.frame_type.as_deref() == Some("event") && peek.id.is_none() {
+            serde_json::from_slice(frame).map(Self::Event)
+        } else {
+            serde_json::from_slice(frame).map(Self::Response)
+        }
+    }
 }
 
 /// One audit event, as an audit read reports it.
@@ -1321,6 +1422,54 @@ mod tests {
             .expect("serialize");
         assert_eq!(plain["type"], "error");
         assert!(plain.get("attempts_left").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn an_event_frame_has_a_type_and_no_id_and_is_told_from_a_reply() {
+        let frame = OperatorEventFrame::new(
+            4,
+            1,
+            OperatorEvent::StoreStatusChanged {
+                state: StoreState::Unlocked,
+                unavailable_profiles: 0,
+                agent_calls_refused: 3,
+            },
+        );
+        let line = serde_json::to_string(&frame).expect("serialize");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(value["type"], "event");
+        assert_eq!(value["event"], "store_status_changed");
+        assert_eq!(value["sequence"], 4);
+        assert_eq!(value["lost"], 1);
+        assert!(value.get("id").is_none(), "{line}");
+
+        match ServerFrame::from_slice(line.as_bytes()).expect("parse") {
+            ServerFrame::Event(parsed) => assert_eq!(parsed, frame),
+            ServerFrame::Response(response) => panic!("an event read as a reply: {response:?}"),
+        }
+        let reply = serde_json::to_string(&OperatorResponse::error(2, "x", "y")).expect("json");
+        assert!(matches!(
+            ServerFrame::from_slice(reply.as_bytes()).expect("parse"),
+            ServerFrame::Response(_)
+        ));
+    }
+
+    #[test]
+    fn an_event_this_build_does_not_know_reads_as_unknown() {
+        let line = r#"{"type":"event","sequence":1,"lost":0,"event":"from_the_future","x":1}"#;
+        match ServerFrame::from_slice(line.as_bytes()).expect("parse") {
+            ServerFrame::Event(frame) => assert_eq!(frame.event, OperatorEvent::Unknown),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_events_is_advertised_and_no_operation_needs_it() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::PushEvents));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::PushEvents).expect("name"),
+            r#""push_events""#
+        );
     }
 
     #[test]

@@ -2864,3 +2864,56 @@ fn the_store_status_follows_the_lock_and_names_no_one() {
     let (answer, raw) = client.request(json!({"op": "store_status"}));
     assert_eq!(answer["state"], "locked", "{raw}");
 }
+
+// ---------------------------------------------------------------------------
+// Push events (push_events)
+// ---------------------------------------------------------------------------
+
+impl OperatorClient {
+    /// Reads frames until an event arrives (the daemon polls once a second).
+    fn next_event(&mut self) -> (Value, String) {
+        loop {
+            let raw = self.read_line().expect("the connection stays open");
+            let value: Value = serde_json::from_str(&raw).expect("one JSON object");
+            if value["type"] == "event" {
+                return (value, raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_approval_an_agent_queues_after_the_hello_is_pushed_and_a_plain_client_is_sent_nothing() {
+    let daemon = start_operator(|_| {}, "");
+    let (mut watcher, _) =
+        OperatorClient::connect_declaring(&daemon.operator_socket_path(), &["approvals", "push_events"]);
+    let (mut plain, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    // An agent's call is queued through the daemon's own pending store, as the
+    // agent socket does it.
+    let runtime = StorageRuntime::for_path(daemon.database_path()).expect("open the daemon database");
+    let pending_id = seed_pending(&runtime, "delete_records");
+
+    let (event, raw) = watcher.next_event();
+    assert_eq!(event["event"], "approval_pending", "{raw}");
+    assert_eq!(event["approval"]["pending_id"], json!(pending_id), "{raw}");
+    assert!(event.get("id").is_none(), "{raw}");
+    assert!(
+        !raw.contains("delete from t"),
+        "an event carries no statement: {raw}"
+    );
+
+    let (answer, raw) = watcher.request(json!({
+        "op": "approve_execution",
+        "pending_id": pending_id,
+    }));
+    assert_eq!(answer["type"], "execution_decided", "{raw}");
+    let (event, raw) = watcher.next_event();
+    assert_eq!(event["event"], "approval_decided", "{raw}");
+    assert_eq!(event["approval"]["status"], "approved", "{raw}");
+    assert_eq!(event["sequence"], 2, "{raw}");
+
+    // The client that never declared the capability reads only its own answer.
+    let (answer, raw) = plain.request(json!({"op": "list_pending_approvals"}));
+    assert_eq!(answer["type"], "pending_approvals", "{raw}");
+}
