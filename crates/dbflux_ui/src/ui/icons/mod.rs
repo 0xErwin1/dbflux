@@ -139,6 +139,7 @@ embedded_icons! {
     BrandRedis => "icons/brand/redis.svg",
     BrandClickhouse => "icons/brand/clickhouse.svg",
     BrandTrino => "icons/brand/trino.svg",
+    BrandPresto => "icons/brand/presto.svg",
     BrandTurso => "icons/brand/turso.svg",
     BrandDuckdb => "icons/brand/duckdb.svg",
     BrandLua => "icons/brand/lua.svg",
@@ -163,6 +164,7 @@ mod tests {
             AppIcon::Boxes,
             AppIcon::BrandClickhouse,
             AppIcon::BrandTrino,
+            AppIcon::BrandPresto,
             AppIcon::BrandTurso,
         ] {
             assert!(ALL_ICONS.contains(&icon));

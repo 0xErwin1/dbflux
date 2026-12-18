@@ -298,6 +298,13 @@ fn patch_config_field(config: &mut DbConfig, field: &str, value: &ResolvedValue)
             catalog,
             schema,
             request_timeout_seconds,
+        }
+        | DbConfig::Presto {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
         } => match field {
             "url" => *url = val.to_string(),
             "user" => *user = val.to_string(),
@@ -624,6 +631,52 @@ mod tests {
         assert_eq!(schema.as_deref(), Some("web"));
         assert_eq!(request_timeout_seconds, Some(45));
         assert_eq!(password.unwrap().expose_secret(), "resolved-trino-pass");
+    }
+
+    #[tokio::test]
+    async fn resolve_presto_fields_and_password() {
+        let mut refs = HashMap::new();
+        refs.insert(
+            "url".to_string(),
+            ValueRef::literal("https://presto.example.com"),
+        );
+        refs.insert("user".to_string(), ValueRef::literal("analytics"));
+        refs.insert("catalog".to_string(), ValueRef::literal("hive"));
+        refs.insert("schema".to_string(), ValueRef::literal("web"));
+        refs.insert(
+            "request_timeout_seconds".to_string(),
+            ValueRef::literal("45"),
+        );
+        refs.insert(
+            "password".to_string(),
+            ValueRef::secret("stub", "presto-pass", None),
+        );
+
+        let mut profile = ConnectionProfile::new("presto", DbConfig::default_presto());
+        profile.value_refs = refs;
+        let resolver = test_resolver();
+        let ctx = ResolveContext::default();
+
+        let (patched, password) = resolve_profile_values(&profile, &resolver, &ctx)
+            .await
+            .unwrap();
+
+        let DbConfig::Presto {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
+        } = patched.config
+        else {
+            panic!("expected Presto");
+        };
+        assert_eq!(url, "https://presto.example.com");
+        assert_eq!(user, "analytics");
+        assert_eq!(catalog.as_deref(), Some("hive"));
+        assert_eq!(schema.as_deref(), Some("web"));
+        assert_eq!(request_timeout_seconds, Some(45));
+        assert_eq!(password.unwrap().expose_secret(), "resolved-presto-pass");
     }
 
     #[tokio::test]

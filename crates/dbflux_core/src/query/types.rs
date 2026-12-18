@@ -163,7 +163,8 @@ pub struct QueryRequest {
 
     /// Deadline for the statement.
     ///
-    /// Trino enforces it through the `query_max_run_time` session property.
+    /// Trino and Presto enforce it through the `query_max_run_time` session
+    /// property.
     /// Every other driver refuses a request that sets it with
     /// [`DbError::NotSupported`](crate::DbError::NotSupported) before executing
     /// anything, and so do external RPC drivers.
