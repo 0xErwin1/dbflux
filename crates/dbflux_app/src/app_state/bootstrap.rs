@@ -65,6 +65,8 @@ use dbflux_driver_redshift::RedshiftDriver;
 use dbflux_driver_clickhouse::ClickHouseDriver;
 #[cfg(feature = "duckdb")]
 use dbflux_driver_duckdb::DuckDbDriver;
+#[cfg(feature = "presto")]
+use dbflux_driver_presto::PrestoDriver;
 #[cfg(feature = "trino")]
 use dbflux_driver_trino::TrinoDriver;
 #[cfg(feature = "turso")]
@@ -1341,6 +1343,11 @@ impl AppState {
         #[cfg(feature = "trino")]
         {
             drivers.insert("trino".to_string(), Arc::new(TrinoDriver::new()));
+        }
+
+        #[cfg(feature = "presto")]
+        {
+            drivers.insert("presto".to_string(), Arc::new(PrestoDriver::new()));
         }
 
         #[cfg(feature = "turso")]

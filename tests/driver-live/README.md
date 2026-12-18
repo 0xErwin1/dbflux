@@ -1,10 +1,10 @@
 # Driver live integration tests
 
-All 14 first-party feature drivers (clickhouse, cloudwatch, dynamodb, influxdb,
-mongodb, mssql, mysql, postgres, redis, redshift, s3, sqlite, trino, turso) ship
-a live integration suite. Thirteen of them run against a local backend:
-`testcontainers` starts an isolated container per test with a dynamic host port
-and tears it down automatically; SQLite uses a temporary local file. No real
+All 15 first-party feature drivers (clickhouse, cloudwatch, dynamodb, influxdb,
+mongodb, mssql, mysql, postgres, presto, redis, redshift, s3, sqlite, trino,
+turso) ship a live integration suite. Fourteen of them run against a local
+backend: `testcontainers` starts an isolated container per test with a dynamic
+host port and tears it down automatically; SQLite uses a temporary local file. No real
 cloud credentials are needed anywhere in the local suite. Redshift is the
 exception: no Docker-based emulator exists, so its suite is credential-gated
 and excluded from the local commands below.
@@ -33,7 +33,8 @@ cargo nextest run \
   -p dbflux_driver_mysql -p dbflux_driver_mongodb -p dbflux_driver_redis \
   -p dbflux_driver_dynamodb -p dbflux_driver_s3 -p dbflux_driver_sqlite \
   -p dbflux_driver_mssql -p dbflux_driver_influxdb -p dbflux_driver_clickhouse \
-  -p dbflux_driver_trino -p dbflux_driver_turso -p dbflux_driver_cloudwatch \
+  -p dbflux_driver_trino -p dbflux_driver_presto -p dbflux_driver_turso \
+  -p dbflux_driver_cloudwatch \
   --run-ignored all --test-threads=1
 
 # PostgreSQL is run separately because its crate also contains the
@@ -71,6 +72,7 @@ parallel groups (`postgres`, `mssql`, `mysql-mongodb-redis`, `analytics-cloud`).
 | InfluxDB | `live_integration` | `influxdb:2.7` and `influxdb:1.8` | Covers both the v2 API and v1 (InfluxQL) code paths; single-threaded. |
 | ClickHouse | `live_integration` | `clickhouse/clickhouse-server:25.8.30.16` | Single-threaded. See specifics below. |
 | Trino | `live_integration` | `trinodb/trino:484` | Single-threaded. See specifics below. |
+| Presto | `live_integration` | `prestodb/presto:0.300` | Single-threaded. See specifics below. |
 | Turso | `live_integration` | `ghcr.io/tursodatabase/libsql-server` (pinned tag) or `TURSO_TEST_URL` | Single-threaded. |
 | CloudWatch | `live_integration` | LocalStack (`localstack/localstack:3`) | Single-threaded. Community-tier boundaries below. |
 | Redshift | `live_integration` | real Amazon Redshift cluster | Credential-gated; excluded from the local suite. See below. |
@@ -178,6 +180,24 @@ Writes use the `memory` catalog (`memory.default`): create, insert, select
 back and drop, plus a read-only request that must be refused before the
 `INSERT` reaches the server. Which catalogs accept writes depends on their
 connector, so the suite makes no write claim beyond `memory`.
+
+## Presto specifics
+
+The Presto suite pulls `prestodb/presto:0.300`. Every ignored test launches its
+own single-node server through `testcontainers`, maps HTTP port 8080 to a
+dynamic host port and waits until `GET /v1/info` reports `"starting":false`.
+That is not enough for Presto: its scheduler counts the coordinator as a worker
+a few seconds later, and a statement that reads a connector fails with
+`NO_NODES_AVAILABLE` until then, so the helper also runs a read of `tpch` until
+it succeeds. The server runs without authentication, so the suite connects as
+user `dbflux` over plain HTTP; the password-over-HTTP refusal is covered by a
+test that needs no container.
+
+Reads use the built-in `tpch` catalog and writes the `memory` catalog, as for
+Trino. Presto 0.300 has no `current_catalog` or `current_schema`, so the
+session tests read an unqualified table that only the selected schema holds.
+It has no parametric `time` or `timestamp` types either: the precision test
+checks millisecond values and the plain type names.
 
 ## SQL Server specifics
 

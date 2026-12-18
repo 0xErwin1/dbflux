@@ -224,7 +224,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run clippy
-        run: ${{ matrix.python }} scripts/lint.py clippy --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,turso,duckdb,aws,ui-automation${{ matrix.extra_features }}"
+        run: ${{ matrix.python }} scripts/lint.py clippy --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,turso,duckdb,aws,ui-automation${{ matrix.extra_features }}"
 
   # Aggregate gate. `Clippy` is a required status check in the repository
   # ruleset, and a matrixed job reports one context per platform instead, so

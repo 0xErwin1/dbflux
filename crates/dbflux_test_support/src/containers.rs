@@ -372,6 +372,12 @@ pub struct TrinoConfig {
     pub user: String,
 }
 
+/// Connection parameters for a Presto test container.
+pub struct PrestoConfig {
+    pub endpoint: String,
+    pub user: String,
+}
+
 /// Spin up a single-node Trino coordinator and wait until it finished
 /// starting. The image ships the `tpch` catalog for reads and the `memory`
 /// catalog for writes, and accepts unauthenticated requests over HTTP.
@@ -380,7 +386,97 @@ where
     E: From<dbflux_core::DbError>,
     F: FnOnce(TrinoConfig) -> Result<T, E>,
 {
-    let image = hub_image("trinodb/trino", "484")
+    with_coordinator(hub_image("trinodb/trino", "484"), "trino", |endpoint| {
+        run(TrinoConfig {
+            endpoint,
+            user: "dbflux".to_string(),
+        })
+    })
+}
+
+/// Spin up a single-node Presto coordinator and wait until it finished
+/// starting. The image ships the `tpch` catalog for reads and the `memory`
+/// catalog for writes, and accepts unauthenticated requests over HTTP.
+pub fn with_presto<T, E, F>(run: F) -> Result<T, E>
+where
+    E: From<dbflux_core::DbError>,
+    F: FnOnce(PrestoConfig) -> Result<T, E>,
+{
+    with_coordinator(
+        hub_image("prestodb/presto", "0.300"),
+        "presto",
+        |endpoint| {
+            wait_until_presto_can_schedule(&endpoint)?;
+            run(PrestoConfig {
+                endpoint,
+                user: "dbflux".to_string(),
+            })
+        },
+    )
+}
+
+/// Presto reports `starting: false` on `/v1/info` before its scheduler counts
+/// the coordinator as a worker, and a statement that reads a connector fails
+/// with `NO_NODES_AVAILABLE` until it does. Runs a read of the `tpch` catalog
+/// until one succeeds.
+fn wait_until_presto_can_schedule<E>(endpoint: &str) -> Result<(), E>
+where
+    E: From<dbflux_core::DbError>,
+{
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| dbflux_core::DbError::connection_failed(error.to_string()))
+        .map_err(E::from)?;
+
+    retry_db_operation(Duration::from_secs(120), || {
+        run_presto_statement(&client, endpoint, "SELECT count(*) FROM tpch.tiny.nation")
+            .map_err(dbflux_core::DbError::connection_failed)
+            .map_err(E::from)
+    })
+}
+
+/// Posts `sql` to a Presto coordinator and follows `nextUri` to the end,
+/// returning the error message the server reported, if any.
+fn run_presto_statement(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    sql: &str,
+) -> Result<(), String> {
+    let mut response = client
+        .post(format!("{endpoint}/v1/statement"))
+        .header("X-Presto-User", "dbflux")
+        .body(sql.to_string())
+        .send()
+        .map_err(|error| error.to_string())?;
+    loop {
+        let page: serde_json::Value = response.json().map_err(|error| error.to_string())?;
+        if let Some(error) = page.get("error") {
+            return Err(error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Presto reported an error")
+                .to_string());
+        }
+        let Some(next) = page.get("nextUri").and_then(serde_json::Value::as_str) else {
+            return Ok(());
+        };
+        response = client
+            .get(next)
+            .header("X-Presto-User", "dbflux")
+            .send()
+            .map_err(|error| error.to_string())?;
+    }
+}
+
+/// Starts a Trino-family coordinator image on port 8080 and hands `run` its
+/// HTTP endpoint once `/v1/info` reports it is no longer starting.
+fn with_coordinator<T, E, F>(image: GenericImage, product: &str, run: F) -> Result<T, E>
+where
+    E: From<dbflux_core::DbError>,
+    F: FnOnce(String) -> Result<T, E>,
+{
+    let image = image
         .with_exposed_port(ContainerPort::Tcp(8080))
         .with_wait_for(WaitFor::seconds(1));
 
@@ -388,7 +484,7 @@ where
         .start()
         .map_err(|error| {
             dbflux_core::DbError::connection_failed(format!(
-                "failed to start trino container: {error}"
+                "failed to start {product} container: {error}"
             ))
         })
         .map_err(E::from)?;
@@ -396,7 +492,7 @@ where
         .get_host_port_ipv4(8080)
         .map_err(|error| {
             dbflux_core::DbError::connection_failed(format!(
-                "failed to get trino HTTP host port: {error}"
+                "failed to get {product} HTTP host port: {error}"
             ))
         })
         .map_err(E::from)?;
@@ -419,16 +515,13 @@ where
                     Ok(())
                 } else {
                     Err(E::from(dbflux_core::DbError::connection_failed(format!(
-                        "Trino is still starting: {body}"
+                        "{product} is still starting: {body}"
                     ))))
                 }
             })
     })?;
 
-    run(TrinoConfig {
-        endpoint,
-        user: "dbflux".to_string(),
-    })
+    run(endpoint)
 }
 
 /// Spin up a libSQL server (`sqld`, the engine behind Turso) and wait for its

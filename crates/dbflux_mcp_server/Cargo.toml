@@ -23,6 +23,7 @@ dynamodb = ["dbflux_driver_dynamodb"]
 redshift = ["dbflux_driver_redshift"]
 clickhouse = ["dbflux_driver_clickhouse"]
 trino = ["dbflux_driver_trino"]
+presto = ["dbflux_driver_presto"]
 turso = ["dbflux_driver_turso"]
 duckdb = ["dbflux_driver_duckdb"]
 aws = ["dbflux_driver_mongodb?/aws", "dbflux_driver_postgres?/aws", "dbflux_aws", "dbflux_ssm"]
@@ -50,6 +51,7 @@ dbflux_driver_dynamodb = { workspace = true, optional = true }
 dbflux_driver_redshift = { workspace = true, optional = true }
 dbflux_driver_clickhouse = { workspace = true, optional = true }
 dbflux_driver_trino = { workspace = true, optional = true }
+dbflux_driver_presto = { workspace = true, optional = true }
 dbflux_driver_turso = { workspace = true, optional = true }
 dbflux_driver_duckdb = { workspace = true, optional = true }
 dbflux_aws = { workspace = true, optional = true }
