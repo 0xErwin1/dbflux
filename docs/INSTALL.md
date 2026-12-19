@@ -12,6 +12,18 @@ curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/install.sh | bash -s -- --prefix ~/.local
 ```
 
+The tarball binary loads a few system libraries at startup: `libxcb`, `libxkbcommon`,
+`libxkbcommon-x11` and `libdbus-1`. Most desktops already have them; a minimal install
+may not. The installer checks the installed binary and prints the command that adds any
+that are missing, for example on Ubuntu or Debian:
+
+```bash
+sudo apt install libxcb1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3
+```
+
+The `.deb` and `.rpm` packages declare these libraries as dependencies, so the package
+manager installs them for you.
+
 ### AppImage (portable)
 
 ```bash

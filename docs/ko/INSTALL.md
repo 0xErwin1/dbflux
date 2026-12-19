@@ -12,6 +12,17 @@ curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/install.sh | bash -s -- --prefix ~/.local
 ```
 
+타르볼 바이너리는 시작할 때 몇 가지 시스템 라이브러리를 불러옵니다: `libxcb`, `libxkbcommon`,
+`libxkbcommon-x11`, `libdbus-1`. 대부분의 데스크톱에는 이미 설치되어 있지만 최소 설치 환경에는
+없을 수 있습니다. 설치 스크립트는 설치된 바이너리를 검사하고, 빠진 라이브러리를 설치하는 명령을
+출력합니다. 예를 들어 Ubuntu나 Debian에서는 다음과 같습니다:
+
+```bash
+sudo apt install libxcb1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3
+```
+
+`.deb`와 `.rpm` 패키지는 이 라이브러리들을 의존성으로 선언하므로 패키지 관리자가 함께 설치합니다.
+
 ### AppImage (포터블)
 
 ```bash

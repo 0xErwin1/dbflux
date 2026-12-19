@@ -12,6 +12,16 @@ curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/install.sh | bash -s -- --prefix ~/.local
 ```
 
+Tarball 中的二进制文件在启动时会加载几个系统库：`libxcb`、`libxkbcommon`、
+`libxkbcommon-x11` 和 `libdbus-1`。大多数桌面环境已经自带这些库，最小化安装的系统则可能没有。
+安装脚本会检查已安装的二进制文件，并打印安装缺失库的命令，例如在 Ubuntu 或 Debian 上：
+
+```bash
+sudo apt install libxcb1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3
+```
+
+`.deb` 和 `.rpm` 软件包将这些库声明为依赖，包管理器会自动安装它们。
+
 ### AppImage（便携版）
 
 ```bash
