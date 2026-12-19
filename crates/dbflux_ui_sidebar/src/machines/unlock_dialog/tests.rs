@@ -198,6 +198,12 @@ fn a_throttle_disables_unlock_and_counts_the_machines_wait_down(cx: &mut TestApp
         assert!((23..=24).contains(&seconds), "{seconds}");
         assert!(!dialog.can_submit(cx));
     });
+    let capture = FrameCapture::observe(window);
+    window.run_until_parked();
+    assert!(
+        node_ids(&capture.frame(window)).contains(&"unlock-machine-passphrase-warning".to_string()),
+        "the wait is a warning caption of the field"
+    );
     opened.dialog.update(window, |dialog, cx| dialog.submit(cx));
     window.run_until_parked();
     assert_eq!(

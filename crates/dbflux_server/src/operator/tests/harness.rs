@@ -636,6 +636,8 @@ pub(super) struct ProfileSetup {
     pub(super) name: Option<&'static str>,
     pub(super) read_only: bool,
     pub(super) environment_rule: Option<EnvironmentRule>,
+    /// The built-in environment the profile belongs to, if any.
+    pub(super) environment: Option<dbflux_core::ConnectionEnvironment>,
     /// How long a result cursor lives; the server's default when `None`.
     pub(super) cursor_ttl: Option<Duration>,
     /// The bytes all sessions may keep of paged results; the server's default
@@ -739,6 +741,7 @@ impl Harness {
         );
         profile.read_only_flag = setup.read_only;
         profile.environment_rule_override = setup.environment_rule;
+        profile.environment = setup.environment;
         if setup.via_store {
             profile.value_refs.insert(
                 "password".to_string(),

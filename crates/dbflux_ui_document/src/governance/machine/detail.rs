@@ -40,10 +40,9 @@ pub(super) fn environment_tone(environment: &str) -> BadgeTone {
     known_environment(environment).map_or(BadgeTone::Neutral, environment_badge_tone)
 }
 
-/// The built-in environment a machine names, by id (`development`) or by
-/// variant name (`Development`), which is how the approval detail spells it.
+/// The built-in environment a machine names by its id (`development`).
 pub(super) fn known_environment(environment: &str) -> Option<ConnectionEnvironment> {
-    ConnectionEnvironment::from_id(&environment.to_ascii_lowercase())
+    ConnectionEnvironment::from_id(environment)
 }
 
 /// A labelled field of the grid. The value wraps instead of truncating, so a
@@ -441,28 +440,25 @@ pub(super) fn plan_source(detail: &ApprovalDetail) -> (String, Option<String>) {
     }
 }
 
-/// The grammar that colors a plan in `language`, which the machine names by
-/// the variant of its query language (`Sql`, `MongoQuery`) or by a grammar
-/// (`json`). A language this build does not know stays plain.
+/// The grammars a machine names a plan's language by: the editor mode of its
+/// query language, as `QueryLanguage::editor_mode` spells it, or `json`.
+const PLAN_GRAMMARS: [&str; 8] = [
+    "sql",
+    "javascript",
+    "plaintext",
+    "cypher",
+    "lua",
+    "python",
+    "bash",
+    "json",
+];
+
+/// The grammar that colors a plan in `language`. A grammar this build does
+/// not know stays plain.
 fn plan_grammar(language: &str) -> Option<String> {
-    let query_language = match language.to_ascii_lowercase().as_str() {
-        "sql" => QueryLanguage::Sql,
-        "cloudwatchlogsinsightsql" => QueryLanguage::CloudWatchLogsInsightsQl,
-        "opensearchppl" => QueryLanguage::OpenSearchPpl,
-        "opensearchsql" => QueryLanguage::OpenSearchSql,
-        "mongoquery" => QueryLanguage::MongoQuery,
-        "rediscommands" => QueryLanguage::RedisCommands,
-        "cypher" => QueryLanguage::Cypher,
-        "influxquery" => QueryLanguage::InfluxQuery,
-        "flux" => QueryLanguage::Flux,
-        "cql" => QueryLanguage::Cql,
-        "lua" => QueryLanguage::Lua,
-        "python" => QueryLanguage::Python,
-        "bash" => QueryLanguage::Bash,
-        "json" => return Some("json".to_string()),
-        _ => return None,
-    };
-    Some(query_language.editor_mode().to_string())
+    PLAN_GRAMMARS
+        .contains(&language)
+        .then(|| language.to_string())
 }
 
 /// The sample rows in the app's framed table: a header row over a row per

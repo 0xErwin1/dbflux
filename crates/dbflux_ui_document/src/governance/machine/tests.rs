@@ -46,7 +46,7 @@ fn detail_of(pending: &PendingApprovalSummary) -> ApprovalDetail {
         runs_as: Some("app_rw".to_string()),
         transaction_mode: "single_statement".to_string(),
         plan: ApprovalPlan {
-            language: Some("Sql".to_string()),
+            language: Some("sql".to_string()),
             text: Some("UPDATE public.orders SET status = 'refunded'".to_string()),
             arguments: serde_json::json!({}),
             redactions: 0,
@@ -730,11 +730,11 @@ fn the_plan_is_colored_in_the_language_the_machine_names() {
     assert_eq!(
         language.as_deref(),
         Some("sql"),
-        "the machine names the language by its variant (Sql); the grammar is sql"
+        "the machine names the language by its editor mode"
     );
     assert_eq!(statement, "UPDATE public.orders\nSET status = 'refunded'");
 
-    detail.plan.language = Some("MongoQuery".to_string());
+    detail.plan.language = Some("javascript".to_string());
     let (shown, language) = super::detail::plan_source(&detail);
     assert_eq!(language.as_deref(), Some("javascript"));
     assert_eq!(
@@ -742,8 +742,14 @@ fn the_plan_is_colored_in_the_language_the_machine_names() {
         "only a SQL statement is laid out"
     );
 
-    detail.plan.language = Some("Klingon".to_string());
-    assert_eq!(super::detail::plan_source(&detail).1, None);
+    for not_canonical in ["Sql", "MongoQuery", "Klingon"] {
+        detail.plan.language = Some(not_canonical.to_string());
+        assert_eq!(
+            super::detail::plan_source(&detail).1,
+            None,
+            "{not_canonical} is not a grammar the machine names"
+        );
+    }
 
     detail.plan.text = None;
     detail.plan.arguments = serde_json::json!({ "table": "orders" });
@@ -780,18 +786,20 @@ fn an_environment_takes_the_tone_the_sidebar_gives_it() {
 }
 
 #[test]
-fn an_environment_the_machine_names_in_capitals_is_the_same_built_in_one() {
-    use dbflux_components::primitives::BadgeTone;
-
-    let tone = super::detail::environment_tone;
-    assert_eq!(tone("Development"), BadgeTone::Info);
-    assert_eq!(tone("Staging"), BadgeTone::Warning);
-    assert_eq!(tone("Production"), BadgeTone::Danger);
-    assert_eq!(
-        super::detail::known_environment("Development"),
-        super::detail::known_environment("development")
-    );
-    assert_eq!(super::detail::known_environment("Qa-Lab"), None);
+fn an_environment_is_known_only_by_its_id() {
+    for environment in dbflux_core::ConnectionEnvironment::ALL {
+        assert_eq!(
+            super::detail::known_environment(environment.as_str()),
+            Some(environment)
+        );
+    }
+    for not_an_id in ["Development", "Staging", "Production", "Qa-Lab"] {
+        assert_eq!(
+            super::detail::known_environment(not_an_id),
+            None,
+            "{not_an_id} is not an environment id"
+        );
+    }
 }
 
 #[gpui::test]

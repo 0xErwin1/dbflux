@@ -9,9 +9,7 @@ use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Text};
 use dbflux_components::tokens::{Heights, ModalMetrics, Spacing};
 use dbflux_machine_link::{UnlockPhase, Waiting};
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Div, FontWeight, Role, Window, div, px,
-};
+use gpui::{AnyElement, ClickEvent, ClipboardItem, Context, Div, FontWeight, Window, div, px};
 use gpui_component::ActiveTheme;
 
 use super::{UnlockMachineDialog, join_names};
@@ -91,8 +89,6 @@ impl UnlockMachineDialog {
     }
 
     fn passphrase_field(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (warning, danger) = (theme.warning, theme.danger);
         let reveal = Button::new(
             "unlock-machine-reveal",
             if self.revealed {
@@ -111,49 +107,17 @@ impl UnlockMachineDialog {
         })
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_reveal(window, cx)));
 
-        let message = self.field_message();
         let input = Input::new(&self.passphrase)
             .id("unlock-machine-passphrase")
             .aria_label(dbflux_i18n::t!("machines.unlock.passphrase"))
             .secret(true)
             .w_full()
-            .suffix(reveal);
-
-        let control = match message {
-            Some((tone, text)) => {
-                let (color, id) = match tone {
-                    FieldTone::Danger => (danger, "unlock-machine-passphrase-error"),
-                    FieldTone::Warning => (warning, "unlock-machine-throttled"),
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(Spacing::XS)
-                    .child(
-                        div()
-                            .relative()
-                            .child(input)
-                            .child(div().absolute().inset_0().border_1().border_color(color)),
-                    )
-                    .child(
-                        div()
-                            .id(id)
-                            .role(Role::Alert)
-                            .aria_label(text.clone())
-                            .flex()
-                            .items_center()
-                            .gap(Spacing::XS)
-                            .text_size(ModalMetrics::FIELD_LABEL_FONT)
-                            .text_color(color)
-                            .child(
-                                Icon::new(AppIcon::TriangleAlert)
-                                    .size(Heights::ICON_SM)
-                                    .color(color),
-                            )
-                            .child(text),
-                    )
-            }
-            None => div().child(input),
+            .suffix(reveal)
+            .caption_icon(AppIcon::TriangleAlert);
+        let control = match self.field_message() {
+            Some((FieldTone::Danger, text)) => input.error(Some(text)),
+            Some((FieldTone::Warning, text)) => input.warning(Some(text)),
+            None => input,
         };
 
         modal_field(dbflux_i18n::t!("machines.unlock.passphrase"), control, cx)

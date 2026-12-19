@@ -297,7 +297,7 @@ fn plan_text(
     let planned: Result<(Option<String>, String), String> = if kind == PreviewKind::Truncate {
         connection
             .build_truncate_sql(&shown.table.name)
-            .map(|text| (None, text))
+            .map(|text| (Some(language_of(connection)), text))
             .map_err(|error| error.to_string())
     } else {
         plan_mutation_text(connection, kind, shown, redacted)
@@ -314,6 +314,15 @@ fn plan_text(
     }
 }
 
+/// The grammar the connection's own statements are written in.
+fn language_of(connection: &dyn Connection) -> String {
+    connection
+        .metadata()
+        .query_language
+        .editor_mode()
+        .to_string()
+}
+
 fn plan_mutation_text(
     connection: &dyn Connection,
     kind: PreviewKind,
@@ -326,7 +335,12 @@ fn plan_mutation_text(
         .plan_semantic_request(&SemanticRequest::Mutation(mutation))
         .map_err(|error| error.to_string())?;
     plan.primary_query()
-        .map(|query| (Some(format!("{:?}", query.language)), query.text.clone()))
+        .map(|query| {
+            (
+                Some(query.language.editor_mode().to_string()),
+                query.text.clone(),
+            )
+        })
         .ok_or_else(|| "the driver planned no query".to_string())
 }
 

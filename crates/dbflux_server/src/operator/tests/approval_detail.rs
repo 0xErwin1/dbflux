@@ -235,7 +235,7 @@ async fn a_secret_never_reaches_the_plan_the_sample_or_the_audit_row() {
     let text = detail["plan"]["text"].as_str().expect("the planned text");
     assert!(text.starts_with("UPDATE"), "{text}");
     assert!(text.contains("[REDACTED]"), "{text}");
-    assert_eq!(detail["plan"]["language"], "Sql");
+    assert_eq!(detail["plan"]["language"], "sql");
 
     let rows = harness.audit_rows().await;
     let audited = serde_json::to_string(
@@ -266,6 +266,10 @@ async fn a_delete_is_planned_as_the_statement_and_a_truncate_as_its_own() {
     let answer = detail_of(&harness, &truncate).await;
     let text = answer["detail"]["plan"]["text"].as_str().expect("text");
     assert!(text.starts_with("TRUNCATE TABLE"), "{text}");
+    assert_eq!(
+        answer["detail"]["plan"]["language"], "sql",
+        "a plan with text always names its language: {answer}"
+    );
     assert_eq!(
         answer["detail"]["estimate"]["status"], "available",
         "{answer}"
@@ -520,4 +524,38 @@ async fn a_decided_execution_has_no_detail_and_no_read_reaches_the_database() {
         );
         assert!(!answer.to_string().contains(PLANTED_SECRET), "{answer}");
     }
+}
+
+#[tokio::test]
+async fn the_detail_names_the_environment_by_its_profile_id() {
+    for (environment, id) in [
+        (
+            dbflux_core::ConnectionEnvironment::Development,
+            "development",
+        ),
+        (dbflux_core::ConnectionEnvironment::Staging, "staging"),
+        (dbflux_core::ConnectionEnvironment::Production, "production"),
+    ] {
+        let harness = Harness::start_with(
+            database_with_orders(1),
+            ProfileSetup {
+                environment: Some(environment),
+                ..ProfileSetup::default()
+            },
+        )
+        .await;
+        let plan = delete_plan(&harness.profile_id, orders_payload());
+
+        let answer = detail_of(&harness, &plan).await;
+
+        assert_eq!(
+            answer["detail"]["connection"]["environment"], id,
+            "{answer}"
+        );
+    }
+
+    let plain = Harness::start(database_with_orders(1)).await;
+    let plan = delete_plan(&plain.profile_id, orders_payload());
+    let answer = detail_of(&plain, &plan).await;
+    assert!(answer["detail"]["connection"]["environment"].is_null());
 }

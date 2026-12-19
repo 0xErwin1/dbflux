@@ -418,7 +418,7 @@ frame, answers the ones with an `id` by id, and hands the rest to its event stre
   "connection": {"id": "…", "profile_name": "shop-prod", "driver": "postgres", "environment": "production"},
   "rule": {"kind": "policy", "policy_ids": ["ask-before-delete"], "summary": "…"},
   "runs_as": "app", "transaction_mode": "single_statement",
-  "plan": {"language": "Sql", "text": "DELETE FROM \"orders\" WHERE …",
+  "plan": {"language": "sql", "text": "DELETE FROM \"orders\" WHERE …",
            "arguments": {…redacted…}, "redactions": 1},
   "estimate": {"status": "available", "rows": 214, "exact": true, "method": "count"},
   "sample": {"status": "available", "columns": ["id", "status"], "rows": [[…]],
@@ -429,6 +429,13 @@ frame, answers the ones with an `id` by id, and hands the rest to its event stre
   client that ask for approval of this tool and class, `environment` says the profile's
   environment rule requires it, `unknown` says neither does any more (the rules changed
   after the call was queued). `client.label` is the name the client is registered under.
+- **`connection.environment`** is the profile's built-in environment by its id:
+  `development`, `staging` or `production`, and `null` when the profile has none.
+- **`plan.language`** names the grammar of `plan.text` by the editor mode of the
+  driver's query language: `sql`, `javascript`, `plaintext`, `cypher`, `lua`,
+  `python` or `bash`. A plan with text always carries it (a `truncate_table` plan is
+  in the connection's own language); a plan without text has no language and shows
+  its `arguments`.
 - **`runs_as`** is the database user the profile connects as, by the driver's own account
   of its configuration, and `null` when the profile names none. `transaction_mode` is
   `single_statement` for the tools that run one statement in the database's own implicit

@@ -82,7 +82,7 @@ impl OperatorServer {
                 environment: profile
                     .as_ref()
                     .and_then(|profile| profile.environment.as_ref())
-                    .map(|environment| format!("{environment:?}")),
+                    .map(|environment| environment.as_str().to_string()),
             },
             rule,
             runs_as: profile.as_ref().and_then(|profile| self.runs_as(profile)),
