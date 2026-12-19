@@ -1875,33 +1875,40 @@ mod tests {
             window.update(|_, cx| view.read(cx).selected_id.clone())
         };
 
-        assert_eq!(selected(window).as_ref(), Some(&ids[0]));
+        // The list is ordered by arrival time, not by id, so the first call
+        // is whichever the view selected on opening.
+        let first = selected(window).expect("the first call is selected on opening");
+        let last = ids
+            .iter()
+            .find(|id| **id != first)
+            .cloned()
+            .expect("two calls are pending");
 
         window.simulate_keystrokes("j");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[1]),
+            Some(&last),
             "j selects the next call"
         );
 
         window.simulate_keystrokes("k");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[0]),
+            Some(&first),
             "k selects the previous call"
         );
 
         window.simulate_keystrokes("shift-g");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[1]),
+            Some(&last),
             "Shift+G selects the last call"
         );
 
         window.simulate_keystrokes("g");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[0]),
+            Some(&first),
             "g selects the first call"
         );
     }
@@ -1931,14 +1938,15 @@ mod tests {
         );
         assert_eq!(pending(window).len(), 2, "typing decides nothing");
 
+        let selected = window
+            .update(|_, cx| view.read(cx).selected_id.clone())
+            .expect("a call is selected");
+        let other: Vec<String> = ids.iter().filter(|id| **id != selected).cloned().collect();
+
         window.simulate_keystrokes("escape");
         window.simulate_keystrokes("r");
         window.run_until_parked();
-        assert_eq!(
-            pending(window),
-            vec![ids[1].clone()],
-            "r rejects the selected call"
-        );
+        assert_eq!(pending(window), other, "r rejects the selected call");
 
         window.simulate_keystrokes("a");
         window.run_until_parked();
