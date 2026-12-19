@@ -227,7 +227,8 @@ Linux x86_64와 aarch64용 `dbflux-server`와 `dbflux-agent`를 빌드하고(아
 
 | 현재 서명 서브키 | |
 |---|---|
-| 지문 | _아직 게시되지 않음: 관리자가 키를 만들 때 여기에 추가합니다_ |
+| 지문 | `5EEF 2B01 313B 230C F745  BEE9 A082 3E60 FB3E 5DA2` |
+| 기본 키 | `B39E B98E 8860 DAFB 0567  0073 A614 B7D2 5134 987A` |
 | 공개 키 | `packaging/keys/dbflux-release-signing.asc` |
 
 #### 서명 서브키 만들기와 CI 설정 올리기 (관리자)

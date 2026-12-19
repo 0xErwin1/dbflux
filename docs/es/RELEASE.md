@@ -329,7 +329,8 @@ recibe la advertencia.
 
 | Subclave de firma actual | |
 |---|---|
-| Huella | _aún no publicada: el mantenedor la añade aquí al crear la clave_ |
+| Huella | `5EEF 2B01 313B 230C F745  BEE9 A082 3E60 FB3E 5DA2` |
+| Clave principal | `B39E B98E 8860 DAFB 0567  0073 A614 B7D2 5134 987A` |
 | Clave pública | `packaging/keys/dbflux-release-signing.asc` |
 
 #### Crear la subclave de firma y cargar la configuración de CI (mantenedor)
