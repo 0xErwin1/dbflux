@@ -7067,6 +7067,8 @@ notifications:
     alert_body: "%{client} 想在 %{connection} 上运行 %{tool}（%{classification}）"
     alert_body_many: "%{count} 个 MCP 请求正在等待你的审批"
     meta: "%{connection} · %{client} · %{waiting}"
+    meta_machine: "%{machine} · %{connection} · %{client} · %{waiting}"
+    stale: "最后已知状态"
     review: 查看
   update:
     meta: "%{channel} · 当前版本 %{current} · %{ago}检查"

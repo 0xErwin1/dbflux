@@ -49,6 +49,9 @@ pub struct McpApprovalsView {
     /// A call a notification asked to show, kept until a list read applies
     /// it so a refresh that supersedes the one that took it does not lose it.
     requested_selection: Option<String>,
+    /// The same for a call held by a linked machine (machine id, pending id):
+    /// the machine's list may not have arrived when the request does.
+    requested_machine_selection: Option<(String, String)>,
     /// Reads of the queue and of one call. Replacing a task drops the older
     /// read, so a stale answer never lands. Both are reads with no side
     /// effects; decisions are not kept here (see `decide`).
@@ -90,7 +93,10 @@ impl McpApprovalsView {
                 "document.governance.reject_reason_placeholder"
             ))
         });
-        let machine_sync = cx.observe(&app_state, |this, _, cx| this.sync_machines(cx));
+        let machine_sync = cx.observe(&app_state, |this, _, cx| {
+            this.sync_machines(cx);
+            this.take_machine_focus_request(cx);
+        });
 
         let mut view = Self {
             id: DocumentId::new(),
@@ -102,6 +108,7 @@ impl McpApprovalsView {
             status_message: None,
             reject_reason,
             requested_selection: None,
+            requested_machine_selection: None,
             refresh_task: None,
             detail_task: None,
             focus_handle: cx.focus_handle(),
@@ -110,6 +117,7 @@ impl McpApprovalsView {
 
         view.refresh(cx);
         view.sync_machines(cx);
+        view.take_machine_focus_request(cx);
         view
     }
 

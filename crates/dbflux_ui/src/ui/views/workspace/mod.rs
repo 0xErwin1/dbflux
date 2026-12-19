@@ -460,6 +460,10 @@ pub struct Workspace {
     /// Requests already announced by the MCP approval alerts.
     #[cfg(feature = "mcp")]
     approval_alerts: approval_alerts::ApprovalAlertTracker,
+    /// Keeps the linked machines' pending calls counted for the bell and the
+    /// status bar while the approvals tab is closed.
+    #[cfg(feature = "mcp")]
+    _machine_approvals: gpui::AnyEntity,
     /// Poll of the approval queue that raises those alerts.
     #[cfg(feature = "mcp")]
     _approval_alert_task: Option<Task<()>>,
@@ -1976,6 +1980,9 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        #[cfg(feature = "mcp")]
+        let machine_approvals_state = app_state.clone();
+
         let mut workspace = Self {
             app_state,
             sidebar,
@@ -2038,6 +2045,11 @@ impl Workspace {
             _background_purge_task: None,
             #[cfg(feature = "mcp")]
             approval_alerts: approval_alerts::ApprovalAlertTracker::default(),
+            #[cfg(feature = "mcp")]
+            _machine_approvals: crate::ui::document::McpApprovalsView::follow_machine_approvals(
+                machine_approvals_state,
+                cx,
+            ),
             #[cfg(feature = "mcp")]
             _approval_alert_task: None,
             #[cfg(feature = "mcp")]

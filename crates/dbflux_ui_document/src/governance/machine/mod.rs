@@ -8,8 +8,10 @@
 //! and what the machine answers decides what the detail says.
 
 mod detail;
+mod follower;
 mod render;
 mod rows;
+mod tracker;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -189,6 +191,80 @@ fn reach_of(state: Option<&LinkState>, previous: Option<&Reach>) -> Reach {
 }
 
 impl McpApprovalsView {
+    /// Starts counting every linked machine's pending calls for the bell and
+    /// the status bar, independent of any approvals tab. The caller keeps
+    /// the returned entity for as long as the counts should follow.
+    pub fn follow_machine_approvals(
+        app_state: gpui::Entity<dbflux_ui_base::AppStateEntity>,
+        cx: &mut gpui::App,
+    ) -> gpui::AnyEntity {
+        let host = app_state.read(cx).machines_host().ok();
+        Self::follow_machine_approvals_on(app_state, host, cx)
+    }
+
+    pub(crate) fn follow_machine_approvals_on(
+        app_state: gpui::Entity<dbflux_ui_base::AppStateEntity>,
+        host: Option<Arc<MachinesHost>>,
+        cx: &mut gpui::App,
+    ) -> gpui::AnyEntity {
+        gpui::AppContext::new(cx, |cx| {
+            follower::MachineApprovalFollower::new(app_state, host, cx)
+        })
+        .into_any()
+    }
+
+    /// The label and tone of a classification a machine named. A name this
+    /// build does not know is shown as the machine wrote it.
+    pub fn machine_classification_badge(
+        name: &str,
+    ) -> (String, dbflux_components::primitives::BadgeTone) {
+        match classification_of(name) {
+            Some(classification) => (
+                Self::classification_display(classification),
+                Self::classification_tone(classification),
+            ),
+            None => (
+                name.to_string(),
+                dbflux_components::primitives::BadgeTone::Neutral,
+            ),
+        }
+    }
+
+    /// Takes the call a machine notification asked to show, and selects it
+    /// once the machine's list has it. A request for a call that is no
+    /// longer pending is dropped when its machine's list arrives.
+    pub(super) fn take_machine_focus_request(&mut self, cx: &mut Context<Self>) {
+        let requested = self
+            .app_state
+            .update(cx, |state, _| state.pending_machine_approval_focus.take());
+        if requested.is_some() {
+            self.requested_machine_selection = requested;
+        }
+        self.apply_requested_machine_selection(false, cx);
+    }
+
+    /// Selects the requested machine call when its machine lists it. With
+    /// `listed`, the machine's list is current, so a call missing from it is
+    /// gone and the request is dropped.
+    fn apply_requested_machine_selection(&mut self, listed: bool, cx: &mut Context<Self>) {
+        let Some((machine_id, pending_id)) = self.requested_machine_selection.clone() else {
+            return;
+        };
+        let present = self.machines.source(&machine_id).is_some_and(|source| {
+            source
+                .book
+                .items()
+                .iter()
+                .any(|item| item.pending_id == pending_id)
+        });
+        if present {
+            self.requested_machine_selection = None;
+            self.select_machine_call(&machine_id, &pending_id, cx);
+        } else if listed {
+            self.requested_machine_selection = None;
+        }
+    }
+
     /// Every call waiting for a person: this computer's and each linked
     /// machine's, whatever the list is filtered to.
     pub(super) fn pending_total(&self) -> usize {
@@ -387,6 +463,13 @@ impl McpApprovalsView {
             .collect();
         source.details.retain(|id, _| still_there.contains(id));
         self.reselect_if_gone(cx);
+        if self
+            .requested_machine_selection
+            .as_ref()
+            .is_some_and(|(requested_machine, _)| requested_machine == machine_id)
+        {
+            self.apply_requested_machine_selection(true, cx);
+        }
         cx.notify();
     }
 
@@ -406,7 +489,10 @@ impl McpApprovalsView {
                 None => return,
             };
             match change {
-                BookChange::Added(pending_id) => self.announce_arrival(machine_id, &pending_id, cx),
+                BookChange::Added(pending_id) => {
+                    self.announce_arrival(machine_id, &pending_id, cx);
+                    self.apply_requested_machine_selection(false, cx);
+                }
                 BookChange::Removed(pending_id) => {
                     if let Some(source) = self.machines.source_mut(machine_id) {
                         source.details.remove(&pending_id);

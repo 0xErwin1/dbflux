@@ -7068,6 +7068,8 @@ notifications:
     alert_body: "%{client}이(가) %{connection}에서 %{tool}(%{classification})을(를) 실행하려고 합니다"
     alert_body_many: "MCP 요청 %{count}개가 승인을 기다리고 있습니다"
     meta: "%{connection} · %{client} · %{waiting}"
+    meta_machine: "%{machine} · %{connection} · %{client} · %{waiting}"
+    stale: "마지막으로 확인된 상태"
     review: 검토
   update:
     meta: "%{channel} · 현재 %{current} · %{ago} 확인"

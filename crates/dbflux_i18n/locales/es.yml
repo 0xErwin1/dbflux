@@ -7069,6 +7069,8 @@ notifications:
     alert_body: "%{client} quiere ejecutar %{tool} (%{classification}) en %{connection}"
     alert_body_many: "%{count} solicitudes MCP esperan tu aprobación"
     meta: "%{connection} · %{client} · %{waiting}"
+    meta_machine: "%{machine} · %{connection} · %{client} · %{waiting}"
+    stale: "último estado conocido"
     review: Revisar
   update:
     meta: "%{channel} · tienes %{current} · revisado %{ago}"

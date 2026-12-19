@@ -787,3 +787,36 @@ fn clicking_a_source_chip_narrows_the_list(cx: &mut TestAppContext) {
 
     assert!(row_ids(&opened, window).is_empty());
 }
+
+#[gpui::test]
+fn a_machine_notification_selects_its_call_in_the_open_view(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(
+        cx,
+        vec![
+            summary("a", "update_records", 100),
+            summary("b", "delete_records", 200),
+        ],
+    );
+    window.update(|_, cx| {
+        let app_state = opened.view.read(cx).app_state.clone();
+        app_state.update(cx, |state, cx| {
+            state.pending_machine_approval_focus =
+                Some((opened.machine_id.clone(), "b".to_string()));
+            cx.notify();
+        });
+    });
+
+    wait_for(window, &opened, |view| {
+        view.selected_key() == Some(machine_key(&opened, "b"))
+    });
+
+    window.update(|_, cx| {
+        let view = opened.view.read(cx);
+        let leftover = view
+            .app_state
+            .read(cx)
+            .pending_machine_approval_focus
+            .clone();
+        assert_eq!(leftover, None, "the view consumed the request");
+    });
+}

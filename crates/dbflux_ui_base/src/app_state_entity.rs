@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::auth_profile_writes::AuthWriteCompletions;
 use crate::dashboard_manager::DashboardManager;
+use crate::machine_approvals::{MachineApproval, MachineApprovals};
 use crate::notifications::NotificationCenter;
 use crate::object_tree::{ObjectTreeCoordinator, ObjectTreeEvent};
 use crate::profile_writes::ProfileWriteCompletions;
@@ -433,6 +434,16 @@ pub struct AppStateEntity {
     /// Pending MCP execution the approvals document should select the next
     /// time it refreshes, set when a notification's "Review" opens it.
     pub pending_approval_focus: Option<String>,
+
+    /// What linked machines have pending, kept current by whatever follows
+    /// their links, so the bell and the status bar count it without the
+    /// approvals tab being open.
+    pub machine_approvals: MachineApprovals,
+
+    /// The machine call (`machine id`, `pending id`) the approvals document
+    /// should select once it knows it, set when a machine notification's
+    /// "Review" opens it.
+    pub pending_machine_approval_focus: Option<(String, String)>,
 }
 
 impl AppStateEntity {
@@ -480,6 +491,8 @@ impl AppStateEntity {
             notified_update_label: None,
             notifications: NotificationCenter::new(),
             pending_approval_focus: None,
+            machine_approvals: MachineApprovals::new(),
+            pending_machine_approval_focus: None,
         })
     }
 
@@ -529,7 +542,37 @@ impl AppStateEntity {
             notified_update_label: None,
             notifications: NotificationCenter::new(),
             pending_approval_focus: None,
+            machine_approvals: MachineApprovals::new(),
+            pending_machine_approval_focus: None,
         })
+    }
+
+    /// Publishes what one machine has pending and redraws what counts it
+    /// when that changed. `stale` marks the list as the last known one of an
+    /// unreachable machine.
+    pub fn publish_machine_approvals(
+        &mut self,
+        machine_id: &str,
+        machine_name: &str,
+        stale: bool,
+        approvals: Vec<MachineApproval>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self
+            .machine_approvals
+            .publish(machine_id, machine_name, stale, approvals)
+        {
+            cx.emit(AppStateChanged);
+            cx.notify();
+        }
+    }
+
+    /// Stops counting a machine that is no longer followed.
+    pub fn forget_machine_approvals(&mut self, machine_id: &str, cx: &mut gpui::Context<Self>) {
+        if self.machine_approvals.forget(machine_id) {
+            cx.emit(AppStateChanged);
+            cx.notify();
+        }
     }
 
     /// Returns the per-entity Save As override, if one was installed for tests
