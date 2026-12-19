@@ -509,7 +509,7 @@ impl CopyConnectionDialog {
                 "machines.copy.hooks_other"
             };
             lines.push(info_line(
-                AppIcon::CircleX,
+                AppIcon::CircleSlash,
                 warning,
                 dbflux_i18n::t!("machines.copy.hooks_title"),
                 dbflux_i18n::t!(key, count = hooks),
@@ -523,7 +523,7 @@ impl CopyConnectionDialog {
                 "machines.copy.lua_other"
             };
             lines.push(info_line(
-                AppIcon::CircleX,
+                AppIcon::CircleSlash,
                 warning,
                 dbflux_i18n::t!("machines.copy.lua_title"),
                 dbflux_i18n::t!(key, count = preview.lua),
@@ -580,7 +580,7 @@ impl CopyConnectionDialog {
             .border_color(danger)
             .child(
                 div().mt(px(1.0)).child(
-                    Icon::new(AppIcon::CircleX)
+                    Icon::new(AppIcon::CircleSlash)
                         .size(Heights::ICON_SM)
                         .color(danger),
                 ),
@@ -648,7 +648,7 @@ impl CopyConnectionDialog {
         )
         .id("copy-machine-driver-gap")
         .with_icon(
-            Icon::new(AppIcon::CircleX)
+            Icon::new(AppIcon::CircleSlash)
                 .size(Heights::ICON_SM)
                 .color(danger),
         )
