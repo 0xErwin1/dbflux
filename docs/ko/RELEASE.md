@@ -111,6 +111,7 @@ git push origin vX.Y.Z[-suffix.N]
 | 계층 | 다루는 것 | 시크릿 | 없을 때 |
 |-------|----------------|--------|--------------|
 | GPG 분리 서명(`.asc`)과 `.sha256` | 다운로드한 파일 | `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` | 빌드가 실패합니다. 모든 릴리스는 서명됩니다. |
+| `SHA256SUMS`의 분리형 GPG 서명(`SHA256SUMS.asc`) | 헤드리스 서버 바이너리 `dbflux-server`와 `dbflux-agent` | `RELEASE_SIGNING_KEY`, `RELEASE_SIGNING_KEY_PASSPHRASE`(위 키가 아닌 전용 서명 서브키)와 `RELEASE_SIGNING_FINGERPRINT` 변수 | 태그 릴리스는 실패합니다. nightly는 서버 에셋 없이 게시하고 경고합니다. 아래 «헤드리스 서버 서명»을 참고하세요. |
 | 빌드 출처 증명(attestation) | 아티팩트를 만든 워크플로 실행과 커밋 | 없음 (키 없는 OIDC) | 항상 켜져 있습니다. |
 | `.app`의 macOS 코드 서명 | 키체인과 Gatekeeper가 보는 애플리케이션 식별 | `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD` | 번들은 경고와 함께 애드혹 서명됩니다. |
 | Windows Authenticode (stable 및 RC) | 포터블 ZIP과 설치 관리자 안의 `dbflux.exe`, 그리고 설치 실행 파일 자체 | `SIGNPATH_API_TOKEN` | stable 및 RC Windows 빌드가 실패합니다. nightly는 Authenticode 서명을 요청하지 않습니다. |
@@ -193,6 +194,100 @@ fail-closed 방식으로 검증합니다. 업데이트는 AppImageUpdate 같은 
 `scripts/check_release_links.py`를 실행합니다. 문서, 번역 또는 사이트 설치
 섹션의 `releases/latest/download/` 링크가 해당 릴리스에 없는 파일을
 가리키면 404를 게시하는 대신 작업이 실패합니다.
+
+### 헤드리스 서버 서명
+
+`release.yml`과 `nightly.yml`이 호출하는 `.github/workflows/build-server.yml`은
+Linux x86_64와 aarch64용 `dbflux-server`와 `dbflux-agent`를 빌드하고(아키텍처별
+네이티브 러너의 Ubuntu 22.04 컨테이너, `--locked`, release 프로파일, 데스크톱
+빌드와 같은 방식으로 찍은 워크스페이스 버전, glibc 2.35 하한 확인) 다른 릴리스
+에셋과 함께 다음을 게시합니다.
+
+| 에셋 | 내용 |
+|------|------|
+| `dbflux-server-linux-x86_64`, `dbflux-server-linux-aarch64` | 데몬 |
+| `dbflux-agent-linux-x86_64`, `dbflux-agent-linux-aarch64` | 에이전트 포워더 |
+| `SHA256SUMS` | 네 바이너리의 `sha256sum` |
+| `SHA256SUMS.asc` | `SHA256SUMS`의 분리형 ASCII armor GPG 서명 |
+
+이름에는 버전이 없으며, 롤링 nightly 에셋과 같습니다. 워크플로는 `RELEASE_SIGNING_KEY`
+저장소 시크릿의 서명 서브키를 임시 `GNUPGHOME`으로 가져와
+`--local-user <RELEASE_SIGNING_FINGERPRINT>!`(정확히 그 서브키)로 서명하고, 단계가
+끝나면 그 디렉터리를 지운 뒤, 결과를 `packaging/keys/dbflux-release-signing.asc`에
+커밋된 공개 키로 `scripts/setup-headless-server.sh --verify-only`를 사용해
+검증합니다. 따라서 아무도 검증할 수 없는 서명은 게시되지 않습니다. 사용자도
+같은 방식으로 확인합니다([헤드리스 서버](HEADLESS_SERVER.md#install)).
+
+설정이 없는 경우는 조용한 성공이 되지 않습니다. 공식 저장소에서 태그 릴리스(또는
+`release.yml`의 수동 디스패치)는 `RELEASE_SIGNING_KEY`가 없거나,
+`RELEASE_SIGNING_FINGERPRINT`가 지문이 아니거나, 가져온 키에 그 서브키가 없거나,
+공개 키 파일이 커밋되지 않았으면 **실패**합니다. nightly는 빌드하고 경고를 남기지만
+서버 에셋은 게시하지 않으므로, 키가 없어도 데스크톱 nightly는 멈추지 않습니다. 포크에는
+이 시크릿이 없고 경고만 표시됩니다.
+
+| 현재 서명 서브키 | |
+|---|---|
+| 지문 | _아직 게시되지 않음: 관리자가 키를 만들 때 여기에 추가합니다_ |
+| 공개 키 | `packaging/keys/dbflux-release-signing.asc` |
+
+#### 서명 서브키 만들기와 CI 설정 올리기 (관리자)
+
+본인 컴퓨터에서 진행하며, CI나 공유 호스트에서는 하지 않습니다. 저장소, 워크플로,
+에이전트 어디에서도 개인 키를 생성하거나 읽거나 저장하지 않습니다.
+
+1. 릴리스 키에 전용 서명 서브키를 추가합니다. 갱신할 만기를 지정합니다(1년이 적당한
+   시작입니다).
+
+   ```bash
+   gpg --quick-add-key <PRIMARY_FINGERPRINT> ed25519 sign 1y
+   gpg --list-keys --with-subkey-fingerprints <PRIMARY_FINGERPRINT>   # 새 서브키의 지문을 기록합니다
+   ```
+
+2. 그 서브키만 내보내고(`!`가 정확히 그 키를 선택하며 기본 키는 내보내지 않습니다),
+   내보낸 사본에 별도의 암호를 지정합니다.
+
+   ```bash
+   scratch="$(mktemp -d)"
+   gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --import "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --pinentry-mode loopback --change-passphrase "<SUBKEY_FINGERPRINT>"
+   GNUPGHOME="$scratch/home" gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/ci-subkey.asc"
+   ```
+
+3. 저장소 시크릿 두 개와 저장소 변수 하나를 올리고(설정 페이지 또는 `gh`, 계정은 저장소의
+   `gh` 규칙을 따릅니다) 임시 디렉터리를 삭제합니다.
+
+   - 시크릿 `RELEASE_SIGNING_KEY`: `ci-subkey.asc`의 내용
+   - 시크릿 `RELEASE_SIGNING_KEY_PASSPHRASE`: 2단계의 암호
+   - 변수 `RELEASE_SIGNING_FINGERPRINT`: 서브키의 지문
+
+4. 그 서브키만 포함한 공개 키를 내보내 커밋하고, 같은 풀 리퀘스트에서 위 표에 지문을
+   적습니다.
+
+   ```bash
+   gpg --armor --export "<SUBKEY_FINGERPRINT>!" > packaging/keys/dbflux-release-signing.asc
+   gpg --show-keys --fingerprint packaging/keys/dbflux-release-signing.asc
+   ```
+
+   지문은 다운로드로 바꿀 수 없는 곳(릴리스 노트와 웹사이트)에도 게시해, 사용자가
+   커밋된 파일과 비교할 수 있게 합니다.
+
+4단계가 반영되기 전에는 태그 릴리스가 의도적으로 실패하며, 설치 스크립트는 키를 어디에
+두는지 알려 주는 메시지와 함께 서명된 릴리스를 거부합니다.
+
+#### 교체와 폐기
+
+- **정기 교체(만료, 새 서브키).** 새 서브키를 만들고(1-3단계) **두** 서브키를 모두 담은
+  공개 키 파일을 커밋한 다음 `RELEASE_SIGNING_FINGERPRINT`를 새 지문으로 바꿉니다. 이전
+  서브키로 서명한 릴리스는 커밋된 파일로 계속 검증됩니다. 지원 중인 릴리스 중 이전
+  서브키로 서명한 것이 없을 때에만 파일에서 이전 서브키를 뺍니다.
+- **유출.** 서브키를 폐기하고(`gpg --edit-key <PRIMARY_FINGERPRINT>`, 이어서 `key N`과
+  `revkey`), 폐기가 담기도록 공개 키를 다시 내보내 커밋하고, 저장소 시크릿을 삭제한 뒤 새
+  서브키를 만듭니다. 폐기된 서브키는 `gpgv`가 그 서명을 거부하게 하며 이전 릴리스의
+  서명도 포함되므로, 계속 설치할 수 있어야 하는 릴리스의 `SHA256SUMS`는 새 서브키로 다시
+  서명하고 공지에 밝힙니다. 이미 설치된 서버는 유닛이 시작할 때마다 확인하는 다이제스트
+  파일을 유지하므로, 새로 서명된 `SHA256SUMS`와 비교합니다.
+- 이전 지문을 `--signing-key-fingerprint`로 고정한 사용자는 새 지문으로 바꿔야 합니다.
 
 ## 생성 절차: `main` → `release/vX.Y`
 

@@ -172,6 +172,7 @@ Distintas capas llevan la señal de "quién construyó esto":
 | Capa | Qué cubre | Secret | Si falta |
 |------|-----------|--------|----------|
 | Firma GPG separada (`.asc`) y `.sha256` | El archivo descargado | `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` | El build falla. Toda release va firmada. |
+| Firma GPG separada (`SHA256SUMS.asc`) sobre `SHA256SUMS` | Los binarios del servidor headless `dbflux-server` y `dbflux-agent` | `RELEASE_SIGNING_KEY`, `RELEASE_SIGNING_KEY_PASSPHRASE` (una subclave de firma dedicada, no la clave anterior) y la variable `RELEASE_SIGNING_FINGERPRINT` | Un release por tag falla. El nightly publica sin los assets del servidor y avisa. Véase «Firma del servidor headless» más abajo. |
 | Attestation de procedencia del build | La ejecución del workflow y el commit que produjo el artefacto | ninguno (OIDC sin clave) | Siempre activa. |
 | Firma de código macOS en el `.app` | La identidad de la aplicación que miran el llavero y Gatekeeper | `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD` | El bundle se firma ad-hoc con un warning. |
 | Authenticode de Windows (estables y RC) | `dbflux.exe` dentro del ZIP portable y del instalador, más el ejecutable de instalación | `SIGNPATH_API_TOKEN` | Los builds estables y RC de Windows fallan; nightly no solicita firma Authenticode. |
@@ -290,6 +291,114 @@ Antes de publicar, `release.yml` y `nightly.yml` ejecutan
 `releases/latest/download/` en la documentación, sus traducciones o la sección
 de instalación del sitio que nombre un archivo que el release no incluye hace
 fallar el job en lugar de publicar un 404.
+
+### Firma del servidor headless
+
+`.github/workflows/build-server.yml`, invocado por `release.yml` y `nightly.yml`,
+compila `dbflux-server` y `dbflux-agent` para Linux x86_64 y aarch64 (el
+contenedor Ubuntu 22.04 en un runner nativo de cada arquitectura, `--locked`,
+perfil release, la versión del workspace estampada como en el build de
+escritorio, con el piso de glibc 2.35 comprobado) y publica, junto al resto de
+los assets del release:
+
+| Asset | Contenido |
+|-------|-----------|
+| `dbflux-server-linux-x86_64`, `dbflux-server-linux-aarch64` | el daemon |
+| `dbflux-agent-linux-x86_64`, `dbflux-agent-linux-aarch64` | el reenviador del agente |
+| `SHA256SUMS` | `sha256sum` de los cuatro binarios |
+| `SHA256SUMS.asc` | la firma GPG separada y armadura ASCII de `SHA256SUMS` |
+
+Los nombres no llevan versión, igual que los assets rodantes del nightly. El
+workflow importa la subclave de firma desde el secreto de repositorio
+`RELEASE_SIGNING_KEY` a un `GNUPGHOME` efímero, firma con
+`--local-user <RELEASE_SIGNING_FINGERPRINT>!` (exactamente esa subclave), borra
+ese directorio al terminar el paso y luego verifica el resultado con
+`scripts/setup-headless-server.sh --verify-only` contra la clave pública
+versionada en `packaging/keys/dbflux-release-signing.asc`, de modo que nunca se
+publica una firma que nadie pueda verificar. Los usuarios la comprueban de la
+misma manera ([Servidor headless](HEADLESS_SERVER.md#install)).
+
+Una configuración ausente nunca es un éxito silencioso. En el repositorio
+canónico un release por tag (o un dispatch manual de `release.yml`) **falla**
+cuando `RELEASE_SIGNING_KEY` no está definido, cuando `RELEASE_SIGNING_FINGERPRINT`
+no es una huella, cuando la clave importada no contiene esa subclave o cuando el
+archivo de clave pública no está versionado. El nightly, en cambio, compila,
+emite una advertencia y no publica los assets del servidor, para que una clave
+ausente no detenga el nightly de escritorio. Un fork no tiene ese secreto y solo
+recibe la advertencia.
+
+| Subclave de firma actual | |
+|---|---|
+| Huella | _aún no publicada: el mantenedor la añade aquí al crear la clave_ |
+| Clave pública | `packaging/keys/dbflux-release-signing.asc` |
+
+#### Crear la subclave de firma y cargar la configuración de CI (mantenedor)
+
+Hazlo en tu propia máquina, nunca en CI ni en un host compartido. Nada en el
+repositorio, en los workflows ni en un agente genera, lee o guarda la clave
+privada.
+
+1. Añade una subclave de firma dedicada a tu clave de release. Dale una
+   caducidad que vayas a renovar (un año es un buen comienzo):
+
+   ```bash
+   gpg --quick-add-key <PRIMARY_FINGERPRINT> ed25519 sign 1y
+   gpg --list-keys --with-subkey-fingerprints <PRIMARY_FINGERPRINT>   # anota la huella de la nueva subclave
+   ```
+
+2. Exporta solo esa subclave (el `!` selecciona exactamente esa; la clave
+   primaria no se exporta) y dale a la copia exportada una contraseña propia:
+
+   ```bash
+   scratch="$(mktemp -d)"
+   gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --import "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --pinentry-mode loopback --change-passphrase "<SUBKEY_FINGERPRINT>"
+   GNUPGHOME="$scratch/home" gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/ci-subkey.asc"
+   ```
+
+3. Carga los dos secretos de repositorio y la variable de repositorio (página de
+   ajustes, o `gh`; sigue las convenciones de `gh` del repositorio para la
+   cuenta) y luego elimina el directorio temporal:
+
+   - secreto `RELEASE_SIGNING_KEY`: el contenido de `ci-subkey.asc`;
+   - secreto `RELEASE_SIGNING_KEY_PASSPHRASE`: la contraseña del paso 2;
+   - variable `RELEASE_SIGNING_FINGERPRINT`: la huella de la subclave.
+
+4. Exporta la clave pública con solo esa subclave, súbela al repositorio y
+   escribe la huella en la tabla de arriba, en el mismo pull request:
+
+   ```bash
+   gpg --armor --export "<SUBKEY_FINGERPRINT>!" > packaging/keys/dbflux-release-signing.asc
+   gpg --show-keys --fingerprint packaging/keys/dbflux-release-signing.asc
+   ```
+
+   Publica además la huella en un lugar que una descarga no pueda alterar (las
+   notas del release y el sitio web), para que los usuarios puedan compararla con
+   el archivo versionado.
+
+Hasta que se complete el paso 4, un release por tag falla por diseño y el script
+de instalación rechaza un release firmado con un mensaje que indica dónde va la
+clave.
+
+#### Rotación y revocación
+
+- **Rotación rutinaria (caducidad, una subclave nueva).** Crea la subclave nueva
+  (pasos 1-3), versiona un archivo de clave pública que contenga **ambas**
+  subclaves y luego actualiza `RELEASE_SIGNING_FINGERPRINT` a la nueva. Los
+  releases firmados con la subclave anterior siguen siendo verificables desde el
+  archivo versionado. Quita la subclave anterior del archivo solo cuando ningún
+  release que sigas soportando haya sido firmado con ella.
+- **Compromiso.** Revoca la subclave (`gpg --edit-key <PRIMARY_FINGERPRINT>`,
+  luego `key N` y `revkey`), vuelve a exportar la clave pública para que lleve la
+  revocación, súbela, elimina el secreto del repositorio y crea una subclave
+  nueva. Una subclave revocada hace que `gpgv` rechace sus firmas, incluidas las
+  de releases anteriores, así que vuelve a firmar el `SHA256SUMS` de cualquier
+  release que deba seguir siendo instalable con la subclave nueva e indícalo en
+  el aviso. Un servidor ya instalado conserva el archivo de digests que la unit
+  comprueba en cada arranque; compáralo con el nuevo `SHA256SUMS` firmado.
+- Quien haya fijado la huella anterior con `--signing-key-fingerprint` debe fijar
+  la nueva.
 
 ## Procedimiento de Corte: `main` → `release/vX.Y`
 

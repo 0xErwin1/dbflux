@@ -908,25 +908,87 @@ disagree.
 
 ### Install
 
-Download `dbflux-server` and `dbflux-agent` from a release, and verify the
-release's GPG signature on the `.sha256` files (see [Release](RELEASE.md)). Then,
-as root:
+There are two ways to get the two binaries onto the server. Both end in the same
+script, run as root, and both are checked before anything is installed.
+
+**From a release (signed).** Each stable and rc release, and the nightly when its
+signing key is configured, publishes `dbflux-server-linux-x86_64`,
+`dbflux-server-linux-aarch64`, `dbflux-agent-linux-x86_64` and
+`dbflux-agent-linux-aarch64`, a `SHA256SUMS` file listing all four, and
+`SHA256SUMS.asc`, its detached GPG signature. The binaries are built on Ubuntu
+22.04 (glibc 2.35) like the desktop packages. The signature is made with a
+dedicated signing subkey; its public key is committed to the repository at
+`packaging/keys/dbflux-release-signing.asc` (see [Release](RELEASE.md) for the
+fingerprint and how the key is rotated or revoked).
+
+You need `gpg` and `gpgv` on the server (Debian and Ubuntu: `apt install gnupg
+gpgv`). Download the two binaries for your architecture, `SHA256SUMS` and
+`SHA256SUMS.asc` into one directory, take the setup script and the public key
+from a checkout of the same release tag, and check the key's fingerprint against
+the one in [Release](RELEASE.md) before you trust it:
+
+```bash
+gpg --show-keys --fingerprint packaging/keys/dbflux-release-signing.asc
+```
+
+Then, as root:
 
 ```bash
 scripts/setup-headless-server.sh \
-  --server-binary ./dbflux-server --server-sha256 <hex from the signed .sha256> \
-  --agent-binary  ./dbflux-agent  --agent-sha256  <hex from the signed .sha256> \
+  --server-binary ./dbflux-server-linux-x86_64 \
+  --agent-binary  ./dbflux-agent-linux-x86_64 \
+  --sha256sums ./SHA256SUMS \
+  --signing-key-fingerprint <fingerprint from the release page> \
   --operator-key ./operator.pub --operator-from 203.0.113.7 \
   --agent claude=./claude.pub --agent-from 198.51.100.0/24
 ```
 
-The script refuses to run as a non-root user. It checks each binary against the
-digest you give before it installs anything, and the digest comes from the signed
-release, not from the file you are installing, so a tampered download stops there.
+The script copies `SHA256SUMS` and `SHA256SUMS.asc` to a private scratch
+directory, checks the signature with `gpgv` against the public key (converted
+into a throwaway keyring: your own GnuPG home is never touched), then runs
+`sha256sum --check --ignore-missing` on the two binaries against the signed file,
+and refuses on any failure: no signature, an invalid or wrong-key signature, a
+`SHA256SUMS` that was edited, a binary that was changed, or a binary the release
+does not list. `--signing-key-fingerprint` additionally requires the signature to
+come from that signing subkey (or its primary key); without it any key in the
+committed file is accepted. While the maintainer has not yet committed the
+public key the script refuses with a message saying where it belongs. Add
+`--verify-only` to check a download without root and without installing
+anything. The digests it takes from the signed file are the ones it writes to
+`/etc/dbflux/dbflux.sha256`.
+
+**Built from source (digest only).** Build the binaries yourself (see
+[Build](#build)), compute their digests on the machine that built them, and pass
+them:
+
+```bash
+sha256sum ./dbflux-server ./dbflux-agent
+scripts/setup-headless-server.sh \
+  --server-binary ./dbflux-server --server-sha256 <hex> \
+  --agent-binary  ./dbflux-agent  --agent-sha256  <hex> \
+  --operator-key ./operator.pub --operator-from 203.0.113.7 \
+  --agent claude=./claude.pub --agent-from 198.51.100.0/24
+```
+
+There is no signature on this path: the digest is the one you computed yourself.
+
+**What each check protects.** The signature proves that the maintainers' signing
+key vouched for `SHA256SUMS`, so a binary swapped on the download mirror, in
+transit or in a release asset by someone without the key cannot match it, and
+neither can a `SHA256SUMS` edited to fit. It does not protect against a
+compromised signing key (revoke it, see [Release](RELEASE.md)), against a public
+key you fetched from the same place as the artifacts and never compared, or
+against a bug in a correctly signed release. A digest you computed yourself only
+detects a change made after you computed it: it says nothing about where the
+binary came from. In both cases the digest is then written to the root-owned
+`/etc/dbflux/dbflux.sha256`, which the unit checks at every start (see
+[The units](#the-units)), so a binary replaced on the server later stops the
+daemon from starting.
+
 Running it again is safe: it never overwrites `daemon.toml` or a store, replaces a
 key file only when the key changed, and creates users, groups and directories only
 when they are missing. To add an agent, run it again with one more `--agent`; to
-update, run it again with the new binaries and digests, then
+update, run it again with the new release's binaries and `SHA256SUMS` (or digests), then
 `systemctl restart dbflux-server.service`. A running daemon reads its agents and
 trusted clients once, at start, so after a run that adds or changes an agent,
 restart the unit and unlock the store again; the script says so when a
