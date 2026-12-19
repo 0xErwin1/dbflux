@@ -103,7 +103,13 @@ impl OperatorServer {
                     capabilities,
                 } => {
                     features = ClientFeatures::declared(&capabilities);
-                    answer_hello(
+                    let subscription =
+                        if features.push_events && protocol_version == OPERATOR_PROTOCOL_VERSION {
+                            Some(self.register_events(identity.connection_id).await)
+                        } else {
+                            None
+                        };
+                    let answered = answer_hello(
                         writer,
                         &handshake,
                         id,
@@ -111,7 +117,15 @@ impl OperatorServer {
                         &client_name,
                         identity.connection_id,
                     )
-                    .await
+                    .await;
+                    if answered && let Some(subscription) = subscription {
+                        statements.remember(Self::start_event_writer(
+                            subscription,
+                            writer,
+                            dispatch_ended,
+                        ));
+                    }
+                    answered
                 }
                 OperatorOp::ExecuteStatement {
                     session_id,
@@ -145,7 +159,7 @@ impl OperatorServer {
                         .await
                 }
                 op => {
-                    let response = self.handle(identity, id, op).await;
+                    let response = self.handle(identity, features, id, op).await;
                     send(writer, response).await
                 }
             };
@@ -285,6 +299,7 @@ impl OperatorServer {
     async fn handle(
         &self,
         identity: ConnectionIdentity,
+        features: ClientFeatures,
         id: u64,
         op: OperatorOp,
     ) -> OperatorResponse {
@@ -304,11 +319,11 @@ impl OperatorServer {
             | OperatorOp::FetchPage { .. }
             | OperatorOp::CancelStatement { .. }
             | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
-            op => self.handle_governance_op(identity.uid, op).await,
+            op => self.handle_governance_op(identity.uid, features, op).await,
         };
         match result {
             Ok(reply) => OperatorResponse { id, reply },
-            Err(failure) => failure.into_response(id),
+            Err(failure) => failure.into_response_for(id, features),
         }
     }
 
@@ -379,6 +394,7 @@ impl OperatorServer {
     async fn handle_governance_op(
         &self,
         uid: u32,
+        features: ClientFeatures,
         op: OperatorOp,
     ) -> Result<OperatorReply, ChannelError> {
         match op {
@@ -386,9 +402,16 @@ impl OperatorServer {
                 profile,
                 secrets,
                 bastion_host_key,
+                ssh_tunnel_profile,
+                proxy_profile,
             } => {
+                let inline = super::profile_copy::InlineFrames {
+                    ssh_tunnel_profile,
+                    proxy_profile,
+                    declared: features.copy_inline_access,
+                };
                 let copied = self
-                    .copy_profile(uid, profile, secrets, bastion_host_key)
+                    .copy_profile(uid, profile, secrets, bastion_host_key, inline)
                     .await?;
                 Ok(OperatorReply::ProfileCopied {
                     profile_id: copied.profile_id,
@@ -417,6 +440,30 @@ impl OperatorServer {
             OperatorOp::UnlockStore { passphrase } => {
                 self.unlock_store(uid, passphrase).await?;
                 Ok(OperatorReply::StoreUnlocked)
+            }
+            OperatorOp::GetPendingApproval { pending_id } => {
+                if !features.approval_detail {
+                    return Err(ChannelError::new(
+                        error_code::NOT_SUPPORTED,
+                        "this connection did not declare the approval_detail capability in its \
+                         hello, so the daemon does not serve the detail of a pending execution \
+                         on it",
+                    ));
+                }
+                let detail = self.pending_approval_detail(uid, &pending_id).await?;
+                Ok(OperatorReply::PendingApprovalDetail {
+                    detail: Box::new(detail),
+                })
+            }
+            OperatorOp::StoreStatus => {
+                if !features.store_status {
+                    return Err(ChannelError::new(
+                        error_code::NOT_SUPPORTED,
+                        "this connection did not declare the store_status capability in its \
+                         hello, so the daemon does not serve the store's status on it",
+                    ));
+                }
+                Ok(self.store_status().await)
             }
             _ => Err(ChannelError::new(
                 error_code::INTERNAL,

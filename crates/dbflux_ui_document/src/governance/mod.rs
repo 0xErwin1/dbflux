@@ -1,9 +1,10 @@
+mod machine;
 mod pane;
 
 use dbflux_components::controls::{Button, ButtonVariant, Input, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Kbd, Text,
+    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Kbd, Status, StatusIndicator, Text,
 };
 use dbflux_components::tokens::{
     ApprovalsMetrics, ChamferCut, ChromeColors, DocumentMetrics, SyntaxColors, TreeMetrics,
@@ -11,6 +12,7 @@ use dbflux_components::tokens::{
 use dbflux_components::typography::AppFonts;
 use dbflux_core::keymap_types::{Command, ContextId};
 use dbflux_core::observability::EventOrigin;
+use dbflux_machine_link::Decision;
 use dbflux_mcp::{
     ApprovalOutcome, PendingDecision, PendingExecutionDetail, PendingExecutionSummary,
 };
@@ -40,11 +42,16 @@ pub struct McpApprovalsView {
     pending: Vec<PendingExecutionSummary>,
     selected_id: Option<String>,
     selected_detail: Option<PendingExecutionDetail>,
+    /// The linked machines whose approvals the list merges in (05).
+    machines: machine::MachineApprovals,
     status_message: Option<String>,
     reject_reason: Entity<InputState>,
     /// A call a notification asked to show, kept until a list read applies
     /// it so a refresh that supersedes the one that took it does not lose it.
     requested_selection: Option<String>,
+    /// The same for a call held by a linked machine (machine id, pending id):
+    /// the machine's list may not have arrived when the request does.
+    requested_machine_selection: Option<(String, String)>,
     /// Reads of the queue and of one call. Replacing a task drops the older
     /// read, so a stale answer never lands. Both are reads with no side
     /// effects; decisions are not kept here (see `decide`).
@@ -62,6 +69,18 @@ impl McpApprovalsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let host = app_state.read(cx).machines_host().ok();
+        Self::with_machines_host(app_state, host, window, cx)
+    }
+
+    /// The view over `host`'s linked machines: the machines whose links are
+    /// up contribute their pending calls to the list.
+    pub(crate) fn with_machines_host(
+        app_state: Entity<AppStateEntity>,
+        host: Option<std::sync::Arc<dbflux_app::machine_links::MachinesHost>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let runtime_events = cx.subscribe(
             &app_state,
             |this, _app_state, _event: &McpRuntimeEventRaised, cx| {
@@ -69,7 +88,15 @@ impl McpApprovalsView {
             },
         );
 
-        let reject_reason = cx.new(|cx| InputState::new(window, cx));
+        let reject_reason = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(dbflux_i18n::t!(
+                "document.governance.reject_reason_placeholder"
+            ))
+        });
+        let machine_sync = cx.observe(&app_state, |this, _, cx| {
+            this.sync_machines(cx);
+            this.take_machine_focus_request(cx);
+        });
 
         let mut view = Self {
             id: DocumentId::new(),
@@ -77,16 +104,20 @@ impl McpApprovalsView {
             pending: Vec::new(),
             selected_id: None,
             selected_detail: None,
+            machines: machine::MachineApprovals::new(host),
             status_message: None,
             reject_reason,
             requested_selection: None,
+            requested_machine_selection: None,
             refresh_task: None,
             detail_task: None,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![runtime_events],
+            _subscriptions: vec![runtime_events, machine_sync],
         };
 
         view.refresh(cx);
+        view.sync_machines(cx);
+        view.take_machine_focus_request(cx);
         view
     }
 
@@ -151,7 +182,7 @@ impl McpApprovalsView {
         use crate::pane::PaneAction;
 
         let context = ContextId::McpApprovals;
-        let has_selection = self.selected_id.is_some();
+        let has_selection = self.selected_id.is_some() || self.machines.selected.is_some();
         let reason_target = this.downgrade();
 
         vec![
@@ -189,6 +220,65 @@ impl McpApprovalsView {
             )
             .icon(AppIcon::RefreshCcw),
         ]
+        .into_iter()
+        .chain(self.filter_actions(this))
+        .collect()
+    }
+
+    /// The source chips of the list as pane actions, which is their keyboard
+    /// path: one entry for this computer and one for each machine.
+    fn filter_actions(&self, this: &Entity<Self>) -> Vec<crate::pane::PaneAction> {
+        use crate::pane::PaneAction;
+
+        if self.machines.linked() == 0 {
+            return Vec::new();
+        }
+        let mut actions = vec![
+            PaneAction::callback(
+                "approval-filter-local",
+                dbflux_i18n::t!("document.governance.machine.filter_local"),
+                {
+                    let target = this.downgrade();
+                    move |_window, cx| {
+                        if let Some(view) = target.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.set_filter(
+                                    machine::SourceFilter::Only(machine::Origin::ThisComputer),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                },
+            )
+            .icon(AppIcon::Laptop),
+        ];
+        for source in &self.machines.sources {
+            let machine_id = source.id.clone();
+            let target = this.downgrade();
+            actions.push(
+                PaneAction::callback(
+                    format!("approval-filter-{}", source.id),
+                    dbflux_i18n::t!(
+                        "document.governance.machine.filter_machine",
+                        machine = source.name.clone()
+                    ),
+                    move |_window, cx| {
+                        if let Some(view) = target.upgrade() {
+                            let id = machine_id.clone();
+                            view.update(cx, |view, cx| {
+                                view.set_filter(
+                                    machine::SourceFilter::Only(machine::Origin::Machine { id }),
+                                    cx,
+                                );
+                            });
+                        }
+                    },
+                )
+                .icon(AppIcon::Server),
+            );
+        }
+        actions
     }
 
     fn focus_reject_reason(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -253,17 +343,25 @@ impl McpApprovalsView {
 
                 let is_pending = |id: &String| self.pending.iter().any(|entry| &entry.id == id);
 
-                let next_selection = requested
+                let kept = requested
                     .filter(|id| is_pending(id))
-                    .or_else(|| self.selected_id.clone().filter(|id| is_pending(id)))
-                    .or_else(|| self.pending.first().map(|entry| entry.id.clone()));
+                    .or_else(|| self.selected_id.clone().filter(|id| is_pending(id)));
 
-                match next_selection {
+                match kept {
                     Some(selected_id) => self.load_detail(&selected_id, cx),
+                    // A call of a machine is selected: a new read of this
+                    // computer's list does not move it.
+                    None if self.machines.selected.is_some() => {}
                     None => {
-                        self.selected_id = None;
-                        self.selected_detail = None;
-                        self.detail_task = None;
+                        let rows = self.merged_rows(cx);
+                        match machine::step_key(&rows, None, 0) {
+                            Some(key) => self.select_key(&key, cx),
+                            None => {
+                                self.selected_id = None;
+                                self.selected_detail = None;
+                                self.detail_task = None;
+                            }
+                        }
                     }
                 }
             }
@@ -281,6 +379,7 @@ impl McpApprovalsView {
     /// A detail of another call is dropped meanwhile, so the buttons never sit
     /// next to the payload of a different call.
     fn load_detail(&mut self, pending_id: &str, cx: &mut Context<Self>) {
+        self.machines.selected = None;
         self.selected_id = Some(pending_id.to_string());
 
         if self
@@ -326,33 +425,16 @@ impl McpApprovalsView {
         cx.notify();
     }
 
-    /// Moves the selection `step` entries along the pending list, clamped
-    /// to its ends.
-    // next is either 0 or a saturating value clamped to pending.len() - 1,
-    // with pending non-empty after the early return.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "next is 0 or saturating_add_signed(step).min(self.pending.len() - 1), with pending non-empty after the early return"
-    )]
+    /// Moves the selection `step` entries along the merged list, clamped to
+    /// its ends.
     fn move_selection(&mut self, step: isize, cx: &mut Context<Self>) {
-        if self.pending.is_empty() {
+        let rows = self.merged_rows(cx);
+        let current = self.selected_key();
+        let Some(next) = machine::step_key(&rows, current.as_ref(), step) else {
             return;
-        }
-
-        let current = self
-            .selected_id
-            .as_ref()
-            .and_then(|id| self.pending.iter().position(|entry| &entry.id == id));
-
-        let next = match current {
-            Some(index) => index
-                .saturating_add_signed(step)
-                .min(self.pending.len() - 1),
-            None => 0,
         };
 
-        let next_id = self.pending[next].id.clone();
-        self.load_detail(&next_id, cx);
+        self.select_key(&next, cx);
         cx.notify();
     }
 
@@ -438,6 +520,10 @@ impl McpApprovalsView {
     }
 
     fn approve_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.machines.selected.is_some() {
+            self.decide_machine(Decision::Approve, window, cx);
+            return;
+        }
         let Some(pending_id) = self.selected_id.clone() else {
             return;
         };
@@ -456,6 +542,10 @@ impl McpApprovalsView {
     /// Rejects the selected call with the typed reason, which the runtime
     /// trims, caps and sends back to the agent.
     fn reject_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.machines.selected.is_some() {
+            self.decide_machine(Decision::Reject, window, cx);
+            return;
+        }
         let Some(pending_id) = self.selected_id.clone() else {
             return;
         };
@@ -534,114 +624,51 @@ impl McpApprovalsView {
                 cx,
             ))
             .child(document_subtitle(
-                dbflux_i18n::t!("document.governance.subtitle"),
+                if self.machines.linked() > 0 {
+                    dbflux_i18n::t!("document.governance.machine.subtitle")
+                } else {
+                    dbflux_i18n::t!("document.governance.subtitle")
+                },
                 cx,
             ))
             .child(div().flex_1())
-            .child(
-                Button::new(
-                    "mcp-approvals-refresh",
-                    dbflux_i18n::t!("document.governance.refresh"),
+            .when_some(self.live_text(), |bar, live| {
+                bar.child(
+                    div()
+                        .id("mcp-approvals-live")
+                        .flex()
+                        .items_center()
+                        .gap(ApprovalsMetrics::VALUE_ICON_GAP)
+                        .text_size(ApprovalsMetrics::META_FONT)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(StatusIndicator::new(Status::Connected))
+                        .child(live),
                 )
-                .icon(AppIcon::RefreshCcw)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh(cx);
-                })),
-            )
-    }
-
-    fn render_pending_row(
-        &self,
-        entry: &PendingExecutionSummary,
-        now_ms: i64,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
-        let tint = ChromeColors::tint(theme);
-        let is_selected = self.selected_id.as_deref() == Some(entry.id.as_str());
-        let entry_id = entry.id.clone();
-        let hover = theme.list_hover;
-
-        div()
-            .id(SharedString::from(format!("pending-{}", entry.id)))
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(ApprovalsMetrics::ROW_GAP)
-            .px(ApprovalsMetrics::LIST_PADDING_X)
-            .py(ApprovalsMetrics::LIST_PADDING_Y)
-            .border_b_1()
-            .border_color(theme.table_row_border)
-            .cursor_pointer()
-            .when(is_selected, |row| {
-                row.bg(tint.opacity(ApprovalsMetrics::SELECTED_ALPHA))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(TreeMetrics::SELECTION_BAR)
-                            .bg(tint),
-                    )
             })
-            .when(!is_selected, |row| row.hover(move |row| row.bg(hover)))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.load_detail(&entry_id, cx);
-                this.focus_handle.focus(window, cx);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(DocumentMetrics::GAP)
-                    .child(
-                        Icon::new(AppIcon::Bot)
-                            .size(ApprovalsMetrics::ROW_ICON)
-                            .color(tint),
+            .when(self.machines.linked() == 0, |bar| {
+                bar.child(
+                    Button::new(
+                        "mcp-approvals-refresh",
+                        dbflux_i18n::t!("document.governance.refresh"),
                     )
-                    .child(
-                        Self::pending_tool_text(entry.tool_id.clone())
-                            .color(ChromeColors::strong(theme))
-                            .font_weight(FontWeight::BOLD),
-                    )
-                    .child(div().flex_1())
-                    .child(Badge::new(
-                        Self::classification_display(entry.classification),
-                        Self::classification_tone(entry.classification),
-                    )),
-            )
-            .child(
-                div()
-                    .font_family(dbflux_components::fonts::editor_family(cx))
-                    .text_size(DocumentMetrics::TABLE_META_FONT)
-                    .text_color(theme.foreground)
-                    .truncate()
-                    .child(self.connection_name(&entry.connection_id, cx)),
-            )
-            .child(
-                div()
-                    .text_size(ApprovalsMetrics::META_FONT)
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(format!(
-                        "{} · {}",
-                        entry.actor_id,
-                        Self::waiting_label(entry.created_at_epoch_ms, now_ms)
-                    )),
-            )
+                    .icon(AppIcon::RefreshCcw)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh(cx);
+                    })),
+                )
+            })
     }
 
     fn render_pending_list(&self, now_ms: i64, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self
-            .pending
+        let merged = self.merged_rows(cx);
+        let count = merged.len();
+        let rows = merged
             .iter()
-            .map(|entry| {
-                self.render_pending_row(entry, now_ms, cx)
-                    .into_any_element()
-            })
+            .map(|row| self.render_merged_row(row, now_ms, cx).into_any_element())
             .collect::<Vec<_>>();
+        let chips =
+            (self.machines.linked() > 0).then(|| self.render_source_chips(cx).into_any_element());
+        let header_text = self.pending_header_text(count);
 
         let theme = cx.theme();
 
@@ -661,13 +688,10 @@ impl McpApprovalsView {
                     .px(ApprovalsMetrics::LIST_PADDING_X)
                     .py(ApprovalsMetrics::LIST_PADDING_Y)
                     .child(
-                        Text::label(dbflux_i18n::t!(
-                            "document.governance.pending_count",
-                            count = self.pending.len()
-                        ))
-                        .font_size(ApprovalsMetrics::SECTION_LABEL_FONT),
+                        Text::label(header_text).font_size(ApprovalsMetrics::SECTION_LABEL_FONT),
                     ),
             )
+            .when_some(chips, |list, chips| list.child(chips))
             .child(
                 div()
                     .id("mcp-approvals-list")
@@ -676,7 +700,7 @@ impl McpApprovalsView {
                     .overflow_y_scrollbar()
                     .flex()
                     .flex_col()
-                    .when(self.pending.is_empty(), |list| {
+                    .when(count == 0, |list| {
                         list.child(
                             div()
                                 .px(ApprovalsMetrics::LIST_PADDING_X)
@@ -891,62 +915,7 @@ impl McpApprovalsView {
                             .child(payload_block),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(ApprovalsMetrics::TITLE_GAP)
-                    .px(ApprovalsMetrics::DETAIL_PADDING_X)
-                    .py(ApprovalsMetrics::FOOTER_PADDING_Y)
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.reject_reason)
-                                .id("approval-reject-reason")
-                                .w_full()
-                                .placeholder(dbflux_i18n::t!(
-                                    "document.governance.reject_reason_placeholder"
-                                ))
-                                .prefix(
-                                    Icon::new(AppIcon::Pencil)
-                                        .size(ApprovalsMetrics::VALUE_ICON)
-                                        .color(theme.muted_foreground),
-                                ),
-                        ),
-                    )
-                    .child(
-                        Button::new(
-                            "mcp-approval-reject",
-                            dbflux_i18n::t!("document.governance.reject"),
-                        )
-                        .danger()
-                        .icon(AppIcon::CircleX)
-                        .when_some(
-                            shortcut_label(ContextId::McpApprovals, Command::RejectExecution),
-                            |button, keys| button.kbd(keys),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reject_selected(window, cx);
-                        })),
-                    )
-                    .child(
-                        Button::new(
-                            "mcp-approval-approve",
-                            dbflux_i18n::t!("document.governance.approve"),
-                        )
-                        .variant(ButtonVariant::Primary)
-                        .icon(AppIcon::Check)
-                        .when_some(
-                            shortcut_label(ContextId::McpApprovals, Command::ApproveExecution),
-                            |button, keys| button.kbd(keys),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.approve_selected(window, cx);
-                        })),
-                    ),
-            )
+            .child(self.render_decision_footer(true, false, cx))
     }
 }
 
@@ -964,6 +933,7 @@ impl Render for McpApprovalsView {
             .unwrap_or(0);
 
         let detail: AnyElement = match self.selected_detail.clone() {
+            _ if self.machines.selected.is_some() => self.render_machine_detail(now_ms, cx),
             Some(detail) => self.render_detail(detail, now_ms, cx).into_any_element(),
             None => div()
                 .flex_1()
@@ -1905,33 +1875,40 @@ mod tests {
             window.update(|_, cx| view.read(cx).selected_id.clone())
         };
 
-        assert_eq!(selected(window).as_ref(), Some(&ids[0]));
+        // The list is ordered by arrival time, not by id, so the first call
+        // is whichever the view selected on opening.
+        let first = selected(window).expect("the first call is selected on opening");
+        let last = ids
+            .iter()
+            .find(|id| **id != first)
+            .cloned()
+            .expect("two calls are pending");
 
         window.simulate_keystrokes("j");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[1]),
+            Some(&last),
             "j selects the next call"
         );
 
         window.simulate_keystrokes("k");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[0]),
+            Some(&first),
             "k selects the previous call"
         );
 
         window.simulate_keystrokes("shift-g");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[1]),
+            Some(&last),
             "Shift+G selects the last call"
         );
 
         window.simulate_keystrokes("g");
         assert_eq!(
             selected(window).as_ref(),
-            Some(&ids[0]),
+            Some(&first),
             "g selects the first call"
         );
     }
@@ -1961,14 +1938,15 @@ mod tests {
         );
         assert_eq!(pending(window).len(), 2, "typing decides nothing");
 
+        let selected = window
+            .update(|_, cx| view.read(cx).selected_id.clone())
+            .expect("a call is selected");
+        let other: Vec<String> = ids.iter().filter(|id| **id != selected).cloned().collect();
+
         window.simulate_keystrokes("escape");
         window.simulate_keystrokes("r");
         window.run_until_parked();
-        assert_eq!(
-            pending(window),
-            vec![ids[1].clone()],
-            "r rejects the selected call"
-        );
+        assert_eq!(pending(window), other, "r rejects the selected call");
 
         window.simulate_keystrokes("a");
         window.run_until_parked();

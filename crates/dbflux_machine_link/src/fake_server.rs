@@ -47,6 +47,12 @@ pub(crate) enum Script {
     /// Answers a statement with a result whose rows hold NaN and both
     /// infinities, as a query over `'NaN'::float8` returns.
     NonFiniteRows,
+    /// Pushes an event before and another after the reply to a profile
+    /// listing (sequences 1 and 2), and an event this build does not know
+    /// between them.
+    EventsAroundReplies,
+    /// Pushes an event with sequence 5 and then another with sequence 5.
+    EventsOutOfOrder,
 }
 
 #[derive(Default)]
@@ -135,6 +141,20 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             tokio::time::sleep(*delay).await;
         }
 
+        if script == Script::EventsAroundReplies && matches!(request.op, OperatorOp::ListProfiles) {
+            write_raw(&mut writer, &event_line(1, "approval_pending")).await;
+            write_raw(&mut writer, &event_line(2, "a_future_event")).await;
+            write_response(&mut writer, &response).await;
+            write_raw(&mut writer, &event_line(3, "approval_expired")).await;
+            continue;
+        }
+
+        if script == Script::EventsOutOfOrder && matches!(request.op, OperatorOp::ListProfiles) {
+            write_raw(&mut writer, &event_line(5, "approval_pending")).await;
+            write_raw(&mut writer, &event_line(5, "approval_pending")).await;
+            continue;
+        }
+
         if script == Script::CapturedProfiles && matches!(request.op, OperatorOp::ListProfiles) {
             write_raw(&mut writer, &captured_profiles_frame(request.id)).await;
             continue;
@@ -156,6 +176,29 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             _ => {}
         }
     }
+}
+
+/// One event frame as the daemon writes it, `kind` naming the event.
+fn event_line(sequence: u64, kind: &str) -> Vec<u8> {
+    let approval = serde_json::json!({
+        "pending_id": format!("pending-{sequence}"),
+        "actor_id": "an-agent",
+        "connection_id": "11111111-1111-1111-1111-111111111111",
+        "tool_id": "update_records",
+        "classification": "Write",
+        "status": "pending",
+        "created_at_epoch_ms": 1_700_000_000_000_i64,
+    });
+    let mut line = serde_json::json!({
+        "type": "event",
+        "sequence": sequence,
+        "lost": 0,
+        "event": kind,
+        "approval": approval,
+    })
+    .to_string();
+    line.push('\n');
+    line.into_bytes()
 }
 
 /// The `list_profiles` reply a real server wrote, addressed to `id`.
@@ -228,6 +271,12 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
         },
         (OperatorOp::ListProfiles, _) => OperatorReply::Profiles {
             profiles: Vec::new(),
+        },
+        (OperatorOp::StoreStatus, _) => OperatorReply::StoreStatus {
+            state: dbflux_ipc::daemon_socket::StoreState::Locked,
+            started_at_epoch_ms: 1_000,
+            unavailable_profiles: 3,
+            agent_calls_refused: 2,
         },
         (OperatorOp::ListPendingApprovals, _) => OperatorReply::PendingApprovals {
             pending: Vec::new(),

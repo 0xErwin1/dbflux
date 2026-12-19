@@ -82,6 +82,7 @@
 - [ ] 해당하는 경우 소스 컨텍스트, 지표 카탈로그, 대시보드 가져오기, 또는 대시보드 소스 동작.
 - [ ] 해당하는 경우 지표나 검사기를 위한 인스턴스 카탈로그.
 - [ ] 연결 루트에 드라이버 소유 객체 종류를 위한 루트 섹션: `RootSectionSource`를 구현하고 `Connection::root_section_source`에서 반환하며, `DriverCapabilities::ROOT_SECTIONS`를 알리고, 각 항목 액션에 `ExecutionClassification`을 지정합니다. 객체 종류마다 `SchemaNodeKind`를 추가하지 마십시오.
+- [ ] 제공된 스트림 전송: 드라이버가 `StreamDialer`가 넘겨주는 스트림 위에서 TLS를 포함한 전체 프로토콜을 실행할 수 있을 때 `DbDriver::connect_with_transport`를 구현하고 `DriverCapabilities::PROVIDED_STREAM`을 알립니다(`dbflux_core`의 `StreamDialer`와 `ProvidedStream`). 로컬 주소가 아니라 다이얼러를 통해 실제 호스트와 포트에 연결하고, TLS는 그 실제 호스트 이름에 대해 검증하며, 연결이 살아 있는 동안 다이얼러를 보관하고 이후의 모든 스트림(취소 요청, 두 번째 세션)을 그것을 통해 엽니다. 자체 소켓은 열지 않으며, 아직 SSH 터널을 지정한 프로필, 둘 이상의 대상으로 이어지는 URI, 엄격한 이그레스가 금지하는 모든 TLS 모드는 거부합니다. 헤드리스 데몬은 프록시나 SSH 터널을 지정한 프로필을 이 플래그를 알리는 드라이버에서만 제공하므로, 스트림을 받을 수 없는 드라이버는 이를 알려서는 안 됩니다. [헤드리스 서버](HEADLESS_SERVER.md)를 참조하십시오.
 - [ ] `DatabaseCategory::Document` 드라이버를 위한 문서 컬렉션 seam: `browse_collection`의 프로젝션과 정렬, `sample_collection_schema`(`Connection::document_features`로 `DocumentFeatures::QUERY_SLOTS` 보고), 그리고 `patch_document`, `replace_document`, `fetch_document`(`DocumentFeatures::FIELD_PATCH` 보고). 쓰기 전에 보여 줄 텍스트는 `QueryGenerator::document_patch_query` / `document_replace_query`로 제공합니다. `estimate_collection_count`는 컬렉션 메타데이터로 답할 수 있습니다.
 - [ ] 핵심 트레이트와 기능 플래그가 표현하는 기타 스키마, CRUD, 취소, 전송, 키-값 연결 지점.
 

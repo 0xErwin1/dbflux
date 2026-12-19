@@ -1,0 +1,392 @@
+//! How the daemon reaches a profile's database through a proxy or an SSH
+//! tunnel without a local listener (C1', C6).
+//!
+//! Every connect path, operator and agent alike, asks [`DaemonTransports`]
+//! before it connects. For a profile that names a hop the answer is a dialer
+//! and the profile with the hop taken out of it, and the driver connects over
+//! the streams the dialer hands it: no port exists on this host that another
+//! uid could use to reach the database past policy, confirmation, approvals
+//! and audit.
+//!
+//! - **Proxy.** The proxy row is read from the daemon's own database and its
+//!   password from the encrypted store (a locked store refuses with the
+//!   unlock guidance). `no_proxy` is honoured: a target it matches connects
+//!   direct, with the proxy taken out of the profile. HTTPS proxies and NTLM
+//!   authentication are refused with their reason.
+//! - **SSH tunnel.** The bastion's key is pinned when the profile carries a
+//!   pin, and otherwise must already be recorded: a key is never trusted on
+//!   first use (C1). The stream is a `direct-tcpip` channel bridged onto a
+//!   socket pair.
+//! - A profile that names both is refused as ambiguous, and a driver that
+//!   cannot run over a provided stream is refused as unverifiable, before
+//!   anything is dialled.
+//!
+//! The hop is audited with who asked, the profile, the target and the hop's
+//! address, and a hop that cannot be recorded is refused. Credentials never
+//! reach the row.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
+use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
+use dbflux_core::{
+    AccessKind, ConnectionProfile, DbDriver, EgressFailure, EgressPlan, EgressTransport, ProxyAuth,
+    ProxyProfile, StreamDialer, host_matches_no_proxy,
+};
+use dbflux_mcp_server::state::ServerState;
+use dbflux_proxy::dial::ProxyDialer;
+use dbflux_ssh::dial::SshStreamDialer;
+use secrecy::SecretString;
+use uuid::Uuid;
+
+use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
+use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
+use crate::store::{SecretStoreHandle, StoreError, secrets_locked_message};
+
+/// How long the audit row of a hop may take to write before the connection is
+/// refused for want of its record.
+const HOP_AUDIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The daemon's egress transport.
+pub(crate) struct DaemonTransports {
+    store: SecretStoreHandle,
+    profile_store_path: Option<PathBuf>,
+    drivers: Arc<HashMap<String, Arc<dyn DbDriver>>>,
+    runtime: Arc<tokio::sync::RwLock<dbflux_mcp::McpRuntime>>,
+    /// Where the bastion's recorded keys live, when not the daemon's own
+    /// store (a test passes its own).
+    known_hosts: Option<PathBuf>,
+    /// Replaces the runtime's audit service as the hop's sink, so a test can
+    /// make the write fail.
+    #[cfg(test)]
+    audit_sink: Option<Arc<dyn EventSink>>,
+}
+
+impl DaemonTransports {
+    pub(crate) fn new(state: &ServerState, store: SecretStoreHandle) -> Self {
+        Self {
+            store,
+            profile_store_path: state.profile_store_path.clone(),
+            drivers: Arc::clone(&state.driver_registry),
+            runtime: Arc::clone(&state.runtime),
+            known_hosts: None,
+            #[cfg(test)]
+            audit_sink: None,
+        }
+    }
+
+    fn plan_proxy(
+        &self,
+        profile: &ConnectionProfile,
+        requester: &str,
+    ) -> Result<EgressPlan, EgressFailure> {
+        let proxy_id = proxy_id_of(profile).ok_or_else(|| {
+            EgressFailure::Unverifiable(
+                "the profile names a proxy it does not identify".to_string(),
+            )
+        })?;
+        let proxy = self.load_proxy(proxy_id)?;
+        let Some(target) = profile.config.single_dial_host() else {
+            return Err(EgressFailure::Unverifiable(
+                "the profile dials several hosts, and a proxy stream leads to one target; name \
+                 the one host the proxy connects to"
+                    .to_string(),
+            ));
+        };
+        let mut direct = profile.clone();
+        direct.proxy_profile_id = None;
+        if matches!(direct.access_kind, Some(AccessKind::Proxy { .. })) {
+            direct.access_kind = None;
+        }
+        if !proxy.enabled {
+            return Err(EgressFailure::Unverifiable(format!(
+                "the proxy '{}' is disabled: the daemon will not connect the profile directly in \
+                 its place",
+                proxy.name
+            )));
+        }
+        if proxy
+            .no_proxy
+            .as_deref()
+            .is_some_and(|patterns| host_matches_no_proxy(target, patterns))
+        {
+            self.audit(
+                requester,
+                profile,
+                target,
+                None,
+                "matched the proxy's no_proxy list",
+            )?;
+            return Ok(EgressPlan {
+                profile: direct,
+                dialer: None,
+            });
+        }
+
+        let password = match &proxy.auth {
+            ProxyAuth::None => None,
+            ProxyAuth::Basic { .. } => {
+                Some(self.read_secret(profile, PROXY_SECRET_ENTRY, "the proxy's password")?)
+            }
+        };
+        let dialer = ProxyDialer::from_profile(&proxy, password.as_ref())
+            .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
+        let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
+        self.audit(requester, profile, target, Some(&dialer), "")?;
+        Ok(EgressPlan {
+            profile: direct,
+            dialer: Some(dialer),
+        })
+    }
+
+    fn plan_ssh(
+        &self,
+        profile: &ConnectionProfile,
+        requester: &str,
+    ) -> Result<EgressPlan, EgressFailure> {
+        let Some(tunnel) = profile.config.ssh_tunnel().cloned() else {
+            return Err(EgressFailure::Unverifiable(
+                "the profile references a saved SSH tunnel profile, which the daemon does not \
+                 have; copy the profile with its tunnel so it is kept inline"
+                    .to_string(),
+            ));
+        };
+        let target = profile
+            .config
+            .single_dial_host()
+            .ok_or_else(|| {
+                EgressFailure::Unverifiable(
+                    "the profile dials several hosts, and an SSH channel leads to one target; \
+                     name the one host the bastion connects to"
+                        .to_string(),
+                )
+            })?
+            .to_string();
+        let pin = pinned_fingerprint(profile)?;
+        let secret = self.ssh_secret(profile, &tunnel)?;
+
+        let dialer = match &self.known_hosts {
+            Some(path) => SshStreamDialer::connect_with_known_hosts(
+                &tunnel,
+                secret.as_ref().map(secrecy::ExposeSecret::expose_secret),
+                pin.as_deref(),
+                path,
+            ),
+            None => SshStreamDialer::connect(
+                &tunnel,
+                secret.as_ref().map(secrecy::ExposeSecret::expose_secret),
+                pin.as_deref(),
+            ),
+        }
+        .map_err(|error| EgressFailure::Failed(error.to_string()))?;
+        let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
+
+        let mut direct = profile.clone();
+        direct.config.assign_ssh_tunnel(None, None);
+        if matches!(direct.access_kind, Some(AccessKind::Ssh { .. })) {
+            direct.access_kind = None;
+        }
+        self.audit(requester, profile, &target, Some(&dialer), "")?;
+        Ok(EgressPlan {
+            profile: direct,
+            dialer: Some(dialer),
+        })
+    }
+
+    /// An inline tunnel that authenticates with a password keeps it in the
+    /// store, bound to the profile; for a key, the store's entry is the
+    /// passphrase and is optional.
+    fn ssh_secret(
+        &self,
+        profile: &ConnectionProfile,
+        tunnel: &dbflux_core::SshTunnelConfig,
+    ) -> Result<Option<SecretString>, EgressFailure> {
+        let needs_password = matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password);
+        match self.store.get(&profile.id.to_string(), SSH_SECRET_ENTRY) {
+            Ok(secret) => Ok(Some(secret)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(error) => match secrets_locked_message(&error) {
+                Some(refusal) if needs_password => Err(EgressFailure::SecretsLocked(refusal)),
+                // A key's passphrase is optional: a locked store leaves the key
+                // to the agent or an unencrypted file, and a key that needs the
+                // passphrase fails on its own with the SSH error.
+                Some(_) => Ok(None),
+                None => Err(EgressFailure::Failed(format!(
+                    "cannot read the tunnel's stored credential: {error}"
+                ))),
+            },
+        }
+    }
+
+    fn read_secret(
+        &self,
+        profile: &ConnectionProfile,
+        entry: &str,
+        what: &str,
+    ) -> Result<SecretString, EgressFailure> {
+        self.store.get(&profile.id.to_string(), entry).map_err(
+            |error| match secrets_locked_message(&error) {
+                Some(refusal) => EgressFailure::SecretsLocked(refusal),
+                None => EgressFailure::Failed(format!("cannot read {what}: {error}")),
+            },
+        )
+    }
+
+    fn load_proxy(&self, id: Uuid) -> Result<ProxyProfile, EgressFailure> {
+        let Some(path) = self.profile_store_path.as_deref() else {
+            return Err(EgressFailure::Unverifiable(
+                "this daemon has no profile database to read the proxy from".to_string(),
+            ));
+        };
+        read_proxy(path, id)
+    }
+
+    /// One row for the hop, written within a bound. The row gates the
+    /// connection: a hop the audit trail cannot record is refused (fail
+    /// closed), and the dialer the caller holds is dropped with the refusal,
+    /// which closes the hop.
+    fn audit(
+        &self,
+        requester: &str,
+        profile: &ConnectionProfile,
+        target: &str,
+        dialer: Option<&Arc<dyn StreamDialer>>,
+        note: &str,
+    ) -> Result<(), EgressFailure> {
+        let via = dialer
+            .map(|dialer| dialer.route().via)
+            .unwrap_or_else(|| "no proxy".to_string());
+        let event = hop_event(requester, profile, target, &via, note);
+        let sink = self.audit_sink();
+        sink.record(event).map(drop).map_err(|error| {
+            log::warn!(
+                "unable to record the egress hop of '{}': {error}",
+                profile.name
+            );
+            EgressFailure::Failed(format!(
+                "the hop of '{}' could not be recorded in the audit trail, so the connection is \
+                 refused: {error}",
+                profile.name
+            ))
+        })
+    }
+
+    fn audit_sink(&self) -> Arc<dyn EventSink> {
+        #[cfg(test)]
+        if let Some(sink) = &self.audit_sink {
+            return Arc::clone(sink);
+        }
+        let runtime = self.runtime.blocking_read();
+        Arc::new(
+            runtime
+                .audit_service()
+                .with_write_deadline(HOP_AUDIT_DEADLINE),
+        )
+    }
+}
+
+impl EgressTransport for DaemonTransports {
+    fn plan(
+        &self,
+        profile: &ConnectionProfile,
+        requester: &str,
+    ) -> Result<EgressPlan, EgressFailure> {
+        if let Err(refusal) = check_hop_egress(&self.drivers, profile) {
+            return Err(EgressFailure::Unverifiable(refusal.to_string()));
+        }
+        match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
+            (true, _) => self.plan_proxy(profile, requester),
+            (false, true) => self.plan_ssh(profile, requester),
+            (false, false) => Ok(EgressPlan {
+                profile: profile.clone(),
+                dialer: None,
+            }),
+        }
+    }
+}
+
+fn proxy_id_of(profile: &ConnectionProfile) -> Option<Uuid> {
+    match profile.access_kind {
+        Some(AccessKind::Proxy { proxy_profile_id }) => Some(proxy_profile_id),
+        _ => profile.proxy_profile_id,
+    }
+}
+
+/// The pinned bastion key the profile carries, validated by the SSH layer.
+fn pinned_fingerprint(profile: &ConnectionProfile) -> Result<Option<String>, EgressFailure> {
+    let Some(value) = profile
+        .connection_settings
+        .as_ref()
+        .and_then(|settings| settings.get(HOST_KEY_PIN_SETTING))
+    else {
+        return Ok(None);
+    };
+    dbflux_ssh::parse_host_key_pin(HOST_KEY_PIN_SETTING, value)
+        .map(Some)
+        .map_err(|error| EgressFailure::Failed(error.to_string()))
+}
+
+/// The proxy row `id` from the daemon's own database, by id: the lookup
+/// reads that one row and not the whole configuration.
+fn read_proxy(path: &Path, id: Uuid) -> Result<ProxyProfile, EgressFailure> {
+    dbflux_app::config_loader::load_proxy_profile_at(path, id)
+        .map_err(|error| EgressFailure::Failed(format!("cannot read the proxy profile: {error}")))?
+        .ok_or_else(|| {
+            EgressFailure::Unverifiable(format!(
+                "the proxy profile {id} the profile names is not on this daemon"
+            ))
+        })
+}
+
+/// The audit row of one hop: who asked, which profile, which target and which
+/// hop. No credential, no proxy login, no key.
+fn hop_event(
+    requester: &str,
+    profile: &ConnectionProfile,
+    target: &str,
+    via: &str,
+    note: &str,
+) -> EventRecord {
+    let profile_id = profile.id.to_string();
+    let note = if note.is_empty() {
+        String::new()
+    } else {
+        format!(" ({note})")
+    };
+    let mut event = EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Info,
+        EventCategory::Connection,
+        EventOutcome::Success,
+    )
+    .with_action("egress_hop")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(requester.to_string())
+    .with_object_ref("connection_profile", &profile_id)
+    .with_summary(format!(
+        "{requester} connects profile '{}' ({profile_id}) to {target} through {via}{note}",
+        profile.name
+    ))
+    .with_details_json(
+        serde_json::json!({
+            "profile_id": profile_id,
+            "target": target,
+            "via": via,
+        })
+        .to_string(),
+    );
+    AuditContext::new()
+        .with_origin(EventOrigin::local())
+        .with_connection(
+            profile_id,
+            profile.config.database().unwrap_or_default(),
+            profile.driver_id(),
+        )
+        .apply_to(&mut event);
+    event
+}

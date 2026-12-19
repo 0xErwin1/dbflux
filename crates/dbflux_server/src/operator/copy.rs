@@ -15,7 +15,8 @@
 //! - References to other profiles are refused: an auth profile, a proxy
 //!   profile, a tunnel profile or managed access name a profile the daemon
 //!   does not have. An inline SSH tunnel is carried, because it holds its own
-//!   host, port and user.
+//!   host, port and user, and so are the saved tunnel and proxy a client that
+//!   declared `copy_inline_access` sends with the copy ([`super::inline_access`]).
 //! - Every secret the desktop sends is written into the encrypted store bound
 //!   to the new profile id, and the profile's refs are rewritten to resolve
 //!   through the store, so the copy never depends on the desktop's keyring. A
@@ -39,6 +40,10 @@ use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
 
 use dbflux_ssh::parse_host_key_pin;
 
+use super::inline_access::{
+    CopyRefusal, InlineAccess, inline_carried_tunnel, is_connect_parameter, match_carried_access,
+    refuse_cross_profile_references, take_carried_proxy,
+};
 use crate::daemon::egress::{HOST_KEY_PIN_SETTING, host_key_pin_setting_of};
 use crate::store::STORE_PROVIDER_ID;
 
@@ -66,6 +71,9 @@ pub(crate) struct StoreEntry {
 pub(crate) struct NormalizedCopy {
     pub profile: ConnectionProfile,
     pub store_entries: Vec<StoreEntry>,
+    /// The saved proxy the copy carries, under the id the profile now
+    /// references; it is stored with the profile.
+    pub proxy: Option<dbflux_core::ProxyProfile>,
 }
 
 /// Normalizes one copied profile, refusing everything the daemon will not
@@ -76,15 +84,33 @@ pub(crate) struct NormalizedCopy {
 /// before calling this. The work is staged — references validated to the end
 /// before any entry is constructed, then the profile rewritten from the
 /// validated list — so a refusal leaves nothing half-built behind it.
+#[cfg(test)]
 pub(crate) fn normalize_copied_profile(
-    mut profile: ConnectionProfile,
+    profile: ConnectionProfile,
     secrets: Vec<OperatorSecret>,
     bastion_host_key: Option<&str>,
 ) -> Result<NormalizedCopy, String> {
-    refuse_cross_profile_references(&profile)?;
+    normalize_with_inline_access(profile, secrets, bastion_host_key, InlineAccess::default())
+        .map_err(|refusal| refusal.reason)
+}
+
+/// [`normalize_copied_profile`] for a copy that also carries the saved SSH
+/// tunnel and proxy profiles its profile references (see
+/// [`super::inline_access`]).
+pub(crate) fn normalize_with_inline_access(
+    mut profile: ConnectionProfile,
+    secrets: Vec<OperatorSecret>,
+    bastion_host_key: Option<&str>,
+    access: InlineAccess,
+) -> Result<NormalizedCopy, CopyRefusal> {
+    let declared = access.declared;
+    let carried = match_carried_access(&profile, access)?;
+    refuse_cross_profile_references(&profile, &carried, declared)?;
     refuse_outside_value_refs(&profile)?;
 
     let mut store_entries = collect_store_entries(secrets)?;
+    let proxy = take_carried_proxy(&carried, &store_entries, declared)?;
+    inline_carried_tunnel(&mut profile, &carried)?;
     validate_tunnel(&profile, &store_entries, bastion_host_key)?;
     carry_host_key_pin(&mut profile, bastion_host_key)?;
 
@@ -97,9 +123,15 @@ pub(crate) fn normalize_copied_profile(
     profile.hooks = None;
     profile.hook_bindings = None;
     profile.save_password = false;
+    if let Some(proxy) = &proxy {
+        profile.proxy_profile_id = Some(proxy.id);
+        profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
+            proxy_profile_id: proxy.id,
+        });
+    }
 
     for entry in &store_entries {
-        if entry.name == SSH_SECRET_ENTRY {
+        if is_connect_parameter(&entry.name, proxy.is_some()) {
             // A connect-time parameter, not a config field: no value ref.
             continue;
         }
@@ -116,55 +148,8 @@ pub(crate) fn normalize_copied_profile(
     Ok(NormalizedCopy {
         profile,
         store_entries,
+        proxy,
     })
-}
-
-/// Cross-profile references name profiles the daemon does not have.
-fn refuse_cross_profile_references(profile: &ConnectionProfile) -> Result<(), String> {
-    if let Some(auth) = profile.auth_profile_id {
-        return Err(format!(
-            "the profile uses an auth profile ({auth}), which is a reference to another \
-             profile the daemon does not have; connect without it or configure \
-             authentication on the daemon"
-        ));
-    }
-    if let Some(proxy) = profile.proxy_profile_id {
-        return Err(format!(
-            "the profile uses a proxy profile ({proxy}), which is a reference to another \
-             profile the daemon does not have"
-        ));
-    }
-    match profile.access_kind {
-        None | Some(dbflux_core::AccessKind::Direct) => {}
-        Some(dbflux_core::AccessKind::Ssh { .. }) => {
-            return Err(
-                "the profile reaches its database through an SSH tunnel profile, which is a \
-                 reference to another profile the daemon does not have; copy the tunnel's \
-                 host, port and user into the connection instead"
-                    .to_string(),
-            );
-        }
-        Some(dbflux_core::AccessKind::Proxy { .. }) => {
-            return Err(
-                "the profile reaches its database through a proxy profile, which is a \
-                 reference to another profile the daemon does not have"
-                    .to_string(),
-            );
-        }
-        Some(dbflux_core::AccessKind::Managed { .. }) => {
-            return Err(
-                "the profile uses managed access, which the daemon does not serve".to_string(),
-            );
-        }
-    }
-    if let Some(tunnel) = profile.config.ssh_tunnel_profile_id() {
-        return Err(format!(
-            "the profile's SSH tunnel is the tunnel profile {tunnel}, which is a reference \
-             to another profile the daemon does not have; copy the tunnel's host, port and \
-             user into the connection instead"
-        ));
-    }
-    Ok(())
 }
 
 /// Value refs that reach outside the daemon's two allowed sources (C5).

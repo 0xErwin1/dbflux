@@ -23,6 +23,8 @@ use uuid::Uuid;
 // OpenSSH config resolution
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
+pub mod dial;
 pub mod host_key;
 pub mod ssh_config;
 
@@ -439,12 +441,31 @@ fn establish_session_with_expected_key(
     secret: Option<&str>,
     expected_host_key: Option<&str>,
 ) -> Result<Session, EstablishError> {
+    establish_session_verified(config, secret, |session, host, port| {
+        host_key::verify_host_key_typed(session, host, port, expected_host_key)
+    })
+}
+
+/// The host-key decision of one establishment: `Ok(Ok(()))` accepts the key
+/// the session presented, `Ok(Err(_))` is a policy refusal and the outer
+/// error a store failure.
+type HostKeyVerdict = Result<Result<(), SshHostKeyError>, DbError>;
+
+/// Dials, handshakes, asks `verify` about the presented host key and
+/// authenticates. Every establishment goes through here, so the order is the
+/// same for all of them: no credential is offered to a host that was not
+/// accepted.
+fn establish_session_verified(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+    verify: impl FnOnce(&Session, &str, u16) -> HostKeyVerdict,
+) -> Result<Session, EstablishError> {
     let total_start = std::time::Instant::now();
 
     let (session, resolved) = dial_and_handshake(config).map_err(EstablishError::Other)?;
     let config = &resolved;
 
-    host_key::verify_host_key_typed(&session, &config.host, config.port, expected_host_key)
+    verify(&session, &config.host, config.port)
         .map_err(EstablishError::Other)
         .and_then(|typed| typed.map_err(EstablishError::HostKey))?;
 

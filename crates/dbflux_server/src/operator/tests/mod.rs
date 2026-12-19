@@ -3,10 +3,16 @@
 //! and the socket's behavior against the real daemon in
 //! `tests/daemon_operator_socket.rs`.
 
+#[cfg(feature = "postgres")]
+mod approval_detail;
 mod audit;
 #[cfg(feature = "postgres")]
 mod confirmation;
 mod copy;
+#[cfg(feature = "postgres")]
+mod copy_secrets;
+#[cfg(feature = "postgres")]
+mod events;
 #[cfg(feature = "postgres")]
 mod harness;
 mod limits;
@@ -15,9 +21,15 @@ mod paging;
 mod policy;
 mod profile_copy;
 #[cfg(feature = "postgres")]
+mod proxy;
+#[cfg(feature = "postgres")]
 mod schema;
 #[cfg(feature = "postgres")]
+mod store_status;
+#[cfg(feature = "postgres")]
 mod t9b3_probes;
+#[cfg(feature = "postgres")]
+mod t9c_probes;
 mod tasks;
 #[cfg(feature = "postgres")]
 mod tunnel;

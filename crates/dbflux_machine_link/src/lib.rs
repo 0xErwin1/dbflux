@@ -14,33 +14,55 @@
 //! - [`connector`]: the `ssh` bridge, one process per link.
 //! - [`supervisor`]: one long-lived connection per machine with backoff and an
 //!   observable [`LinkState`].
+//! - [`approvals`]: a machine's pending approvals, followed by push, and the
+//!   reading of its answer to a decision.
+//! - [`copy`]: what copying a connection to a machine sends, refuses and
+//!   reads back.
+//! - [`unlock`] and [`events`]: the machine's store state, the unlock prompt,
+//!   and the rules for following pushed events.
 //! - [`service`]: [`MachineLinks`], the single object a UI holds.
 
+mod approvals;
 mod argv;
 mod backoff;
 mod client;
 mod connector;
+mod copy;
 mod enrollment;
+mod events;
 #[cfg(test)]
 mod fake_server;
 mod host_key;
 mod pin;
 mod record;
+#[cfg(feature = "test-support")]
+pub mod scripted;
 mod service;
 mod state;
 mod store;
 mod supervisor;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod test_support;
+mod unlock;
 
+pub use approvals::{
+    ApprovalBook, BookChange, Decision, DecisionOutcome, EstimateLine, estimate_line,
+    group_thousands, interpret_decision,
+};
 pub use argv::{UnsafeSshPath, ssh_argv};
 pub use backoff::{Backoff, BackoffPolicy, Clock, TokioClock};
 pub use client::{ClientConfig, ClientError, OperatorClient, ServerHello};
 pub use connector::{Connector, ExitReport, SshConnector, Transport, TransportProcess};
+pub use copy::{
+    BastionLine, CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, DriverGap,
+    DriverSupport, HookCounts, ProfileLine, ProxyLine, ReferenceKind, Refusal, TlsLine, TunnelLine,
+    build_copy_op, count_hooks, interpret_copy_reply,
+};
 pub use enrollment::{
     ConfirmationProblem, EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment,
     ScanError,
 };
+pub use events::{EventIntake, Intake, LinkEvent};
 pub use host_key::{HOST_KEY_ALGORITHM, HostKey, InvalidHostKey};
 pub use pin::{PinProblem, PinStore, PinWriteError, VerifiedPin};
 pub use record::{
@@ -51,3 +73,4 @@ pub use service::{LinksError, MachineLinks};
 pub use state::{LinkState, UnreachableReason};
 pub use store::SqliteMachineStore;
 pub use supervisor::{DAEMON_DEFAULT_IDLE_TIMEOUT, LinkConfig, LinkDeps, LinkError, MachineLink};
+pub use unlock::{StoreView, UnlockPhase, UnlockPrompt, Waiting};

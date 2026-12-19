@@ -357,3 +357,117 @@ fn hardening_leaves_the_pinned_bastion_key_intact() {
         "the waiver is still stripped"
     );
 }
+
+/// The drivers this build registers that can run over a provided stream.
+fn registry() -> std::collections::HashMap<String, std::sync::Arc<dyn dbflux_core::DbDriver>> {
+    let mut drivers: std::collections::HashMap<String, std::sync::Arc<dyn dbflux_core::DbDriver>> =
+        std::collections::HashMap::new();
+    drivers.insert(
+        "postgres".to_string(),
+        std::sync::Arc::new(dbflux_driver_postgres::PostgresDriver::new()),
+    );
+    drivers
+}
+
+fn through_proxy(mut profile: ConnectionProfile) -> ConnectionProfile {
+    let proxy_id = uuid::Uuid::new_v4();
+    profile.proxy_profile_id = Some(proxy_id);
+    profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
+        proxy_profile_id: proxy_id,
+    });
+    profile
+}
+
+#[test]
+fn a_profile_with_no_hop_always_passes_the_hop_check() {
+    use crate::daemon::egress::check_hop_egress;
+
+    assert_eq!(
+        check_hop_egress(&registry(), &postgres("db.example.com")),
+        Ok(())
+    );
+    assert_eq!(
+        check_hop_egress(&registry(), &redis("cache.example.com", false, false)),
+        Ok(()),
+        "a direct profile of any driver is not the hop check's business"
+    );
+}
+
+#[test]
+fn a_driver_that_takes_a_provided_stream_is_served_through_a_proxy_or_a_tunnel() {
+    use crate::daemon::egress::check_hop_egress;
+
+    assert_eq!(
+        check_hop_egress(&registry(), &through_proxy(postgres("db.example.com"))),
+        Ok(())
+    );
+    let mut tunnelled = postgres("db.example.com");
+    tunnelled.config.assign_ssh_tunnel(Some(tunnel()), None);
+    assert_eq!(check_hop_egress(&registry(), &tunnelled), Ok(()));
+}
+
+#[test]
+fn a_driver_that_cannot_take_a_stream_is_refused_through_a_proxy_and_through_a_tunnel() {
+    use crate::daemon::egress::{HopRefusal, check_hop_egress};
+
+    let proxied = through_proxy(redis("cache.example.com", false, false));
+    let refusal = check_hop_egress(&registry(), &proxied).expect_err("redis has no stream");
+    let message = refusal.to_string();
+    assert!(message.contains("'redis'"), "{message}");
+    assert!(message.contains("a proxy"), "{message}");
+    assert!(message.contains("local port"), "{message}");
+    assert!(
+        message.contains("postgres"),
+        "names what is served: {message}"
+    );
+
+    // The bastion-loopback exception relaxes TLS only; it never lets a driver
+    // open a listener.
+    let tunnelled = mongodb("127.0.0.1", false, None);
+    assert!(
+        check_available(&tunnelled).is_ok(),
+        "the exception is about TLS and still applies"
+    );
+    assert!(matches!(
+        check_hop_egress(&registry(), &tunnelled),
+        Err(HopRefusal::DriverCannotTakeStream {
+            hop: "an SSH tunnel",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_profile_that_names_a_proxy_and_a_tunnel_is_ambiguous_whatever_its_driver() {
+    use crate::daemon::egress::{HopRefusal, check_hop_egress};
+
+    let mut both = through_proxy(postgres("db.example.com"));
+    both.config.assign_ssh_tunnel(Some(tunnel()), None);
+
+    assert_eq!(
+        check_hop_egress(&registry(), &both),
+        Err(HopRefusal::Ambiguous)
+    );
+    assert!(
+        HopRefusal::Ambiguous.to_string().contains("ambiguous"),
+        "the reason says why"
+    );
+}
+
+#[test]
+fn a_saved_tunnel_reference_counts_as_a_tunnel() {
+    use crate::daemon::egress::{HopRefusal, check_hop_egress};
+
+    let mut referenced = through_proxy(postgres("db.example.com"));
+    referenced.access_kind = Some(dbflux_core::AccessKind::Ssh {
+        ssh_tunnel_profile_id: uuid::Uuid::new_v4(),
+    });
+    referenced.proxy_profile_id = None;
+    assert_eq!(check_hop_egress(&registry(), &referenced), Ok(()));
+
+    referenced.proxy_profile_id = Some(uuid::Uuid::new_v4());
+    assert_eq!(
+        check_hop_egress(&registry(), &referenced),
+        Err(HopRefusal::Ambiguous)
+    );
+}

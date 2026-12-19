@@ -31,12 +31,15 @@
 //! `unlock` serve approvals and the store's lock, and `tasks`, `shutdown` and
 //! `refusals` bound and stop all of it.
 
+mod approval_detail;
 mod audit;
 mod confirmation;
 mod connect;
 mod copy;
 mod dispatch;
+mod events;
 mod governance;
+mod inline_access;
 mod limits;
 mod listing;
 mod paging;
@@ -48,6 +51,7 @@ mod server;
 mod sessions;
 mod shutdown;
 mod statement;
+mod store_status;
 mod tasks;
 mod transport;
 mod tunnel;
@@ -65,6 +69,8 @@ use dbflux_mcp_server::daemon::IdleTimeout;
 use tokio::io::WriteHalf;
 use tokio::net::UnixStream;
 
+pub(crate) use copy::SSH_SECRET_ENTRY;
+pub(crate) use inline_access::PROXY_SECRET_ENTRY;
 pub use limits::{
     CANCEL_BURST, CANCELS_PER_SECOND, MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID,
     REQUEST_BURST, REQUESTS_PER_SECOND,
@@ -108,6 +114,10 @@ struct ClientFeatures {
     result_paging: bool,
     typed_confirmation: bool,
     driver_tunnel: bool,
+    copy_inline_access: bool,
+    store_status: bool,
+    push_events: bool,
+    approval_detail: bool,
 }
 
 impl ClientFeatures {
@@ -117,6 +127,10 @@ impl ClientFeatures {
             result_paging: capabilities.contains(&OperatorCapability::ResultPaging),
             typed_confirmation: capabilities.contains(&OperatorCapability::TypedConfirmation),
             driver_tunnel: capabilities.contains(&OperatorCapability::DriverTunnel),
+            copy_inline_access: capabilities.contains(&OperatorCapability::CopyInlineAccess),
+            store_status: capabilities.contains(&OperatorCapability::StoreStatus),
+            push_events: capabilities.contains(&OperatorCapability::PushEvents),
+            approval_detail: capabilities.contains(&OperatorCapability::ApprovalDetail),
         }
     }
 }
@@ -127,7 +141,17 @@ struct ChannelError {
     message: String,
     /// The challenge that lets the operator answer this refusal, when it can
     /// be answered.
-    confirmation: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
+    confirmation: Option<Box<dbflux_ipc::daemon_socket::ConfirmationChallenge>>,
+    /// How many unlock attempts are left and how long to wait, on a refused
+    /// unlock.
+    unlock_hints: Option<Box<UnlockHints>>,
+}
+
+/// What a refused unlock tells a client that declared `store_status`.
+#[derive(Debug, Clone, Copy)]
+struct UnlockHints {
+    attempts_left: u32,
+    retry_after_ms: u64,
 }
 
 impl ChannelError {
@@ -136,22 +160,47 @@ impl ChannelError {
             code,
             message: message.into(),
             confirmation: None,
+            unlock_hints: None,
         }
+    }
+
+    fn with_unlock_hints(mut self, attempts_left: u32, retry_after_ms: u64) -> Self {
+        self.unlock_hints = Some(Box::new(UnlockHints {
+            attempts_left,
+            retry_after_ms,
+        }));
+        self
     }
 
     fn with_challenge(
         mut self,
         challenge: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
     ) -> Self {
-        self.confirmation = challenge;
+        self.confirmation = challenge.map(Box::new);
         self
+    }
+
+    /// The reply that carries this refusal for request `id`, to a client with
+    /// `features`: a refused unlock reaches one that declared `store_status`
+    /// with its hints, and every other client with the error it always got.
+    fn into_response_for(self, id: u64, features: ClientFeatures) -> OperatorResponse {
+        match self.unlock_hints {
+            Some(hints) if features.store_status => OperatorResponse::unlock_refused(
+                id,
+                self.code,
+                self.message,
+                hints.attempts_left,
+                hints.retry_after_ms,
+            ),
+            _ => self.into_response(id),
+        }
     }
 
     /// The reply that carries this refusal for request `id`.
     fn into_response(self, id: u64) -> OperatorResponse {
         match self.confirmation {
             Some(challenge) => {
-                OperatorResponse::error_with_confirmation(id, self.code, self.message, challenge)
+                OperatorResponse::error_with_confirmation(id, self.code, self.message, *challenge)
             }
             None => OperatorResponse::error(id, self.code, self.message),
         }

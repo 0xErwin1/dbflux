@@ -90,6 +90,26 @@ pub enum OperatorCapability {
     /// with its `DriverResponseBody`, so a linked machine serves every
     /// `Connection` call a local connection does, under the operator policy.
     DriverTunnel,
+    /// Saved SSH tunnel and proxy profiles carried inline by `copy_profile`:
+    /// the frame may carry the profile a copied connection references, and the
+    /// daemon stores an SSH tunnel with the copy (as its inline tunnel, under
+    /// the validation and egress rules of any inline tunnel) or refuses it
+    /// with a typed reason. A client that did not declare it gets the refusals
+    /// it always got.
+    CopyInlineAccess,
+    /// The store's status: `store_status` answers whether the encrypted store
+    /// is locked, when the daemon started and what the lock has cost, and an
+    /// unlock refusal carries `attempts_left` and `retry_after_ms`.
+    StoreStatus,
+    /// Push events: the daemon sends unsolicited `event` frames on the
+    /// connection (see [`OperatorEventFrame`]) when an approval is added,
+    /// decided or expires and when the store's status changes. A connection
+    /// that did not declare it is sent none.
+    PushEvents,
+    /// `get_pending_approval`: the redacted plan of one pending execution, who
+    /// asked, which rule sent it to approval, what it runs as, and an estimate
+    /// and a sample of the rows it would affect, read without writing.
+    ApprovalDetail,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -99,7 +119,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 9] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 13] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -109,6 +129,10 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 9] = [
     OperatorCapability::ResultPaging,
     OperatorCapability::TypedConfirmation,
     OperatorCapability::DriverTunnel,
+    OperatorCapability::CopyInlineAccess,
+    OperatorCapability::StoreStatus,
+    OperatorCapability::PushEvents,
+    OperatorCapability::ApprovalDetail,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -327,6 +351,19 @@ pub struct PageInfo {
     pub cursor_unavailable: Option<String>,
 }
 
+/// Whether the encrypted store can resolve right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreState {
+    /// The store file exists and no key is held: nothing resolves until the
+    /// operator unlocks it.
+    Locked,
+    /// A key is held and entries resolve.
+    Unlocked,
+    /// No store file exists; `dbflux-server store init` has not run.
+    NotInitialized,
+}
+
 /// One pending agent execution, as the approvals list reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApprovalSummary {
@@ -339,6 +376,202 @@ pub struct PendingApprovalSummary {
     pub classification: String,
     pub status: String,
     pub created_at_epoch_ms: i64,
+}
+
+/// Who asked for a pending execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalClient {
+    pub id: String,
+    /// The name the client is registered under, when it is a registered
+    /// trusted client.
+    pub label: Option<String>,
+}
+
+/// The connection a pending execution targets. The fields after `id` are
+/// absent when the connection is not a profile of this daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalConnection {
+    pub id: String,
+    pub profile_name: Option<String>,
+    pub driver: Option<String>,
+    pub environment: Option<String>,
+}
+
+/// Why the call was queued instead of run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRule {
+    /// `policy` (a policy assigned to the client asks for approval),
+    /// `environment` (the profile's environment rule requires it) or
+    /// `unknown` (neither does any more: the rule was changed after the call
+    /// was queued).
+    pub kind: String,
+    /// The policies that ask, for `policy`; empty otherwise.
+    pub policy_ids: Vec<String>,
+    pub summary: String,
+}
+
+/// What the pending execution would run, redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalPlan {
+    /// The language of `text`, when the daemon could generate it.
+    pub language: Option<String>,
+    /// The statement the tool would run, as its driver plans it from the
+    /// redacted arguments, so a secret value in them reads `[REDACTED]`.
+    /// `None` when the daemon cannot generate it for this tool or this
+    /// connection.
+    pub text: Option<String>,
+    /// The tool's arguments with every secret-looking value replaced.
+    pub arguments: serde_json::Value,
+    /// How many values were replaced in `arguments`.
+    pub redactions: u32,
+}
+
+/// The rows the call would touch, counted without writing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RowEstimate {
+    Available {
+        rows: u64,
+        /// Whether `rows` is an exact count; false for a driver's own
+        /// estimate.
+        exact: bool,
+        /// How it was worked out: `count`, a read of the same predicate.
+        method: String,
+    },
+    /// The daemon could not work it out read-only, and says why instead of
+    /// guessing.
+    Unavailable { reason: String },
+}
+
+/// A few of the rows the call would touch, read without writing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RowSample {
+    Available {
+        columns: Vec<String>,
+        rows: Vec<Vec<dbflux_core::Value>>,
+        /// More rows matched than the sample holds, or a cell was cut.
+        truncated: bool,
+        /// The columns whose values read `[REDACTED]` because their names
+        /// look like secrets.
+        redacted_columns: Vec<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// Everything the operator needs to decide one pending execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDetail {
+    pub approval: PendingApprovalSummary,
+    pub expires_at_epoch_ms: Option<i64>,
+    pub client: ApprovalClient,
+    pub connection: ApprovalConnection,
+    pub rule: ApprovalRule,
+    /// The database user the profile connects as, when it names one.
+    pub runs_as: Option<String>,
+    /// How the call runs: `single_statement` (one statement in the
+    /// database's own implicit transaction) or `unknown`.
+    pub transaction_mode: String,
+    pub plan: ApprovalPlan,
+    pub estimate: RowEstimate,
+    pub sample: RowSample,
+}
+
+/// What happened, as a push event reports it. Every payload is the summary of
+/// something a request can already read; an event never carries a statement,
+/// a plan, a value or a name that is not in such a summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum OperatorEvent {
+    /// An agent's call was queued for approval.
+    ApprovalPending { approval: PendingApprovalSummary },
+    /// A pending execution was approved or rejected (`approval.status` says
+    /// which), by this operator, another connection or another process.
+    ApprovalDecided { approval: PendingApprovalSummary },
+    /// A pending execution reached its deadline undecided.
+    ApprovalExpired { approval: PendingApprovalSummary },
+    /// The store's state or its counters changed; the fields are those of
+    /// `store_status`.
+    StoreStatusChanged {
+        state: StoreState,
+        unavailable_profiles: u32,
+        agent_calls_refused: u64,
+    },
+    /// An event this build does not know, from a daemon newer than it. It is
+    /// never sent.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The `type` of an event frame: always `"event"`. A frame with this type and
+/// no `id` is not the answer to any request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventFrameType {
+    Event,
+}
+
+/// One unsolicited frame the daemon sends to a connection that declared
+/// [`OperatorCapability::PushEvents`]:
+///
+/// ```json
+/// {"type":"event","sequence":4,"lost":0,"event":"approval_pending","approval":{…}}
+/// ```
+///
+/// It has no `id`, so it can never be read as a reply. `sequence` counts the
+/// events queued for this connection from 1; the events it receives are in
+/// that order, and a gap in it is the events the connection's bounded queue
+/// dropped while the peer was too slow to read them. `lost` is how many
+/// events were dropped for this connection in all, so a client that sees it
+/// grow knows to read the approvals and the store's status again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorEventFrame {
+    #[serde(rename = "type")]
+    pub frame_type: EventFrameType,
+    pub sequence: u64,
+    pub lost: u64,
+    #[serde(flatten)]
+    pub event: OperatorEvent,
+}
+
+impl OperatorEventFrame {
+    pub fn new(sequence: u64, lost: u64, event: OperatorEvent) -> Self {
+        Self {
+            frame_type: EventFrameType::Event,
+            sequence,
+            lost,
+            event,
+        }
+    }
+}
+
+/// One frame the daemon sends: the answer to a request, or an event.
+#[derive(Debug, Clone)]
+pub enum ServerFrame {
+    Response(OperatorResponse),
+    Event(OperatorEventFrame),
+}
+
+impl ServerFrame {
+    /// Reads one frame the daemon sent. An event is told from a reply by its
+    /// `type`; a frame with an `id` is always a reply.
+    pub fn from_slice(frame: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Peek {
+            #[serde(rename = "type")]
+            frame_type: Option<String>,
+            id: Option<serde_json::Value>,
+        }
+
+        let peek: Peek = serde_json::from_slice(frame)?;
+        if peek.frame_type.as_deref() == Some("event") && peek.id.is_none() {
+            serde_json::from_slice(frame).map(Self::Event)
+        } else {
+            serde_json::from_slice(frame).map(Self::Response)
+        }
+    }
 }
 
 /// One audit event, as an audit read reports it.
@@ -462,6 +695,20 @@ pub enum OperatorOp {
         secrets: Vec<OperatorSecret>,
         #[serde(default)]
         bastion_host_key: Option<String>,
+        /// The saved SSH tunnel profile (`SshTunnelProfile` as JSON) the copied
+        /// profile references. The daemon stores it as the copy's inline
+        /// tunnel; its password or key passphrase travels as the
+        /// `ssh_secret` entry of `secrets`. Needs
+        /// [`OperatorCapability::CopyInlineAccess`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh_tunnel_profile: Option<serde_json::Value>,
+        /// The saved proxy profile (`ProxyProfile` as JSON) the copied profile
+        /// references. The daemon cannot dial through a proxy it can verify,
+        /// so it answers `egress_unverifiable`; carrying it lets the refusal
+        /// name the proxy instead of an id. Needs
+        /// [`OperatorCapability::CopyInlineAccess`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy_profile: Option<serde_json::Value>,
     },
     ListPendingApprovals,
     ApproveExecution {
@@ -483,6 +730,16 @@ pub enum OperatorOp {
     UnlockStore {
         passphrase: SecretValue,
     },
+    /// The store's state, the daemon's start time and what a locked store has
+    /// cost so far. Needs [`OperatorCapability::StoreStatus`].
+    StoreStatus,
+    /// The redacted plan of one pending execution with an estimate and a
+    /// sample of the rows it would affect, computed read-only on the daemon.
+    /// The pending statement itself is never run. Needs
+    /// [`OperatorCapability::ApprovalDetail`].
+    GetPendingApproval {
+        pending_id: String,
+    },
 }
 
 fn default_audit_limit() -> u32 {
@@ -502,7 +759,16 @@ impl OperatorOp {
             | Self::SchemaForDatabase { .. }
             | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
             Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
+            Self::StoreStatus => Some(OperatorCapability::StoreStatus),
+            Self::GetPendingApproval { .. } => Some(OperatorCapability::ApprovalDetail),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
+            Self::CopyProfile {
+                ssh_tunnel_profile,
+                proxy_profile,
+                ..
+            } if ssh_tunnel_profile.is_some() || proxy_profile.is_some() => {
+                Some(OperatorCapability::CopyInlineAccess)
+            }
             Self::ExecuteStatement {
                 confirmation: Some(_),
                 ..
@@ -627,6 +893,24 @@ pub enum OperatorReply {
         events: Vec<AuditEventSummary>,
     },
     StoreUnlocked,
+    /// The answer to `get_pending_approval`.
+    PendingApprovalDetail {
+        detail: Box<ApprovalDetail>,
+    },
+    /// The answer to `store_status`.
+    StoreStatus {
+        state: StoreState,
+        /// When the daemon started, in milliseconds since the Unix epoch: the
+        /// desktop shows "restarted N ago" from it.
+        started_at_epoch_ms: i64,
+        /// How many profiles cannot resolve a value or a tunnel password while
+        /// the store is not unlocked; zero once it is.
+        unavailable_profiles: u32,
+        /// How many store resolutions were refused since the daemon started
+        /// because the store was locked or missing, on behalf of the agent
+        /// socket. A count: it names no agent and no call.
+        agent_calls_refused: u64,
+    },
     Error {
         code: String,
         message: String,
@@ -635,6 +919,21 @@ pub enum OperatorReply {
         /// and whose statement the operator can still confirm.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation: Option<ConfirmationChallenge>,
+    },
+    /// An unlock the daemon did not accept (`wrong_passphrase` or
+    /// `unlock_throttled`), sent instead of an `error` reply to a client that
+    /// declared [`OperatorCapability::StoreStatus`]. It is a reply of its own
+    /// so that no existing `error` shape grows: a client that did not declare
+    /// the capability is sent the `error` it always got.
+    UnlockRefused {
+        code: String,
+        message: String,
+        /// How many wrong passphrases are left before the daemon makes the uid
+        /// wait; `0` once it does.
+        attempts_left: u32,
+        /// How long until the next attempt is checked, in milliseconds; `0`
+        /// when it may try now.
+        retry_after_ms: u64,
     },
 }
 
@@ -655,6 +954,26 @@ impl OperatorResponse {
                 code: code.into(),
                 message: message.into(),
                 confirmation: None,
+            },
+        }
+    }
+
+    /// A refused unlock for `id` that tells the operator how many attempts are
+    /// left and how long to wait.
+    pub fn unlock_refused(
+        id: u64,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        attempts_left: u32,
+        retry_after_ms: u64,
+    ) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::UnlockRefused {
+                code: code.into(),
+                message: message.into(),
+                attempts_left,
+                retry_after_ms,
             },
         }
     }
@@ -757,6 +1076,9 @@ pub mod error_code {
     /// does not declare, a row write that names no row. The daemon fails
     /// closed instead of guessing.
     pub const UNCLASSIFIABLE_REQUEST: &str = "unclassifiable_request";
+    /// The copy reaches its database through something the daemon cannot
+    /// verify end to end (a proxy hop), so it does not take the copy.
+    pub const EGRESS_UNVERIFIABLE: &str = "egress_unverifiable";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -1119,6 +1441,185 @@ mod tests {
         assert!(line.contains(r#""type":"session_opened""#), "{line}");
         let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse it back");
         assert_eq!(parsed.id, 4);
+    }
+
+    fn copy_op(ssh_tunnel_profile: bool, proxy_profile: bool) -> OperatorOp {
+        OperatorOp::CopyProfile {
+            profile: serde_json::json!({}),
+            secrets: Vec::new(),
+            bastion_host_key: None,
+            ssh_tunnel_profile: ssh_tunnel_profile.then(|| serde_json::json!({"name": "t"})),
+            proxy_profile: proxy_profile.then(|| serde_json::json!({"name": "p"})),
+        }
+    }
+
+    #[test]
+    fn a_copy_that_carries_saved_profiles_needs_copy_inline_access() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::CopyInlineAccess));
+        assert_eq!(copy_op(false, false).required_capability(), None);
+        for op in [
+            copy_op(true, false),
+            copy_op(false, true),
+            copy_op(true, true),
+        ] {
+            assert_eq!(
+                op.required_capability(),
+                Some(OperatorCapability::CopyInlineAccess)
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_frame_without_the_inline_fields_still_parses_and_serializes_without_them() {
+        let old = r#"{"id":3,"sequence":2,"session_nonce":"n","op":"copy_profile","profile":{},"secrets":[],"bastion_host_key":null}"#;
+        let parsed: OperatorRequest = serde_json::from_str(old).expect("the old shape parses");
+        assert!(matches!(
+            parsed.op,
+            OperatorOp::CopyProfile {
+                ssh_tunnel_profile: None,
+                proxy_profile: None,
+                ..
+            }
+        ));
+
+        let line =
+            serde_json::to_string(&request(3, Some(2), copy_op(false, false))).expect("serialize");
+        assert!(!line.contains("ssh_tunnel_profile"), "{line}");
+        assert!(!line.contains("proxy_profile"), "{line}");
+
+        let line =
+            serde_json::to_string(&request(3, Some(2), copy_op(true, true))).expect("serialize");
+        assert!(line.contains(r#""ssh_tunnel_profile""#), "{line}");
+        assert!(line.contains(r#""proxy_profile""#), "{line}");
+    }
+
+    #[test]
+    fn the_new_capability_has_its_snake_case_name_and_an_older_peer_reads_it_as_unknown() {
+        let line = serde_json::to_string(&OperatorCapability::CopyInlineAccess).expect("name");
+        assert_eq!(line, r#""copy_inline_access""#);
+    }
+
+    #[test]
+    fn the_store_status_operation_needs_its_capability_and_round_trips() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::StoreStatus));
+        assert_eq!(
+            OperatorOp::StoreStatus.required_capability(),
+            Some(OperatorCapability::StoreStatus)
+        );
+        let line = serde_json::to_string(&request(5, Some(1), OperatorOp::StoreStatus))
+            .expect("serialize");
+        assert!(line.contains(r#""op":"store_status""#), "{line}");
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parse");
+        assert!(matches!(parsed.op, OperatorOp::StoreStatus));
+
+        let reply = serde_json::to_string(&OperatorResponse {
+            id: 5,
+            reply: OperatorReply::StoreStatus {
+                state: StoreState::NotInitialized,
+                started_at_epoch_ms: 1_700_000_000_000,
+                unavailable_profiles: 2,
+                agent_calls_refused: 9,
+            },
+        })
+        .expect("serialize");
+        assert!(reply.contains(r#""type":"store_status""#), "{reply}");
+        assert!(reply.contains(r#""state":"not_initialized""#), "{reply}");
+    }
+
+    #[test]
+    fn a_refused_unlock_reply_carries_the_hints_and_the_plain_error_does_not() {
+        let refused = serde_json::to_value(OperatorResponse::unlock_refused(
+            3,
+            error_code::WRONG_PASSPHRASE,
+            "no",
+            2,
+            0,
+        ))
+        .expect("serialize");
+        assert_eq!(refused["type"], "unlock_refused");
+        assert_eq!(refused["attempts_left"], 2);
+        assert_eq!(refused["retry_after_ms"], 0);
+
+        let plain = serde_json::to_value(OperatorResponse::error(3, "wrong_passphrase", "no"))
+            .expect("serialize");
+        assert_eq!(plain["type"], "error");
+        assert!(plain.get("attempts_left").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn an_event_frame_has_a_type_and_no_id_and_is_told_from_a_reply() {
+        let frame = OperatorEventFrame::new(
+            4,
+            1,
+            OperatorEvent::StoreStatusChanged {
+                state: StoreState::Unlocked,
+                unavailable_profiles: 0,
+                agent_calls_refused: 3,
+            },
+        );
+        let line = serde_json::to_string(&frame).expect("serialize");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(value["type"], "event");
+        assert_eq!(value["event"], "store_status_changed");
+        assert_eq!(value["sequence"], 4);
+        assert_eq!(value["lost"], 1);
+        assert!(value.get("id").is_none(), "{line}");
+
+        match ServerFrame::from_slice(line.as_bytes()).expect("parse") {
+            ServerFrame::Event(parsed) => assert_eq!(parsed, frame),
+            ServerFrame::Response(response) => panic!("an event read as a reply: {response:?}"),
+        }
+        let reply = serde_json::to_string(&OperatorResponse::error(2, "x", "y")).expect("json");
+        assert!(matches!(
+            ServerFrame::from_slice(reply.as_bytes()).expect("parse"),
+            ServerFrame::Response(_)
+        ));
+    }
+
+    #[test]
+    fn an_event_this_build_does_not_know_reads_as_unknown() {
+        let line = r#"{"type":"event","sequence":1,"lost":0,"event":"from_the_future","x":1}"#;
+        match ServerFrame::from_slice(line.as_bytes()).expect("parse") {
+            ServerFrame::Event(frame) => assert_eq!(frame.event, OperatorEvent::Unknown),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_events_is_advertised_and_no_operation_needs_it() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::PushEvents));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::PushEvents).expect("name"),
+            r#""push_events""#
+        );
+    }
+
+    #[test]
+    fn the_approval_detail_operation_needs_its_capability_and_its_parts_name_their_status() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::ApprovalDetail));
+        let op = OperatorOp::GetPendingApproval {
+            pending_id: "p".to_string(),
+        };
+        assert_eq!(
+            op.required_capability(),
+            Some(OperatorCapability::ApprovalDetail)
+        );
+        let line = serde_json::to_string(&request(5, Some(1), op)).expect("serialize");
+        assert!(line.contains(r#""op":"get_pending_approval""#), "{line}");
+
+        let available = serde_json::to_value(RowEstimate::Available {
+            rows: 12,
+            exact: true,
+            method: "count".to_string(),
+        })
+        .expect("serialize");
+        assert_eq!(available["status"], "available");
+        let unavailable = serde_json::to_value(RowSample::Unavailable {
+            reason: "no".to_string(),
+        })
+        .expect("serialize");
+        assert_eq!(unavailable["status"], "unavailable");
+        assert_eq!(unavailable["reason"], "no");
     }
 
     #[test]

@@ -18,8 +18,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
-use dbflux_core::{ConnectionProfile, DbConfig, FormValues, ProfileManager};
+use dbflux_core::{
+    ConnectionProfile, DbConfig, DbDriver, DriverCapabilities, FormValues, ProfileManager,
+};
 use dbflux_mcp_server::state::ServerState;
 
 /// The drivers that have a strict verified-TLS gate in this build, for the
@@ -114,6 +117,102 @@ pub(crate) fn check_available(profile: &ConnectionProfile) -> Result<(), EgressR
     })
 }
 
+/// A profile whose hop the daemon will not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HopRefusal {
+    /// The profile names a proxy and an SSH tunnel. Which one applies first,
+    /// and which hop verifies the other, is a decision the profile does not
+    /// make, so the daemon does not guess.
+    Ambiguous,
+    /// The driver cannot run over a provided stream, so its proxy or tunnel
+    /// would have to be a listener on a local port, which the daemon never
+    /// opens (C6): any local uid could use it to reach the database past
+    /// policy, confirmation, approvals and audit.
+    DriverCannotTakeStream {
+        driver_id: String,
+        hop: &'static str,
+        served: Vec<String>,
+    },
+}
+
+impl fmt::Display for HopRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ambiguous => formatter.write_str(
+                "the profile names both a proxy and an SSH tunnel, and the daemon does not chain \
+                 them: it is ambiguous which hop applies first and which one verifies the other, \
+                 so keep one of them",
+            ),
+            Self::DriverCannotTakeStream {
+                driver_id,
+                hop,
+                served,
+            } => write!(
+                formatter,
+                "the profile reaches its database through {hop}, and the driver '{driver_id}' \
+                 cannot run over a provided stream, so the hop would need a listener on a local \
+                 port, which the daemon never opens (C6) and cannot verify end to end (C1'); \
+                 proxied and tunnelled profiles are served only on drivers with a \
+                 provided-stream transport ({})",
+                if served.is_empty() {
+                    "none in this build".to_string()
+                } else {
+                    served.join(", ")
+                }
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HopRefusal {}
+
+/// Decides whether the daemon can give the profile's hop a stream.
+///
+/// A profile that goes direct always passes. One that names a proxy or an SSH
+/// tunnel passes only when its driver advertises
+/// [`DriverCapabilities::PROVIDED_STREAM`]: every other driver would open the
+/// hop as a local listener, so it is refused as unverifiable. One that names
+/// both hops is refused as ambiguous.
+pub(crate) fn check_hop_egress(
+    drivers: &HashMap<String, Arc<dyn DbDriver>>,
+    profile: &ConnectionProfile,
+) -> Result<(), HopRefusal> {
+    let proxy = profile.names_a_proxy();
+    let tunnel = profile.names_an_ssh_tunnel();
+    if !proxy && !tunnel {
+        return Ok(());
+    }
+    if proxy && tunnel {
+        return Err(HopRefusal::Ambiguous);
+    }
+    let driver_id = profile.driver_id();
+    let takes_stream = drivers.get(&driver_id).is_some_and(|driver| {
+        driver
+            .metadata()
+            .capabilities
+            .contains(DriverCapabilities::PROVIDED_STREAM)
+    });
+    if takes_stream {
+        return Ok(());
+    }
+    let mut served: Vec<String> = drivers
+        .iter()
+        .filter(|(_, driver)| {
+            driver
+                .metadata()
+                .capabilities
+                .contains(DriverCapabilities::PROVIDED_STREAM)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    served.sort();
+    Err(HopRefusal::DriverCannotTakeStream {
+        driver_id,
+        hop: if proxy { "a proxy" } else { "an SSH tunnel" },
+        served,
+    })
+}
+
 /// Whether the profile asks for the bastion-loopback exception and is shaped
 /// for it: an SSH tunnel whose database target is the bastion's loopback.
 fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {
@@ -187,7 +286,16 @@ pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
                 );
                 load_errors.insert(profile.id, refusal.to_string());
             }
-            (Ok(()), None) => {}
+            (Ok(()), None) => {
+                if let Err(refusal) = check_hop_egress(&state.driver_registry, profile) {
+                    log::warn!(
+                        "profile '{}' ({}) does not connect in daemon mode: {refusal}",
+                        profile.name,
+                        profile.id
+                    );
+                    load_errors.insert(profile.id, refusal.to_string());
+                }
+            }
         }
     }
     *manager = ProfileManager::with_profiles_and_errors(profiles, load_errors);

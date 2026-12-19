@@ -29,7 +29,9 @@ rfd.workspace = true
 dirs.workspace = true
 
 [dev-dependencies]
+dbflux_machine_link = { path = "../dbflux_machine_link", features = ["test-support"] }
 async-trait.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tempfile = "3"
 secrecy.workspace = true

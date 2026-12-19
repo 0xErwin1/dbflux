@@ -29,10 +29,10 @@ const CHARS_PER_BLOCK_LINE: usize = 30;
 /// margin, the vertical padding, and each line of 17.25 px, over a 26 px row.
 const BLOCK_FRAME_HUNDREDTHS: usize = 85;
 const BLOCK_LINE_HUNDREDTHS: usize = 67;
-const BLOCK_ACTIONS_HUNDREDTHS: usize = 131;
 
 /// The tree entries one machine's block takes: its message wraps over as
-/// many lines as the text needs, so the block is as tall as the message.
+/// many lines as the text needs, so the block is as tall as the message, and
+/// the buttons its state offers take one entry of their own.
 pub(crate) fn detail_slices(machine: &MachineRow) -> usize {
     let lines: usize = machine
         .detail_text()
@@ -42,14 +42,17 @@ pub(crate) fn detail_slices(machine: &MachineRow) -> usize {
                 .sum()
         })
         .unwrap_or(0);
-    let actions = if machine.inline_actions().is_empty() {
-        0
-    } else {
-        BLOCK_ACTIONS_HUNDREDTHS
-    };
-    let hundredths = BLOCK_FRAME_HUNDREDTHS + lines * BLOCK_LINE_HUNDREDTHS + actions;
+    let text_entries = (BLOCK_FRAME_HUNDREDTHS + lines * BLOCK_LINE_HUNDREDTHS).div_ceil(100);
+    let action_entries = usize::from(!machine.inline_actions().is_empty());
 
-    hundredths.div_ceil(100).clamp(1, MAX_DETAIL_SLICES)
+    (text_entries + action_entries).clamp(1, MAX_DETAIL_SLICES)
+}
+
+/// The one entry of a machine's block that draws its buttons: the last, so a
+/// button is a single element with one place and one id instead of a copy in
+/// every entry the block spans. `None` when the state offers none.
+pub(crate) fn action_slice(machine: &MachineRow) -> Option<usize> {
+    (!machine.inline_actions().is_empty()).then(|| detail_slices(machine) - 1)
 }
 
 const DETAIL_PREFIX: &str = "machine-detail|";

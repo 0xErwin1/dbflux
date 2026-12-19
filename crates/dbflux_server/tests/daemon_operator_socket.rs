@@ -57,8 +57,14 @@ struct OperatorClient {
 }
 
 impl OperatorClient {
-    /// Connects and completes the hello, returning the hello's answer.
+    /// Connects and completes the hello, returning the hello's answer. The
+    /// hello declares no capability: the client of a build that predates them.
     fn connect(path: &Path) -> (Self, Value) {
+        Self::connect_declaring(path, &[])
+    }
+
+    /// [`Self::connect`] with a hello that declares `capabilities`.
+    fn connect_declaring(path: &Path, capabilities: &[&str]) -> (Self, Value) {
         let mut client = Self {
             stream: std::os::unix::net::UnixStream::connect(path)
                 .expect("connect to the operator socket"),
@@ -74,7 +80,7 @@ impl OperatorClient {
             .stream
             .set_write_timeout(Some(Duration::from_secs(30)))
             .expect("set the write timeout");
-        let hello = client.hello();
+        let hello = client.hello(capabilities);
         client.session_nonce = hello
             .get("session_nonce")
             .and_then(Value::as_str)
@@ -114,9 +120,16 @@ impl OperatorClient {
         }
     }
 
-    fn hello(&mut self) -> Value {
+    fn hello(&mut self, capabilities: &[&str]) -> Value {
         self.send_raw(
-            r#"{"id":0,"op":"hello","protocol_version":2,"client_name":"the test bridge","capabilities":[]}"#,
+            &json!({
+                "id": 0,
+                "op": "hello",
+                "protocol_version": 2,
+                "client_name": "the test bridge",
+                "capabilities": capabilities,
+            })
+            .to_string(),
         );
         let raw = self.read_line().expect("the hello is answered");
         let value: Value = serde_json::from_str(&raw).expect("the answer is one JSON object");
@@ -2547,4 +2560,431 @@ fn a_daemon_with_a_statement_in_flight_stops_promptly_and_names_it() {
         log.contains("statement") && log.contains("detached"),
         "the teardown names the statement it left detached: {log}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Saved SSH tunnel and proxy profiles carried inline (copy_inline_access)
+// ---------------------------------------------------------------------------
+
+/// A PostgreSQL profile that reaches its database through the saved tunnel
+/// `saved` and, optionally, the saved proxy `proxy`.
+fn desktop_through(
+    saved: Option<&dbflux_core::SshTunnelProfile>,
+    proxy: Option<&dbflux_core::ProxyProfile>,
+) -> dbflux_core::ConnectionProfile {
+    let mut profile = desktop_postgres(Some("verify-full"));
+    if let Some(saved) = saved {
+        profile.access_kind = Some(dbflux_core::AccessKind::Ssh {
+            ssh_tunnel_profile_id: saved.id,
+        });
+        profile.config.assign_ssh_tunnel(None, Some(saved.id));
+    }
+    if let Some(proxy) = proxy {
+        profile.proxy_profile_id = Some(proxy.id);
+        profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
+            proxy_profile_id: proxy.id,
+        });
+    }
+    profile
+}
+
+fn saved_password_tunnel() -> dbflux_core::SshTunnelProfile {
+    dbflux_core::SshTunnelProfile::new(
+        "the bastion",
+        dbflux_core::SshTunnelConfig {
+            host: "bastion.invalid".to_string(),
+            port: 22,
+            user: "op".to_string(),
+            auth_method: dbflux_core::SshAuthMethod::Password,
+            ssh_config_host: None,
+        },
+    )
+}
+
+fn saved_basic_proxy() -> dbflux_core::ProxyProfile {
+    let mut proxy = dbflux_core::ProxyProfile::new("corp proxy", dbflux_core::ProxyKind::Socks5);
+    proxy.host = "proxy.corp.invalid".to_string();
+    proxy.auth = dbflux_core::ProxyAuth::Basic {
+        username: "svc".to_string(),
+    };
+    proxy
+}
+
+const INLINE_ACCESS: &[&str] = &["sessions", "copy_profile", "copy_inline_access"];
+
+fn start_with_unlocked_store_declaring(
+    scratch: &Path,
+    capabilities: &[&str],
+) -> (DaemonProcess, OperatorClient) {
+    let store_path = empty_store_file(scratch);
+    let daemon = start_operator(
+        |_| {},
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) =
+        OperatorClient::connect_declaring(&daemon.operator_socket_path(), capabilities);
+    let (answer, raw) = client.request(json!({
+        "op": "unlock_store",
+        "passphrase": String::from_utf8_lossy(PASSPHRASE),
+    }));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+    (daemon, client)
+}
+
+#[test]
+fn a_saved_ssh_tunnel_is_copied_inline_with_its_password_in_the_store() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store_declaring(scratch.path(), INLINE_ACCESS);
+    let saved = saved_password_tunnel();
+
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_through(Some(&saved), None)).expect("serialize"),
+        "secrets": [{"field": "ssh_secret", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+        "ssh_tunnel_profile": serde_json::to_value(&saved).expect("serialize the tunnel"),
+    }));
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    assert!(
+        !raw.contains(PLANTED_SECRET),
+        "no frame carries a secret back: {raw}"
+    );
+    let new_id = answer["profile_id"]
+        .as_str()
+        .expect("the new id")
+        .to_string();
+
+    // The daemon's own database holds the tunnel with the profile, and no
+    // reference to a tunnel profile it does not have.
+    let repository =
+        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+            &daemon.database_path(),
+        )
+        .expect("open the daemon's profile repository");
+    let config = repository
+        .driver_configs()
+        .get_for_profile(&new_id)
+        .expect("read the driver config")
+        .expect("the copy has a driver config");
+    assert_eq!(config.ssh_tunnel_host.as_deref(), Some("bastion.invalid"));
+    assert_eq!(config.ssh_tunnel_user.as_deref(), Some("op"));
+    assert_eq!(config.ssh_tunnel_auth_method, "password");
+    let stored = repository
+        .all()
+        .expect("read the stored profiles")
+        .into_iter()
+        .find(|profile| profile.id.as_str() == new_id)
+        .expect("the copy is stored");
+    assert_eq!(stored.ssh_tunnel_profile_id, None);
+    assert_eq!(stored.proxy_profile_id, None);
+
+    // The tunnel's password lives in the store under the new id.
+    let store = dbflux_server::store::Store::unlock(
+        &scratch.path().join("store.db"),
+        &dbflux_server::store::Passphrase::new(PASSPHRASE.to_vec()),
+    )
+    .expect("unlock the store as the operator does");
+    assert_eq!(
+        store
+            .get(&new_id, "ssh_secret")
+            .expect("the tunnel password is bound to the new id")
+            .expose_secret(),
+        PLANTED_SECRET
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_saved_proxy_is_copied_with_the_profile_and_the_connect_dials_the_stored_proxy() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store_declaring(scratch.path(), INLINE_ACCESS);
+    let proxy = saved_basic_proxy();
+
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_through(None, Some(&proxy))).expect("serialize"),
+        "secrets": [{"field": "proxy_secret", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+        "proxy_profile": serde_json::to_value(&proxy).expect("serialize the proxy"),
+    }));
+    assert_eq!(
+        answer["type"], "profile_copied",
+        "the copy itself is complete: {raw}"
+    );
+    let new_id = answer["profile_id"]
+        .as_str()
+        .expect("the new id")
+        .to_string();
+
+    // The proxy is stored on the daemon under its own id, referenced by the
+    // copy, and its password is in the store.
+    let repository =
+        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+            &daemon.database_path(),
+        )
+        .expect("open the daemon's profile repository");
+    let stored = repository
+        .all()
+        .expect("read the stored profiles")
+        .into_iter()
+        .find(|profile| profile.id.as_str() == new_id)
+        .expect("the copy is stored");
+    let kept_id = stored
+        .proxy_profile_id
+        .clone()
+        .expect("the copy references the proxy the daemon kept");
+    assert_ne!(
+        kept_id,
+        proxy.id.to_string(),
+        "kept under the daemon's own id"
+    );
+    let row = dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(
+        &daemon.database_path(),
+    )
+    .expect("open the proxy repository")
+    .get(&kept_id)
+    .expect("read the proxy row")
+    .expect("the proxy is stored with the profile");
+    assert_eq!(row.host, "proxy.corp.invalid");
+    assert_eq!(row.name, "corp proxy");
+    let store = dbflux_server::store::Store::unlock(
+        &scratch.path().join("store.db"),
+        &dbflux_server::store::Passphrase::new(PASSPHRASE.to_vec()),
+    )
+    .expect("unlock the store as the operator does");
+    assert_eq!(
+        store
+            .get(&new_id, "proxy_secret")
+            .expect("the proxy password is bound to the new id")
+            .expose_secret(),
+        PLANTED_SECRET
+    );
+
+    // Connecting dials the stored proxy, with its stored password, through a
+    // stream the daemon provides (C6): the copy is not refused as unverifiable.
+    // The proxy host does not resolve, so the connect fails naming the proxy,
+    // as `connect_failed`: a direct connection that skipped the hop would have
+    // failed on the database host instead.
+    let session = client.open_session(&new_id);
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "connect_failed", "{raw}");
+    assert!(raw.contains("proxy.corp.invalid"), "{raw}");
+    assert!(
+        !raw.contains("egress_unverifiable"),
+        "the hop is served, not refused: {raw}"
+    );
+    assert!(!raw.contains(PLANTED_SECRET), "{raw}");
+    drop(daemon);
+}
+
+#[test]
+fn a_client_without_copy_inline_access_cannot_carry_saved_profiles_and_sees_the_old_refusals() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store_declaring(scratch.path(), &[]);
+    let saved = saved_password_tunnel();
+
+    // Carrying the tunnel without declaring the capability is refused.
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_through(Some(&saved), None)).expect("serialize"),
+        "secrets": [{"field": "ssh_secret", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+        "ssh_tunnel_profile": serde_json::to_value(&saved).expect("serialize the tunnel"),
+    }));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "not_supported", "{raw}");
+    assert!(!raw.contains(PLANTED_SECRET), "{raw}");
+
+    // A reference without a carried profile keeps the refusal it always had.
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_through(Some(&saved), None)).expect("serialize"),
+        "secrets": [],
+        "bastion_host_key": null,
+    }));
+    assert_eq!(answer["code"], "forbidden_reference", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("reference to another profile the daemon does not have"),
+        "{raw}"
+    );
+
+    // Neither stored anything.
+    let (answer, raw) = client.request(json!({"op": "list_profiles"}));
+    assert_eq!(answer["profiles"], json!([]), "{raw}");
+    drop(daemon);
+}
+
+#[test]
+fn a_saved_tunnel_copy_whose_audit_row_cannot_be_written_is_rolled_back_with_its_proxy() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store_declaring(scratch.path(), INLINE_ACCESS);
+    block_audit_rows(&daemon, "operator_copy_profile");
+    let proxy = saved_basic_proxy();
+
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_through(None, Some(&proxy))).expect("serialize"),
+        "secrets": [{"field": "proxy_secret", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+        "proxy_profile": serde_json::to_value(&proxy).expect("serialize the proxy"),
+    }));
+    assert_eq!(answer["code"], "audit_unavailable", "{raw}");
+
+    let remaining = dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(
+        &daemon.database_path(),
+    )
+    .expect("open the proxy repository")
+    .all()
+    .expect("read the proxy rows");
+    assert!(
+        remaining.is_empty(),
+        "the proxy row left with the copy: {remaining:?}"
+    );
+    drop(daemon);
+}
+
+// ---------------------------------------------------------------------------
+// The store's status and the hints of a refused unlock (store_status)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_store_status_follows_the_lock_and_names_no_one() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, _) = start_with_locked_store(scratch.path());
+    let (mut client, hello) =
+        OperatorClient::connect_declaring(&daemon.operator_socket_path(), &["store_status"]);
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .expect("the capabilities")
+            .contains(&json!("store_status")),
+        "{hello}"
+    );
+
+    let (answer, raw) = client.request(json!({"op": "store_status"}));
+    assert_eq!(answer["type"], "store_status", "{raw}");
+    assert_eq!(answer["state"], "locked", "{raw}");
+    assert_eq!(
+        answer["unavailable_profiles"], 1,
+        "the store-backed profile: {raw}"
+    );
+    assert_eq!(answer["agent_calls_refused"], 0, "{raw}");
+    assert!(
+        answer["started_at_epoch_ms"]
+            .as_i64()
+            .expect("a start time")
+            > 1_700_000_000_000,
+        "{raw}"
+    );
+
+    // Wrong passphrases report the attempts left; a client that did not
+    // declare the capability sees the plain refusal.
+    let (answer, raw) = unlock(&mut client, "a wrong passphrase");
+    assert_eq!(answer["type"], "unlock_refused", "{raw}");
+    assert_eq!(answer["attempts_left"], 2, "{raw}");
+    let (mut plain, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = unlock(&mut plain, "a wrong passphrase");
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert!(answer.get("attempts_left").is_none(), "{raw}");
+
+    let (answer, raw) = client.request(json!({"op": "store_status"}));
+    assert_eq!(answer["state"], "locked", "{raw}");
+}
+
+// ---------------------------------------------------------------------------
+// Push events (push_events)
+// ---------------------------------------------------------------------------
+
+impl OperatorClient {
+    /// Reads frames until an event arrives (the daemon polls once a second).
+    fn next_event(&mut self) -> (Value, String) {
+        loop {
+            let raw = self.read_line().expect("the connection stays open");
+            let value: Value = serde_json::from_str(&raw).expect("one JSON object");
+            if value["type"] == "event" {
+                return (value, raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_approval_an_agent_queues_after_the_hello_is_pushed_and_a_plain_client_is_sent_nothing() {
+    let daemon = start_operator(|_| {}, "");
+    let (mut watcher, _) = OperatorClient::connect_declaring(
+        &daemon.operator_socket_path(),
+        &["approvals", "push_events"],
+    );
+    let (mut plain, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    // An agent's call is queued through the daemon's own pending store, as the
+    // agent socket does it.
+    let runtime =
+        StorageRuntime::for_path(daemon.database_path()).expect("open the daemon database");
+    let pending_id = seed_pending(&runtime, "delete_records");
+
+    let (event, raw) = watcher.next_event();
+    assert_eq!(event["event"], "approval_pending", "{raw}");
+    assert_eq!(event["approval"]["pending_id"], json!(pending_id), "{raw}");
+    assert!(event.get("id").is_none(), "{raw}");
+    assert!(
+        !raw.contains("delete from t"),
+        "an event carries no statement: {raw}"
+    );
+
+    let (answer, raw) = watcher.request(json!({
+        "op": "approve_execution",
+        "pending_id": pending_id,
+    }));
+    assert_eq!(answer["type"], "execution_decided", "{raw}");
+    let (event, raw) = watcher.next_event();
+    assert_eq!(event["event"], "approval_decided", "{raw}");
+    assert_eq!(event["approval"]["status"], "approved", "{raw}");
+    assert_eq!(event["sequence"], 2, "{raw}");
+
+    // The client that never declared the capability reads only its own answer.
+    let (answer, raw) = plain.request(json!({"op": "list_pending_approvals"}));
+    assert_eq!(answer["type"], "pending_approvals", "{raw}");
+}
+
+// ---------------------------------------------------------------------------
+// The detail of a pending approval (approval_detail)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_detail_of_a_pending_approval_is_audited_says_what_it_cannot_do_and_never_runs_it() {
+    let daemon = start_operator(|_| {}, "");
+    let runtime =
+        StorageRuntime::for_path(daemon.database_path()).expect("open the daemon database");
+    let pending_id = seed_pending(&runtime, "delete_records");
+    let (mut client, _) = OperatorClient::connect_declaring(
+        &daemon.operator_socket_path(),
+        &["approvals", "approval_detail"],
+    );
+
+    let (answer, raw) =
+        client.request(json!({"op": "get_pending_approval", "pending_id": pending_id}));
+
+    assert_eq!(answer["type"], "pending_approval_detail", "{raw}");
+    let detail = &answer["detail"];
+    assert_eq!(detail["approval"]["pending_id"], json!(pending_id), "{raw}");
+    assert_eq!(detail["client"]["id"], "an-agent", "{raw}");
+    // The seeded connection id is not a profile of this daemon: the detail
+    // says so instead of guessing, and nothing was connected to.
+    assert_eq!(detail["sample"]["status"], "unavailable", "{raw}");
+    assert_eq!(detail["estimate"]["status"], "unavailable", "{raw}");
+    assert_eq!(detail["rule"]["kind"], "unknown", "{raw}");
+    let rows = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_approval_detail_read")
+    });
+    assert_eq!(rows.len(), 1, "the read is one audit row");
+
+    let (mut plain, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) =
+        plain.request(json!({"op": "get_pending_approval", "pending_id": pending_id}));
+    assert_eq!(answer["code"], "not_supported", "{raw}");
 }

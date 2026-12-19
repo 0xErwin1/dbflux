@@ -22,21 +22,21 @@
       "title": "Copy a connection to a machine",
       "tradeoff": "One review dialog that lists what travels, what stays and what blocks; it is wide, and it repeats the connection's settings instead of hiding them.",
       "width": 1920,
-      "height": 960
+      "height": 3420
     },
     {
       "file": "04-isl-unlock-secrets.html",
       "title": "Unlock a machine's secrets",
       "tradeoff": "A passphrase after every restart: the operator stays in the loop and a stolen disk or snapshot yields ciphertext, at the cost of a manual step before agents resume.",
       "width": 1920,
-      "height": 1060
+      "height": 2170
     },
     {
       "file": "05-isl-approvals-from-machine.html",
       "title": "Pending approvals from a machine",
       "tradeoff": "The existing approvals view with the machine and the agent user named per item; one shared queue keeps it familiar, so a busy machine can bury another machine's calls.",
       "width": 1920,
-      "height": 1040
+      "height": 2140
     },
     {
       "file": "06-isl-link-states.html",

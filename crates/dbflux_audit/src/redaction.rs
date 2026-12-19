@@ -9,36 +9,9 @@
 //! Uses a combination of key-based redaction (for JSON objects) and pattern-based
 //! redaction (for connection strings and URL-encoded credentials).
 
-use std::collections::HashSet;
+use std::sync::LazyLock;
 
-/// Set of sensitive field names that should be redacted in JSON objects.
-const SENSITIVE_JSON_KEYS: &[&str] = &[
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "api_key_id",
-    "access_key",
-    "access_key_id",
-    "secret_key",
-    "session_token",
-    "credentials",
-    "private_key",
-    "ssh_key",
-    "authorization",
-    "auth_token",
-    "bearer",
-    "refresh_token",
-    "client_secret",
-    "connection_string",
-    "connection_uri",
-    "database_url",
-    "url",
-    "uri",
-    "passphrase",
-];
+use regex::Regex;
 
 /// Regex patterns for detecting sensitive values in strings.
 /// These patterns match common credential formats. Credentials embedded in
@@ -86,7 +59,7 @@ pub struct RedactionResult {
 
 /// Redacts sensitive values from a JSON string.
 ///
-/// Key-name-based redaction (SENSITIVE_JSON_KEYS) runs unconditionally regardless
+/// Key-name-based redaction (`is_secret_name`) runs unconditionally regardless
 /// of `redact_sensitive`. Setting `redact_sensitive=false` disables only the
 /// pattern-based pass over string values.
 ///
@@ -106,12 +79,11 @@ pub fn redact_json(input: &str, redact_sensitive: bool) -> RedactionResult {
         };
     }
 
-    let sensitive_keys: HashSet<&str> = SENSITIVE_JSON_KEYS.iter().cloned().collect();
     let mut count = 0;
 
     // Try to parse as JSON and redact key-value pairs
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(input) {
-        let redacted = redact_json_value(&value, &sensitive_keys, redact_sensitive, &mut count);
+        let redacted = redact_json_value(&value, redact_sensitive, &mut count);
         return RedactionResult {
             redacted: serde_json::to_string(&redacted).unwrap_or_else(|_| input.to_string()),
             redaction_count: count,
@@ -136,7 +108,6 @@ pub fn redact_json(input: &str, redact_sensitive: bool) -> RedactionResult {
 /// Recursively redact sensitive values in a JSON value.
 fn redact_json_value(
     value: &serde_json::Value,
-    sensitive_keys: &HashSet<&str>,
     redact_sensitive: bool,
     count: &mut usize,
 ) -> serde_json::Value {
@@ -144,58 +115,44 @@ fn redact_json_value(
         serde_json::Value::Object(map) => {
             let mut new_map = serde_json::Map::new();
             for (key, val) in map {
-                let lower_key = key.to_lowercase();
-                let is_sensitive = sensitive_keys.contains(key.as_str())
-                    || sensitive_keys.contains(lower_key.as_str());
-
                 let is_digest = key == DIGEST_JSON_KEY && val.as_str().is_some_and(is_sha256_hex);
 
                 if is_digest {
                     new_map.insert(key.clone(), val.clone());
-                } else if is_sensitive {
-                    // Redact the value
+                } else if is_secret_name(key) {
                     *count += 1;
                     new_map.insert(key.clone(), serde_json::Value::String(REDACTED.to_string()));
-                } else if let serde_json::Value::String(str_val) = val {
-                    // For string values, apply pattern-based redaction if enabled
-                    if redact_sensitive {
-                        let (redacted_str, redaction_count) = redact_string_values(str_val, count);
-                        *count += redaction_count;
-                        new_map.insert(key.clone(), serde_json::Value::String(redacted_str));
-                    } else {
-                        new_map.insert(key.clone(), val.clone());
-                    }
                 } else {
-                    // Recurse into nested objects and arrays
-                    new_map.insert(
-                        key.clone(),
-                        redact_json_value(val, sensitive_keys, redact_sensitive, count),
-                    );
+                    new_map.insert(key.clone(), redact_json_value(val, redact_sensitive, count));
                 }
             }
             serde_json::Value::Object(new_map)
         }
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
-                .map(|v| redact_json_value(v, sensitive_keys, redact_sensitive, count))
+                .map(|v| redact_json_value(v, redact_sensitive, count))
                 .collect(),
         ),
+        serde_json::Value::String(text) if redact_sensitive => {
+            serde_json::Value::String(redact_string_values(text, count))
+        }
         _ => value.clone(),
     }
 }
 
 /// Apply pattern-based redaction to a string value.
-fn redact_string_values(input: &str, count: &mut usize) -> (String, usize) {
+fn redact_string_values(input: &str, count: &mut usize) -> String {
     let (result, redaction_count) = redact_sensitive_text(input);
-
     *count += redaction_count;
-
-    (result, redaction_count)
+    result
 }
 
 /// Redacts URL credentials first, then every value matching `SENSITIVE_PATTERNS`.
 fn redact_sensitive_text(input: &str) -> (String, usize) {
     let (mut result, mut redaction_count) = dbflux_core::redact_uri_credentials(input, REDACTED);
+    let (literals_removed, literal_count) = redact_secret_literals(&result);
+    result = literals_removed;
+    redaction_count += literal_count;
 
     for (_, pattern) in SENSITIVE_PATTERNS {
         let matches = count_regex_matches(&result, pattern);
@@ -239,6 +196,126 @@ pub fn redact_error_message(input: &str, redact_sensitive: bool) -> RedactionRes
         redacted: result,
         redaction_count: count,
     }
+}
+
+/// Name fragments that make a key or column a secret, compared after the name
+/// is lowercased and stripped of everything but letters and digits.
+const SECRET_NAME_FRAGMENTS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "sshkey",
+    "credential",
+    "authorization",
+    "authheader",
+    "authkey",
+    "passphrase",
+    "bearer",
+    "connectionstring",
+    "connectionuri",
+    "databaseurl",
+];
+
+/// Names that are secret only when they are the whole name.
+const SECRET_WHOLE_NAMES: &[&str] = &["auth", "url", "uri"];
+
+/// Whether a key or column name reads as a secret.
+///
+/// The one rule behind the audit log and the operator's approval detail: a
+/// name is secret when it contains a secret fragment (`db_password`,
+/// `apiToken`, `X-Api-Key`), whatever its case or separators, or is exactly
+/// one of a few short names (`auth`, `url`, `uri`).
+pub fn is_secret_name(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    SECRET_WHOLE_NAMES.contains(&normalized.as_str())
+        || SECRET_NAME_FRAGMENTS
+            .iter()
+            .any(|fragment| normalized.contains(fragment))
+}
+
+/// Redacts secret values from free text such as a statement, a command line,
+/// a connection string or an error message, and counts them.
+///
+/// Removed: URL credentials, a quoted literal after a secret keyword
+/// (`PASSWORD '...'`, `IDENTIFIED BY '...'`, `api_token = '...'`,
+/// `"password":"..."`), the unquoted value of `key=value` pairs and
+/// `--password value` flags with a secret name, and the credential-shaped
+/// patterns of `redact_error_message`.
+pub fn redact_text(input: &str) -> RedactionResult {
+    let (redacted, redaction_count) = redact_sensitive_text(input);
+    RedactionResult {
+        redacted,
+        redaction_count,
+    }
+}
+
+static QUOTED_SECRET: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|credential|passphrase|identified\s+(?:with\s+\w+\s+)?by)\w*["']?\s*(?:=>|=|:|\()?\s*)('(?:[^']|'')*'|"(?:[^"\\]|\\.)*")"#,
+    )
+    .ok()
+});
+
+static UNQUOTED_SECRET_PAIR: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|credential|passphrase)\w*\s*[=:]\s*)([^\s;,&'"\)\]}]+)"#,
+    )
+    .ok()
+});
+
+static SECRET_FLAG: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)(--?[\w-]*(?:password|passwd|secret|token|api-?key)\s+)([^\s-]\S*)").ok()
+});
+
+static IDENTIFIED_BY_BARE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)(identified\s+(?:with\s+\w+\s+)?by\s+)([^\s;'"]+)"#).ok());
+
+/// Replaces the value in `pattern`'s second group, or the quoted literal, and
+/// counts the replacements that were not already redacted.
+fn redact_secret_values(
+    input: &str,
+    pattern: &LazyLock<Option<Regex>>,
+    count: &mut usize,
+) -> String {
+    let Some(pattern) = pattern.as_ref() else {
+        return input.to_string();
+    };
+    pattern
+        .replace_all(input, |captures: &regex::Captures<'_>| {
+            let prefix = &captures[1];
+            let value = &captures[2];
+            let inner = value.trim_matches(['\'', '"']);
+            if inner == REDACTED || value.starts_with(REDACTED) {
+                return captures[0].to_string();
+            }
+            *count += 1;
+            let quote = value
+                .chars()
+                .next()
+                .filter(|first| matches!(first, '\'' | '"'))
+                .map(String::from)
+                .unwrap_or_default();
+            format!("{prefix}{quote}{REDACTED}{quote}")
+        })
+        .into_owned()
+}
+
+fn redact_secret_literals(input: &str) -> (String, usize) {
+    let mut count = 0;
+    let mut text = redact_secret_values(input, &QUOTED_SECRET, &mut count);
+    text = redact_secret_values(&text, &UNQUOTED_SECRET_PAIR, &mut count);
+    text = redact_secret_values(&text, &SECRET_FLAG, &mut count);
+    text = redact_secret_values(&text, &IDENTIFIED_BY_BARE, &mut count);
+    (text, count)
 }
 
 /// Count the number of regex matches in a string.
@@ -312,7 +389,7 @@ mod tests {
     #[test]
     fn test_pattern_redaction_disabled_when_flag_false() {
         // A value that matches a pattern-based rule (long hex string) but whose
-        // key is NOT in SENSITIVE_JSON_KEYS.
+        // key is NOT a secret name.
         let json = r#"{"trace_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}"#;
 
         let result_off = redact_json(json, false);
@@ -442,5 +519,91 @@ mod tests {
         let result = redact_json(json, true);
         assert!(result.redacted.contains("[REDACTED]"));
         assert!(!result.redacted.contains("password123"));
+    }
+    const PLANTED: &str = "planted-value-9f3";
+
+    #[test]
+    fn a_key_is_secret_by_fragment_whatever_its_case_and_separators() {
+        for name in [
+            "db_password",
+            "dbPassword",
+            "DB-PASSWD",
+            "api_token",
+            "apiToken",
+            "x.api.key",
+            "ApiKey",
+            "ssh_secret",
+            "user_pwd",
+            "aws_credentials",
+            "privateKey",
+            "Authorization",
+            "auth",
+            "url",
+        ] {
+            assert!(is_secret_name(name), "{name} must read as secret");
+        }
+        for name in ["id", "status", "table", "author_name", "email"] {
+            assert!(!is_secret_name(name), "{name} must stay readable");
+        }
+    }
+
+    #[test]
+    fn a_compound_key_in_a_nested_object_is_redacted_and_counted() {
+        let json = format!(
+            r#"{{"set":{{"db_password":"{PLANTED}"}},"where":{{"api_token":"{PLANTED}","id":7}}}}"#
+        );
+        let result = redact_json(&json, true);
+        assert!(!result.redacted.contains(PLANTED), "{}", result.redacted);
+        assert_eq!(result.redaction_count, 2);
+        assert!(result.redacted.contains("\"id\":7"));
+    }
+
+    #[test]
+    fn strings_inside_arrays_are_redacted_as_text() {
+        let json = format!(r#"{{"queries":["ALTER USER a WITH PASSWORD '{PLANTED}'"]}}"#);
+        let result = redact_json(&json, true);
+        assert!(!result.redacted.contains(PLANTED), "{}", result.redacted);
+        assert_eq!(result.redaction_count, 1);
+    }
+
+    #[test]
+    fn secret_literals_in_statement_text_are_removed_and_counted() {
+        for text in [
+            format!("ALTER USER app WITH PASSWORD '{PLANTED}'"),
+            format!("CREATE USER app IDENTIFIED BY '{PLANTED}'"),
+            format!("CREATE USER app IDENTIFIED WITH mysql_native_password BY '{PLANTED}'"),
+            format!("SET PASSWORD = '{PLANTED}'"),
+            format!("UPDATE users SET db_password = '{PLANTED}' WHERE id = 1"),
+            format!("SELECT 1 WHERE api_token = '{PLANTED}'"),
+            format!("Server=db;User Id=sa;Password={PLANTED};Encrypt=true"),
+            format!("psql postgres://app:{PLANTED}@db:5432/app"),
+            format!("mysql --password {PLANTED} -h db"),
+            format!(r#"{{"password":"{PLANTED}"}}"#),
+            format!("CREATE USER app IDENTIFIED BY {PLANTED};"),
+        ] {
+            let result = redact_text(&text);
+            assert!(
+                !result.redacted.contains(PLANTED),
+                "{text} -> {}",
+                result.redacted
+            );
+            assert!(result.redaction_count >= 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn statement_text_without_secrets_is_unchanged() {
+        let text = "SELECT id, token_count FROM users WHERE status = 'active' ORDER BY id";
+        let result = redact_text(text);
+        assert_eq!(result.redacted, text);
+        assert_eq!(result.redaction_count, 0);
+    }
+
+    #[test]
+    fn redacting_twice_counts_nothing_the_second_time() {
+        let first = redact_text(&format!("ALTER USER a WITH PASSWORD '{PLANTED}'"));
+        let second = redact_text(&first.redacted);
+        assert_eq!(second.redacted, first.redacted);
+        assert_eq!(second.redaction_count, 0);
     }
 }

@@ -1,0 +1,622 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dbflux_app::keymap::{Command, ContextId};
+use dbflux_core::{ConnectionProfile, DbConfig, ValueRef};
+use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, StoreState, error_code};
+use dbflux_machine_link::scripted::{ScriptedMachine, unscripted};
+use dbflux_ui_base::keyboard_coverage::{
+    Coverage, FrameCapture, KeyboardPath, MODAL_CHROME, SurfaceRegistry,
+};
+use dbflux_ui_base::modals::test_host::host_modal;
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use uuid::Uuid;
+
+use super::result::Travelled;
+use super::view::profile_text;
+use super::{CopyConnectionDialog, CopyMachineEvent, Load, Refusal};
+use crate::machines::panel::MachinesPanel;
+use crate::machines::test_support::{enrolled_machine, test_host_with_connector, wait_until};
+use crate::table_loading::object_tree_adapter_tests::test_app_state;
+use dbflux_machine_link::ProfileLine;
+
+const COPY_DIALOG: SurfaceRegistry = SurfaceRegistry {
+    name: "copy a connection to a machine dialog",
+    contexts: &[ContextId::Modal],
+    entries: &[
+        (
+            "copy-machine-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "copy-machine-confirm",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        ("copy-machine-open-settings", KeyboardPath::TabStop),
+        ("copy-machine-driver-gap-settings", KeyboardPath::TabStop),
+        ("copy-machine-unlock", KeyboardPath::TabStop),
+        ("copy-machine-dest-*", KeyboardPath::TabStop),
+    ],
+};
+
+fn postgres(host: &str) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new(
+        "shop-pg",
+        DbConfig::Postgres {
+            use_uri: false,
+            uri: None,
+            host: host.to_string(),
+            port: 5432,
+            user: "app".to_string(),
+            database: "shop".to_string(),
+            ssl_mode: Some("verify-full".to_string()),
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        },
+    );
+    profile.save_password = false;
+    profile.value_refs = HashMap::from([(
+        "password".to_string(),
+        ValueRef::Literal {
+            value: "hunter2".to_string(),
+        },
+    )]);
+    profile
+}
+
+fn answers(store: StoreState, copy: OperatorReply) -> impl Fn(&OperatorOp) -> OperatorReply {
+    move |op| match op {
+        OperatorOp::StoreStatus => OperatorReply::StoreStatus {
+            state: store,
+            started_at_epoch_ms: 0,
+            unavailable_profiles: 3,
+            agent_calls_refused: 2,
+        },
+        OperatorOp::CopyProfile { .. } => copy.clone(),
+        OperatorOp::ListProfiles => OperatorReply::Profiles {
+            profiles: Vec::new(),
+        },
+        OperatorOp::ListPendingApprovals => OperatorReply::PendingApprovals {
+            pending: Vec::new(),
+        },
+        other => unscripted(other),
+    }
+}
+
+fn copied() -> OperatorReply {
+    OperatorReply::ProfileCopied {
+        profile_id: "new-id".to_string(),
+        warning: None,
+    }
+}
+
+fn refusal(code: &str) -> OperatorReply {
+    OperatorReply::Error {
+        code: code.to_string(),
+        message: format!("the machine says {code}"),
+        confirmation: None,
+    }
+}
+
+struct Opened {
+    dialog: Entity<CopyConnectionDialog>,
+    machine: ScriptedMachine,
+    profile_id: Uuid,
+    _directory: tempfile::TempDir,
+}
+
+fn open_dialog(
+    cx: &mut TestAppContext,
+    profile: ConnectionProfile,
+    store: StoreState,
+    reply: OperatorReply,
+) -> (Opened, &mut VisualTestContext) {
+    let profile_id = profile.id;
+    let state = test_app_state(cx);
+    state.update(cx, |state, _| {
+        let _save = state.add_profile_in_folder(profile, None);
+    });
+    let machine = ScriptedMachine::new(answers(store, reply));
+    let (host, directory, _keyring) = test_host_with_connector(machine.connector());
+    let panel_host = host.clone();
+    let panel_state = state.clone();
+    let (dialog, _outside, window) = host_modal(cx, move |window, cx| {
+        let panel = cx.new(|cx| {
+            MachinesPanel::with_host_and_state(Ok(panel_host), Some(panel_state.clone()), cx)
+        });
+        CopyConnectionDialog::new(panel, panel_state, window, cx)
+    });
+    let record = enrolled_machine(&host, window);
+    host.connect(record.id()).expect("the link starts");
+    let panel = dialog.read_with(window, |dialog, _| dialog.panel.clone());
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    wait_until(window, |window| {
+        dialog.read_with(window, |dialog, cx| {
+            dialog
+                .destinations(cx)
+                .first()
+                .is_some_and(|destination| destination.selectable)
+        })
+    });
+    dialog.update_in(window, |dialog, window, cx| {
+        dialog.open(profile_id, window, cx)
+    });
+    wait_until(window, |window| {
+        dialog.read_with(window, |dialog, _| matches!(dialog.load, Load::Ready(_)))
+    });
+    (
+        Opened {
+            dialog,
+            machine,
+            profile_id,
+            _directory: directory,
+        },
+        window,
+    )
+}
+
+fn sent_copy(machine: &ScriptedMachine) -> Option<serde_json::Value> {
+    machine.requests().into_iter().find_map(|op| match op {
+        OperatorOp::CopyProfile {
+            profile, secrets, ..
+        } => Some(serde_json::json!({
+            "profile": profile,
+            "secrets": secrets.iter().map(|secret| secret.field.clone()).collect::<Vec<_>>(),
+        })),
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn opening_previews_the_connection_and_picks_the_ready_machine(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert_eq!(loaded.preview.profile.name, "shop-pg");
+        assert!(loaded.preview.password);
+        assert!(loaded.preview.can_copy());
+        assert_eq!(dialog.name.read(cx).value().as_ref(), "shop-pg");
+        let selected = dialog.selected_destination(cx).expect("a destination");
+        assert!(selected.ready);
+        assert_eq!(selected.name, "vps-agents");
+        assert!(dialog.can_copy(cx));
+    });
+}
+
+#[gpui::test]
+fn copying_sends_the_new_name_with_the_password_and_closes_the_dialog(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+    let name = opened
+        .dialog
+        .read_with(window, |dialog, _| dialog.name.clone());
+    name.update_in(window, |input, window, cx| {
+        input.set_value("shop-eu", window, cx)
+    });
+
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |window| {
+        !opened
+            .dialog
+            .read_with(window, |dialog, _| dialog.is_visible())
+    });
+
+    let sent = sent_copy(&opened.machine).expect("a copy_profile request");
+    assert_eq!(sent["profile"]["name"], "shop-eu");
+    assert_eq!(sent["secrets"], serde_json::json!(["password"]));
+    let local_name = opened.dialog.read_with(window, |dialog, cx| {
+        dialog
+            .app_state
+            .read(cx)
+            .profiles()
+            .iter()
+            .find(|profile| profile.id == opened.profile_id)
+            .map(|profile| profile.name.clone())
+    });
+    assert_eq!(
+        local_name.as_deref(),
+        Some("shop-pg"),
+        "the local profile keeps its name"
+    );
+}
+
+#[gpui::test]
+fn a_locked_destination_can_be_picked_but_not_copied_to_and_offers_unlock(cx: &mut TestAppContext) {
+    let (opened, window) =
+        open_dialog(cx, postgres("db.example.com"), StoreState::Locked, copied());
+
+    opened.dialog.update(window, |dialog, cx| {
+        dialog.select("not-a-machine", cx);
+    });
+    let id = opened
+        .dialog
+        .read_with(window, |dialog, cx| dialog.destinations(cx)[0].id.clone());
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.select(&id, cx));
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        let selected = dialog.selected_destination(cx).expect("selected");
+        assert!(!selected.ready);
+        assert!(selected.selectable);
+        assert!(!dialog.can_copy(cx));
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    window.run_until_parked();
+    assert!(
+        sent_copy(&opened.machine).is_none(),
+        "nothing is sent to a locked store"
+    );
+}
+
+#[gpui::test]
+fn a_machine_that_answers_secrets_locked_keeps_the_dialog_open_on_that_machine(
+    cx: &mut TestAppContext,
+) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        refusal(error_code::SECRETS_LOCKED),
+    );
+
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |window| {
+        opened
+            .dialog
+            .read_with(window, |dialog, _| dialog.refusal.is_some())
+    });
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert!(dialog.is_visible());
+        assert_eq!(
+            dialog.refusal_for_selection(),
+            Some(&Refusal::SecretsLocked)
+        );
+        assert!(!dialog.can_copy(cx));
+    });
+}
+
+#[gpui::test]
+fn driver_unavailable_names_the_machines_words_and_clears_when_the_name_changes(
+    cx: &mut TestAppContext,
+) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        refusal(error_code::DRIVER_UNAVAILABLE),
+    );
+
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |window| {
+        opened
+            .dialog
+            .read_with(window, |dialog, _| dialog.refusal.is_some())
+    });
+    opened.dialog.read_with(window, |dialog, _| {
+        assert_eq!(
+            dialog.refusal_for_selection(),
+            Some(&Refusal::DriverUnavailable {
+                message: "the machine says driver_unavailable".to_string()
+            })
+        );
+    });
+
+    let name = opened
+        .dialog
+        .read_with(window, |dialog, _| dialog.name.clone());
+    name.update_in(window, |input, window, cx| {
+        input.set_value("shop-eu", window, cx)
+    });
+    window.run_until_parked();
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert!(dialog.refusal_for_selection().is_none());
+        assert!(dialog.can_copy(cx));
+    });
+}
+
+#[gpui::test]
+fn an_audit_failure_keeps_the_dialog_open_so_the_copy_can_be_tried_again(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        refusal(error_code::AUDIT_UNAVAILABLE),
+    );
+
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |window| {
+        sent_copy(&opened.machine).is_some()
+            && !opened.dialog.read_with(window, |dialog, _| dialog.sending)
+    });
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert!(dialog.is_visible());
+        assert!(dialog.can_copy(cx));
+    });
+}
+
+#[gpui::test]
+fn a_connection_that_reads_this_computer_is_blocked_and_sends_nothing(cx: &mut TestAppContext) {
+    let mut profile = postgres("db.example.com");
+    profile.value_refs = HashMap::from([(
+        "password".to_string(),
+        ValueRef::Env {
+            key: "SHOP_PG_PASSWORD".to_string(),
+        },
+    )]);
+    let (opened, window) = open_dialog(cx, profile, StoreState::Unlocked, copied());
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert_eq!(loaded.preview.refusals.len(), 1);
+        assert!(!dialog.can_copy(cx));
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    window.run_until_parked();
+    assert!(sent_copy(&opened.machine).is_none());
+}
+
+#[gpui::test]
+fn opening_the_settings_closes_the_dialog_and_names_the_connection(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(cx, postgres("127.0.0.1"), StoreState::Unlocked, copied());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let _subscription = window.update(|_, cx| {
+        cx.subscribe(&opened.dialog, move |_, event: &CopyMachineEvent, _| {
+            sink.lock().expect("events").push(*event);
+        })
+    });
+
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.open_settings(cx));
+
+    assert!(
+        !opened
+            .dialog
+            .read_with(window, |dialog, _| dialog.is_visible())
+    );
+    let seen = events.lock().expect("events").clone();
+    assert!(seen.contains(&CopyMachineEvent::OpenSettings {
+        profile_id: opened.profile_id
+    }));
+    assert!(seen.contains(&CopyMachineEvent::Closed));
+}
+
+#[gpui::test]
+fn cancelling_sends_nothing_and_closes(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.update(window, |dialog, cx| dialog.cancel(cx));
+
+    assert!(
+        !opened
+            .dialog
+            .read_with(window, |dialog, _| dialog.is_visible())
+    );
+    assert!(sent_copy(&opened.machine).is_none());
+}
+
+#[gpui::test]
+fn every_clickable_element_has_a_keyboard_path_in_each_state(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(cx, postgres("127.0.0.1"), StoreState::Locked, copied());
+    let capture = FrameCapture::observe(window);
+    let coverage = || Coverage::new(COPY_DIALOG).with_surface(MODAL_CHROME);
+
+    let blocked = coverage().assert_covered(&capture.frame(window));
+    assert!(blocked.len() > 1, "the blocked state draws its buttons");
+
+    let id = opened
+        .dialog
+        .read_with(window, |dialog, cx| dialog.destinations(cx)[0].id.clone());
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.select(&id, cx));
+    window.run_until_parked();
+    coverage().assert_covered(&capture.frame(window));
+}
+
+fn node_ids(frame: &gpui::AccessibilityFrame) -> Vec<String> {
+    frame
+        .nodes()
+        .map(|(_, node)| node.id().to_string())
+        .collect()
+}
+
+fn prefer(host: &str) -> ConnectionProfile {
+    let mut profile = postgres(host);
+    if let DbConfig::Postgres { ssl_mode, .. } = &mut profile.config {
+        *ssl_mode = Some("prefer".to_string());
+    }
+    profile
+}
+
+#[gpui::test]
+fn a_verified_connection_to_a_ready_machine_says_ready_to_copy(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+    let capture = FrameCapture::observe(window);
+    window.run_until_parked();
+
+    let ids = node_ids(&capture.frame(window));
+
+    assert!(ids.contains(&"copy-machine-ready".to_string()), "{ids:?}");
+    drop(opened);
+}
+
+#[gpui::test]
+fn an_unverified_tls_mode_warns_instead_of_saying_ready_and_still_copies(cx: &mut TestAppContext) {
+    let (opened, window) =
+        open_dialog(cx, prefer("db.example.com"), StoreState::Unlocked, copied());
+    let capture = FrameCapture::observe(window);
+    window.run_until_parked();
+
+    let ids = node_ids(&capture.frame(window));
+
+    assert!(
+        !ids.contains(&"copy-machine-ready".to_string()),
+        "a copy the machine refuses at connect is not ready: {ids:?}"
+    );
+    opened.dialog.read_with(window, |dialog, cx| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert!(loaded.preview.refused_at_connect());
+        assert!(dialog.can_copy(cx), "the machine still takes the copy");
+    });
+}
+
+#[gpui::test]
+fn a_driver_the_machine_cannot_serve_is_blocked_in_the_preview_and_sends_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+    let capture = FrameCapture::observe(window);
+    let (source, loaded_values) = opened.dialog.read_with(window, |dialog, _| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        let mut source = loaded.source.clone();
+        source.driver_label = "SQLite".to_string();
+        source.driver_support = dbflux_machine_link::DriverSupport::Unserved {
+            served: vec!["PostgreSQL".to_string()],
+        };
+        (source, loaded.secrets.clone())
+    });
+    opened.dialog.update(window, |dialog, cx| {
+        dialog.finish_load(source, loaded_values, cx)
+    });
+    window.run_until_parked();
+
+    let ids = node_ids(&capture.frame(window));
+    assert!(
+        ids.contains(&"copy-machine-driver-gap".to_string()),
+        "{ids:?}"
+    );
+    assert!(
+        ids.contains(&"copy-machine-driver-gap-settings".to_string()),
+        "the driver gap offers the connection settings: {ids:?}"
+    );
+    assert!(!ids.contains(&"copy-machine-ready".to_string()));
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert!(!dialog.can_copy(cx), "Copy is disabled");
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    window.run_until_parked();
+    assert!(sent_copy(&opened.machine).is_none(), "nothing is sent");
+}
+
+#[gpui::test]
+fn the_password_row_is_listed_and_the_password_travels_with_the_copy(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.read_with(window, |dialog, _| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert!(loaded.preview.password, "the Password row is listed");
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |_| sent_copy(&opened.machine).is_some());
+
+    assert_eq!(
+        sent_copy(&opened.machine).expect("a copy was sent")["secrets"],
+        serde_json::json!(["password"])
+    );
+}
+
+fn body(password: bool, tunnel: bool, proxy: bool) -> String {
+    Travelled {
+        password,
+        tunnel,
+        proxy,
+    }
+    .body("vps-eu")
+}
+
+#[test]
+fn the_success_toast_names_only_the_secrets_that_travelled() {
+    assert_eq!(
+        body(true, false, false),
+        "Stored in the secret store of vps-eu: the password. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(false, true, false),
+        "Stored in the secret store of vps-eu: the SSH tunnel credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(false, false, true),
+        "Stored in the secret store of vps-eu: the proxy credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(true, true, true),
+        "Stored in the secret store of vps-eu: the password, the SSH tunnel credentials, the proxy credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(true, false, true),
+        "Stored in the secret store of vps-eu: the password, the proxy credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(body(false, false, false), "Hooks and Lua stayed here.");
+}
+
+#[test]
+fn the_profile_row_reads_name_driver_version_environment() {
+    let line = |version: Option<&str>, environment: Option<&str>| ProfileLine {
+        name: "shop-pg".to_string(),
+        driver_label: "PostgreSQL".to_string(),
+        server_version: version.map(str::to_string),
+        environment: environment.map(str::to_string),
+    };
+
+    assert_eq!(
+        profile_text(&line(Some("16.2"), Some("production"))),
+        "shop-pg · PostgreSQL 16.2 · Production"
+    );
+    assert_eq!(
+        profile_text(&line(None, Some("development"))),
+        "shop-pg · PostgreSQL · Development"
+    );
+    assert_eq!(
+        profile_text(&line(Some("16.2"), None)),
+        "shop-pg · PostgreSQL 16.2"
+    );
+}

@@ -37,18 +37,7 @@ impl OperatorServer {
             .approval_service()
             .list_pending()
             .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
-        Ok(pending
-            .iter()
-            .map(|entry| PendingApprovalSummary {
-                pending_id: entry.id.to_string(),
-                actor_id: entry.plan.actor_id.clone(),
-                connection_id: entry.plan.connection_id.clone(),
-                tool_id: entry.plan.tool_id.clone(),
-                classification: format!("{:?}", entry.plan.classification),
-                status: format!("{:?}", entry.status).to_lowercase(),
-                created_at_epoch_ms: entry.created_at,
-            })
-            .collect())
+        Ok(pending.iter().map(summary_of).collect())
     }
 
     /// Approves or rejects one pending execution. The decision is written to
@@ -96,6 +85,7 @@ impl OperatorServer {
         )
         .await;
 
+        self.events.nudge();
         match decided {
             Ok(Ok(Ok(status))) => Ok(status),
             Ok(Ok(Err(DecisionFailure::NotDecided(error)))) => {
@@ -156,6 +146,20 @@ impl OperatorServer {
         summaries.sort_by_key(|event| std::cmp::Reverse(event.created_at_epoch_ms));
         summaries.truncate(limit);
         Ok(summaries)
+    }
+}
+
+/// The summary a list and an event report one pending execution as: ids, the
+/// tool, its classification and its status, and nothing of its payload.
+pub(super) fn summary_of(entry: &dbflux_approval::PendingExecution) -> PendingApprovalSummary {
+    PendingApprovalSummary {
+        pending_id: entry.id.to_string(),
+        actor_id: entry.plan.actor_id.clone(),
+        connection_id: entry.plan.connection_id.clone(),
+        tool_id: entry.plan.tool_id.clone(),
+        classification: format!("{:?}", entry.plan.classification),
+        status: format!("{:?}", entry.status).to_lowercase(),
+        created_at_epoch_ms: entry.created_at,
     }
 }
 

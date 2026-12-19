@@ -199,6 +199,10 @@ const SIDEBAR_MACHINES: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::OpenItemMenu),
         ),
         (
+            "machine-unlock-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
             "machine-unlink-*",
             KeyboardPath::Command(Command::OpenItemMenu),
         ),

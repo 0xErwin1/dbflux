@@ -80,6 +80,10 @@ exclude = [
     "vendor/gpui-component",
     "vendor/gpui",
     "vendor/gpui-platform-linux",
+    # Published crates patched in by path (see their VENDOR.md): excluded so
+    # that `--workspace` runs neither build nor test them as members.
+    "vendor/postgres",
+    "vendor/mysql",
 ]
 resolver = "2"
 
@@ -299,6 +303,8 @@ gpui = { path = "vendor/gpui" }
 gpui-base = { path = "vendor/gpui-base" }
 gpui-component = { path = "vendor/gpui-component" }
 gpui_platform_linux = { path = "vendor/gpui-platform-linux" }
+postgres = { path = "vendor/postgres" }
+mysql = { path = "vendor/mysql" }
 
 # Development build profile tuned for memory and link speed.
 # Full debug info (debug = 2) is the main driver of peak RAM and disk usage

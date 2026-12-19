@@ -1440,11 +1440,16 @@ impl McpConnectionFactory {
         )
         .await?;
 
+        // A daemon reaches the database through a stream it hands the driver,
+        // never through a listener (C6): the hop is taken out of the profile
+        // here, before the pipeline could try to open it.
+        let (profile, dialer) = self.plan_egress(profile).await?;
+
         let connection_result = if profile.uses_pipeline() {
-            self.connect_with_pipeline(connection_key.clone(), driver_id, driver, profile)
+            self.connect_with_pipeline(connection_key.clone(), driver_id, driver, profile, dialer)
                 .await
         } else {
-            self.connect_direct(connection_key.clone(), driver_id, driver, profile)
+            self.connect_direct(connection_key.clone(), driver_id, driver, profile, dialer)
                 .await
         };
 
@@ -1461,12 +1466,51 @@ impl McpConnectionFactory {
         }
     }
 
+    /// Asks the daemon's egress transport how the profile reaches its
+    /// database. A desktop-style run has none and the driver opens whatever
+    /// hop the profile names, as before. A daemon whose transport is missing
+    /// refuses a profile that names a hop with `egress_unverifiable`, never
+    /// leaving the hop to the driver's own listener.
+    async fn plan_egress(
+        &self,
+        profile: dbflux_core::ConnectionProfile,
+    ) -> Result<
+        (
+            dbflux_core::ConnectionProfile,
+            Option<Arc<dyn dbflux_core::StreamDialer>>,
+        ),
+        String,
+    > {
+        let transport =
+            self.state
+                .egress
+                .transport_for(&profile)
+                .map_err(|failure| match failure {
+                    dbflux_core::EgressFailure::Unverifiable(reason) => {
+                        format!("egress_unverifiable: {reason}")
+                    }
+                    other => other.to_string(),
+                })?;
+        let Some(transport) = transport else {
+            return Ok((profile, None));
+        };
+        let requester = self.state.client_id.clone();
+        let planning = tokio::task::spawn_blocking(move || transport.plan(&profile, &requester));
+        let plan = tokio::time::timeout(self.deadlines.driver_connect, planning)
+            .await
+            .map_err(|_| "Timed out while opening the connection's tunnel or proxy".to_string())?
+            .map_err(|error| format!("Blocking task failed while planning the egress: {error}"))?
+            .map_err(|failure| failure.to_string())?;
+        Ok((plan.profile, plan.dialer))
+    }
+
     async fn connect_with_pipeline(
         &self,
         connection_key: String,
         driver_id: String,
         driver: Arc<dyn dbflux_core::DbDriver>,
         profile: dbflux_core::ConnectionProfile,
+        dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
     ) -> Result<Arc<CachedConnection>, String> {
         // The keyring password is resolved before the pipeline runs: the pipeline
         // only yields a password when the profile carries a `ValueRef` for it, so a
@@ -1503,15 +1547,22 @@ impl McpConnectionFactory {
 
         let mut connection = connect_with_deadline(
             move || {
-                driver
-                    .connect_with_overrides(&profile, &overrides)
-                    .map_err(|error| {
-                        error_messages::connection_error(
-                            &connection_key_for_error,
-                            &driver_id_for_error,
-                            error,
-                        )
-                    })
+                match dialer {
+                    Some(dialer) => driver.connect_with_transport(
+                        &profile,
+                        overrides.password.as_ref(),
+                        None,
+                        dialer,
+                    ),
+                    None => driver.connect_with_overrides(&profile, &overrides),
+                }
+                .map_err(|error| {
+                    error_messages::connection_error(
+                        &connection_key_for_error,
+                        &driver_id_for_error,
+                        error,
+                    )
+                })
             },
             self.deadlines.driver_connect,
             &driver_id,
@@ -1559,6 +1610,7 @@ impl McpConnectionFactory {
         driver_id: String,
         driver: Arc<dyn dbflux_core::DbDriver>,
         profile: dbflux_core::ConnectionProfile,
+        dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
     ) -> Result<Arc<CachedConnection>, String> {
         let resolved_secrets =
             DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?;
@@ -1570,15 +1622,26 @@ impl McpConnectionFactory {
 
         let mut connection = connect_with_deadline(
             move || {
-                driver
-                    .connect_with_secrets(&profile, password.as_ref(), ssh_secret.as_ref())
-                    .map_err(|error| {
-                        error_messages::connection_error(
-                            &connection_key_for_error,
-                            &driver_id_for_error,
-                            error,
-                        )
-                    })
+                match dialer {
+                    Some(dialer) => driver.connect_with_transport(
+                        &profile,
+                        password.as_ref(),
+                        ssh_secret.as_ref(),
+                        dialer,
+                    ),
+                    None => driver.connect_with_secrets(
+                        &profile,
+                        password.as_ref(),
+                        ssh_secret.as_ref(),
+                    ),
+                }
+                .map_err(|error| {
+                    error_messages::connection_error(
+                        &connection_key_for_error,
+                        &driver_id_for_error,
+                        error,
+                    )
+                })
             },
             self.deadlines.driver_connect,
             &driver_id,
@@ -2486,10 +2549,18 @@ mod tests {
         password: Option<String>,
     }
 
+    /// What a connection made over a provided stream was handed.
+    struct TransportedConnection {
+        profile: ConnectionProfile,
+        password: Option<String>,
+        route: String,
+    }
+
     #[derive(Clone)]
     struct RecordingDriver {
         inner: FakeDriver,
         invocations: Arc<Mutex<Vec<ConnectInvocation>>>,
+        transported: Arc<Mutex<Vec<TransportedConnection>>>,
         event_trace: Option<std::path::PathBuf>,
         connect_delay: Option<Duration>,
         connect_gate: Option<ConnectGate>,
@@ -2535,6 +2606,7 @@ mod tests {
                 event_trace: None,
                 connect_delay: None,
                 connect_gate: None,
+                transported: Arc::default(),
             }
         }
 
@@ -2620,6 +2692,31 @@ mod tests {
             ssh_secret: Option<&SecretString>,
         ) -> Result<Box<dyn Connection>, dbflux_core::DbError> {
             self.record_connection();
+            self.inner
+                .connect_with_secrets(profile, password, ssh_secret)
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "test recording driver: mutex poisoning makes the fixture's recorded \
+                state untrustworthy, so aborting the test is intentional"
+        )]
+        fn connect_with_transport(
+            &self,
+            profile: &ConnectionProfile,
+            password: Option<&SecretString>,
+            ssh_secret: Option<&SecretString>,
+            transport: Arc<dyn dbflux_core::StreamDialer>,
+        ) -> Result<Box<dyn Connection>, dbflux_core::DbError> {
+            self.record_connection();
+            self.transported
+                .lock()
+                .expect("recording driver mutex poisoned")
+                .push(TransportedConnection {
+                    profile: profile.clone(),
+                    password: password.map(|value| value.expose_secret().to_string()),
+                    route: transport.route().via,
+                });
             self.inner
                 .connect_with_secrets(profile, password, ssh_secret)
         }
@@ -2771,6 +2868,7 @@ mod tests {
             secret_manager: Arc::new(dbflux_core::SecretManager::new(secret_store)),
             mcp_enabled_by_default: true,
             hooks_enabled: true,
+            egress: dbflux_core::EgressMode::Local,
             profile_store_path: None,
         }
     }
@@ -4157,6 +4255,240 @@ mod tests {
         assert_eq!(
             connection.connection().active_database().as_deref(),
             Some("analytics")
+        );
+    }
+
+    /// A dialer that is never asked to dial: the driver under test only
+    /// records that it was given one.
+    struct NamedHop;
+
+    impl dbflux_core::StreamDialer for NamedHop {
+        fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+            Err(dbflux_core::DbError::NotSupported(
+                "not dialled".to_string(),
+            ))
+        }
+
+        fn route(&self) -> dbflux_core::TransportRoute {
+            dbflux_core::TransportRoute {
+                kind: dbflux_core::TransportKind::Proxy,
+                via: "SOCKS5 proxy proxy.internal:1080".to_string(),
+            }
+        }
+    }
+
+    /// An egress transport that takes the proxy out of a profile and records
+    /// who asked, or refuses.
+    struct StubEgress {
+        refusal: Option<dbflux_core::EgressFailure>,
+        requesters: Mutex<Vec<String>>,
+    }
+
+    impl StubEgress {
+        fn taking_the_proxy_out() -> Arc<Self> {
+            Arc::new(Self {
+                refusal: None,
+                requesters: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn refusing(failure: dbflux_core::EgressFailure) -> Arc<Self> {
+            Arc::new(Self {
+                refusal: Some(failure),
+                requesters: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl dbflux_core::EgressTransport for StubEgress {
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "test stub: mutex poisoning makes the fixture's recorded state \
+                untrustworthy, so aborting the test is intentional"
+        )]
+        fn plan(
+            &self,
+            profile: &ConnectionProfile,
+            requester: &str,
+        ) -> Result<dbflux_core::EgressPlan, dbflux_core::EgressFailure> {
+            self.requesters
+                .lock()
+                .expect("requesters")
+                .push(requester.to_string());
+            if let Some(failure) = &self.refusal {
+                return Err(failure.clone());
+            }
+            let mut direct = profile.clone();
+            direct.proxy_profile_id = None;
+            direct.access_kind = None;
+            Ok(dbflux_core::EgressPlan {
+                profile: direct,
+                dialer: Some(Arc::new(NamedHop)),
+            })
+        }
+    }
+
+    fn proxied_profile() -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new("proxied-pg", DbConfig::default_postgres());
+        let proxy_id = uuid::Uuid::new_v4();
+        profile.proxy_profile_id = Some(proxy_id);
+        profile.access_kind = Some(AccessKind::Proxy {
+            proxy_profile_id: proxy_id,
+        });
+        profile
+    }
+
+    fn install_egress(state: &mut ServerState, transport: Arc<StubEgress>) {
+        state.egress = dbflux_core::EgressMode::Daemon(Some(transport));
+    }
+
+    #[tokio::test]
+    async fn a_daemon_egress_transport_gives_the_pipeline_path_a_stream_and_a_profile_without_the_hop()
+     {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = proxied_profile();
+        profile.value_refs.insert(
+            "password".to_string(),
+            ValueRef::literal("pipeline-password"),
+        );
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        let transport = StubEgress::taking_the_proxy_out();
+        install_egress(&mut state, transport.clone());
+        let client_id = state.client_id.clone();
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("the transported connection succeeds");
+
+        let transported = driver.transported.lock().expect("transported");
+        assert_eq!(transported.len(), 1, "connected over the provided stream");
+        assert_eq!(transported[0].route, "SOCKS5 proxy proxy.internal:1080");
+        assert_eq!(transported[0].profile.proxy_profile_id, None);
+        assert_eq!(transported[0].profile.access_kind, None);
+        assert_eq!(
+            transported[0].password.as_deref(),
+            Some("pipeline-password"),
+            "the pipeline's resolved password still reaches the driver"
+        );
+        assert!(
+            driver.invocations().is_empty(),
+            "the driver opens no connection of its own"
+        );
+        assert_eq!(
+            transport.requesters.lock().expect("requesters").as_slice(),
+            [client_id],
+            "the hop is audited for the client that asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_egress_transport_also_serves_a_profile_without_a_pipeline() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = ConnectionProfile::new("tunnelled-pg", DbConfig::default_postgres());
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        install_egress(&mut state, StubEgress::taking_the_proxy_out());
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("the transported connection succeeds");
+
+        assert_eq!(driver.transported.lock().expect("transported").len(), 1);
+        assert!(driver.invocations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_hop_is_the_connect_error_and_the_driver_never_connects() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let profile = proxied_profile();
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        install_egress(
+            &mut state,
+            StubEgress::refusing(dbflux_core::EgressFailure::Unverifiable(
+                "the proxy cannot be verified".to_string(),
+            )),
+        );
+
+        let error = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .err()
+            .expect("a refused hop refuses the connection");
+
+        assert!(error.contains("the proxy cannot be verified"), "{error}");
+        assert!(driver.transported.lock().expect("transported").is_empty());
+        assert!(driver.invocations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_a_transport_refuses_a_profile_that_names_a_hop_and_the_driver_never_connects()
+     {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let profile = proxied_profile();
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        state.egress = dbflux_core::EgressMode::Daemon(None);
+
+        let error = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .err()
+            .expect("a daemon that cannot plan the hop refuses the profile");
+
+        assert!(error.contains("egress_unverifiable"), "{error}");
+        assert!(
+            driver.transported.lock().expect("transported").is_empty()
+                && driver.invocations().is_empty(),
+            "the driver was not left to open the hop itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_a_transport_still_connects_a_profile_with_no_hop() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = ConnectionProfile::new("plain-pg", DbConfig::default_postgres());
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        state.egress = dbflux_core::EgressMode::Daemon(None);
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("a direct profile does not need a transport");
+    }
+
+    #[tokio::test]
+    async fn without_an_egress_transport_the_profile_reaches_the_driver_unchanged() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = ConnectionProfile::new("plain-pg", DbConfig::default_postgres());
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let state = test_state_with_driver("postgres", driver_handle, profile);
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("a plain connection succeeds");
+
+        assert!(
+            driver.transported.lock().expect("transported").is_empty(),
+            "the driver connected on its own, as it does outside a daemon"
         );
     }
 

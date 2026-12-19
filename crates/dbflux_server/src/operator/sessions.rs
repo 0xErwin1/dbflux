@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use dbflux_core::{Connection, ConnectionProfile};
 use dbflux_ipc::daemon_socket::error_code;
+use dbflux_mcp_server::state::ServerState;
 use uuid::Uuid;
 
 use super::connect::connect_profile;
@@ -278,7 +279,9 @@ impl OperatorServer {
             return Ok(Arc::clone(connection));
         }
         refuse_unavailable_egress(profile)?;
-        let connection = connect_profile(&self.state, &self.store, profile).await?;
+        refuse_hop_egress(&self.state, profile)?;
+        let requester = super::audit::operator_actor(session.uid);
+        let connection = connect_profile(&self.state, &self.store, profile, &requester).await?;
         *slot = Some(Arc::clone(&connection));
         Ok(connection)
     }
@@ -325,6 +328,15 @@ fn refuse_session_over_cap(
 fn refuse_unavailable_egress(profile: &ConnectionProfile) -> Result<(), ChannelError> {
     crate::daemon::egress::check_available(profile)
         .map_err(|refusal| ChannelError::new(error_code::DRIVER_UNAVAILABLE, refusal.to_string()))
+}
+
+/// A profile that goes through a proxy or an SSH tunnel is served only when
+/// the daemon can hand its driver a stream for the hop: a listener on a local
+/// port is never opened (C6), and a direct connection would skip the hop the
+/// profile asked for.
+fn refuse_hop_egress(state: &ServerState, profile: &ConnectionProfile) -> Result<(), ChannelError> {
+    crate::daemon::egress::check_hop_egress(&state.driver_registry, profile)
+        .map_err(|refusal| ChannelError::new(error_code::EGRESS_UNVERIFIABLE, refusal.to_string()))
 }
 
 pub(super) async fn close_session_connection(session: Arc<OperatorSession>) {

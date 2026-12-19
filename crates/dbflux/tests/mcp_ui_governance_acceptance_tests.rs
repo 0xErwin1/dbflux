@@ -25,20 +25,34 @@ fn read_workspace_file(relative_path: &str) -> String {
 )]
 fn read_workspace_module(relative_dir: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let dir = root.join(relative_dir);
 
-    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
-        .expect("module directory should be readable")
-        .map(|entry| entry.expect("dir entry should be readable").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
-    entries.sort();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join(relative_dir), &mut files);
+    files.sort();
 
-    entries
+    files
         .iter()
         .map(|path| fs::read_to_string(path).expect("file should be readable"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Collects the `.rs` files of a module directory and of its submodule
+/// directories, so a module split into `foo/bar/mod.rs` is still read whole.
+#[expect(
+    clippy::expect_used,
+    reason = "the module directory is a checked-in workspace source; a read \
+              failure is a broken checkout, not an expected runtime condition"
+)]
+fn collect_rust_files(dir: &PathBuf, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("module directory should be readable") {
+        let path = entry.expect("dir entry should be readable").path();
+        if path.is_dir() {
+            collect_rust_files(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
 }
 
 #[test]

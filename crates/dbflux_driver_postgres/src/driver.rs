@@ -56,6 +56,7 @@ mod rds_iam;
 mod rds_iam_profile;
 use rds_iam_profile::{RdsIam, RdsIamEndpoint, uses_rds_iam};
 mod selected_schema;
+mod transport;
 
 use self::selected_schema::SelectedSchemaSession;
 use crate::tls::egress::{
@@ -88,6 +89,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SCHEMAS.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -918,6 +920,16 @@ impl DbDriver for PostgresDriver {
         }
     }
 
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        transport::connect(profile, password, transport)
+    }
+
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let conn = self.connect_with_secrets(profile, None, None)?;
         conn.ping()
@@ -1583,6 +1595,7 @@ impl PostgresDriver {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
+            route: None,
             cancel_token,
             cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
@@ -1620,6 +1633,7 @@ impl PostgresDriver {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
+            route: None,
             cancel_token,
             cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
@@ -1713,6 +1727,7 @@ impl PostgresDriver {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: Some(tunnel),
+            route: None,
             cancel_token,
             cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
@@ -1880,6 +1895,9 @@ pub struct PostgresConnection {
     notices: NoticeBuffer,
     #[allow(dead_code)]
     ssh_tunnel: Option<SshTunnel>,
+    /// The provided stream route the session was made over, when it was: a
+    /// cancel opens its stream through it, and it keeps the hop alive.
+    route: Option<transport::StreamRoute>,
     cancel_token: PgCancelToken,
     cancel_tls: Option<MakeTlsConnector>,
     active_query: Arc<RwLock<Option<Uuid>>>,
@@ -1889,6 +1907,7 @@ pub struct PostgresConnection {
 
 struct PostgresCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
+    route: Option<transport::StreamRoute>,
     cancel_token: PgCancelToken,
     cancel_tls: Option<MakeTlsConnector>,
     cancel_state: Arc<CancelState>,
@@ -1907,6 +1926,7 @@ impl QueryCancelHandle for PostgresCancelHandle {
             send_cancel(
                 &self.cancel_token,
                 self.cancel_tls.as_ref(),
+                self.route.as_ref(),
                 &self.cancel_state,
                 query_id,
             )?;
@@ -1945,20 +1965,25 @@ fn running_query_id(active_query: &RwLock<Option<Uuid>>) -> Result<Option<Uuid>,
 fn send_cancel(
     cancel_token: &PgCancelToken,
     tls: Option<&MakeTlsConnector>,
+    route: Option<&transport::StreamRoute>,
     state: &CancelState,
     query_id: Uuid,
 ) -> Result<(), DbError> {
     let send = state.begin_send(query_id);
-    let sent = match tls {
-        Some(tls) => cancel_token.cancel_query(tls.clone()),
-        None => cancel_token.cancel_query(NoTls),
+    let sent = match (route, tls) {
+        // A session made over a provided stream cancels over one too: the
+        // hop is the only way to the server, and no direct socket may open.
+        (Some(route), tls) => route.cancel(cancel_token, tls),
+        (None, Some(tls)) => cancel_token
+            .cancel_query(tls.clone())
+            .map_err(|e| DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())),
+        (None, None) => cancel_token
+            .cancel_query(NoTls)
+            .map_err(|e| DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())),
     };
     state.finish_send(send, sent.is_ok());
 
-    sent.map_err(|e| {
-        log::error!("[CANCEL] Failed to cancel query: {}", e);
-        DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-    })
+    sent.inspect_err(|error| log::error!("[CANCEL] Failed to cancel query: {error}"))
 }
 
 impl PostgresConnection {
@@ -2717,6 +2742,7 @@ impl Connection for PostgresConnection {
             send_cancel(
                 &self.cancel_token,
                 self.cancel_tls.as_ref(),
+                self.route.as_ref(),
                 &self.cancel_state,
                 query.id,
             )
@@ -2726,6 +2752,7 @@ impl Connection for PostgresConnection {
     fn cancel_handle(&self) -> Arc<dyn QueryCancelHandle> {
         Arc::new(PostgresCancelHandle {
             active_query: self.active_query.clone(),
+            route: self.route.clone(),
             cancel_token: self.cancel_token.clone(),
             cancel_tls: self.cancel_tls.clone(),
             cancel_state: self.cancel_state.clone(),

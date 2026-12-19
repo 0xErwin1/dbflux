@@ -177,6 +177,13 @@ pub(crate) fn test_host() -> (Arc<MachinesHost>, tempfile::TempDir) {
 pub(crate) fn test_host_with(
     behavior: Behavior,
 ) -> (Arc<MachinesHost>, tempfile::TempDir, Arc<MemoryKeyring>) {
+    test_host_with_connector(Arc::new(FakeConnector(behavior)))
+}
+
+/// A host whose links open through `connector`, and its keyring.
+pub(crate) fn test_host_with_connector(
+    connector: Arc<dyn Connector>,
+) -> (Arc<MachinesHost>, tempfile::TempDir, Arc<MemoryKeyring>) {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = Arc::new(MemoryKeyring::default());
     let pins = PinStore::new(directory.path().join("pins"), keyring.clone())
@@ -185,7 +192,7 @@ pub(crate) fn test_host_with(
         Arc::new(MemoryStore::default()),
         Arc::new(pins),
         Arc::new(FixedScanner),
-        Arc::new(FakeConnector(behavior)),
+        connector,
         Arc::new(TokioClock),
         LinkConfig::default(),
     );

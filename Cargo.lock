@@ -3665,6 +3665,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dbflux_core",
+ "dbflux_proxy",
  "dbflux_ssh",
  "dbflux_test_support",
  "hex",
@@ -3683,6 +3684,7 @@ dependencies = [
  "chrono",
  "dbflux_aws",
  "dbflux_core",
+ "dbflux_proxy",
  "dbflux_ssh",
  "dbflux_test_support",
  "half",
@@ -3899,6 +3901,7 @@ dependencies = [
  "hex",
  "log",
  "secrecy",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
@@ -4025,6 +4028,7 @@ dependencies = [
  "socks",
  "testcontainers",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4058,6 +4062,7 @@ dependencies = [
  "dbflux_ipc",
  "dbflux_mcp",
  "dbflux_mcp_server",
+ "dbflux_proxy",
  "dbflux_ssh",
  "dbflux_storage",
  "dirs 6.0.0",
@@ -4300,6 +4305,7 @@ dependencies = [
  "dbflux_export",
  "dbflux_i18n",
  "dbflux_ipc",
+ "dbflux_machine_link",
  "dbflux_mcp",
  "dbflux_parquet",
  "dbflux_policy",
@@ -4325,6 +4331,7 @@ dependencies = [
  "rust_xlsxwriter",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
  "zip",
 ]
@@ -4350,6 +4357,7 @@ dependencies = [
  "log",
  "rfd",
  "secrecy",
+ "serde_json",
  "tempfile",
  "tokio",
  "uuid",
@@ -8833,8 +8841,6 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "mysql"
 version = "28.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a732193888328fc060ab901c0ed1355521267a51ffbfd9a0b3786434c6b8e7f"
 dependencies = [
  "bufstream",
  "bytes",
@@ -10466,8 +10472,6 @@ dependencies = [
 [[package]]
 name = "postgres"
 version = "0.19.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33ad20e0aa0b24f5a394eab4f78c781d248982b22b25cecc7e3aa46a681605bd"
 dependencies = [
  "bytes",
  "fallible-iterator 0.2.0",

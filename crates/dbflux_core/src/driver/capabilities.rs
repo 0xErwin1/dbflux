@@ -696,12 +696,26 @@ bitflags! {
         /// one generic builder; a driver whose connections return no source
         /// MUST NOT advertise this flag.
         const ROOT_SECTIONS = 1 << 66;
+
+        /// Driver implements `DbDriver::connect_with_transport`: it can run
+        /// its whole protocol, TLS included, over a stream a
+        /// `StreamDialer` provides. Daemon mode serves a profile that goes
+        /// through a proxy or an SSH tunnel only on a driver that advertises
+        /// this, because the hop must hand the driver a stream rather than a
+        /// local listener (C6). A driver that cannot take a stream MUST NOT
+        /// advertise it.
+        const PROVIDED_STREAM = 1 << 67;
     }
 }
 
 #[cfg(test)]
 mod capability_bits_tests {
     use super::*;
+
+    #[test]
+    fn provided_stream_bit_value() {
+        assert_eq!(DriverCapabilities::PROVIDED_STREAM.bits(), 1u128 << 67);
+    }
 
     #[test]
     fn instance_metrics_bit_value() {
@@ -838,6 +852,7 @@ mod capability_bits_tests {
             DriverCapabilities::SECRET_STORE,
             DriverCapabilities::REGION_SWITCH,
             DriverCapabilities::ROOT_SECTIONS,
+            DriverCapabilities::PROVIDED_STREAM,
         ];
 
         let mut seen_bits: u128 = 0;

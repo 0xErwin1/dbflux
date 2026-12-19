@@ -62,6 +62,13 @@ impl ProfileManager {
         self.profiles.push(profile);
     }
 
+    /// Adds a profile that is kept but cannot be connected, recording why as
+    /// its load error: every connect path that reads the error refuses it.
+    pub fn add_with_load_error(&mut self, profile: ConnectionProfile, error: String) {
+        self.profile_load_errors.insert(profile.id, error);
+        self.profiles.push(profile);
+    }
+
     pub fn remove(&mut self, idx: usize) -> Option<ConnectionProfile> {
         if idx < self.profiles.len() {
             let profile = self.profiles.remove(idx);

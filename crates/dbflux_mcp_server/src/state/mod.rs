@@ -271,6 +271,12 @@ pub struct ServerState {
     /// running them there is a decision the operator makes, not one a copy
     /// implies.
     pub hooks_enabled: bool,
+    /// How this process reaches databases through hops (C6). It lives here,
+    /// not on the profile manager, so a rebuild of the manager (a reload, a
+    /// hardening pass) cannot drop the daemon's transport. A daemon state
+    /// starts in [`dbflux_core::EgressMode::Daemon`] without a transport, which
+    /// connects no profile that names a hop until one is installed.
+    pub egress: dbflux_core::EgressMode,
 }
 
 /// The client id the daemon's shared state carries.
@@ -304,6 +310,7 @@ impl ServerState {
         // Hooks are commands, so daemon mode starts with them off and only the
         // operator's configuration turns them on (M7).
         state.hooks_enabled = false;
+        state.egress = dbflux_core::EgressMode::Daemon(None);
         Ok(state)
     }
 
@@ -415,6 +422,7 @@ impl ServerState {
             mcp_enabled_by_default: governance_settings.mcp_enabled_by_default,
             profile_store_path: Some(storage_runtime.dbflux_db_path().to_path_buf()),
             hooks_enabled: true,
+            egress: dbflux_core::EgressMode::Local,
         };
 
         // Load connection policy assignments

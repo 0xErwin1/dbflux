@@ -81,7 +81,8 @@ pub use connection::{
     TableDetailsPrepareError, TestConnectionResult, TreeLoadResult, TreeSnapshotSink, TreeStore,
     WritePrivilege, compose_mutation_policy, decide_environment_rule, detached_process_channel,
     execute_streaming_process, host_matches_no_proxy, output_channel, ssl_mode_from_id,
-    ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert, ssl_mode_requires_root_cert,
+    ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert,
+    ssl_mode_id_verifies_server_identity, ssl_mode_requires_root_cert,
 };
 pub use connection::{ConnectionOrigin, ConnectionRuntime, GeneratedPassword};
 
@@ -91,6 +92,10 @@ pub use connection::{
     ReportLabel, ReportText, SuggestedFix, TlsObservation, redact_text as redact_diagnostic_text,
 };
 
+pub use connection::{
+    EgressFailure, EgressMode, EgressPlan, EgressTransport, ProvidedStream, StreamDialer,
+    TransportKind, TransportRoute, own_listening_tcp_sockets,
+};
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
 
 pub use connection::{

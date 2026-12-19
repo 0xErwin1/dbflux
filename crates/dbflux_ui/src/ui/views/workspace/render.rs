@@ -807,6 +807,12 @@ impl Render for Workspace {
             .when(self.unlink_machine_dialog.read(cx).is_visible(), |root| {
                 root.child(self.unlink_machine_dialog.clone())
             })
+            .when(self.copy_machine_dialog.read(cx).is_visible(), |root| {
+                root.child(self.copy_machine_dialog.clone())
+            })
+            .when(self.unlock_machine_dialog.read(cx).is_visible(), |root| {
+                root.child(self.unlock_machine_dialog.clone())
+            })
             .when(self.pin_problem_dialog.read(cx).is_visible(), |root| {
                 root.child(self.pin_problem_dialog.clone())
             })

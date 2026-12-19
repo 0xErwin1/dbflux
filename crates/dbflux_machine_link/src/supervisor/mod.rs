@@ -16,21 +16,24 @@
 //!    touch each time). A connection that stops answering is dropped.
 //! 4. When the connection ends, wait out the backoff and start again.
 
+mod pump;
 mod runner;
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::backoff::{BackoffPolicy, Clock};
 use crate::client::{ClientConfig, ClientError, OperatorClient};
 use crate::connector::Connector;
+use crate::events::LinkEvent;
 use crate::pin::PinStore;
 use crate::record::MachineRecord;
 use crate::state::LinkState;
+use crate::unlock::StoreView;
 
 /// The idle timeout a daemon applies unless its operator changed it (15
 /// minutes, `idle_timeout_seconds` in its configuration). A connection quiet
@@ -109,10 +112,16 @@ impl std::error::Error for LinkError {}
 
 type ClientSlot = Arc<Mutex<Option<Arc<OperatorClient>>>>;
 
+/// How many link events a follower may be behind before it is told to read
+/// the state again.
+const LINK_EVENT_BUFFER: usize = 256;
+
 /// The handle to one machine's supervised connection.
 pub struct MachineLink {
     state: watch::Receiver<LinkState>,
     client: ClientSlot,
+    events: broadcast::Sender<LinkEvent>,
+    store: watch::Receiver<Option<StoreView>>,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
     running: Weak<()>,
@@ -124,6 +133,8 @@ impl MachineLink {
         let (state_sender, state) = watch::channel(LinkState::Connecting { attempt: 1 });
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let client: ClientSlot = Arc::new(Mutex::new(None));
+        let (events, _) = broadcast::channel(LINK_EVENT_BUFFER);
+        let (store_sender, store) = watch::channel(None);
 
         let alive = Arc::new(());
         let running = Arc::downgrade(&alive);
@@ -133,6 +144,8 @@ impl MachineLink {
             config,
             state: state_sender,
             client: client.clone(),
+            events: events.clone(),
+            store: Arc::new(store_sender),
             shutdown: shutdown_receiver,
         };
         let task = tokio::spawn(async move {
@@ -143,6 +156,8 @@ impl MachineLink {
         Self {
             state,
             client,
+            events,
+            store,
             shutdown,
             task: Some(task),
             running,
@@ -162,6 +177,21 @@ impl MachineLink {
     /// A receiver that wakes on every state change, for the UI.
     pub fn subscribe(&self) -> watch::Receiver<LinkState> {
         self.state.clone()
+    }
+
+    /// Follows the events the machine pushes, across reconnects. The link
+    /// sends [`LinkEvent::Resync`] each time it connects, so a follower
+    /// subscribes first and reads the lists after, and reads them again on
+    /// every `Resync`.
+    pub fn events(&self) -> broadcast::Receiver<LinkEvent> {
+        self.events.subscribe()
+    }
+
+    /// What the machine last reported about its encrypted store: kept up to
+    /// date from the events it pushes, and `None` while the link is not
+    /// connected or the machine does not report it.
+    pub fn store(&self) -> watch::Receiver<Option<StoreView>> {
+        self.store.clone()
     }
 
     /// Sends one request on the current connection.

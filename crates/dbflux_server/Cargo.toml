@@ -32,6 +32,10 @@ serde.workspace = true
 # service the daemon's state already owns; `dbflux_audit` is already in the
 # tree through `dbflux_mcp_server`.
 dbflux_audit.workspace = true
+# The operator channel reads pending executions (their summaries, and the ones
+# an event announces) from the approval store; already in the tree through
+# `dbflux_mcp`.
+dbflux_approval.workspace = true
 # `trust-client` writes the trusted-client rows through the governance settings
 # repository, the same one the desktop's MCP settings use, and finds the
 # daemon's database with the same path function. Already in the tree through
@@ -89,6 +93,8 @@ dbflux_cli.workspace = true
 # `parse_host_key_pin` validates the bastion pin a copied profile carries, with
 # the same parser the drivers apply when they connect (C1).
 dbflux_ssh.workspace = true
+# The proxy hop the daemon dials without a local listener (C6).
+dbflux_proxy.workspace = true
 # rustls 0.23 refuses to auto-select a crypto provider when more than one
 # backend is linked. The workspace links several (the AWS SDK pulls `ring`,
 # reqwest and the TLS drivers pull `aws-lc-rs`), so this binary installs a
@@ -101,10 +107,6 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 dbflux_audit.workspace = true
 dbflux_core.workspace = true
 dbflux_storage = { workspace = true, features = ["test-support"] }
-# The operator acceptance tests seed pending executions into the daemon's own
-# `dbflux.db` through the public pending store, whose plans are
-# `dbflux_approval` values.
-dbflux_approval.workspace = true
 # `libc` sends SIGTERM to the daemon the shutdown tests start: an operator stops
 # a unit with a signal, and the test must do the same.
 libc = "0.2"

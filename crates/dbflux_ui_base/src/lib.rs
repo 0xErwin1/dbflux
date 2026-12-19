@@ -21,6 +21,7 @@ pub mod interface_size;
 #[cfg(any(test, feature = "test-support"))]
 pub mod keyboard_coverage;
 pub mod keymap;
+pub mod machine_approvals;
 pub mod modals;
 pub mod notifications;
 pub mod object_tree;

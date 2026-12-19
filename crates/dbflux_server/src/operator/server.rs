@@ -17,6 +17,7 @@ use tokio::net::UnixStream;
 
 use super::audit::RefusalAudit;
 use super::confirmation::DEFAULT_CONFIRMATION_TTL;
+use super::events::EventHub;
 use super::limits::UidRates;
 use super::paging::{DEFAULT_CURSOR_TTL, RETAINED_BYTES_BUDGET, RetainedBudget};
 use super::sessions::OperatorSession;
@@ -59,6 +60,10 @@ pub struct OperatorServer {
     pub(super) retained_budget: Arc<RetainedBudget>,
     /// How long a confirmation challenge stays good after it is issued.
     pub(super) confirmation_ttl: Duration,
+    /// When the daemon started, in milliseconds since the Unix epoch.
+    pub(super) started_at_epoch_ms: i64,
+    /// The connections that want push events and the task that reads them.
+    pub(super) events: Arc<EventHub>,
 }
 
 impl OperatorServer {
@@ -80,7 +85,17 @@ impl OperatorServer {
             cursor_ttl: DEFAULT_CURSOR_TTL,
             retained_budget: RetainedBudget::new(RETAINED_BYTES_BUDGET, max_connections),
             confirmation_ttl: DEFAULT_CONFIRMATION_TTL,
+            started_at_epoch_ms: now_epoch_ms(),
+            events: Arc::new(EventHub::new()),
         }
+    }
+
+    /// The same server with another event poll interval, so the tests that
+    /// wait for an event do not wait a second for it.
+    #[cfg(test)]
+    pub(super) fn with_event_poll_interval(mut self, interval: Duration) -> Self {
+        self.events = Arc::new(EventHub::new().with_poll_interval(interval));
+        self
     }
 
     /// The same server with another total for retained results, for the tests
@@ -123,6 +138,8 @@ impl OperatorServer {
             cursor_ttl: self.cursor_ttl,
             retained_budget: Arc::clone(&self.retained_budget),
             confirmation_ttl: self.confirmation_ttl,
+            started_at_epoch_ms: self.started_at_epoch_ms,
+            events: Arc::clone(&self.events),
         }
     }
 
@@ -249,6 +266,7 @@ impl OperatorServer {
     /// blocking driver call — then the tasks end and its sessions close with
     /// them.
     async fn end_connection(&self, statements: &StatementTasks, connection_id: u64) {
+        self.events.unsubscribe(connection_id);
         let stuck = self.cancel_in_flight_statements(Some(connection_id)).await;
         for report in stuck {
             log::warn!("connection {connection_id}: {report}");
@@ -256,4 +274,14 @@ impl OperatorServer {
         statements.stop_all().await;
         self.close_owned_sessions(connection_id).await;
     }
+}
+
+/// The wall clock as milliseconds since the Unix epoch; zero for a clock set
+/// before it.
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }

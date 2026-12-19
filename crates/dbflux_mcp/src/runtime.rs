@@ -138,6 +138,52 @@ impl McpRuntime {
         &mut self.approval_service
     }
 
+    /// The name a trusted client was registered under, for showing next to its
+    /// id. `None` for a client that is not registered.
+    pub fn trusted_client_label(&self, client_id: &str) -> Option<String> {
+        self.trusted_clients
+            .get(client_id)
+            .map(|client| client.name.clone())
+    }
+
+    /// The policies that sent `plan` to the approval queue: those assigned to
+    /// the plan's actor on its connection, directly or through a role, that
+    /// list its tool and answer **ask** for its classification. Empty when
+    /// none does any more (the policy was changed or removed since the call
+    /// was queued, or the approval came from another rule, such as the
+    /// connection's environment). Sorted, so the same plan always lists the
+    /// same policies.
+    pub fn policies_requiring_approval(&self, plan: &ExecutionPlan) -> Vec<String> {
+        let roles = self.roles_for_engine();
+        let policies = self.policies_for_engine();
+        let mut policy_ids: Vec<String> = Vec::new();
+        for assignment in self
+            .policy_assignments_for_engine()
+            .iter()
+            .filter(|assignment| assignment.applies_to(&plan.actor_id, &plan.connection_id))
+        {
+            policy_ids.extend(assignment.policy_ids.iter().cloned());
+            for role in roles
+                .iter()
+                .filter(|role| assignment.role_ids.contains(&role.id))
+            {
+                policy_ids.extend(role.policy_ids.iter().cloned());
+            }
+        }
+        let mut asking: Vec<String> = policies
+            .iter()
+            .filter(|policy| policy_ids.contains(&policy.id))
+            .filter(|policy| policy.allowed_tools.contains(&plan.tool_id))
+            .filter(|policy| {
+                policy.class_decision(plan.classification) == dbflux_policy::ClassDecision::Ask
+            })
+            .map(|policy| policy.id.clone())
+            .collect();
+        asking.sort();
+        asking.dedup();
+        asking
+    }
+
     pub fn roles_for_engine(&self) -> Vec<PolicyRole> {
         self.roles
             .values()
@@ -652,6 +698,131 @@ mod tests {
             .expect("audit service should initialize for runtime tests");
 
         McpRuntime::new(audit, Arc::new(InMemoryPendingExecutionStore::default()))
+    }
+
+    fn approval_plan(actor: &str, connection: &str, tool: &str) -> dbflux_approval::ExecutionPlan {
+        dbflux_approval::ExecutionPlan {
+            connection_id: connection.to_string(),
+            actor_id: actor.to_string(),
+            tool_id: tool.to_string(),
+            classification: dbflux_policy::ExecutionClassification::Destructive,
+            payload: serde_json::json!({}),
+        }
+    }
+
+    fn policy(id: &str, tool: &str, ask: bool) -> crate::ToolPolicyDto {
+        crate::ToolPolicyDto {
+            id: id.to_string(),
+            allowed_tools: vec![tool.to_string()],
+            allowed_classes: if ask {
+                Vec::new()
+            } else {
+                vec!["destructive".to_string()]
+            },
+            approval_classes: if ask {
+                vec!["destructive".to_string()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn the_policies_that_sent_a_plan_to_approval_are_named_directly_and_through_roles() {
+        let mut runtime = runtime_for_tests("dbflux-mcp-runtime-approval-rule.sqlite");
+        for dto in [
+            policy("ask-delete", "delete_records", true),
+            policy("ask-delete-too", "delete_records", true),
+            policy("allow-delete", "delete_records", false),
+            policy("ask-drop", "drop_table", true),
+        ] {
+            runtime.upsert_policy_mut(dto).expect("policy");
+        }
+        runtime
+            .upsert_role_mut(crate::PolicyRoleDto {
+                id: "operators".to_string(),
+                policy_ids: vec!["ask-delete-too".to_string(), "ask-drop".to_string()],
+            })
+            .expect("role");
+        runtime
+            .save_connection_policy_assignment_mut(ConnectionPolicyAssignmentDto {
+                connection_id: "conn-a".to_string(),
+                assignments: vec![ConnectionPolicyAssignment {
+                    actor_id: "agent-a".to_string(),
+                    scope: dbflux_policy::PolicyBindingScope {
+                        connection_id: "conn-a".to_string(),
+                    },
+                    role_ids: vec!["operators".to_string()],
+                    policy_ids: vec!["ask-delete".to_string(), "allow-delete".to_string()],
+                }],
+            })
+            .expect("assignment");
+
+        let named = runtime.policies_requiring_approval(&approval_plan(
+            "agent-a",
+            "conn-a",
+            "delete_records",
+        ));
+        assert_eq!(
+            named,
+            ["ask-delete", "ask-delete-too"],
+            "only the policies that ask, for this tool"
+        );
+
+        let other_tool =
+            runtime.policies_requiring_approval(&approval_plan("agent-a", "conn-a", "drop_table"));
+        assert_eq!(other_tool, ["ask-drop"]);
+    }
+
+    #[test]
+    fn a_plan_nothing_assigned_asks_about_names_no_policy() {
+        let mut runtime = runtime_for_tests("dbflux-mcp-runtime-approval-rule-none.sqlite");
+        runtime
+            .upsert_policy_mut(policy("ask-delete", "delete_records", true))
+            .expect("policy");
+        runtime
+            .save_connection_policy_assignment_mut(ConnectionPolicyAssignmentDto {
+                connection_id: "conn-a".to_string(),
+                assignments: vec![ConnectionPolicyAssignment {
+                    actor_id: "agent-a".to_string(),
+                    scope: dbflux_policy::PolicyBindingScope {
+                        connection_id: "conn-a".to_string(),
+                    },
+                    role_ids: Vec::new(),
+                    policy_ids: vec!["ask-delete".to_string()],
+                }],
+            })
+            .expect("assignment");
+
+        assert!(
+            runtime
+                .policies_requiring_approval(&approval_plan("agent-b", "conn-a", "delete_records"))
+                .is_empty()
+        );
+        assert!(
+            runtime
+                .policies_requiring_approval(&approval_plan("agent-a", "conn-z", "delete_records"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_trusted_clients_label_is_its_registered_name() {
+        let mut runtime = runtime_for_tests("dbflux-mcp-runtime-client-label.sqlite");
+        runtime
+            .upsert_trusted_client_mut(TrustedClientDto {
+                id: "agent-a".to_string(),
+                name: "Claude on the build box".to_string(),
+                issuer: None,
+                active: true,
+            })
+            .expect("client");
+
+        assert_eq!(
+            runtime.trusted_client_label("agent-a").as_deref(),
+            Some("Claude on the build box")
+        );
+        assert_eq!(runtime.trusted_client_label("nobody"), None);
     }
 
     #[test]

@@ -21,6 +21,8 @@ use dbflux_tunnel_core::{
 };
 use native_tls::{TlsConnector, TlsStream};
 
+pub mod dial;
+
 /// Proxy protocol to use for tunneling.
 #[derive(Debug, Clone)]
 pub enum ProxyProtocol {

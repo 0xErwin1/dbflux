@@ -285,7 +285,13 @@ impl StatusBar {
         StatusChip::new(id).clickable(clickable).build(cx)
     }
 
+    /// Calls waiting for a person: this computer's MCP ones and those the
+    /// linked machines hold.
     fn pending_approvals_count(&self, cx: &App) -> usize {
+        self.local_pending_approvals_count(cx) + self.app_state.read(cx).machine_approvals.count()
+    }
+
+    fn local_pending_approvals_count(&self, cx: &App) -> usize {
         #[cfg(feature = "mcp")]
         {
             match self.app_state.read(cx).cached_mcp_pending_executions() {
@@ -825,6 +831,18 @@ mod tests {
     fn status_bar_window(
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::Entity<AppStateEntity>, &mut gpui::VisualTestContext) {
+        let (app_state, _, window) = status_bar_with_view(cx);
+
+        (app_state, window)
+    }
+
+    fn status_bar_with_view(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<AppStateEntity>,
+        gpui::Entity<StatusBar>,
+        &mut gpui::VisualTestContext,
+    ) {
         use gpui::AppContext as _;
 
         cx.update(dbflux_components::theme::init);
@@ -837,7 +855,7 @@ mod tests {
                 .expect("test app state")
             })
         });
-        let (_, window) = cx.add_window_view({
+        let (status_bar, window) = cx.add_window_view({
             let app_state = app_state.clone();
             move |window, cx| {
                 let tab_manager = cx.new(|_| TabManager::new());
@@ -845,7 +863,81 @@ mod tests {
             }
         });
 
-        (app_state, window)
+        (app_state, status_bar, window)
+    }
+
+    fn publish_machine_calls(
+        app_state: &gpui::Entity<AppStateEntity>,
+        window: &mut gpui::VisualTestContext,
+        machine_id: &str,
+        ids: &[&str],
+    ) {
+        let approvals = ids
+            .iter()
+            .map(|id| dbflux_ui_base::machine_approvals::MachineApproval {
+                machine_id: machine_id.to_string(),
+                machine_name: "vps-agents".to_string(),
+                pending_id: (*id).to_string(),
+                tool_id: "delete_records".to_string(),
+                actor_id: "claude".to_string(),
+                connection: "shop-eu".to_string(),
+                classification: "Destructive".to_string(),
+                created_at_epoch_ms: 1_700_000_000_000,
+                stale: false,
+            })
+            .collect();
+        app_state.update(window, |state, cx| {
+            state.publish_machine_approvals(machine_id, "vps-agents", false, approvals, cx)
+        });
+        window.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_approvals_chip_counts_the_calls_of_the_machines(cx: &mut gpui::TestAppContext) {
+        let (app_state, status_bar, window) = status_bar_with_view(cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("status-bar-approvals").is_none());
+
+        publish_machine_calls(&app_state, window, "m1", &["a", "b"]);
+
+        assert!(window.debug_bounds("status-bar-approvals").is_some());
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 2);
+
+        publish_machine_calls(&app_state, window, "m1", &["b"]);
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 1, "a decided call leaves the count");
+
+        publish_machine_calls(&app_state, window, "m1", &[]);
+        assert!(window.debug_bounds("status-bar-approvals").is_none());
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn the_approvals_chip_adds_local_and_machine_calls(cx: &mut gpui::TestAppContext) {
+        let (app_state, status_bar, window) = status_bar_with_view(cx);
+
+        app_state.update(window, |state, cx| {
+            state
+                .request_mcp_execution(
+                    "agent-a".to_string(),
+                    "conn-a".to_string(),
+                    "update".to_string(),
+                    serde_json::from_value(serde_json::json!("write")).expect("write"),
+                    serde_json::json!({ "table": "items" }),
+                )
+                .expect("queue a pending execution");
+            cx.emit(AppStateChanged);
+        });
+        window.run_until_parked();
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 1);
+
+        publish_machine_calls(&app_state, window, "m1", &["a", "b"]);
+
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 3);
+        assert!(window.debug_bounds("status-bar-approvals").is_some());
     }
 
     fn connect_fake(

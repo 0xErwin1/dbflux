@@ -173,8 +173,8 @@ loopback exception below.
   a way around verification for a driver that has the gate.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
-- **Loopback exception.** A profile of another driver is served only when all of
-  these hold: it reaches its database through an SSH tunnel; it sets
+- **Loopback exception.** A profile of another driver is admitted by this TLS rule only
+  when all of these hold: it reaches its database through an SSH tunnel; it sets
   `egress_tunnel_loopback = "true"` in its connection settings; and the one
   `host:port` the driver dials is the bastion's own loopback (`127.0.0.1`, `::1`
   or `localhost`), with no value ref on `host` that could replace it before the
@@ -185,8 +185,66 @@ loopback exception below.
   addresses the server advertises, outside the tunnel, and the profile cannot prove
   what the server will advertise. The exception does not verify TLS: the SSH
   tunnel protects the hop to the bastion's loopback, but the database connection
-  itself uses whatever the profile asks for. A Redshift profile with
-  `ssl_mode=disable` is served and connects without TLS.
+  itself uses whatever the profile asks for. The exception relaxes TLS only. It
+  never lets a driver open a listener: a profile that goes through an SSH tunnel is
+  also subject to the next section, and only a driver that can take a provided
+  stream is served through one. Those are PostgreSQL, MySQL and MariaDB, and they
+  have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  the waiver never applies to them and they connect only over verified TLS. No driver
+  takes the exception through a tunnel today.
+
+### Proxies and SSH tunnels without a local listener
+
+The daemon opens no TCP listener for an SSH tunnel or a proxy (the C6 row of the
+threat model, now enforced for SSH as well as for proxies). On a shared host a
+port on `127.0.0.1` is a door any local uid, an agent's included, could use to
+reach the database past the read-only flag, the environment rules, typed
+confirmation, approvals and audit. Instead the daemon hands the driver a
+connected stream to the database and the driver runs its whole protocol over it,
+TLS included, with the certificate verified against the real database host name:
+the hop only relays bytes.
+
+- **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
+  a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
+  PostgreSQL, MySQL and MariaDB. Every other driver is refused with
+  `egress_unverifiable` naming the driver and the drivers that are served, instead of
+  opening a listener. A profile that names both a proxy and a tunnel is refused as
+  ambiguous: which hop applies first and which one verifies the other is not
+  something the daemon guesses.
+- **Proxies.** HTTP CONNECT and SOCKS5, with no authentication or Basic /
+  username-and-password authentication. The proxy row is read from the daemon's own
+  database and its password from the encrypted store (`proxy_secret`); a locked
+  store refuses with `secrets_locked` before the proxy is dialled. The whole
+  handshake is bounded (15 s), header lines and counts are capped, SOCKS5 sends host
+  names for the proxy to resolve, and the answer is trusted for nothing but "the
+  tunnel is open": a non-2xx answer, a redirect, bad credentials (without echoing
+  them) and an NTLM or Negotiate challenge are refused with their reason. `no_proxy`
+  is honoured: a target it matches connects directly, with the proxy taken out of
+  the profile. A disabled proxy is refused, never connected around. **HTTPS proxies
+  are refused**: the stream a driver gets is a connected socket, and TLS to the proxy
+  itself cannot be part of one.
+- **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
+  host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is
+  never trusted on first use. The channel is bridged onto one end of a socket pair
+  inside the daemon, so there is no port and no forwarding thread bound to one. A
+  password or key passphrase comes from the store (`ssh_secret`).
+- **Cancel.** A cancel request (PostgreSQL's cancel packet, MySQL's `KILL QUERY`)
+  opens its own stream through the same hop and is verified the same way.
+- **Audit.** Every hop writes a `connection` row, `egress_hop`, naming who asked (the
+  operator's uid or the agent's client id), the profile, the target and the hop's
+  address. It never carries a proxy login, a password or a key. The row gates the
+  connection: when it cannot be written within its deadline, the connect is refused
+  and the hop is closed, so no connection is made that the audit trail does not know.
+- **No listener, checked.** `dbflux_core::own_listening_tcp_sockets` lists the
+  listening sockets a process holds from the kernel's table; the daemon's tests
+  compare it before and after a connect through a proxy, a tunnel and a cancel.
+- **The desktop is unchanged.** Its connections keep opening the loopback tunnel
+  and proxy listener they always did; this applies to the daemon only.
+
+PostgreSQL and MySQL/MariaDB run over a provided stream through patched copies of
+the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and 130
+added lines; see each `VENDOR.md`), because the published crates only dial their
+own socket. The patches are meant to be replaced by an upstream entry point.
 
 ### Copying a profile with an SSH tunnel
 
@@ -213,6 +271,215 @@ The daemon never trusts a host key on first use. A tunnel with a pin connects
 only to a bastion presenting that key. A tunnel copied without a pin is accepted,
 but its connections are refused for an unknown host, so it connects only when the
 daemon's own known-hosts file already holds the bastion's key.
+
+### Copying a profile that uses a saved tunnel or proxy
+
+On the desktop a connection can reference a saved SSH tunnel profile or a saved
+proxy profile. The daemon has no such objects to reference, so a client that
+declared `copy_inline_access` sends them with the copy, and the daemon keeps them
+with the profile it stores. `copy_profile` takes two more optional fields:
+
+```json
+{"op": "copy_profile", "profile": {…}, "secrets": [{"field": "ssh_secret", "value": "…"}],
+ "bastion_host_key": "SHA256:…",
+ "ssh_tunnel_profile": {"id": "…", "name": "…", "config": {…}, "save_secret": true},
+ "proxy_profile": {"id": "…", "name": "…", "kind": "Socks5", "host": "…", "port": 1080,
+                   "auth": {"Basic": {"username": "…"}}, "no_proxy": null, "enabled": true}}
+```
+
+Each must be the profile the copied connection references (by its access kind, its
+config or its proxy id); a carried profile nothing references, or one with another
+id, is refused, and so is a reference to a saved profile that was not carried
+(`forbidden_reference`, naming the id and the field to send it in). Everything else
+a profile can reference stays refused with its own reason: an auth profile, managed
+access, and every environment, dotenv, file, secret-provider and parameter ref,
+each naming its field.
+
+- **SSH tunnel.** It becomes the copy's own inline tunnel, so it meets every rule
+  an inline tunnel meets: an alias into the desktop's SSH config is refused, a
+  password tunnel needs its password as the `ssh_secret` entry (kept in the
+  encrypted store, never a value ref), `bastion_host_key` is checked by the SSH
+  layer's parser, and the copy goes through strict egress like any other. A driver
+  with no tunnel slot refuses it.
+- **Proxy.** It is validated (a usable host, a port, enabled — a proxy that is
+  disabled on the desktop means "connect directly", so it is refused — and a
+  well-formed user name and no-proxy list) and stored in the daemon's own proxy
+  profiles under a fresh id that the copy references. A proxy that authenticates
+  needs its password as the `proxy_secret` entry, kept in the store. The copy
+  completes. The daemon dials through it without a local listener (see
+  [Proxies and SSH tunnels without a local listener](#proxies-and-ssh-tunnels-without-a-local-listener)),
+  on a driver that can take a provided stream; a profile of another driver
+  answers `egress_unverifiable` on its first statement, and the agent socket
+  refuses it the same way, instead of connecting directly and skipping the hop.
+
+A client that did not declare the capability and sends either field gets
+`not_supported`; its copy of a profile that references a saved profile gets the
+refusal it always got. The copy is audited, undone when its audit row cannot be
+written (the proxy row included), and its values are zeroized like any other.
+
+### The store's status
+
+`store_status`, advertised as `store_status`, tells the desktop what an unlock
+prompt and its notices need without sending a passphrase:
+
+```json
+{"op": "store_status"}
+{"id": 7, "type": "store_status", "state": "locked",
+ "started_at_epoch_ms": 1765843200000, "unavailable_profiles": 3, "agent_calls_refused": 12}
+```
+
+- `state` is `locked`, `unlocked` or `not_initialized` (no store file: `dbflux-server
+  store init` has not run).
+- `started_at_epoch_ms` is when the daemon started; the desktop shows "restarted N ago"
+  from it, which is how an operator learns the daemon restarted and the store is locked
+  again.
+- `unavailable_profiles` counts the profiles that need the store to connect (a value
+  that resolves through it, an inline tunnel that authenticates with a password, or a
+  proxy, whose password is kept in the store) while it is not unlocked; it is `0` once it
+  is. A locked store cannot say whether a proxy has a password, so every profile that
+  names a proxy is counted.
+- `agent_calls_refused` counts, since the daemon started, the resolutions the agent
+  socket asked of the store and was refused because it was locked or missing. It is a
+  count and names no agent and no call. A call that needs several entries counts each
+  one the store refused.
+
+A refused unlock tells a client that declared `store_status` how it stands. Instead
+of an `error`, the daemon answers `unlock_refused`:
+
+```json
+{"id": 9, "type": "unlock_refused", "code": "wrong_passphrase", "message": "…",
+ "attempts_left": 2, "retry_after_ms": 0}
+```
+
+`code` is `wrong_passphrase` or `unlock_throttled`. `attempts_left` is how many wrong
+passphrases remain before the uid has to wait (the first three are free; `0` once the
+wait has started), and `retry_after_ms` is how long until an attempt is checked again
+(`0` while attempts are free). Both are the daemon's own throttle, so the desktop shows
+them and never counts for itself. A client that did not declare the capability gets the
+`error` reply it always got, and `store_status` itself is refused with `not_supported`
+on its connection.
+
+### Push events
+
+A connection that declares `push_events` in its `hello` is sent unsolicited `event`
+frames, so the desktop learns that an approval arrived or was decided, and that the
+store was unlocked or locked again, without polling. An event has `"type": "event"` and
+**no `id`**, so it can never be taken for the reply to a request; a client reads every
+frame, answers the ones with an `id` by id, and hands the rest to its event stream:
+
+```json
+{"type":"event","sequence":3,"lost":0,"event":"approval_pending",
+ "approval":{"pending_id":"…","actor_id":"…","connection_id":"…","tool_id":"update_records",
+             "classification":"Write","status":"pending","created_at_epoch_ms":1765843200000}}
+```
+
+| `event` | When | Payload |
+|---|---|---|
+| `approval_pending` | An agent's call was queued for approval. | `approval`: the summary `list_pending_approvals` reports. |
+| `approval_decided` | A pending execution was approved or rejected, by this operator, another connection or another process. | `approval`, with `status` `approved` or `rejected`. |
+| `approval_expired` | A pending execution reached its deadline undecided. | `approval`. |
+| `store_status_changed` | The store's state or a counter of `store_status` changed. | `state`, `unavailable_profiles`, `agent_calls_refused`. |
+
+- **No secret.** An event carries only a summary that a request can read: ids, the tool,
+  its classification and its status. It never carries a statement, a plan, a value, a
+  rejection reason or an agent's arguments. `get_pending_approval` is the call that
+  returns the redacted plan.
+- **Order.** `sequence` counts the events queued for this connection from 1, and the
+  events arrive in that order. The hello reply is always the first frame. Approvals
+  that were already pending at the hello are not announced: subscribe first (declare
+  the capability), then call `list_pending_approvals` and `store_status`, and treat an
+  event for something the list already shows as a repeat.
+- **A slow client.** Each connection has its own queue of 64 events. When it is full
+  the **oldest** event is dropped and counted; the connection is never closed for being
+  slow. `lost` on every frame is the total dropped for that connection, and a gap in
+  `sequence` marks where. A client that sees `lost` grow, or a gap, reads the approvals
+  and the store's status again. The desktop client delivers events on a bounded stream
+  of its own and reports how many a lagging consumer missed.
+- **Timing.** The daemon reads the approval store and the store's status about once a
+  second while any connection wants events (it stops when none does), and at once after
+  a decision or an unlock the operator channel made itself. An approval queued and
+  expired between two reads is never announced, since a list never shows it either.
+  `store_status_changed` is sent when the state or a counter differs from the last one
+  sent, so a burst of refused agent calls is one event per read, not one per call.
+- **Who gets them.** Only connections that declared `push_events`; every other client
+  is sent exactly the frames it was before. A frame that does not fit the 16 MiB cap
+  closes the connection (an event is a summary, so this is a bug, not a case).
+
+### The detail of a pending approval
+
+`list_pending_approvals` gives a summary. `get_pending_approval`, advertised as
+`approval_detail`, gives what an operator needs to decide one:
+
+```json
+{"op": "get_pending_approval", "pending_id": "…"}
+{"id": 11, "type": "pending_approval_detail", "detail": {
+  "approval": {…the summary…}, "expires_at_epoch_ms": null,
+  "client": {"id": "agent-a", "label": "Claude on the build box"},
+  "connection": {"id": "…", "profile_name": "shop-prod", "driver": "postgres", "environment": "production"},
+  "rule": {"kind": "policy", "policy_ids": ["ask-before-delete"], "summary": "…"},
+  "runs_as": "app", "transaction_mode": "single_statement",
+  "plan": {"language": "sql", "text": "DELETE FROM \"orders\" WHERE …",
+           "arguments": {…redacted…}, "redactions": 1},
+  "estimate": {"status": "available", "rows": 214, "exact": true, "method": "count"},
+  "sample": {"status": "available", "columns": ["id", "status"], "rows": [[…]],
+             "truncated": true, "redacted_columns": []}}}
+```
+
+- **`rule`** says why the call was queued: `policy` names the policies assigned to the
+  client that ask for approval of this tool and class, `environment` says the profile's
+  environment rule requires it, `unknown` says neither does any more (the rules changed
+  after the call was queued). `client.label` is the name the client is registered under.
+- **`connection.environment`** is the profile's built-in environment by its id:
+  `development`, `staging` or `production`, and `null` when the profile has none.
+- **`plan.language`** names the grammar of `plan.text` by the editor mode of the
+  driver's query language: `sql`, `javascript`, `plaintext`, `cypher`, `lua`,
+  `python` or `bash`. A plan with text always carries it (a `truncate_table` plan is
+  in the connection's own language); a plan without text has no language and shows
+  its `arguments`.
+- **`runs_as`** is the database user the profile connects as, by the driver's own account
+  of its configuration, and `null` when the profile names none. `transaction_mode` is
+  `single_statement` for the tools that run one statement in the database's own implicit
+  transaction (inserts, updates, upserts, deletes, truncate, drops and the DDL tools) and
+  `unknown` for any other.
+- **`plan.arguments`** are the tool's arguments with every sensitive value replaced by
+  `[REDACTED]`, and `redactions` counts them. One rule decides, the audit log's
+  (`dbflux_audit::redaction`): a key is sensitive when its name contains `password`,
+  `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key`, `credential`,
+  `authorization` and the like, whatever its case or separators (`db_password`, `apiToken`,
+  `X-Api-Key`), at any depth, in a `set`, a `where` or anywhere else. In text (a raw SQL
+  `query`, a command line, a connection string) the quoted literal after `PASSWORD`,
+  `IDENTIFIED BY`, `SECRET` or `TOKEN`, a `key = 'value'` or `key=value` with such a name,
+  a `--password value` flag, URL credentials, and long hex and base64 strings are replaced
+  too, strings inside arrays included. **`plan.text`** is the statement the tool would run,
+  planned by the connection's driver from those redacted arguments and redacted again by the
+  same rule (those replacements count in `redactions` too); it is `null` when the daemon
+  cannot plan it for this tool or driver.
+- **A decided execution** (approved, rejected or consumed) has nothing left to decide: it
+  answers `pending_not_found` and no read reaches a database.
+- **`estimate` and `sample`** are computed on the daemon, read-only: a `count` of the rows
+  the call's predicate selects, and up to 5 of those rows (at most 24 columns, text cells
+  cut at 200 characters and redacted as text, bytes shown by size; columns whose names are
+  sensitive by the same rule read `[REDACTED]` and are listed in `redacted_columns`). Both are reads under
+  `ReadOnlyEnforcement::Required`, so the database itself refuses a write while they run, and
+  a driver that cannot enforce that is never asked. **The pending statement itself is never
+  executed**: only planning and these two reads reach the connection. They are bounded to
+  20 seconds in all.
+- **What it covers.** `delete_records`, `update_records` and `truncate_table` on a
+  relational connection. For every other tool, and whenever the daemon cannot do a part
+  read-only, that part is `{"status": "unavailable", "reason": "…"}` and says why: the tool
+  has no preview here, the connection is not a profile of this daemon, the driver cannot
+  enforce read-only, the store is locked (`secrets_locked`), the profile goes through a
+  proxy or tunnel it cannot give a stream (`egress_unverifiable`), the connection failed, the
+  driver is not relational. The
+  daemon never fills a part in with a guess.
+
+The call is rate limited like any other operation, and **audited before it returns**: an
+`operator_approval_detail_read` row names the pending execution, the tool, the connection,
+who asked, whether the estimate and the sample were available and how many rows the sample
+holds, and never a value; a row that cannot be written within its bound answers
+`audit_unavailable` and returns no detail, so the operator never sees rows the audit
+trail does not know about. An unknown or malformed id answers `pending_not_found`; a
+client that did not declare the capability is refused with `not_supported`.
 
 ### Operator statements
 
@@ -315,6 +582,10 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
 | `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
 | `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
+| `store_status` | `store_status`, and `unlock_refused` replies with the attempts left and the wait. |
+| `approval_detail` | `get_pending_approval`: the redacted plan of a pending execution, its rule, what it runs as, and a read-only estimate and sample of the rows it touches. |
+| `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
+| `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 
 ### The driver tunnel
 
@@ -513,6 +784,7 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
 | `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
+| `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, an HTTPS proxy, or not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 
@@ -943,7 +1215,7 @@ same request again with the machine's token, and declining sends nothing. The ma
 checks everything again; a wrong or expired confirmation runs nothing and a refused
 one asks again. A request the machine refuses outright, such as one on a read-only
 profile, or one that needs an approval, shows the machine's own message; approvals
-from the desktop are not available yet.
+are decided in the approvals document (§ Approvals from a machine).
 
 **Results.** They arrive a page at a time. The desktop fetches the pages it needs
 (`fetch_page`) up to the row limit the editor asks for, and scrolling to the end of a
@@ -958,6 +1230,70 @@ are available — vps-agents could not keep more pages (memory budget)…"). The
 has no ping, so the latency shown beside a connection is a database listing. A server
 older than the `driver_tunnel`, `result_paging` and `typed_confirmation` capabilities
 has to be updated first.
+
+### Copying a connection to a machine
+
+**Copy to machine…** in a local connection's menu (shown once a machine is linked)
+opens a dialog with the machines as destinations, each in the state its link
+reports (connected with its version, connecting, unreachable with the retry
+countdown, host key changed, keyring locked, not enrolled, disconnected) and the
+action that fixes it (**Unlock…**, **Check again**, **Enroll…**, **Connect**). A
+machine can be picked when it is connected and takes copies; one whose store is
+locked can be picked too, but the dialog then says the copy is refused until the
+store is unlocked and offers **Unlock**. A server that does not advertise
+`copy_profile`, or has no store, cannot be picked.
+
+The preview is computed on this computer from the connection and what it references.
+**What travels** lists the connection, its TLS mode (a mode that does not verify the
+server warns, because the machine refuses it when it connects), the password, a saved
+SSH tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords
+as the `ssh_secret` and `proxy_secret` entries of the store) and the bastion's host
+key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
+never carries them. A connection that reads an environment variable, a dotenv file,
+a file, a secret or parameter provider, an auth profile, managed access or an SSH
+config alias, or whose host is this computer's loopback without a tunnel, is blocked,
+and each refusal names the field and where it reads from; **Open connection settings**
+fixes it. The name on the machine can differ from the local one; the local connection
+is never renamed or moved.
+
+What only the machine can know comes back as its answer: `secrets_locked` (the dialog
+offers **Unlock**), `driver_unavailable` (the machine's own message says which drivers
+it serves), `audit_unavailable` (the machine undid the copy; nothing was copied) and a
+`warning` on a copy whose store directory could not be synced (shown as a warning
+toast). A copy that succeeds reloads the machine's profiles.
+
+### Unlocking a machine's store
+
+A machine starts with its store locked after every restart. Its row shows **locked**
+with how long ago it restarted and how many connections wait; **Unlock** in its
+block, or **Unlock secrets…** in its menu, opens the passphrase prompt. Every number
+on the prompt comes from the machine: a wrong passphrase reports the `attempts_left`
+of the `unlock_refused` reply, a throttle counts the button down from
+`retry_after_ms`, and the desktop counts nothing itself. A right passphrase the
+machine could not audit is refused with `audit_unavailable` and nothing is applied.
+The prompt follows the store's pushed status: a store unlocked elsewhere closes it,
+and a machine with no store says how to create one (`dbflux-server store init`) and
+turns into the unlock prompt when the store appears. The passphrase field is a secret
+input, hidden from UI automation.
+
+### Approvals from a machine
+
+The MCP approvals document merges this computer's pending calls with those of every
+linked machine, oldest first, each row tagged with where it waits. A machine reports
+its list when its link connects and pushes each approval and each decision after that
+(`push_events`), so the list is live and a follower that fell behind reads it again.
+Chips under the count narrow it to one source (also in the pane actions menu); a
+machine out of reach says so on its chip and keeps its last known rows, with
+**Approve** and **Reject** off until the link is back. Selecting a machine's call
+reads `get_pending_approval`: the client, the machine and its link, the connection
+and environment, the rule that queued the call, the rows it would touch as the machine
+estimated them read-only, the database user it runs as, the transaction, the plan with
+secrets redacted by the machine, and a sample of the affected rows. **Approve** sends
+`approve_execution` and **Reject** sends `reject_execution` with the typed reason; the
+agent's call runs once when it retries. A decision the machine could not audit stays on
+screen with the explanation and is not sent twice; a call someone else decided first
+(`pending_not_found`) says so and leaves the list. Once a machine is linked the view
+has no refresh button: nothing polls.
 
 ### Machine records
 

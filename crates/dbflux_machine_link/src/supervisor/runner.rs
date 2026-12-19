@@ -3,15 +3,17 @@
 use std::sync::{Arc, PoisonError};
 
 use dbflux_ipc::daemon_socket::OperatorOp;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 use super::{ClientSlot, LinkConfig, LinkDeps};
 use crate::backoff::Backoff;
 use crate::client::{ClientError, OperatorClient};
 use crate::connector::{ExitReport, Failure, Transport, TransportProcess, classify_exit};
+use crate::events::LinkEvent;
 use crate::pin::{PinProblem, VerifiedPin};
 use crate::record::MachineRecord;
 use crate::state::{LinkState, UnreachableReason};
+use crate::unlock::StoreView;
 
 pub(super) struct Runner {
     pub(super) machine: MachineRecord,
@@ -19,6 +21,8 @@ pub(super) struct Runner {
     pub(super) config: LinkConfig,
     pub(super) state: watch::Sender<LinkState>,
     pub(super) client: ClientSlot,
+    pub(super) events: broadcast::Sender<LinkEvent>,
+    pub(super) store: Arc<watch::Sender<Option<StoreView>>>,
     pub(super) shutdown: watch::Receiver<bool>,
 }
 
@@ -133,7 +137,10 @@ impl Runner {
         });
 
         let since = self.deps.clock.now();
+        let pump = super::pump::spawn(client.clone(), self.events.clone(), self.store.clone());
         let end = self.serve(&client).await;
+        pump.abort();
+        self.store.send_replace(None);
         self.set_client(None);
         drop(client);
 

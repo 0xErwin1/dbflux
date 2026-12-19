@@ -16,6 +16,13 @@
 //!   answer a pending request closes the connection.
 //! - **Many requests at once.** Replies are matched by id, so a slow statement
 //!   does not hold up a fast read.
+//! - **Events.** A daemon that was told the client wants them (the client
+//!   always declares `push_events`) sends unsolicited event frames, which have
+//!   no id and so can never be taken for a reply. They are delivered on their
+//!   own stream, [`OperatorClient::events`], in the order they were queued; a
+//!   frame whose sequence does not advance breaks the protocol and closes the
+//!   connection, and a consumer too slow for the stream is told how many it
+//!   missed (the stream is bounded) and reads the state again.
 
 mod frame;
 
@@ -25,12 +32,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use dbflux_ipc::daemon_socket::{
-    ALL_CAPABILITIES, MAX_FRAME_BYTES, OPERATOR_PROTOCOL_VERSION, OperatorCapability, OperatorOp,
-    OperatorReply, OperatorRequest, OperatorResponse, StatementConfirmation,
+    ALL_CAPABILITIES, MAX_FRAME_BYTES, OPERATOR_PROTOCOL_VERSION, OperatorCapability,
+    OperatorEvent, OperatorEventFrame, OperatorOp, OperatorReply, OperatorRequest,
+    OperatorResponse, ServerFrame, StatementConfirmation,
 };
 use dbflux_ipc::driver_protocol::DriverRequestBody;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -163,7 +171,14 @@ struct Shared {
     request_timeout: Duration,
     /// What the server advertised in its hello reply.
     capabilities: Vec<OperatorCapability>,
+    /// The events the server pushed, for whoever subscribed.
+    events: broadcast::Sender<OperatorEventFrame>,
 }
+
+/// How many events a subscriber may be behind before it is told it missed
+/// some. Events are small summaries and the daemon bounds its own queue, so
+/// this is generous.
+const EVENT_BUFFER: usize = 128;
 
 impl Shared {
     fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -296,6 +311,7 @@ impl OperatorClient {
             nonce,
             request_timeout: config.request_timeout,
             capabilities: hello.capabilities.clone(),
+            events: broadcast::channel(EVENT_BUFFER).0,
         });
         let reader_task = tokio::spawn(read_replies(frames, shared.clone()));
         Ok((
@@ -310,6 +326,16 @@ impl OperatorClient {
     /// What the server advertised in its hello reply.
     pub fn capabilities(&self) -> &[OperatorCapability] {
         &self.shared.capabilities
+    }
+
+    /// The events the server pushes, from the moment of this call: subscribe
+    /// first and read the approvals and the store's status after, so nothing
+    /// that happens in between is missed (an event for something the read
+    /// already shows is the consumer's to ignore). A receiver that falls
+    /// behind gets `Lagged(n)` for the `n` events it missed and should read
+    /// the state again, as it should when `lost` grows on a frame.
+    pub fn events(&self) -> broadcast::Receiver<OperatorEventFrame> {
+        self.shared.events.subscribe()
     }
 
     /// Whether the server advertised `capability`.
@@ -595,14 +621,30 @@ pub(crate) fn printable(text: &str, max_chars: usize) -> String {
 }
 
 async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: Arc<Shared>) {
+    let mut last_event_sequence = 0u64;
     let reason = loop {
         let frame = match frames.next_frame().await {
             Ok(Some(frame)) => frame,
             Ok(None) => break "the server closed the connection".to_string(),
             Err(error) => break frame_error(error).to_string(),
         };
-        let response: OperatorResponse = match serde_json::from_slice(&frame) {
-            Ok(response) => response,
+        let response: OperatorResponse = match ServerFrame::from_slice(&frame) {
+            Ok(ServerFrame::Response(response)) => response,
+            Ok(ServerFrame::Event(event)) => {
+                if event.sequence <= last_event_sequence {
+                    break format!(
+                        "the server sent an event with sequence {} after {last_event_sequence}",
+                        event.sequence
+                    );
+                }
+                last_event_sequence = event.sequence;
+                if matches!(event.event, OperatorEvent::Unknown) {
+                    log::debug!("dropped an event this build does not know");
+                } else if shared.events.send(event).is_err() {
+                    log::trace!("an event arrived and nobody listens for events");
+                }
+                continue;
+            }
             Err(error) => {
                 // A reply never carries a secret, so the parser's own account
                 // of where and why it stopped is safe to keep for the log.

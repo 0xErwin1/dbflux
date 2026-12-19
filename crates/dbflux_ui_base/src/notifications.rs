@@ -43,6 +43,12 @@ pub enum NotificationKind {
 pub enum NotificationKey {
     /// A pending MCP execution, by its pending id.
     Approval(String),
+    /// An execution waiting on a linked machine, by the machine's id and
+    /// its pending id.
+    MachineApproval {
+        machine_id: String,
+        pending_id: String,
+    },
     /// A reported error, by its correlation id.
     Error(Uuid),
     /// An available release, by the label the update check reports.
@@ -54,7 +60,7 @@ pub enum NotificationKey {
 impl NotificationKey {
     pub fn kind(&self) -> NotificationKind {
         match self {
-            Self::Approval(_) => NotificationKind::Approval,
+            Self::Approval(_) | Self::MachineApproval { .. } => NotificationKind::Approval,
             Self::Error(_) => NotificationKind::Error,
             Self::Update(_) => NotificationKind::Update,
             Self::Task(_) => NotificationKind::Task,
@@ -68,6 +74,10 @@ impl NotificationKey {
     pub fn slug(&self) -> String {
         let (prefix, id) = match self {
             Self::Approval(id) => ("approval", id.clone()),
+            Self::MachineApproval {
+                machine_id,
+                pending_id,
+            } => ("machine-approval", format!("{machine_id}-{pending_id}")),
             Self::Error(id) => ("error", id.to_string()),
             Self::Update(label) => ("update", label.clone()),
             Self::Task(id) => ("task", id.to_string()),
@@ -212,6 +222,8 @@ pub fn is_notified_task_kind(kind: TaskKind) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveApproval {
     pub id: String,
+    /// The linked machine that holds it; `None` for this computer's own.
+    pub machine_id: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -402,7 +414,9 @@ impl NotificationCenter {
                     self.tasks.retain(|task| task.task_id != *task_id);
                     self.read.remove(&key);
                 }
-                NotificationKey::Approval(_) | NotificationKey::Update(_) => {
+                NotificationKey::Approval(_)
+                | NotificationKey::MachineApproval { .. }
+                | NotificationKey::Update(_) => {
                     self.hidden.insert(key);
                 }
             }
@@ -422,7 +436,9 @@ impl NotificationCenter {
                 self.tasks.retain(|task| task.task_id != *task_id);
                 self.read.remove(&key);
             }
-            NotificationKey::Approval(_) | NotificationKey::Update(_) => {
+            NotificationKey::Approval(_)
+            | NotificationKey::MachineApproval { .. }
+            | NotificationKey::Update(_) => {
                 self.hidden.insert(key);
             }
         }
@@ -439,11 +455,14 @@ impl NotificationCenter {
                 .then_with(|| left.id.cmp(&right.id))
         });
         for approval in approvals {
-            self.push_entry(
-                &mut entries,
-                NotificationKey::Approval(approval.id.clone()),
-                approval.created_at,
-            );
+            let key = match &approval.machine_id {
+                Some(machine_id) => NotificationKey::MachineApproval {
+                    machine_id: machine_id.clone(),
+                    pending_id: approval.id.clone(),
+                },
+                None => NotificationKey::Approval(approval.id.clone()),
+            };
+            self.push_entry(&mut entries, key, approval.created_at);
         }
 
         for error in self.errors.iter().rev() {
@@ -538,6 +557,7 @@ mod tests {
     fn approval(id: &str, minutes_ago: i64) -> LiveApproval {
         LiveApproval {
             id: id.to_string(),
+            machine_id: None,
             created_at: at(minutes_ago),
         }
     }
@@ -546,6 +566,14 @@ mod tests {
         LiveUpdate {
             label: label.to_string(),
             checked_at: at(30),
+        }
+    }
+
+    fn machine_approval(machine: &str, id: &str, minutes_ago: i64) -> LiveApproval {
+        LiveApproval {
+            id: id.to_string(),
+            machine_id: Some(machine.to_string()),
+            created_at: at(minutes_ago),
         }
     }
 
@@ -838,5 +866,68 @@ mod tests {
         };
 
         assert_eq!(notification.short_correlation_id(), "019f3c7a");
+    }
+
+    #[test]
+    fn machine_approvals_count_with_local_ones_and_keep_their_own_keys() {
+        let center = NotificationCenter::new();
+        let sources = NotificationSources {
+            approvals: vec![
+                approval("same", 3),
+                machine_approval("m1", "same", 5),
+                machine_approval("m2", "other", 1),
+            ],
+            update: None,
+        };
+
+        let snapshot = center.snapshot(&sources);
+
+        assert_eq!(snapshot.count(NotificationFilter::Approvals), 3);
+        assert_eq!(snapshot.unread_count(), 3);
+        assert_eq!(snapshot.urgency(), NotificationUrgency::Approval);
+        assert_eq!(
+            keys(&snapshot),
+            vec![
+                NotificationKey::MachineApproval {
+                    machine_id: "m1".into(),
+                    pending_id: "same".into(),
+                },
+                NotificationKey::Approval("same".into()),
+                NotificationKey::MachineApproval {
+                    machine_id: "m2".into(),
+                    pending_id: "other".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_machine_approval_is_read_and_cleared_like_a_local_one() {
+        let mut center = NotificationCenter::new();
+        let key = NotificationKey::MachineApproval {
+            machine_id: "m1".into(),
+            pending_id: "a".into(),
+        };
+        let sources = NotificationSources {
+            approvals: vec![machine_approval("m1", "a", 2)],
+            update: None,
+        };
+
+        center.mark_read(key.clone());
+        assert_eq!(center.snapshot(&sources).unread_count(), 0);
+
+        center.clear_read(&sources);
+        assert!(center.snapshot(&sources).entries.is_empty());
+    }
+
+    #[test]
+    fn a_machine_approval_slug_names_the_machine_and_the_call() {
+        let key = NotificationKey::MachineApproval {
+            machine_id: "m1".into(),
+            pending_id: "42".into(),
+        };
+
+        assert_eq!(key.slug(), "machine-approval-m1-42");
+        assert_eq!(key.kind(), NotificationKind::Approval);
     }
 }
