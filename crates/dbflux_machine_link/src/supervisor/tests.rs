@@ -797,3 +797,100 @@ async fn a_probe_reply_that_lands_at_the_deadline_keeps_the_connection() {
     );
     link.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_connected_link_reports_its_machines_store() {
+    let fixture = start(vec![Step::Serve(Script::Normal)]);
+    reaches(&fixture.link, LinkState::is_connected).await;
+
+    let mut store = fixture.link.store();
+    let view = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.wait_for(|view| view.is_some()),
+    )
+    .await
+    .expect("the status arrives")
+    .expect("the link lives")
+    .clone()
+    .expect("a view");
+
+    assert_eq!(view.state, dbflux_ipc::daemon_socket::StoreState::Locked);
+    assert_eq!(view.unavailable_profiles, 3);
+    fixture.link.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_link_with_no_store_status_capability_never_asks() {
+    let fixture = start(vec![Step::Serve(Script::Capabilities(vec![
+        dbflux_ipc::daemon_socket::OperatorCapability::Sessions,
+    ]))]);
+    reaches(&fixture.link, LinkState::is_connected).await;
+
+    fixture
+        .link
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("reply");
+
+    assert!(fixture.link.store().borrow().is_none());
+    let (log, _) = fixture.connector.server(0);
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::StoreStatus))
+    );
+    fixture.link.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_link_forwards_pushed_events_after_a_resync_marker() {
+    let fixture = start(vec![Step::Serve(Script::EventsAroundReplies)]);
+    let mut events = fixture.link.events();
+    reaches(&fixture.link, LinkState::is_connected).await;
+
+    fixture
+        .link
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("reply");
+
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event")
+            .expect("the stream lives");
+        seen.push(event);
+    }
+    assert_eq!(seen[0], crate::events::LinkEvent::Resync);
+    let sequences: Vec<u64> = seen
+        .iter()
+        .filter_map(|event| match event {
+            crate::events::LinkEvent::Frame(frame) => Some(frame.sequence),
+            crate::events::LinkEvent::Resync => None,
+        })
+        .collect();
+    assert_eq!(sequences, vec![1, 3]);
+    fixture.link.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_store_view_is_cleared_when_the_connection_ends() {
+    let fixture = start(vec![Step::Serve(Script::Normal)]);
+    reaches(&fixture.link, LinkState::is_connected).await;
+    let mut store = fixture.link.store();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        store.wait_for(|view| view.is_some()),
+    )
+    .await
+    .expect("the status arrives")
+    .expect("the link lives");
+
+    let (_, server) = fixture.connector.server(0);
+    server.abort();
+
+    reaches(&fixture.link, is_unreachable).await;
+    assert!(fixture.link.store().borrow().is_none());
+    fixture.link.shutdown().await;
+}

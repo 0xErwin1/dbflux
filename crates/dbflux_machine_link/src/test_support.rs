@@ -1,4 +1,6 @@
 #![cfg_attr(not(unix), allow(dead_code))]
+#![cfg_attr(not(test), allow(dead_code))]
+#![allow(clippy::expect_used)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

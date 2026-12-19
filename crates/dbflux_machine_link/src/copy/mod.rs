@@ -1,0 +1,481 @@
+//! Copying a local connection to a linked machine (03): what the preview
+//! says travels, what stays, and what blocks the copy, then the request that
+//! sends it and the reading of the machine's answer.
+//!
+//! The preview is built from the profile and what it references, never from
+//! a secret value: the values are resolved only when the copy is sent
+//! ([`build_copy_op`]). The machine checks the copy again when it arrives and
+//! refuses it with a reason if something changed, so the preview names what
+//! the desktop can know and the answer ([`CopyOutcome`]) carries what only
+//! the machine can: its driver set, its store, its audit.
+//!
+//! The rules mirror the daemon's own (`dbflux_server`'s copy normalization),
+//! stated over generic profile data. Nothing here knows a driver by name.
+
+use dbflux_core::{
+    AccessKind, ConnectionProfile, HookKind, ProxyAuth, ProxyProfile, SshTunnelProfile, ValueRef,
+    ssl_mode_id_verifies_server_identity,
+};
+use dbflux_ipc::daemon_socket::{
+    OperatorOp, OperatorReply, OperatorSecret, SecretValue, error_code,
+};
+
+/// The store entry names the daemon reads a copy's secrets under.
+const PASSWORD_FIELD: &str = "password";
+const SSH_SECRET_FIELD: &str = "ssh_secret";
+const PROXY_SECRET_FIELD: &str = "proxy_secret";
+
+/// How many hooks and Lua scripts a profile has. They never cross the link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookCounts {
+    /// Every hook of the profile, Lua ones included.
+    pub hooks: usize,
+    pub lua: usize,
+}
+
+/// Counts the hooks a profile defines inline and the global ones it binds;
+/// `is_lua_binding` says whether a bound hook is a Lua script.
+pub fn count_hooks(
+    profile: &ConnectionProfile,
+    is_lua_binding: impl Fn(&str) -> bool,
+) -> HookCounts {
+    let mut counts = HookCounts::default();
+    if let Some(hooks) = &profile.hooks {
+        for hook in hooks
+            .pre_connect
+            .iter()
+            .chain(&hooks.post_connect)
+            .chain(&hooks.pre_disconnect)
+            .chain(&hooks.post_disconnect)
+        {
+            counts.hooks += 1;
+            if matches!(hook.kind, HookKind::Lua { .. }) {
+                counts.lua += 1;
+            }
+        }
+    }
+    if let Some(bindings) = &profile.hook_bindings {
+        for binding in bindings
+            .pre_connect
+            .iter()
+            .chain(&bindings.post_connect)
+            .chain(&bindings.pre_disconnect)
+            .chain(&bindings.post_disconnect)
+        {
+            counts.hooks += 1;
+            if is_lua_binding(binding) {
+                counts.lua += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Everything the desktop knows about the connection to copy.
+#[derive(Debug, Clone)]
+pub struct CopySource {
+    pub profile: ConnectionProfile,
+    /// The driver's name with its version, as the preview shows it.
+    pub driver_label: String,
+    /// The name of the auth profile the connection references, when it does.
+    pub auth_profile_name: Option<String>,
+    /// The saved SSH tunnel profile the connection references.
+    pub ssh_tunnel: Option<SshTunnelProfile>,
+    /// The saved proxy profile the connection references.
+    pub proxy: Option<ProxyProfile>,
+    pub hooks: HookCounts,
+    /// Whether a password is stored for the connection.
+    pub has_password: bool,
+    /// Whether a password or passphrase is stored for the saved tunnel.
+    pub has_tunnel_secret: bool,
+    /// Whether a password is stored for the saved proxy.
+    pub has_proxy_secret: bool,
+    /// The fingerprint this computer has recorded for the tunnel's bastion.
+    pub recorded_bastion_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileLine {
+    pub name: String,
+    pub driver_label: String,
+    /// The environment id (`production`), when the connection has one.
+    pub environment: Option<String>,
+}
+
+/// The TLS mode the connection sets, and whether it verifies the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsLine {
+    pub mode: String,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelLine {
+    pub name: String,
+    /// `host:port`.
+    pub endpoint: String,
+    /// Whether a password or passphrase goes into the machine's store.
+    pub has_secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyLine {
+    pub name: String,
+    /// Whether credentials go into the machine's store.
+    pub has_credentials: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BastionLine {
+    /// The fingerprint this computer verified; the machine pins it.
+    Pinned { fingerprint: String },
+    /// This computer has no recorded key for the bastion, so nothing is
+    /// pinned and the machine connects only if it already trusts the host.
+    NotRecorded,
+}
+
+/// What a reference reads from, which decides why the machine cannot have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReferenceKind {
+    EnvironmentVariable,
+    DotenvFile,
+    File,
+    SecretProvider,
+    ParameterProvider,
+    AuthProfile,
+    ManagedAccess,
+    SshConfigAlias,
+    /// The host is this computer, which is not the machine.
+    LoopbackHost,
+}
+
+/// One value that cannot cross the link, with where it reads from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub kind: ReferenceKind,
+    /// The field it belongs to, as the preview names it.
+    pub field: String,
+    /// The main thing it reads from: a variable name, a path, a provider, a
+    /// host, an alias, a profile name.
+    pub subject: String,
+    /// The second thing, when there is one: a key, a locator, a name.
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyPreview {
+    pub profile: ProfileLine,
+    pub tls: Option<TlsLine>,
+    pub password: bool,
+    pub tunnel: Option<TunnelLine>,
+    pub proxy: Option<ProxyLine>,
+    pub bastion: Option<BastionLine>,
+    pub hooks: usize,
+    pub lua: usize,
+    pub refusals: Vec<Refusal>,
+}
+
+impl CopyPreview {
+    pub fn can_copy(&self) -> bool {
+        self.refusals.is_empty()
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+impl CopySource {
+    pub fn preview(&self) -> CopyPreview {
+        let profile = &self.profile;
+        let tunnel = self.ssh_tunnel.as_ref().map(|saved| TunnelLine {
+            name: saved.name.clone(),
+            endpoint: format!("{}:{}", saved.config.host, saved.config.port),
+            has_secret: self.has_tunnel_secret,
+        });
+        let inline_tunnel = profile.config.ssh_tunnel();
+        let bastion = self
+            .ssh_tunnel
+            .as_ref()
+            .map(|saved| &saved.config)
+            .or(inline_tunnel)
+            .map(|_| match &self.recorded_bastion_key {
+                Some(fingerprint) => BastionLine::Pinned {
+                    fingerprint: fingerprint.clone(),
+                },
+                None => BastionLine::NotRecorded,
+            });
+
+        CopyPreview {
+            profile: ProfileLine {
+                name: profile.name.clone(),
+                driver_label: self.driver_label.clone(),
+                environment: profile
+                    .environment
+                    .map(|environment| environment.as_str().to_string()),
+            },
+            tls: profile.config.ssl_mode_id().map(|mode| TlsLine {
+                mode: mode.to_string(),
+                verified: ssl_mode_id_verifies_server_identity(mode),
+            }),
+            password: self.has_password,
+            tunnel,
+            proxy: self.proxy.as_ref().map(|saved| ProxyLine {
+                name: saved.name.clone(),
+                has_credentials: matches!(saved.auth, ProxyAuth::Basic { .. })
+                    && self.has_proxy_secret,
+            }),
+            bastion,
+            hooks: self.hooks.hooks,
+            lua: self.hooks.lua,
+            refusals: self.refusals(),
+        }
+    }
+
+    fn refusals(&self) -> Vec<Refusal> {
+        let profile = &self.profile;
+        let mut found = Vec::new();
+
+        let mut references: Vec<_> = profile.value_refs.iter().collect();
+        references.sort_by(|left, right| left.0.cmp(right.0));
+        for (field, reference) in references {
+            if let Some(refusal) = refusal_of_reference(field, reference) {
+                found.push(refusal);
+            }
+        }
+
+        if let Some(auth) = profile.auth_profile_id {
+            found.push(Refusal {
+                kind: ReferenceKind::AuthProfile,
+                field: "auth".to_string(),
+                subject: self
+                    .auth_profile_name
+                    .clone()
+                    .unwrap_or_else(|| auth.to_string()),
+                detail: None,
+            });
+        }
+        if matches!(profile.access_kind, Some(AccessKind::Managed { .. })) {
+            found.push(Refusal {
+                kind: ReferenceKind::ManagedAccess,
+                field: "connection".to_string(),
+                subject: String::new(),
+                detail: None,
+            });
+        }
+
+        let alias = self
+            .ssh_tunnel
+            .as_ref()
+            .map(|saved| &saved.config)
+            .or(profile.config.ssh_tunnel())
+            .and_then(|tunnel| tunnel.ssh_config_host.clone());
+        if let Some(alias) = alias {
+            found.push(Refusal {
+                kind: ReferenceKind::SshConfigAlias,
+                field: "ssh tunnel".to_string(),
+                subject: alias,
+                detail: None,
+            });
+        }
+
+        let reaches_through_tunnel =
+            self.ssh_tunnel.is_some() || profile.config.ssh_tunnel().is_some();
+        if !reaches_through_tunnel
+            && let Some(host) = profile.config.single_dial_host()
+            && is_loopback(host)
+        {
+            found.push(Refusal {
+                kind: ReferenceKind::LoopbackHost,
+                field: "host".to_string(),
+                subject: host.to_string(),
+                detail: None,
+            });
+        }
+        found
+    }
+}
+
+fn refusal_of_reference(field: &str, reference: &ValueRef) -> Option<Refusal> {
+    let (kind, subject, detail) = match reference {
+        ValueRef::Env { key } => (ReferenceKind::EnvironmentVariable, key.clone(), None),
+        ValueRef::Dotenv { path, key } => {
+            (ReferenceKind::DotenvFile, path.clone(), Some(key.clone()))
+        }
+        ValueRef::File { path, .. } => (ReferenceKind::File, path.clone(), None),
+        ValueRef::Secret {
+            provider, locator, ..
+        } => (
+            ReferenceKind::SecretProvider,
+            provider.clone(),
+            Some(locator.clone()),
+        ),
+        ValueRef::Parameter { provider, name, .. } => (
+            ReferenceKind::ParameterProvider,
+            provider.clone(),
+            Some(name.clone()),
+        ),
+        ValueRef::Auth { field: auth_field } => {
+            (ReferenceKind::AuthProfile, auth_field.clone(), None)
+        }
+        ValueRef::Literal { .. } => return None,
+    };
+    Some(Refusal {
+        kind,
+        field: field.to_string(),
+        subject,
+        detail,
+    })
+}
+
+/// The values the copy sends into the machine's store, resolved from this
+/// computer's keyring when the copy is sent.
+#[derive(Debug, Clone, Default)]
+pub struct CopySecrets {
+    pub password: Option<SecretValue>,
+    pub ssh_secret: Option<SecretValue>,
+    pub proxy_secret: Option<SecretValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyBuildError {
+    /// The preview has refusals; nothing is sent.
+    Blocked,
+    EmptyName,
+    /// The profile could not be written as JSON.
+    Unserializable(String),
+}
+
+impl std::fmt::Display for CopyBuildError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked => write!(formatter, "the connection has values that cannot be copied"),
+            Self::EmptyName => write!(formatter, "the name on the machine is empty"),
+            Self::Unserializable(reason) => write!(formatter, "{reason}"),
+        }
+    }
+}
+
+impl std::error::Error for CopyBuildError {}
+
+/// The `copy_profile` request for `source` under `name`. The local profile is
+/// untouched: the name is applied to the copy that travels, and hooks never
+/// travel.
+pub fn build_copy_op(
+    source: &CopySource,
+    name: &str,
+    secrets: CopySecrets,
+) -> Result<OperatorOp, CopyBuildError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(CopyBuildError::EmptyName);
+    }
+    if !source.preview().can_copy() {
+        return Err(CopyBuildError::Blocked);
+    }
+
+    let mut profile = source.profile.clone();
+    profile.name = name.to_string();
+    profile.hooks = None;
+    profile.hook_bindings = None;
+    let profile = serde_json::to_value(&profile)
+        .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
+    let ssh_tunnel_profile = source
+        .ssh_tunnel
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
+    let proxy_profile = source
+        .proxy
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
+
+    let mut entries = Vec::new();
+    let mut push = |wanted: bool, field: &str, value: Option<SecretValue>| {
+        if let (true, Some(value)) = (wanted, value) {
+            entries.push(OperatorSecret {
+                field: field.to_string(),
+                value,
+            });
+        }
+    };
+    push(source.has_password, PASSWORD_FIELD, secrets.password);
+    push(
+        source.ssh_tunnel.is_some() && source.has_tunnel_secret,
+        SSH_SECRET_FIELD,
+        secrets.ssh_secret,
+    );
+    push(
+        source.proxy.is_some() && source.has_proxy_secret,
+        PROXY_SECRET_FIELD,
+        secrets.proxy_secret,
+    );
+
+    let has_tunnel = source.ssh_tunnel.is_some() || source.profile.config.ssh_tunnel().is_some();
+    Ok(OperatorOp::CopyProfile {
+        profile,
+        secrets: entries,
+        bastion_host_key: has_tunnel
+            .then(|| source.recorded_bastion_key.clone())
+            .flatten(),
+        ssh_tunnel_profile,
+        proxy_profile,
+    })
+}
+
+/// What the machine said to a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOutcome {
+    /// The copy is in place. `warning` is set when it may not survive a
+    /// crash.
+    Copied {
+        profile_id: String,
+        warning: Option<String>,
+    },
+    /// The store is locked; nothing was sent.
+    SecretsLocked,
+    /// The machine has no store.
+    StoreNotInitialized,
+    /// The machine cannot serve this connection's driver.
+    DriverUnavailable { message: String },
+    /// The machine could not write the audit row, so it undid the copy.
+    AuditUnavailable { message: String },
+    /// Any other refusal, with the machine's own code and words.
+    Refused { code: String, message: String },
+}
+
+pub fn interpret_copy_reply(reply: &OperatorReply) -> CopyOutcome {
+    match reply {
+        OperatorReply::ProfileCopied {
+            profile_id,
+            warning,
+        } => CopyOutcome::Copied {
+            profile_id: profile_id.clone(),
+            warning: warning.clone(),
+        },
+        OperatorReply::Error { code, message, .. } => match code.as_str() {
+            error_code::SECRETS_LOCKED => CopyOutcome::SecretsLocked,
+            error_code::STORE_NOT_INITIALIZED => CopyOutcome::StoreNotInitialized,
+            error_code::DRIVER_UNAVAILABLE => CopyOutcome::DriverUnavailable {
+                message: message.clone(),
+            },
+            error_code::AUDIT_UNAVAILABLE => CopyOutcome::AuditUnavailable {
+                message: message.clone(),
+            },
+            other => CopyOutcome::Refused {
+                code: other.to_string(),
+                message: message.clone(),
+            },
+        },
+        _ => CopyOutcome::Refused {
+            code: error_code::INTERNAL.to_string(),
+            message: "the machine answered with something that is not a copy result".to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;

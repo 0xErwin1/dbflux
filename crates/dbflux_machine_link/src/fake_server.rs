@@ -272,6 +272,12 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
         (OperatorOp::ListProfiles, _) => OperatorReply::Profiles {
             profiles: Vec::new(),
         },
+        (OperatorOp::StoreStatus, _) => OperatorReply::StoreStatus {
+            state: dbflux_ipc::daemon_socket::StoreState::Locked,
+            started_at_epoch_ms: 1_000,
+            unavailable_profiles: 3,
+            agent_calls_refused: 2,
+        },
         (OperatorOp::ListPendingApprovals, _) => OperatorReply::PendingApprovals {
             pending: Vec::new(),
         },

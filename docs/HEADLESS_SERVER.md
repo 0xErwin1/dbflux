@@ -1208,7 +1208,7 @@ same request again with the machine's token, and declining sends nothing. The ma
 checks everything again; a wrong or expired confirmation runs nothing and a refused
 one asks again. A request the machine refuses outright, such as one on a read-only
 profile, or one that needs an approval, shows the machine's own message; approvals
-from the desktop are not available yet.
+are decided in the approvals document (§ Approvals from a machine).
 
 **Results.** They arrive a page at a time. The desktop fetches the pages it needs
 (`fetch_page`) up to the row limit the editor asks for, and scrolling to the end of a
@@ -1223,6 +1223,70 @@ are available — vps-agents could not keep more pages (memory budget)…"). The
 has no ping, so the latency shown beside a connection is a database listing. A server
 older than the `driver_tunnel`, `result_paging` and `typed_confirmation` capabilities
 has to be updated first.
+
+### Copying a connection to a machine
+
+**Copy to machine…** in a local connection's menu (shown once a machine is linked)
+opens a dialog with the machines as destinations, each in the state its link
+reports (connected with its version, connecting, unreachable with the retry
+countdown, host key changed, keyring locked, not enrolled, disconnected) and the
+action that fixes it (**Unlock…**, **Check again**, **Enroll…**, **Connect**). A
+machine can be picked when it is connected and takes copies; one whose store is
+locked can be picked too, but the dialog then says the copy is refused until the
+store is unlocked and offers **Unlock**. A server that does not advertise
+`copy_profile`, or has no store, cannot be picked.
+
+The preview is computed on this computer from the connection and what it references.
+**What travels** lists the connection, its TLS mode (a mode that does not verify the
+server warns, because the machine refuses it when it connects), the password, a saved
+SSH tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords
+as the `ssh_secret` and `proxy_secret` entries of the store) and the bastion's host
+key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
+never carries them. A connection that reads an environment variable, a dotenv file,
+a file, a secret or parameter provider, an auth profile, managed access or an SSH
+config alias, or whose host is this computer's loopback without a tunnel, is blocked,
+and each refusal names the field and where it reads from; **Open connection settings**
+fixes it. The name on the machine can differ from the local one; the local connection
+is never renamed or moved.
+
+What only the machine can know comes back as its answer: `secrets_locked` (the dialog
+offers **Unlock**), `driver_unavailable` (the machine's own message says which drivers
+it serves), `audit_unavailable` (the machine undid the copy; nothing was copied) and a
+`warning` on a copy whose store directory could not be synced (shown as a warning
+toast). A copy that succeeds reloads the machine's profiles.
+
+### Unlocking a machine's store
+
+A machine starts with its store locked after every restart. Its row shows **locked**
+with how long ago it restarted and how many connections wait; **Unlock** in its
+block, or **Unlock secrets…** in its menu, opens the passphrase prompt. Every number
+on the prompt comes from the machine: a wrong passphrase reports the `attempts_left`
+of the `unlock_refused` reply, a throttle counts the button down from
+`retry_after_ms`, and the desktop counts nothing itself. A right passphrase the
+machine could not audit is refused with `audit_unavailable` and nothing is applied.
+The prompt follows the store's pushed status: a store unlocked elsewhere closes it,
+and a machine with no store says how to create one (`dbflux-server store init`) and
+turns into the unlock prompt when the store appears. The passphrase field is a secret
+input, hidden from UI automation.
+
+### Approvals from a machine
+
+The MCP approvals document merges this computer's pending calls with those of every
+linked machine, oldest first, each row tagged with where it waits. A machine reports
+its list when its link connects and pushes each approval and each decision after that
+(`push_events`), so the list is live and a follower that fell behind reads it again.
+Chips under the count narrow it to one source (also in the pane actions menu); a
+machine out of reach says so on its chip and keeps its last known rows, with
+**Approve** and **Reject** off until the link is back. Selecting a machine's call
+reads `get_pending_approval`: the client, the machine and its link, the connection
+and environment, the rule that queued the call, the rows it would touch as the machine
+estimated them read-only, the database user it runs as, the transaction, the plan with
+secrets redacted by the machine, and a sample of the affected rows. **Approve** sends
+`approve_execution` and **Reject** sends `reject_execution` with the typed reason; the
+agent's call runs once when it retries. A decision the machine could not audit stays on
+screen with the explanation and is not sent twice; a call someone else decided first
+(`pending_not_found`) says so and leaves the list. Once a machine is linked the view
+has no refresh button: nothing polls.
 
 ### Machine records
 

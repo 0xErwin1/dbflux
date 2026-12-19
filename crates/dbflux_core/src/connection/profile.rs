@@ -102,6 +102,13 @@ pub fn ssl_mode_id_requires_root_cert(id: &str) -> bool {
     )
 }
 
+/// Returns `true` when the given SSL mode id checks the server's certificate
+/// chain and that it names the host: `verify-full` and `VERIFY_IDENTITY`. A
+/// daemon that serves a database only over verified TLS accepts nothing weaker.
+pub fn ssl_mode_id_verifies_server_identity(id: &str) -> bool {
+    matches!(id, "verify-full" | "VERIFY_IDENTITY")
+}
+
 /// Returns `true` when the given SSL mode id string indicates an active (non-disabled,
 /// non-preferred) SSL connection that warrants showing client certificate inputs.
 ///
@@ -956,6 +963,31 @@ impl DbConfig {
             catalog: None,
             schema: None,
             request_timeout_seconds: None,
+        }
+    }
+
+    /// The SSL mode id the config carries, in its driver's own vocabulary, or
+    /// `None` for a driver with no such setting or a profile that never set
+    /// one.
+    pub fn ssl_mode_id(&self) -> Option<&str> {
+        match self {
+            DbConfig::Postgres { ssl_mode, .. }
+            | DbConfig::MySQL { ssl_mode, .. }
+            | DbConfig::MongoDB { ssl_mode, .. }
+            | DbConfig::Redis { ssl_mode, .. }
+            | DbConfig::SqlServer { ssl_mode, .. }
+            | DbConfig::Redshift { ssl_mode, .. } => ssl_mode.as_deref(),
+            DbConfig::SQLite { .. }
+            | DbConfig::DynamoDB { .. }
+            | DbConfig::CloudWatchLogs { .. }
+            | DbConfig::InfluxDB { .. }
+            | DbConfig::S3 { .. }
+            | DbConfig::AwsSecrets { .. }
+            | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Turso { .. }
+            | DbConfig::DuckDB { .. }
+            | DbConfig::External { .. } => None,
         }
     }
 

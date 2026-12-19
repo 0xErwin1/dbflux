@@ -20,7 +20,7 @@ use dbflux_machine_link::{
     PendingEnrollment,
 };
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 mod confirmations;
@@ -29,7 +29,7 @@ mod remote;
 mod transport;
 
 pub use confirmations::{PendingConfirmation, RemoteConfirmations};
-pub use dbflux_machine_link::{PinProblem, UnreachableReason};
+pub use dbflux_machine_link::{LinkEvent, PinProblem, StoreView, UnreachableReason};
 pub use health::{MachineHealth, MachineHealthWatch};
 pub use remote::{RemoteProfileEntry, RemoteProfiles};
 pub use transport::MachineTransport;
@@ -51,6 +51,36 @@ struct LiveLink {
     state: watch::Receiver<LinkState>,
 }
 
+/// How many link events a follower may be behind before it is told to read
+/// the state again.
+const EVENT_BUFFER: usize = 256;
+
+/// What a machine pushes and reports, as one stream that outlives the links
+/// the machine goes through: a reconnect replaces the link, not the stream.
+struct MachineStreams {
+    events: broadcast::Sender<LinkEvent>,
+    store: watch::Sender<Option<StoreView>>,
+}
+
+/// What a machine pushes, as one stream across reconnects.
+pub struct MachineEvents(broadcast::Receiver<LinkEvent>);
+
+impl MachineEvents {
+    /// The next thing the machine pushed. A follower that fell behind the
+    /// stream is told so with [`LinkEvent::Resync`], because the events it
+    /// missed are gone; `None` once the host is gone.
+    pub async fn next(&mut self) -> Option<LinkEvent> {
+        match self.0.recv().await {
+            Ok(event) => Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => Some(LinkEvent::Resync),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+}
+
+/// A machine's store status as it changes.
+pub type StoreWatch = watch::Receiver<Option<StoreView>>;
+
 /// Why the host could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostUnavailable(pub String);
@@ -67,6 +97,7 @@ pub struct MachinesHost {
     links: Arc<MachineLinks>,
     runtime: Option<Runtime>,
     live: Mutex<HashMap<String, LiveLink>>,
+    streams: Mutex<HashMap<String, Arc<MachineStreams>>>,
     /// Held across every start, restart, stop and removal of a link, so an
     /// unlink cannot interleave with a reconnect that is still replacing the
     /// link it removes.
@@ -101,6 +132,7 @@ impl MachinesHost {
             links,
             runtime: Some(runtime),
             live: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
         })
     }
@@ -112,6 +144,78 @@ impl MachinesHost {
 
     fn live(&self) -> std::sync::MutexGuard<'_, HashMap<String, LiveLink>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn streams_for(&self, machine_id: &str) -> Arc<MachineStreams> {
+        self.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(machine_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(MachineStreams {
+                    events: broadcast::channel(EVENT_BUFFER).0,
+                    store: watch::channel(None).0,
+                })
+            })
+            .clone()
+    }
+
+    /// Follows a link's events and store status into the machine's stable
+    /// streams, until the link is dropped.
+    fn forward(&self, machine_id: &str, link: &MachineLink) {
+        let streams = self.streams_for(machine_id);
+        let mut events = link.events();
+        let mut store = link.store();
+        self.runtime().spawn(async move {
+            loop {
+                tokio::select! {
+                    event = events.recv() => match event {
+                        Ok(event) => {
+                            streams.events.send(event).ok();
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            streams.events.send(LinkEvent::Resync).ok();
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    changed = store.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let view = store.borrow_and_update().clone();
+                        streams.store.send_replace(view);
+                    }
+                }
+            }
+            streams.store.send_replace(None);
+        });
+    }
+
+    /// Follows what a machine pushes: approvals and store changes, across
+    /// reconnects. A [`LinkEvent::Resync`] arrives each time the link
+    /// connects, so a follower subscribes first, reads the lists, and reads
+    /// them again on every `Resync`.
+    pub fn subscribe_events(&self, machine_id: &str) -> MachineEvents {
+        MachineEvents(self.streams_for(machine_id).events.subscribe())
+    }
+
+    /// The machines that have a link in this session, enrolled and started.
+    /// Never blocks.
+    pub fn linked_machine_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.live().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// What the machine last reported about its encrypted store, kept up to
+    /// date from its pushed events; `None` while it is not connected or does
+    /// not report it.
+    pub fn subscribe_store(&self, machine_id: &str) -> StoreWatch {
+        self.streams_for(machine_id).store.subscribe()
+    }
+
+    pub fn store_view(&self, machine_id: &str) -> Option<StoreView> {
+        self.streams_for(machine_id).store.borrow().clone()
     }
 
     fn lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -155,6 +259,7 @@ impl MachinesHost {
         let _entered = self.runtime().enter();
         let link = self.links.connect(id)?;
         let state = link.subscribe();
+        self.forward(id, &link);
         self.live().insert(
             id.to_string(),
             LiveLink {
