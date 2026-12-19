@@ -68,6 +68,12 @@ jobs:
           # exported, so the secret part of that key is not in the secret.
           primary_secret="$(printf '%s\n' "$listing" | awk -F: '$1 == "sec" { print ($15 == "#") ? "stub" : "present"; exit }')"
           echo "Primary secret key in RELEASE_SIGNING_KEY: ${primary_secret:-none}"
+          # Fingerprints and capabilities are public; listing them shows what the
+          # secret really holds when the configuration does not match.
+          echo "Subkeys in RELEASE_SIGNING_KEY (fingerprint, capabilities, secret part):"
+          printf '%s\n' "$listing" | awk -F: '
+            $1 == "ssb" { capabilities = $12; secret = ($15 == "#") ? "stub" : "present"; pending = 1; next }
+            $1 == "fpr" && pending { print "  " $10 "  " capabilities "  " secret; pending = 0 }'
           if [ "$primary_secret" = "present" ]; then
             echo "::error::RELEASE_SIGNING_KEY contains the PRIMARY secret key. Export only the signing subkey: gpg --armor --export-secret-subkeys '<SUBKEY_FINGERPRINT>!' (docs/RELEASE.md, Headless server signing), replace the secret, and consider the primary key exposed to this repository's Actions."
             exit 1
