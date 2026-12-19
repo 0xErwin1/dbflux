@@ -688,14 +688,16 @@ runtime_library_packages() {
     esac
 }
 
-# Appends a word to the named array unless it is already there.
+# Prints the space-separated list with the word added unless it is already in it.
+# Plain strings keep this working on bash older than 4.4, where namerefs and
+# empty arrays under `set -u` are unavailable or abort the script.
 append_unique() {
-    local -n target="$1"
-    local word="$2" existing
-    for existing in "${target[@]}"; do
-        [[ "$existing" == "$word" ]] && return 0
-    done
-    target+=("$word")
+    local list="$1" word="$2"
+    if [[ " $list " == *" $word "* ]]; then
+        echo "$list"
+    else
+        echo "${list:+$list }$word"
+    fi
 }
 
 # The release binary is dynamically linked, and a desktop without the X11
@@ -710,40 +712,38 @@ check_runtime_libraries() {
         return 0
     fi
 
-    local missing=()
-    local soname
+    local missing_libraries="" soname
     while read -r soname; do
-        [[ -n "$soname" ]] && append_unique missing "$soname"
+        [[ -n "$soname" ]] && missing_libraries=$(append_unique "$missing_libraries" "$soname")
     done < <(ldd "$binary" 2>/dev/null | awk '$2 == "=>" && $3 == "not" && $4 == "found" { print $1 }')
 
-    if [[ ${#missing[@]} -eq 0 ]]; then
+    if [[ -z "$missing_libraries" ]]; then
         return 0
     fi
 
-    local deb=() rpm=() arch=() unknown=()
-    local packages
-    for soname in "${missing[@]}"; do
+    local deb="" rpm="" arch="" unknown="" packages deb_package rpm_package arch_package
+    for soname in $missing_libraries; do
         packages=$(runtime_library_packages "$soname")
         if [[ -z "$packages" ]]; then
-            unknown+=("$soname")
+            unknown=$(append_unique "$unknown" "$soname")
             continue
         fi
-        read -r -a packages <<< "$packages"
-        append_unique deb "${packages[0]}"
-        append_unique rpm "${packages[1]}"
-        append_unique arch "${packages[2]}"
+        read -r deb_package rpm_package arch_package <<< "$packages"
+        deb=$(append_unique "$deb" "$deb_package")
+        rpm=$(append_unique "$rpm" "$rpm_package")
+        arch=$(append_unique "$arch" "$arch_package")
     done
 
-    warn "DBFlux was installed, but it cannot start until these libraries are installed: ${missing[*]}"
+    warn "DBFlux was installed, but it cannot start until these libraries are installed: $missing_libraries"
     echo "" >&2
-    if [[ ${#deb[@]} -gt 0 ]]; then
+    if [[ -n "$deb" ]]; then
         echo "Install them with your package manager:" >&2
-        echo "  Ubuntu/Debian: sudo apt install ${deb[*]}" >&2
-        echo "  Fedora:        sudo dnf install ${rpm[*]}" >&2
-        echo "  Arch:          sudo pacman -S ${arch[*]}" >&2
+        echo "  Ubuntu/Debian: sudo apt install $deb" >&2
+        echo "  Fedora:        sudo dnf install $rpm" >&2
+        echo "  Arch:          sudo pacman -S $arch" >&2
     fi
-    if [[ ${#unknown[@]} -gt 0 ]]; then
-        echo "  No known package provides: ${unknown[*]}" >&2
+    if [[ -n "$unknown" ]]; then
+        echo "  No known package provides: $unknown" >&2
     fi
     return 1
 }

@@ -137,6 +137,30 @@ class InstallRuntimeLibrariesTest(unittest.TestCase):
         )
         self.assertNotIn("sudo apt install", result.stdout + result.stderr)
 
+    def test_lists_each_missing_library_once_and_merges_shared_packages(self):
+        result = self.install(
+            "\tlinux-vdso.so.1 (0x00007ffd)\n"
+            + not_found("libssl.so.3", "libcrypto.so.3", "libssl.so.3")
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("installed: libssl.so.3 libcrypto.so.3\n", result.stderr)
+        self.assertIn("  Ubuntu/Debian: sudo apt install libssl3\n", result.stderr)
+        self.assertIn("  Arch:          sudo pacman -S openssl\n", result.stderr)
+        self.assertIn("To uninstall:", result.stdout)
+
+    def test_a_binary_ldd_cannot_read_counts_as_installed(self):
+        (self.fake_bin / "ldd").write_text(
+            "#!/bin/bash\necho '\tnot a dynamic executable' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+
+        result = self.install("")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DBFlux installed successfully!", result.stderr)
+        self.assertIn("Run 'dbflux' to start the application.", result.stdout)
+
     def test_dry_run_does_not_inspect_the_binary(self):
         environment = dict(os.environ)
         environment["PATH"] = f"{self.fake_bin}:{environment['PATH']}"
