@@ -1016,6 +1016,7 @@ impl DbConfig {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
