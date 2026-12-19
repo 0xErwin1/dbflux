@@ -2184,6 +2184,33 @@ mod tests {
         assert_eq!(harness.unread(), 0, "the clicked call is read");
     }
 
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn the_badge_counts_unread_calls_so_opening_one_machine_call_leaves_the_others(
+        cx: &mut TestAppContext,
+    ) {
+        let mut harness = open_workspace(cx);
+        harness.publish_machine_approvals("m1", "vps-agents", &["a", "b"]);
+        assert_eq!(harness.unread(), 2);
+
+        harness.click("notifications-bell");
+        harness.click("notification-review-machine-approval-m1-a");
+
+        assert_eq!(
+            harness.unread(),
+            1,
+            "like a local approval, an opened machine call is read while both still wait"
+        );
+        let workspace = harness.workspace.clone();
+        let waiting = harness.window.update(|_, cx| {
+            workspace
+                .read(cx)
+                .notifications_snapshot(cx)
+                .count(NotificationFilter::Approvals)
+        });
+        assert_eq!(waiting, 2, "both calls are still listed as waiting");
+    }
+
     #[gpui::test]
     fn keyboard_enter_reviews_a_machine_call(cx: &mut TestAppContext) {
         let mut harness = open_workspace(cx);

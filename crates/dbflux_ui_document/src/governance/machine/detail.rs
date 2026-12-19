@@ -1,6 +1,7 @@
 //! The body of a machine's call in the approvals view (05): the field grid,
 //! the statement the call would run, and a sample of the rows it would touch.
 
+use super::plan_layout::lay_out;
 use bolt::primitives::CodeView;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::modal_frame;
@@ -10,7 +11,7 @@ use dbflux_components::primitives::{
 use dbflux_components::tokens::{
     ApprovalsMetrics, ChamferCut, ChromeColors, DocumentMetrics, ModalMetrics,
 };
-use dbflux_core::ConnectionEnvironment;
+use dbflux_core::{ConnectionEnvironment, QueryLanguage};
 use dbflux_ipc::daemon_socket::{ApprovalDetail, RowEstimate, RowSample};
 use dbflux_machine_link::{EstimateLine, estimate_line, group_thousands};
 use gpui::prelude::*;
@@ -27,7 +28,7 @@ const DETAIL_GRID_COLUMNS: usize = 4;
 /// tone the sidebar gives that environment. An environment the desktop does
 /// not know by id is a custom one: it keeps its name in the neutral tone.
 pub(in crate::governance) fn environment_tag(environment: &str) -> EnvTag {
-    match ConnectionEnvironment::from_id(environment) {
+    match known_environment(environment) {
         Some(known) => EnvTag::for_environment(known),
         None => EnvTag::new(environment.to_string()).tone(environment_tone(environment)),
     }
@@ -36,7 +37,13 @@ pub(in crate::governance) fn environment_tag(environment: &str) -> EnvTag {
 /// The tone an environment id takes: the sidebar's for a built-in one,
 /// neutral for a custom one.
 pub(super) fn environment_tone(environment: &str) -> BadgeTone {
-    ConnectionEnvironment::from_id(environment).map_or(BadgeTone::Neutral, environment_badge_tone)
+    known_environment(environment).map_or(BadgeTone::Neutral, environment_badge_tone)
+}
+
+/// The built-in environment a machine names, by id (`development`) or by
+/// variant name (`Development`), which is how the approval detail spells it.
+pub(super) fn known_environment(environment: &str) -> Option<ConnectionEnvironment> {
+    ConnectionEnvironment::from_id(&environment.to_ascii_lowercase())
 }
 
 /// A labelled field of the grid. The value wraps instead of truncating, so a
@@ -415,15 +422,47 @@ impl McpApprovalsView {
 }
 
 /// What the plan block shows and the grammar that colors it: the statement in
-/// the language the machine named, or the arguments as JSON.
+/// the language the machine named, or the arguments as JSON. A SQL statement
+/// is laid out on lines because the machine sends it on one.
 pub(super) fn plan_source(detail: &ApprovalDetail) -> (String, Option<String>) {
     match &detail.plan.text {
-        Some(text) => (text.clone(), detail.plan.language.clone()),
+        Some(text) => {
+            let grammar = detail.plan.language.as_deref().and_then(plan_grammar);
+            let shown = match grammar.as_deref() {
+                Some("sql") => lay_out(text),
+                _ => text.clone(),
+            };
+            (shown, grammar)
+        }
         None => (
             serde_json::to_string_pretty(&detail.plan.arguments).unwrap_or_default(),
             Some("json".to_string()),
         ),
     }
+}
+
+/// The grammar that colors a plan in `language`, which the machine names by
+/// the variant of its query language (`Sql`, `MongoQuery`) or by a grammar
+/// (`json`). A language this build does not know stays plain.
+fn plan_grammar(language: &str) -> Option<String> {
+    let query_language = match language.to_ascii_lowercase().as_str() {
+        "sql" => QueryLanguage::Sql,
+        "cloudwatchlogsinsightsql" => QueryLanguage::CloudWatchLogsInsightsQl,
+        "opensearchppl" => QueryLanguage::OpenSearchPpl,
+        "opensearchsql" => QueryLanguage::OpenSearchSql,
+        "mongoquery" => QueryLanguage::MongoQuery,
+        "rediscommands" => QueryLanguage::RedisCommands,
+        "cypher" => QueryLanguage::Cypher,
+        "influxquery" => QueryLanguage::InfluxQuery,
+        "flux" => QueryLanguage::Flux,
+        "cql" => QueryLanguage::Cql,
+        "lua" => QueryLanguage::Lua,
+        "python" => QueryLanguage::Python,
+        "bash" => QueryLanguage::Bash,
+        "json" => return Some("json".to_string()),
+        _ => return None,
+    };
+    Some(query_language.editor_mode().to_string())
 }
 
 /// The sample rows in the app's framed table: a header row over a row per

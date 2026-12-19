@@ -7459,7 +7459,10 @@ machines:
         body: "Esa dirección es este equipo, no la máquina. Copia una conexión que llegue a la base de datos por la red."
     result:
       copied_title: "%{profile} copiada a %{machine} como %{name}"
-      copied_with_secrets: "La contraseña y las credenciales del túnel SSH y del proxy están en el almacén de secretos de %{machine}. Los hooks y Lua se quedaron aquí."
+      copied_with_secrets: "Guardado en el almacén de secretos de %{machine}: %{items}. Los hooks y Lua se quedaron aquí."
+      item_password: "la contraseña"
+      item_tunnel: "las credenciales del túnel SSH"
+      item_proxy: "las credenciales del proxy"
       copied_plain: "Los hooks y Lua se quedaron aquí."
       durability_title: "Copiada, pero puede no sobrevivir a un fallo"
       durability_body: "%{machine} aplicó la copia y la conserva, pero no pudo sincronizar con el disco el directorio de su almacén. Revisa el disco de la máquina."

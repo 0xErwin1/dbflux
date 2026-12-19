@@ -7459,7 +7459,10 @@ machines:
         body: "That address is this computer, not the machine. Copy a connection that reaches the database over the network."
     result:
       copied_title: "Copied %{profile} to %{machine} as %{name}"
-      copied_with_secrets: "The password and the SSH tunnel and proxy credentials are in %{machine}' secret store. Hooks and Lua stayed here."
+      copied_with_secrets: "Stored in the secret store of %{machine}: %{items}. Hooks and Lua stayed here."
+      item_password: "the password"
+      item_tunnel: "the SSH tunnel credentials"
+      item_proxy: "the proxy credentials"
       copied_plain: "Hooks and Lua stayed here."
       durability_title: "Copied, but it may not survive a crash"
       durability_body: "%{machine} applied the copy and keeps it, but could not sync its store directory to disk. Check the machine's disk."

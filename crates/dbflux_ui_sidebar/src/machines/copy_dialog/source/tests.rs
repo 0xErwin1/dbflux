@@ -74,9 +74,11 @@ fn gathered(profile: ConnectionProfile, keyring: Keyring, saved: bool) -> Gather
         tunnel_ref: None,
         proxy_ref: None,
         tunnel_host: None,
+        connection: None,
         source: CopySource {
             profile,
             driver_label: "PostgreSQL".to_string(),
+            server_version: None,
             driver_support: DriverSupport::Served,
             auth_profile_name: None,
             ssh_tunnel: None,
@@ -207,4 +209,25 @@ fn a_driver_with_a_provided_stream_or_unknown_to_this_build_is_left_to_the_machi
         DriverSupport::Served
     );
     assert_eq!(support_of(None, std::iter::empty()), DriverSupport::Served);
+}
+
+#[test]
+fn the_version_is_the_first_number_of_whatever_the_server_answers() {
+    for (answer, version) in [
+        (
+            "PostgreSQL 16.2 (Debian 16.2-1) on x86_64-pc-linux-gnu",
+            "16.2",
+        ),
+        ("8.0.36", "8.0.36"),
+        ("redis_version:7.2.4", "7.2.4"),
+        ("Microsoft SQL Server 2022 (RTM) - 16.0.1000.6", "2022"),
+    ] {
+        assert_eq!(
+            extract_version(answer).as_deref(),
+            Some(version),
+            "{answer}"
+        );
+    }
+    assert_eq!(extract_version("unknown"), None);
+    assert_eq!(extract_version(""), None);
 }

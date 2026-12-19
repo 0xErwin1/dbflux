@@ -35,6 +35,7 @@ fn source(profile: ConnectionProfile) -> CopySource {
     CopySource {
         profile,
         driver_label: "PostgreSQL 16".to_string(),
+        server_version: None,
         driver_support: DriverSupport::Served,
         auth_profile_name: None,
         ssh_tunnel: None,
@@ -116,6 +117,19 @@ fn a_plain_verified_profile_travels_and_is_ready_to_copy() {
     assert!(preview.password);
     assert!(preview.tunnel.is_none() && preview.proxy.is_none() && preview.bastion.is_none());
     assert!(preview.can_copy());
+}
+
+#[test]
+fn the_preview_carries_the_servers_version_only_when_it_is_known() {
+    let mut copy = source(postgres("db.example.com", Some("verify-full")));
+    assert_eq!(copy.preview().profile.server_version, None);
+
+    copy.server_version = Some("16.2".to_string());
+
+    assert_eq!(
+        copy.preview().profile.server_version.as_deref(),
+        Some("16.2")
+    );
 }
 
 #[test]

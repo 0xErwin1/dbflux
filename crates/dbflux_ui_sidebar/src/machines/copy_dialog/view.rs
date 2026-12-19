@@ -7,7 +7,8 @@ use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_hint};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Spinner, Text};
 use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing, ui};
 use dbflux_machine_link::{
-    BastionLine, CopyPreview, DriverGap, ReferenceKind, Refusal as ReferenceRefusal, TlsLine,
+    BastionLine, CopyPreview, DriverGap, ProfileLine, ReferenceKind, Refusal as ReferenceRefusal,
+    TlsLine,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -21,7 +22,28 @@ use super::{CopyConnectionDialog, Load, Loaded, Refusal};
 use crate::machines::model::RowTone;
 use crate::machines::{escape_hint, execute_hint};
 
-const DIALOG_WIDTH: f32 = 640.0;
+const DIALOG_WIDTH: f32 = 800.0;
+
+/// `name · driver version · environment`; the version and the environment
+/// are left out when unknown.
+pub(super) fn profile_text(profile: &ProfileLine) -> String {
+    let mut text = format!("{} · {}", profile.name, profile.driver_label);
+    if let Some(version) = &profile.server_version {
+        text.push(' ');
+        text.push_str(version);
+    }
+    if let Some(environment) = profile
+        .environment
+        .as_deref()
+        .and_then(dbflux_core::ConnectionEnvironment::from_id)
+    {
+        text.push_str(" · ");
+        text.push_str(&dbflux_components::primitives::environment_label(
+            environment,
+        ));
+    }
+    text
+}
 
 fn tone_color(tone: RowTone, cx: &gpui::App) -> Hsla {
     let theme = cx.theme();
@@ -359,23 +381,11 @@ impl CopyConnectionDialog {
         let (success, warning) = (theme.success, theme.warning);
         let mut lines: Vec<AnyElement> = Vec::new();
 
-        let mut profile_text = format!(
-            "{} · {}",
-            preview.profile.name, preview.profile.driver_label
-        );
-        if let Some(environment) = &preview.profile.environment
-            && let Some(environment) = dbflux_core::ConnectionEnvironment::from_id(environment)
-        {
-            profile_text.push_str(" · ");
-            profile_text.push_str(&dbflux_components::primitives::environment_label(
-                environment,
-            ));
-        }
         lines.push(info_line(
             AppIcon::Check,
             success,
             dbflux_i18n::t!("machines.copy.profile_title"),
-            profile_text,
+            profile_text(&preview.profile),
             cx,
         ));
 
@@ -653,6 +663,14 @@ impl CopyConnectionDialog {
                 .color(danger),
         )
         .with_body(body)
+        .with_actions(
+            Button::new(
+                "copy-machine-driver-gap-settings",
+                dbflux_i18n::t!("machines.copy.open_settings"),
+            )
+            .icon(AppIcon::Pencil)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(cx))),
+        )
         .into_any_element()
     }
 
@@ -870,6 +888,7 @@ impl Render for CopyConnectionDialog {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .child(modal_hint(dbflux_i18n::t!("machines.copy.footer_note"), cx)),
             );
         let footer = self.footer(cx);
@@ -885,7 +904,7 @@ impl Render for CopyConnectionDialog {
                     .child(note),
             )
             .footer(footer)
-            .icon(AppIcon::Copy)
+            .icon(AppIcon::Link)
             .variant(ModalVariant::Default)
             .width(px(DIALOG_WIDTH))
             .focus_handle(self.focus.handle())

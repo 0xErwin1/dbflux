@@ -8,6 +8,7 @@
 //! store, its audit) comes back as the answer. Nothing here names a driver.
 
 mod destination;
+mod result;
 mod source;
 mod view;
 
@@ -27,6 +28,7 @@ use gpui::{Context, Entity, EventEmitter, FocusHandle, Subscription, Task, Windo
 use uuid::Uuid;
 
 use self::destination::{Destination, DestinationAction};
+use self::result::Travelled;
 use super::panel::MachinesPanel;
 
 #[cfg(test)]
@@ -277,9 +279,7 @@ impl CopyConnectionDialog {
             }
         };
         let source_name = loaded.source.profile.name.clone();
-        let carries_credentials = loaded.preview.password
-            || loaded.preview.tunnel.is_some()
-            || loaded.preview.proxy.is_some();
+        let travelled = Travelled::of(&loaded.preview);
         let request = host.request(&destination.id, operation);
         self.sending = true;
         cx.notify();
@@ -298,14 +298,7 @@ impl CopyConnectionDialog {
                 },
             };
             this.update(cx, |this, cx| {
-                this.finish_copy(
-                    &destination,
-                    &source_name,
-                    &name,
-                    carries_credentials,
-                    outcome,
-                    cx,
-                );
+                this.finish_copy(&destination, &source_name, &name, travelled, outcome, cx);
             })
             .ok();
         }));
@@ -328,21 +321,14 @@ impl CopyConnectionDialog {
         destination: &Destination,
         source_name: &str,
         name: &str,
-        carries_credentials: bool,
+        travelled: Travelled,
         outcome: CopyOutcome,
         cx: &mut Context<Self>,
     ) {
         self.sending = false;
         match outcome {
             CopyOutcome::Copied { warning, .. } => {
-                self.announce_copied(
-                    destination,
-                    source_name,
-                    name,
-                    carries_credentials,
-                    warning,
-                    cx,
-                );
+                self.announce_copied(destination, source_name, name, travelled, warning, cx);
                 self.panel
                     .update(cx, |panel, cx| panel.reload_listing(&destination.id, cx));
                 self.close(cx);
@@ -403,7 +389,7 @@ impl CopyConnectionDialog {
         destination: &Destination,
         source_name: &str,
         name: &str,
-        carries_credentials: bool,
+        travelled: Travelled,
         warning: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -416,14 +402,7 @@ impl CopyConnectionDialog {
                 ))
                 .push(cx),
             None => {
-                let body = if carries_credentials {
-                    dbflux_i18n::t!(
-                        "machines.copy.result.copied_with_secrets",
-                        machine = machine.clone()
-                    )
-                } else {
-                    dbflux_i18n::t!("machines.copy.result.copied_plain")
-                };
+                let body = travelled.body(&machine);
                 Toast::success(dbflux_i18n::t!(
                     "machines.copy.result.copied_title",
                     profile = source_name,

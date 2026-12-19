@@ -7457,7 +7457,10 @@ machines:
         body: "该地址是此电脑，而不是机器。请复制通过网络访问数据库的连接。"
     result:
       copied_title: "已将 %{profile} 复制到 %{machine}，名称为 %{name}"
-      copied_with_secrets: "密码以及 SSH 隧道和代理的凭据已存入 %{machine} 的机密存储。钩子和 Lua 留在此处。"
+      copied_with_secrets: "已存入 %{machine} 的机密存储：%{items}。钩子和 Lua 留在此处。"
+      item_password: "密码"
+      item_tunnel: "SSH 隧道凭据"
+      item_proxy: "代理凭据"
       copied_plain: "钩子和 Lua 留在此处。"
       durability_title: "已复制，但可能无法在崩溃后保留"
       durability_body: "%{machine} 已应用并保留该副本，但无法将其存储目录同步到磁盘。请检查机器的磁盘。"

@@ -9,6 +9,7 @@
 
 mod detail;
 mod follower;
+mod plan_layout;
 mod render;
 mod rows;
 mod tracker;

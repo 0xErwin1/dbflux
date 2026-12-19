@@ -89,8 +89,10 @@ pub enum DriverSupport {
 #[derive(Debug, Clone)]
 pub struct CopySource {
     pub profile: ConnectionProfile,
-    /// The driver's name with its version, as the preview shows it.
+    /// The driver's name, as the preview shows it.
     pub driver_label: String,
+    /// The server's version, when the connection is open and told it.
+    pub server_version: Option<String>,
     pub driver_support: DriverSupport,
     /// The name of the auth profile the connection references, when it does.
     pub auth_profile_name: Option<String>,
@@ -113,6 +115,8 @@ pub struct CopySource {
 pub struct ProfileLine {
     pub name: String,
     pub driver_label: String,
+    /// The server's version, when the connection is open and told it.
+    pub server_version: Option<String>,
     /// The environment id (`production`), when the connection has one.
     pub environment: Option<String>,
 }
@@ -242,6 +246,7 @@ impl CopySource {
             profile: ProfileLine {
                 name: profile.name.clone(),
                 driver_label: self.driver_label.clone(),
+                server_version: self.server_version.clone(),
                 environment: profile
                     .environment
                     .map(|environment| environment.as_str().to_string()),

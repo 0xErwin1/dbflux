@@ -11,7 +11,8 @@ use std::sync::{Arc, RwLock};
 use dbflux_app::AppState;
 use dbflux_core::secrecy::{ExposeSecret as _, SecretString};
 use dbflux_core::{
-    AccessKind, ConnectionProfile, DriverCapabilities, HookKind, SecretStore, ValueRef,
+    AccessKind, Connection, ConnectionProfile, DriverCapabilities, ExecutionClassification,
+    HookKind, QueryRequest, SecretStore, ValueRef,
 };
 use dbflux_ipc::daemon_socket::SecretValue;
 use dbflux_machine_link::{CopySecrets, CopySource, DriverSupport, HookCounts, count_hooks};
@@ -31,6 +32,8 @@ pub(super) struct Gathered {
     tunnel_ref: Option<String>,
     proxy_ref: Option<String>,
     tunnel_host: Option<(String, u16)>,
+    /// The connection to ask for the server's version, when it is open.
+    connection: Option<Arc<dyn Connection>>,
 }
 
 fn saved_tunnel_id(profile: &ConnectionProfile) -> Option<Uuid> {
@@ -143,9 +146,11 @@ pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
         tunnel_ref: tunnel.as_ref().map(dbflux_core::HasSecretRef::secret_ref),
         proxy_ref: proxy.as_ref().map(dbflux_core::HasSecretRef::secret_ref),
         tunnel_host,
+        connection: state.get_connection(profile_id),
         source: CopySource {
             profile,
             driver_label,
+            server_version: None,
             driver_support,
             auth_profile_name,
             ssh_tunnel: tunnel,
@@ -189,6 +194,7 @@ impl Gathered {
         let tunnel_secret = read(&self.tunnel_ref);
         let proxy_secret = read(&self.proxy_ref);
 
+        source.server_version = self.connection.as_deref().and_then(read_server_version);
         source.has_password = password.is_some();
         source.has_tunnel_secret = tunnel_secret.is_some();
         source.has_proxy_secret = proxy_secret.is_some();
@@ -211,6 +217,39 @@ impl Gathered {
 
 #[cfg(test)]
 mod tests;
+
+/// The server's version through the driver's own version query, as a
+/// metadata read. A driver without one, or a query that fails, leaves it
+/// unknown. Blocks.
+fn read_server_version(connection: &dyn Connection) -> Option<String> {
+    let query = connection.version_query().ok()?;
+    let request =
+        QueryRequest::new(query).with_confirmed_ceiling(ExecutionClassification::Metadata);
+    let result = connection
+        .execute(&QueryRequest {
+            limit: Some(1),
+            ..request
+        })
+        .ok()?;
+    let answer = result.rows.first()?.first()?.as_display_string();
+    extract_version(&answer)
+}
+
+/// The first dotted number of a version banner (`PostgreSQL 16.2 (Debian…)`,
+/// `redis_version:7.2.4`, `8.0.36`).
+fn extract_version(answer: &str) -> Option<String> {
+    answer
+        .split(|character: char| character.is_whitespace() || character == ':' || character == ',')
+        .find(|token| token.starts_with(|first: char| first.is_ascii_digit()))
+        .map(|token| {
+            token
+                .chars()
+                .take_while(|character| character.is_ascii_digit() || *character == '.')
+                .collect::<String>()
+                .trim_end_matches('.')
+                .to_string()
+        })
+}
 
 /// The fingerprint this computer recorded for `host:port`.
 fn recorded_key(host: &str, port: u16) -> Option<String> {

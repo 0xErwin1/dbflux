@@ -12,10 +12,13 @@ use dbflux_ui_base::modals::test_host::host_modal;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use uuid::Uuid;
 
+use super::result::Travelled;
+use super::view::profile_text;
 use super::{CopyConnectionDialog, CopyMachineEvent, Load, Refusal};
 use crate::machines::panel::MachinesPanel;
 use crate::machines::test_support::{enrolled_machine, test_host_with_connector, wait_until};
 use crate::table_loading::object_tree_adapter_tests::test_app_state;
+use dbflux_machine_link::ProfileLine;
 
 const COPY_DIALOG: SurfaceRegistry = SurfaceRegistry {
     name: "copy a connection to a machine dialog",
@@ -30,6 +33,7 @@ const COPY_DIALOG: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::Execute),
         ),
         ("copy-machine-open-settings", KeyboardPath::TabStop),
+        ("copy-machine-driver-gap-settings", KeyboardPath::TabStop),
         ("copy-machine-unlock", KeyboardPath::TabStop),
         ("copy-machine-dest-*", KeyboardPath::TabStop),
     ],
@@ -523,6 +527,10 @@ fn a_driver_the_machine_cannot_serve_is_blocked_in_the_preview_and_sends_nothing
         ids.contains(&"copy-machine-driver-gap".to_string()),
         "{ids:?}"
     );
+    assert!(
+        ids.contains(&"copy-machine-driver-gap-settings".to_string()),
+        "the driver gap offers the connection settings: {ids:?}"
+    );
     assert!(!ids.contains(&"copy-machine-ready".to_string()));
     opened.dialog.read_with(window, |dialog, cx| {
         assert!(!dialog.can_copy(cx), "Copy is disabled");
@@ -553,5 +561,62 @@ fn the_password_row_is_listed_and_the_password_travels_with_the_copy(cx: &mut Te
     assert_eq!(
         sent_copy(&opened.machine).expect("a copy was sent")["secrets"],
         serde_json::json!(["password"])
+    );
+}
+
+fn body(password: bool, tunnel: bool, proxy: bool) -> String {
+    Travelled {
+        password,
+        tunnel,
+        proxy,
+    }
+    .body("vps-eu")
+}
+
+#[test]
+fn the_success_toast_names_only_the_secrets_that_travelled() {
+    assert_eq!(
+        body(true, false, false),
+        "Stored in the secret store of vps-eu: the password. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(false, true, false),
+        "Stored in the secret store of vps-eu: the SSH tunnel credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(false, false, true),
+        "Stored in the secret store of vps-eu: the proxy credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(true, true, true),
+        "Stored in the secret store of vps-eu: the password, the SSH tunnel credentials, the proxy credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body(true, false, true),
+        "Stored in the secret store of vps-eu: the password, the proxy credentials. Hooks and Lua stayed here."
+    );
+    assert_eq!(body(false, false, false), "Hooks and Lua stayed here.");
+}
+
+#[test]
+fn the_profile_row_reads_name_driver_version_environment() {
+    let line = |version: Option<&str>, environment: Option<&str>| ProfileLine {
+        name: "shop-pg".to_string(),
+        driver_label: "PostgreSQL".to_string(),
+        server_version: version.map(str::to_string),
+        environment: environment.map(str::to_string),
+    };
+
+    assert_eq!(
+        profile_text(&line(Some("16.2"), Some("production"))),
+        "shop-pg · PostgreSQL 16.2 · Production"
+    );
+    assert_eq!(
+        profile_text(&line(None, Some("development"))),
+        "shop-pg · PostgreSQL · Development"
+    );
+    assert_eq!(
+        profile_text(&line(Some("16.2"), None)),
+        "shop-pg · PostgreSQL 16.2"
     );
 }

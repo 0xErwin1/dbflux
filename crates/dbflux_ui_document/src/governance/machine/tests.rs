@@ -46,7 +46,7 @@ fn detail_of(pending: &PendingApprovalSummary) -> ApprovalDetail {
         runs_as: Some("app_rw".to_string()),
         transaction_mode: "single_statement".to_string(),
         plan: ApprovalPlan {
-            language: Some("sql".to_string()),
+            language: Some("Sql".to_string()),
             text: Some("UPDATE public.orders SET status = 'refunded'".to_string()),
             arguments: serde_json::json!({}),
             redactions: 0,
@@ -719,25 +719,53 @@ fn the_plan_block_is_drawn_as_code(cx: &mut TestAppContext) {
         .map(|(_, node)| node.content_text().to_string())
         .expect("the plan is drawn");
 
-    assert!(plan.contains("UPDATE public.orders"), "{plan:?}");
+    assert!(plan.contains("UPDATE"), "{plan:?}");
+    assert!(plan.contains("public.orders"), "{plan:?}");
 }
 
 #[test]
 fn the_plan_is_colored_in_the_language_the_machine_names() {
     let mut detail = detail_of(&summary("a", "update_records", 100));
+    let (statement, language) = super::detail::plan_source(&detail);
     assert_eq!(
-        super::detail::plan_source(&detail),
-        (
-            "UPDATE public.orders SET status = 'refunded'".to_string(),
-            Some("sql".to_string())
-        )
+        language.as_deref(),
+        Some("sql"),
+        "the machine names the language by its variant (Sql); the grammar is sql"
     );
+    assert_eq!(statement, "UPDATE public.orders\nSET status = 'refunded'");
+
+    detail.plan.language = Some("MongoQuery".to_string());
+    let (shown, language) = super::detail::plan_source(&detail);
+    assert_eq!(language.as_deref(), Some("javascript"));
+    assert_eq!(
+        shown, "UPDATE public.orders SET status = 'refunded'",
+        "only a SQL statement is laid out"
+    );
+
+    detail.plan.language = Some("Klingon".to_string());
+    assert_eq!(super::detail::plan_source(&detail).1, None);
 
     detail.plan.text = None;
     detail.plan.arguments = serde_json::json!({ "table": "orders" });
     let (statement, language) = super::detail::plan_source(&detail);
     assert!(statement.contains("\"table\": \"orders\""), "{statement}");
     assert_eq!(language.as_deref(), Some("json"));
+}
+
+#[gpui::test]
+fn the_plan_statement_gets_syntax_colors_from_the_sql_grammar(cx: &mut TestAppContext) {
+    let (_opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    let detail = detail_of(&summary("a", "update_records", 100));
+    let (statement, language) = super::detail::plan_source(&detail);
+    let language = language.expect("the plan has a grammar");
+
+    dbflux_components::highlighting::register_languages();
+    let runs = window.update(|_, cx| bolt::syntax::highlight(&language, &statement, cx));
+
+    assert!(
+        runs.iter().any(|(_, style)| style.color.is_some()),
+        "the highlighter colors the statement: {runs:?}"
+    );
 }
 
 #[test]
@@ -749,6 +777,21 @@ fn an_environment_takes_the_tone_the_sidebar_gives_it() {
     assert_eq!(tone("staging"), BadgeTone::Warning);
     assert_eq!(tone("production"), BadgeTone::Danger);
     assert_eq!(tone("qa-lab"), BadgeTone::Neutral);
+}
+
+#[test]
+fn an_environment_the_machine_names_in_capitals_is_the_same_built_in_one() {
+    use dbflux_components::primitives::BadgeTone;
+
+    let tone = super::detail::environment_tone;
+    assert_eq!(tone("Development"), BadgeTone::Info);
+    assert_eq!(tone("Staging"), BadgeTone::Warning);
+    assert_eq!(tone("Production"), BadgeTone::Danger);
+    assert_eq!(
+        super::detail::known_environment("Development"),
+        super::detail::known_environment("development")
+    );
+    assert_eq!(super::detail::known_environment("Qa-Lab"), None);
 }
 
 #[gpui::test]
@@ -819,4 +862,43 @@ fn a_machine_notification_selects_its_call_in_the_open_view(cx: &mut TestAppCont
             .clone();
         assert_eq!(leftover, None, "the view consumed the request");
     });
+}
+
+#[test]
+fn a_statement_is_laid_out_on_lines_without_changing_a_character() {
+    use super::plan_layout::lay_out;
+
+    let one_line = "UPDATE public.orders SET status = 'refunded', note = 'a WHERE b', \
+        updated_at = now() WHERE status = 'failed' AND created_at BETWEEN 'a' AND 'b' \
+        OR id IN (SELECT id FROM t WHERE x = 1 AND y = 2)";
+    let laid_out = lay_out(one_line);
+
+    assert_eq!(
+        laid_out,
+        "UPDATE public.orders\n\
+         SET status = 'refunded', note = 'a WHERE b', updated_at = now()\n\
+         WHERE status = 'failed'\n  \
+         AND created_at BETWEEN 'a' AND 'b'\n  \
+         OR id IN (SELECT id FROM t WHERE x = 1 AND y = 2)"
+    );
+    let squeezed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        squeezed(&laid_out),
+        squeezed(one_line),
+        "only whitespace moved"
+    );
+
+    assert_eq!(
+        lay_out("DELETE FROM public.sessions WHERE id = 1"),
+        "DELETE FROM public.sessions\nWHERE id = 1"
+    );
+    assert_eq!(
+        lay_out("SELECT a FROM t WHERE b = 1"),
+        "SELECT a\nFROM t\nWHERE b = 1"
+    );
+    assert_eq!(lay_out("UPDATE t\nSET a = 1"), "UPDATE t\nSET a = 1");
+    assert_eq!(
+        lay_out("TRUNCATE TABLE public.orders"),
+        "TRUNCATE TABLE public.orders"
+    );
 }
