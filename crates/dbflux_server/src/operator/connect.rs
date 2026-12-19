@@ -47,20 +47,12 @@ pub(super) async fn connect_profile(
 
     let (resolved, password) = resolve_values(state, store, profile).await?;
     let ssh_secret = tunnel_secret(store, profile)?;
-    let transport = state.profile_manager.read().await.egress_transport();
     // A daemon that cannot plan a hop must not connect a profile that names
     // one: the driver would open the hop itself, as a listener (C6), or skip
-    // it. The daemon installs its transport at startup, so this is a guard
-    // against a wiring mistake, not a state a running daemon reaches.
-    let names_a_hop = crate::daemon::egress::names_a_proxy(&resolved)
-        || crate::daemon::egress::names_an_ssh_tunnel(&resolved);
-    if transport.is_none() && names_a_hop {
-        return Err(ChannelError::new(
-            error_code::EGRESS_UNVERIFIABLE,
-            "this daemon has no egress transport, so a profile that goes through a proxy or an \
-             SSH tunnel cannot be connected without a local listener",
-        ));
-    }
+    // it. The agent path asks the same state the same question.
+    let transport = state.egress.transport_for(&resolved).map_err(|failure| {
+        ChannelError::new(error_code::EGRESS_UNVERIFIABLE, failure.to_string())
+    })?;
     let requester = requester.to_string();
 
     // The hop (an SSH session, a proxy's login) is opened here, off the async

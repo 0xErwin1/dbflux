@@ -201,6 +201,65 @@ pub trait EgressTransport: Send + Sync {
     ) -> Result<EgressPlan, EgressFailure>;
 }
 
+/// Where a process stands on hops: whether it opens them itself or hands
+/// every driver a stream.
+///
+/// It lives on the state a process serves its clients from, not on a manager
+/// that is rebuilt when profiles reload, so the daemon's transport survives
+/// every rebuild.
+#[derive(Clone, Default)]
+pub enum EgressMode {
+    /// A desktop-style process: a driver opens the tunnel or proxy a profile
+    /// names itself, as a local listener.
+    #[default]
+    Local,
+    /// A daemon (C6): a listener is never opened. The transport plans every
+    /// hop; `None` is a daemon whose transport is not installed yet, which
+    /// connects no profile that names a hop.
+    Daemon(Option<std::sync::Arc<dyn EgressTransport>>),
+}
+
+impl EgressMode {
+    /// The transport that plans `profile`'s hop, `None` when the profile is
+    /// connected as it is.
+    ///
+    /// A daemon without a transport refuses a profile that names a hop: the
+    /// driver would open the hop itself as a listener, or skip it, so the
+    /// refusal is `Unverifiable` (`egress_unverifiable`) and never the
+    /// driver's own tunnel.
+    pub fn transport_for(
+        &self,
+        profile: &crate::ConnectionProfile,
+    ) -> Result<Option<std::sync::Arc<dyn EgressTransport>>, EgressFailure> {
+        match self {
+            Self::Local => Ok(None),
+            Self::Daemon(Some(transport)) => Ok(Some(std::sync::Arc::clone(transport))),
+            Self::Daemon(None) if profile.names_a_proxy() || profile.names_an_ssh_tunnel() => {
+                Err(EgressFailure::Unverifiable(
+                    "this daemon has no egress transport, so a profile that goes through a proxy \
+                     or an SSH tunnel cannot be connected without a local listener"
+                        .to_string(),
+                ))
+            }
+            Self::Daemon(None) => Ok(None),
+        }
+    }
+
+    pub fn is_daemon(&self) -> bool {
+        matches!(self, Self::Daemon(_))
+    }
+}
+
+impl fmt::Debug for EgressMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local => formatter.write_str("EgressMode::Local"),
+            Self::Daemon(Some(_)) => formatter.write_str("EgressMode::Daemon(transport)"),
+            Self::Daemon(None) => formatter.write_str("EgressMode::Daemon(none)"),
+        }
+    }
+}
+
 /// The TCP sockets this process holds in the `LISTEN` state, as
 /// `(port, socket inode)`.
 ///
@@ -316,6 +375,71 @@ mod tests {
             format!("{:?}", ProvidedStream::Unix(left)),
             "ProvidedStream::Unix"
         );
+    }
+
+    struct PassThrough;
+
+    impl EgressTransport for PassThrough {
+        fn plan(
+            &self,
+            profile: &crate::ConnectionProfile,
+            _requester: &str,
+        ) -> Result<EgressPlan, EgressFailure> {
+            Ok(EgressPlan {
+                profile: profile.clone(),
+                dialer: None,
+            })
+        }
+    }
+
+    fn profile_with_a_proxy() -> crate::ConnectionProfile {
+        let mut profile = crate::ConnectionProfile::new("p", crate::DbConfig::default_postgres());
+        profile.proxy_profile_id = Some(uuid::Uuid::new_v4());
+        profile
+    }
+
+    #[test]
+    fn a_local_process_leaves_every_profile_to_its_driver() {
+        let mode = EgressMode::Local;
+        assert!(
+            mode.transport_for(&profile_with_a_proxy())
+                .expect("planned")
+                .is_none()
+        );
+        assert!(!mode.is_daemon());
+    }
+
+    #[test]
+    fn a_daemon_with_a_transport_plans_every_profile_through_it() {
+        let mode = EgressMode::Daemon(Some(std::sync::Arc::new(PassThrough)));
+        let plain = crate::ConnectionProfile::new("p", crate::DbConfig::default_postgres());
+        assert!(mode.transport_for(&plain).expect("planned").is_some());
+        assert!(
+            mode.transport_for(&profile_with_a_proxy())
+                .expect("planned")
+                .is_some()
+        );
+        assert!(mode.is_daemon());
+    }
+
+    #[test]
+    fn a_daemon_without_a_transport_refuses_a_hop_and_connects_a_direct_profile() {
+        let mode = EgressMode::Daemon(None);
+        let plain = crate::ConnectionProfile::new("p", crate::DbConfig::default_postgres());
+        assert!(mode.transport_for(&plain).expect("planned").is_none());
+
+        let mut tunnelled = plain;
+        tunnelled.access_kind = Some(crate::AccessKind::Ssh {
+            ssh_tunnel_profile_id: uuid::Uuid::new_v4(),
+        });
+        for profile in [profile_with_a_proxy(), tunnelled] {
+            match mode.transport_for(&profile) {
+                Err(EgressFailure::Unverifiable(reason)) => {
+                    assert!(reason.contains("no egress transport"), "{reason}");
+                }
+                other => panic!("expected Unverifiable, got {:?}", other.map(|_| ())),
+            }
+        }
     }
 
     struct Fixed;

@@ -368,9 +368,26 @@ jobs:
         if: matrix.group == 'postgres'
         run: cargo test -p dbflux_driver_postgres --locked --test selected_schema_live -- --ignored
 
+      - name: Run PostgreSQL provided-stream live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_driver_postgres --locked --test provided_stream_live -- --ignored
+
+      # The SSH dialer tests start a throwaway sshd on a loopback port as the
+      # runner's own user, so they need the OpenSSH server binary and
+      # ssh-keygen but no service and no root configuration.
+      - name: Run SSH stream dialer integration tests
+        if: matrix.group == 'postgres'
+        run: |
+          sudo apt-get install -y openssh-server
+          cargo test -p dbflux_ssh --locked --lib dial:: -- --ignored
+
       - name: Run MySQL live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_mysql --locked --test live_integration -- --ignored
+
+      - name: Run MySQL provided-stream live integration tests
+        if: matrix.group == 'mysql-mongodb-redis'
+        run: cargo test -p dbflux_driver_mysql --locked --test provided_stream_live -- --ignored
 
       - name: Run MySQL query safety cancellation regression
         if: matrix.group == 'mysql-mongodb-redis'

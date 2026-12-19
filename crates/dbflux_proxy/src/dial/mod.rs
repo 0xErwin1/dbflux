@@ -113,7 +113,7 @@ impl ProxyDialer {
             ProxyAuth::Basic { username } => {
                 let password = password.ok_or_else(|| {
                     DbError::InvalidProfile(format!(
-                        "the proxy '{}' authenticates as '{username}' but no password was \
+                        "the proxy '{}' needs a password for its login but no password was \
                          provided for it",
                         profile.name
                     ))

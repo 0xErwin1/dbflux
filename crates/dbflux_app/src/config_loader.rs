@@ -1199,6 +1199,23 @@ pub fn delete_proxy_profile_at(
         .delete(&id.to_string())
 }
 
+/// The proxy profile `id` from the database at `db_path`, read through a
+/// connection of its own, or `None` when no such row exists.
+///
+/// A caller that needs one proxy (a daemon planning a hop on every connect)
+/// does not load every profile, tunnel, hook and setting to find it.
+pub fn load_proxy_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<Option<ProxyProfile>, dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?;
+    match repo.get(&id.to_string())? {
+        Some(dto) => proxy_from_dto(dto, &repo.auth_repo()),
+        None => Ok(None),
+    }
+}
+
 /// The repository upsert writes the profile row and its auth row in one
 /// transaction.
 fn save_proxy_profile_to(
@@ -2388,40 +2405,48 @@ fn load_proxy_profiles(
     let mut proxies = Vec::new();
 
     for dto in repo.all()? {
-        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
-            continue;
-        };
-        let auth = match dto.auth_kind.as_str() {
-            // A proxy left out of the list would make every connection that
-            // references it dial direct, so a failed read stops the load.
-            "basic" => match auth_repo.get(&dto.id)? {
-                Some(auth_dto) => dbflux_core::ProxyAuth::Basic {
-                    username: auth_dto.username.unwrap_or_default(),
-                },
-                None => dbflux_core::ProxyAuth::None,
-            },
-            _ => dbflux_core::ProxyAuth::None,
-        };
-        let kind = match dto.kind.to_lowercase().as_str() {
-            "http" => dbflux_core::ProxyKind::Http,
-            "https" => dbflux_core::ProxyKind::Https,
-            "socks5" | "socks" => dbflux_core::ProxyKind::Socks5,
-            _ => dbflux_core::ProxyKind::Http,
-        };
-        proxies.push(ProxyProfile {
-            id,
-            name: dto.name,
-            kind,
-            host: dto.host,
-            port: dto.port as u16,
-            auth,
-            no_proxy: dto.no_proxy,
-            enabled: dto.enabled,
-            save_secret: dto.save_secret,
-        });
+        proxies.extend(proxy_from_dto(dto, auth_repo)?);
     }
 
     Ok(proxies)
+}
+
+/// One stored proxy row as a profile; a row whose id is not a UUID is skipped.
+fn proxy_from_dto(
+    dto: dbflux_storage::repositories::proxy_profiles::ProxyProfileDto,
+    auth_repo: &dbflux_storage::repositories::proxy_auth::ProxyAuthRepository,
+) -> Result<Option<ProxyProfile>, dbflux_storage::error::StorageError> {
+    let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+        return Ok(None);
+    };
+    let auth = match dto.auth_kind.as_str() {
+        // A proxy left out of the list would make every connection that
+        // references it dial direct, so a failed read stops the load.
+        "basic" => match auth_repo.get(&dto.id)? {
+            Some(auth_dto) => dbflux_core::ProxyAuth::Basic {
+                username: auth_dto.username.unwrap_or_default(),
+            },
+            None => dbflux_core::ProxyAuth::None,
+        },
+        _ => dbflux_core::ProxyAuth::None,
+    };
+    let kind = match dto.kind.to_lowercase().as_str() {
+        "http" => dbflux_core::ProxyKind::Http,
+        "https" => dbflux_core::ProxyKind::Https,
+        "socks5" | "socks" => dbflux_core::ProxyKind::Socks5,
+        _ => dbflux_core::ProxyKind::Http,
+    };
+    Ok(Some(ProxyProfile {
+        id,
+        name: dto.name,
+        kind,
+        host: dto.host,
+        port: dto.port as u16,
+        auth,
+        no_proxy: dto.no_proxy,
+        enabled: dto.enabled,
+        save_secret: dto.save_secret,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -4629,6 +4654,7 @@ mod tests {
 
     mod round_trips {
         use super::command_hook;
+        use crate::config_loader::load_proxy_profile_at;
         use crate::config_loader::{
             AuthProfileRow, HookDefinitionSave, delete_auth_profile, delete_auth_profile_at,
             delete_proxy_profile_at, delete_ssh_tunnel_at, load_config, save_auth_profile,
@@ -4803,6 +4829,29 @@ mod tests {
             let from_path = load_config(&fresh_reader(&by_path)).expect("load");
             assert_eq!(from_path.proxy_profiles, vec![profile]);
             assert_eq!(from_path.proxy_profiles, from_runtime.proxy_profiles);
+        }
+
+        #[test]
+        fn one_proxy_is_read_by_id_as_the_full_load_reads_it() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let wanted = basic_proxy();
+            let other = proxy(ProxyKind::Http, ProxyAuth::None, None, false);
+            save_proxy_profiles(&writer, &[wanted.clone(), other.clone()]).expect("seed");
+            let path = writer.dbflux_db_path();
+
+            assert_eq!(
+                load_proxy_profile_at(path, wanted.id).expect("read"),
+                Some(wanted.clone())
+            );
+            assert_eq!(
+                load_proxy_profile_at(path, other.id).expect("read"),
+                Some(other)
+            );
+            assert_eq!(
+                load_proxy_profile_at(path, Uuid::new_v4()).expect("read"),
+                None,
+                "an id with no row is absent, not an error"
+            );
         }
 
         /// Saving one profile writes that record only, and never deletes.

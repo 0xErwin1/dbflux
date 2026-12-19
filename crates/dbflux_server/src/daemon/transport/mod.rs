@@ -22,7 +22,8 @@
 //!   anything is dialled.
 //!
 //! The hop is audited with who asked, the profile, the target and the hop's
-//! address. Credentials never reach the row.
+//! address, and a hop that cannot be recorded is refused. Credentials never
+//! reach the row.
 
 #[cfg(test)]
 mod tests;
@@ -43,12 +44,12 @@ use dbflux_ssh::dial::SshStreamDialer;
 use secrecy::SecretString;
 use uuid::Uuid;
 
-use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress, names_a_proxy, names_an_ssh_tunnel};
+use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
 use crate::store::{SecretStoreHandle, StoreError, secrets_locked_message};
 
-/// How long the audit row of a hop may take to write before it is abandoned
-/// and logged: the connection does not wait on its own accounting for longer.
+/// How long the audit row of a hop may take to write before the connection is
+/// refused for want of its record.
 const HOP_AUDIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The daemon's egress transport.
@@ -60,6 +61,10 @@ pub(crate) struct DaemonTransports {
     /// Where the bastion's recorded keys live, when not the daemon's own
     /// store (a test passes its own).
     known_hosts: Option<PathBuf>,
+    /// Replaces the runtime's audit service as the hop's sink, so a test can
+    /// make the write fail.
+    #[cfg(test)]
+    audit_sink: Option<Arc<dyn EventSink>>,
 }
 
 impl DaemonTransports {
@@ -70,6 +75,8 @@ impl DaemonTransports {
             drivers: Arc::clone(&state.driver_registry),
             runtime: Arc::clone(&state.runtime),
             known_hosts: None,
+            #[cfg(test)]
+            audit_sink: None,
         }
     }
 
@@ -114,7 +121,7 @@ impl DaemonTransports {
                 target,
                 None,
                 "matched the proxy's no_proxy list",
-            );
+            )?;
             return Ok(EgressPlan {
                 profile: direct,
                 dialer: None,
@@ -130,7 +137,7 @@ impl DaemonTransports {
         let dialer = ProxyDialer::from_profile(&proxy, password.as_ref())
             .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
         let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
-        self.audit(requester, profile, target, Some(&dialer), "");
+        self.audit(requester, profile, target, Some(&dialer), "")?;
         Ok(EgressPlan {
             profile: direct,
             dialer: Some(dialer),
@@ -184,7 +191,7 @@ impl DaemonTransports {
         if matches!(direct.access_kind, Some(AccessKind::Ssh { .. })) {
             direct.access_kind = None;
         }
-        self.audit(requester, profile, &target, Some(&dialer), "");
+        self.audit(requester, profile, &target, Some(&dialer), "")?;
         Ok(EgressPlan {
             profile: direct,
             dialer: Some(dialer),
@@ -239,9 +246,10 @@ impl DaemonTransports {
         read_proxy(path, id)
     }
 
-    /// One row for the hop, written within a bound. A row that cannot be
-    /// written is logged and the connection goes on: the audit trail is a
-    /// record of the hop, not a gate on it.
+    /// One row for the hop, written within a bound. The row gates the
+    /// connection: a hop the audit trail cannot record is refused (fail
+    /// closed), and the dialer the caller holds is dropped with the refusal,
+    /// which closes the hop.
     fn audit(
         &self,
         requester: &str,
@@ -249,25 +257,36 @@ impl DaemonTransports {
         target: &str,
         dialer: Option<&Arc<dyn StreamDialer>>,
         note: &str,
-    ) {
+    ) -> Result<(), EgressFailure> {
         let via = dialer
             .map(|dialer| dialer.route().via)
             .unwrap_or_else(|| "no proxy".to_string());
         let event = hop_event(requester, profile, target, &via, note);
-        let sink: Arc<dyn EventSink> = {
-            let runtime = self.runtime.blocking_read();
-            Arc::new(
-                runtime
-                    .audit_service()
-                    .with_write_deadline(HOP_AUDIT_DEADLINE),
-            )
-        };
-        if let Err(error) = sink.record(event) {
+        let sink = self.audit_sink();
+        sink.record(event).map(drop).map_err(|error| {
             log::warn!(
                 "unable to record the egress hop of '{}': {error}",
                 profile.name
             );
+            EgressFailure::Failed(format!(
+                "the hop of '{}' could not be recorded in the audit trail, so the connection is \
+                 refused: {error}",
+                profile.name
+            ))
+        })
+    }
+
+    fn audit_sink(&self) -> Arc<dyn EventSink> {
+        #[cfg(test)]
+        if let Some(sink) = &self.audit_sink {
+            return Arc::clone(sink);
         }
+        let runtime = self.runtime.blocking_read();
+        Arc::new(
+            runtime
+                .audit_service()
+                .with_write_deadline(HOP_AUDIT_DEADLINE),
+        )
     }
 }
 
@@ -280,7 +299,7 @@ impl EgressTransport for DaemonTransports {
         if let Err(refusal) = check_hop_egress(&self.drivers, profile) {
             return Err(EgressFailure::Unverifiable(refusal.to_string()));
         }
-        match (names_a_proxy(profile), names_an_ssh_tunnel(profile)) {
+        match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
             (true, _) => self.plan_proxy(profile, requester),
             (false, true) => self.plan_ssh(profile, requester),
             (false, false) => Ok(EgressPlan {
@@ -312,21 +331,11 @@ fn pinned_fingerprint(profile: &ConnectionProfile) -> Result<Option<String>, Egr
         .map_err(|error| EgressFailure::Failed(error.to_string()))
 }
 
-/// The proxy row `id` from the daemon's own database.
+/// The proxy row `id` from the daemon's own database, by id: the lookup
+/// reads that one row and not the whole configuration.
 fn read_proxy(path: &Path, id: Uuid) -> Result<ProxyProfile, EgressFailure> {
-    let runtime =
-        dbflux_storage::StorageRuntime::for_path(path.to_path_buf()).map_err(|error| {
-            EgressFailure::Failed(format!(
-                "cannot open the daemon's profile database: {error}"
-            ))
-        })?;
-    let loaded = dbflux_app::config_loader::load_config(&runtime).map_err(|error| {
-        EgressFailure::Failed(format!("cannot read the proxy profiles: {error}"))
-    })?;
-    loaded
-        .proxy_profiles
-        .into_iter()
-        .find(|proxy| proxy.id == id)
+    dbflux_app::config_loader::load_proxy_profile_at(path, id)
+        .map_err(|error| EgressFailure::Failed(format!("cannot read the proxy profile: {error}")))?
         .ok_or_else(|| {
             EgressFailure::Unverifiable(format!(
                 "the proxy profile {id} the profile names is not on this daemon"

@@ -166,26 +166,6 @@ impl fmt::Display for HopRefusal {
 
 impl std::error::Error for HopRefusal {}
 
-/// Whether the profile names a proxy to reach its database through.
-pub(crate) fn names_a_proxy(profile: &ConnectionProfile) -> bool {
-    profile.proxy_profile_id.is_some()
-        || matches!(
-            profile.access_kind,
-            Some(dbflux_core::AccessKind::Proxy { .. })
-        )
-}
-
-/// Whether the profile names an SSH tunnel to reach its database through,
-/// inline or by reference.
-pub(crate) fn names_an_ssh_tunnel(profile: &ConnectionProfile) -> bool {
-    profile.config.ssh_tunnel().is_some()
-        || profile.config.ssh_tunnel_profile_id().is_some()
-        || matches!(
-            profile.access_kind,
-            Some(dbflux_core::AccessKind::Ssh { .. })
-        )
-}
-
 /// Decides whether the daemon can give the profile's hop a stream.
 ///
 /// A profile that goes direct always passes. One that names a proxy or an SSH
@@ -197,8 +177,8 @@ pub(crate) fn check_hop_egress(
     drivers: &HashMap<String, Arc<dyn DbDriver>>,
     profile: &ConnectionProfile,
 ) -> Result<(), HopRefusal> {
-    let proxy = names_a_proxy(profile);
-    let tunnel = names_an_ssh_tunnel(profile);
+    let proxy = profile.names_a_proxy();
+    let tunnel = profile.names_an_ssh_tunnel();
     if !proxy && !tunnel {
         return Ok(());
     }
@@ -290,7 +270,6 @@ pub(crate) fn harden_profile(profile: &mut ConnectionProfile) -> Result<(), Egre
 /// connect path already reports, so no session can open on it.
 pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
     let mut manager = state.profile_manager.write().await;
-    let egress_transport = manager.egress_transport();
     let mut profiles = manager.profiles.clone();
     let mut load_errors = HashMap::new();
     for profile in &mut profiles {
@@ -320,7 +299,4 @@ pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
         }
     }
     *manager = ProfileManager::with_profiles_and_errors(profiles, load_errors);
-    if let Some(transport) = egress_transport {
-        manager.set_egress_transport(transport);
-    }
 }

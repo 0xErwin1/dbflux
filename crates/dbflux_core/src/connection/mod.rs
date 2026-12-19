@@ -99,8 +99,8 @@ pub use proxy::{ProxyAuth, ProxyKind, ProxyProfile, host_matches_no_proxy};
 pub use proxy_manager::ProxyManager;
 pub use ssh_tunnel_manager::SshTunnelManager;
 pub use transport::{
-    EgressFailure, EgressPlan, EgressTransport, ProvidedStream, StreamDialer, TransportKind,
-    TransportRoute, own_listening_tcp_sockets,
+    EgressFailure, EgressMode, EgressPlan, EgressTransport, ProvidedStream, StreamDialer,
+    TransportKind, TransportRoute, own_listening_tcp_sockets,
 };
 pub use tree::{ConnectionTree, ConnectionTreeNode, ConnectionTreeNodeKind};
 pub use tree_manager::{ConnectionTreeManager, TreeSnapshotSink};

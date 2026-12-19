@@ -561,10 +561,17 @@ fn an_https_proxy_is_refused_with_the_reason() {
 
 #[test]
 fn a_login_without_its_password_is_refused() {
-    let error = ProxyDialer::from_profile(&profile(ProxyKind::Http, 3128, basic("user")), None)
-        .unwrap_err();
+    let error =
+        ProxyDialer::from_profile(&profile(ProxyKind::Http, 3128, basic("alice-login")), None)
+            .unwrap_err();
 
-    assert!(error_text(error).contains("no password"));
+    let message = error_text(error);
+    assert!(message.contains("no password"), "{message}");
+    assert!(message.contains("'corp'"), "the proxy is named: {message}");
+    assert!(
+        !message.contains("alice-login"),
+        "the login name is a credential and stays out of the error: {message}"
+    );
 }
 
 #[test]
@@ -598,4 +605,88 @@ fn a_dead_proxy_fails_to_connect_with_the_proxy_named() {
     let message = error_text(dialer.dial("db.internal", 5432).unwrap_err());
 
     assert!(message.contains(&format!("127.0.0.1:{port}")), "{message}");
+}
+
+// --- logging ----------------------------------------------------------------
+
+mod capture {
+    use std::sync::{Mutex, Once};
+
+    struct Capture(Mutex<Vec<String>>);
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if let Ok(mut records) = self.0.lock() {
+                records.push(format!("{} {}", record.target(), record.args()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
+    static INSTALL: Once = Once::new();
+
+    /// Installs the process-wide capturing logger once.
+    pub(super) fn install() {
+        INSTALL.call_once(|| {
+            log::set_logger(&CAPTURE).expect("no other logger in this test binary");
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+    }
+
+    pub(super) fn records() -> Vec<String> {
+        CAPTURE.0.lock().expect("capture lock").clone()
+    }
+}
+
+#[test]
+fn a_proxy_password_reaches_no_log_record_whether_the_proxy_refuses_or_accepts() {
+    capture::install();
+    log::info!("capture-sentinel");
+
+    let refusing = FakeProxy::spawn(|mut stream| {
+        read_request_head(&mut stream);
+        stream
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"corp\"\r\n\r\n",
+            )
+            .unwrap();
+    });
+    let accepting = FakeProxy::spawn(|mut stream| {
+        read_request_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+    });
+    for port in [refusing.port, accepting.port] {
+        let dialer = ProxyDialer::from_profile(
+            &profile(ProxyKind::Http, port, basic("user")),
+            Some(&secret("hunter2-secret")),
+        )
+        .unwrap();
+        // The outcome is the other tests' business; this one reads the logs.
+        let _outcome = dialer.dial("db.internal", 5432);
+    }
+    refusing.finish();
+    accepting.finish();
+
+    let encoded = crate::base64_encode(b"user:hunter2-secret");
+    let records = capture::records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.contains("capture-sentinel")),
+        "the capturing logger is installed: {records:?}"
+    );
+    for record in &records {
+        assert!(!record.contains("hunter2-secret"), "{record}");
+        assert!(!record.contains("dXNlcjpo"), "{record}");
+        assert!(!record.contains(&encoded), "{record}");
+    }
 }

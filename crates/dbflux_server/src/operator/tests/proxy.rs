@@ -483,21 +483,25 @@ async fn startup_hardening_records_why_an_ambiguous_profile_does_not_connect() {
     );
     assert_eq!(manager.profiles.len(), 1, "the profile is kept");
     assert!(
-        manager.egress_transport().is_some(),
-        "hardening keeps the daemon's egress transport"
+        matches!(
+            harness.server.state.egress,
+            dbflux_core::EgressMode::Daemon(Some(_))
+        ),
+        "the transport lives on the state, so rebuilding the profiles cannot drop it"
     );
 }
 
 #[tokio::test]
 async fn a_daemon_without_an_egress_transport_never_connects_a_profile_that_names_a_hop() {
     let proxy = FakeProxy::established();
-    let harness = through(basic_row(&proxy), ProfileSetup::default()).await;
-    {
-        let mut manager = harness.server.state.profile_manager.write().await;
-        let profiles = manager.profiles.clone();
-        *manager =
-            dbflux_core::ProfileManager::with_profiles_and_errors(profiles, Default::default());
-    }
+    let harness = through(
+        basic_row(&proxy),
+        ProfileSetup {
+            without_egress_transport: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
     let mut peer = harness.full_peer().await;
     let session = peer.open_session(&harness.profile_id).await;
 

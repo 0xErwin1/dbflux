@@ -1467,8 +1467,10 @@ impl McpConnectionFactory {
     }
 
     /// Asks the daemon's egress transport how the profile reaches its
-    /// database. Without one (a desktop-style run) the profile is unchanged
-    /// and the driver opens whatever hop the profile names, as before.
+    /// database. A desktop-style run has none and the driver opens whatever
+    /// hop the profile names, as before. A daemon whose transport is missing
+    /// refuses a profile that names a hop with `egress_unverifiable`, never
+    /// leaving the hop to the driver's own listener.
     async fn plan_egress(
         &self,
         profile: dbflux_core::ConnectionProfile,
@@ -1479,7 +1481,16 @@ impl McpConnectionFactory {
         ),
         String,
     > {
-        let transport = self.state.profile_manager.read().await.egress_transport();
+        let transport =
+            self.state
+                .egress
+                .transport_for(&profile)
+                .map_err(|failure| match failure {
+                    dbflux_core::EgressFailure::Unverifiable(reason) => {
+                        format!("egress_unverifiable: {reason}")
+                    }
+                    other => other.to_string(),
+                })?;
         let Some(transport) = transport else {
             return Ok((profile, None));
         };
@@ -2857,6 +2868,7 @@ mod tests {
             secret_manager: Arc::new(dbflux_core::SecretManager::new(secret_store)),
             mcp_enabled_by_default: true,
             hooks_enabled: true,
+            egress: dbflux_core::EgressMode::Local,
             profile_store_path: None,
         }
     }
@@ -4330,12 +4342,8 @@ mod tests {
         profile
     }
 
-    async fn install_egress(state: &ServerState, transport: Arc<StubEgress>) {
-        state
-            .profile_manager
-            .write()
-            .await
-            .set_egress_transport(transport);
+    fn install_egress(state: &mut ServerState, transport: Arc<StubEgress>) {
+        state.egress = dbflux_core::EgressMode::Daemon(Some(transport));
     }
 
     #[tokio::test]
@@ -4349,9 +4357,9 @@ mod tests {
             ValueRef::literal("pipeline-password"),
         );
         let connection_id = profile.id.to_string();
-        let state = test_state_with_driver("postgres", driver_handle, profile);
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
         let transport = StubEgress::taking_the_proxy_out();
-        install_egress(&state, transport.clone()).await;
+        install_egress(&mut state, transport.clone());
         let client_id = state.client_id.clone();
 
         McpConnectionFactory::new(state)
@@ -4387,8 +4395,8 @@ mod tests {
         let mut profile = ConnectionProfile::new("tunnelled-pg", DbConfig::default_postgres());
         profile.save_password = false;
         let connection_id = profile.id.to_string();
-        let state = test_state_with_driver("postgres", driver_handle, profile);
-        install_egress(&state, StubEgress::taking_the_proxy_out()).await;
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        install_egress(&mut state, StubEgress::taking_the_proxy_out());
 
         McpConnectionFactory::new(state)
             .connect(&connection_id, None)
@@ -4405,14 +4413,13 @@ mod tests {
         let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
         let profile = proxied_profile();
         let connection_id = profile.id.to_string();
-        let state = test_state_with_driver("postgres", driver_handle, profile);
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
         install_egress(
-            &state,
+            &mut state,
             StubEgress::refusing(dbflux_core::EgressFailure::Unverifiable(
                 "the proxy cannot be verified".to_string(),
             )),
-        )
-        .await;
+        );
 
         let error = McpConnectionFactory::new(state)
             .connect(&connection_id, None)
@@ -4423,6 +4430,46 @@ mod tests {
         assert!(error.contains("the proxy cannot be verified"), "{error}");
         assert!(driver.transported.lock().expect("transported").is_empty());
         assert!(driver.invocations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_a_transport_refuses_a_profile_that_names_a_hop_and_the_driver_never_connects()
+     {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let profile = proxied_profile();
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        state.egress = dbflux_core::EgressMode::Daemon(None);
+
+        let error = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .err()
+            .expect("a daemon that cannot plan the hop refuses the profile");
+
+        assert!(error.contains("egress_unverifiable"), "{error}");
+        assert!(
+            driver.transported.lock().expect("transported").is_empty()
+                && driver.invocations().is_empty(),
+            "the driver was not left to open the hop itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_a_transport_still_connects_a_profile_with_no_hop() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = ConnectionProfile::new("plain-pg", DbConfig::default_postgres());
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        state.egress = dbflux_core::EgressMode::Daemon(None);
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("a direct profile does not need a transport");
     }
 
     #[tokio::test]

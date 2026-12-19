@@ -662,6 +662,9 @@ pub(super) struct ProfileSetup {
     pub(super) event_poll: Option<Duration>,
     /// Whether the server has a profile database a copy can be saved into.
     pub(super) with_profile_store: bool,
+    /// Whether the daemon never installs its egress transport, as a wiring
+    /// mistake would leave it.
+    pub(super) without_egress_transport: bool,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -843,7 +846,7 @@ impl Harness {
             }),
         );
 
-        let state = ServerState {
+        let mut state = ServerState {
             client_id: "operator-test".to_string(),
             runtime: Arc::new(RwLock::new(runtime)),
             profile_manager: Arc::new(RwLock::new(
@@ -867,6 +870,7 @@ impl Harness {
             profile_store_path: profile_database.clone(),
             closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hooks_enabled: false,
+            egress: dbflux_core::EgressMode::Daemon(None),
         };
 
         // The daemon wires its egress transport once at startup; the harness
@@ -894,11 +898,9 @@ impl Harness {
             &state,
             store.clone(),
         ));
-        state
-            .profile_manager
-            .write()
-            .await
-            .set_egress_transport(transports);
+        if !setup.without_egress_transport {
+            state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
+        }
         let mut server =
             OperatorServer::new(state, store, DaemonLimits::new(8, Duration::from_secs(120)));
         if let Some(ttl) = setup.cursor_ttl {

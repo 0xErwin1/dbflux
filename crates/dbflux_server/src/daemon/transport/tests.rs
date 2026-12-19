@@ -34,6 +34,7 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
             drivers: Arc::new(drivers),
             runtime: Arc::new(tokio::sync::RwLock::new(runtime)),
             known_hosts: Some(scratch.path().join("known_hosts")),
+            audit_sink: None,
         },
         scratch,
     )
@@ -156,4 +157,53 @@ fn the_audit_row_of_a_hop_names_who_what_and_how_and_carries_no_credential() {
     );
     let details = event.details_json.clone().expect("details");
     assert!(details.contains("proxy.internal:1080"), "{details}");
+}
+
+struct FailingSink;
+
+impl dbflux_core::observability::EventSink for FailingSink {
+    fn record(
+        &self,
+        _event: dbflux_core::observability::types::EventRecord,
+    ) -> Result<
+        dbflux_core::observability::types::EventRecord,
+        dbflux_core::observability::EventSinkError,
+    > {
+        Err(dbflux_core::observability::EventSinkError::Storage(
+            "the audit database is read-only".to_string(),
+        ))
+    }
+}
+
+#[test]
+fn a_hop_whose_audit_row_cannot_be_written_is_refused() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let database = scratch.path().join("dbflux.db");
+    dbflux_storage::StorageRuntime::for_path(database.clone()).expect("profile database");
+    let mut proxy = dbflux_core::ProxyProfile::new("corp-proxy", dbflux_core::ProxyKind::Socks5);
+    proxy.host = "127.0.0.1".to_string();
+    proxy.port = 1;
+    proxy.no_proxy = Some("db.internal".to_string());
+    dbflux_app::config_loader::save_proxy_profile_at(&database, &proxy).expect("proxy row");
+    let (mut planner, _scratch) = transports(Some(database));
+    let mut profile = postgres();
+    if let DbConfig::Postgres { host, .. } = &mut profile.config {
+        *host = "db.internal".to_string();
+    }
+    profile.proxy_profile_id = Some(proxy.id);
+
+    // With a working sink the planned hop is accepted.
+    planner
+        .plan(&profile, "operator-uid-1")
+        .expect("recorded hop");
+
+    planner.audit_sink = Some(Arc::new(FailingSink));
+    let failure = refusal(planner.plan(&profile, "operator-uid-1"));
+
+    assert!(
+        matches!(&failure, EgressFailure::Failed(reason)
+            if reason.contains("audit trail") && reason.contains("refused")
+                && reason.contains("read-only")),
+        "{failure}"
+    );
 }

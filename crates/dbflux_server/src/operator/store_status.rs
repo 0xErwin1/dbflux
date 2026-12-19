@@ -39,7 +39,7 @@ fn needs_the_store(profile: &ConnectionProfile) -> bool {
         .config
         .ssh_tunnel()
         .is_some_and(|tunnel| matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password));
-    through_a_ref || tunnel_password || crate::daemon::egress::names_a_proxy(profile)
+    through_a_ref || tunnel_password || profile.names_a_proxy()
 }
 
 impl OperatorServer {

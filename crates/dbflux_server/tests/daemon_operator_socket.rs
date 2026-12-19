@@ -2695,7 +2695,7 @@ fn a_saved_ssh_tunnel_is_copied_inline_with_its_password_in_the_store() {
 }
 
 #[test]
-fn a_saved_proxy_is_copied_with_the_profile_and_refuses_to_connect_as_unverifiable() {
+fn a_saved_proxy_is_copied_with_the_profile_and_the_connect_dials_the_stored_proxy() {
     let scratch = tempfile::tempdir().expect("the store's directory");
     let (daemon, mut client) = start_with_unlocked_store_declaring(scratch.path(), INLINE_ACCESS);
     let proxy = saved_basic_proxy();
@@ -2761,14 +2761,19 @@ fn a_saved_proxy_is_copied_with_the_profile_and_refuses_to_connect_as_unverifiab
     );
 
     // Connecting dials the stored proxy, with its stored password, through a
-    // stream the daemon provides (C6). The proxy host does not resolve, so the
-    // connect fails naming the proxy: a direct connection that skipped the hop
-    // would have failed on the database host instead.
+    // stream the daemon provides (C6): the copy is not refused as unverifiable.
+    // The proxy host does not resolve, so the connect fails naming the proxy,
+    // as `connect_failed`: a direct connection that skipped the hop would have
+    // failed on the database host instead.
     let session = client.open_session(&new_id);
     let (answer, raw) = client.execute(&session, "SELECT 1");
     assert_eq!(answer["type"], "error", "{raw}");
     assert_eq!(answer["code"], "connect_failed", "{raw}");
     assert!(raw.contains("proxy.corp.invalid"), "{raw}");
+    assert!(
+        !raw.contains("egress_unverifiable"),
+        "the hop is served, not refused: {raw}"
+    );
     assert!(!raw.contains(PLANTED_SECRET), "{raw}");
     drop(daemon);
 }

@@ -1990,6 +1990,20 @@ impl ConnectionProfile {
         driver_requires_password && !self.save_password && !self.value_refs.contains_key("password")
     }
 
+    /// Whether the profile names a proxy to reach its database through.
+    pub fn names_a_proxy(&self) -> bool {
+        self.proxy_profile_id.is_some()
+            || matches!(self.access_kind, Some(AccessKind::Proxy { .. }))
+    }
+
+    /// Whether the profile names an SSH tunnel to reach its database
+    /// through, inline or by reference.
+    pub fn names_an_ssh_tunnel(&self) -> bool {
+        self.config.ssh_tunnel().is_some()
+            || self.config.ssh_tunnel_profile_id().is_some()
+            || matches!(self.access_kind, Some(AccessKind::Ssh { .. }))
+    }
+
     /// Returns true if this profile uses the new connect pipeline
     /// (has auth profile, value refs, or unified access method).
     pub fn uses_pipeline(&self) -> bool {

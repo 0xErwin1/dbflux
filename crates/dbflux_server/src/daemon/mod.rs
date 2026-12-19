@@ -244,11 +244,7 @@ async fn start_serving(
     // connect path, the agents' and the operator's, asks this transport how a
     // profile reaches its database and hands the driver a stream.
     let transports = std::sync::Arc::new(transport::DaemonTransports::new(&state, store.clone()));
-    state
-        .profile_manager
-        .write()
-        .await
-        .set_egress_transport(transports);
+    state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
 
     let agent_policy = PeerPolicy::from_identity_map(settings.identities());
     let limits: DaemonLimits = settings.limits().clone();

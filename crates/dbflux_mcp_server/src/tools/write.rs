@@ -1075,6 +1075,7 @@ mod tests {
             secret_manager: Arc::new(SecretManager::new(Box::new(NoopSecretStore))),
             mcp_enabled_by_default: true,
             hooks_enabled: true,
+            egress: dbflux_core::EgressMode::Local,
             profile_store_path: None,
         }
     }
