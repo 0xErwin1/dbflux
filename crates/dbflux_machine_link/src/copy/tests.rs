@@ -35,6 +35,7 @@ fn source(profile: ConnectionProfile) -> CopySource {
     CopySource {
         profile,
         driver_label: "PostgreSQL 16".to_string(),
+        driver_support: DriverSupport::Served,
         auth_profile_name: None,
         ssh_tunnel: None,
         proxy: None,
@@ -647,4 +648,68 @@ fn a_reply_that_is_not_about_a_copy_is_a_refusal_not_a_success() {
         interpret_copy_reply(&OperatorReply::StoreUnlocked),
         CopyOutcome::Refused { .. }
     ));
+}
+
+#[test]
+fn a_driver_the_machine_cannot_serve_blocks_the_copy_and_names_what_it_serves() {
+    let mut unserved = source(postgres("db.example.test", Some("verify-full")));
+    unserved.driver_label = "SQLite".to_string();
+    unserved.driver_support = DriverSupport::Unserved {
+        served: vec!["PostgreSQL".to_string(), "MySQL".to_string()],
+    };
+
+    let preview = unserved.preview();
+
+    assert_eq!(
+        preview.driver_gap,
+        Some(DriverGap {
+            driver_label: "SQLite".to_string(),
+            served: vec!["PostgreSQL".to_string(), "MySQL".to_string()],
+        })
+    );
+    assert!(preview.refusals.is_empty(), "a driver gap is not a value");
+    assert!(!preview.can_copy());
+    assert_eq!(
+        build_copy_op(&unserved, "shop-eu", CopySecrets::default()).unwrap_err(),
+        CopyBuildError::Blocked
+    );
+}
+
+#[test]
+fn a_served_driver_has_no_gap_and_copies() {
+    let served = source(postgres("db.example.test", Some("verify-full")));
+
+    let preview = served.preview();
+
+    assert_eq!(preview.driver_gap, None);
+    assert!(preview.can_copy());
+    assert!(!preview.refused_at_connect());
+}
+
+#[test]
+fn an_unverified_tls_mode_is_refused_at_connect_but_still_copies() {
+    let prefer = source(postgres("db.example.test", Some("prefer")));
+
+    let preview = prefer.preview();
+
+    assert!(preview.refused_at_connect());
+    assert!(preview.can_copy());
+}
+
+#[test]
+fn a_saved_password_is_listed_and_travels_as_the_password_secret() {
+    let copying = source(postgres("db.example.test", Some("verify-full")));
+    let secrets = CopySecrets {
+        password: Some(SecretValue::new("hunter2".to_string())),
+        ..CopySecrets::default()
+    };
+
+    assert!(copying.preview().password);
+    let OperatorOp::CopyProfile { secrets, .. } =
+        build_copy_op(&copying, "shop-eu", secrets).expect("the copy builds")
+    else {
+        panic!("a copy request");
+    };
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0].field, "password");
 }

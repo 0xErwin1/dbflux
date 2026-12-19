@@ -7,16 +7,23 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_lead};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Text};
 use dbflux_components::tokens::{Heights, ModalMetrics, Spacing};
-use dbflux_machine_link::UnlockPhase;
+use dbflux_machine_link::{UnlockPhase, Waiting};
 use gpui::prelude::*;
 use gpui::{AnyElement, ClickEvent, ClipboardItem, Context, Div, FontWeight, Window, div, px};
 use gpui_component::ActiveTheme;
 
-use super::UnlockMachineDialog;
+use super::{UnlockMachineDialog, join_names};
 use crate::machines::model::StoreKind;
 use crate::machines::{escape_hint, execute_hint};
 
 const DIALOG_WIDTH: f32 = 600.0;
+
+/// How a message under the passphrase field reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldTone {
+    Danger,
+    Warning,
+}
 
 /// What a machine without a store is told to run.
 const STORE_INIT_COMMAND: &str = "dbflux-server store init";
@@ -50,20 +57,40 @@ fn info_line(icon: AppIcon, title: String, text: String, cx: &gpui::App) -> AnyE
 }
 
 impl UnlockMachineDialog {
-    fn waiting_names(&self, cx: &gpui::App) -> Vec<String> {
-        self.target
-            .as_ref()
-            .map(|target| {
-                self.panel
-                    .read(cx)
-                    .profile_names_needing_secrets(&target.machine_id)
-            })
-            .unwrap_or_default()
+    /// What the last attempt says under the passphrase field: the wrong
+    /// passphrase in the danger color, a wait in the warning one.
+    fn field_message(&self) -> Option<(FieldTone, String)> {
+        let machine = self.machine_name().to_string();
+        match self.prompt.phase() {
+            UnlockPhase::WrongPassphrase { attempts_left } => {
+                let key = match *attempts_left {
+                    0 => "machines.unlock.wrong_none",
+                    1 => "machines.unlock.wrong_one",
+                    _ => "machines.unlock.wrong_other",
+                };
+                Some((
+                    FieldTone::Danger,
+                    dbflux_i18n::t!(key, count = attempts_left),
+                ))
+            }
+            UnlockPhase::Throttled => {
+                let seconds = self.prompt.retry_seconds(Instant::now()).unwrap_or(0);
+                Some((
+                    FieldTone::Warning,
+                    dbflux_i18n::t!(
+                        "machines.unlock.throttled",
+                        machine = machine,
+                        seconds = seconds
+                    ),
+                ))
+            }
+            _ => None,
+        }
     }
 
     fn passphrase_field(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let warning = theme.warning;
         let reveal = Button::new(
             "unlock-machine-reveal",
             if self.revealed {
@@ -82,108 +109,99 @@ impl UnlockMachineDialog {
         })
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_reveal(window, cx)));
 
-        modal_field(
-            dbflux_i18n::t!("machines.unlock.passphrase"),
-            div()
+        let message = self.field_message();
+        let wrong = message
+            .as_ref()
+            .filter(|(tone, _)| *tone == FieldTone::Danger)
+            .map(|(_, text)| text.clone());
+        let input = Input::new(&self.passphrase)
+            .id("unlock-machine-passphrase")
+            .aria_label(dbflux_i18n::t!("machines.unlock.passphrase"))
+            .secret(true)
+            .w_full()
+            .suffix(reveal)
+            .error(wrong);
+
+        let waiting = message
+            .as_ref()
+            .filter(|(tone, _)| *tone == FieldTone::Warning)
+            .map(|(_, text)| text.clone());
+        let control = match waiting {
+            Some(text) => div()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap(Spacing::XS)
                 .child(
-                    div().flex_1().child(
-                        Input::new(&self.passphrase)
-                            .id("unlock-machine-passphrase")
-                            .aria_label(dbflux_i18n::t!("machines.unlock.passphrase"))
-                            .secret(true)
-                            .w_full()
-                            .prefix(Icon::new(AppIcon::KeyRound).small().color(muted)),
-                    ),
+                    div()
+                        .relative()
+                        .child(input)
+                        .child(div().absolute().inset_0().border_1().border_color(warning)),
                 )
-                .child(reveal),
-            cx,
-        )
+                .child(
+                    div()
+                        .id("unlock-machine-throttled")
+                        .flex()
+                        .items_center()
+                        .gap(Spacing::XS)
+                        .text_size(ModalMetrics::FIELD_LABEL_FONT)
+                        .text_color(warning)
+                        .child(
+                            Icon::new(AppIcon::TriangleAlert)
+                                .size(Heights::ICON_SM)
+                                .color(warning),
+                        )
+                        .child(text),
+                ),
+            None => div().child(input),
+        };
+
+        modal_field(dbflux_i18n::t!("machines.unlock.passphrase"), control, cx)
     }
 
-    /// The banner under the field: what the last attempt came to.
+    /// The banner under the field, for what is not about the passphrase
+    /// itself: the audit that could not be written and the link that failed.
     fn outcome(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let machine = self.machine_name().to_string();
-        let (variant, icon, id) = match self.prompt.phase() {
-            UnlockPhase::WrongPassphrase { .. } => (
-                BannerVariant::Danger,
-                AppIcon::CircleX,
-                "unlock-machine-wrong",
-            ),
-            UnlockPhase::Throttled => (
-                BannerVariant::Warning,
-                AppIcon::TriangleAlert,
-                "unlock-machine-throttled",
-            ),
-            UnlockPhase::AuditUnavailable { .. } => (
-                BannerVariant::Danger,
-                AppIcon::TriangleAlert,
-                "unlock-machine-audit",
-            ),
-            UnlockPhase::Failed { .. } => (
-                BannerVariant::Danger,
-                AppIcon::TriangleAlert,
-                "unlock-machine-failed",
-            ),
-            _ => return None,
-        };
-        let theme = cx.theme();
-        let color = match variant {
-            BannerVariant::Warning => theme.warning,
-            _ => theme.danger,
-        };
-        let banner = match self.prompt.phase() {
-            UnlockPhase::WrongPassphrase { attempts_left } => {
-                let key = match *attempts_left {
-                    0 => "machines.unlock.wrong_none",
-                    1 => "machines.unlock.wrong_one",
-                    _ => "machines.unlock.wrong_other",
-                };
-                BannerBlock::new(variant, dbflux_i18n::t!(key, count = attempts_left))
-            }
-            UnlockPhase::Throttled => {
-                let seconds = self.prompt.retry_seconds(Instant::now()).unwrap_or(0);
+        let danger = cx.theme().danger;
+        let (banner, id, icon) = match self.prompt.phase() {
+            UnlockPhase::AuditUnavailable { message } => (
                 BannerBlock::new(
-                    variant,
-                    dbflux_i18n::t!(
-                        "machines.unlock.throttled",
-                        machine = machine,
-                        seconds = seconds
-                    ),
+                    BannerVariant::Danger,
+                    dbflux_i18n::t!("machines.unlock.audit_title"),
                 )
-            }
-            UnlockPhase::AuditUnavailable { message } => {
-                BannerBlock::new(variant, dbflux_i18n::t!("machines.unlock.audit_title"))
-                    .with_body(dbflux_i18n::t!(
-                        "machines.unlock.audit_body",
-                        machine = machine
-                    ))
-                    .with_pre(message.clone())
-            }
-            UnlockPhase::Failed { detail } => BannerBlock::new(
-                variant,
-                dbflux_i18n::t!("machines.unlock.failed_title", machine = machine),
-            )
-            .with_pre(detail.clone()),
+                .with_body(dbflux_i18n::t!(
+                    "machines.unlock.audit_body",
+                    machine = machine
+                ))
+                .with_pre(message.clone()),
+                "unlock-machine-audit",
+                AppIcon::TriangleAlert,
+            ),
+            UnlockPhase::Failed { detail } => (
+                BannerBlock::new(
+                    BannerVariant::Danger,
+                    dbflux_i18n::t!("machines.unlock.failed_title", machine = machine),
+                )
+                .with_pre(detail.clone()),
+                "unlock-machine-failed",
+                AppIcon::TriangleAlert,
+            ),
             _ => return None,
         };
         Some(
             banner
                 .id(id)
-                .with_icon(Icon::new(icon).size(Heights::ICON_SM).color(color))
+                .with_icon(Icon::new(icon).size(Heights::ICON_SM).color(danger))
                 .into_any_element(),
         )
     }
 
     fn unlock_body(&self, cx: &mut Context<Self>) -> Div {
         let machine = self.machine_name().to_string();
-        let names = self.waiting_names(cx);
-        let waiting = self
-            .store
-            .as_ref()
-            .map_or(names.len(), |view| view.unavailable_profiles as usize);
+        let waiting = Waiting::new(
+            self.store.as_ref().map(|view| view.unavailable_profiles),
+            self.waiting_names(cx),
+        );
         let refused = self
             .store
             .as_ref()
@@ -197,15 +215,20 @@ impl UnlockMachineDialog {
             ),
             None => dbflux_i18n::t!("machines.unlock.lead", machine = machine.clone()),
         };
-        let unavailable_title = if waiting == 1 {
-            dbflux_i18n::t!("machines.unlock.unavailable_one")
-        } else {
-            dbflux_i18n::t!("machines.unlock.unavailable_other", count = waiting)
+        let unavailable_title = match waiting.count {
+            0 => dbflux_i18n::t!("machines.unlock.unavailable_none"),
+            1 => dbflux_i18n::t!("machines.unlock.unavailable_one"),
+            count => dbflux_i18n::t!("machines.unlock.unavailable_other", count = count),
         };
-        let unavailable_body = if names.is_empty() {
+        let unavailable_body = if waiting.count == 0 {
+            dbflux_i18n::t!("machines.unlock.unavailable_none_body")
+        } else if waiting.names.is_empty() {
             dbflux_i18n::t!("machines.unlock.unavailable_body_plain")
         } else {
-            dbflux_i18n::t!("machines.unlock.unavailable_body", names = names.join(", "))
+            dbflux_i18n::t!(
+                "machines.unlock.unavailable_body",
+                names = join_names(&waiting.names)
+            )
         };
 
         div()
@@ -216,25 +239,25 @@ impl UnlockMachineDialog {
             .child(self.passphrase_field(cx))
             .when_some(self.outcome(cx), |body, outcome| body.child(outcome))
             .child(info_line(
-                AppIcon::Database,
+                AppIcon::Server,
                 unavailable_title,
                 unavailable_body,
                 cx,
             ))
             .child(info_line(
-                AppIcon::Bot,
+                AppIcon::KeyRound,
                 dbflux_i18n::t!("machines.unlock.agents_title"),
                 dbflux_i18n::t!("machines.unlock.agents_body", count = refused),
                 cx,
             ))
             .child(info_line(
-                AppIcon::KeyRound,
+                AppIcon::Shield,
                 dbflux_i18n::t!("machines.unlock.memory_title"),
                 dbflux_i18n::t!("machines.unlock.memory_body"),
                 cx,
             ))
             .child(info_line(
-                AppIcon::FileCode,
+                AppIcon::FingerprintPattern,
                 dbflux_i18n::t!("machines.unlock.audit_note_title"),
                 dbflux_i18n::t!("machines.unlock.audit_note_body"),
                 cx,
@@ -294,7 +317,7 @@ impl UnlockMachineDialog {
                 .with_body(if names.is_empty() {
                     dbflux_i18n::t!("machines.unlock.no_store_body_plain")
                 } else {
-                    dbflux_i18n::t!("machines.unlock.no_store_body", names = names.join(", "))
+                    dbflux_i18n::t!("machines.unlock.no_store_body", names = join_names(&names))
                 }),
             )
     }

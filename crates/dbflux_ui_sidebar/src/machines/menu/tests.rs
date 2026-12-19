@@ -324,17 +324,23 @@ fn every_clickable_element_of_the_machine_rows_has_a_keyboard_path(cx: &mut Test
 
     let checked = Coverage::new(TREE_WITH_MACHINES).assert_covered(&capture.frame(window));
 
+    let frame = capture.frame(window);
     for expected in [
         "sidebar-link-machine",
-        "machine-enroll-m1-",
-        "machine-unlink-m1-",
-        "machine-unlink-m3-",
-        "machine-details-m4-",
+        "machine-enroll-m1",
+        "machine-unlink-m1",
+        "machine-unlink-m3",
+        "machine-details-m4",
     ] {
         assert!(
-            checked.iter().any(|id| id.starts_with(expected)),
+            checked.iter().any(|id| id == expected),
             "{expected} in {checked:?}"
         );
+        let drawn = frame
+            .nodes()
+            .filter(|(_, node)| node.id() == expected)
+            .count();
+        assert_eq!(drawn, 1, "{expected} is one element, not a copy per entry");
     }
     drop(sidebar);
 }

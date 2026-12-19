@@ -54,9 +54,9 @@ pub use backoff::{Backoff, BackoffPolicy, Clock, TokioClock};
 pub use client::{ClientConfig, ClientError, OperatorClient, ServerHello};
 pub use connector::{Connector, ExitReport, SshConnector, Transport, TransportProcess};
 pub use copy::{
-    BastionLine, CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, HookCounts,
-    ProfileLine, ProxyLine, ReferenceKind, Refusal, TlsLine, TunnelLine, build_copy_op,
-    count_hooks, interpret_copy_reply,
+    BastionLine, CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, DriverGap,
+    DriverSupport, HookCounts, ProfileLine, ProxyLine, ReferenceKind, Refusal, TlsLine, TunnelLine,
+    build_copy_op, count_hooks, interpret_copy_reply,
 };
 pub use enrollment::{
     ConfirmationProblem, EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment,
@@ -73,4 +73,4 @@ pub use service::{LinksError, MachineLinks};
 pub use state::{LinkState, UnreachableReason};
 pub use store::SqliteMachineStore;
 pub use supervisor::{DAEMON_DEFAULT_IDLE_TIMEOUT, LinkConfig, LinkDeps, LinkError, MachineLink};
-pub use unlock::{StoreView, UnlockPhase, UnlockPrompt};
+pub use unlock::{StoreView, UnlockPhase, UnlockPrompt, Waiting};

@@ -7407,7 +7407,9 @@ machines:
     locked_body: "A copy writes the password and the tunnel and proxy credentials into the machine's store, so it is refused until the store is unlocked (secrets_locked). Nothing was sent."
     unlock: "Unlock %{machine}…"
     driver_title: "%{machine} cannot serve %{driver} (driver_unavailable)"
-    driver_body: "A machine reaches a database only over verified TLS, and %{driver} has no mode the machine can verify. The machine would refuse every session on this connection, so it does not take the copy. Nothing was sent."
+    driver_body: "A machine reaches a database only over verified TLS, and the %{driver} driver has no mode that verifies the server. The machine would refuse every session on this connection, so it does not take the copy. Nothing was sent."
+    driver_served: "Served over verified TLS today: %{drivers}. A pinned tunnel to the bastion's own loopback is the one other route."
+    any_machine: "a machine"
     footer_note: "The copy crosses SSH only; no value reaches a log or an audit detail. A machine serves a database only over verified TLS (verify-full, or the chain-plus-hostname equivalent), or through a pinned tunnel to the bastion's own loopback. SQLite, DuckDB, Parquet and CSV connections cannot be copied: a machine has no local files to read."
     cancel: "Cancel"
     confirm: "Copy connection"
@@ -7426,19 +7428,19 @@ machines:
       enroll: "Enroll…"
     refusal:
       env:
-        title: "Environment variable for %{field}."
+        title: "Environment variable for the %{field}."
         body: "Reads $%{key} from this computer's environment; a machine has no access to it."
       dotenv:
-        title: "Dotenv file for %{field}."
+        title: "Dotenv file for the %{field}."
         body: "Key %{key} of %{path}, a file on this computer."
       file:
-        title: "File value source for %{field}."
+        title: "File value source for the %{field}."
         body: "%{path} is a path on this computer. A machine accepts only its own secret store and files under its systemd credentials directory."
       secret_provider:
-        title: "Secret provider for %{field}."
+        title: "Secret provider for the %{field}."
         body: "Provider %{provider}, locator %{locator}: a machine does not share it with this computer."
       parameter_provider:
-        title: "Parameter provider for %{field}."
+        title: "Parameter provider for the %{field}."
         body: "Provider %{provider}, name %{name}: a machine does not share it with this computer."
       auth:
         title: "Auth profile."
@@ -7479,6 +7481,9 @@ machines:
     unavailable_other: "%{count} connections stay unavailable"
     unavailable_body: "%{names} resume the moment the store opens."
     unavailable_body_plain: "They resume the moment the store opens."
+    unavailable_none: "No connection waits on the store yet"
+    unavailable_none_body: "None of this machine's connections keeps a password, tunnel secret or proxy credential in it. Connections you copy that do will wait for it while it is locked."
+    names_and: "%{head} and %{last}"
     agents_title: "Agents are refused while it is locked"
     agents_body: "Their calls get secrets_locked, %{count} so far since the restart, and they resume on their next call after you unlock."
     memory_title: "The key lives in memory only"
@@ -7496,3 +7501,5 @@ machines:
     confirm_wait: "Unlock in %{seconds} s"
     done_title: "Secrets unlocked on %{machine}"
     done_body: "%{count} connections are available again. Refused agents resume on their next call, under their own policy and approvals."
+    done_body_one: "1 connection is available again. Refused agents resume on their next call, under their own policy and approvals."
+    done_body_none: "Refused agents resume on their next call, under their own policy and approvals."

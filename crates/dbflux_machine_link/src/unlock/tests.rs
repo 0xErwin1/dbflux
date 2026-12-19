@@ -253,3 +253,51 @@ fn a_pushed_locked_status_does_not_clear_a_wrong_passphrase_message() {
         UnlockPhase::WrongPassphrase { attempts_left: 2 }
     );
 }
+
+fn names(of: &[&str]) -> Vec<String> {
+    of.iter().map(|name| (*name).to_string()).collect()
+}
+
+#[test]
+fn the_machines_count_decides_and_the_names_show_only_when_they_account_for_it() {
+    let all = Waiting::new(Some(2), names(&["staging-pg", "staging-redis"]));
+    assert_eq!(all.count, 2);
+    assert_eq!(all.names, names(&["staging-pg", "staging-redis"]));
+
+    let partial = Waiting::new(Some(3), names(&["staging-pg", "staging-redis"]));
+    assert_eq!(partial.count, 3);
+    assert!(
+        partial.names.is_empty(),
+        "two names do not account for three"
+    );
+
+    let none = Waiting::new(Some(0), names(&["staging-pg"]));
+    assert_eq!(none.count, 0);
+    assert!(none.names.is_empty());
+}
+
+#[test]
+fn without_a_report_the_listing_is_the_count() {
+    let waiting = Waiting::new(None, names(&["staging-pg"]));
+
+    assert_eq!(waiting.count, 1);
+    assert_eq!(waiting.names, names(&["staging-pg"]));
+}
+
+#[test]
+fn the_count_from_before_the_store_opened_survives_the_report_that_it_opened() {
+    let mut prompt = UnlockPrompt::new();
+    let mut view = StoreView::from_reply(&status(StoreState::Locked)).expect("a status");
+    prompt.observe(&view);
+    assert_eq!(prompt.waiting_while_locked(), Some(3));
+
+    view.apply(&OperatorEvent::StoreStatusChanged {
+        state: StoreState::Unlocked,
+        unavailable_profiles: 0,
+        agent_calls_refused: 2,
+    });
+    prompt.observe(&view);
+
+    assert_eq!(prompt.waiting_while_locked(), Some(3));
+    assert_eq!(*prompt.phase(), UnlockPhase::Unlocked);
+}

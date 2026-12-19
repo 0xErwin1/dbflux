@@ -235,6 +235,17 @@ impl MachineRow {
             .filter(|_| self.is_connected())
     }
 
+    /// Whether `profile_id` is one of this machine's connections while its
+    /// store is not open: it cannot resolve its secrets, so the tree draws it
+    /// dimmed (04).
+    pub(crate) fn dims_profile(&self, profile_id: uuid::Uuid) -> bool {
+        self.store_notice().is_some()
+            && self
+                .visible_profiles()
+                .iter()
+                .any(|profile| profile.local_id == profile_id)
+    }
+
     /// The glyph before the badge: the lock of a locked store, else the
     /// link state's own.
     pub(crate) fn glyph(&self) -> Option<AppIcon> {

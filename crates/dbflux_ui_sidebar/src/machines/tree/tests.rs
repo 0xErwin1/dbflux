@@ -7,8 +7,8 @@ use gpui_component::tree::TreeItem;
 use std::collections::HashMap;
 
 use super::{
-    MAX_DETAIL_SLICES, detail_row_id, detail_slices, is_detail_row_id, machine_item_id,
-    parse_detail_row_id, with_machines, with_machines_and_profiles,
+    MAX_DETAIL_SLICES, action_slice, detail_row_id, detail_slices, is_detail_row_id,
+    machine_item_id, parse_detail_row_id, with_machines, with_machines_and_profiles,
 };
 use crate::machines::model::MachineRow;
 
@@ -267,4 +267,19 @@ fn a_machines_profiles_never_land_under_another_machine() {
 
     assert!(items[1].children.is_empty());
     assert_eq!(ids(&items[2].children), ["profile-shop-eu"]);
+}
+
+#[test]
+fn the_buttons_of_a_block_belong_to_its_last_entry_alone() {
+    let enrolling = row("m1", "vps-agents", None, false);
+    let slices = detail_slices(&enrolling);
+
+    assert!(slices >= 2, "the text and the buttons are separate entries");
+    assert_eq!(action_slice(&enrolling), Some(slices - 1));
+    let owners = (0..slices)
+        .filter(|slice| action_slice(&enrolling) == Some(*slice))
+        .count();
+    assert_eq!(owners, 1, "one entry draws the buttons");
+
+    assert_eq!(action_slice(&row("m2", "b", Some(connected()), true)), None);
 }

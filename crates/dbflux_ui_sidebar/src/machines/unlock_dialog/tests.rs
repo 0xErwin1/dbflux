@@ -334,3 +334,87 @@ fn every_clickable_element_has_a_keyboard_path_in_each_state(cx: &mut TestAppCon
     });
     coverage().assert_covered(&capture.frame(window));
 }
+
+fn node_ids(frame: &gpui::AccessibilityFrame) -> Vec<String> {
+    frame
+        .nodes()
+        .map(|(_, node)| node.id().to_string())
+        .collect()
+}
+
+#[gpui::test]
+fn a_wrong_passphrase_is_a_message_under_the_field_not_a_banner(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        StoreState::Locked,
+        vec![refused(error_code::WRONG_PASSPHRASE, 2, 0)],
+    );
+    let capture = FrameCapture::observe(window);
+    type_passphrase(&opened, window, "nope");
+    assert!(
+        !node_ids(&capture.frame(window)).contains(&"unlock-machine-passphrase-error".to_string())
+    );
+
+    opened.dialog.update(window, |dialog, cx| dialog.submit(cx));
+    wait_until(window, |window| {
+        matches!(
+            phase(&opened, window),
+            UnlockPhase::WrongPassphrase { attempts_left: 2 }
+        )
+    });
+
+    let ids = node_ids(&capture.frame(window));
+    assert!(ids.contains(&"unlock-machine-passphrase-error".to_string()));
+    assert!(!ids.contains(&"unlock-machine-wrong".to_string()));
+}
+
+#[test]
+fn the_toast_after_an_unlock_counts_the_connections_that_are_back() {
+    assert_eq!(
+        super::unlocked_body(3),
+        "3 connections are available again. Refused agents resume on their next call, under their own policy and approvals."
+    );
+    assert!(super::unlocked_body(1).starts_with("1 connection is available again."));
+    assert!(
+        !super::unlocked_body(0).contains('0'),
+        "none waiting says nothing of a count"
+    );
+}
+
+#[test]
+fn names_read_as_a_sentence() {
+    let names = |of: &[&str]| of.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+
+    assert_eq!(super::join_names(&[]), "");
+    assert_eq!(super::join_names(&names(&["staging-pg"])), "staging-pg");
+    assert_eq!(
+        super::join_names(&names(&["staging-pg", "staging-mongo"])),
+        "staging-pg and staging-mongo"
+    );
+    assert_eq!(
+        super::join_names(&names(&["staging-pg", "staging-mongo", "staging-redis"])),
+        "staging-pg, staging-mongo and staging-redis"
+    );
+}
+
+#[gpui::test]
+fn the_count_the_machine_gave_while_locked_survives_the_report_that_it_opened(
+    cx: &mut TestAppContext,
+) {
+    let (opened, window) = open_dialog(cx, StoreState::Locked, vec![]);
+
+    opened.machine.push(OperatorEvent::StoreStatusChanged {
+        state: StoreState::Unlocked,
+        unavailable_profiles: 0,
+        agent_calls_refused: 2,
+    });
+    wait_until(window, |window| {
+        !opened
+            .dialog
+            .read_with(window, |dialog, _| dialog.is_visible())
+    });
+
+    opened.dialog.read_with(window, |dialog, _| {
+        assert_eq!(dialog.prompt().waiting_while_locked(), Some(3));
+    });
+}

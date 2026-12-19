@@ -436,3 +436,122 @@ fn every_clickable_element_has_a_keyboard_path_in_each_state(cx: &mut TestAppCon
     window.run_until_parked();
     coverage().assert_covered(&capture.frame(window));
 }
+
+fn node_ids(frame: &gpui::AccessibilityFrame) -> Vec<String> {
+    frame
+        .nodes()
+        .map(|(_, node)| node.id().to_string())
+        .collect()
+}
+
+fn prefer(host: &str) -> ConnectionProfile {
+    let mut profile = postgres(host);
+    if let DbConfig::Postgres { ssl_mode, .. } = &mut profile.config {
+        *ssl_mode = Some("prefer".to_string());
+    }
+    profile
+}
+
+#[gpui::test]
+fn a_verified_connection_to_a_ready_machine_says_ready_to_copy(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+    let capture = FrameCapture::observe(window);
+    window.run_until_parked();
+
+    let ids = node_ids(&capture.frame(window));
+
+    assert!(ids.contains(&"copy-machine-ready".to_string()), "{ids:?}");
+    drop(opened);
+}
+
+#[gpui::test]
+fn an_unverified_tls_mode_warns_instead_of_saying_ready_and_still_copies(cx: &mut TestAppContext) {
+    let (opened, window) =
+        open_dialog(cx, prefer("db.example.com"), StoreState::Unlocked, copied());
+    let capture = FrameCapture::observe(window);
+    window.run_until_parked();
+
+    let ids = node_ids(&capture.frame(window));
+
+    assert!(
+        !ids.contains(&"copy-machine-ready".to_string()),
+        "a copy the machine refuses at connect is not ready: {ids:?}"
+    );
+    opened.dialog.read_with(window, |dialog, cx| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert!(loaded.preview.refused_at_connect());
+        assert!(dialog.can_copy(cx), "the machine still takes the copy");
+    });
+}
+
+#[gpui::test]
+fn a_driver_the_machine_cannot_serve_is_blocked_in_the_preview_and_sends_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+    let capture = FrameCapture::observe(window);
+    let (source, loaded_values) = opened.dialog.read_with(window, |dialog, _| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        let mut source = loaded.source.clone();
+        source.driver_label = "SQLite".to_string();
+        source.driver_support = dbflux_machine_link::DriverSupport::Unserved {
+            served: vec!["PostgreSQL".to_string()],
+        };
+        (source, loaded.secrets.clone())
+    });
+    opened.dialog.update(window, |dialog, cx| {
+        dialog.finish_load(source, loaded_values, cx)
+    });
+    window.run_until_parked();
+
+    let ids = node_ids(&capture.frame(window));
+    assert!(
+        ids.contains(&"copy-machine-driver-gap".to_string()),
+        "{ids:?}"
+    );
+    assert!(!ids.contains(&"copy-machine-ready".to_string()));
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert!(!dialog.can_copy(cx), "Copy is disabled");
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    window.run_until_parked();
+    assert!(sent_copy(&opened.machine).is_none(), "nothing is sent");
+}
+
+#[gpui::test]
+fn the_password_row_is_listed_and_the_password_travels_with_the_copy(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.read_with(window, |dialog, _| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert!(loaded.preview.password, "the Password row is listed");
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |_| sent_copy(&opened.machine).is_some());
+
+    assert_eq!(
+        sent_copy(&opened.machine).expect("a copy was sent")["secrets"],
+        serde_json::json!(["password"])
+    );
+}

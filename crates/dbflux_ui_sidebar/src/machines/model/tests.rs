@@ -604,3 +604,39 @@ fn unlock_is_the_lock_glyph_and_its_own_id() {
         MachineAction::Unlock.label_key(false)
     );
 }
+
+#[test]
+fn the_connections_of_a_machine_whose_store_is_not_open_are_dimmed() {
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    let profiles = vec![
+        super::RemoteProfileRow {
+            local_id: first,
+            name: "shop-dev".to_string(),
+        },
+        super::RemoteProfileRow {
+            local_id: second,
+            name: "shop-prod".to_string(),
+        },
+    ];
+
+    let locked = locked_row().with_profiles(profiles.clone());
+    assert!(locked.dims_profile(first));
+    assert!(locked.dims_profile(second));
+    assert!(!locked.dims_profile(uuid::Uuid::new_v4()), "not its own");
+
+    assert!(
+        no_store_row()
+            .with_profiles(profiles.clone())
+            .dims_profile(first)
+    );
+
+    let open = connected_row()
+        .with_store(Some(StoreFacet {
+            state: StoreKind::Unlocked,
+            restarted_ms_ago: 0,
+            unavailable_profiles: 0,
+        }))
+        .with_profiles(profiles);
+    assert!(!open.dims_profile(first), "an open store dims nothing");
+}

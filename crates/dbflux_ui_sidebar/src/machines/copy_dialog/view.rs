@@ -5,14 +5,14 @@ use dbflux_components::controls::{Button, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_hint};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Spinner, Text};
-use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing};
+use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing, ui};
 use dbflux_machine_link::{
-    BastionLine, CopyPreview, ReferenceKind, Refusal as ReferenceRefusal, TlsLine,
+    BastionLine, CopyPreview, DriverGap, ReferenceKind, Refusal as ReferenceRefusal, TlsLine,
 };
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FocusHandle, Hsla, KeyDownEvent, SharedString, Window,
-    div, px,
+    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent,
+    SharedString, StyledText, TextRun, Window, div, px,
 };
 use gpui_component::ActiveTheme;
 
@@ -33,8 +33,8 @@ fn tone_color(tone: RowTone, cx: &gpui::App) -> Hsla {
     }
 }
 
-/// One line of the travels and stays lists: a glyph, a strong title and what
-/// it says in muted text.
+/// One row of the travels and stays lists: a glyph, the title in a column of
+/// its own, and what it says in the editor's face.
 fn info_line(
     icon: AppIcon,
     color: Hsla,
@@ -47,22 +47,51 @@ fn info_line(
         .flex()
         .items_start()
         .gap(Spacing::SM)
-        .child(Icon::new(icon).size(Heights::ICON_SM).color(color))
+        .child(
+            div()
+                .flex_none()
+                .mt(px(1.0))
+                .child(Icon::new(icon).size(Heights::ICON_SM).color(color)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(ui(168.0))
+                .child(Text::body(title).color(theme.foreground)),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .child(Text::body(title).font_weight(gpui::FontWeight::SEMIBOLD))
-                .child(
-                    div()
-                        .text_size(ModalMetrics::FIELD_LABEL_FONT)
-                        .text_color(theme.muted_foreground)
-                        .child(text),
-                ),
+                .font_family(dbflux_components::fonts::editor_family(cx))
+                .text_size(ModalMetrics::FIELD_LABEL_FONT)
+                .text_color(theme.muted_foreground)
+                .child(text),
         )
         .into_any_element()
+}
+
+/// A sentence whose first part is set in the strong weight, the way a
+/// refusal names its subject before it says why.
+fn lead_sentence(lead: &str, rest: &str, window: &Window, cx: &gpui::App) -> StyledText {
+    let theme = cx.theme();
+    let text = format!("{lead} {rest}");
+    let base = window.text_style().font();
+    let mut strong = base.clone();
+    strong.weight = FontWeight::SEMIBOLD;
+    let run = |len: usize, font: &gpui::Font, color: Hsla| TextRun {
+        len,
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let runs = vec![
+        run(lead.len(), &strong, theme.foreground),
+        run(text.len() - lead.len(), &base, theme.muted_foreground),
+    ];
+    StyledText::new(text).with_runs(runs)
 }
 
 fn section(key: &str, cx: &gpui::App) -> Div {
@@ -138,6 +167,7 @@ impl CopyConnectionDialog {
         &mut self,
         destination: &Destination,
         selected: bool,
+        first: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -159,6 +189,9 @@ impl CopyConnectionDialog {
             .gap(Spacing::XS)
             .text_size(ModalMetrics::FIELD_LABEL_FONT)
             .text_color(color)
+            .when(destination.ready, |badge| {
+                badge.child(div().size(ui(6.0)).rounded_full().bg(color))
+            })
             .when_some(destination.icon, |badge, icon| {
                 badge.child(Icon::new(icon).size(Heights::ICON_SM).color(color))
             })
@@ -179,16 +212,70 @@ impl CopyConnectionDialog {
 
         let select_id = id.clone();
         let key_id = id.clone();
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(Spacing::SM)
+            .child(
+                Icon::new(AppIcon::Server)
+                    .size(Heights::ICON_SM)
+                    .color(muted),
+            )
+            .child(
+                Text::body(destination.name.clone())
+                    .font_weight(FontWeight::MEDIUM)
+                    .color(foreground),
+            )
+            .child(
+                div()
+                    .font_family(dbflux_components::fonts::editor_family(cx))
+                    .text_size(ModalMetrics::FIELD_LABEL_FONT)
+                    .text_color(muted)
+                    .child(destination.address.clone()),
+            )
+            .child(div().flex_1())
+            .child(badge)
+            .when(selected, |head| {
+                head.child(
+                    Icon::new(AppIcon::Check)
+                        .size(Heights::ICON_SM)
+                        .color(accent),
+                )
+            });
+        let detail = (destination.reason.is_some() || action.is_some()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(Spacing::SM)
+                .pl(Spacing::LG)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(dbflux_components::fonts::editor_family(cx))
+                        .text_size(ModalMetrics::FIELD_LABEL_FONT)
+                        .text_color(muted)
+                        .children(destination.reason.clone()),
+                )
+                .children(action)
+        });
+
         div()
             .id(element_id)
             .flex()
-            .items_start()
-            .gap(Spacing::SM)
+            .flex_col()
+            .gap(Spacing::XS)
             .px(Spacing::SM)
             .py(Spacing::XS)
-            .border_1()
-            .border_color(if selected { accent } else { border })
-            .when(!selectable, |row| row.opacity(0.85))
+            .when(!first, |row| row.border_t_1().border_color(border))
+            .border_l_2()
+            .border_color(if selected {
+                accent
+            } else {
+                gpui::transparent_black()
+            })
+            .when(selected, |row| row.bg(accent.opacity(0.12)))
+            .when(!selectable, |row| row.opacity(0.9))
             .when(selectable, |row| {
                 row.cursor_pointer()
                     .track_focus(&focus.tab_index(0).tab_stop(true))
@@ -204,53 +291,8 @@ impl CopyConnectionDialog {
                         },
                     ))
             })
-            .child(
-                div().mt(px(2.0)).child(
-                    Icon::new(if selected {
-                        AppIcon::CircleCheck
-                    } else {
-                        AppIcon::Server
-                    })
-                    .size(Heights::ICON_SM)
-                    .color(if selected { accent } else { muted }),
-                ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(Spacing::SM)
-                            .child(
-                                Text::body(destination.name.clone())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .color(foreground),
-                            )
-                            .child(
-                                div()
-                                    .font_family(dbflux_components::fonts::editor_family(cx))
-                                    .text_size(ModalMetrics::FIELD_LABEL_FONT)
-                                    .text_color(muted)
-                                    .child(destination.address.clone()),
-                            )
-                            .child(div().flex_1())
-                            .child(badge),
-                    )
-                    .when_some(destination.reason.clone(), |column, reason| {
-                        column.child(
-                            div()
-                                .text_size(ModalMetrics::FIELD_LABEL_FONT)
-                                .text_color(muted)
-                                .child(reason),
-                        )
-                    }),
-            )
-            .when_some(action, |row, button| row.child(button))
+            .child(head)
+            .children(detail)
             .into_any_element()
     }
 
@@ -268,11 +310,13 @@ impl CopyConnectionDialog {
         let selected = self.selected.clone();
         let rows: Vec<AnyElement> = destinations
             .iter()
-            .map(|destination| {
+            .enumerate()
+            .map(|(index, destination)| {
                 let is_selected = selected.as_deref() == Some(destination.id.as_str());
-                self.destination_row(destination, is_selected, cx)
+                self.destination_row(destination, is_selected, index == 0, cx)
             })
             .collect();
+        let border = cx.theme().border;
         div()
             .flex()
             .flex_col()
@@ -281,7 +325,17 @@ impl CopyConnectionDialog {
             .when(rows.is_empty(), |list| {
                 list.child(modal_hint(dbflux_i18n::t!("machines.copy.no_machines"), cx))
             })
-            .children(rows)
+            .when(!rows.is_empty(), |list| {
+                list.child(
+                    div()
+                        .id("copy-machine-destinations")
+                        .flex()
+                        .flex_col()
+                        .border_1()
+                        .border_color(border)
+                        .children(rows),
+                )
+            })
     }
 
     fn name_field(&self, cx: &mut Context<Self>) -> Div {
@@ -302,7 +356,7 @@ impl CopyConnectionDialog {
 
     fn travels(&self, preview: &CopyPreview, would: bool, cx: &gpui::App) -> Div {
         let theme = cx.theme();
-        let (muted, warning) = (theme.muted_foreground, theme.warning);
+        let (success, warning) = (theme.success, theme.warning);
         let mut lines: Vec<AnyElement> = Vec::new();
 
         let mut profile_text = format!(
@@ -318,26 +372,20 @@ impl CopyConnectionDialog {
             ));
         }
         lines.push(info_line(
-            AppIcon::Database,
-            muted,
+            AppIcon::Check,
+            success,
             dbflux_i18n::t!("machines.copy.profile_title"),
             profile_text,
             cx,
         ));
 
         if !would && let Some(tls) = &preview.tls {
-            lines.push(Self::tls_line(
-                tls,
-                &preview.profile.driver_label,
-                muted,
-                warning,
-                cx,
-            ));
+            lines.push(Self::tls_line(tls, &preview.profile.driver_label, cx));
         }
         if preview.password {
             lines.push(info_line(
-                AppIcon::KeyRound,
-                muted,
+                AppIcon::Check,
+                success,
                 dbflux_i18n::t!("machines.copy.password_title"),
                 dbflux_i18n::t!("machines.copy.password_line"),
                 cx,
@@ -358,8 +406,8 @@ impl CopyConnectionDialog {
                 )
             };
             lines.push(info_line(
-                AppIcon::Cable,
-                muted,
+                AppIcon::Check,
+                success,
                 dbflux_i18n::t!("machines.copy.tunnel_title"),
                 text,
                 cx,
@@ -375,28 +423,31 @@ impl CopyConnectionDialog {
                 dbflux_i18n::t!("machines.copy.proxy_line", name = proxy.name.clone())
             };
             lines.push(info_line(
-                AppIcon::Cable,
-                muted,
+                AppIcon::Check,
+                success,
                 dbflux_i18n::t!("machines.copy.proxy_title"),
                 text,
                 cx,
             ));
         }
         if !would && let Some(bastion) = &preview.bastion {
-            let (text, color) = match bastion {
+            let (text, icon, color) = match bastion {
                 BastionLine::Pinned { fingerprint } => (
                     dbflux_i18n::t!(
                         "machines.copy.bastion_pinned",
                         fingerprint = fingerprint.clone()
                     ),
-                    muted,
+                    AppIcon::Check,
+                    success,
                 ),
-                BastionLine::NotRecorded => {
-                    (dbflux_i18n::t!("machines.copy.bastion_missing"), warning)
-                }
+                BastionLine::NotRecorded => (
+                    dbflux_i18n::t!("machines.copy.bastion_missing"),
+                    AppIcon::TriangleAlert,
+                    warning,
+                ),
             };
             lines.push(info_line(
-                AppIcon::FingerprintPattern,
+                icon,
                 color,
                 dbflux_i18n::t!("machines.copy.bastion_title"),
                 text,
@@ -407,7 +458,7 @@ impl CopyConnectionDialog {
         div()
             .flex()
             .flex_col()
-            .gap(Spacing::XS)
+            .gap(Spacing::SM)
             .child(section(
                 if would {
                     "machines.copy.would_travel"
@@ -419,17 +470,12 @@ impl CopyConnectionDialog {
             .children(lines)
     }
 
-    fn tls_line(
-        tls: &TlsLine,
-        driver: &str,
-        muted: Hsla,
-        warning: Hsla,
-        cx: &gpui::App,
-    ) -> AnyElement {
+    fn tls_line(tls: &TlsLine, driver: &str, cx: &gpui::App) -> AnyElement {
+        let theme = cx.theme();
         if tls.verified {
             info_line(
-                AppIcon::Shield,
-                muted,
+                AppIcon::Check,
+                theme.success,
                 dbflux_i18n::t!("machines.copy.tls_title"),
                 dbflux_i18n::t!(
                     "machines.copy.tls_verified",
@@ -441,7 +487,7 @@ impl CopyConnectionDialog {
         } else {
             info_line(
                 AppIcon::TriangleAlert,
-                warning,
+                theme.warning,
                 dbflux_i18n::t!("machines.copy.tls_title"),
                 dbflux_i18n::t!("machines.copy.tls_unverified", mode = tls.mode.clone()),
                 cx,
@@ -453,7 +499,7 @@ impl CopyConnectionDialog {
         if preview.hooks == 0 && preview.lua == 0 {
             return None;
         }
-        let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
         let mut lines = Vec::new();
         let hooks = preview.hooks.saturating_sub(preview.lua);
         if hooks > 0 {
@@ -463,8 +509,8 @@ impl CopyConnectionDialog {
                 "machines.copy.hooks_other"
             };
             lines.push(info_line(
-                AppIcon::Terminal,
-                muted,
+                AppIcon::CircleX,
+                warning,
                 dbflux_i18n::t!("machines.copy.hooks_title"),
                 dbflux_i18n::t!(key, count = hooks),
                 cx,
@@ -477,8 +523,8 @@ impl CopyConnectionDialog {
                 "machines.copy.lua_other"
             };
             lines.push(info_line(
-                AppIcon::Code,
-                muted,
+                AppIcon::CircleX,
+                warning,
                 dbflux_i18n::t!("machines.copy.lua_title"),
                 dbflux_i18n::t!(key, count = preview.lua),
                 cx,
@@ -488,22 +534,22 @@ impl CopyConnectionDialog {
             div()
                 .flex()
                 .flex_col()
-                .gap(Spacing::XS)
+                .gap(Spacing::SM)
                 .child(section("machines.copy.stays", cx))
                 .children(lines),
         )
     }
 
-    fn blocked(&self, preview: &CopyPreview, cx: &mut Context<Self>) -> AnyElement {
-        let body = preview
-            .refusals
-            .iter()
-            .map(|refusal| {
-                let (title, body) = refusal_text(refusal);
-                format!("{title} {body}")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+    /// The values that cannot cross the link, each with what it reads from,
+    /// and the way to fix them.
+    fn blocked(
+        &self,
+        preview: &CopyPreview,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let danger = theme.danger;
         let title = if preview.refusals.len() == 1 {
             dbflux_i18n::t!("machines.copy.blocked_one")
         } else {
@@ -512,42 +558,130 @@ impl CopyConnectionDialog {
                 count = preview.refusals.len()
             )
         };
-        let warning = cx.theme().warning;
-        BannerBlock::new(BannerVariant::Warning, title)
+        let reasons: Vec<AnyElement> = preview
+            .refusals
+            .iter()
+            .map(|refusal| {
+                let (lead, rest) = refusal_text(refusal);
+                div()
+                    .text_size(ModalMetrics::FIELD_LABEL_FONT)
+                    .child(lead_sentence(&lead, &rest, window, cx))
+                    .into_any_element()
+            })
+            .collect();
+        div()
             .id("copy-machine-blocked")
-            .with_icon(
-                Icon::new(AppIcon::TriangleAlert)
-                    .size(Heights::ICON_SM)
-                    .color(warning),
+            .flex()
+            .items_start()
+            .gap(Spacing::SM)
+            .p(Spacing::MD)
+            .bg(danger.opacity(ShellMetrics::FAILURE_ALPHA))
+            .border_l(ShellMetrics::FAILURE_EDGE)
+            .border_color(danger)
+            .child(
+                div().mt(px(1.0)).child(
+                    Icon::new(AppIcon::CircleX)
+                        .size(Heights::ICON_SM)
+                        .color(danger),
+                ),
             )
-            .with_body(body)
-            .with_actions(
-                Button::new(
-                    "copy-machine-open-settings",
-                    dbflux_i18n::t!("machines.copy.open_settings"),
-                )
-                .icon(AppIcon::Settings)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(cx))),
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(Spacing::SM)
+                    .child(
+                        Text::body(title)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .color(danger),
+                    )
+                    .children(reasons)
+                    .child(
+                        div().child(
+                            Button::new(
+                                "copy-machine-open-settings",
+                                dbflux_i18n::t!("machines.copy.open_settings"),
+                            )
+                            .icon(AppIcon::Pencil)
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(cx)),
+                            ),
+                        ),
+                    ),
             )
             .into_any_element()
     }
 
-    /// The box under the lists: whether the copy can go, and if not why.
+    /// The machine cannot serve the connection's driver: the copy is refused
+    /// at connect, so it is not offered.
+    fn driver_gap(
+        &self,
+        gap: &DriverGap,
+        destination: Option<&Destination>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let danger = cx.theme().danger;
+        let machine = destination.map_or_else(
+            || dbflux_i18n::t!("machines.copy.any_machine"),
+            |destination| destination.name.clone(),
+        );
+        let mut body = dbflux_i18n::t!(
+            "machines.copy.driver_body",
+            driver = gap.driver_label.clone()
+        );
+        if !gap.served.is_empty() {
+            body.push('\n');
+            body.push_str(&dbflux_i18n::t!(
+                "machines.copy.driver_served",
+                drivers = gap.served.join(", ")
+            ));
+        }
+        BannerBlock::new(
+            BannerVariant::Danger,
+            dbflux_i18n::t!(
+                "machines.copy.driver_title",
+                machine = machine,
+                driver = gap.driver_label.clone()
+            ),
+        )
+        .id("copy-machine-driver-gap")
+        .with_icon(
+            Icon::new(AppIcon::CircleX)
+                .size(Heights::ICON_SM)
+                .color(danger),
+        )
+        .with_body(body)
+        .into_any_element()
+    }
+
+    /// The boxes under the lists: whether the copy can go, and if not why.
     fn verdict(
         &self,
         loaded: &Loaded,
         destination: Option<&Destination>,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !loaded.preview.can_copy() {
-            return Some(self.blocked(&loaded.preview, cx));
+    ) -> Vec<AnyElement> {
+        let mut boxes = Vec::new();
+        if let Some(gap) = &loaded.preview.driver_gap {
+            boxes.push(self.driver_gap(gap, destination, cx));
         }
-        let destination = destination?;
+        if !loaded.preview.refusals.is_empty() {
+            boxes.push(self.blocked(&loaded.preview, window, cx));
+        }
+        if !boxes.is_empty() {
+            return boxes;
+        }
+        let Some(destination) = destination else {
+            return boxes;
+        };
         let theme = cx.theme();
         let (danger, success) = (theme.danger, theme.success);
         match self.refusal_for_selection() {
             Some(Refusal::DriverUnavailable { message }) => {
-                return Some(
+                boxes.push(
                     BannerBlock::new(
                         BannerVariant::Danger,
                         dbflux_i18n::t!(
@@ -569,19 +703,27 @@ impl CopyConnectionDialog {
                     .with_pre(message.clone())
                     .into_any_element(),
                 );
+                return boxes;
             }
-            Some(Refusal::SecretsLocked) => return Some(self.locked_box(destination, cx)),
+            Some(Refusal::SecretsLocked) => {
+                boxes.push(self.locked_box(destination, cx));
+                return boxes;
+            }
             None => {}
         }
         if destination.action == Some(super::destination::DestinationAction::Unlock)
             && destination.selectable
         {
-            return Some(self.locked_box(destination, cx));
+            boxes.push(self.locked_box(destination, cx));
+            return boxes;
         }
-        if !destination.ready {
-            return None;
+        // A copy whose TLS mode the machine refuses at connect is not a copy
+        // that is ready: the row above carries the warning, and no green
+        // banner contradicts it.
+        if !destination.ready || loaded.preview.refused_at_connect() {
+            return boxes;
         }
-        Some(
+        boxes.push(
             BannerBlock::new(
                 BannerVariant::Success,
                 dbflux_i18n::t!("machines.copy.ready_title"),
@@ -594,7 +736,8 @@ impl CopyConnectionDialog {
             )
             .with_body(dbflux_i18n::t!("machines.copy.ready_body"))
             .into_any_element(),
-        )
+        );
+        boxes
     }
 
     fn locked_box(&self, destination: &Destination, cx: &mut Context<Self>) -> AnyElement {
@@ -631,7 +774,7 @@ impl CopyConnectionDialog {
         .into_any_element()
     }
 
-    fn body(&mut self, cx: &mut Context<Self>) -> Div {
+    fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let list = self.destination_list(cx);
         let name = self.name_field(cx);
         let destination = self.selected_destination(cx);
@@ -659,16 +802,17 @@ impl CopyConnectionDialog {
                 .id("copy-machine-missing"),
             ),
             Load::Ready(loaded) => {
-                let would = matches!(
-                    self.refusal_for_selection(),
-                    Some(Refusal::DriverUnavailable { .. })
-                );
+                let would = loaded.preview.driver_gap.is_some()
+                    || matches!(
+                        self.refusal_for_selection(),
+                        Some(Refusal::DriverUnavailable { .. })
+                    );
                 let travels = self.travels(&loaded.preview, would, cx);
                 let stays = Self::stays(&loaded.preview, cx);
-                let verdict = self.verdict(loaded, destination.as_ref(), cx);
+                let verdict = self.verdict(loaded, destination.as_ref(), window, cx);
                 body.child(travels)
                     .when_some(stays, |body, stays| body.child(stays))
-                    .when_some(verdict, |body, verdict| body.child(verdict))
+                    .children(verdict)
             }
         }
     }
@@ -711,8 +855,23 @@ impl Render for CopyConnectionDialog {
             Load::Ready(loaded) => loaded.preview.profile.name.clone(),
             _ => String::new(),
         };
-        let body = self.body(cx);
-        let note = modal_hint(dbflux_i18n::t!("machines.copy.footer_note"), cx);
+        let body = self.body(window, cx);
+        let note = div()
+            .flex()
+            .items_start()
+            .gap(Spacing::SM)
+            .child(
+                div().mt(px(1.0)).child(
+                    Icon::new(AppIcon::Info)
+                        .size(Heights::ICON_SM)
+                        .color(cx.theme().muted_foreground),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(modal_hint(dbflux_i18n::t!("machines.copy.footer_note"), cx)),
+            );
         let footer = self.footer(cx);
 
         Modal::new(dbflux_i18n::t!("machines.copy.title", name = name))

@@ -1,0 +1,210 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use dbflux_core::secrecy::SecretString;
+use dbflux_core::{
+    ConnectionProfile, DbConfig, DbError, DriverCapabilities, SecretStore, ValueRef,
+};
+use dbflux_ipc::daemon_socket::OperatorOp;
+use dbflux_machine_link::{DriverSupport, build_copy_op};
+
+use super::*;
+
+#[derive(Default)]
+struct MemoryKeyring(Mutex<HashMap<String, String>>);
+
+impl MemoryKeyring {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl SecretStore for MemoryKeyring {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn get(&self, secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+        Ok(self
+            .entries()
+            .get(secret_ref)
+            .map(|value| SecretString::from(value.clone())))
+    }
+
+    fn set(&self, secret_ref: &str, value: &SecretString) -> Result<(), DbError> {
+        self.entries()
+            .insert(secret_ref.to_string(), value.expose_secret().to_string());
+        Ok(())
+    }
+
+    fn delete(&self, secret_ref: &str) -> Result<(), DbError> {
+        self.entries().remove(secret_ref);
+        Ok(())
+    }
+}
+
+fn postgres() -> ConnectionProfile {
+    ConnectionProfile::new(
+        "shop-pg",
+        DbConfig::Postgres {
+            use_uri: false,
+            uri: None,
+            host: "db.example.test".to_string(),
+            port: 5432,
+            user: "app".to_string(),
+            database: "shop".to_string(),
+            ssl_mode: Some("verify-full".to_string()),
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        },
+    )
+}
+
+fn gathered(profile: ConnectionProfile, keyring: Keyring, saved: bool) -> Gathered {
+    let password_ref = saved.then(|| profile.secret_ref());
+    Gathered {
+        keyring,
+        password_ref,
+        remembered_password: None,
+        tunnel_ref: None,
+        proxy_ref: None,
+        tunnel_host: None,
+        source: CopySource {
+            profile,
+            driver_label: "PostgreSQL".to_string(),
+            driver_support: DriverSupport::Served,
+            auth_profile_name: None,
+            ssh_tunnel: None,
+            proxy: None,
+            hooks: HookCounts::default(),
+            has_password: false,
+            has_tunnel_secret: false,
+            has_proxy_secret: false,
+            recorded_bastion_key: None,
+        },
+    }
+}
+
+fn keyring_with(entries: &[(String, &str)]) -> Keyring {
+    let keyring = MemoryKeyring::default();
+    for (key, value) in entries {
+        keyring
+            .set(key, &SecretString::from((*value).to_string()))
+            .expect("the memory keyring stores it");
+    }
+    Arc::new(RwLock::new(Box::new(keyring)))
+}
+
+fn sent_fields(source: &CopySource, secrets: CopySecrets) -> Vec<(String, String)> {
+    let OperatorOp::CopyProfile { secrets, .. } =
+        build_copy_op(source, "shop-eu", secrets).expect("the copy builds")
+    else {
+        panic!("a copy request");
+    };
+    secrets
+        .iter()
+        .map(|entry| (entry.field.clone(), entry.value.expose().to_string()))
+        .collect()
+}
+
+#[test]
+fn a_password_saved_in_the_keyring_is_read_listed_and_sent_as_the_password_entry() {
+    let mut profile = postgres();
+    profile.save_password = true;
+    let keyring = keyring_with(&[(profile.secret_ref(), "hunter2")]);
+
+    let (source, secrets) = gathered(profile, keyring, true).resolve();
+
+    assert!(source.has_password);
+    assert!(source.preview().password, "the Password row is listed");
+    assert_eq!(
+        sent_fields(&source, secrets),
+        [("password".to_string(), "hunter2".to_string())]
+    );
+}
+
+#[test]
+fn a_profile_that_saves_no_password_sends_none_and_lists_no_password_row() {
+    let mut profile = postgres();
+    profile.save_password = false;
+    let keyring = keyring_with(&[(profile.secret_ref(), "left-over")]);
+
+    let (source, secrets) = gathered(profile, keyring, false).resolve();
+
+    assert!(!source.has_password);
+    assert!(!source.preview().password);
+    assert!(sent_fields(&source, secrets).is_empty());
+}
+
+#[test]
+fn a_password_typed_for_this_session_travels_when_nothing_is_saved() {
+    let mut pending = gathered(postgres(), keyring_with(&[]), false);
+    pending.remembered_password = Some(SecretString::from("session-value".to_string()));
+
+    let (source, secrets) = pending.resolve();
+
+    assert!(source.has_password);
+    assert_eq!(
+        sent_fields(&source, secrets),
+        [("password".to_string(), "session-value".to_string())]
+    );
+}
+
+#[test]
+fn a_literal_password_value_travels_without_the_keyring() {
+    let mut profile = postgres();
+    profile.value_refs = HashMap::from([(
+        "password".to_string(),
+        ValueRef::Literal {
+            value: "literal-value".to_string(),
+        },
+    )]);
+
+    let (source, secrets) = gathered(profile, keyring_with(&[]), false).resolve();
+
+    assert!(source.has_password);
+    assert_eq!(
+        sent_fields(&source, secrets),
+        [("password".to_string(), "literal-value".to_string())]
+    );
+}
+
+#[test]
+fn a_driver_without_a_provided_stream_is_unserved_and_names_the_drivers_that_are() {
+    let plain = DriverCapabilities::empty();
+    let streamed = DriverCapabilities::PROVIDED_STREAM;
+
+    let support = support_of(
+        Some(plain),
+        [
+            (streamed, "PostgreSQL".to_string()),
+            (plain, "SQLite".to_string()),
+            (streamed, "MySQL".to_string()),
+            (streamed, "PostgreSQL".to_string()),
+        ]
+        .into_iter(),
+    );
+
+    assert_eq!(
+        support,
+        DriverSupport::Unserved {
+            served: vec!["MySQL".to_string(), "PostgreSQL".to_string()],
+        }
+    );
+}
+
+#[test]
+fn a_driver_with_a_provided_stream_or_unknown_to_this_build_is_left_to_the_machine() {
+    let streamed = DriverCapabilities::PROVIDED_STREAM;
+
+    assert_eq!(
+        support_of(Some(streamed), std::iter::empty()),
+        DriverSupport::Served
+    );
+    assert_eq!(support_of(None, std::iter::empty()), DriverSupport::Served);
+}

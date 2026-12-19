@@ -1,7 +1,7 @@
 use super::*;
 use crate::connection_failure::{ConnectionFailure, parse_failure_row_id};
 use crate::machines::model::{MachineAction, MachineRow, RowTone};
-use crate::machines::tree::parse_detail_row_id;
+use crate::machines::tree::{action_slice, detail_slices, parse_detail_row_id};
 use dbflux_components::controls::Button;
 use dbflux_components::icons::{AppIcon, DriverIconTone};
 use dbflux_components::primitives::{EnvTag, Icon, Status, StatusIndicator, Text};
@@ -376,8 +376,16 @@ pub(super) fn render_tree_item(
 
     // Icons read muted, the driver logo keeps its tone, and the selected row
     // takes the tint (DSApp "Tree").
+    let dimmed = profile_id.is_some_and(|id| {
+        params
+            .machine_rows
+            .values()
+            .any(|machine| machine.dims_profile(id))
+    });
     let icon_color = if connect_failure.is_some() {
         theme.danger
+    } else if dimmed {
+        theme.muted_foreground
     } else if selected {
         ChromeColors::tint(theme)
     } else if let Some(color) = profile_id.and_then(|id| params.profile_icon_tones.get(&id)) {
@@ -388,7 +396,7 @@ pub(super) fn render_tree_item(
 
     let label_color = if connect_failure.is_some() {
         theme.danger
-    } else if machine_row.is_some_and(|row| row.is_dimmed()) {
+    } else if dimmed || machine_row.is_some_and(|row| row.is_dimmed()) {
         theme.muted_foreground
     } else if machine_row.is_some() {
         theme.foreground
@@ -1571,71 +1579,101 @@ fn render_machine_block_slice(
     let title_lines = row.detail_title_lines();
     let strong = ChromeColors::strong(theme);
 
-    let buttons = row
-        .inline_actions()
-        .into_iter()
-        .map(|action: MachineAction| {
-            let sidebar = params.sidebar_entity.clone();
-            let target = machine_id.to_string();
-            let button = Button::new(
-                SharedString::from(format!("machine-{}-{}-{}", action.id(), machine_id, slice)),
-                dbflux_i18n::t!(action.label_key(false)),
-            )
-            .icon(action.icon())
-            .inline()
-            .tab_stop(false);
-            // The first action is the one the state asks for (06): Enroll is
-            // the primary; the rest are quiet.
-            let button = match action {
-                MachineAction::Enroll => button.primary(),
-                MachineAction::Unlink => button.ghost(),
-                _ => button,
-            };
-            button.on_click(move |_, _, cx| {
-                sidebar.update(cx, |sidebar, cx| {
-                    sidebar.run_machine_action(&target, action, cx);
-                });
+    // The buttons live in the last entry of the block, alone: a block spans
+    // several entries and each draws its slice, so buttons drawn in every
+    // slice would be as many elements with the same place and the same name.
+    let buttons: Vec<Button> = if action_slice(row) == Some(slice) {
+        row.inline_actions()
+            .into_iter()
+            .map(|action: MachineAction| {
+                let sidebar = params.sidebar_entity.clone();
+                let target = machine_id.to_string();
+                let button = Button::new(
+                    SharedString::from(format!("machine-{}-{}", action.id(), machine_id)),
+                    dbflux_i18n::t!(action.label_key(false)),
+                )
+                .icon(action.icon())
+                .inline()
+                .tab_stop(false);
+                // The first action is the one the state asks for (06): Enroll
+                // is the primary; the rest are quiet.
+                let button = match action {
+                    MachineAction::Enroll => button.primary(),
+                    MachineAction::Unlink => button.ghost(),
+                    _ => button,
+                };
+                button.on_click(move |_, _, cx| {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.run_machine_action(&target, action, cx);
+                    });
+                })
             })
-        });
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let block = div()
+    let last_slice = detail_slices(row) - 1;
+    let text_left = block_left + ShellMetrics::FAILURE_EDGE + ShellMetrics::FAILURE_PADDING_X;
+    let text_right = ShellMetrics::FAILURE_MARGIN_RIGHT + ShellMetrics::FAILURE_PADDING_X;
+
+    // The wash and its edge cover every entry of the block, with the margins
+    // above the first and below the last.
+    let frame = div()
         .absolute()
-        .top(ShellMetrics::FAILURE_MARGIN_TOP - row_height * slice as f32)
+        .top(if slice == 0 {
+            ShellMetrics::FAILURE_MARGIN_TOP
+        } else {
+            px(0.0)
+        })
+        .bottom(if slice == last_slice {
+            ShellMetrics::FAILURE_MARGIN_TOP
+        } else {
+            px(0.0)
+        })
         .left(block_left)
         .right(ShellMetrics::FAILURE_MARGIN_RIGHT)
-        .flex()
-        .flex_col()
-        .py(ShellMetrics::FAILURE_PADDING_Y)
-        .px(ShellMetrics::FAILURE_PADDING_X)
         .bg(wash)
         .border_l(ShellMetrics::FAILURE_EDGE)
-        .border_color(accent)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .font_family(dbflux_components::fonts::editor_family(cx))
-                .text_size(ShellMetrics::FAILURE_FONT)
-                .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
-                .text_color(muted)
-                .children(lines.into_iter().enumerate().map(|(index, line)| {
-                    if index < title_lines {
-                        div()
-                            .text_color(strong)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(line)
-                    } else {
-                        div().child(line)
-                    }
-                })),
+        .border_color(accent);
+
+    let text = div()
+        .absolute()
+        .top(
+            ShellMetrics::FAILURE_MARGIN_TOP + ShellMetrics::FAILURE_PADDING_Y
+                - row_height * slice as f32,
         )
-        .child(
-            div()
-                .flex()
-                .gap(ShellMetrics::FAILURE_ACTION_GAP)
-                .pt(ShellMetrics::FAILURE_ACTIONS_GAP_TOP)
-                .children(buttons),
-        );
+        .left(text_left)
+        .right(text_right)
+        .flex()
+        .flex_col()
+        .font_family(dbflux_components::fonts::editor_family(cx))
+        .text_size(ShellMetrics::FAILURE_FONT)
+        .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
+        .text_color(muted)
+        .children(lines.into_iter().enumerate().map(|(index, line)| {
+            if index < title_lines {
+                div()
+                    .text_color(strong)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(line)
+            } else {
+                div().child(line)
+            }
+        }));
+
+    let actions = (!buttons.is_empty()).then(|| {
+        div()
+            .absolute()
+            .top(px(0.0))
+            .h(row_height)
+            .left(text_left)
+            .right(text_right)
+            .flex()
+            .items_center()
+            .gap(ShellMetrics::FAILURE_ACTION_GAP)
+            .children(buttons)
+    });
 
     let machine_id = machine_id.to_string();
     ListItem::new(ix).h(row_height).p_0().child(
@@ -1652,7 +1690,9 @@ fn render_machine_block_slice(
             .w_full()
             .h(row_height)
             .overflow_hidden()
-            .child(block),
+            .child(frame)
+            .child(text)
+            .children(actions),
     )
 }
 

@@ -28,6 +28,28 @@ use super::panel::MachinesPanel;
 #[cfg(test)]
 mod tests;
 
+/// What the toast after an unlock says of the connections that are back.
+pub(crate) fn unlocked_body(waiting: u32) -> String {
+    match waiting {
+        0 => dbflux_i18n::t!("machines.unlock.done_body_none"),
+        1 => dbflux_i18n::t!("machines.unlock.done_body_one"),
+        count => dbflux_i18n::t!("machines.unlock.done_body", count = count),
+    }
+}
+
+/// Names as a sentence reads them: "a", "a and b", "a, b and c".
+pub(crate) fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [head @ .., last] => dbflux_i18n::t!(
+            "machines.unlock.names_and",
+            head = head.join(", "),
+            last = last.clone()
+        ),
+    }
+}
+
 /// Emitted when the prompt closes, whatever the way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnlockMachineClosed;
@@ -105,7 +127,7 @@ impl UnlockMachineDialog {
         });
         self.store = host.as_ref().and_then(|host| host.store_view(machine_id));
         if let Some(view) = &self.store {
-            self.prompt.store_changed(view.state);
+            self.prompt.observe(view);
         }
         self.visible = true;
         self.focus.focus_on_next_render();
@@ -130,7 +152,7 @@ impl UnlockMachineDialog {
 
     pub(crate) fn store_reported(&mut self, view: Option<StoreView>, cx: &mut Context<Self>) {
         if let Some(view) = &view {
-            self.prompt.store_changed(view.state);
+            self.prompt.observe(view);
             if view.state == StoreState::Unlocked && self.visible {
                 self.store = Some(view.clone());
                 self.close(cx);
@@ -221,19 +243,31 @@ impl UnlockMachineDialog {
     }
 
     fn announce_unlocked(&self, machine: &str, cx: &mut Context<Self>) {
+        // A store that just opened reports none waiting, so the count is the
+        // one the machine gave while it was locked.
         let waiting = self
-            .store
-            .as_ref()
-            .map_or(0, |view| view.unavailable_profiles);
+            .prompt
+            .waiting_while_locked()
+            .unwrap_or_else(|| u32::try_from(self.waiting_names(cx).len()).unwrap_or(u32::MAX));
         Toast::success(dbflux_i18n::t!(
             "machines.unlock.done_title",
             machine = machine
         ))
-        .body(dbflux_i18n::t!(
-            "machines.unlock.done_body",
-            count = waiting
-        ))
+        .body(unlocked_body(waiting))
         .push(cx);
+    }
+
+    /// The names of the machine's connections that keep a value in its
+    /// store, from the listing the panel holds.
+    pub(crate) fn waiting_names(&self, cx: &gpui::App) -> Vec<String> {
+        self.target
+            .as_ref()
+            .map(|target| {
+                self.panel
+                    .read(cx)
+                    .profile_names_needing_secrets(&target.machine_id)
+            })
+            .unwrap_or_default()
     }
 
     /// Re-renders once a second while a wait runs, so the button counts down

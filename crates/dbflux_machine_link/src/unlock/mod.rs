@@ -86,10 +86,35 @@ pub enum UnlockPhase {
     Failed { detail: String },
 }
 
+/// The connections that wait on a store that is not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub count: u32,
+    /// Their names, when the machine's listing accounts for every one of
+    /// them; empty otherwise, so the prompt never names a partial set.
+    pub names: Vec<String>,
+}
+
+impl Waiting {
+    /// `reported` is the machine's own count (the store status carries it);
+    /// `listed` are the names of the profiles its listing says keep a value
+    /// in the store. Without a report, the listing is all there is.
+    pub fn new(reported: Option<u32>, listed: Vec<String>) -> Self {
+        let count = reported.unwrap_or_else(|| u32::try_from(listed.len()).unwrap_or(u32::MAX));
+        let accounted =
+            count > 0 && usize::try_from(count).is_ok_and(|count| count == listed.len());
+        Self {
+            count,
+            names: if accounted { listed } else { Vec::new() },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UnlockPrompt {
     phase: UnlockPhase,
     retry_at: Option<Instant>,
+    waiting_while_locked: Option<u32>,
 }
 
 impl Default for UnlockPrompt {
@@ -103,7 +128,23 @@ impl UnlockPrompt {
         Self {
             phase: UnlockPhase::Idle,
             retry_at: None,
+            waiting_while_locked: None,
         }
+    }
+
+    /// Takes in what the machine reported of its store.
+    pub fn observe(&mut self, view: &StoreView) {
+        if view.state != StoreState::Unlocked {
+            self.waiting_while_locked = Some(view.unavailable_profiles);
+        }
+        self.store_changed(view.state);
+    }
+
+    /// How many connections waited on the store the last time it was not
+    /// open. A store that just opened reports none waiting, so the toast
+    /// that says how many are back reads this instead.
+    pub fn waiting_while_locked(&self) -> Option<u32> {
+        self.waiting_while_locked
     }
 
     pub fn phase(&self) -> &UnlockPhase {
