@@ -1456,6 +1456,10 @@ pub(crate) const MCP_APPROVALS: SurfaceRegistry = SurfaceRegistry {
             "mcp-approvals-refresh",
             KeyboardPath::Command(Command::RefreshSchema),
         ),
+        (
+            "approvals-filter-*",
+            KeyboardPath::Menu("approval-filter-*"),
+        ),
     ],
 };
 

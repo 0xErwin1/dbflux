@@ -60,8 +60,8 @@ use dbflux_core::{CollectionRef, TableRef};
 use dbflux_core::{ExecutionContext, QueryLanguage};
 use dbflux_ui_base::toast::{Toast, ToastGlobal, ToastHost, copy_action, now_hms};
 use dbflux_ui_sidebar::{
-    LinkMachineDialog, MachinesPanelEvent, PinProblemDialog, Sidebar, SidebarEvent, SidebarTab,
-    UnlinkMachineDialog,
+    CopyConnectionDialog, CopyMachineEvent, LinkMachineDialog, MachinesPanelEvent,
+    PinProblemDialog, Sidebar, SidebarEvent, SidebarTab, UnlinkMachineDialog, UnlockMachineDialog,
 };
 use dbflux_ui_windows::connection_manager::ConnectionManagerWindow;
 use gpui::prelude::FluentBuilder;
@@ -402,6 +402,8 @@ pub struct Workspace {
     /// asks for them through `MachinesPanelEvent`.
     link_machine_dialog: Entity<LinkMachineDialog>,
     unlink_machine_dialog: Entity<UnlinkMachineDialog>,
+    copy_machine_dialog: Entity<CopyConnectionDialog>,
+    unlock_machine_dialog: Entity<UnlockMachineDialog>,
     pin_problem_dialog: Entity<PinProblemDialog>,
     /// SSH tunnel passphrase modal.
     modal_tunnel_auth: Entity<crate::ui::overlays::modals::ModalTunnelAuth>,
@@ -599,6 +601,20 @@ impl Workspace {
         let unlink_machine_dialog =
             cx.new(|cx| UnlinkMachineDialog::new(machines_panel.clone(), cx));
         let pin_problem_dialog = cx.new(|cx| PinProblemDialog::new(machines_panel.clone(), cx));
+        let unlock_machine_dialog =
+            cx.new(|cx| UnlockMachineDialog::new(machines_panel.clone(), window, cx));
+        let copy_machine_dialog = cx.new(|cx| {
+            CopyConnectionDialog::new(machines_panel.clone(), app_state.clone(), window, cx)
+        });
+        cx.subscribe(
+            &copy_machine_dialog,
+            |this, _, event: &CopyMachineEvent, cx| {
+                if let CopyMachineEvent::OpenSettings { profile_id } = event {
+                    this.open_connection_manager_for_edit(*profile_id, false, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &machines_panel,
             window,
@@ -618,6 +634,10 @@ impl Workspace {
                 MachinesPanelEvent::UnlinkRequested { machine_id } => {
                     this.unlink_machine_dialog
                         .update(cx, |dialog, cx| dialog.open(machine_id, cx));
+                }
+                MachinesPanelEvent::UnlockRequested { machine_id } => {
+                    this.unlock_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, window, cx));
                 }
             },
         )
@@ -1619,6 +1639,10 @@ impl Workspace {
                         modal.open_connection_password(request, window, cx);
                     });
                 }
+                SidebarEvent::RequestCopyToMachine { profile_id } => {
+                    this.copy_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(*profile_id, window, cx));
+                }
                 SidebarEvent::RequestExportConnection { profile_id } => {
                     this.open_export_connection_modal(*profile_id, window, cx);
                 }
@@ -1982,6 +2006,8 @@ impl Workspace {
             pending_drop_table_item_id: None,
             link_machine_dialog,
             unlink_machine_dialog,
+            copy_machine_dialog,
+            unlock_machine_dialog,
             pin_problem_dialog,
             modal_tunnel_auth,
             modal_import_dashboard,
@@ -2619,6 +2645,8 @@ impl Workspace {
             || self.modal_tunnel_auth.read(cx).is_visible()
             || self.link_machine_dialog.read(cx).is_visible()
             || self.unlink_machine_dialog.read(cx).is_visible()
+            || self.copy_machine_dialog.read(cx).is_visible()
+            || self.unlock_machine_dialog.read(cx).is_visible()
             || self.pin_problem_dialog.read(cx).is_visible()
         {
             return Some(ContextId::TextInput);

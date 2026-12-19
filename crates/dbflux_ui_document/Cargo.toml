@@ -21,6 +21,8 @@ dbflux_diagram.workspace = true
 dbflux_core.workspace = true
 dbflux_app.workspace = true
 dbflux_driver_remote.workspace = true
+dbflux_ipc.workspace = true
+dbflux_machine_link = { path = "../dbflux_machine_link" }
 dbflux_audit.workspace = true
 dbflux_storage.workspace = true
 dbflux_export.workspace = true
@@ -61,6 +63,7 @@ test-support = []
 
 [dev-dependencies]
 dbflux_approval = { workspace = true }
+tempfile = "3"
 dbflux_storage = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 dbflux_components = { workspace = true, features = ["test-support"] }
@@ -69,7 +72,7 @@ dbflux_driver_mssql = { workspace = true }
 dbflux_driver_sqlite = { workspace = true }
 dbflux_driver_mongodb = { workspace = true }
 dbflux_test_support = { workspace = true }
-dbflux_ipc = { workspace = true }
+dbflux_machine_link = { path = "../dbflux_machine_link", features = ["test-support"] }
 flate2.workspace = true
 rmp-serde.workspace = true
 parquet.workspace = true
