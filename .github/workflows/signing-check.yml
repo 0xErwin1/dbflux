@@ -78,6 +78,13 @@ jobs:
             echo "::error::RELEASE_SIGNING_KEY contains the PRIMARY secret key. Export only the signing subkey: gpg --armor --export-secret-subkeys '<SUBKEY_FINGERPRINT>!' (docs/RELEASE.md, Headless server signing), replace the secret, and consider the primary key exposed to this repository's Actions."
             exit 1
           fi
+          extra_secrets="$(printf '%s\n' "$listing" | awk -F: -v fpr="$FINGERPRINT" '
+            $1 == "ssb" { secret = ($15 != "#"); pending = 1; next }
+            $1 == "fpr" && pending { if (secret && toupper($10) != fpr) print $10; pending = 0 }')"
+          if [ -n "$extra_secrets" ]; then
+            echo "::error::RELEASE_SIGNING_KEY holds the secret part of other subkeys (${extra_secrets//$'\n'/, }). It must hold only the signing subkey; treat those subkeys as exposed to this repository's Actions."
+            exit 1
+          fi
           subkey_usable="$(printf '%s\n' "$listing" | awk -F: -v fpr="$FINGERPRINT" '
             $1 == "ssb" { usable = ($15 != "#") && ($12 ~ /s/) }
             $1 == "fpr" && toupper($10) == fpr { print usable ? "yes" : "no"; exit }')"
