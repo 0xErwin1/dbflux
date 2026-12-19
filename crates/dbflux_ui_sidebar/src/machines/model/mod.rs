@@ -3,7 +3,8 @@
 //! window; the row's text is the link's own message, never a UI paraphrase.
 
 use dbflux_components::icons::AppIcon;
-use dbflux_machine_link::{EnrollmentState, LinkState, MachineRecord, PinProblem};
+use dbflux_ipc::daemon_socket::StoreState;
+use dbflux_machine_link::{EnrollmentState, LinkState, MachineRecord, PinProblem, StoreView};
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +63,8 @@ pub enum MachineAction {
     Details,
     /// Starts a new link once the cause of an amber state is fixed.
     CheckAgain,
+    /// Opens the prompt that unlocks the machine's encrypted store (04).
+    Unlock,
     Unlink,
 }
 
@@ -73,12 +76,14 @@ impl MachineAction {
             (Self::Disconnect, false) => "machines.action.disconnect",
             (Self::Details, false) => "machines.action.details",
             (Self::CheckAgain, false) => "machines.action.check_again",
+            (Self::Unlock, false) => "machines.action.unlock",
             (Self::Unlink, false) => "machines.action.unlink",
             (Self::Enroll, true) => "machines.menu.enroll",
             (Self::Connect, true) => "machines.menu.connect",
             (Self::Disconnect, true) => "machines.menu.disconnect",
             (Self::Details, true) => "machines.menu.details",
             (Self::CheckAgain, true) => "machines.menu.check_again",
+            (Self::Unlock, true) => "machines.menu.unlock",
             (Self::Unlink, true) => "machines.menu.unlink",
         }
     }
@@ -89,6 +94,7 @@ impl MachineAction {
             Self::Connect | Self::Disconnect => AppIcon::Plug,
             Self::Details => AppIcon::Info,
             Self::CheckAgain => AppIcon::RefreshCcw,
+            Self::Unlock => AppIcon::Lock,
             Self::Unlink => AppIcon::Trash2,
         }
     }
@@ -100,8 +106,62 @@ impl MachineAction {
             Self::Disconnect => "disconnect",
             Self::Details => "details",
             Self::CheckAgain => "check-again",
+            Self::Unlock => "unlock",
             Self::Unlink => "unlink",
         }
+    }
+}
+
+/// Whether the machine's encrypted store can resolve right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StoreKind {
+    Locked,
+    NotInitialized,
+    Unlocked,
+}
+
+impl From<StoreState> for StoreKind {
+    fn from(state: StoreState) -> Self {
+        match state {
+            StoreState::Locked => Self::Locked,
+            StoreState::NotInitialized => Self::NotInitialized,
+            StoreState::Unlocked => Self::Unlocked,
+        }
+    }
+}
+
+/// What a machine reported about its store, as its row shows it (04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StoreFacet {
+    pub(crate) state: StoreKind,
+    /// How long ago the daemon started, which is how long the store has been
+    /// locked when nobody unlocked it.
+    pub(crate) restarted_ms_ago: u64,
+    /// How many connections wait for the store.
+    pub(crate) unavailable_profiles: u32,
+}
+
+impl StoreFacet {
+    /// `now_epoch_ms` is the desktop's clock; a machine whose clock is ahead
+    /// reads as just restarted rather than as negative time.
+    pub(crate) fn from_view(view: &StoreView, now_epoch_ms: i64) -> Self {
+        Self {
+            state: view.state.into(),
+            restarted_ms_ago: now_epoch_ms.saturating_sub(view.started_at_epoch_ms).max(0) as u64,
+            unavailable_profiles: view.unavailable_profiles,
+        }
+    }
+}
+
+/// The largest whole unit of a duration, as the locale key of its unit and
+/// the count: `5 s`, `12 min`, `2 h`, `3 d`.
+pub(crate) fn age_unit(milliseconds: u64) -> (&'static str, u64) {
+    let seconds = milliseconds / 1_000;
+    match seconds {
+        0..=59 => ("machines.age.seconds", seconds),
+        60..=3_599 => ("machines.age.minutes", seconds / 60),
+        3_600..=86_399 => ("machines.age.hours", seconds / 3_600),
+        _ => ("machines.age.days", seconds / 86_400),
     }
 }
 
@@ -127,6 +187,12 @@ pub(crate) struct MachineRow {
     /// not list them, unchanged. The link is up, so the row keeps its version
     /// and its dot; the failure is the block under it.
     pub(crate) listing_failure: Option<String>,
+    /// What the machine reported about its encrypted store. Only a connected
+    /// link speaks for its store.
+    pub(crate) store: Option<StoreFacet>,
+    /// Whether the machine takes copies of connections: false for a connected
+    /// server that does not advertise `copy_profile`.
+    pub(crate) receives_copies: bool,
 }
 
 impl MachineRow {
@@ -146,6 +212,36 @@ impl MachineRow {
             state,
             profiles: Vec::new(),
             listing_failure: None,
+            store: None,
+            receives_copies: true,
+        }
+    }
+
+    pub(crate) fn with_store(mut self, store: Option<StoreFacet>) -> Self {
+        self.store = store;
+        self
+    }
+
+    pub(crate) fn with_copy_support(mut self, receives_copies: bool) -> Self {
+        self.receives_copies = receives_copies;
+        self
+    }
+
+    /// The store state the row shows, when it is one worth showing: a
+    /// connected link whose store is not open and whose listing did not fail.
+    fn store_notice(&self) -> Option<StoreFacet> {
+        self.store
+            .filter(|facet| facet.state != StoreKind::Unlocked)
+            .filter(|_| self.is_connected())
+    }
+
+    /// The glyph before the badge: the lock of a locked store, else the
+    /// link state's own.
+    pub(crate) fn glyph(&self) -> Option<AppIcon> {
+        match self.store_notice().map(|facet| facet.state) {
+            Some(StoreKind::Locked) => Some(AppIcon::Lock),
+            Some(StoreKind::NotInitialized) => Some(AppIcon::KeyRound),
+            _ => self.state.icon(),
         }
     }
 
@@ -162,7 +258,7 @@ impl MachineRow {
 
     /// How many leading lines of the block are its title.
     pub(crate) fn detail_title_lines(&self) -> usize {
-        usize::from(self.lists_failed())
+        usize::from(self.lists_failed() || self.store_notice().is_some())
     }
 
     /// The tone of the block under the row. The row's own dot keeps the link's
@@ -208,6 +304,7 @@ impl MachineRow {
 
     pub(crate) fn tone(&self) -> RowTone {
         match self.state {
+            RowState::Connected { .. } if self.store_notice().is_some() => RowTone::Warning,
             RowState::Connected { .. } => RowTone::Connected,
             RowState::Connecting { .. } => RowTone::Busy,
             RowState::Disconnected => RowTone::Idle,
@@ -242,7 +339,14 @@ impl MachineRow {
     /// state's own word otherwise.
     pub(crate) fn badge_text(&self) -> String {
         match &self.state {
-            RowState::Connected { server_version } => format!("v{server_version}"),
+            RowState::Connected { server_version } => match self.store_notice() {
+                Some(StoreFacet {
+                    state: StoreKind::Locked,
+                    ..
+                }) => dbflux_i18n::t!("machines.state.locked"),
+                Some(_) => dbflux_i18n::t!("machines.state.no_store"),
+                None => format!("v{server_version}"),
+            },
             other => dbflux_i18n::t!(other.label_key()),
         }
     }
@@ -256,8 +360,8 @@ impl MachineRow {
             RowState::Connecting { attempt } => {
                 Some(dbflux_i18n::t!("machines.row.attempt", attempt = attempt))
             }
-            RowState::Connected { .. } => self.listing_failure.as_ref().map(|cause| {
-                format!(
+            RowState::Connected { .. } => match &self.listing_failure {
+                Some(cause) => Some(format!(
                     "{}\n{}",
                     dbflux_i18n::t!(
                         "machines.profiles.listing_failed",
@@ -267,8 +371,9 @@ impl MachineRow {
                         "machines.profiles.list_failed_detail",
                         cause = cause.clone()
                     )
-                )
-            }),
+                )),
+                None => self.store_text(),
+            },
             RowState::Unreachable {
                 detail,
                 attempt,
@@ -283,6 +388,31 @@ impl MachineRow {
             )),
             _ => self.detail(),
         }
+    }
+
+    /// What the block says of a store that cannot resolve: its state, then
+    /// how long it has been so and what waits for it, or how to make one.
+    fn store_text(&self) -> Option<String> {
+        let facet = self.store_notice()?;
+        Some(match facet.state {
+            StoreKind::NotInitialized => format!(
+                "{}\n{}",
+                dbflux_i18n::t!("machines.store.no_store_title"),
+                dbflux_i18n::t!("machines.store.no_store_detail")
+            ),
+            _ => {
+                let (unit, count) = age_unit(facet.restarted_ms_ago);
+                format!(
+                    "{}\n{}",
+                    dbflux_i18n::t!("machines.store.locked_title"),
+                    dbflux_i18n::t!(
+                        "machines.store.locked_detail",
+                        ago = dbflux_i18n::t!(unit, count = count),
+                        waiting = facet.unavailable_profiles
+                    )
+                )
+            }
+        })
     }
 
     /// Whether a block hangs under the row: it has something to say or a
@@ -316,6 +446,7 @@ impl MachineRow {
             RowState::Disconnected => vec![MachineAction::Connect, MachineAction::Unlink],
             RowState::Connecting { .. } => Vec::new(),
             RowState::Connected { .. } if self.lists_failed() => vec![MachineAction::CheckAgain],
+            RowState::Connected { .. } if self.can_unlock() => vec![MachineAction::Unlock],
             RowState::Connected { .. } => Vec::new(),
             RowState::Unreachable { .. } | RowState::NoEd25519Key { .. } => {
                 vec![MachineAction::Unlink]
@@ -329,12 +460,23 @@ impl MachineRow {
         }
     }
 
+    /// Whether the machine's store waits for a passphrase.
+    fn can_unlock(&self) -> bool {
+        self.store_notice()
+            .is_some_and(|facet| facet.state == StoreKind::Locked)
+    }
+
     /// The entries of the machine's menu: only what its state allows (08).
     pub(crate) fn menu_actions(&self) -> Vec<MachineAction> {
         match &self.state {
             RowState::NotEnrolled => vec![MachineAction::Enroll, MachineAction::Unlink],
             RowState::Connected { .. } if self.lists_failed() => vec![
                 MachineAction::CheckAgain,
+                MachineAction::Disconnect,
+                MachineAction::Unlink,
+            ],
+            RowState::Connected { .. } if self.can_unlock() => vec![
+                MachineAction::Unlock,
                 MachineAction::Disconnect,
                 MachineAction::Unlink,
             ],

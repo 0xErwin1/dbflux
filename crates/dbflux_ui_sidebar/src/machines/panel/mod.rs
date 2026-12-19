@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 
 use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry};
 use dbflux_driver_remote::sanitize_machine_text;
-use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, ProfileSummary};
+use dbflux_ipc::daemon_socket::{OperatorCapability, OperatorOp, OperatorReply, ProfileSummary};
 use dbflux_machine_link::{LinkState, LinksError, MachineRecord};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::{Context, Entity, EventEmitter, Task};
 
-use super::model::{MachineAction, MachineRow, RemoteProfileRow, RowState};
+use super::model::{MachineAction, MachineRow, RemoteProfileRow, RowState, StoreFacet};
 
 /// What the section asks the workspace to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub enum MachinesPanelEvent {
     DetailsRequested { machine_id: String },
     /// The unlink confirmation.
     UnlinkRequested { machine_id: String },
+    /// The prompt that unlocks the machine's encrypted store.
+    UnlockRequested { machine_id: String },
 }
 
 pub struct MachinesPanel {
@@ -49,6 +51,8 @@ pub struct MachinesPanel {
     /// newer one.
     listing_generation: u64,
     watchers: HashMap<String, Task<()>>,
+    /// Redraws a machine's row when it reports its store again.
+    store_watchers: HashMap<String, Task<()>>,
     /// When each unreachable machine's next attempt starts, by the attempt
     /// it was noted for.
     retry_deadlines: HashMap<String, (u32, Instant)>,
@@ -92,6 +96,7 @@ impl MachinesPanel {
             listing_failures: HashMap::new(),
             listing_generation: 0,
             watchers: HashMap::new(),
+            store_watchers: HashMap::new(),
             retry_deadlines: HashMap::new(),
             ticker: None,
             refresh_generation: 0,
@@ -104,6 +109,30 @@ impl MachinesPanel {
 
     pub fn host(&self) -> Option<Arc<MachinesHost>> {
         self.host.as_ref().ok().cloned()
+    }
+
+    /// The connections the machine lists whose secrets live in its encrypted
+    /// store, by name: the ones that wait while the store is locked.
+    pub(crate) fn profile_names_needing_secrets(&self, machine_id: &str) -> Vec<String> {
+        self.listings
+            .get(machine_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.summary.secret_source == "store")
+                    .map(|entry| entry.summary.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether any machine is linked, enrolled or not.
+    pub(crate) fn has_machines(&self) -> bool {
+        #[cfg(test)]
+        if let Some(rows) = &self.test_rows {
+            return !rows.is_empty();
+        }
+        !self.records.is_empty()
     }
 
     pub fn unavailable_reason(&self) -> Option<&str> {
@@ -177,6 +206,8 @@ impl MachinesPanel {
         }
         self.watchers
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
+        self.store_watchers
+            .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         self.retry_deadlines
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         for machine in &machines {
@@ -199,6 +230,7 @@ impl MachinesPanel {
         if !keep_countdown {
             self.retry_deadlines.remove(machine_id);
         }
+        self.watch_store(machine_id, cx);
         let Some(mut receiver) = self.host().and_then(|host| host.subscribe(machine_id)) else {
             self.watchers.remove(machine_id);
             return;
@@ -218,6 +250,26 @@ impl MachinesPanel {
             this.update(cx, |_, cx| cx.notify()).ok();
         });
         self.watchers.insert(machine_id.to_string(), task);
+    }
+
+    /// Re-renders the row each time the machine reports its store again. The
+    /// stream outlives the machine's links, so one watcher serves every
+    /// reconnect.
+    fn watch_store(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        if self.store_watchers.contains_key(machine_id) {
+            return;
+        }
+        let Some(mut receiver) = self.host().map(|host| host.subscribe_store(machine_id)) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            while receiver.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
+        self.store_watchers.insert(machine_id.to_string(), task);
     }
 
     /// Fixes the moment an unreachable machine retries, the first time its
@@ -309,6 +361,12 @@ impl MachinesPanel {
         self.listing_failures.insert(machine_id.to_string(), cause);
         self.drop_listing(machine_id, cx);
         cx.notify();
+    }
+
+    /// Asks a machine for its profiles again, after something changed them
+    /// from here: a connection copied to it.
+    pub(crate) fn reload_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        self.load_profiles(machine_id.to_string(), cx);
     }
 
     /// Asks the machine for its profiles once more, from its row's Check again.
@@ -406,7 +464,18 @@ impl MachinesPanel {
                             .collect()
                     })
                     .unwrap_or_default();
+                let receives_copies = !matches!(
+                    &link,
+                    Some(LinkState::Connected { capabilities, .. })
+                        if !capabilities.contains(&OperatorCapability::CopyProfile)
+                );
+                let store = host
+                    .as_ref()
+                    .and_then(|host| host.store_view(record.id()))
+                    .map(|view| StoreFacet::from_view(&view, now_epoch_ms()));
                 let row = MachineRow::new(record, link)
+                    .with_copy_support(receives_copies)
+                    .with_store(store)
                     .with_profiles(profiles)
                     .with_listing_failure(self.listing_failures.get(record.id()).cloned());
                 match (&row.state, self.retry_deadlines.get(record.id())) {
@@ -439,6 +508,7 @@ impl MachinesPanel {
             MachineAction::Enroll => cx.emit(MachinesPanelEvent::EnrollRequested { machine_id }),
             MachineAction::Details => cx.emit(MachinesPanelEvent::DetailsRequested { machine_id }),
             MachineAction::Unlink => cx.emit(MachinesPanelEvent::UnlinkRequested { machine_id }),
+            MachineAction::Unlock => cx.emit(MachinesPanelEvent::UnlockRequested { machine_id }),
             MachineAction::CheckAgain if self.listing_failures.contains_key(&machine_id) => {
                 self.list_again(machine_id, cx);
             }
@@ -484,6 +554,13 @@ impl MachinesPanel {
         })
         .detach();
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

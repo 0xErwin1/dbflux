@@ -54,6 +54,10 @@ const TREE_WITH_MACHINES: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::OpenItemMenu),
         ),
         (
+            "machine-unlock-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
             "machine-unlink-*",
             KeyboardPath::Command(Command::OpenItemMenu),
         ),
@@ -413,4 +417,63 @@ fn a_machines_profile_menu_offers_what_the_desktop_does_with_it_and_nothing_that
     for connected in [false, true] {
         assert!(!remote_profile_actions(connected, true).contains(&"other"));
     }
+}
+
+fn profile_menu_actions(sidebar: &Entity<Sidebar>, window: &mut VisualTestContext) -> Vec<String> {
+    sidebar.read_with(window, |sidebar, cx| {
+        let profile_id = sidebar.app_state.read(cx).profiles()[0].id;
+        let id = SchemaNodeId::Profile { profile_id }.to_string();
+        sidebar
+            .build_context_menu_items(dbflux_core::SchemaNodeKind::Profile, &id, cx)
+            .into_iter()
+            .filter(|item| !item.is_separator)
+            .map(|item| item.label.to_string())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_connection_can_be_copied_to_a_machine_only_when_one_is_linked(cx: &mut TestAppContext) {
+    let (sidebar, window) = sidebar_with_machines(cx);
+    let label = dbflux_i18n::t!("sidebar.menu.copy_to_machine");
+
+    let with_machines = profile_menu_actions(&sidebar, window);
+    assert!(with_machines.contains(&label), "{with_machines:?}");
+    let export = with_machines
+        .iter()
+        .position(|entry| *entry == dbflux_i18n::t!("sidebar.menu.export_ellipsis"))
+        .expect("export is offered");
+    assert_eq!(with_machines[export + 1], label, "right after Export");
+
+    sidebar.update(window, |sidebar, cx| {
+        sidebar
+            .machines()
+            .clone()
+            .update(cx, |panel, cx| panel.set_rows_for_test(Vec::new(), cx));
+    });
+    assert!(!profile_menu_actions(&sidebar, window).contains(&label));
+}
+
+#[gpui::test]
+fn the_copy_entry_asks_the_workspace_to_open_the_dialog(cx: &mut TestAppContext) {
+    let (sidebar, window) = sidebar_with_machines(cx);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = events.clone();
+    let _subscription = window.update(|_, cx| {
+        cx.subscribe(&sidebar, move |_, event: &crate::SidebarEvent, _| {
+            if let crate::SidebarEvent::RequestCopyToMachine { profile_id } = event {
+                sink.borrow_mut().push(*profile_id);
+            }
+        })
+    });
+    let profile_id = sidebar.read_with(window, |sidebar, cx| {
+        sidebar.app_state.read(cx).profiles()[0].id
+    });
+    let id = SchemaNodeId::Profile { profile_id }.to_string();
+
+    sidebar.update(window, |sidebar, cx| {
+        sidebar.run_menu_action(ContextMenuAction::CopyToMachine, id, cx);
+    });
+
+    assert_eq!(*events.borrow(), vec![profile_id]);
 }

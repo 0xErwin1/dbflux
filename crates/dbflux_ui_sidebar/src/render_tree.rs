@@ -439,8 +439,7 @@ pub(super) fn render_tree_item(
         status: machine_status(row.tone()),
         text: SharedString::from(row.badge_text()),
         glyph: row
-            .state
-            .icon()
+            .glyph()
             .map(|icon| (icon, machine_tone_color(row.tone(), theme))),
     });
 

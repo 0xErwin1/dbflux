@@ -6,7 +6,7 @@ use dbflux_machine_link::{
 
 use dbflux_components::icons::AppIcon;
 
-use super::{MachineAction, MachineRow, RowState, RowTone};
+use super::{MachineAction, MachineRow, RowState, RowTone, StoreFacet, StoreKind, age_unit};
 
 fn record(enrollment: EnrollmentState) -> MachineRecord {
     let machine = NewMachine {
@@ -452,5 +452,155 @@ fn a_listing_failure_says_nothing_of_a_link_that_is_not_connected() {
     assert_eq!(
         stopped.detail_text(),
         Some(dbflux_i18n::t!("machines.hint.disconnected"))
+    );
+}
+
+fn locked_row() -> MachineRow {
+    connected_row().with_store(Some(StoreFacet {
+        state: StoreKind::Locked,
+        restarted_ms_ago: 2 * 3_600_000,
+        unavailable_profiles: 3,
+    }))
+}
+
+fn no_store_row() -> MachineRow {
+    connected_row().with_store(Some(StoreFacet {
+        state: StoreKind::NotInitialized,
+        restarted_ms_ago: 60_000,
+        unavailable_profiles: 0,
+    }))
+}
+
+#[test]
+fn a_locked_store_replaces_the_version_with_its_word_and_the_lock() {
+    let row = locked_row();
+
+    assert_eq!(row.badge_text(), dbflux_i18n::t!("machines.state.locked"));
+    assert_eq!(row.glyph(), Some(AppIcon::Lock));
+    assert_eq!(row.tone(), RowTone::Warning);
+    assert!(row.is_connected(), "the link itself is fine");
+}
+
+#[test]
+fn a_locked_store_has_a_block_with_the_restart_age_the_waiting_count_and_unlock() {
+    let row = locked_row();
+
+    assert!(row.has_block());
+    assert_eq!(row.detail_title_lines(), 1);
+    let text = row.detail_text().expect("a block");
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some(dbflux_i18n::t!("machines.store.locked_title").as_str())
+    );
+    assert_eq!(
+        lines.next(),
+        Some(
+            dbflux_i18n::t!(
+                "machines.store.locked_detail",
+                ago = dbflux_i18n::t!("machines.age.hours", count = 2),
+                waiting = 3
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(row.inline_actions(), [MachineAction::Unlock]);
+    assert_eq!(
+        row.menu_actions(),
+        [
+            MachineAction::Unlock,
+            MachineAction::Disconnect,
+            MachineAction::Unlink
+        ]
+    );
+    assert_eq!(row.block_tone(), RowTone::Warning);
+}
+
+#[test]
+fn a_machine_with_no_store_says_how_to_make_one_and_offers_no_unlock() {
+    let row = no_store_row();
+
+    assert_eq!(row.badge_text(), dbflux_i18n::t!("machines.state.no_store"));
+    assert_eq!(row.tone(), RowTone::Warning);
+    let text = row.detail_text().expect("a block");
+    assert!(text.contains(&dbflux_i18n::t!("machines.store.no_store_title")));
+    assert!(text.contains(&dbflux_i18n::t!("machines.store.no_store_detail")));
+    assert!(row.inline_actions().is_empty());
+    assert!(!row.menu_actions().contains(&MachineAction::Unlock));
+}
+
+#[test]
+fn an_unlocked_store_leaves_the_row_as_a_connected_one() {
+    let plain = connected_row();
+    let row = connected_row().with_store(Some(StoreFacet {
+        state: StoreKind::Unlocked,
+        restarted_ms_ago: 1_000,
+        unavailable_profiles: 0,
+    }));
+
+    assert_eq!(row.badge_text(), plain.badge_text());
+    assert_eq!(row.badge_text(), "v1.0.0");
+    assert_eq!(row.glyph(), plain.glyph());
+    assert_eq!(row.tone(), plain.tone());
+    assert_eq!(row.has_block(), plain.has_block());
+    assert_eq!(row.inline_actions(), plain.inline_actions());
+    assert_eq!(row.menu_actions(), plain.menu_actions());
+}
+
+#[test]
+fn a_store_state_says_nothing_of_a_link_that_is_not_connected() {
+    let row =
+        MachineRow::new(&record(EnrollmentState::Pinned), None).with_store(Some(StoreFacet {
+            state: StoreKind::Locked,
+            restarted_ms_ago: 1,
+            unavailable_profiles: 0,
+        }));
+
+    assert_eq!(
+        row.badge_text(),
+        dbflux_i18n::t!("machines.state.disconnected")
+    );
+    assert!(!row.inline_actions().contains(&MachineAction::Unlock));
+}
+
+#[test]
+fn a_failed_listing_keeps_its_block_over_the_stores() {
+    let row = locked_row().with_listing_failure(Some("no".to_string()));
+
+    assert_eq!(
+        row.inline_actions().first(),
+        Some(&MachineAction::CheckAgain)
+    );
+}
+
+#[test]
+fn the_restart_age_reads_in_the_largest_whole_unit() {
+    for (milliseconds, expected) in [
+        (5_000, ("machines.age.seconds", 5)),
+        (59_999, ("machines.age.seconds", 59)),
+        (60_000, ("machines.age.minutes", 1)),
+        (3_599_000, ("machines.age.minutes", 59)),
+        (7_200_000, ("machines.age.hours", 2)),
+        (172_800_000, ("machines.age.days", 2)),
+    ] {
+        assert_eq!(age_unit(milliseconds), expected, "{milliseconds} ms");
+    }
+}
+
+#[test]
+fn a_machine_that_cannot_receive_copies_says_so() {
+    let row = connected_row().with_copy_support(false);
+
+    assert!(!row.receives_copies);
+    assert!(connected_row().receives_copies);
+}
+
+#[test]
+fn unlock_is_the_lock_glyph_and_its_own_id() {
+    assert_eq!(MachineAction::Unlock.icon(), AppIcon::Lock);
+    assert_eq!(MachineAction::Unlock.id(), "unlock");
+    assert_ne!(
+        MachineAction::Unlock.label_key(true),
+        MachineAction::Unlock.label_key(false)
     );
 }

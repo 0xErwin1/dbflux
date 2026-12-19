@@ -779,27 +779,33 @@ impl Sidebar {
                     Self::append_menu_section(&mut items, connect_items);
                 }
 
-                Self::append_menu_section(
-                    &mut items,
-                    [
-                        ContextMenuItem::item(
-                            dbflux_i18n::t!("sidebar.menu.edit"),
-                            ContextMenuAction::Edit,
-                        ),
-                        ContextMenuItem::item(
-                            dbflux_i18n::t!("sidebar.menu.duplicate"),
-                            ContextMenuAction::Duplicate,
-                        ),
-                        ContextMenuItem::item(
-                            dbflux_i18n::t!("sidebar.menu.rename"),
-                            ContextMenuAction::RenameFolder,
-                        ),
-                        ContextMenuItem::item(
-                            dbflux_i18n::t!("sidebar.menu.export_ellipsis"),
-                            ContextMenuAction::Export,
-                        ),
-                    ],
-                );
+                let mut manage_section = vec![
+                    ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.edit"),
+                        ContextMenuAction::Edit,
+                    ),
+                    ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.duplicate"),
+                        ContextMenuAction::Duplicate,
+                    ),
+                    ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.rename"),
+                        ContextMenuAction::RenameFolder,
+                    ),
+                    ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.export_ellipsis"),
+                        ContextMenuAction::Export,
+                    ),
+                ];
+                // A connection can be copied only where there is a machine to
+                // copy it to.
+                if self.machines.read(cx).has_machines() {
+                    manage_section.push(ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.copy_to_machine"),
+                        ContextMenuAction::CopyToMachine,
+                    ));
+                }
+                Self::append_menu_section(&mut items, manage_section);
 
                 // Import (folder bundle -> tables) is offered for any connected
                 // SQL-family profile, gated on `TransferFamily::Sql` like Export —
@@ -1959,7 +1965,7 @@ impl Sidebar {
 
     /// Runs the action a menu row carries, on the node the menu was opened
     /// on.
-    fn run_menu_action(
+    pub(crate) fn run_menu_action(
         &mut self,
         action: ContextMenuAction,
         item_id: String,
@@ -2056,6 +2062,11 @@ impl Sidebar {
             ContextMenuAction::Export => {
                 if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
                     cx.emit(SidebarEvent::RequestExportConnection { profile_id });
+                }
+            }
+            ContextMenuAction::CopyToMachine => {
+                if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
+                    cx.emit(SidebarEvent::RequestCopyToMachine { profile_id });
                 }
             }
             ContextMenuAction::ExportTables => {

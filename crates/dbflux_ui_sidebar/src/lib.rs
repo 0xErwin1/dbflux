@@ -57,8 +57,9 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub use machines::{
-    LinkMachineClosed, LinkMachineDialog, MachineAction, MachinesPanel, MachinesPanelEvent,
-    PinProblemClosed, PinProblemDialog, UnlinkMachineClosed, UnlinkMachineDialog,
+    CopyConnectionDialog, CopyMachineEvent, LinkMachineClosed, LinkMachineDialog, MachineAction,
+    MachinesPanel, MachinesPanelEvent, PinProblemClosed, PinProblemDialog, UnlinkMachineClosed,
+    UnlinkMachineDialog, UnlockMachineClosed, UnlockMachineDialog,
 };
 pub use root_sections::{RootSectionActionConfirm, RootSectionActionRequest};
 
@@ -208,6 +209,10 @@ pub enum SidebarEvent {
     },
     /// Request to open the single-connection export modal for a specific profile.
     RequestExportConnection {
+        profile_id: Uuid,
+    },
+    /// Request to open the copy-to-machine dialog for a connection profile.
+    RequestCopyToMachine {
         profile_id: Uuid,
     },
     /// Request to open the delete-connection modal for a specific connection profile.
@@ -599,6 +604,8 @@ pub enum ContextMenuAction {
     Duplicate,
     Delete,
     Export,
+    /// Copies the connection to a linked machine (03).
+    CopyToMachine,
     OpenDatabase,
     CloseDatabase,
     Submenu(Vec<ContextMenuItem>),
@@ -827,6 +834,7 @@ impl ContextMenuAction {
             Self::RefreshInstanceCatalog => Some(AppIcon::RefreshCcw),
             Self::CopyItemId => Some(AppIcon::Copy),
             Self::CopyName => Some(AppIcon::Copy),
+            Self::CopyToMachine => Some(AppIcon::Server),
             Self::ExportTables => Some(AppIcon::ArrowUp),
             Self::ImportTables => Some(AppIcon::Download),
             Self::MigrateTables => Some(AppIcon::ArrowUpDown),
