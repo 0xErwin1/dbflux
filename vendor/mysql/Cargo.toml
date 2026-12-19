@@ -185,3 +185,8 @@ version = "0.2"
 
 [profile.bench]
 debug = 2
+
+# Added by DBFlux (see VENDOR.md): flate2 is only selected through the
+# `minimal` and `minimal-rust` features, which cargo-machete cannot see.
+[package.metadata.cargo-machete]
+ignored = ["flate2"]

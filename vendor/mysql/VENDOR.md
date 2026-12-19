@@ -15,6 +15,13 @@ The headless daemon opens no local TCP listener (C6): an SSH tunnel or a proxy h
 
 132 lines added, 0 removed, in 3 files. Nothing else differs from the published crate.
 
+## Build metadata
+
+Besides the source diff below, `Cargo.toml` ends with a
+`[package.metadata.cargo-machete]` section that ignores `flate2`. The crate
+selects `flate2` only through its `minimal` and `minimal-rust` features, so
+cargo-machete reports it as unused. The section changes no build.
+
 ## Exact diff
 
 ```diff

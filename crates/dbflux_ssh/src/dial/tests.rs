@@ -328,6 +328,18 @@ impl Drop for Sshd {
 }
 
 /// A target that echoes one connection's bytes back.
+/// The listener check reads every listening socket of this process, and
+/// `cargo test` runs tests in parallel threads of one process, so a sibling
+/// test's echo target would show up as a new listener. Every test that binds
+/// a socket or checks for one holds this lock for its whole run.
+static SOCKET_TESTS: Mutex<()> = Mutex::new(());
+
+fn hold_the_socket_lock() -> std::sync::MutexGuard<'static, ()> {
+    SOCKET_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn echo_target() -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -350,6 +362,7 @@ fn echo_target() -> (u16, thread::JoinHandle<()>) {
 #[test]
 #[ignore = "needs sshd and ssh-keygen on the machine"]
 fn a_channel_to_the_target_carries_bytes_and_opens_no_listening_socket() {
+    let _socket_lock = hold_the_socket_lock();
     let sshd = Sshd::start();
     let (target_port, _target) = echo_target();
     let before = own_listening_sockets();
@@ -388,6 +401,7 @@ fn a_channel_to_the_target_carries_bytes_and_opens_no_listening_socket() {
 #[test]
 #[ignore = "needs sshd and ssh-keygen on the machine"]
 fn a_second_dial_through_the_same_session_works_while_the_first_is_open() {
+    let _socket_lock = hold_the_socket_lock();
     let sshd = Sshd::start();
     let (target_port, _target) = echo_target();
     let dialer = SshStreamDialer::connect_with_known_hosts(
@@ -413,6 +427,7 @@ fn a_second_dial_through_the_same_session_works_while_the_first_is_open() {
 #[test]
 #[ignore = "needs sshd and ssh-keygen on the machine"]
 fn a_bastion_whose_key_is_not_the_pin_is_refused() {
+    let _socket_lock = hold_the_socket_lock();
     let sshd = Sshd::start();
 
     let error = SshStreamDialer::connect_with_known_hosts(
@@ -429,6 +444,7 @@ fn a_bastion_whose_key_is_not_the_pin_is_refused() {
 #[test]
 #[ignore = "needs sshd and ssh-keygen on the machine"]
 fn a_bastion_with_no_pin_and_no_recorded_key_is_refused() {
+    let _socket_lock = hold_the_socket_lock();
     let sshd = Sshd::start();
 
     let error =
@@ -444,6 +460,7 @@ fn a_bastion_with_no_pin_and_no_recorded_key_is_refused() {
 #[test]
 #[ignore = "needs sshd and ssh-keygen on the machine"]
 fn a_target_the_bastion_cannot_reach_fails_the_dial_and_the_session_survives() {
+    let _socket_lock = hold_the_socket_lock();
     let sshd = Sshd::start();
     let (target_port, _target) = echo_target();
     let dead_port = free_port();
@@ -467,6 +484,7 @@ fn a_target_the_bastion_cannot_reach_fails_the_dial_and_the_session_survives() {
 #[test]
 #[ignore = "needs sshd and ssh-keygen on the machine"]
 fn the_listener_check_sees_the_desktop_tunnel_bind_a_port() {
+    let _socket_lock = hold_the_socket_lock();
     let sshd = Sshd::start();
     let (target_port, _target) = echo_target();
     let known_hosts = sshd.known_hosts();

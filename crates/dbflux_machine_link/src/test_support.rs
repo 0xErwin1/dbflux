@@ -1,5 +1,4 @@
-#![cfg_attr(not(unix), allow(dead_code))]
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(any(not(unix), not(test)), allow(dead_code))]
 #![allow(clippy::expect_used)]
 
 use std::collections::HashMap;
