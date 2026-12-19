@@ -138,6 +138,7 @@ default = [
     "redshift",
     "clickhouse",
     "trino",
+    "presto",
     "turso",
     "s3",
     "aws_secrets",
@@ -156,6 +157,7 @@ mssql = ["dbflux_app/mssql"]
 redshift = ["dbflux_app/redshift"]
 clickhouse = ["dbflux_app/clickhouse"]
 trino = ["dbflux_app/trino"]
+presto = ["dbflux_app/presto"]
 turso = ["dbflux_app/turso"]
 s3 = ["dbflux_app/s3"]
 aws_secrets = ["dbflux_app/aws_secrets"]

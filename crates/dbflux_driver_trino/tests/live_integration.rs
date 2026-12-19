@@ -523,9 +523,9 @@ fn trino_refuses_a_password_over_plain_http() {
         .expect_err("a password over http must be refused");
 
     let DbError::InvalidProfile(message) = error else {
-        panic!("expected InvalidProfile, got {error:?}");
+        panic!("expected InvalidProfile");
     };
-    assert!(message.contains("https"), "{message}");
+    assert!(message.contains("https"));
 
     let with_https = FormValues::from([
         ("url".to_string(), "https://trino.example.com".to_string()),

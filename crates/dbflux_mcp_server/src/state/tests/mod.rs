@@ -41,6 +41,18 @@ fn trino_is_available_to_mcp_when_feature_enabled() {
     assert_eq!(driver.driver_key(), "builtin:trino");
 }
 
+#[test]
+#[cfg(feature = "presto")]
+fn presto_is_available_to_mcp_when_feature_enabled() {
+    assert_eq!(str_to_db_kind("Presto"), Some(dbflux_core::DbKind::Presto));
+
+    let registry = build_driver_registry();
+    let driver = registry
+        .get("presto")
+        .expect("presto driver must be registered");
+    assert_eq!(driver.driver_key(), "builtin:presto");
+}
+
 struct ReflectingAuthProvider {
     provider_id: &'static str,
     reflected: Vec<AuthProfile>,

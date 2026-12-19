@@ -325,6 +325,7 @@ impl SecretManager {
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
             | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {

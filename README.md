@@ -95,6 +95,7 @@ On macOS and Linux, Homebrew installs it with `brew install --cask 0xErwin1/dbfl
 - **InfluxDB** v1 and v2 (InfluxQL on v1, InfluxQL + Flux on v2)
 - **ClickHouse** and ClickHouse Cloud over HTTP(S), with database/table discovery, visual SELECTs, and explicit raw SQL execution
 - **Trino** coordinators over the REST client protocol, with catalog/schema browsing, paged results, cancellation, and explicit raw SQL execution
+- **Presto** coordinators over the same client protocol, with the same catalog/schema browsing, paged results, cancellation, and explicit raw SQL execution
 - **TursoDB** and libSQL (`sqld`) over HTTP, with schema discovery, typed CRUD, and interactive transactions per editor tab
 - **DuckDB** files and in-memory databases, with DuckLake catalogs attached on connect
 - **CloudWatch Logs** with log group/stream browsing and event streaming

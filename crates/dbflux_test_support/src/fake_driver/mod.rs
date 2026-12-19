@@ -661,6 +661,15 @@ impl DbDriver for FakeDriver {
                     .get("request_timeout_seconds")
                     .and_then(|value| value.parse().ok()),
             },
+            DbKind::Presto => DbConfig::Presto {
+                url: get_string(values, "url", "http://localhost:8080"),
+                user: get_string(values, "user", "dbflux"),
+                catalog: get_optional_string(values, "catalog"),
+                schema: get_optional_string(values, "schema"),
+                request_timeout_seconds: values
+                    .get("request_timeout_seconds")
+                    .and_then(|value| value.parse().ok()),
+            },
             DbKind::Turso => DbConfig::Turso {
                 url: get_string(values, "url", ""),
             },
@@ -845,6 +854,13 @@ impl DbDriver for FakeDriver {
                 catalog,
                 schema,
                 request_timeout_seconds,
+            }
+            | DbConfig::Presto {
+                url,
+                user,
+                catalog,
+                schema,
+                request_timeout_seconds,
             } => {
                 values.insert("url".to_string(), url.clone());
                 values.insert("user".to_string(), user.clone());
@@ -934,7 +950,7 @@ fn active_database_from_profile(profile: &ConnectionProfile) -> Option<String> {
         DbConfig::Redshift { database, .. } => Some(database.clone()),
         DbConfig::S3 { .. } | DbConfig::AwsSecrets { .. } => None,
         DbConfig::ClickHouse { database, .. } => Some(database.clone()),
-        DbConfig::Trino { catalog, .. } => catalog.clone(),
+        DbConfig::Trino { catalog, .. } | DbConfig::Presto { catalog, .. } => catalog.clone(),
         DbConfig::Turso { .. } => None,
         DbConfig::External { values, .. } => values.get("database").cloned(),
     }
@@ -961,6 +977,7 @@ fn metadata_for_kind(kind: DbKind) -> &'static DriverMetadata {
         DbKind::AwsSecrets => &FAKE_AWS_SECRETS_METADATA,
         DbKind::ClickHouse => &FAKE_CLICKHOUSE_METADATA,
         DbKind::Trino => &FAKE_TRINO_METADATA,
+        DbKind::Presto => &FAKE_PRESTO_METADATA,
         DbKind::Turso => &FAKE_TURSO_METADATA,
         // DuckDB is an embedded SQL engine; the SQLite fake covers it.
         DbKind::DuckDB => &FAKE_SQLITE_METADATA,
@@ -983,7 +1000,7 @@ fn form_for_kind(kind: DbKind) -> &'static DriverFormDef {
         // static-credential fields as S3.
         DbKind::S3 | DbKind::AwsSecrets => &S3_FORM,
         DbKind::ClickHouse => &CLICKHOUSE_FORM,
-        DbKind::Trino => &TRINO_FORM,
+        DbKind::Trino | DbKind::Presto => &TRINO_FORM,
         DbKind::Turso => &TURSO_FORM,
     }
 }

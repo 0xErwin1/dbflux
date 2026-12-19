@@ -1482,6 +1482,7 @@ fn str_to_db_kind(value: &str) -> Option<dbflux_core::DbKind> {
         "Redshift" => Some(dbflux_core::DbKind::Redshift),
         "ClickHouse" => Some(dbflux_core::DbKind::ClickHouse),
         "Trino" => Some(dbflux_core::DbKind::Trino),
+        "Presto" => Some(dbflux_core::DbKind::Presto),
         "S3" => Some(dbflux_core::DbKind::S3),
         "Turso" => Some(dbflux_core::DbKind::Turso),
         "DuckDB" => Some(dbflux_core::DbKind::DuckDB),
@@ -1505,6 +1506,7 @@ fn default_db_config_for_kind(kind: dbflux_core::DbKind) -> dbflux_core::DbConfi
         dbflux_core::DbKind::Redshift => dbflux_core::DbConfig::default_redshift(),
         dbflux_core::DbKind::ClickHouse => dbflux_core::DbConfig::default_clickhouse(),
         dbflux_core::DbKind::Trino => dbflux_core::DbConfig::default_trino(),
+        dbflux_core::DbKind::Presto => dbflux_core::DbConfig::default_presto(),
         dbflux_core::DbKind::S3 => dbflux_core::DbConfig::default_s3(),
         dbflux_core::DbKind::AwsSecrets => dbflux_core::DbConfig::default_aws_secrets(),
         dbflux_core::DbKind::Turso => dbflux_core::DbConfig::default_turso(),
@@ -2077,6 +2079,14 @@ fn build_driver_registry() -> HashMap<String, Arc<dyn DbDriver>> {
         registry.insert(
             "trino".to_string(),
             Arc::new(dbflux_driver_trino::TrinoDriver::new()),
+        );
+    }
+
+    #[cfg(feature = "presto")]
+    {
+        registry.insert(
+            "presto".to_string(),
+            Arc::new(dbflux_driver_presto::PrestoDriver::new()),
         );
     }
 

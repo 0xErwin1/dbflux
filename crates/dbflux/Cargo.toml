@@ -63,7 +63,7 @@ optional = true
 
 [features]
 telemetry = ["dbflux_app/telemetry", "dbflux_ui/telemetry"]
-default = ["sqlite", "postgres", "mysql", "mongodb", "redis", "dynamodb", "cloudwatch", "influxdb", "mssql", "redshift", "clickhouse", "trino", "turso", "duckdb", "s3", "aws_secrets", "lua", "aws", "mcp", "telemetry"]
+default = ["sqlite", "postgres", "mysql", "mongodb", "redis", "dynamodb", "cloudwatch", "influxdb", "mssql", "redshift", "clickhouse", "trino", "presto", "turso", "duckdb", "s3", "aws_secrets", "lua", "aws", "mcp", "telemetry"]
 # dbflux_ui is driver-agnostic, so driver features only drive dbflux_app (which
 # registers the drivers and relays to the MCP server). The binary does not need
 # to declare driver/runtime crates as direct optional deps — `dbflux_app/<feat>`
@@ -80,6 +80,7 @@ mssql = ["dbflux_app/mssql"]
 redshift = ["dbflux_app/redshift"]
 clickhouse = ["dbflux_app/clickhouse"]
 trino = ["dbflux_app/trino"]
+presto = ["dbflux_app/presto"]
 turso = ["dbflux_app/turso"]
 duckdb = ["dbflux_app/duckdb"]
 s3 = ["dbflux_app/s3"]

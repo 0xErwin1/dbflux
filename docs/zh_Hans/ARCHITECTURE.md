@@ -489,6 +489,9 @@ crates/
     src/protocol/           # 语句 POST、nextUri 轮询、重试、会话头与取消
     src/types.rs            # Trino 类型解析与值解码
     src/dialect.rs          # SQL 生成方言
+  dbflux_driver_presto/     # 基于 Trino 驱动程序客户端的 Presto 协调器驱动程序
+    src/driver/mod.rs        # 元数据、连接表单与 Presto 产品定义
+    src/error_formatter.rs  # Presto 错误信息
   dbflux_driver_turso/      # 基于 Hrana HTTP 的 TursoDB / libSQL 远程驱动程序
     src/driver.rs           # 元数据、连接表单、URL 校验与连接
     src/connection.rs       # Tokio 桥接、批量执行、Schema 发现、CRUD 与错误映射
@@ -932,6 +935,10 @@ stateDiagram-v2
   - 使用 `reqwest` 走 REST 客户端协议：提交语句，跟随 `nextUri` 直到结果完成，对 429/502/503/504 做有限次重试，并通过对最新 `nextUri` 发送 `DELETE` 来取消
   - 目录即数据库，Schema 在 `SchemaLoadingStrategy::LazyPerDatabase` 下对表和视图分组，从每个目录的 `information_schema` 发现；`USE` 与 `SET SESSION` 会改变后续请求的会话
   - 不声明变更、DDL 或事务契约，因为写入取决于各目录背后的连接器；要求只读执行的请求只会发送被归类为读取的语句
+- **Presto**：`crates/dbflux_driver_presto/` —— 面向 Presto 协调器的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序，通过 `Product` 描述符复用 `dbflux_driver_trino` 的协议客户端、连接、元数据发现、类型映射与方言：
+  - 在 `X-Presto-` 请求头下使用同一套 REST 客户端协议，不发送 client-capabilities 头；由于 Presto 0.300 否则会拒绝 `OFFSET` 子句，只对使用它的语句通过会话属性 `offset_clause_enabled` 启用
+  - 把 Presto 以语法错误形式报告的缺失目录、Schema、表或列当作对象不存在处理；array、map 与 row 值以 JSON 文本到达，并按 JSON 显示
+  - 声明与 Trino 相同的以读取为主的契约：不声明变更、DDL 或事务契约，要求只读执行的请求会被拒绝
 - **TursoDB**：`crates/dbflux_driver_turso/` —— 面向 Turso Cloud 与自托管 `sqld` 的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序：
   - 把异步的 `turso_serverless` SDK 封装在同步的 `Connection` 契约之后，每个配置一个 Tokio 运行时；当调用方已处于 Tokio 上下文时，future 会在作用域线程中驱动
   - 在根连接上实现 `ExecutionSessionFactory`：每个隔离会话都是一条新的 Hrana 流，因此编辑器事务、网格 CRUD 与 MCP 操作绝不共享服务端事务状态
@@ -1063,6 +1070,7 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 - DynamoDB：`aws-sdk-dynamodb` 驱动程序，支持 AWS 配置/区域以连接远端 DynamoDB，并可为本地模拟器与测试覆盖端点（crates/dbflux_driver_dynamodb/src/driver.rs）。
 - ClickHouse：使用 `reqwest` 的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
 - Trino：使用 `reqwest` 的 REST 客户端协议驱动程序，带 `nextUri` 轮询、取消、基于 `information_schema` 的目录/Schema 发现，以及面向 Trino 协调器的以读取为主的 SQL 支持（crates/dbflux_driver_trino/src/driver.rs）。
+- Presto：复用 Trino 驱动程序客户端的 REST 客户端协议驱动程序，带 Presto 的请求头、`OFFSET` 处理与错误分类，面向 Presto 协调器（crates/dbflux_driver_presto/src/driver/mod.rs）。
 - TursoDB：基于 Hrana HTTP 的 `turso_serverless` 驱动程序，带按配置的 Tokio 桥接、基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
 - DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection.rs）。
 - Amazon S3：`aws-sdk-s3` 驱动程序，支持 AWS 配置/SSO 或静态凭据，对兼容 S3 的端点（Cloudflare R2、MinIO）支持端点覆盖与路径风格寻址，并支持存储桶/对象 CRUD、预签名 URL 与复制/版本（crates/dbflux_driver_s3/src/driver.rs）。
@@ -1077,7 +1085,7 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 ## 配置
 
 - 工作区设置：`Cargo.toml` 定义工作区成员与共享依赖。
-- 应用 feature：`crates/dbflux/Cargo.toml` 门控 `sqlite`、`postgres`、`mysql`、`mongodb`、`redis`、`dynamodb`、`cloudwatch`、`influxdb`、`mssql`、`redshift`、`clickhouse`、`trino`、`s3`、`aws_secrets`、`lua`、`aws` 与 `mcp`（本分支默认启用）。
+- 应用 feature：`crates/dbflux/Cargo.toml` 门控 `sqlite`、`postgres`、`mysql`、`mongodb`、`redis`、`dynamodb`、`cloudwatch`、`influxdb`、`mssql`、`redshift`、`clickhouse`、`trino`、`presto`、`s3`、`aws_secrets`、`lua`、`aws` 与 `mcp`（本分支默认启用）。
 - 运行时数据：所有运行时配置都存放在 `~/.local/share/dbflux/dbflux.db`（单个 SQLite 文件）。
   - `cfg_connection_profiles` + 子表（认证、代理、SSH 绑定）
   - `cfg_auth_profiles`（与提供程序无关的认证配置存储）

@@ -196,11 +196,11 @@ jobs:
       # in the same shard across runs.
       - name: Run deterministic workspace tests
         if: matrix.shard != 'doctests'
-        run: cargo nextest run --workspace --locked --no-fail-fast --partition "hash:${{ matrix.shard }}" --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,turso,duckdb,aws"
+        run: cargo nextest run --workspace --locked --no-fail-fast --partition "hash:${{ matrix.shard }}" --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,turso,duckdb,aws"
 
       - name: Run doctests
         if: matrix.shard == 'doctests'
-        run: cargo test --doc --workspace --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,turso,duckdb,aws"
+        run: cargo test --doc --workspace --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,turso,duckdb,aws"
 
   # Aggregate gate, like driver-live-integration-result below: "Deterministic
   # Tests" is a required status check, and the matrix above reports one
@@ -261,6 +261,7 @@ jobs:
             images: >-
               mirror.gcr.io/clickhouse/clickhouse-server:25.8.30.16
               mirror.gcr.io/trinodb/trino:484
+              mirror.gcr.io/prestodb/presto:0.300
               mirror.gcr.io/amazon/dynamodb-local:latest
               mirror.gcr.io/library/influxdb:2.7
               mirror.gcr.io/library/influxdb:1.8
@@ -458,6 +459,10 @@ jobs:
       - name: Run Trino live integration tests
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_trino --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run Presto live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_presto --locked --test live_integration -- --ignored --test-threads=1
 
       - name: Run TursoDB live integration tests
         if: matrix.group == 'mysql-mongodb-redis'

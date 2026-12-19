@@ -656,6 +656,7 @@ fn db_kind_to_str(kind: DbKind) -> String {
         DbKind::S3 => "S3",
         DbKind::ClickHouse => "ClickHouse",
         DbKind::Trino => "Trino",
+        DbKind::Presto => "Presto",
         DbKind::Turso => "Turso",
         DbKind::DuckDB => "DuckDB",
         DbKind::AwsSecrets => "AwsSecrets",
@@ -679,6 +680,7 @@ fn str_to_db_kind(s: &str) -> Option<DbKind> {
         "S3" => Some(DbKind::S3),
         "ClickHouse" => Some(DbKind::ClickHouse),
         "Trino" => Some(DbKind::Trino),
+        "Presto" => Some(DbKind::Presto),
         "Turso" => Some(DbKind::Turso),
         "DuckDB" => Some(DbKind::DuckDB),
         "AwsSecrets" => Some(DbKind::AwsSecrets),
@@ -701,6 +703,7 @@ fn default_db_config_for_kind(kind: DbKind) -> dbflux_core::DbConfig {
         DbKind::S3 => dbflux_core::DbConfig::default_s3(),
         DbKind::ClickHouse => dbflux_core::DbConfig::default_clickhouse(),
         DbKind::Trino => dbflux_core::DbConfig::default_trino(),
+        DbKind::Presto => dbflux_core::DbConfig::default_presto(),
         DbKind::Turso => dbflux_core::DbConfig::default_turso(),
         DbKind::DuckDB => dbflux_core::DbConfig::default_duckdb(),
         DbKind::AwsSecrets => dbflux_core::DbConfig::default_aws_secrets(),
@@ -3324,6 +3327,22 @@ mod tests {
         assert!(matches!(
             default_db_config_for_kind(DbKind::Trino),
             DbConfig::Trino {
+                ref url,
+                ref user,
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            } if url == "http://localhost:8080" && user == "dbflux"
+        ));
+    }
+
+    #[test]
+    fn presto_kind_and_default_config_use_canonical_storage_name() {
+        assert_eq!(db_kind_to_str(DbKind::Presto), "Presto");
+        assert_eq!(str_to_db_kind("Presto"), Some(DbKind::Presto));
+        assert!(matches!(
+            default_db_config_for_kind(DbKind::Presto),
+            DbConfig::Presto {
                 ref url,
                 ref user,
                 catalog: None,

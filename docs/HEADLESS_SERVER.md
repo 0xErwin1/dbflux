@@ -51,7 +51,7 @@ because this binary has no window to open or focus.
 
 The binary ships the drivers a server reaches over the network: PostgreSQL,
 MySQL/MariaDB, SQL Server, MongoDB, Redis, DynamoDB, CloudWatch, InfluxDB,
-Redshift, ClickHouse, Trino, Turso, S3 and AWS Secrets Manager, plus the auth, SSH and
+Redshift, ClickHouse, Trino, Presto, Turso, S3 and AWS Secrets Manager, plus the auth, SSH and
 proxy machinery they use. The embedded engines (SQLite, DuckDB and the Parquet
 and CSV file sources) are not included.
 
