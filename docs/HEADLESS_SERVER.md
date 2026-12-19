@@ -188,8 +188,10 @@ loopback exception below.
   itself uses whatever the profile asks for. The exception relaxes TLS only. It
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
-  stream is served through one, so today the exception is taken by PostgreSQL,
-  MySQL and MariaDB, which have the gate and need no exception to be served.
+  stream is served through one. Those are PostgreSQL, MySQL and MariaDB, and they
+  have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  the waiver never applies to them and they connect only over verified TLS. No driver
+  takes the exception through a tunnel today.
 
 ### Proxies and SSH tunnels without a local listener
 
@@ -230,7 +232,9 @@ the hop only relays bytes.
   opens its own stream through the same hop and is verified the same way.
 - **Audit.** Every hop writes a `connection` row, `egress_hop`, naming who asked (the
   operator's uid or the agent's client id), the profile, the target and the hop's
-  address. It never carries a proxy login, a password or a key.
+  address. It never carries a proxy login, a password or a key. The row gates the
+  connection: when it cannot be written within its deadline, the connect is refused
+  and the hop is closed, so no connection is made that the audit trail does not know.
 - **No listener, checked.** `dbflux_core::own_listening_tcp_sockets` lists the
   listening sockets a process holds from the kernel's table; the daemon's tests
   compare it before and after a connect through a proxy, a tunnel and a cancel.
