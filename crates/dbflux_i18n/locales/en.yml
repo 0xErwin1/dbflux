@@ -2663,6 +2663,7 @@ document:
       column_out_of_range: "Column %{index} does not exist. The file has %{count} columns."
   governance:
     machine:
+      status_pending: "%{count} pending"
       subtitle: "calls parked for a person, from this computer and from linked machines"
       live_one: "Live from this computer and 1 machine"
       live_other: "Live from this computer and %{count} machines"

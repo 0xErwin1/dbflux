@@ -2663,6 +2663,7 @@ document:
       column_out_of_range: "%{index}번 열이 없습니다. 파일의 열은 %{count}개입니다."
   governance:
     machine:
+      status_pending: "대기 중 %{count}"
       subtitle: "사람의 확인을 기다리며 보류된 호출 — 이 컴퓨터와 연결된 머신의 것"
       live_one: "이 컴퓨터와 머신 1대에서 실시간"
       live_other: "이 컴퓨터와 머신 %{count}대에서 실시간"

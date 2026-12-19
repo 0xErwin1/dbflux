@@ -4,7 +4,7 @@ mod pane;
 use dbflux_components::controls::{Button, ButtonVariant, Input, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Kbd, Text,
+    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Kbd, Status, StatusIndicator, Text,
 };
 use dbflux_components::tokens::{
     ApprovalsMetrics, ChamferCut, ChromeColors, DocumentMetrics, SyntaxColors, TreeMetrics,
@@ -85,7 +85,11 @@ impl McpApprovalsView {
             },
         );
 
-        let reject_reason = cx.new(|cx| InputState::new(window, cx));
+        let reject_reason = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(dbflux_i18n::t!(
+                "document.governance.reject_reason_placeholder"
+            ))
+        });
         let machine_sync = cx.observe(&app_state, |this, _, cx| this.sync_machines(cx));
 
         let mut view = Self {
@@ -629,11 +633,7 @@ impl McpApprovalsView {
                         .gap(ApprovalsMetrics::VALUE_ICON_GAP)
                         .text_size(ApprovalsMetrics::META_FONT)
                         .text_color(cx.theme().muted_foreground)
-                        .child(
-                            Icon::new(AppIcon::Activity)
-                                .size(ApprovalsMetrics::VALUE_ICON)
-                                .color(tint),
-                        )
+                        .child(StatusIndicator::new(Status::Connected))
                         .child(live),
                 )
             })

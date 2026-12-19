@@ -2663,6 +2663,7 @@ document:
       column_out_of_range: "La columna %{index} no existe. El archivo tiene %{count} columnas."
   governance:
     machine:
+      status_pending: "%{count} pendientes"
       subtitle: "llamadas retenidas para una persona, de este equipo y de las máquinas enlazadas"
       live_one: "En vivo desde este equipo y 1 máquina"
       live_other: "En vivo desde este equipo y %{count} máquinas"

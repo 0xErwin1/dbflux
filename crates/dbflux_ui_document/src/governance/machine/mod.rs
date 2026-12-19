@@ -7,6 +7,7 @@
 //! computer's own list. A decision goes to the machine that holds the call,
 //! and what the machine answers decides what the detail says.
 
+mod detail;
 mod render;
 mod rows;
 
@@ -188,6 +189,30 @@ fn reach_of(state: Option<&LinkState>, previous: Option<&Reach>) -> Reach {
 }
 
 impl McpApprovalsView {
+    /// Every call waiting for a person: this computer's and each linked
+    /// machine's, whatever the list is filtered to.
+    pub(super) fn pending_total(&self) -> usize {
+        self.pending.len()
+            + self
+                .machines
+                .sources
+                .iter()
+                .map(|source| source.book.items().len())
+                .sum::<usize>()
+    }
+
+    /// The status bar's readout while this tab is active: how many calls wait.
+    pub(super) fn status_segments(&self) -> Vec<crate::pane::StatusSegment> {
+        match self.pending_total() {
+            0 => Vec::new(),
+            count => vec![crate::pane::StatusSegment {
+                text: dbflux_i18n::t!("document.governance.machine.status_pending", count = count)
+                    .into(),
+                tooltip: None,
+            }],
+        }
+    }
+
     /// Follows every machine that has a link. Called when the view opens and
     /// whenever the set of linked machines may have changed.
     pub(super) fn sync_machines(&mut self, cx: &mut Context<Self>) {

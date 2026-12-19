@@ -41,7 +41,7 @@ fn detail_of(pending: &PendingApprovalSummary) -> ApprovalDetail {
         rule: ApprovalRule {
             kind: "policy".to_string(),
             policy_ids: vec!["analyst".to_string()],
-            summary: "analyst → approval".to_string(),
+            summary: "the policy vm-ask-writes asks for approval of Write calls on every connection of vps-agents, so a person decides before they run".to_string(),
         },
         runs_as: Some("app_rw".to_string()),
         transaction_mode: "single_statement".to_string(),
@@ -600,4 +600,190 @@ fn the_approvals_tab_with_machine_calls_is_covered(cx: &mut TestAppContext) {
         checked.iter().any(|id| id.starts_with("approvals-filter-")),
         "{checked:?}"
     );
+}
+
+fn frame_of(window: &mut VisualTestContext) -> gpui::AccessibilityFrame {
+    dbflux_ui_base::keyboard_coverage::FrameCapture::observe(window).frame(window)
+}
+
+fn bounds_of(frame: &gpui::AccessibilityFrame, id: &str) -> gpui::Bounds<gpui::Pixels> {
+    frame
+        .nodes()
+        .find(|(_, node)| node.id() == id)
+        .map(|(_, node)| node.bounds())
+        .unwrap_or_else(|| panic!("{id} was not drawn"))
+}
+
+#[gpui::test]
+fn the_reason_field_says_what_the_text_is_for(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+
+    let frame = frame_of(window);
+    let placeholder = frame
+        .nodes()
+        .find(|(_, node)| node.id() == "approval-reject-reason")
+        .and_then(|(_, node)| frame.accessibility_node(node))
+        .and_then(|node| node.placeholder().map(str::to_string));
+
+    assert_eq!(
+        placeholder.as_deref(),
+        Some("Reason (sent back to the agent when rejecting)")
+    );
+}
+
+#[gpui::test]
+fn the_detail_lays_its_eight_fields_out_in_two_rows_of_four(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+
+    let frame = frame_of(window);
+    let client = bounds_of(&frame, "approval-field-client");
+    let classification = bounds_of(&frame, "approval-field-classification");
+    let policy = bounds_of(&frame, "approval-field-policy");
+    let transaction = bounds_of(&frame, "approval-field-transaction");
+
+    assert_eq!(client.origin.y, classification.origin.y);
+    assert!(classification.origin.x > client.origin.x);
+    assert!(policy.origin.y > client.origin.y);
+    assert_eq!(policy.origin.x, client.origin.x);
+    assert_eq!(policy.origin.y, transaction.origin.y);
+    assert!(transaction.origin.x > policy.origin.x);
+}
+
+#[gpui::test]
+fn the_classification_chip_keeps_its_own_width(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+
+    let frame = frame_of(window);
+    let field = bounds_of(&frame, "approval-field-classification");
+    let chip = bounds_of(&frame, "approval-classification");
+
+    assert!(
+        chip.size.width < field.size.width / 2.0,
+        "the chip is {:?} wide in a field {:?} wide",
+        chip.size.width,
+        field.size.width
+    );
+}
+
+#[gpui::test]
+fn a_long_policy_wraps_instead_of_being_cut_off(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+
+    let frame = frame_of(window);
+    let policy = bounds_of(&frame, "approval-field-policy");
+    let transaction = bounds_of(&frame, "approval-field-transaction");
+
+    assert!(
+        policy.size.height > transaction.size.height,
+        "the policy ({:?}) is no taller than a one-line field ({:?})",
+        policy.size.height,
+        transaction.size.height
+    );
+}
+
+#[gpui::test]
+fn the_sample_is_a_framed_table_with_its_header(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+
+    let frame = frame_of(window);
+    let table = frame
+        .nodes()
+        .find(|(_, node)| node.id() == "approval-sample")
+        .map(|(_, node)| node.content_text().to_string())
+        .expect("the sample table is drawn");
+
+    for expected in ["id", "status", "47120", "failed"] {
+        assert!(table.contains(expected), "{expected} is not in {table:?}");
+    }
+    let frame_bounds = bounds_of(&frame, "approval-sample");
+    assert!(
+        frame_bounds.size.height >= gpui::px(60.0),
+        "a header row and a row: {frame_bounds:?}"
+    );
+}
+
+#[gpui::test]
+fn the_plan_block_is_drawn_as_code(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+
+    let frame = frame_of(window);
+    let plan = frame
+        .nodes()
+        .find(|(_, node)| node.id() == "approval-plan")
+        .map(|(_, node)| node.content_text().to_string())
+        .expect("the plan is drawn");
+
+    assert!(plan.contains("UPDATE public.orders"), "{plan:?}");
+}
+
+#[test]
+fn the_plan_is_colored_in_the_language_the_machine_names() {
+    let mut detail = detail_of(&summary("a", "update_records", 100));
+    assert_eq!(
+        super::detail::plan_source(&detail),
+        (
+            "UPDATE public.orders SET status = 'refunded'".to_string(),
+            Some("sql".to_string())
+        )
+    );
+
+    detail.plan.text = None;
+    detail.plan.arguments = serde_json::json!({ "table": "orders" });
+    let (statement, language) = super::detail::plan_source(&detail);
+    assert!(statement.contains("\"table\": \"orders\""), "{statement}");
+    assert_eq!(language.as_deref(), Some("json"));
+}
+
+#[test]
+fn an_environment_takes_the_tone_the_sidebar_gives_it() {
+    use dbflux_components::primitives::BadgeTone;
+
+    let tone = super::detail::environment_tone;
+    assert_eq!(tone("development"), BadgeTone::Info);
+    assert_eq!(tone("staging"), BadgeTone::Warning);
+    assert_eq!(tone("production"), BadgeTone::Danger);
+    assert_eq!(tone("qa-lab"), BadgeTone::Neutral);
+}
+
+#[gpui::test]
+fn the_status_bar_counts_every_call_that_waits(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(
+        cx,
+        vec![
+            summary("a", "update_records", 100),
+            summary("b", "delete_records", 200),
+        ],
+    );
+
+    window.update(|_, cx| {
+        let view = opened.view.read(cx);
+        assert_eq!(view.pending_total(), 2);
+        assert_eq!(view.status_segments().len(), 1);
+    });
+    opened.view.update(window, |view, cx| {
+        view.set_filter(SourceFilter::Only(Origin::ThisComputer), cx);
+    });
+    window.update(|_, cx| {
+        assert_eq!(
+            opened.view.read(cx).pending_total(),
+            2,
+            "a filter does not change how many wait"
+        );
+    });
+}
+
+#[gpui::test]
+fn clicking_a_source_chip_narrows_the_list(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+
+    let chip = bounds_of(&frame_of(window), "approvals-filter-local");
+    window.simulate_click(chip.center(), gpui::Modifiers::default());
+
+    assert!(row_ids(&opened, window).is_empty());
 }

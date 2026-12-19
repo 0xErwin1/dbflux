@@ -4,14 +4,11 @@
 use dbflux_components::controls::{Button, ButtonVariant, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Text,
+    Badge, BadgeTone, BannerBlock, BannerVariant, Icon, Status, StatusIndicator, Text,
 };
-use dbflux_components::tokens::{
-    ApprovalsMetrics, ChamferCut, ChromeColors, DocumentMetrics, Spacing, TreeMetrics,
-};
+use dbflux_components::tokens::{ApprovalsMetrics, ChromeColors, DocumentMetrics, TreeMetrics};
 use dbflux_core::keymap_types::{Command, ContextId};
-use dbflux_ipc::daemon_socket::{ApprovalDetail, RowSample};
-use dbflux_machine_link::{Decision, EstimateLine, estimate_line, group_thousands};
+use dbflux_machine_link::Decision;
 use dbflux_ui_base::keymap::shortcut_label;
 use gpui::prelude::*;
 use gpui::*;
@@ -19,7 +16,6 @@ use gpui_component::ActiveTheme;
 use gpui_component::scroll::ScrollableElement;
 
 use super::{DetailState, MachineSource, MergedRow, Note, Origin, RowKey, SourceFilter};
-use crate::chrome::detail_field;
 use crate::governance::McpApprovalsView;
 
 /// `5 s`, `4 min`, `2 h`: how long ago, in the largest whole unit.
@@ -172,7 +168,7 @@ impl McpApprovalsView {
                             .child(format!("· {}", row.connection)),
                     )
                     .when_some(row.environment.clone(), |line, environment| {
-                        line.child(Badge::new(environment.to_uppercase(), BadgeTone::Danger))
+                        line.child(super::detail::environment_tag(&environment))
                     }),
             )
             .child(
@@ -184,39 +180,62 @@ impl McpApprovalsView {
             )
     }
 
-    /// The chips that narrow the list to one source. A machine that cannot
-    /// be reached says so on its chip.
+    /// The chips that narrow the list to one source. Each carries the state
+    /// of its link: a green diamond while the source answers, a warning
+    /// triangle when a machine cannot be reached.
     pub(in crate::governance) fn render_source_chips(
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = cx.theme();
+        let tint = ChromeColors::tint(theme);
+        let (muted, danger, hover) = (theme.muted_foreground, theme.danger, theme.list_hover);
+        let strong = ChromeColors::strong(theme);
         let chip =
-            |id: SharedString, label: String, active: bool, warn: bool, filter: SourceFilter| {
-                Button::new(id, label)
-                    .variant(if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Ghost
+            |id: SharedString, label: String, active: bool, up: bool, filter: SourceFilter| {
+                let mark: AnyElement = if up {
+                    StatusIndicator::new(Status::Connected).into_any_element()
+                } else {
+                    Icon::new(AppIcon::TriangleAlert)
+                        .size(ApprovalsMetrics::VALUE_ICON)
+                        .color(danger)
+                        .into_any_element()
+                };
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .flex()
+                    .items_center()
+                    .gap(ApprovalsMetrics::VALUE_ICON_GAP)
+                    .px(ApprovalsMetrics::HINT_GAP)
+                    .py(ApprovalsMetrics::HINT_GAP)
+                    .cursor_pointer()
+                    .text_size(ApprovalsMetrics::META_FONT)
+                    .text_color(match (up, active) {
+                        (false, _) => danger,
+                        (true, true) => strong,
+                        (true, false) => muted,
                     })
-                    .inline()
-                    .when(warn && !active, |button| {
-                        button.icon(AppIcon::TriangleAlert)
+                    .when(active, |chip| {
+                        chip.bg(tint.opacity(ApprovalsMetrics::SELECTED_ALPHA))
                     })
+                    .when(!active, |chip| chip.hover(move |chip| chip.bg(hover)))
+                    .child(mark)
+                    .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_filter(filter.clone(), cx);
                     }))
+                    .into_any_element()
             };
 
-        let mut chips = vec![
-            chip(
-                SharedString::from("approvals-filter-local"),
-                dbflux_i18n::t!("document.governance.machine.this_computer"),
-                self.machines.filter == SourceFilter::Only(Origin::ThisComputer),
-                false,
-                SourceFilter::Only(Origin::ThisComputer),
-            )
-            .into_any_element(),
-        ];
+        let mut chips = vec![chip(
+            SharedString::from("approvals-filter-local"),
+            dbflux_i18n::t!("document.governance.machine.this_computer"),
+            self.machines.filter == SourceFilter::Only(Origin::ThisComputer),
+            true,
+            SourceFilter::Only(Origin::ThisComputer),
+        )];
         for source in &self.machines.sources {
             let label = if source.reachable() {
                 source.name.clone()
@@ -229,21 +248,18 @@ impl McpApprovalsView {
             let filter = SourceFilter::Only(Origin::Machine {
                 id: source.id.clone(),
             });
-            chips.push(
-                chip(
-                    SharedString::from(format!("approvals-filter-{}", source.id)),
-                    label,
-                    self.machines.filter == filter,
-                    !source.reachable(),
-                    filter,
-                )
-                .into_any_element(),
-            );
+            chips.push(chip(
+                SharedString::from(format!("approvals-filter-{}", source.id)),
+                label,
+                self.machines.filter == filter,
+                source.reachable(),
+                filter,
+            ));
         }
         div()
             .flex()
             .flex_wrap()
-            .gap(ApprovalsMetrics::HINT_GAP)
+            .gap(ApprovalsMetrics::LIST_PADDING_Y)
             .px(ApprovalsMetrics::LIST_PADDING_X)
             .pb(ApprovalsMetrics::LIST_PADDING_Y)
             .children(chips)
@@ -283,102 +299,6 @@ impl McpApprovalsView {
                 dbflux_i18n::t!("document.governance.machine.live_other", count = count)
             }
         })
-    }
-
-    fn sample_table(&self, detail: &ApprovalDetail, machine: &str, cx: &App) -> Option<AnyElement> {
-        let theme = cx.theme();
-        let (title, hint, body): (String, String, AnyElement) = match &detail.sample {
-            RowSample::Available {
-                columns,
-                rows,
-                truncated,
-                redacted_columns,
-            } => {
-                let total = match &detail.estimate {
-                    dbflux_ipc::daemon_socket::RowEstimate::Available { rows, .. } => {
-                        group_thousands(*rows)
-                    }
-                    _ => String::from("?"),
-                };
-                let hint = if *truncated {
-                    dbflux_i18n::t!(
-                        "document.governance.machine.sample_hint",
-                        shown = rows.len(),
-                        total = total,
-                        machine = machine
-                    )
-                } else {
-                    dbflux_i18n::t!(
-                        "document.governance.machine.sample_hint_all",
-                        shown = rows.len(),
-                        machine = machine
-                    )
-                };
-                let header =
-                    div()
-                        .flex()
-                        .gap(ApprovalsMetrics::GRID_GAP)
-                        .children(columns.iter().map(|column| {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(theme.muted_foreground)
-                                .child(column.clone())
-                        }));
-                let lines = rows.iter().map(|row| {
-                    div().flex().gap(ApprovalsMetrics::GRID_GAP).children(
-                        row.iter().enumerate().map(|(index, value)| {
-                            let hidden = columns
-                                .get(index)
-                                .is_some_and(|column| redacted_columns.contains(column));
-                            div().flex_1().min_w_0().truncate().child(if hidden {
-                                "[REDACTED]".to_string()
-                            } else {
-                                value.as_display_string()
-                            })
-                        }),
-                    )
-                });
-                (
-                    dbflux_i18n::t!("document.governance.machine.sample_title"),
-                    hint,
-                    div()
-                        .id("approval-sample")
-                        .flex()
-                        .flex_col()
-                        .gap(Spacing::XS)
-                        .font_family(dbflux_components::fonts::editor_family(cx))
-                        .text_size(ApprovalsMetrics::CODE_FONT)
-                        .child(header)
-                        .children(lines)
-                        .into_any_element(),
-                )
-            }
-            RowSample::Unavailable { reason } => (
-                dbflux_i18n::t!("document.governance.machine.sample_title"),
-                dbflux_i18n::t!(
-                    "document.governance.machine.sample_unavailable",
-                    reason = reason.clone()
-                ),
-                div().into_any_element(),
-            ),
-        };
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(ApprovalsMetrics::SECTION_TITLE_GAP)
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(ApprovalsMetrics::TITLE_GAP)
-                        .child(Text::label(title).font_size(ApprovalsMetrics::SECTION_LABEL_FONT))
-                        .child(Text::caption(hint)),
-                )
-                .child(body)
-                .into_any_element(),
-        )
     }
 
     /// The detail of the selected call of a machine.
@@ -564,269 +484,6 @@ impl McpApprovalsView {
                     .child(body),
             )
             .child(self.render_decision_footer(decidable, true, cx))
-            .into_any_element()
-    }
-
-    fn machine_detail_body(
-        &self,
-        source: &MachineSource,
-        detail: &ApprovalDetail,
-        cx: &App,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let tint = ChromeColors::tint(theme);
-        let machine = source.name.clone();
-        let icon_value = |icon: AppIcon, color: Hsla, value: String| {
-            div()
-                .flex()
-                .items_center()
-                .gap(ApprovalsMetrics::VALUE_ICON_GAP)
-                .child(
-                    Icon::new(icon)
-                        .size(ApprovalsMetrics::VALUE_ICON)
-                        .color(color),
-                )
-                .child(value)
-        };
-        let sub = |value: AnyElement, hint: String| {
-            div()
-                .flex()
-                .flex_col()
-                .child(value)
-                .child(
-                    div()
-                        .text_size(ApprovalsMetrics::META_FONT)
-                        .text_color(theme.muted_foreground)
-                        .child(hint),
-                )
-                .into_any_element()
-        };
-
-        let client_name = detail
-            .client
-            .label
-            .clone()
-            .unwrap_or_else(|| detail.client.id.clone());
-        let machine_state = match &source.reach {
-            super::Reach::Connected { version } => dbflux_i18n::t!(
-                "document.governance.machine.connected_line",
-                version = version.clone()
-            ),
-            super::Reach::Down { .. } => dbflux_i18n::t!("document.governance.machine.down_line"),
-        };
-        let connection = detail
-            .connection
-            .profile_name
-            .clone()
-            .unwrap_or_else(|| detail.connection.id.clone());
-        let classification = super::classification_of(&detail.approval.classification);
-        let estimate = match estimate_line(&detail.estimate) {
-            EstimateLine::Rows { rows, exact } => sub(
-                div()
-                    .child(if exact {
-                        group_thousands(rows)
-                    } else {
-                        dbflux_i18n::t!(
-                            "document.governance.machine.rows_estimated",
-                            rows = group_thousands(rows)
-                        )
-                    })
-                    .into_any_element(),
-                dbflux_i18n::t!(
-                    "document.governance.machine.rows_source",
-                    machine = machine.clone()
-                ),
-            ),
-            EstimateLine::Unavailable { reason } => sub(
-                div()
-                    .child(dbflux_i18n::t!(
-                        "document.governance.machine.rows_unavailable"
-                    ))
-                    .into_any_element(),
-                reason,
-            ),
-        };
-        let runs_as = match &detail.runs_as {
-            Some(user) => sub(
-                div()
-                    .child(dbflux_i18n::t!(
-                        "document.governance.machine.runs_as_value",
-                        user = user.clone(),
-                        connection = connection.clone()
-                    ))
-                    .into_any_element(),
-                dbflux_i18n::t!("document.governance.machine.runs_as_hint"),
-            ),
-            None => sub(
-                div()
-                    .child(dbflux_i18n::t!(
-                        "document.governance.machine.runs_as_unknown"
-                    ))
-                    .into_any_element(),
-                dbflux_i18n::t!("document.governance.machine.runs_as_hint"),
-            ),
-        };
-        let transaction = match detail.transaction_mode.as_str() {
-            "single_statement" => dbflux_i18n::t!("document.governance.machine.tx_single"),
-            _ => dbflux_i18n::t!("document.governance.machine.tx_unknown"),
-        };
-
-        let fields: Vec<AnyElement> = vec![
-            detail_field(
-                dbflux_i18n::t!("document.governance.machine.client"),
-                sub(
-                    icon_value(AppIcon::Bot, tint, client_name).into_any_element(),
-                    dbflux_i18n::t!(
-                        "document.governance.machine.client_id",
-                        id = detail.client.id.clone()
-                    ),
-                ),
-                cx,
-            )
-            .into_any_element(),
-            detail_field(
-                dbflux_i18n::t!("document.governance.machine.machine"),
-                sub(
-                    icon_value(AppIcon::Server, theme.info, machine.clone()).into_any_element(),
-                    machine_state,
-                ),
-                cx,
-            )
-            .into_any_element(),
-            detail_field(
-                dbflux_i18n::t!("document.governance.connection"),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(ApprovalsMetrics::VALUE_ICON_GAP)
-                    .child(icon_value(
-                        AppIcon::Database,
-                        theme.info,
-                        connection.clone(),
-                    ))
-                    .when_some(
-                        detail.connection.environment.clone(),
-                        |line, environment| {
-                            line.child(Badge::new(environment.to_uppercase(), BadgeTone::Danger))
-                        },
-                    ),
-                cx,
-            )
-            .into_any_element(),
-            detail_field(
-                dbflux_i18n::t!("document.governance.classification_label"),
-                match classification {
-                    Some(classification) => Badge::new(
-                        Self::classification_display(classification),
-                        Self::classification_tone(classification),
-                    ),
-                    None => Badge::new(detail.approval.classification.clone(), BadgeTone::Neutral),
-                },
-                cx,
-            )
-            .into_any_element(),
-            detail_field(
-                dbflux_i18n::t!("document.governance.machine.policy"),
-                detail.rule.summary.clone(),
-                cx,
-            )
-            .into_any_element(),
-            detail_field(
-                dbflux_i18n::t!("document.governance.machine.rows_affected"),
-                estimate,
-                cx,
-            )
-            .into_any_element(),
-            detail_field(
-                dbflux_i18n::t!("document.governance.machine.runs_as"),
-                runs_as,
-                cx,
-            )
-            .into_any_element(),
-            detail_field(
-                dbflux_i18n::t!("document.governance.machine.transaction"),
-                transaction,
-                cx,
-            )
-            .into_any_element(),
-        ];
-        let mut grid_rows = Vec::new();
-        let mut fields = fields.into_iter().peekable();
-        while fields.peek().is_some() {
-            let mut row = div().flex().gap(ApprovalsMetrics::GRID_GAP);
-            for _ in 0..ApprovalsMetrics::GRID_COLUMNS {
-                let cell = div().flex_1().min_w_0();
-                row = row.child(match fields.next() {
-                    Some(field) => cell.child(field),
-                    None => cell,
-                });
-            }
-            grid_rows.push(row);
-        }
-
-        let statement = detail.plan.text.clone().unwrap_or_else(|| {
-            serde_json::to_string_pretty(&detail.plan.arguments).unwrap_or_default()
-        });
-        let plan_hint = if detail.plan.text.is_some() {
-            dbflux_i18n::t!(
-                "document.governance.machine.plan_hint",
-                machine = machine.clone()
-            )
-        } else {
-            dbflux_i18n::t!(
-                "document.governance.machine.plan_arguments_hint",
-                machine = machine.clone()
-            )
-        };
-        let plan = div()
-            .relative()
-            .px(ApprovalsMetrics::CODE_PADDING_X)
-            .py(ApprovalsMetrics::CODE_PADDING_Y)
-            .font_family(dbflux_components::fonts::editor_family(cx))
-            .text_size(ApprovalsMetrics::CODE_FONT)
-            .line_height(relative(ApprovalsMetrics::CODE_LINE_HEIGHT))
-            .text_color(ChromeColors::strong(theme))
-            .child(
-                Chamfer::new(ChamferCut::INPUT)
-                    .fill(theme.background)
-                    .border(theme.border),
-            )
-            .child(div().id("approval-plan").child(statement));
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(ApprovalsMetrics::SECTION_GAP)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(ApprovalsMetrics::GRID_GAP)
-                    .children(grid_rows),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(ApprovalsMetrics::SECTION_TITLE_GAP)
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(ApprovalsMetrics::TITLE_GAP)
-                            .child(
-                                Text::label(dbflux_i18n::t!(
-                                    "document.governance.machine.plan_title"
-                                ))
-                                .font_size(ApprovalsMetrics::SECTION_LABEL_FONT),
-                            )
-                            .child(Text::caption(plan_hint)),
-                    )
-                    .child(plan),
-            )
-            .when_some(self.sample_table(detail, &machine, cx), |body, sample| {
-                body.child(sample)
-            })
             .into_any_element()
     }
 
