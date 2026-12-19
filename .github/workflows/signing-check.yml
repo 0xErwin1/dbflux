@@ -1,0 +1,92 @@
+name: Release signing check
+
+# Checks the release signing configuration without building or publishing
+# anything: the CI secret holds the signing subkey named by the repository
+# variable and NOT the primary secret key, and a signature made with it
+# verifies against the public key committed in packaging/keys. Runs on
+# demand and when the signing setup changes.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - packaging/keys/**
+      - .github/workflows/signing-check.yml
+      - .github/workflows/build-server.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Signing configuration
+    # Secrets are not available to forks; the check is for the canonical repo.
+    if: github.repository == '0xErwin1/dbflux' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the key, sign a probe and verify it
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SIGNING_KEY_PASSPHRASE: ${{ secrets.RELEASE_SIGNING_KEY_PASSPHRASE }}
+          FINGERPRINT: ${{ vars.RELEASE_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in SIGNING_KEY SIGNING_KEY_PASSPHRASE FINGERPRINT; do
+            if [ -z "${!name}" ]; then
+              echo "::error::${name} is not configured (secrets RELEASE_SIGNING_KEY, RELEASE_SIGNING_KEY_PASSPHRASE, variable RELEASE_SIGNING_FINGERPRINT)."
+              exit 1
+            fi
+          done
+          public_key=packaging/keys/dbflux-release-signing.asc
+          if [ ! -f "$public_key" ]; then
+            echo "::error::${public_key} is not committed."
+            exit 1
+          fi
+          FINGERPRINT="$(printf '%s' "$FINGERPRINT" | tr -d '[:space:]' | tr a-f A-F)"
+
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/signing-check.XXXXXX")"
+          export GNUPGHOME
+          wipe() {
+            gpgconf --kill all || true
+            find "$GNUPGHOME" -type f -exec shred -u {} + 2>/dev/null || true
+            rm -rf -- "$GNUPGHOME"
+          }
+          trap wipe EXIT
+
+          printf '%s\n' "$SIGNING_KEY_PASSPHRASE" > "$GNUPGHOME/passphrase"
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --quiet --pinentry-mode loopback \
+            --passphrase-file "$GNUPGHOME/passphrase" --import
+
+          listing="$(gpg --list-secret-keys --with-colons --with-subkey-fingerprints)"
+          # Field 15 of a "sec"/"ssb" record is "#" when only a stub was
+          # exported, so the secret part of that key is not in the secret.
+          primary_secret="$(printf '%s\n' "$listing" | awk -F: '$1 == "sec" { print ($15 == "#") ? "stub" : "present"; exit }')"
+          echo "Primary secret key in RELEASE_SIGNING_KEY: ${primary_secret:-none}"
+          if [ "$primary_secret" = "present" ]; then
+            echo "::error::RELEASE_SIGNING_KEY contains the PRIMARY secret key. Export only the signing subkey: gpg --armor --export-secret-subkeys '<SUBKEY_FINGERPRINT>!' (docs/RELEASE.md, Headless server signing), replace the secret, and consider the primary key exposed to this repository's Actions."
+            exit 1
+          fi
+          subkey_usable="$(printf '%s\n' "$listing" | awk -F: -v fpr="$FINGERPRINT" '
+            $1 == "ssb" { usable = ($15 != "#") && ($12 ~ /s/) }
+            $1 == "fpr" && toupper($10) == fpr { print usable ? "yes" : "no"; exit }')"
+          echo "Signing subkey ${FINGERPRINT} usable: ${subkey_usable:-not found}"
+          if [ "$subkey_usable" != "yes" ]; then
+            echo "::error::RELEASE_SIGNING_FINGERPRINT (${FINGERPRINT}) is not a signing subkey whose secret part is in RELEASE_SIGNING_KEY."
+            exit 1
+          fi
+
+          printf 'dbflux release signing probe %s\n' "$GITHUB_RUN_ID" > "$RUNNER_TEMP/probe"
+          gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/passphrase" \
+            --local-user "${FINGERPRINT}!" --armor --detach-sign \
+            --output "$RUNNER_TEMP/probe.asc" "$RUNNER_TEMP/probe"
+
+          keyring="$RUNNER_TEMP/release-signing.gpg"
+          gpg --batch --yes --dearmor --output "$keyring" "$public_key"
+          gpgv --keyring "$keyring" "$RUNNER_TEMP/probe.asc" "$RUNNER_TEMP/probe"
+          echo "The signing subkey signs and the committed public key verifies it."
