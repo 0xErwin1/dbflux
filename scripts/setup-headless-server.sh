@@ -4,29 +4,35 @@
 # § Deployment).
 #
 # It creates the OS users and groups, installs the two binaries behind a
-# digest check, installs the hardened systemd units, writes the daemon
+# digest check (or a signature check, see below), installs the hardened systemd units, writes the daemon
 # configuration, registers each agent and the operator key, initialises the
 # encrypted store and enables the sockets once a store exists. It is safe to run
 # again: every step checks what already exists and leaves it alone. It never
 # overwrites the configuration file except to replace the uid of a recreated
 # agent, a key file or a store.
 #
-# Usage (as root):
+# Usage (as root), from a published release. The release signs SHA256SUMS with
+# a dedicated GPG signing subkey; the script verifies that signature with gpgv
+# against the public key committed in packaging/keys/, then checks the two
+# binaries against the signed SHA256SUMS, and refuses on any mismatch:
 #   setup-headless-server.sh \
-#     --server-binary ./dbflux-server --server-sha256 <hex> \
-#     --agent-binary ./dbflux-agent   --agent-sha256 <hex> \
+#     --server-binary ./dbflux-server-linux-x86_64 \
+#     --agent-binary ./dbflux-agent-linux-x86_64 \
+#     --sha256sums ./SHA256SUMS            # SHA256SUMS.asc beside it \
 #     --operator-key ./operator.pub --operator-from 203.0.113.7 \
 #     --agent claude=./claude.pub --agent-from 198.51.100.0/24
 #
-# The two digests are the ones you computed or were given for the exact binaries
-# you are installing; the release workflow does not build or sign
-# dbflux-server or dbflux-agent, so no published signature vouches for them. The
-# script checks the binaries against the digests before it installs anything,
-# which catches a file damaged or swapped between you obtaining the digest and
-# running this, and writes them to the root-owned file the unit checks at every
-# start (C11): that check catches a binary replaced after the install. It does
-# not make a binary trustworthy; the digest is only as good as where it came
-# from (docs/HEADLESS_SERVER.md, "What the digest protects").
+# Usage (as root), from a binary you built from source. There is no signature
+# to check: the digest is one you computed yourself with sha256sum, so it only
+# detects a change after that point, and the script writes it to the root-owned
+# file the unit checks at every start (C11):
+#   setup-headless-server.sh \
+#     --server-binary ./dbflux-server --server-sha256 <hex> \
+#     --agent-binary ./dbflux-agent   --agent-sha256 <hex> \
+#     ...
+#
+# docs/HEADLESS_SERVER.md § Deployment and docs/RELEASE.md describe what the
+# signature and the digest each protect against.
 
 set -euo pipefail
 
@@ -51,6 +57,10 @@ readonly STATE_DIR="${STATE_ROOT}/dbflux"
 readonly STORE_FILE="${STATE_DIR}/store.db"
 readonly SSH_HOME_ROOT="${DBFLUX_SSH_HOME_ROOT:-/var/lib/dbflux-ssh}"
 readonly UNIT_DIR="/etc/systemd/system"
+# The release signing public key, armored, committed by the maintainer. The
+# script never fetches it: a key downloaded next to the artifacts would vouch
+# for itself.
+readonly DEFAULT_PUBLIC_KEY_RELATIVE="keys/dbflux-release-signing.asc"
 
 # The options every authorized key carries (C2', C4, S6). Keep identical to
 # packaging/headless/authorized_keys.*.example.
@@ -70,6 +80,12 @@ operator_key_file=""
 operator_from=""
 agent_from=""
 skip_store_init=false
+sums_file=""
+sums_signature=""
+public_key_file=""
+signing_fingerprint=""
+verify_only=false
+scratch_directory=""
 # Set when a run changes which agents the daemon must know: a running daemon
 # reads them once, at start.
 registration_changed=false
@@ -86,9 +102,25 @@ Usage: setup-headless-server.sh [options]    (run as root)
 
 Required:
   --server-binary PATH     the dbflux-server binary to install
-  --server-sha256 HEX      its SHA-256 (from your own build or a source you trust)
   --agent-binary PATH      the dbflux-agent forwarder to install
-  --agent-sha256 HEX       its SHA-256 (from your own build or a source you trust)
+  and one of the two ways to vouch for them:
+
+From a published release (signature checked with gpgv, then the digests):
+  --sha256sums FILE        the release's SHA256SUMS; its signature must be
+                           FILE.asc unless --sha256sums-signature says otherwise
+  --sha256sums-signature FILE
+                           the detached signature of SHA256SUMS
+  --public-key FILE        the armored release signing public key (default:
+                           packaging/keys/dbflux-release-signing.asc beside
+                           this script)
+  --signing-key-fingerprint HEX
+                           also require the signature to come from this key
+                           (the signing subkey or its primary key)
+  --verify-only            verify and stop: installs nothing, needs no root
+
+Built from source (no signature; the digest is the one you computed):
+  --server-sha256 HEX      the SHA-256 of the server binary
+  --agent-sha256 HEX       the SHA-256 of the agent binary
 
 Operator and agents (each needs a source address, never "anywhere"):
   --operator-key FILE      the operator's SSH public key file
@@ -130,6 +162,11 @@ parse_arguments() {
             --agent-binary) require_value "$@"; agent_binary="$2"; shift 2 ;;
             --server-sha256) require_value "$@"; server_sha256="$2"; shift 2 ;;
             --agent-sha256) require_value "$@"; agent_sha256="$2"; shift 2 ;;
+            --sha256sums) require_value "$@"; sums_file="$2"; shift 2 ;;
+            --sha256sums-signature) require_value "$@"; sums_signature="$2"; shift 2 ;;
+            --public-key) require_value "$@"; public_key_file="$2"; shift 2 ;;
+            --signing-key-fingerprint) require_value "$@"; signing_fingerprint="$2"; shift 2 ;;
+            --verify-only) verify_only=true; shift ;;
             --operator-key) require_value "$@"; operator_key_file="$2"; shift 2 ;;
             --operator-from) require_value "$@"; operator_from="$2"; shift 2 ;;
             --agent) require_value "$@"; agent_specs+=("$2"); shift 2 ;;
@@ -245,6 +282,22 @@ check_key_separation() {
     done
 }
 
+# Exactly one way to vouch for the binaries: a signed SHA256SUMS, or digests the
+# operator computed from a source build. Mixing them would let a digest typed on
+# the command line stand in for the signature.
+validate_digest_source() {
+    if [[ -n "$sums_file" ]]; then
+        [[ -z "$server_sha256" && -z "$agent_sha256" ]] \
+            || die "--sha256sums takes the digests from the signed file; do not also pass --server-sha256 or --agent-sha256"
+        [[ -f "$sums_file" ]] || die "not a file: $sums_file"
+        return 0
+    fi
+    [[ -z "$sums_signature" && -z "$public_key_file" && -z "$signing_fingerprint" ]] \
+        || die "--sha256sums-signature, --public-key and --signing-key-fingerprint only apply with --sha256sums"
+    is_hex_digest "$server_sha256" || die "--server-sha256 must be 64 hex characters (or pass --sha256sums to verify a signed release)"
+    is_hex_digest "$agent_sha256" || die "--agent-sha256 must be 64 hex characters (or pass --sha256sums to verify a signed release)"
+}
+
 validate_arguments() {
     local spec name file
     command -v ssh-keygen >/dev/null || die "ssh-keygen is required to check the public keys (install the OpenSSH client)"
@@ -252,8 +305,7 @@ validate_arguments() {
     [[ -n "$agent_binary" ]] || die "--agent-binary is required"
     [[ -f "$server_binary" ]] || die "not a file: $server_binary"
     [[ -f "$agent_binary" ]] || die "not a file: $agent_binary"
-    is_hex_digest "$server_sha256" || die "--server-sha256 must be 64 hex characters"
-    is_hex_digest "$agent_sha256" || die "--agent-sha256 must be 64 hex characters"
+    validate_digest_source
 
     if [[ -n "$operator_key_file" ]]; then
         [[ -n "$operator_from" ]] || die "--operator-key needs --operator-from: a key with no source restriction works from anywhere"
@@ -288,6 +340,104 @@ verify_binary() {
     if [[ "${actual,,}" != "${expected,,}" ]]; then
         die "$file has digest $actual, expected $expected; refusing to install it"
     fi
+}
+
+# The digest the signed SHA256SUMS lists for exactly this file name. A name that
+# is missing, or listed twice, is an error: `sha256sum --check --ignore-missing`
+# alone would pass when neither binary is named in the file.
+signed_digest_for() {
+    local name="$1" sums="$2" matches
+    matches="$(awk -v name="$name" '
+        match($0, /^[0-9a-fA-F]{64} [ *]/) { if (substr($0, RSTART + 66) == name) { print substr($0, 1, 64) } }
+    ' "$sums")"
+    [[ -n "$matches" ]] || return 1
+    [[ "$(grep -c . <<<"$matches")" -eq 1 ]] || return 1
+    printf '%s' "$matches"
+}
+
+cleanup_scratch() {
+    if [[ -n "$scratch_directory" && -d "$scratch_directory" ]]; then
+        rm -rf -- "$scratch_directory"
+    fi
+}
+
+missing_public_key_message() {
+    cat <<MESSAGE
+the release signing public key is not available at $1.
+The release signature cannot be checked without it, so nothing was installed.
+The key is committed to the repository at packaging/keys/dbflux-release-signing.asc;
+get it from a checkout of the release tag you are installing (this script's own
+directory has it when you run the script from that checkout), or pass the file
+with --public-key. Compare its fingerprint (gpg --show-keys --fingerprint FILE)
+with the one published in docs/RELEASE.md before trusting it. To install a
+binary you built yourself, use --server-sha256 and --agent-sha256 instead.
+MESSAGE
+}
+
+# Check the signature of SHA256SUMS with gpgv against the public key, then the
+# two binaries against the signed file. On success it sets server_sha256 and
+# agent_sha256 from the verified file. Everything is read from private copies in
+# a scratch directory, so a file replaced after the check cannot change what was
+# checked. The user's own GnuPG home is never touched.
+verify_signed_release() {
+    local signature="${sums_signature:-${sums_file}.asc}"
+    local key="${public_key_file:-${PACKAGING_DIRECTORY}/${DEFAULT_PUBLIC_KEY_RELATIVE}}"
+    local status keyring name path actual_fingerprint accepted=false line
+    local -a field
+
+    command -v gpgv >/dev/null || die "gpgv is required to verify the release signature (Debian/Ubuntu: apt install gpgv; Fedora/RHEL: dnf install gnupg2-verify)"
+    command -v gpg >/dev/null || die "gpg is required to convert the public key for gpgv (Debian/Ubuntu: apt install gnupg)"
+    [[ -f "$key" ]] || { missing_public_key_message "$key" >&2; die "refusing to continue without the public key"; }
+    [[ -f "$signature" ]] || die "no signature at $signature: refusing to trust $sums_file without one"
+    if [[ -n "$signing_fingerprint" ]]; then
+        signing_fingerprint="${signing_fingerprint//[[:space:]]/}"
+        [[ "$signing_fingerprint" =~ ^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$ ]] \
+            || die "--signing-key-fingerprint must be the 40 or 64 hex characters of a key fingerprint"
+    fi
+
+    scratch_directory="$(mktemp -d)"
+    trap cleanup_scratch EXIT
+    chmod 0700 "$scratch_directory"
+    install -d -m 0700 "${scratch_directory}/home" "${scratch_directory}/files"
+    cp -- "$sums_file" "${scratch_directory}/files/SHA256SUMS"
+    cp -- "$signature" "${scratch_directory}/SHA256SUMS.sig"
+    keyring="${scratch_directory}/release-signing.gpg"
+    GNUPGHOME="${scratch_directory}/home" gpg --batch --quiet --dearmor --output "$keyring" "$key" 2>/dev/null \
+        || die "$key is not an armored OpenPGP public key"
+    [[ -s "$keyring" ]] || die "$key holds no OpenPGP key"
+
+    status="$(GNUPGHOME="${scratch_directory}/home" gpgv --status-fd 1 --keyring "$keyring" \
+        "${scratch_directory}/SHA256SUMS.sig" "${scratch_directory}/files/SHA256SUMS" 2>"${scratch_directory}/gpgv.log")" \
+        || die "the signature of $sums_file is not valid for the release signing key; refusing to install ($(tr '\n' ' ' <"${scratch_directory}/gpgv.log"))"
+    while IFS= read -r line; do
+        [[ "$line" == "[GNUPG:] VALIDSIG "* ]] || continue
+        # VALIDSIG <signing key> <date> <timestamp> <expires> <version> <reserved> <pk algo> <hash algo> <class> <primary key>
+        read -r -a field <<<"$line"
+        if [[ -z "$signing_fingerprint" ]]; then
+            accepted=true
+        else
+            for actual_fingerprint in "${field[2]}" "${field[11]:-}"; do
+                [[ "${actual_fingerprint^^}" == "${signing_fingerprint^^}" ]] && accepted=true
+            done
+        fi
+    done <<<"$status"
+    [[ "$accepted" == true ]] || die "the signature is valid but not from the expected key ${signing_fingerprint:-<any>}; refusing to install"
+
+    for path in "$server_binary" "$agent_binary"; do
+        name="$(basename -- "$path")"
+        signed_digest_for "$name" "${scratch_directory}/files/SHA256SUMS" >/dev/null \
+            || die "$name is not listed exactly once in the signed $sums_file; refusing to install a file the release does not vouch for"
+        [[ ! -e "${scratch_directory}/files/${name}" ]] \
+            || die "the server and agent binaries must have different file names, as in the release"
+        ln -s -- "$(readlink -f -- "$path")" "${scratch_directory}/files/${name}"
+    done
+    (cd "${scratch_directory}/files" && sha256sum --check --ignore-missing --strict SHA256SUMS) \
+        >"${scratch_directory}/check.log" 2>&1 \
+        || die "a binary does not match the signed SHA256SUMS; refusing to install ($(grep -v ': OK$' "${scratch_directory}/check.log" | tr '\n' ' '))"
+
+    server_sha256="$(signed_digest_for "$(basename -- "$server_binary")" "${scratch_directory}/files/SHA256SUMS")"
+    agent_sha256="$(signed_digest_for "$(basename -- "$agent_binary")" "${scratch_directory}/files/SHA256SUMS")"
+    note "the signature of $sums_file is valid and both binaries match it"
 }
 
 ensure_group() {
@@ -557,10 +707,20 @@ report_done() {
 
 main() {
     parse_arguments "$@"
-    require_root
+    if [[ "$verify_only" == true && -z "$sums_file" ]]; then
+        die "--verify-only needs --sha256sums: a digest you typed in is not a signature to verify"
+    fi
+    [[ "$verify_only" == true ]] || require_root
     validate_arguments
+    if [[ -n "$sums_file" ]]; then
+        verify_signed_release
+    fi
     verify_binary "$server_binary" "$server_sha256"
     verify_binary "$agent_binary" "$agent_sha256"
+    if [[ "$verify_only" == true ]]; then
+        note "verified; nothing was installed (--verify-only)"
+        return 0
+    fi
     ensure_users
     install_binaries
     install_units

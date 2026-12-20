@@ -166,6 +166,7 @@ Run on `release/vX.Y` when the RC is clean:
    `scripts/lint.py` covers only the first-party crates under `crates/` and never lints or reformats the vendored crates under `vendor/`.
 
 2. Confirm the versioned files match the tag exactly.
+2a. Confirm the headless server signing is configured before pushing the tag: `packaging/keys/dbflux-release-signing.asc` is committed, and the `RELEASE_SIGNING_KEY` and `RELEASE_SIGNING_KEY_PASSPHRASE` secrets and the `RELEASE_SIGNING_FINGERPRINT` variable exist (check that they exist; never read, print or create the private key: the maintainer creates the subkey, see `docs/RELEASE.md` § Headless server signing). Without them the tag's release fails at the `Sign SHA256SUMS` job, before anything is published.
 3. Create an annotated tag:
 
    ```bash
@@ -174,7 +175,7 @@ Run on `release/vX.Y` when the RC is clean:
    ```
 
 4. The GitHub Actions release workflow takes over (build, git-cliff notes, publish/prerelease).
-5. Only after the workflow completes and the release is verified, do the post-release steps.
+5. Only after the workflow completes and the release is verified, do the post-release steps. Verification includes the headless server assets: `dbflux-server-linux-{x86_64,aarch64}`, `dbflux-agent-linux-{x86_64,aarch64}`, `SHA256SUMS` and `SHA256SUMS.asc` are on the release, and `scripts/setup-headless-server.sh --verify-only --sha256sums SHA256SUMS ...` accepts them.
 
 ## Files to Bump
 
