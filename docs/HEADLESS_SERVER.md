@@ -379,12 +379,24 @@ references it, so a locked store refuses only the profiles that need it
 | `ssh_private_key` | the SSH layer, `userauth_pubkey_memory` | in memory; no file is ever written, and nothing else is offered (no agent, no default key files) |
 | `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL and MySQL drivers | as a path: both drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
 
-The files are written to `dbflux-carried/` under `$RUNTIME_DIRECTORY` (a unit that
-sets `RuntimeDirectory=` gets a memory-backed directory) and under the unit's private
-`/tmp` otherwise. The directory is owned by the daemon's user with mode 0700, each
-connection has its own 0700 directory, and each file is 0600. The connection holds a
+The files are written to a directory on tmpfs, so a private key never reaches the
+disk: `/run/dbflux-carried`, or the `carried_directory` of `daemon.toml`. The unit has
+no `RuntimeDirectory=` (the socket directory `/run/dbflux` stays root-owned, mode
+0711) and its `PrivateTmp=yes` puts `/tmp` on the disk on Debian, so
+`packaging/systemd/dbflux-server.tmpfiles.conf` declares the directory
+(`d /run/dbflux-carried 0700 dbflux dbflux -`). `systemd-tmpfiles` creates it at every
+boot; `scripts/setup-headless-server.sh` and the Nix package install the file, and the
+script creates the directory at once. The unit lists it in `ReadWritePaths=` because
+`ProtectSystem=strict` makes `/run` read-only.
+
+The daemon never creates the directory, changes its mode or falls back to another
+place. It checks the directory at start and before every write: if it is missing,
+is not a directory (a link is refused) owned by the daemon's user, or is accessible
+to group or others, a connection that needs carried files is refused with the reason
+and nothing is written; connections that need none are unaffected. Each connection
+has its own 0700 directory inside it and each file is 0600. The connection holds a
 dialer that owns them: the files are overwritten and removed when the connection
-closes or a connect fails, and the daemon removes everything under `dbflux-carried/`
+closes or a connect fails, and the daemon removes everything under the directory
 when it starts, before it serves anything, never following a link. Such a connection
 dials its database itself and hands the driver the stream (`direct` in the hop's
 route) so that the dialer lives as long as the connection; the driver still verifies

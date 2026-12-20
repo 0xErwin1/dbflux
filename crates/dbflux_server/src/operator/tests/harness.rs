@@ -897,9 +897,17 @@ impl Harness {
                 .unlock(&crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()))
                 .expect("unlock the store");
         }
+        let carried_directory = scratch.path().join("carried");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir(&carried_directory).expect("carried directory");
+            std::fs::set_permissions(&carried_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("make it private");
+        }
         let transports = Arc::new(crate::daemon::transport::DaemonTransports::new(
             &state,
             store.clone(),
+            carried_directory,
         ));
         if !setup.without_egress_transport {
             state.egress = dbflux_core::EgressMode::Daemon(Some(transports));

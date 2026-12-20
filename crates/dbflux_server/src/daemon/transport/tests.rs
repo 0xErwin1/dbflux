@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use dbflux_core::{
@@ -35,7 +36,13 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
             drivers: Arc::new(drivers),
             runtime: Arc::new(tokio::sync::RwLock::new(runtime)),
             known_hosts: Some(scratch.path().join("known_hosts")),
-            carried_root: CarriedRoot::under(scratch.path()),
+            carried_root: {
+                let directory = scratch.path().join("carried");
+                std::fs::create_dir(&directory).expect("carried directory");
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+                    .expect("make it private");
+                CarriedRoot::at(directory)
+            },
             audit_sink: None,
         },
         scratch,
@@ -281,6 +288,32 @@ mod carried {
             !std::path::Path::new(&path).exists(),
             "the file went with the connection"
         );
+    }
+
+    #[test]
+    fn a_connection_that_needs_carried_files_is_refused_when_their_directory_is_unusable() {
+        let (mut planner, scratch) = transports(None);
+        with_unlocked_store(&mut planner, scratch.path());
+        let missing = scratch.path().join("no-such-carried-directory");
+        planner.carried_root = CarriedRoot::at(missing.clone());
+        let mut profile = postgres();
+        referencing(&mut profile, CarriedFileKind::TlsClientKey);
+        planner
+            .store
+            .set(
+                &profile.id.to_string(),
+                "tls_client_key",
+                &SecretString::from(CERTIFICATE.to_string()),
+            )
+            .expect("store the key");
+
+        let failure = refusal(planner.plan(&profile, "operator-uid-1"));
+
+        let EgressFailure::Failed(reason) = failure else {
+            panic!("expected a refusal with a reason, got {failure}");
+        };
+        assert!(reason.contains("does not exist"), "{reason}");
+        assert!(!missing.exists(), "nothing was created or written instead");
     }
 
     #[test]

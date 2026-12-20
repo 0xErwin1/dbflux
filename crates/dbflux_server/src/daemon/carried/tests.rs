@@ -22,9 +22,18 @@ fn mode_of(path: &std::path::Path) -> u32 {
     std::fs::metadata(path).expect("metadata").mode() & 0o7777
 }
 
+/// A root the way the unit's tmpfiles declaration makes it: owned by this
+/// user, mode 0700.
+fn private_directory(path: &std::path::Path) {
+    std::fs::create_dir(path).expect("create the carried directory");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("make it 0700");
+}
+
 fn root() -> (CarriedRoot, tempfile::TempDir) {
     let scratch = tempfile::tempdir().expect("scratch directory");
-    (CarriedRoot::under(scratch.path()), scratch)
+    let directory = scratch.path().join("carried");
+    private_directory(&directory);
+    (CarriedRoot::at(directory), scratch)
 }
 
 fn passphrase() -> Passphrase {
@@ -138,47 +147,89 @@ fn starting_the_daemon_removes_what_an_earlier_run_left_and_never_follows_a_link
 }
 
 #[test]
-fn the_sweep_creates_the_root_private_and_tightens_a_loose_one() {
-    let (root, _scratch) = root();
-    root.sweep_stale().expect("creates the root");
-    assert_eq!(mode_of(root.directory()), 0o700);
+fn a_missing_directory_is_refused_and_nothing_is_created_for_it() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let directory = scratch.path().join("carried");
+    let root = CarriedRoot::at(directory.clone());
 
-    std::fs::set_permissions(root.directory(), std::fs::Permissions::from_mode(0o755))
-        .expect("loosen");
-    root.sweep_stale().expect("tightens the root");
-    assert_eq!(mode_of(root.directory()), 0o700);
+    let reason = root
+        .materialize(&[(CarriedFileKind::TlsClientKey, PRIVATE_KEY)])
+        .expect_err("a missing directory is refused");
+
+    assert!(reason.contains("does not exist"), "{reason}");
+    assert!(reason.contains(&directory.display().to_string()), "{reason}");
+    assert!(!directory.exists(), "the daemon never creates it");
+    assert_eq!(
+        std::fs::read_dir(scratch.path()).expect("list").count(),
+        0,
+        "nothing is written beside it either"
+    );
+    assert!(root.sweep_stale().is_err(), "the startup sweep reports it");
 }
 
 #[test]
-fn a_root_that_is_a_link_is_not_ours_and_is_refused() {
-    let (root, scratch) = root();
-    let elsewhere = scratch.path().join("elsewhere");
-    std::fs::create_dir(&elsewhere).expect("directory");
-    symlink(&elsewhere, root.directory()).expect("symlink");
+fn a_directory_open_to_group_or_others_is_refused_and_left_as_it_is() {
+    for mode in [0o750, 0o770, 0o705, 0o755, 0o777] {
+        let (root, _scratch) = root();
+        std::fs::set_permissions(root.directory(), std::fs::Permissions::from_mode(mode))
+            .expect("loosen");
 
-    let reason = root.sweep_stale().expect_err("a link is refused");
+        let reason = root
+            .materialize(&[(CarriedFileKind::TlsClientKey, PRIVATE_KEY)])
+            .expect_err("a loose directory is refused");
+
+        assert!(
+            reason.contains("accessible to group or others"),
+            "{mode:o}: {reason}"
+        );
+        assert_eq!(mode_of(root.directory()), mode, "it is not tightened for us");
+        assert_eq!(
+            std::fs::read_dir(root.directory()).expect("list").count(),
+            0,
+            "{mode:o}: nothing was written"
+        );
+        assert!(root.sweep_stale().is_err());
+    }
+}
+
+#[test]
+fn a_directory_owned_by_another_user_is_refused() {
+    if dbflux_ipc::daemon_socket::current_uid() == 0 {
+        return;
+    }
+    let root = CarriedRoot::at(std::path::PathBuf::from("/usr"));
+
+    let reason = root
+        .materialize(&[(CarriedFileKind::TlsClientKey, PRIVATE_KEY)])
+        .expect_err("a directory of root is not ours");
 
     assert!(
-        reason.contains("not a directory owned by the daemon"),
+        reason.contains("not a directory owned by the daemon's user"),
         "{reason}"
     );
 }
 
 #[test]
-fn the_unit_runtime_directory_is_preferred_and_only_when_absolute() {
-    let fallback = std::path::PathBuf::from("/fallback-temp");
-    assert_eq!(
-        super::files::base_directory(Some("/run/files:/run/other".into()), fallback.clone()),
-        std::path::PathBuf::from("/run/files")
-    );
-    assert_eq!(
-        super::files::base_directory(Some("relative".into()), fallback.clone()),
-        fallback
-    );
-    assert_eq!(
-        super::files::base_directory(None, fallback.clone()),
-        fallback
-    );
+fn a_root_that_is_a_link_is_not_ours_and_is_refused() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let elsewhere = scratch.path().join("elsewhere");
+    private_directory(&elsewhere);
+    let link = scratch.path().join("carried");
+    symlink(&elsewhere, &link).expect("symlink");
+    let root = CarriedRoot::at(link);
+
+    let sweep = root.sweep_stale().expect_err("a link is refused");
+    let write = root
+        .materialize(&[(CarriedFileKind::TlsClientKey, PRIVATE_KEY)])
+        .expect_err("a link is refused");
+
+    for reason in [sweep, write] {
+        assert!(
+            reason.contains("not a directory owned by the daemon"),
+            "{reason}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 0);
 }
 
 #[test]

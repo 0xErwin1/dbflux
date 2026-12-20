@@ -5,23 +5,24 @@
 //! every cancel), the content is written into a private directory for exactly
 //! as long as the connection lives:
 //!
-//! - the directory is `$RUNTIME_DIRECTORY` (systemd's memory-backed
-//!   `RuntimeDirectory=`) when the unit has one, and the unit's private
-//!   temporary directory otherwise;
-//! - inside it, `dbflux-carried/` is owned by the daemon's user with mode
-//!   0700, and each connection gets its own 0700 directory with 0600 files;
+//! - the directory is the one the configuration names
+//!   (`carried_directory`, `/run/dbflux-carried` by default), which
+//!   systemd-tmpfiles creates on tmpfs for the daemon's user with mode 0700, so
+//!   a private key never reaches the disk. The daemon never creates it, never
+//!   loosens or tightens it and never falls back to `/tmp`: when it is
+//!   missing, not a directory owned by the daemon's user, or accessible to
+//!   group or others, the connection that needs carried files is refused;
+//! - each connection gets its own 0700 directory inside it, with 0600 files;
 //! - dropping the [`MaterializedFiles`] overwrites the files and removes the
 //!   directory, and [`CarriedRoot::sweep_stale`] removes whatever an earlier
 //!   run left behind, which the daemon calls before it serves anything.
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use dbflux_core::CarriedFileKind;
 use uuid::Uuid;
-
-const ROOT_NAME: &str = "dbflux-carried";
 
 /// Where materialized files live.
 #[derive(Debug, Clone)]
@@ -30,19 +31,8 @@ pub(crate) struct CarriedRoot {
 }
 
 impl CarriedRoot {
-    /// The unit's runtime directory when systemd gave it one, its temporary
-    /// directory otherwise.
-    pub(crate) fn from_environment() -> Self {
-        Self::under(&base_directory(
-            std::env::var_os("RUNTIME_DIRECTORY"),
-            std::env::temp_dir(),
-        ))
-    }
-
-    pub(crate) fn under(base: &Path) -> Self {
-        Self {
-            directory: base.join(ROOT_NAME),
-        }
+    pub(crate) fn at(directory: PathBuf) -> Self {
+        Self { directory }
     }
 
     #[cfg(test)]
@@ -50,10 +40,10 @@ impl CarriedRoot {
         &self.directory
     }
 
-    /// Makes the root exist as a private directory of the daemon's user and
-    /// empties it. Returns how many stale entries it removed.
+    /// Empties the directory. Returns how many stale entries it removed, or
+    /// why the directory cannot be trusted.
     pub(crate) fn sweep_stale(&self) -> Result<usize, String> {
-        self.ensure_private_root()?;
+        self.verify()?;
         let entries = std::fs::read_dir(&self.directory).map_err(|error| {
             format!(
                 "cannot list the carried-file directory {}: {error}",
@@ -82,40 +72,33 @@ impl CarriedRoot {
         Ok(removed)
     }
 
-    fn ensure_private_root(&self) -> Result<(), String> {
-        let create = std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&self.directory);
-        if let Err(error) = create
-            && error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(format!(
-                "cannot create the carried-file directory {}: {error}",
-                self.directory.display()
-            ));
-        }
-        // A directory something else created, or a link to one, is not ours.
+    /// Checks, without changing anything, that the directory is one the
+    /// daemon may put a private key in.
+    fn verify(&self) -> Result<(), String> {
+        let shown = self.directory.display();
         let metadata = std::fs::symlink_metadata(&self.directory).map_err(|error| {
-            format!(
-                "cannot inspect the carried-file directory {}: {error}",
-                self.directory.display()
-            )
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "the carried-file directory {shown} does not exist; systemd-tmpfiles creates \
+                     it on tmpfs from dbflux-server.tmpfiles.conf, and the daemon never writes \
+                     carried files anywhere else"
+                )
+            } else {
+                format!("cannot inspect the carried-file directory {shown}: {error}")
+            }
         })?;
         let daemon_uid = dbflux_ipc::daemon_socket::current_uid();
         if !metadata.is_dir() || metadata.uid() != daemon_uid {
             return Err(format!(
-                "the carried-file directory {} is not a directory owned by the daemon's user",
-                self.directory.display()
+                "the carried-file directory {shown} is not a directory owned by the daemon's user"
             ));
         }
         if metadata.mode() & 0o077 != 0 {
-            std::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| {
-                    format!(
-                        "cannot make the carried-file directory {} private: {error}",
-                        self.directory.display()
-                    )
-                })?;
+            return Err(format!(
+                "the carried-file directory {shown} is accessible to group or others (mode {:04o}); \
+                 it must be 0700",
+                metadata.mode() & 0o7777
+            ));
         }
         Ok(())
     }
@@ -125,7 +108,7 @@ impl CarriedRoot {
         &self,
         files: &[(CarriedFileKind, &str)],
     ) -> Result<MaterializedFiles, String> {
-        self.ensure_private_root()?;
+        self.verify()?;
         let directory = self.directory.join(Uuid::new_v4().to_string());
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -148,17 +131,6 @@ impl CarriedRoot {
         }
         Ok(materialized)
     }
-}
-
-/// The first absolute directory `RUNTIME_DIRECTORY` names, or `fallback`.
-pub(super) fn base_directory(
-    runtime_directory: Option<std::ffi::OsString>,
-    fallback: PathBuf,
-) -> PathBuf {
-    runtime_directory
-        .and_then(|value| std::env::split_paths(&value).next())
-        .filter(|path| path.is_absolute())
-        .unwrap_or(fallback)
 }
 
 fn write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {

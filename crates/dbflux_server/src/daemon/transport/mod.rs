@@ -75,14 +75,18 @@ pub(crate) struct DaemonTransports {
 }
 
 impl DaemonTransports {
-    pub(crate) fn new(state: &ServerState, store: SecretStoreHandle) -> Self {
+    pub(crate) fn new(
+        state: &ServerState,
+        store: SecretStoreHandle,
+        carried_directory: PathBuf,
+    ) -> Self {
         Self {
             store,
             profile_store_path: state.profile_store_path.clone(),
             drivers: Arc::clone(&state.driver_registry),
             runtime: Arc::clone(&state.runtime),
             known_hosts: None,
-            carried_root: CarriedRoot::from_environment(),
+            carried_root: CarriedRoot::at(carried_directory),
             #[cfg(test)]
             audit_sink: None,
         }
