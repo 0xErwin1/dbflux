@@ -12,13 +12,31 @@ use std::time::{Duration, Instant};
 
 use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry};
 use dbflux_driver_remote::sanitize_machine_text;
+use dbflux_ipc::daemon_socket::OperatorEvent;
 use dbflux_ipc::daemon_socket::{OperatorCapability, OperatorOp, OperatorReply, ProfileSummary};
-use dbflux_machine_link::{LinkState, LinksError, MachineRecord};
+use dbflux_machine_link::{LinkEvent, LinkState, LinksError, MachineRecord};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::{Context, Entity, EventEmitter, Task};
 
 use super::model::{MachineAction, MachineRow, RemoteProfileRow, RowState, StoreFacet};
+
+/// What the machine is doing to a connection of its own on this computer's
+/// behalf, until it answers (11, 12): the row stays, dimmed, with this word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RemoteBusy {
+    Removing,
+    Replacing,
+}
+
+impl RemoteBusy {
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
+            Self::Removing => "machines.admin.row_removing",
+            Self::Replacing => "machines.admin.row_replacing",
+        }
+    }
+}
 
 /// What the section asks the workspace to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +69,11 @@ pub struct MachinesPanel {
     /// newer one.
     listing_generation: u64,
     watchers: HashMap<String, Task<()>>,
+    /// The connections a machine is removing or replacing a credential of.
+    remote_busy: HashMap<uuid::Uuid, RemoteBusy>,
+    /// Reads each connected machine's pushed events, to list its connections
+    /// again when another desktop removes one.
+    event_followers: HashMap<String, Task<()>>,
     /// Redraws a machine's row when it reports its store again.
     store_watchers: HashMap<String, Task<()>>,
     /// When each unreachable machine's next attempt starts, by the attempt
@@ -96,6 +119,8 @@ impl MachinesPanel {
             listing_failures: HashMap::new(),
             listing_generation: 0,
             watchers: HashMap::new(),
+            remote_busy: HashMap::new(),
+            event_followers: HashMap::new(),
             store_watchers: HashMap::new(),
             retry_deadlines: HashMap::new(),
             ticker: None,
@@ -124,6 +149,42 @@ impl MachinesPanel {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn remote_busy(&self) -> HashMap<uuid::Uuid, RemoteBusy> {
+        self.remote_busy.clone()
+    }
+
+    /// Marks a connection as being changed by its machine, or clears the mark.
+    pub(crate) fn set_remote_busy(
+        &mut self,
+        local_id: uuid::Uuid,
+        busy: Option<RemoteBusy>,
+        cx: &mut Context<Self>,
+    ) {
+        match busy {
+            Some(busy) => self.remote_busy.insert(local_id, busy),
+            None => self.remote_busy.remove(&local_id),
+        };
+        cx.notify();
+    }
+
+    /// Whether the machine's connected link advertises the profile
+    /// administration operations, so its connections' menus offer them.
+    pub(crate) fn supports_profile_admin(&self, machine_id: &str) -> bool {
+        #[cfg(test)]
+        if self.test_rows.is_some() {
+            return true;
+        }
+        self.host()
+            .and_then(|host| host.link_state(machine_id))
+            .is_some_and(|state| {
+                matches!(
+                    state,
+                    LinkState::Connected { capabilities, .. }
+                        if capabilities.contains(&OperatorCapability::ProfileAdmin)
+                )
+            })
     }
 
     /// Whether any machine is linked, enrolled or not.
@@ -310,7 +371,39 @@ impl MachinesPanel {
         }
         if self.listed_for_link.insert(machine_id.to_string()) {
             self.load_profiles(machine_id.to_string(), cx);
+            self.follow_events(machine_id, cx);
         }
+    }
+
+    /// Lists the machine's connections again when it announces that one was
+    /// removed, whoever removed it. One follower per connected link: the
+    /// previous one ends with the link's event stream.
+    fn follow_events(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let mut events = host.subscribe_events(machine_id);
+        let id = machine_id.to_string();
+        let follower = cx.spawn({
+            let id = id.clone();
+            async move |this, cx| {
+                while let Some(event) = events.next().await {
+                    let removed = matches!(
+                        &event,
+                        LinkEvent::Frame(frame)
+                            if matches!(frame.event, OperatorEvent::ProfileRemoved { .. })
+                    );
+                    if removed
+                        && this
+                            .update(cx, |this, cx| this.reload_listing(&id, cx))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+        self.event_followers.insert(id, follower);
     }
 
     fn load_profiles(&mut self, machine_id: String, cx: &mut Context<Self>) {

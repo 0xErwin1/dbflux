@@ -57,8 +57,9 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub use machines::{
-    CopyConnectionDialog, CopyMachineEvent, LinkMachineClosed, LinkMachineDialog, MachineAction,
-    MachinesPanel, MachinesPanelEvent, PinProblemClosed, PinProblemDialog, UnlinkMachineClosed,
+    AdminTarget, CopyConnectionDialog, CopyMachineEvent, LinkMachineClosed, LinkMachineDialog,
+    MachineAction, MachinesPanel, MachinesPanelEvent, PinProblemClosed, PinProblemDialog,
+    RemoteAdminEvent, RemoveRemoteProfileDialog, ReplaceRemoteSecretDialog, UnlinkMachineClosed,
     UnlinkMachineDialog, UnlockMachineClosed, UnlockMachineDialog,
 };
 pub use root_sections::{RootSectionActionConfirm, RootSectionActionRequest};
@@ -213,6 +214,16 @@ pub enum SidebarEvent {
     },
     /// Request to open the copy-to-machine dialog for a connection profile.
     RequestCopyToMachine {
+        profile_id: Uuid,
+    },
+    /// Request to open the replace-secret dialog of a connection that lives on
+    /// a linked machine (12).
+    RequestReplaceRemoteSecret {
+        profile_id: Uuid,
+    },
+    /// Request to open the remove-from-machine dialog of a connection that
+    /// lives on a linked machine (11).
+    RequestRemoveRemoteProfile {
         profile_id: Uuid,
     },
     /// Request to open the delete-connection modal for a specific connection profile.
@@ -606,6 +617,10 @@ pub enum ContextMenuAction {
     Export,
     /// Copies the connection to a linked machine (03).
     CopyToMachine,
+    /// Replaces a stored secret of a connection on a linked machine (12).
+    ReplaceRemoteSecret,
+    /// Removes a connection from the linked machine that keeps it (11).
+    RemoveRemoteProfile,
     OpenDatabase,
     CloseDatabase,
     Submenu(Vec<ContextMenuItem>),
@@ -835,6 +850,8 @@ impl ContextMenuAction {
             Self::CopyItemId => Some(AppIcon::Copy),
             Self::CopyName => Some(AppIcon::Copy),
             Self::CopyToMachine => Some(AppIcon::Server),
+            Self::ReplaceRemoteSecret => Some(AppIcon::KeyRound),
+            Self::RemoveRemoteProfile => Some(AppIcon::Trash2),
             Self::ExportTables => Some(AppIcon::ArrowUp),
             Self::ImportTables => Some(AppIcon::Download),
             Self::MigrateTables => Some(AppIcon::ArrowUpDown),
