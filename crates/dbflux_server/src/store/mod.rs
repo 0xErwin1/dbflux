@@ -85,13 +85,22 @@
 //!
 //! # Memory (C11)
 //!
-//! The passphrase, the derived keys and decrypted entries live in `Zeroizing`
-//! buffers or `secrecy::SecretString`, cleared on drop, and no plaintext secret
-//! is ever written to disk or a log. The process marks itself non-dumpable
-//! ([`crate::hardening`]) before any key material is held.
+//! The passphrase, the derived keys and decrypted entries live in locked,
+//! zeroizing buffers ([`crate::hardening::LockedBytes`]: `mlock`ed pages the
+//! kernel does not swap out or dump, cleared on drop) or in
+//! `secrecy::SecretString`, and no plaintext secret is ever written to disk or
+//! a log. The process marks itself non-dumpable ([`crate::hardening`]) before
+//! any key material is held. A failed `mlock` is logged and counted, never
+//! fatal; the swap guidance is in `docs/HEADLESS_SERVER.md`.
 //!
-//! Two plaintext copies are known residuals, not covered by those types:
+//! The plaintext copies below are known residuals, not covered by those types:
 //!
+//! - The Argon2 workspace is the KDF's working memory, zeroized when the
+//!   derivation ends but not locked: it is tens of megabytes that exist for the
+//!   length of one unlock, and locking them would need a `LimitMEMLOCK` that
+//!   large. Encrypted swap, or none, covers it.
+//! - A `SecretString` handed to a driver so that it can connect is the driver's
+//!   to hold, so it is zeroized but not locked.
 //! - `store set` reads the secret into a zeroizing buffer and copies it once
 //!   into a string of exactly its length, so no reallocation frees an
 //!   uncleared block; the reader's buffer is zeroized.
@@ -140,17 +149,23 @@ pub const DEFAULT_STORE_PATH: &str = "/var/lib/dbflux/store.db";
 /// (`LoadCredential=dbflux-store.passphrase:...`).
 pub const CREDENTIAL_NAME: &str = "dbflux-store.passphrase";
 
-/// An operator passphrase, held zeroized.
+/// An operator passphrase, held in locked memory and zeroized on drop (C9').
 #[derive(Clone)]
-pub struct Passphrase(Zeroizing<Vec<u8>>);
+pub struct Passphrase(crate::hardening::LockedBytes);
 
-// The drop that clears the bytes is the inner `Zeroizing`'s; the marker says
-// so through the type.
+// The drop that clears the bytes is the locked buffer's; the marker says so
+// through the type.
 impl zeroize::ZeroizeOnDrop for Passphrase {}
 
 impl Passphrase {
+    /// Moves `bytes` into locked memory; the vector it came in is cleared.
     pub fn new(bytes: Vec<u8>) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self(crate::hardening::LockedBytes::take(bytes))
+    }
+
+    /// Whether the kernel keeps this passphrase out of swap.
+    pub fn is_locked(&self) -> bool {
+        self.0.is_locked()
     }
 
     pub fn as_bytes(&self) -> &[u8] {

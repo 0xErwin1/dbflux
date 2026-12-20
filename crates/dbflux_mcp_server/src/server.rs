@@ -2983,7 +2983,11 @@ mod tests {
                 .append(true)
                 .open(hook_pid_file(std::path::Path::new(&trace_path)))
                 .expect("open hook pid file");
-            writeln!(pids, "{}", std::process::id()).expect("record hook pid");
+            // One write per line: `writeln!` on a file issues the number and
+            // the newline as separate writes, and two hook children appending
+            // at once interleave them into one unparsable "pidpid" line.
+            pids.write_all(format!("{}\n", std::process::id()).as_bytes())
+                .expect("record hook pid");
         }
         let mut trace = std::fs::OpenOptions::new()
             .create(true)
@@ -3853,9 +3857,7 @@ mod tests {
             "DBFLUX_MCP_HOOK_TEST_SLEEP_MS".to_string(),
             "1200".to_string(),
         );
-        // The child prints this after it recorded its pid, and the pipeline waits
-        // for it: the later hook can only fail once the child is observable, so
-        // the stop below is the stop of a process that is known to have started.
+        // The child prints this after it recorded its pid.
         detached_hook.ready_signal = Some("HOOK_READY".to_string());
         detached_hook.env.insert(
             "DBFLUX_MCP_HOOK_TEST_READY_SIGNAL".to_string(),

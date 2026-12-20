@@ -37,6 +37,10 @@ pub struct OperatorServer {
     pub(super) limits: DaemonLimits,
     pub(super) budget: ConnectionBudget,
     pub(super) refusals: Arc<StdMutex<RefusalAudit>>,
+    /// The allowance for protocol violations, per uid and rule: a peer that
+    /// reconnects in a loop to break the protocol writes a bounded number of
+    /// rows per window (C11).
+    pub(super) violations: Arc<StdMutex<RefusalAudit>>,
     /// The tasks serving accepted connections, so a shutdown can stop them
     /// before it tears down what they are still using.
     pub(super) connections: Arc<ConnectionTasks>,
@@ -84,6 +88,7 @@ impl OperatorServer {
             limits,
             budget,
             refusals: Arc::new(StdMutex::new(RefusalAudit::production())),
+            violations: Arc::new(StdMutex::new(RefusalAudit::production())),
             connections: Arc::new(ConnectionTasks::default()),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             unlock_throttle: Arc::new(StdMutex::new(UnlockThrottle::default())),
@@ -139,6 +144,7 @@ impl OperatorServer {
             limits: self.limits.clone(),
             budget: self.budget.clone(),
             refusals: Arc::clone(&self.refusals),
+            violations: Arc::clone(&self.violations),
             connections: Arc::clone(&self.connections),
             sessions: Arc::clone(&self.sessions),
             unlock_throttle: Arc::clone(&self.unlock_throttle),

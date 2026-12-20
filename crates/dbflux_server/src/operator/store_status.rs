@@ -28,7 +28,7 @@ pub(super) fn state_of(status: StoreStatus) -> StoreState {
 /// whose password is kept under `proxy_secret`. The store's entry names are
 /// encrypted with its values, so a locked store cannot say whether a proxy
 /// has a password: a profile that names one is counted.
-fn needs_the_store(profile: &ConnectionProfile) -> bool {
+pub(super) fn needs_the_store(profile: &ConnectionProfile) -> bool {
     let through_a_ref = profile.value_refs.values().any(|value_ref| {
         matches!(
             value_ref,

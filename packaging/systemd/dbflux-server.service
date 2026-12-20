@@ -35,8 +35,9 @@ User=dbflux
 Group=dbflux
 
 # C11: before the daemon runs, the installed binaries must hash to the values
-# in a root-owned file. The file lists dbflux-server and dbflux-agent from the
-# signed release, so a replaced or truncated binary stops the unit. It runs
+# in a root-owned file. The file lists the digests of dbflux-server and
+# dbflux-agent as installed, so a binary replaced or truncated after the install
+# stops the unit (it says nothing about where the binary came from). It runs
 # inside this unit's sandbox, as `dbflux`, which cannot write the file or the
 # binaries (ProtectSystem=strict, root ownership).
 ExecStartPre=/usr/bin/sha256sum --check --strict /etc/dbflux/dbflux.sha256
@@ -61,6 +62,14 @@ TimeoutStopSec=90s
 # secret out of memory. The daemon also sets PR_SET_DUMPABLE=0 itself.
 LimitCORE=0
 
+# C9', C11: the daemon mlocks the pages that hold the store's derived key, the
+# passphrase and the secrets it decrypts, so swap never holds them
+# (crates/dbflux_server/src/hardening/locked). The capability set is empty, so
+# the only budget is this limit, and the kernel's default is too small on older
+# kernels. 16 MiB covers thousands of locked pages (one per key or decrypted
+# entry); a lock that still fails is logged as a warning, never fatal.
+LimitMEMLOCK=16M
+
 # C4, C11: no setuid or file-capability binary can raise the daemon's
 # privileges, so a daemon bug does not become root.
 NoNewPrivileges=yes
@@ -82,6 +91,15 @@ ProtectSystem=strict
 # cache and state directories. No other user can read it.
 StateDirectory=dbflux dbflux/config dbflux/cache dbflux/state
 StateDirectoryMode=0700
+
+# C5, C11: the one place outside the state directory the daemon may write, a
+# tmpfs directory owned by `dbflux` with mode 0700 that systemd-tmpfiles creates
+# (dbflux-server.tmpfiles.conf). It holds the TLS files a connection carries
+# from the desktop for as long as the connection lives, so they never reach the
+# disk. `-` lets the unit start without it; the daemon then refuses a connection
+# that needs a carried file instead of writing it elsewhere. There is no
+# RuntimeDirectory= (C10').
+ReadWritePaths=-/run/dbflux-carried
 
 # C5: the daemon resolves values only through the encrypted store and files
 # under $CREDENTIALS_DIRECTORY, which systemd creates for this unit. The

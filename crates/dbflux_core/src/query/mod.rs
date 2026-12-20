@@ -21,6 +21,9 @@ pub(crate) mod tx_vocab;
 pub(crate) mod types;
 pub(crate) mod visual_query;
 
+#[cfg(test)]
+mod tests;
+
 pub use column_kind::{infer_column_kind, project_aggregate_kinds};
 pub use document_query::{
     DocumentAccumulator, DocumentAccumulatorKind, DocumentCombinator, DocumentCondition,

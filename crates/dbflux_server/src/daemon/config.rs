@@ -26,6 +26,10 @@ use serde::Deserialize;
 
 /// The socket directory C10' fixes when the configuration does not name one.
 pub(crate) const DEFAULT_SOCKET_DIRECTORY: &str = "/run/dbflux";
+/// The tmpfs directory the TLS files a connection carries are written under
+/// when the configuration does not name one (C5). The unit's
+/// `dbflux-server.tmpfiles.conf` declares it.
+pub(crate) const DEFAULT_CARRIED_DIRECTORY: &str = "/run/dbflux-carried";
 /// One agent user opens what its client needs; the cap is small on purpose.
 pub(crate) const DEFAULT_MAX_CONNECTIONS_PER_UID: usize = 2;
 /// Fifteen minutes of silence ends an agent connection (C11).
@@ -102,6 +106,8 @@ pub struct DaemonSettings {
     hooks_enabled: bool,
     /// Where the daemon's encrypted secret store lives (S4).
     store_path: PathBuf,
+    /// Where carried TLS files are written (C5); it must be on tmpfs.
+    carried_directory: PathBuf,
     /// The group the unit must have given the agent socket (C10'). It is resolved
     /// once here, so adoption checks a number instead of reading whatever the
     /// socket file happens to say.
@@ -173,6 +179,16 @@ impl DaemonSettings {
             return Err(DaemonStartupError::SharedSocketGroup { gid: agents });
         }
 
+        if !raw.carried_directory.is_absolute() {
+            return Err(DaemonStartupError::ConfigInvalid {
+                path: path.to_path_buf(),
+                message: format!(
+                    "carried_directory must be an absolute path, got {}",
+                    raw.carried_directory.display()
+                ),
+            });
+        }
+
         let auto_unlock = raw
             .auto_unlock
             .as_deref()
@@ -183,6 +199,7 @@ impl DaemonSettings {
             .with_agents_gid(agents_gid)
             .with_operator_gid(operator_gid)
             .with_store_path(raw.store_path)
+            .with_carried_directory(raw.carried_directory)
             .with_auto_unlock(auto_unlock))
     }
 
@@ -244,6 +261,7 @@ impl DaemonSettings {
             limits: DaemonLimits::new(max_connections_per_uid, idle_timeout),
             hooks_enabled: limits.hooks,
             store_path: PathBuf::from(crate::store::DEFAULT_STORE_PATH),
+            carried_directory: PathBuf::from(DEFAULT_CARRIED_DIRECTORY),
             agents_gid: None,
             operator_uid,
             operator_gid: None,
@@ -263,6 +281,11 @@ impl DaemonSettings {
 
     fn with_store_path(mut self, store_path: PathBuf) -> Self {
         self.store_path = store_path;
+        self
+    }
+
+    fn with_carried_directory(mut self, carried_directory: PathBuf) -> Self {
+        self.carried_directory = carried_directory;
         self
     }
 
@@ -310,6 +333,11 @@ impl DaemonSettings {
 
     pub fn socket_directory(&self) -> &Path {
         &self.socket_directory
+    }
+
+    /// The directory carried TLS files are written under (C5).
+    pub fn carried_directory(&self) -> &Path {
+        &self.carried_directory
     }
 
     /// The one place a peer uid becomes a client id.
@@ -623,6 +651,11 @@ struct RawDaemonConfig {
     /// Where the daemon's encrypted secret store lives (S4).
     #[serde(default = "default_store_path")]
     store_path: PathBuf,
+    /// The tmpfs directory for the TLS files a connection carries (C5). The
+    /// daemon writes nothing there unless it is owned by the daemon's user
+    /// and closed to group and others, and never falls back to `/tmp`.
+    #[serde(default = "default_carried_directory")]
+    carried_directory: PathBuf,
     /// Declares that the unit's `dbflux-store.passphrase` credential unlocks
     /// the store: `"physical-tpm"`, and nothing else (C9').
     ///
@@ -653,6 +686,10 @@ struct RawDaemonConfig {
 
 fn default_socket_directory() -> PathBuf {
     PathBuf::from(DEFAULT_SOCKET_DIRECTORY)
+}
+
+fn default_carried_directory() -> PathBuf {
+    PathBuf::from(DEFAULT_CARRIED_DIRECTORY)
 }
 
 fn default_store_path() -> PathBuf {

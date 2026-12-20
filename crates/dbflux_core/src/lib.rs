@@ -92,6 +92,7 @@ pub use connection::{
     ReportLabel, ReportText, SuggestedFix, TlsObservation, redact_text as redact_diagnostic_text,
 };
 
+pub use connection::carried_files::{CarriedFileKind, MAX_CARRIED_FILE_BYTES};
 pub use connection::{
     EgressFailure, EgressMode, EgressPlan, EgressTransport, ProvidedStream, StreamDialer,
     TransportKind, TransportRoute, own_listening_tcp_sockets,

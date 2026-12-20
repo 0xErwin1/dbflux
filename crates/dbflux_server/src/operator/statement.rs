@@ -17,8 +17,8 @@ use super::policy::{classification_rank, environment_decision_text, refuse_unenf
 use super::sessions::{OperatorSession, SessionInFlight};
 use super::tasks::run_after_cancellable_stage;
 use super::{
-    ChannelError, ClientFeatures, ConnectionIdentity, MAX_RETURNED_ROWS, OperatorServer, audit,
-    lock_or_recover,
+    Answered, ChannelError, ClientFeatures, ConnectionIdentity, MAX_RETURNED_ROWS, OperatorServer,
+    audit, lock_or_recover,
 };
 
 /// How a statement is rated: its classification and what the environment
@@ -80,7 +80,7 @@ impl OperatorServer {
         request: QueryRequestDto,
         features: ClientFeatures,
         confirmation: Option<StatementConfirmation>,
-    ) -> OperatorResponse {
+    ) -> Answered {
         let prepare = async {
             let session = self.session_of(identity.connection_id, session_id)?;
             // The session's next statement is starting: the rows it kept for
@@ -114,13 +114,13 @@ impl OperatorServer {
             move |prepared: Result<Prepared, ChannelError>| async move {
                 match prepared {
                     Ok(prepared) => server.dispatch_statement(identity, id, prepared).await,
-                    Err(failure) => failure.into_response(id),
+                    Err(failure) => failure.into_response(id).into(),
                 }
             },
         )
         .await;
         dispatched.unwrap_or_else(|error| {
-            OperatorResponse::error(id, error_code::INTERNAL, error.to_string())
+            OperatorResponse::error(id, error_code::INTERNAL, error.to_string()).into()
         })
     }
 
@@ -130,7 +130,7 @@ impl OperatorServer {
         identity: ConnectionIdentity,
         id: u64,
         prepared: Prepared,
-    ) -> OperatorResponse {
+    ) -> Answered {
         let Prepared {
             _in_flight,
             session,
@@ -164,48 +164,56 @@ impl OperatorServer {
                 let page = page_size
                     .filter(|_| features.result_paging)
                     .map(|page_size| self.page_first_results(&session, &mut results, page_size));
-                self.record_statement(
-                    identity.uid,
-                    &profile,
-                    audit::StatementOutcome {
-                        classification: &classification,
-                        environment,
-                        confirmation: confirmation.label(),
-                        outcome: EventOutcome::Success,
-                        error_code: None,
-                        error_message: None,
-                        driver_request: None,
+                let audit_unavailable = self
+                    .record_statement(
+                        identity.uid,
+                        &profile,
+                        audit::StatementOutcome {
+                            classification: &classification,
+                            environment,
+                            confirmation: confirmation.label(),
+                            outcome: EventOutcome::Success,
+                            error_code: None,
+                            error_message: None,
+                            driver_request: None,
+                        },
+                    )
+                    .await;
+                Answered {
+                    response: OperatorResponse {
+                        id,
+                        reply: OperatorReply::StatementExecuted {
+                            results,
+                            classification,
+                            environment: environment.to_string(),
+                            page,
+                        },
                     },
-                )
-                .await;
-                OperatorResponse {
-                    id,
-                    reply: OperatorReply::StatementExecuted {
-                        results,
-                        classification,
-                        environment: environment.to_string(),
-                        page,
-                    },
+                    audit_unavailable,
                 }
             }
             Err(failure) => {
                 // The audit row never carries a driver's failure text for an
                 // execution failure: `statement_event` replaces it.
-                self.record_statement(
-                    identity.uid,
-                    &profile,
-                    audit::StatementOutcome {
-                        classification: &classification,
-                        environment,
-                        confirmation: confirmation.label(),
-                        outcome: EventOutcome::Failure,
-                        error_code: Some(failure.code),
-                        error_message: Some(&failure.message),
-                        driver_request: None,
-                    },
-                )
-                .await;
-                failure.into_response(id)
+                let audit_unavailable = self
+                    .record_statement(
+                        identity.uid,
+                        &profile,
+                        audit::StatementOutcome {
+                            classification: &classification,
+                            environment,
+                            confirmation: confirmation.label(),
+                            outcome: EventOutcome::Failure,
+                            error_code: Some(failure.code),
+                            error_message: Some(&failure.message),
+                            driver_request: None,
+                        },
+                    )
+                    .await;
+                Answered {
+                    response: failure.into_response(id),
+                    audit_unavailable,
+                }
             }
         }
     }
@@ -339,13 +347,15 @@ impl OperatorServer {
         uid: u32,
         profile: &ConnectionProfile,
         outcome: audit::StatementOutcome<'_>,
-    ) {
-        audit::write(
+    ) -> Option<String> {
+        // The statement ran, so the reply cannot say it did not: it carries its
+        // result and, when the row is missing, the notice that says so (C11).
+        audit::write_after_effect(
             &self.state,
             audit::statement_event(uid, profile, outcome),
-            "unable to record the operator statement",
+            "the statement",
         )
-        .await;
+        .await
     }
 
     /// The dangerous-query heuristic the shared SQL service runs, for a

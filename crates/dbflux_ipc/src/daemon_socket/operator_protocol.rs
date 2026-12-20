@@ -1079,6 +1079,26 @@ impl OperatorResponse {
     }
 }
 
+/// A response frame that also carries the daemon's `audit_unavailable` notice.
+///
+/// The notice is one more top-level key next to the response's own fields:
+/// `{"id":N,"type":"statement_executed",…,"audit_unavailable":"…"}`. It is sent
+/// when the action the reply reports ran and its audit row could not be written
+/// (C11), so the operator sees both the result and that the action is not in the
+/// audit trail. A frame without the key is audited, as it always was, and a
+/// reader that only knows [`OperatorResponse`] parses the same frame and ignores
+/// the key — [`AUDIT_UNAVAILABLE_KEY`] is what such a reader looks for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WithAuditNotice<R> {
+    #[serde(flatten)]
+    pub response: R,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_unavailable: Option<String>,
+}
+
+/// The key of the audit notice in a response frame.
+pub const AUDIT_UNAVAILABLE_KEY: &str = "audit_unavailable";
+
 /// The error codes the channel answers with.
 pub mod error_code {
     /// The hello named a protocol version this build does not speak.
@@ -1133,7 +1153,9 @@ pub mod error_code {
     /// and must wait before another attempt is even checked.
     pub const UNLOCK_THROTTLED: &str = "unlock_throttled";
     /// The action's audit row could not be written within its bound, so the
-    /// action is reported as failed. A copy and an unlock are undone or never
+    /// action is reported as failed. (A statement or driver request is
+    /// different: it already ran, so its reply carries its result and the
+    /// `audit_unavailable` key instead; see [`super::WithAuditNotice`].) A copy and an unlock are undone or never
     /// applied; an approve or reject cannot be taken back, so for those the
     /// decision is applied but not audited, and the message says so.
     pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
@@ -1188,6 +1210,21 @@ pub enum HandshakeViolation {
     WrongSessionNonce,
     /// A frame's sequence was not the next one: replayed or out of order.
     SequenceOutOfOrder { expected: u64, got: u64 },
+}
+
+impl HandshakeViolation {
+    /// A stable name for the violation, for the audit row and its allowance.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::BeforeHello => "before_hello",
+            Self::HelloAgain => "hello_again",
+            Self::MissingSequence => "missing_sequence",
+            Self::MissingSessionNonce => "missing_session_nonce",
+            Self::WrongSessionNonce => "wrong_session_nonce",
+            Self::SequenceOutOfOrder { expected, got } if got < expected => "sequence_replayed",
+            Self::SequenceOutOfOrder { .. } => "sequence_skipped",
+        }
+    }
 }
 
 impl fmt::Display for HandshakeViolation {
@@ -1530,6 +1567,69 @@ mod tests {
         assert!(line.contains(r#""type":"session_opened""#), "{line}");
         let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse it back");
         assert_eq!(parsed.id, 4);
+    }
+
+    #[test]
+    fn the_audit_notice_rides_next_to_the_result_and_older_readers_ignore_it() {
+        let response = OperatorResponse {
+            id: 5,
+            reply: OperatorReply::SessionOpened {
+                session_id: "abc".to_string(),
+            },
+        };
+        let marked = WithAuditNotice {
+            response: response.clone(),
+            audit_unavailable: Some("the audit row was not written".to_string()),
+        };
+
+        let line = serde_json::to_string(&marked).expect("serialize the marked response");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("one JSON object");
+        assert_eq!(value["id"], 5);
+        assert_eq!(value["type"], "session_opened");
+        assert_eq!(
+            value[AUDIT_UNAVAILABLE_KEY],
+            "the audit row was not written"
+        );
+
+        let plain: OperatorResponse = serde_json::from_str(&line).expect("an older reader");
+        assert_eq!(plain.id, 5);
+        let back: WithAuditNotice<OperatorResponse> =
+            serde_json::from_str(&line).expect("a reader that knows the notice");
+        assert_eq!(
+            back.audit_unavailable.as_deref(),
+            Some("the audit row was not written")
+        );
+
+        let unmarked = serde_json::to_string(&WithAuditNotice {
+            response,
+            audit_unavailable: None,
+        })
+        .expect("serialize");
+        assert!(!unmarked.contains(AUDIT_UNAVAILABLE_KEY), "{unmarked}");
+    }
+
+    #[test]
+    fn every_violation_has_its_own_reason() {
+        let reasons = [
+            HandshakeViolation::BeforeHello,
+            HandshakeViolation::HelloAgain,
+            HandshakeViolation::MissingSequence,
+            HandshakeViolation::MissingSessionNonce,
+            HandshakeViolation::WrongSessionNonce,
+            HandshakeViolation::SequenceOutOfOrder {
+                expected: 3,
+                got: 2,
+            },
+            HandshakeViolation::SequenceOutOfOrder {
+                expected: 3,
+                got: 9,
+            },
+        ]
+        .map(|violation| violation.reason());
+        let distinct: std::collections::HashSet<_> = reasons.iter().collect();
+        assert_eq!(distinct.len(), reasons.len(), "{reasons:?}");
+        assert_eq!(reasons[5], "sequence_replayed");
+        assert_eq!(reasons[6], "sequence_skipped");
     }
 
     fn copy_op(ssh_tunnel_profile: bool, proxy_profile: bool) -> OperatorOp {

@@ -7530,6 +7530,12 @@ machines:
     tls_unverified: "머신은 검증된 TLS로 연결합니다. 이 연결은 여기서 sslmode=%{mode}를 사용하므로 머신에서 연결할 때 모드 이름과 함께 거부됩니다. 작동하는 연결을 복사하려면 sslmode=verify-full로 설정하세요."
     password_title: "비밀번호"
     password_line: "머신의 시크릿 저장소로, 이 프로필에 묶여 저장"
+    file:
+      ssh_private_key: "SSH 개인 키"
+      tls_client_key: "TLS 클라이언트 키"
+      tls_client_cert: "TLS 클라이언트 인증서"
+      tls_root_ca: "TLS 루트 CA"
+    file_line: "%{path} · 파일 내용이 이 프로필에 묶여 머신의 비밀 저장소로 들어가고, 경로는 여기에 남습니다"
     tunnel_title: "저장된 SSH 터널"
     tunnel_line: "%{name} · %{endpoint} · 포함됨"
     tunnel_line_secret: "%{name} · %{endpoint} · 포함됨, 비밀번호는 저장소로 전송"
@@ -7601,12 +7607,22 @@ machines:
       loopback:
         title: "호스트 %{host}."
         body: "그 주소는 머신이 아니라 이 컴퓨터입니다. 네트워크로 데이터베이스에 접근하는 연결을 복사하세요."
+      file_unreadable:
+        title: "%{field}의 파일."
+        body: "%{path}을(를) 이 컴퓨터에서 읽을 수 없습니다 (%{reason}). 경로는 머신에서 의미가 없으므로 내용이 복사와 함께 전달되어야 합니다."
+      file_too_large:
+        title: "%{field}의 파일."
+        body: "%{path}이(가) 머신의 저장소가 파일 하나에 보관하는 %{limit} KiB보다 큽니다."
+      file_not_pem:
+        title: "%{field}의 파일."
+        body: "%{path}은(는) PEM 텍스트가 아닙니다. 인증서나 키 파일은 -----BEGIN 줄로 시작합니다."
     result:
       copied_title: "%{profile}을(를) %{machine}에 %{name}(으)로 복사했습니다"
       copied_with_secrets: "%{machine}의 시크릿 저장소에 저장됨: %{items}. 훅과 Lua는 여기에 남았습니다."
       item_password: "비밀번호"
       item_tunnel: "SSH 터널 자격 증명"
       item_proxy: "프록시 자격 증명"
+      item_files: "키와 인증서 파일"
       copied_plain: "훅과 Lua는 여기에 남았습니다."
       durability_title: "복사되었지만 장애 시 유지되지 않을 수 있음"
       durability_body: "%{machine}이(가) 복사본을 적용하고 보관하지만 저장소 디렉터리를 디스크에 동기화하지 못했습니다. 머신의 디스크를 확인하세요."

@@ -311,6 +311,11 @@ impl UnlockedStore {
         &self.path
     }
 
+    /// Whether the kernel keeps both derived keys out of swap (C9').
+    pub fn keys_locked(&self) -> bool {
+        self.keys.verifier_key.is_locked() && self.keys.entry_key.is_locked()
+    }
+
     /// Whether the file at this store's path is still the store these keys
     /// unlocked: the same header, sealed copy, region digest and structure
     /// `load` demands, at a generation no older than this process has read. A
@@ -368,8 +373,10 @@ impl UnlockedStore {
             tag_bytes,
         )?;
 
-        let text = String::from_utf8(plaintext.to_vec()).map_err(|_| StoreError::Corrupted {
-            reason: "an entry does not hold valid UTF-8".to_string(),
+        let text = String::from_utf8(plaintext.as_slice().to_vec()).map_err(|_| {
+            StoreError::Corrupted {
+                reason: "an entry does not hold valid UTF-8".to_string(),
+            }
         })?;
         Ok(SecretString::from(text))
     }

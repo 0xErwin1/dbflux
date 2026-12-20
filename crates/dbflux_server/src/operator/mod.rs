@@ -33,6 +33,7 @@
 
 mod approval_detail;
 mod audit;
+mod carry;
 mod confirmation;
 mod connect;
 mod copy;
@@ -217,6 +218,41 @@ impl ChannelError {
 async fn send(writer: &SharedWriter, response: OperatorResponse) -> bool {
     let mut guard = writer.lock().await;
     match transport::write_frame(&mut *guard, &response).await {
+        Ok(()) => true,
+        Err(error) => {
+            log::info!("the operator connection no longer takes responses: {error}");
+            false
+        }
+    }
+}
+
+/// A response, and the notice that the action it reports ran but could not be
+/// audited (C11). The notice goes on the wire next to the result, as
+/// `audit_unavailable` (see [`dbflux_ipc::daemon_socket::WithAuditNotice`]).
+pub(super) struct Answered {
+    pub(super) response: OperatorResponse,
+    pub(super) audit_unavailable: Option<String>,
+}
+
+impl From<OperatorResponse> for Answered {
+    fn from(response: OperatorResponse) -> Self {
+        Self {
+            response,
+            audit_unavailable: None,
+        }
+    }
+}
+
+/// [`send`] for a response that may carry the audit notice.
+async fn send_answered(writer: &SharedWriter, answered: Answered) -> bool {
+    let mut guard = writer.lock().await;
+    match transport::write_noticed_frame(
+        &mut *guard,
+        &answered.response,
+        answered.audit_unavailable.as_deref(),
+    )
+    .await
+    {
         Ok(()) => true,
         Err(error) => {
             log::info!("the operator connection no longer takes responses: {error}");

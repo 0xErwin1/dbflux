@@ -20,6 +20,14 @@ use crate::connection::{
     RedshiftConnectParams, RedshiftConnection, RedshiftSslMode, RedshiftTlsCerts, connect_redshift,
     connect_with_ssl_mode,
 };
+use crate::egress::{EgressTlsPolicy, enforce_verified_tls, host_key_pin_from_profile};
+use crate::transport;
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1') and to pin the SSH bastion's host key (C1).
+/// Re-exported so the daemon references the exact keys instead of restating
+/// them.
+pub use crate::egress::{SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING};
 use crate::error_formatter::format_redshift_uri_error;
 
 /// Default connect timeout applied to a URI connection that does not carry its
@@ -48,6 +56,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
             | DriverCapabilities::NATIVE_CONSOLE.bits()
             | DriverCapabilities::SCHEMAS.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::QUERY_CANCELLATION.bits()
@@ -388,6 +397,8 @@ impl DbDriver for RedshiftDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
         let config = extract_redshift_config(&profile.config)?;
 
         let password = password.map(|value| value.expose_secret());
@@ -398,6 +409,7 @@ impl DbDriver for RedshiftDriver {
                 config.uri.as_deref().unwrap_or(""),
                 password,
                 &config.tls_certs,
+                &egress_policy,
             );
         }
 
@@ -412,6 +424,8 @@ impl DbDriver for RedshiftDriver {
                 password,
                 &config.ssl_mode,
                 &config.tls_certs,
+                &egress_policy,
+                host_key_pin.as_deref(),
             )
         } else {
             self.connect_direct(
@@ -422,8 +436,19 @@ impl DbDriver for RedshiftDriver {
                 password,
                 &config.ssl_mode,
                 &config.tls_certs,
+                &egress_policy,
             )
         }
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        transport::connect(profile, password, transport)
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -442,21 +467,23 @@ fn optional_form_value(values: &FormValues, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-struct ExtractedRedshiftConfig {
-    use_uri: bool,
-    uri: Option<String>,
-    host: String,
-    port: u16,
-    user: String,
-    database: String,
+pub(crate) struct ExtractedRedshiftConfig {
+    pub(crate) use_uri: bool,
+    pub(crate) uri: Option<String>,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) database: String,
     /// Redshift native sslmode id (e.g. `"prefer"`, `"verify-ca"`). Defaults to `"prefer"` when absent.
-    ssl_mode: String,
+    pub(crate) ssl_mode: String,
     /// Root CA / client-certificate paths honored when opening a TLS connection.
-    tls_certs: RedshiftTlsCerts,
-    ssh_tunnel: Option<SshTunnelConfig>,
+    pub(crate) tls_certs: RedshiftTlsCerts,
+    pub(crate) ssh_tunnel: Option<SshTunnelConfig>,
 }
 
-fn extract_redshift_config(config: &DbConfig) -> Result<ExtractedRedshiftConfig, DbError> {
+pub(crate) fn extract_redshift_config(
+    config: &DbConfig,
+) -> Result<ExtractedRedshiftConfig, DbError> {
     match config {
         DbConfig::Redshift {
             use_uri,
@@ -553,7 +580,7 @@ fn strip_sslmode_query_param(uri: &str) -> String {
 /// strips it from the URI so the wire parser accepts every libpq value, applies
 /// the default connect timeout when the URI omits one, and reports the resolved
 /// ssl mode so the connector policy can be applied uniformly.
-fn build_uri_config(
+pub(crate) fn build_uri_config(
     base_uri: &str,
     password: Option<&str>,
 ) -> Result<(Config, RedshiftSslMode), DbError> {
@@ -628,10 +655,17 @@ impl RedshiftDriver {
         base_uri: &str,
         password: Option<&str>,
         tls_certs: &RedshiftTlsCerts,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
         let (config, ssl_mode) = build_uri_config(base_uri, password)?;
+        let uri_host = match config.get_hosts() {
+            [postgres::config::Host::Tcp(host)] => host.as_str(),
+            _ => "the URI's hosts",
+        };
+        enforce_verified_tls(egress_policy, ssl_mode, ssl_mode.name(), uri_host)
+            .map_err(DbError::from)?;
 
-        let client = connect_with_ssl_mode(&config, ssl_mode, tls_certs, |e| {
+        let (client, cancel_tls) = connect_with_ssl_mode(&config, ssl_mode, tls_certs, |e| {
             format_redshift_uri_error(e, base_uri)
         })?;
 
@@ -640,7 +674,9 @@ impl RedshiftDriver {
         Ok(Box::new(RedshiftConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             ssh_tunnel: None,
+            route: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
         }))
@@ -656,8 +692,17 @@ impl RedshiftDriver {
         password: Option<&str>,
         ssl_mode: &str,
         tls_certs: &RedshiftTlsCerts,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let client = connect_redshift(&RedshiftConnectParams {
+        enforce_verified_tls(
+            egress_policy,
+            RedshiftSslMode::parse(ssl_mode),
+            ssl_mode,
+            host,
+        )
+        .map_err(DbError::from)?;
+
+        let (client, cancel_tls) = connect_redshift(&RedshiftConnectParams {
             host,
             port,
             user,
@@ -672,7 +717,9 @@ impl RedshiftDriver {
         Ok(Box::new(RedshiftConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             ssh_tunnel: None,
+            route: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
         }))
@@ -690,12 +737,27 @@ impl RedshiftDriver {
         db_password: Option<&str>,
         ssl_mode: &str,
         tls_certs: &RedshiftTlsCerts,
+        egress_policy: &EgressTlsPolicy,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let OpenedSshTunnel { tunnel, .. } =
-            dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, db_host, db_port)?;
+        enforce_verified_tls(
+            egress_policy,
+            RedshiftSslMode::parse(ssl_mode),
+            ssl_mode,
+            db_host,
+        )
+        .map_err(DbError::from)?;
+
+        let OpenedSshTunnel { tunnel, .. } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            db_host,
+            db_port,
+            host_key_pin,
+        )?;
         let local_port = tunnel.local_port();
 
-        let client = connect_redshift(&RedshiftConnectParams {
+        let (client, cancel_tls) = connect_redshift(&RedshiftConnectParams {
             host: "127.0.0.1",
             port: local_port,
             user: db_user,
@@ -710,7 +772,9 @@ impl RedshiftDriver {
         Ok(Box::new(RedshiftConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             ssh_tunnel: Some(tunnel),
+            route: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
         }))

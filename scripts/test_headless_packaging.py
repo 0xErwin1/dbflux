@@ -41,6 +41,7 @@ AGENT_SOCKET = SYSTEMD / "dbflux-server-agent.socket"
 OPERATOR_SOCKET = SYSTEMD / "dbflux-server-operator.socket"
 SERVICE = SYSTEMD / "dbflux-server.service"
 TPM_DROP_IN = SYSTEMD / "physical-tpm.conf.example"
+TMPFILES = SYSTEMD / "dbflux-server.tmpfiles.conf"
 UNIT_FILES = [AGENT_SOCKET, OPERATOR_SOCKET, SERVICE]
 
 SECTION_PATTERN = re.compile(r"^\[(\w+)\]$")
@@ -253,6 +254,50 @@ class ServiceUnitIsHardened(unittest.TestCase):
         name = rust_constant(STORE_SOURCE, "CREDENTIAL_NAME").strip('"')
         directive = unit_values(TPM_DROP_IN, "Service")["LoadCredentialEncrypted"][0]
         self.assertEqual(directive.split(":", 1)[0], name)
+
+
+class CarriedFilesDirectory(unittest.TestCase):
+    """C5: TLS files a connection carries live on tmpfs, never on the disk.
+
+    PrivateTmp=yes puts /tmp on the disk on Debian and RuntimeDirectory= is
+    refused (C10'), so the files get their own directory on /run, declared for
+    systemd-tmpfiles and named by the daemon's configuration.
+    """
+
+    DIRECTORY = "/run/dbflux-carried"
+
+    def declarations(self):
+        lines = [line.split() for line in TMPFILES.read_text().splitlines()]
+        return [line for line in lines if line and not line[0].startswith("#")]
+
+    def test_the_directory_is_declared_private_to_the_daemon_user(self):
+        self.assertEqual(self.declarations(), [["d", self.DIRECTORY, "0700", "dbflux", "dbflux", "-"]])
+
+    def test_the_daemon_defaults_to_the_declared_directory(self):
+        self.assertEqual(rust_constant(CONFIG_SOURCE, "DEFAULT_CARRIED_DIRECTORY").strip('"'), self.DIRECTORY)
+        config = tomllib.loads(
+            "\n".join(
+                line
+                for line in (HEADLESS / "daemon.toml.example").read_text().splitlines()
+            )
+        )
+        self.assertEqual(config["carried_directory"], self.DIRECTORY)
+
+    def test_the_sandbox_lets_the_daemon_write_it_and_gives_it_no_runtime_directory(self):
+        service = unit_values(SERVICE, "Service")
+        self.assertIn(self.DIRECTORY, service["ReadWritePaths"][0])
+        self.assertIn(service.get("RuntimeDirectory"), (None, [""]))
+        self.assertNotIn("RuntimeDirectory", "\n".join(l for l in SERVICE.read_text().splitlines() if not l.lstrip().startswith("#")))
+
+    def test_every_install_path_ships_the_declaration(self):
+        self.assertIn("dbflux-server.tmpfiles.conf", SETUP_SCRIPT.read_text())
+        self.assertIn("systemd-tmpfiles --create", SETUP_SCRIPT.read_text())
+        nix = NIX_SERVER.read_text()
+        self.assertIn("dbflux-server.tmpfiles.conf", nix)
+        self.assertIn("lib/tmpfiles.d", nix)
+
+    def test_the_directory_is_on_tmpfs_not_under_the_private_tmp(self):
+        self.assertTrue(self.DIRECTORY.startswith("/run/"))
 
 
 class NixPackageDigest(unittest.TestCase):
@@ -736,6 +781,36 @@ class SetupScript(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("dbflux-server store init --store", result.stdout)
+
+    def run_enable_units(self, scratch, store_exists):
+        log = Path(scratch, "systemctl.log")
+        if store_exists:
+            store = Path(scratch, "dbflux", "store.db")
+            store.parent.mkdir(parents=True)
+            store.write_bytes(b"store")
+        snippet = f'systemctl() {{ printf "%s\\n" "$*" >>"{log}"; }}\nenable_units'
+        result = self.source_and_run(snippet, scratch, {"DBFLUX_STATE_ROOT": scratch})
+        calls = log.read_text().splitlines() if log.exists() else []
+        return result, calls
+
+    def test_the_sockets_are_not_enabled_while_no_store_exists(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, calls = self.run_enable_units(scratch, store_exists=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["daemon-reload"])
+        self.assertIn("dbflux-server store init --store", result.stdout)
+        self.assertIn("systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket", result.stdout)
+        self.assertNotIn("enabled dbflux-server-agent.socket", result.stdout)
+
+    def test_the_sockets_are_enabled_when_a_store_exists(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, calls = self.run_enable_units(scratch, store_exists=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            calls, ["daemon-reload", "enable --now dbflux-server-agent.socket dbflux-server-operator.socket"]
+        )
+        self.assertIn("enabled dbflux-server-agent.socket", result.stdout)
+        self.assertNotIn("NOT enabled", result.stdout)
 
     def test_the_completion_message_says_to_restart_only_when_a_registration_changed(self):
         with tempfile.TemporaryDirectory() as scratch:

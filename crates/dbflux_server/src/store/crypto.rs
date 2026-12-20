@@ -12,15 +12,20 @@ use chacha20poly1305::aead::KeyInit;
 use chacha20poly1305::{Nonce, Tag};
 use zeroize::Zeroizing;
 
+use crate::hardening::{LockedBytes, LockedKey};
+
 use super::format::{NONCE_LEN, TAG_LEN};
 use super::{Argon2Params, Passphrase, StoreError};
 
 /// The two subkeys one Argon2id run produces: the first seals (and proves) the
 /// header, the second seals every entry. Splitting one 64-byte output keeps the
 /// two uses from sharing a key without a second KDF run.
+///
+/// Both live in locked memory (C9'): swap never holds the key that opens the
+/// store.
 pub(super) struct DerivedKeys {
-    pub verifier_key: Zeroizing<[u8; 32]>,
-    pub entry_key: Zeroizing<[u8; 32]>,
+    pub verifier_key: LockedKey,
+    pub entry_key: LockedKey,
 }
 
 pub(super) fn derive_keys(
@@ -79,8 +84,8 @@ pub(super) fn derive_keys(
     entry_key.copy_from_slice(entry_half);
 
     Ok(DerivedKeys {
-        verifier_key,
-        entry_key,
+        verifier_key: LockedKey::take(&mut verifier_key),
+        entry_key: LockedKey::take(&mut entry_key),
     })
 }
 
@@ -115,20 +120,26 @@ pub(super) fn seal(
 }
 
 /// Opens a detached-tag ciphertext, refusing anything that does not
-/// authenticate.
+/// authenticate. The plaintext lands in locked memory: it is a secret the
+/// store just decrypted.
 pub(super) fn open(
     key: &[u8; 32],
     nonce: &[u8; NONCE_LEN],
     aad: &[u8],
     ciphertext: &[u8],
     tag: &[u8; TAG_LEN],
-) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+) -> Result<LockedBytes, StoreError> {
     let cipher = ChaCha20Poly1305::new(key.as_slice().into());
     let nonce = Nonce::from_slice(nonce);
 
-    let mut buffer = Zeroizing::new(ciphertext.to_vec());
+    let mut buffer = LockedBytes::copy_of(ciphertext);
     cipher
-        .decrypt_in_place_detached(nonce, aad, buffer.as_mut(), &Tag::clone_from_slice(tag))
+        .decrypt_in_place_detached(
+            nonce,
+            aad,
+            buffer.as_mut_slice(),
+            &Tag::clone_from_slice(tag),
+        )
         .map_err(|_| StoreError::Corrupted {
             reason: "a sealed blob failed its authentication tag".to_string(),
         })?;
