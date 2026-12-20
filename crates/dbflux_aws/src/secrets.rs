@@ -100,11 +100,15 @@ async fn get_secret_inner(
                 })?
                 .clone();
 
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
+            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
                 .credentials_provider(creds_provider)
-                .region(aws_config::Region::new(region.to_string()))
-                .load()
-                .await
+                .region(aws_config::Region::new(region.to_string()));
+            if let Some(client) = sdk_config.http_client() {
+                loader = loader.http_client(client);
+            }
+            crate::egress::process_egress()
+                .load_configured(loader, None)
+                .await?
         }
         None => sdk_config.clone(),
     };

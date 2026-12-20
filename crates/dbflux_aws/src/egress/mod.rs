@@ -24,7 +24,9 @@ mod tests;
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use aws_config::provider_config::ProviderConfig;
 use aws_config::{AppName, BehaviorVersion, ConfigLoader, Region, SdkConfig};
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
@@ -191,13 +193,46 @@ impl AwsEgress {
             loader = loader.profile_name(profile);
         }
 
+        self.load_checked(names, env, fs, adjust(loader), profile)
+            .await
+    }
+
+    /// Finishes a loader the caller configured (region, profile, credentials):
+    /// under strict egress it refuses what [`EgressRefusal`] lists, installs the
+    /// verified-TLS client and checks the loaded config for an endpoint
+    /// override; outside strict egress it just loads.
+    ///
+    /// This is how every AWS call of the process that is not one of the four
+    /// drivers' (auth providers, value sources, RDS IAM, SSO account listing)
+    /// builds its config, so that in daemon mode none of them keeps the SDK's
+    /// own client.
+    pub async fn load_configured(
+        &self,
+        loader: ConfigLoader,
+        profile: Option<&str>,
+    ) -> Result<SdkConfig, DbError> {
+        let names: Vec<String> = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .collect();
+        self.load_checked(&names, &Env::real(), &Fs::real(), loader, profile)
+            .await
+    }
+
+    async fn load_checked(
+        &self,
+        names: &[String],
+        env: &Env,
+        fs: &Fs,
+        mut loader: ConfigLoader,
+        profile: Option<&str>,
+    ) -> Result<SdkConfig, DbError> {
         if let Some(client) = self.http_client()? {
             check_environment(names.iter().map(String::as_str)).map_err(refusal)?;
             self.check_shared_config_files(env, fs, profile).await?;
             loader = loader.http_client(client);
         }
 
-        let sdk_config = adjust(loader).load().await;
+        let sdk_config = loader.load().await;
 
         if self.strict && sdk_config.endpoint_url().is_some() {
             return Err(refusal(EgressRefusal::EndpointFromEnvironment {
@@ -205,6 +240,16 @@ impl AwsEgress {
             }));
         }
         Ok(sdk_config)
+    }
+
+    /// The provider settings for the SDK's credential and region providers
+    /// that are built outside a loader: the verified-TLS client under strict
+    /// egress, the SDK's defaults otherwise.
+    pub fn provider_config(&self) -> Result<ProviderConfig, DbError> {
+        Ok(match self.http_client()? {
+            Some(client) => ProviderConfig::default().with_http_client(client),
+            None => ProviderConfig::default(),
+        })
     }
 
     pub(crate) async fn check_shared_config_files(
@@ -231,4 +276,42 @@ impl AwsEgress {
 
 fn refusal(refusal: EgressRefusal) -> DbError {
     DbError::InvalidProfile(refusal.to_string())
+}
+
+/// Whether this process is a daemon whose AWS calls must all take the strict
+/// egress route.
+static DAEMON_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Declares this process a daemon: from now on every AWS call `dbflux_aws`
+/// makes (auth providers, value sources, SSO account listing, RDS IAM tokens)
+/// is strict egress, and what cannot work in a daemon (interactive SSO login)
+/// is refused. It cannot be undone, and the desktop never calls it.
+pub fn enter_daemon_mode() {
+    DAEMON_MODE.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`enter_daemon_mode`] was called.
+pub fn is_daemon_mode() -> bool {
+    DAEMON_MODE.load(Ordering::SeqCst)
+}
+
+/// The egress of the AWS calls that no profile's hop applies to: strict and
+/// direct (verified TLS, no proxy variables, no `http://`) in a daemon, the
+/// SDK's own behavior on the desktop.
+pub fn process_egress() -> AwsEgress {
+    if is_daemon_mode() {
+        AwsEgress::strict()
+    } else {
+        AwsEgress::desktop()
+    }
+}
+
+/// Refuses `what` in a daemon, with the reason; a no-op on the desktop.
+pub fn refuse_in_daemon_mode(what: &str, reason: &str) -> Result<(), DbError> {
+    if is_daemon_mode() {
+        return Err(DbError::InvalidProfile(format!(
+            "{what} is not available in daemon mode: {reason}"
+        )));
+    }
+    Ok(())
 }
