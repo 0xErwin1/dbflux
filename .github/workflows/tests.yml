@@ -408,6 +408,12 @@ jobs:
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_redis --locked --test live_integration -- --ignored
 
+      # The server is the redis:7 image already in this group's list, started
+      # with a TLS port only; the suite also needs the openssl command.
+      - name: Run Redis provided-stream live integration tests
+        if: matrix.group == 'mysql-mongodb-redis'
+        run: cargo test -p dbflux_driver_redis --locked --test provided_stream_live -- --ignored
+
       # The all-in-one cluster image publishes fixed host ports (7000-7005),
       # so this suite runs single-threaded to avoid two test binaries racing
       # to bind the same ports.

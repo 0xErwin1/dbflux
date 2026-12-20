@@ -219,10 +219,10 @@ Every profile the daemon loads at startup or receives through a copy reaches its
 database over verified TLS, or is not served, except a profile admitted by the
 loopback exception below.
 
-- PostgreSQL, MySQL, MariaDB, Redshift and SQL Server profiles get `egress_tls = "true"`
-  in their connection settings, whatever the profile said, so the driver refuses every
-  mode that does not verify the server, naming the mode. A profile that never set an SSL
-  mode is refused as `prefer` (PostgreSQL, Redshift). The daemon also removes
+- PostgreSQL, MySQL, MariaDB, Redshift, SQL Server and Redis profiles get
+  `egress_tls = "true"` in their connection settings, whatever the profile said, so the
+  driver refuses every mode that does not verify the server, naming the mode. A profile
+  that never set an SSL mode is refused as `prefer` (PostgreSQL, Redshift). The daemon also removes
   `egress_tunnel_loopback` from these profiles: the exception below is not a way around
   verification for a driver that has the gate.
   - **PostgreSQL and Redshift** accept `verify-full` only. For Redshift that is every
@@ -238,6 +238,17 @@ loopback exception below.
     `Encrypt` and `TrustServerCertificate` cannot be read back from the parsed
     configuration) are refused before anything is dialled. A profile that uses a URI stores
     `on` and trust in its own fields; the gate reads the URL, not those fields.
+  - **Redis** accepts TLS with the server certificate and host name verified, on the
+    standalone topology only: `ssl_mode = verify` (a custom root CA and a client
+    certificate for mutual TLS are allowed) or a `rediss://` URI without the `#insecure`
+    fragment. `off`, `on` (TLS that trusts any certificate), any other spelling, the legacy
+    `tls` flag when no `ssl_mode` is set (it never verifies) and a `redis://` URI or a
+    `rediss://` URI with `#insecure` are refused before anything is dialled. **Cluster and
+    Sentinel are refused** with a reason naming strict egress and the topology: a Cluster's
+    other nodes and a Sentinel's master are found at run time, and a hop leads to the one
+    host and port it was asked for, so neither can be verified node by node. A standalone
+    profile whose server turns out to be a cluster or a Sentinel is refused the same way.
+    The desktop is unchanged: it keeps every mode and topology.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is admitted by this TLS rule only
@@ -247,16 +258,13 @@ loopback exception below.
   or `localhost`), with no value ref on `host` that could replace it before the
   driver dials. A URI (`use_uri`), a MongoDB host list or `mongodb+srv`, and
   every driver that does not reach a host through a tunnel are refused, because
-  they can dial addresses outside the tunnel. **Redis is never eligible**: a
-  tunnelled connect probes the server's topology and, on a cluster, dials the node
-  addresses the server advertises, outside the tunnel, and the profile cannot prove
-  what the server will advertise. The exception does not verify TLS: the SSH
+  they can dial addresses outside the tunnel. The exception does not verify TLS: the SSH
   tunnel protects the hop to the bastion's loopback, but the database connection
   itself uses whatever the profile asks for. The exception relaxes TLS only. It
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
-  stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift and SQL
-  Server, and they have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift, SQL
+  Server and Redis, and they have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
   the waiver never applies to them and they connect only over verified TLS. No driver
   takes the exception through a tunnel today.
 
@@ -273,7 +281,7 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL, MariaDB, Redshift and SQL Server. Every other driver is refused with
+  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server and Redis. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -318,7 +326,13 @@ stream, so the driver hands it the provided one with the real host name for the
 certificate check. Through a stream, a SQL Server named instance (found with the SQL
 Browser over UDP) and an ADO.NET or JDBC connection string are refused, because neither
 names the one host and port the stream leads to; give the TCP port, a `sqlserver://`
-URL or the host and port fields.
+URL or the host and port fields. Redis needs no patch either: the redis crate cannot run
+over a given stream, so the driver does the TLS handshake itself with rustls (the real host
+name as the server name) and speaks RESP through a small synchronous connection that
+commands, pipelines, `SCAN` and `AUTH` use like any other. Only the standalone topology goes
+through a stream: a profile with the Cluster or Sentinel topology, or a URI (whose host the
+daemon does not read), is refused for a proxy or a tunnel with the reason that it dials more
+than one host.
 
 ### Copying a profile with an SSH tunnel
 
@@ -331,9 +345,9 @@ as the same setting; the frame did not change. The copy validates the pin with
 the parser the drivers use when they connect: a malformed pin, two different pins
 (one in the setting, one beside the profile), or a pin on a profile with no tunnel
 refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
-that does not enforce it (every driver but PostgreSQL, MySQL, MariaDB, Redshift and SQL
-Server) is refused too, because it would be reported as verified while nothing checks it.
-This holds for the setting under every driver, not only the five that enforce it.
+that does not enforce it (every driver but PostgreSQL, MySQL, MariaDB, Redshift, SQL Server
+and Redis) is refused too, because it would be reported as verified while nothing checks it.
+This holds for the setting under every driver, not only the six that enforce it.
 Strict egress leaves the pin as it is.
 
 A pinned copy whose pin matches a bastion key different from the one the daemon
