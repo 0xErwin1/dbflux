@@ -243,8 +243,18 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &OperatorResponse,
 ) -> io::Result<()> {
+    write_noticed_frame(writer, response, None).await
+}
+
+/// Writes a response with the `audit_unavailable` notice next to it when the
+/// action it reports ran and its audit row could not be written (C11).
+pub(crate) async fn write_noticed_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &OperatorResponse,
+    audit_unavailable: Option<&str>,
+) -> io::Result<()> {
     let mut frame = ZeroizingBuffer::new();
-    serde_json::to_writer(&mut frame, response).map_err(io::Error::other)?;
+    encode(&mut frame, response, audit_unavailable)?;
     if frame.as_slice().len() > MAX_FRAME_BYTES {
         let oversized = frame.as_slice().len();
         frame = ZeroizingBuffer::new();
@@ -256,9 +266,25 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
                  ask for something narrower"
             ),
         );
-        serde_json::to_writer(&mut frame, &replacement).map_err(io::Error::other)?;
+        // The notice outlives the replacement: the action ran either way.
+        encode(&mut frame, &replacement, audit_unavailable)?;
     }
     frame.push(b'\n');
     writer.write_all(frame.as_slice()).await?;
     writer.flush().await
+}
+
+fn encode(
+    frame: &mut ZeroizingBuffer,
+    response: &OperatorResponse,
+    audit_unavailable: Option<&str>,
+) -> io::Result<()> {
+    serde_json::to_writer(
+        frame,
+        &dbflux_ipc::daemon_socket::WithAuditNotice {
+            response,
+            audit_unavailable: audit_unavailable.map(str::to_string),
+        },
+    )
+    .map_err(io::Error::other)
 }

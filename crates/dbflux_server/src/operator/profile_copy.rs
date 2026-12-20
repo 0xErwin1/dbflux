@@ -116,7 +116,9 @@ impl OperatorServer {
                     uid,
                     &source_id,
                     error_code::DRIVER_UNAVAILABLE,
-                    refusal.to_string(),
+                    refusal
+                        .routed_through(&self.state.driver_registry)
+                        .to_string(),
                 )
                 .await);
         }

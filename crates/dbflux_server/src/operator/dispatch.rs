@@ -20,8 +20,8 @@ use super::limits::{
 use super::tasks::StatementTasks;
 use super::transport::FrameReader;
 use super::{
-    ChannelError, ClientFeatures, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer,
-    SharedWriter, lock_or_recover, send,
+    Answered, ChannelError, ClientFeatures, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS,
+    OperatorServer, SharedWriter, lock_or_recover, send, send_answered,
 };
 
 /// What one connection's statements need from it: where replies go, which
@@ -72,14 +72,9 @@ impl OperatorServer {
     ) {
         let mut features = ClientFeatures::default();
         loop {
-            let request = match next_request(
-                reader,
-                writer,
-                &mut handshake,
-                dispatch_ended,
-                identity.connection_id,
-            )
-            .await
+            let request = match self
+                .next_request(reader, writer, &mut handshake, dispatch_ended, identity)
+                .await
             {
                 Frame::Request(request) => *request,
                 Frame::End => break,
@@ -255,7 +250,7 @@ impl OperatorServer {
     async fn spawn_admitted<F, Fut>(&self, connection: &ConnectionRefs<'_>, id: u64, work: F)
     where
         F: FnOnce(Arc<OperatorServer>) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = OperatorResponse> + Send + 'static,
+        Fut: std::future::Future<Output = Answered> + Send + 'static,
     {
         let ConnectionRefs {
             writer,
@@ -286,8 +281,8 @@ impl OperatorServer {
             // Only the driver call and its audit row outlive this wrapper;
             // everything before the hand-off stops with the connection. The
             // connection's end sends the driver's own cancel first.
-            let response = work(server).await;
-            if !send(&writer, response).await {
+            let answered = work(server).await;
+            if !send_answered(&writer, answered).await {
                 // The reply could not be written; a later request must not
                 // run on a connection whose replies are already unreliable.
                 dispatch_ended.store(true, Ordering::Relaxed);
@@ -473,56 +468,65 @@ impl OperatorServer {
     }
 }
 
-/// Reads the next frame, parses it and checks it against the handshake. A
-/// frame that breaks the protocol is answered and ends the connection.
-async fn next_request<R: AsyncRead + Unpin>(
-    reader: &mut FrameReader<R>,
-    writer: &SharedWriter,
-    handshake: &mut Handshake,
-    dispatch_ended: &AtomicBool,
-    connection_id: u64,
-) -> Frame {
-    let frame = match reader.read_frame().await {
-        Ok(Some(frame)) => frame,
-        Ok(None) => return Frame::End,
-        Err(error) => {
-            log::info!("operator connection {connection_id} ended on a transport error: {error}");
+impl OperatorServer {
+    /// Reads the next frame, parses it and checks it against the handshake. A
+    /// frame that breaks the protocol is audited, answered and ends the
+    /// connection.
+    async fn next_request<R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut FrameReader<R>,
+        writer: &SharedWriter,
+        handshake: &mut Handshake,
+        dispatch_ended: &AtomicBool,
+        identity: ConnectionIdentity,
+    ) -> Frame {
+        let connection_id = identity.connection_id;
+        let frame = match reader.read_frame().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Frame::End,
+            Err(error) => {
+                log::info!(
+                    "operator connection {connection_id} ended on a transport error: {error}"
+                );
+                return Frame::End;
+            }
+        };
+        if dispatch_ended.load(Ordering::Relaxed) {
             return Frame::End;
         }
-    };
-    if dispatch_ended.load(Ordering::Relaxed) {
-        return Frame::End;
-    }
 
-    let request: OperatorRequest = match serde_json::from_slice(frame.as_slice()) {
-        Ok(request) => request,
-        Err(error) => {
+        let request: OperatorRequest = match serde_json::from_slice(frame.as_slice()) {
+            Ok(request) => request,
+            Err(error) => {
+                let message = format!("the frame is not a valid operator request: {error}");
+                // The parser's text can quote the frame, which is the peer's.
+                self.record_violation(identity, "invalid_frame", "the frame did not parse")
+                    .await;
+                send(
+                    writer,
+                    OperatorResponse::error(0, error_code::PROTOCOL_VIOLATION, message),
+                )
+                .await;
+                return Frame::End;
+            }
+        };
+
+        if let Err(violation) = handshake.accept(&request) {
+            self.record_violation(identity, violation.reason(), &violation.to_string())
+                .await;
             send(
                 writer,
                 OperatorResponse::error(
-                    0,
+                    request.id,
                     error_code::PROTOCOL_VIOLATION,
-                    format!("the frame is not a valid operator request: {error}"),
+                    violation.to_string(),
                 ),
             )
             .await;
             return Frame::End;
         }
-    };
-
-    if let Err(violation) = handshake.accept(&request) {
-        send(
-            writer,
-            OperatorResponse::error(
-                request.id,
-                error_code::PROTOCOL_VIOLATION,
-                violation.to_string(),
-            ),
-        )
-        .await;
-        return Frame::End;
+        Frame::Request(Box::new(request))
     }
-    Frame::Request(Box::new(request))
 }
 
 /// A peer-supplied name as one printable log token: control characters (a
