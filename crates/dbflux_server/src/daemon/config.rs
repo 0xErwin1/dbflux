@@ -119,6 +119,10 @@ pub struct DaemonSettings {
     operator_gid: Option<u32>,
     /// Whether the unit's credential may unlock the store (C9').
     auto_unlock: Option<AutoUnlock>,
+    /// The PEM certificate authority(ies) of `egress_ca_file`, read and checked
+    /// at start: trusted besides the web PKI roots by the drivers that verify
+    /// their service's certificate themselves (the AWS SDK drivers).
+    egress_authority_pem: Option<Vec<u8>>,
 }
 
 impl DaemonSettings {
@@ -195,7 +199,14 @@ impl DaemonSettings {
             .map(AutoUnlock::parse)
             .transpose()?;
 
+        let egress_authority_pem = raw
+            .egress_ca_file
+            .as_deref()
+            .map(read_egress_authority)
+            .transpose()?;
+
         Ok(settings
+            .with_egress_authority_pem(egress_authority_pem)
             .with_agents_gid(agents_gid)
             .with_operator_gid(operator_gid)
             .with_store_path(raw.store_path)
@@ -266,6 +277,7 @@ impl DaemonSettings {
             operator_uid,
             operator_gid: None,
             auto_unlock: None,
+            egress_authority_pem: None,
         })
     }
 
@@ -287,6 +299,16 @@ impl DaemonSettings {
     fn with_carried_directory(mut self, carried_directory: PathBuf) -> Self {
         self.carried_directory = carried_directory;
         self
+    }
+
+    fn with_egress_authority_pem(mut self, egress_authority_pem: Option<Vec<u8>>) -> Self {
+        self.egress_authority_pem = egress_authority_pem;
+        self
+    }
+
+    /// The certificate authority(ies) `egress_ca_file` names, as PEM.
+    pub fn egress_authority_pem(&self) -> Option<&[u8]> {
+        self.egress_authority_pem.as_deref()
     }
 
     fn with_auto_unlock(mut self, auto_unlock: Option<AutoUnlock>) -> Self {
@@ -668,6 +690,14 @@ struct RawDaemonConfig {
     /// Without this key a credential that is present is refused at startup,
     /// never silently ignored.
     auto_unlock: Option<String>,
+    /// A PEM file with the certificate authority(ies) the AWS SDK drivers
+    /// trust besides the bundled web PKI roots, for an AWS-compatible endpoint
+    /// whose certificate a private authority signs (an on-prem S3, MinIO, a
+    /// TLS front for an emulator). Absolute path; an unreadable file, an empty
+    /// one or one with no valid certificate stops the daemon. It applies to
+    /// the whole daemon, never to one profile, so no profile can name a
+    /// trust anchor.
+    egress_ca_file: Option<PathBuf>,
     operator_uid: u32,
     /// The group the unit gave the agent socket, by name (`SocketGroup=`).
     agents_group: Option<String>,
@@ -682,6 +712,27 @@ struct RawDaemonConfig {
     limits: RawDaemonLimits,
     #[serde(default)]
     agents: Vec<RawAgent>,
+}
+
+/// Reads the configured certificate authority file and checks every
+/// certificate in it the way the drivers will use it.
+fn read_egress_authority(path: &Path) -> Result<Vec<u8>, DaemonStartupError> {
+    let invalid = |message: String| DaemonStartupError::ConfigInvalid {
+        path: path.to_path_buf(),
+        message: format!("egress_ca_file: {message}"),
+    };
+    if !path.is_absolute() {
+        return Err(invalid(format!(
+            "must be an absolute path, got {}",
+            path.display()
+        )));
+    }
+    let pem = std::fs::read(path).map_err(|source| DaemonStartupError::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    dbflux_egress_http::check_authorities(&pem).map_err(|error| invalid(error.to_string()))?;
+    Ok(pem)
 }
 
 fn default_socket_directory() -> PathBuf {

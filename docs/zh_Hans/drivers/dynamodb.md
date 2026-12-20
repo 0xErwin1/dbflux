@@ -45,4 +45,4 @@ AWS 托管的 NoSQL 键值与文档数据库。
 - 没有写入权限探测：`Connection::probe_write_privilege` 有意保持 trait 默认值（`WritePrivilege::Unknown`），因为可靠的检查需要 `iam:SimulatePrincipalPolicy`，而连接所用的角色通常不具备该权限。
 - 没有实例指标与实例检查器（未声明 `INSTANCE_METRICS`/`INSTANCE_INSPECTOR`）：DynamoDB 自身的服务端指标已经存在于 CloudWatch 中，因此再提供一个按驱动程序的 `InstanceCatalog` 只会重复这一层，而不是新增能力。
 - 没有可视化文档查询构建器（未声明 `DocumentFeatures::VISUAL_BUILDER`）：对于 DynamoDB 表，集合标题栏中的构建器按钮处于禁用状态。
-- 在守护进程模式（`egress_tls = "true"`）下，自定义端点必须是带 DNS 主机名的 `https://` URL（不允许 IP 地址、`localhost` 或用户信息）；`AWS_ENDPOINT_URL*` 环境变量以及正在使用的 `~/.aws` 配置档中的 `endpoint_url`/`services` 条目会被拒绝；`credential_process` 会被拒绝；EC2 实例元数据与 ECS 容器凭据端点因为是明文 http 而不可用。这些连接无法配置私有证书颁发机构。
+- 在守护进程模式（`egress_tls = "true"`）下，自定义端点必须是带 DNS 主机名的 `https://` URL（不允许 IP 地址、`localhost` 或用户信息）；`AWS_ENDPOINT_URL*` 环境变量以及正在使用的 `~/.aws` 配置档中的 `endpoint_url`/`services` 条目会被拒绝；`credential_process` 会被拒绝；EC2 实例元数据与 ECS 容器凭据端点因为是明文 http 而不可用。仅当守护进程的 `egress_ca_file` 指定了私有证书颁发机构时才会信任它。

@@ -349,9 +349,10 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   URL whose host is a DNS name. An IP address in any notation (`127.0.0.1`,
   `169.254.169.254`, `[::1]`, `2130706433`, `0x7f.1`), `localhost` and `*.localhost`,
   and user information in the URL are refused, naming the endpoint. To reach an
-  emulator (LocalStack, MinIO, DynamoDB Local) from a daemon, front it with TLS under
-  a public name; a private certificate authority cannot be configured for these
-  drivers.
+  emulator (LocalStack, MinIO, DynamoDB Local) or an on-prem S3 from a daemon, front it
+  with TLS under a DNS name. A certificate that a private authority signs is accepted
+  when that authority is the daemon's `egress_ca_file` (below); nothing a profile says
+  can add a trust anchor.
 - **Endpoints from outside the profile.** An `AWS_ENDPOINT_URL` or
   `AWS_ENDPOINT_URL_<SERVICE>` environment variable, and an `endpoint_url` or a
   `services` setting in the `~/.aws` profile in use (or one it reaches through
@@ -366,11 +367,25 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   identity token file work.
 - **Cancel and other work.** These drivers have no cancel request; every call is its
   own request over the same route.
-- **Not covered.** The AWS auth providers and value-ref providers of the desktop
-  (SSO login, Secrets Manager and Parameter Store references, RDS IAM tokens) keep
-  the SDK's own client. A copied profile cannot name them (a copy that references an
-  auth profile or a value ref is refused), but a profile already in the daemon's own
-  database that does is not covered by these rules.
+- **The daemon's other AWS calls.** The AWS auth providers, the Secrets Manager and
+  Parameter Store value sources, the SSO account listing and the RDS IAM token signer
+  build their SDK clients through the same loader, so in a daemon they use the
+  verified-TLS client too (direct: no hop applies to them), refuse an endpoint from the
+  environment or `~/.aws`, and refuse a `credential_process`, exactly as above. The
+  daemon declares itself to the AWS layer at start, so this covers profiles already in
+  its database as well as copies. **Interactive SSO login is refused** (`AWS SSO login is
+  not available in daemon mode`): it runs the `aws` command line tool and waits for a
+  person at a browser, so an SSO session must already be in the token cache; an expired
+  one is not renewed. Secrets Manager and Parameter Store value refs, parameter refs and
+  auth-profile value refs are refused when the daemon loads a profile, as for every
+  driver.
+- **`egress_ca_file`.** A top-level key of `daemon.toml`: the absolute path of a PEM
+  file with one or more certificate authorities the AWS drivers trust besides the
+  bundled web PKI roots (an on-prem S3, MinIO, a TLS front for LocalStack). It applies to
+  the whole daemon and never to one profile. The daemon reads and checks it before it
+  binds anything: a relative path, an unreadable file, an empty file, a file with no PEM
+  certificate and a certificate that cannot anchor trust each stop the daemon with the
+  key named. Leave it out to trust the bundled roots only.
 
 ### Copying a profile with an SSH tunnel
 

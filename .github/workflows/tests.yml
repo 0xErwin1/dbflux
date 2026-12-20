@@ -425,7 +425,7 @@ jobs:
 
       - name: DynamoDB provided-stream live integration
         if: matrix.group == 'analytics-cloud'
-        run: cargo test -p dbflux_driver_dynamodb --locked --test provided_stream_live -- --ignored
+        run: cargo test -p dbflux_driver_dynamodb --locked --test provided_stream_live -- --ignored --test-threads=1
 
       - name: Run S3 live integration tests
         if: matrix.group == 'analytics-cloud'
@@ -433,7 +433,7 @@ jobs:
 
       - name: Run S3 provided-stream live integration tests
         if: matrix.group == 'analytics-cloud'
-        run: cargo test -p dbflux_driver_s3 --locked --test provided_stream_live -- --ignored
+        run: cargo test -p dbflux_driver_s3 --locked --test provided_stream_live -- --ignored --test-threads=1
 
       - name: Run AWS Secrets Manager and Parameter Store live integration tests
         if: matrix.group == 'analytics-cloud'
@@ -441,7 +441,7 @@ jobs:
 
       - name: Run AWS Secrets provided-stream live integration tests
         if: matrix.group == 'analytics-cloud'
-        run: cargo test -p dbflux_driver_aws_secrets --locked --test provided_stream_live -- --ignored
+        run: cargo test -p dbflux_driver_aws_secrets --locked --test provided_stream_live -- --ignored --test-threads=1
 
       - name: Run SQLite live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
@@ -456,7 +456,7 @@ jobs:
 
       - name: Run MSSQL provided-stream live integration tests
         if: matrix.group == 'mssql'
-        run: cargo test -p dbflux_driver_mssql --locked --test provided_stream_live -- --ignored --test-threads=1
+        run: cargo test -p dbflux_driver_mssql --locked --test provided_stream_live -- --ignored
 
       - name: Run MSSQL query safety collector regression
         if: matrix.group == 'mssql'

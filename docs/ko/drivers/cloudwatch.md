@@ -48,4 +48,4 @@
 - 쓰기 권한 검사 없음: `Connection::probe_write_privilege`는 트레이트 기본값(`WritePrivilege::Unknown`)에 의도적으로 머물러 있습니다. 신뢰할 수 있는 검사에는 `iam:SimulatePrincipalPolicy`가 필요한데, 이는 연결하는 역할이 일반적으로 가지고 있지 않은 권한입니다.
 - 인스턴스 지표와 인스턴스 검사기 없음(`INSTANCE_METRICS`/`INSTANCE_INSPECTOR` 미선언): CloudWatch Logs 자체의 서버 측 지표는 CloudWatch Metrics에 속하므로, 드라이버별 `InstanceCatalog`는 표면을 추가하는 대신 중복하게 됩니다.
 - `QueryGenerator` 없음: `Connection::query_generator()`는 트레이트 기본값(`None`)에 머둅니다. Logs Insights QL, PPL, OpenSearch SQL은 모두 미리 볼 변경/DDL 형태가 없는 읽기 전용 쿼리 표면입니다.
-- 데몬 모드(`egress_tls = "true"`)에서 엔드포인트 재정의는 DNS 호스트 이름을 가진 `https://` URL이어야 합니다(IP 주소, `localhost`, 사용자 정보 불가). `AWS_ENDPOINT_URL*` 변수나 사용 중인 `~/.aws` 프로필의 `endpoint_url`/`services` 항목은 거부되고, `credential_process`도 거부되며, EC2 인스턴스 메타데이터와 ECS 컨테이너 자격 증명 엔드포인트는 평문 http이므로 사용할 수 없습니다. 이러한 연결에는 사설 인증 기관을 설정할 수 없습니다.
+- 데몬 모드(`egress_tls = "true"`)에서 엔드포인트 재정의는 DNS 호스트 이름을 가진 `https://` URL이어야 합니다(IP 주소, `localhost`, 사용자 정보 불가). `AWS_ENDPOINT_URL*` 변수나 사용 중인 `~/.aws` 프로필의 `endpoint_url`/`services` 항목은 거부되고, `credential_process`도 거부되며, EC2 인스턴스 메타데이터와 ECS 컨테이너 자격 증명 엔드포인트는 평문 http이므로 사용할 수 없습니다. 사설 인증 기관은 데몬의 `egress_ca_file`이 지정한 경우에만 신뢰됩니다.

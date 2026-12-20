@@ -22,4 +22,4 @@ mod tests;
 
 pub use connector::{EgressConnection, ProvidedStreamConnector, Route};
 pub use error::EgressHttpError;
-pub use tls::TlsSettings;
+pub use tls::{TlsSettings, check_authorities, install_process_authorities};

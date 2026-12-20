@@ -289,9 +289,24 @@ pub struct TlsTerminatingProxy {
 }
 
 impl TlsTerminatingProxy {
+    /// A proxy whose authority is shared by every proxy this process starts
+    /// this way, so a test can install it once with
+    /// `install_process_authorities` and trust all of them.
     pub fn start(upstream_port: u16) -> Self {
+        static SHARED: std::sync::OnceLock<Arc<Authority>> = std::sync::OnceLock::new();
+        let authority = SHARED.get_or_init(|| Arc::new(Authority::new()));
+        Self::start_with(Arc::clone(authority), upstream_port)
+    }
+
+    /// A proxy with an authority of its own, which nobody trusts unless the
+    /// test adds it: for the tests that a certificate that does not verify is
+    /// refused.
+    pub fn start_untrusted(upstream_port: u16) -> Self {
+        Self::start_with(Arc::new(Authority::new()), upstream_port)
+    }
+
+    fn start_with(authority: Arc<Authority>, upstream_port: u16) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("proxy runtime");
-        let authority = Arc::new(Authority::new());
         let ca_pem = authority.pem.clone();
         let targets: Arc<Mutex<Vec<String>>> = Arc::default();
         let listener = runtime

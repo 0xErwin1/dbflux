@@ -20,6 +20,7 @@
 )]
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use aws_sdk_secretsmanager::config::{Builder as ConfigBuilder, Credentials};
 use dbflux_aws::egress::AwsEgress;
@@ -28,7 +29,8 @@ use dbflux_core::{
     ConnectionProfile, DbConfig, DbDriver, DbError, ProxyKind, ProxyProfile,
     own_listening_tcp_sockets,
 };
-use dbflux_driver_aws_secrets::AwsSecretsDriver;
+use dbflux_driver_aws_secrets::{AwsSecretsDriver, SECRETS_MANAGER_ID};
+use dbflux_egress_http::install_process_authorities;
 use dbflux_egress_http::testing::TlsTerminatingProxy;
 use dbflux_proxy::dial::ProxyDialer;
 use dbflux_test_support::containers;
@@ -95,11 +97,11 @@ fn the_service_calls_run_through_a_proxy_over_verified_tls() -> Result<(), DbErr
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn the_driver_connects_through_the_hop_and_refuses_a_certificate_it_cannot_verify()
--> Result<(), DbError> {
+fn the_driver_refuses_a_certificate_it_cannot_verify_through_the_hop() -> Result<(), DbError> {
     let _serial = serial();
     containers::with_localstack_secrets_endpoint(|endpoint| {
-        let proxy = TlsTerminatingProxy::start(port_of(&endpoint));
+        // Nobody trusts this proxy's authority: not installed, not added.
+        let proxy = TlsTerminatingProxy::start_untrusted(port_of(&endpoint));
         let profile = ConnectionProfile::new(
             "live-vault-stream",
             DbConfig::AwsSecrets {
@@ -125,6 +127,84 @@ fn the_driver_connects_through_the_hop_and_refuses_a_certificate_it_cannot_verif
             Some(&format!("{SERVICE_HOST}:443")),
             "the driver asked the hop for the endpoint's own host"
         );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn the_driver_lists_secrets_through_the_hop_verified_against_the_configured_authority()
+-> Result<(), DbError> {
+    let _serial = serial();
+    containers::with_localstack_secrets_endpoint(|endpoint| {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+
+        // Seed a value straight into the container, not through the hop.
+        let sdk = runtime.block_on(
+            aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .region(aws_config::Region::new("us-east-1"))
+                .load(),
+        );
+        let seeder = aws_sdk_secretsmanager::Client::from_conf(
+            ConfigBuilder::from(&sdk)
+                .endpoint_url(endpoint.clone())
+                .credentials_provider(Credentials::new("test", "test", None, None, "live"))
+                .build(),
+        );
+        containers::retry_db_operation(Duration::from_secs(60), || {
+            runtime
+                .block_on(
+                    seeder
+                        .create_secret()
+                        .name("provided-stream/entry")
+                        .secret_string("kept")
+                        .send(),
+                )
+                .map(|_| ())
+                .map_err(|error| DbError::query_failed(format!("{error:?}")))
+        })?;
+
+        let proxy = TlsTerminatingProxy::start(port_of(&endpoint));
+        install_process_authorities(proxy.ca_pem().as_bytes()).expect("the authority installs");
+        let profile = ConnectionProfile::new(
+            "live-vault-stream",
+            DbConfig::AwsSecrets {
+                region: "us-east-1".to_string(),
+                profile: None,
+                access_key_id: Some("test".to_string()),
+                endpoint: Some(format!("https://{SERVICE_HOST}")),
+            },
+        );
+        let key = SecretString::from("test".to_string());
+
+        let before = own_listening_tcp_sockets();
+        let connection = AwsSecretsDriver::new().connect_with_transport(
+            &profile,
+            Some(&key),
+            None,
+            dialer_for(proxy.port()),
+        )?;
+        let page = connection
+            .secret_store(SECRETS_MANAGER_ID)
+            .expect("the Secrets Manager store")
+            .list(&dbflux_core::SecretListRequest::default())?;
+        let after = own_listening_tcp_sockets();
+
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| entry.name == "provided-stream/entry"),
+            "the entry seeded in the container is listed through the hop"
+        );
+        assert!(
+            proxy
+                .targets()
+                .iter()
+                .all(|target| target == &format!("{SERVICE_HOST}:443")),
+            "{:?}",
+            proxy.targets()
+        );
+        assert_eq!(before, after, "the hop binds no port in this process");
         Ok(())
     })
 }

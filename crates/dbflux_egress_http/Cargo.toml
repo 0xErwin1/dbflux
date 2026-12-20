@@ -20,6 +20,10 @@ workspace = true
 # crates that build on the connector. Never part of a product build.
 test-support = ["dep:rcgen", "dep:http-body-util", "dep:bytes", "hyper/http1", "hyper/server", "tokio/rt-multi-thread"]
 
+[[test]]
+name = "process_authorities"
+required-features = ["test-support"]
+
 [dependencies]
 dbflux_core.workspace = true
 http = "1"
