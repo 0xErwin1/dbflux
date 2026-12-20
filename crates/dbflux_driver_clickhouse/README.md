@@ -60,6 +60,8 @@ the endpoint is a URL and not a host/port pair.
   table. **Profile the first 1 000 000 rows** calculates null counts,
   approximate distinct counts (`uniq`) and ranges on request, and is recorded
   in the audit log. See [Columns and Partitions](../../docs/TABLE_VIEWS.md).
+- Shared HTTP client: requests go through the blocking client of `dbflux_egress_http` on every path. On the desktop it talks `http://` and `https://` (verified TLS, bundled web PKI roots) and honours the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables; it never follows a redirect and it decodes gzip.
+- Daemon mode (`dbflux-server`): the driver advertises `PROVIDED_STREAM`, so a proxy or an SSH hop gives it a stream to the real server host and no local listener is opened; TLS is verified against that host name. See `docs/HEADLESS_SERVER.md` § HTTP drivers.
 
 ### Type handling
 
@@ -99,3 +101,4 @@ arrives fully structured rather than as raw text:
 - **Profile the first 1 000 000 rows** reads the first rows the server returns,
   not a random sample. On a MergeTree table they follow the sort key, so the
   range of a leading sort key column can be narrower than the table's.
+- In daemon mode (`egress_tls = "true"`) only an `https://` URL is accepted, with no loopback or no-password exception, and the proxy environment variables are not read. The desktop reads the proxy environment variables only (not the macOS or Windows system proxy settings), supports HTTP and SOCKS5 proxies but not an `https://` proxy, and never follows a redirect.

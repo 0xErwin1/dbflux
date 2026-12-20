@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use dbflux_core::secrecy::SecretString;
@@ -11,6 +11,8 @@ use dbflux_core::{
     SqlMutationGenerator, SyntaxInfo, TransactionCapabilities, TransferFamily, VisualQuerySpec,
     WhereOperator, field, field_password, field_required, with_default, with_help,
 };
+
+use dbflux_egress_http::EgressPolicy;
 
 use crate::connection::ClickHouseConnection;
 use crate::dialect::CLICKHOUSE_DIALECT;
@@ -31,6 +33,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         DriverCapabilities::MULTIPLE_DATABASES.bits()
             | DriverCapabilities::NATIVE_CONSOLE.bits()
             | DriverCapabilities::SSL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::VIEWS.bits()
             | DriverCapabilities::PAGINATION.bits()
@@ -259,41 +262,61 @@ impl DbDriver for ClickHouseDriver {
         password: Option<&SecretString>,
         _ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
-        let DbConfig::ClickHouse {
-            url,
-            user,
-            database,
-            request_timeout_seconds,
-        } = &profile.config
-        else {
-            return Err(DbError::InvalidProfile(
-                "Expected ClickHouse configuration".to_string(),
-            ));
-        };
-        let timeout = request_timeout_seconds.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS);
-        if timeout == 0 || timeout > MAX_REQUEST_TIMEOUT_SECONDS {
-            return Err(DbError::InvalidProfile(format!(
-                "Request timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds"
-            )));
-        }
-        let client = ClickHouseHttpClient::new(
-            url,
-            user.clone(),
-            password.cloned(),
-            database.clone(),
-            Duration::from_secs(timeout),
-        )
-        .map_err(|error| {
-            crate::error_formatter::ClickHouseErrorFormatter::into_connection_error(&error)
-        })?;
-        let connection = ClickHouseConnection::new(client, database.clone());
-        connection.validate_connection()?;
-        Ok(Box::new(connection))
+        let egress = EgressPolicy::from_settings(profile.connection_settings.as_ref())?;
+        connect_with_egress(profile, password, &egress)
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
+        connect_with_egress(profile, password, &EgressPolicy::through(transport))
     }
 
     fn test_connection(&self, profile: &dbflux_core::ConnectionProfile) -> Result<(), DbError> {
         self.connect(profile).map(|_| ())
     }
+}
+
+fn connect_with_egress(
+    profile: &dbflux_core::ConnectionProfile,
+    password: Option<&SecretString>,
+    egress: &EgressPolicy,
+) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
+    let DbConfig::ClickHouse {
+        url,
+        user,
+        database,
+        request_timeout_seconds,
+    } = &profile.config
+    else {
+        return Err(DbError::InvalidProfile(
+            "Expected ClickHouse configuration".to_string(),
+        ));
+    };
+    let timeout = request_timeout_seconds.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS);
+    if timeout == 0 || timeout > MAX_REQUEST_TIMEOUT_SECONDS {
+        return Err(DbError::InvalidProfile(format!(
+            "Request timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds"
+        )));
+    }
+    let client = ClickHouseHttpClient::new(
+        url,
+        user.clone(),
+        password.cloned(),
+        database.clone(),
+        Duration::from_secs(timeout),
+        egress,
+    )
+    .map_err(|error| {
+        crate::error_formatter::ClickHouseErrorFormatter::into_connection_error(&error)
+    })?;
+    let connection = ClickHouseConnection::new(client, database.clone());
+    connection.validate_connection()?;
+    Ok(Box::new(connection))
 }
 
 fn required_value(values: &FormValues, key: &str, label: &str) -> Result<String, DbError> {
@@ -495,5 +518,193 @@ mod tests {
         assert!(query.params.is_empty());
         assert!(query.sql.contains("'O\\'Reilly\\\\docs'"));
         assert!(!query.sql.contains('?'));
+    }
+
+    mod egress {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use dbflux_core::{ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities};
+        use dbflux_egress_http::testing::{TlsHop, reply};
+
+        use crate::driver::{ClickHouseDriver, METADATA};
+
+        const ANSWER: &[u8] = br#"{"meta":[{"name":"1","type":"UInt8"}],"data":[[1]]}"#;
+
+        fn profile(url: &str, egress_tls: Option<&str>) -> ConnectionProfile {
+            let mut profile = ConnectionProfile::new(
+                "clickhouse",
+                DbConfig::ClickHouse {
+                    url: url.to_string(),
+                    user: "default".to_string(),
+                    database: "default".to_string(),
+                    request_timeout_seconds: Some(10),
+                },
+            );
+            if let Some(value) = egress_tls {
+                profile.connection_settings = Some(
+                    [(
+                        crate::STRICT_EGRESS_TLS_SETTING.to_string(),
+                        value.to_string(),
+                    )]
+                    .into(),
+                );
+            }
+            profile
+        }
+
+        /// A loopback HTTP server that counts the requests it answered.
+        fn serve() -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("address"));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut buffer = [0_u8; 4096];
+                    if stream.read(&mut buffer).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ANSWER.len()
+                    );
+                    if stream.write_all(head.as_bytes()).is_ok() {
+                        stream.write_all(ANSWER).ok();
+                    }
+                }
+            });
+            (url, requests)
+        }
+
+        #[test]
+        fn the_driver_takes_a_provided_stream_and_names_its_gate() {
+            assert!(
+                METADATA
+                    .capabilities
+                    .contains(DriverCapabilities::PROVIDED_STREAM)
+            );
+            assert_eq!(crate::STRICT_EGRESS_TLS_SETTING, "egress_tls");
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_http_even_on_loopback_and_without_a_password() {
+            let (url, requests) = serve();
+
+            let error = ClickHouseDriver::new()
+                .connect_with_secrets(&profile(&url, Some("true")), None, None)
+                .err()
+                .unwrap();
+
+            assert!(error.to_string().contains("https://"), "{error}");
+            assert_eq!(requests.load(Ordering::SeqCst), 0, "nothing was sent");
+        }
+
+        #[test]
+        fn a_flag_that_is_not_a_boolean_refuses_the_connection() {
+            let (url, requests) = serve();
+
+            let error = ClickHouseDriver::new()
+                .connect_with_secrets(&profile(&url, Some("on")), None, None)
+                .err()
+                .unwrap();
+
+            assert!(matches!(error, DbError::InvalidProfile(_)), "{error:?}");
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn a_desktop_profile_keeps_connecting_over_http() {
+            let (url, requests) = serve();
+
+            for setting in [None, Some("false")] {
+                ClickHouseDriver::new()
+                    .connect_with_secrets(&profile(&url, setting), None, None)
+                    .unwrap_or_else(|error| panic!("{setting:?}: {error}"));
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        fn a_hop_connects_over_verified_tls_to_the_real_host() {
+            let hop = TlsHop::trusted(
+                &["clickhouse.example.test"],
+                Arc::new(|_| reply(200, &[], ANSWER)),
+            );
+
+            ClickHouseDriver::new()
+                .connect_with_transport(
+                    &profile("https://clickhouse.example.test:8443", None),
+                    None,
+                    None,
+                    hop.dialer.clone(),
+                )
+                .unwrap();
+
+            assert_eq!(
+                hop.dialed(),
+                vec![("clickhouse.example.test".to_string(), 8443)]
+            );
+            assert_eq!(
+                hop.server_names(),
+                vec![Some("clickhouse.example.test".to_string())]
+            );
+            let request = &hop.requests()[0];
+            assert_eq!(request.method, "POST");
+            assert!(
+                request
+                    .query
+                    .as_deref()
+                    .is_some_and(|query| query.contains("database=default"))
+            );
+        }
+
+        #[test]
+        fn a_hop_makes_the_connection_strict_whatever_the_profile_says() {
+            let hop = TlsHop::trusted(
+                &["clickhouse.example.test"],
+                Arc::new(|_| reply(200, &[], ANSWER)),
+            );
+
+            let error = ClickHouseDriver::new()
+                .connect_with_transport(
+                    &profile("http://clickhouse.example.test:8123", Some("false")),
+                    None,
+                    None,
+                    hop.dialer.clone(),
+                )
+                .err()
+                .unwrap();
+
+            assert!(error.to_string().contains("https://"), "{error}");
+            assert!(hop.dialed().is_empty());
+        }
+
+        #[test]
+        fn a_certificate_nobody_trusts_is_refused_on_connect() {
+            let hop = TlsHop::untrusted(
+                &["clickhouse.example.test"],
+                Arc::new(|_| reply(200, &[], ANSWER)),
+            );
+
+            let error = ClickHouseDriver::new()
+                .connect_with_transport(
+                    &profile("https://clickhouse.example.test:8443", None),
+                    None,
+                    None,
+                    hop.dialer.clone(),
+                )
+                .err()
+                .unwrap();
+
+            assert!(
+                error.to_string().to_lowercase().contains("certificate"),
+                "{error}"
+            );
+            assert!(hop.requests().is_empty());
+        }
     }
 }
