@@ -92,7 +92,10 @@ impl ApprovalBook {
                     BookChange::Removed(approval.pending_id.clone())
                 }
             }
-            OperatorEvent::StoreStatusChanged { .. } | OperatorEvent::Unknown => BookChange::None,
+            OperatorEvent::StoreStatusChanged { .. }
+            | OperatorEvent::ProfileRemoved { .. }
+            | OperatorEvent::SecretReplaced { .. }
+            | OperatorEvent::Unknown => BookChange::None,
         }
     }
 }

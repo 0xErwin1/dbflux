@@ -314,6 +314,11 @@ impl OperatorServer {
             | OperatorOp::FetchPage { .. }
             | OperatorOp::CancelStatement { .. }
             | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
+            OperatorOp::ProfileImpact { .. }
+            | OperatorOp::RemoveProfile { .. }
+            | OperatorOp::ReplaceSecret { .. } => {
+                self.handle_profile_admin_op(identity, features, op).await
+            }
             op => self.handle_governance_op(identity.uid, features, op).await,
         };
         match result {

@@ -22,6 +22,7 @@
 //!   and the rules for following pushed events.
 //! - [`service`]: [`MachineLinks`], the single object a UI holds.
 
+mod admin;
 mod approvals;
 mod argv;
 mod backoff;
@@ -45,6 +46,11 @@ mod supervisor;
 mod test_support;
 mod unlock;
 
+pub use admin::{
+    AdminRefusal, RemovalResult, ReplacementResult, ShapeProblem, check_replacement_shape,
+    impact_op, read_impact, read_removal, read_replacement, remove_op, replace_op,
+    typed_name_matches,
+};
 pub use approvals::{
     ApprovalBook, BookChange, Decision, DecisionOutcome, EstimateLine, estimate_line,
     group_thousands, interpret_decision,

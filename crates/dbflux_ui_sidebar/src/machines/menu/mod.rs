@@ -44,6 +44,7 @@ impl Sidebar {
     pub(crate) fn remote_profile_menu(
         is_connected: bool,
         connect_failed: bool,
+        administrable: bool,
     ) -> Vec<ContextMenuItem> {
         let mut items = Vec::new();
         if is_connected {
@@ -74,6 +75,21 @@ impl Sidebar {
                 ));
             }
             Self::append_menu_section(&mut items, section);
+        }
+        if administrable {
+            Self::append_menu_section(
+                &mut items,
+                [
+                    ContextMenuItem::item(
+                        dbflux_i18n::t!("sidebar.menu.replace_remote_secret"),
+                        ContextMenuAction::ReplaceRemoteSecret,
+                    ),
+                    ContextMenuItem::danger(
+                        dbflux_i18n::t!("sidebar.menu.remove_remote_profile"),
+                        ContextMenuAction::RemoveRemoteProfile,
+                    ),
+                ],
+            );
         }
         items
     }

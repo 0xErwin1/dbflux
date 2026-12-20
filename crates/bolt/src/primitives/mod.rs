@@ -20,7 +20,7 @@ mod text;
 mod timeline_strip;
 
 pub use badge::{Badge, BadgeTone};
-pub use banner::{BannerBlock, BannerVariant};
+pub use banner::{BannerBlock, BannerVariant, BodySegment};
 pub use chamfer::{
     Chamfer, ChamferColors, ChamferCorners, ChamferEdge, ChamferFillKind, ChamferRing,
     chamfer_border_polygons, chamfer_bottom_edge_polygon, chamfer_left_edge_polygon,

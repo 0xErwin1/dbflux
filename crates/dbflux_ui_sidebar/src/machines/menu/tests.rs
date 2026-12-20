@@ -399,7 +399,7 @@ fn a_click_resolves_its_row_against_the_tree_that_is_installed(cx: &mut TestAppC
 }
 
 fn remote_profile_actions(connected: bool, failed: bool) -> Vec<&'static str> {
-    Sidebar::remote_profile_menu(connected, failed)
+    Sidebar::remote_profile_menu(connected, failed, false)
         .into_iter()
         .filter(|item| !item.is_separator)
         .map(|item| match item.action {
@@ -422,6 +422,49 @@ fn a_machines_profile_menu_offers_what_the_desktop_does_with_it_and_nothing_that
     );
     for connected in [false, true] {
         assert!(!remote_profile_actions(connected, true).contains(&"other"));
+    }
+}
+
+#[test]
+fn a_machine_that_administers_its_connections_adds_replace_and_remove_to_the_menu() {
+    for connected in [false, true] {
+        let items = Sidebar::remote_profile_menu(connected, false, true);
+        let tail: Vec<(String, bool)> = items
+            .iter()
+            .filter(|item| !item.is_separator)
+            .rev()
+            .take(2)
+            .map(|item| {
+                (
+                    item.label.to_string(),
+                    matches!(item.action, ContextMenuAction::RemoveRemoteProfile),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                (dbflux_i18n::t!("sidebar.menu.remove_remote_profile"), true),
+                (dbflux_i18n::t!("sidebar.menu.replace_remote_secret"), false),
+            ],
+            "connected: {connected}"
+        );
+        let remove = items
+            .iter()
+            .find(|item| matches!(item.action, ContextMenuAction::RemoveRemoteProfile))
+            .expect("remove is offered");
+        assert!(remove.is_danger, "removing is drawn as a danger item");
+    }
+    for connected in [false, true] {
+        assert!(
+            !Sidebar::remote_profile_menu(connected, false, false)
+                .iter()
+                .any(|item| matches!(
+                    item.action,
+                    ContextMenuAction::RemoveRemoteProfile | ContextMenuAction::ReplaceRemoteSecret
+                )),
+            "a machine without the capability is not offered them"
+        );
     }
 }
 

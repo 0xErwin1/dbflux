@@ -3435,6 +3435,73 @@ mod tests {
         assert!(!events.lines().any(|event| event == "complete"));
     }
 
+    /// Replacing a credential closes the sessions of every agent on that
+    /// connection and leaves the other connections and agents alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_connections_sessions_reaches_every_agent_that_holds_one() {
+        let profile = ConnectionProfile::new("shared", DbConfig::default_postgres());
+        let other = ConnectionProfile::new("other", DbConfig::default_postgres());
+        let (shared_id, other_id) = (profile.id.to_string(), other.id.to_string());
+        let driver = Arc::new(FakeDriver::new(DbKind::Postgres)) as Arc<dyn DbDriver>;
+        let shared = test_state_with_profiles_and_errors(
+            "postgres",
+            driver,
+            vec![profile, other],
+            HashMap::new(),
+            Box::new(NoopSecretStore),
+        );
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+        let agent_idle = shared.for_client("agent-idle");
+        for (agent, id) in [
+            (&agent_a, &shared_id),
+            (&agent_b, &shared_id),
+            (&agent_b, &other_id),
+        ] {
+            let connection = McpConnectionFactory::new(agent.clone())
+                .connect(id, None)
+                .await
+                .expect("connect");
+            agent
+                .connection_cache
+                .write()
+                .await
+                .insert(id.clone(), connection);
+        }
+
+        let (closed, failures) = crate::daemon::close_sessions_on(
+            vec![
+                ("agent-a".to_string(), agent_a.clone()),
+                ("agent-b".to_string(), agent_b.clone()),
+                ("agent-idle".to_string(), agent_idle),
+            ],
+            &shared_id,
+        )
+        .await;
+
+        assert_eq!((closed, failures.as_slice()), (2, [].as_slice()));
+        for agent in [&agent_a, &agent_b] {
+            assert!(
+                agent
+                    .connection_cache
+                    .read()
+                    .await
+                    .get(&shared_id)
+                    .is_none()
+            );
+        }
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&other_id)
+                .is_some(),
+            "another connection of the same agent keeps its session"
+        );
+    }
+
     #[tokio::test]
     async fn detached_process_termination_skips_a_reaped_child() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
