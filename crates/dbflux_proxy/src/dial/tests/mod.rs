@@ -15,8 +15,9 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::{DbError, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, TransportKind};
 use uuid::Uuid;
 
-use super::ProxyDialer;
+use super::{ProxyDialer, https_unavailable};
 
+#[cfg(unix)]
 mod https;
 
 /// A one-connection fake proxy: `behaviour` runs on the accepted socket and
@@ -686,4 +687,34 @@ fn a_proxy_password_reaches_no_log_record_whether_the_proxy_refuses_or_accepts()
         assert!(!record.contains("dXNlcjpo"), "{record}");
         assert!(!record.contains(&encoded), "{record}");
     }
+}
+
+// --- HTTPS proxies where there is no socket pair ------------------------------
+
+#[test]
+fn the_refusal_for_an_https_proxy_names_the_proxy_and_promises_no_clear_text() {
+    let message = error_text(https_unavailable("proxy.corp", 3128));
+
+    assert!(message.contains("proxy.corp:3128"), "{message}");
+    assert!(message.contains("Unix"), "{message}");
+    assert!(message.contains("Nothing was sent"), "{message}");
+}
+
+#[cfg(not(unix))]
+#[test]
+fn an_https_proxy_is_refused_before_the_proxy_is_contacted() {
+    let proxy = FakeProxy::spawn_unreached(|_| Vec::new());
+    let dialer = ProxyDialer::from_profile(
+        &profile(ProxyKind::Https, proxy.port, ProxyAuth::None),
+        None,
+    )
+    .unwrap();
+
+    let message = error_text(dialer.dial("db.internal", 5432).unwrap_err());
+
+    assert!(
+        message.contains("cannot be used on this platform"),
+        "{message}"
+    );
+    assert!(proxy.handle.join().unwrap().is_empty());
 }

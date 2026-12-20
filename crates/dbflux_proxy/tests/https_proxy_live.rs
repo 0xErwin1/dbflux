@@ -10,6 +10,7 @@
 //! Run with `cargo test -p dbflux_proxy --test https_proxy_live -- --ignored`;
 //! it needs a Docker or Podman daemon and the `ubuntu/squid` image.
 
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -24,6 +24,7 @@
 //! username/password method both send the password in clear on the hop to the
 //! proxy, so a profile that pairs a login with either is refused.
 
+#[cfg(unix)]
 mod bridge;
 mod http;
 mod socks5;
@@ -40,9 +41,13 @@ use dbflux_core::{
     DbError, ProvidedStream, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, TransportKind,
     TransportRoute,
 };
+use rustls::pki_types::CertificateDer;
+#[cfg(unix)]
+use rustls::pki_types::ServerName;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, RootCertStore};
+#[cfg(unix)]
+use rustls::{ClientConnection, StreamOwned};
 
 /// How long the whole dial may take: connecting to the proxy plus its
 /// handshake.
@@ -65,6 +70,20 @@ impl DialProtocol {
     }
 }
 
+/// Whether this platform can bridge the TLS session to an HTTPS proxy onto a
+/// socket pair; only Unix has one a driver can take over.
+const HTTPS_PROXY_SUPPORTED: bool = cfg!(unix);
+
+/// The refusal for an HTTPS proxy where it cannot be dialled. There is no
+/// fallback to a clear-text hop: the proxy is not contacted at all.
+fn https_unavailable(host: &str, port: u16) -> DbError {
+    DbError::connection_failed(format!(
+        "the HTTPS proxy {host}:{port} cannot be used on this platform: dialling through an \
+         HTTPS proxy needs a Unix socket pair, which is available on Unix only. Nothing was \
+         sent to the proxy; use an HTTP or SOCKS5 proxy, or connect from a Unix host"
+    ))
+}
+
 /// A stream the HTTP handshake runs over, with the socket whose timeouts
 /// bound it.
 trait HandshakeStream: Read + Write {
@@ -77,6 +96,7 @@ impl HandshakeStream for &TcpStream {
     }
 }
 
+#[cfg(unix)]
 impl HandshakeStream for StreamOwned<ClientConnection, TcpStream> {
     fn socket(&self) -> &TcpStream {
         &self.sock
@@ -298,6 +318,7 @@ fn validate_target(host: &str, port: u16) -> Result<(), DbError> {
     Ok(())
 }
 
+#[cfg(unix)]
 impl ProxyDialer {
     /// TLS to the proxy, CONNECT inside it, then the session is bridged onto
     /// a socket pair.
@@ -362,11 +383,13 @@ impl ProxyDialer {
     }
 }
 
+#[cfg(unix)]
 struct TlsProgress<'a> {
     sock: &'a mut TcpStream,
     conn: &'a mut ClientConnection,
 }
 
+#[cfg(unix)]
 impl<'a> TlsProgress<'a> {
     fn split(tls: &'a mut StreamOwned<ClientConnection, TcpStream>) -> Self {
         Self {
@@ -379,6 +402,9 @@ impl<'a> TlsProgress<'a> {
 impl StreamDialer for ProxyDialer {
     fn dial(&self, host: &str, port: u16) -> Result<ProvidedStream, DbError> {
         validate_target(host, port)?;
+        if self.protocol == DialProtocol::HttpsConnect && !HTTPS_PROXY_SUPPORTED {
+            return Err(https_unavailable(&self.host, self.port));
+        }
         let deadline = Instant::now() + self.handshake_timeout;
         let stream = self.connect_to_proxy(deadline)?;
         stream.set_nodelay(true).ok();
@@ -405,7 +431,10 @@ impl StreamDialer for ProxyDialer {
                 stream.set_write_timeout(None).ok();
                 Ok(ProvidedStream::Tcp(stream))
             }
+            #[cfg(unix)]
             DialProtocol::HttpsConnect => self.dial_https(stream, host, port, deadline),
+            #[cfg(not(unix))]
+            DialProtocol::HttpsConnect => Err(https_unavailable(&self.host, self.port)),
         }
     }
 
