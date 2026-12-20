@@ -259,9 +259,9 @@ async fn start_serving(
         Ok(removed) => {
             log::warn!("removed {removed} stale carried-file entries left by an earlier run");
         }
-        Err(reason) => log::warn!(
-            "connections that need carried TLS files will be refused: {reason}"
-        ),
+        Err(reason) => {
+            log::warn!("connections that need carried TLS files will be refused: {reason}")
+        }
     }
     state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
 
@@ -649,15 +649,9 @@ impl ShutdownSignals {
 #[non_exhaustive]
 pub enum DaemonError {
     Startup(DaemonStartupError),
-    Runtime {
-        source: std::io::Error,
-    },
-    Signal {
-        source: std::io::Error,
-    },
-    Hardening {
-        source: std::io::Error,
-    },
+    Runtime { source: std::io::Error },
+    Signal { source: std::io::Error },
+    Hardening { source: std::io::Error },
     Socket(DaemonSocketError),
     Storage(String),
 }

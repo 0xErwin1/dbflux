@@ -157,7 +157,10 @@ fn a_missing_directory_is_refused_and_nothing_is_created_for_it() {
         .expect_err("a missing directory is refused");
 
     assert!(reason.contains("does not exist"), "{reason}");
-    assert!(reason.contains(&directory.display().to_string()), "{reason}");
+    assert!(
+        reason.contains(&directory.display().to_string()),
+        "{reason}"
+    );
     assert!(!directory.exists(), "the daemon never creates it");
     assert_eq!(
         std::fs::read_dir(scratch.path()).expect("list").count(),
@@ -182,7 +185,11 @@ fn a_directory_open_to_group_or_others_is_refused_and_left_as_it_is() {
             reason.contains("accessible to group or others"),
             "{mode:o}: {reason}"
         );
-        assert_eq!(mode_of(root.directory()), mode, "it is not tightened for us");
+        assert_eq!(
+            mode_of(root.directory()),
+            mode,
+            "it is not tightened for us"
+        );
         assert_eq!(
             std::fs::read_dir(root.directory()).expect("list").count(),
             0,
