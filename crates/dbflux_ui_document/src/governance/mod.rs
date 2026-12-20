@@ -98,6 +98,10 @@ impl McpApprovalsView {
             this.take_machine_focus_request(cx);
         });
 
+        let source_request = cx.observe_global::<machine::MachineSourceRequest>(|this, cx| {
+            this.take_machine_source_request(cx);
+        });
+
         let mut view = Self {
             id: DocumentId::new(),
             app_state,
@@ -112,12 +116,13 @@ impl McpApprovalsView {
             refresh_task: None,
             detail_task: None,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![runtime_events, machine_sync],
+            _subscriptions: vec![runtime_events, machine_sync, source_request],
         };
 
         view.refresh(cx);
         view.sync_machines(cx);
         view.take_machine_focus_request(cx);
+        view.take_machine_source_request(cx);
         view
     }
 

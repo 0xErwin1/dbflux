@@ -18,7 +18,7 @@ use dbflux_machine_link::{
 use dbflux_ui_base::toast::Toast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, Subscription, Task, Window};
+use gpui::{Context, Entity, EventEmitter, FocusHandle, Subscription, Task, Window};
 use gpui_component::input::TextareaState;
 
 use super::shared::{AdminTarget, RemoteAdminEvent, request};
@@ -55,6 +55,10 @@ pub struct ReplaceRemoteSecretDialog {
     /// What this computer found wrong with the value, before sending it.
     pub(super) shape: Option<ShapeProblem>,
     pub(super) phase: Phase,
+    /// Whether the typed value is shown instead of dots.
+    pub(super) revealed: bool,
+    /// One tab stop per kind a connection can carry.
+    kind_focus: Vec<(SecretKind, FocusHandle)>,
     generation: u64,
     task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -64,8 +68,20 @@ impl EventEmitter<RemoteAdminEvent> for ReplaceRemoteSecretDialog {}
 
 impl ReplaceRemoteSecretDialog {
     pub fn new(panel: Entity<MachinesPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let line = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let line = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(dbflux_i18n::t!(
+                    "machines.admin.replace.new_password_placeholder"
+                ))
+        });
+        let passphrase = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(dbflux_i18n::t!(
+                    "machines.admin.replace.new_passphrase_placeholder"
+                ))
+        });
         let block = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 8));
         let second_block = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 8));
         let mut subscriptions = Vec::new();
@@ -103,6 +119,11 @@ impl ReplaceRemoteSecretDialog {
             passphrase,
             shape: None,
             phase: Phase::Loading,
+            revealed: false,
+            kind_focus: SecretKind::ALL
+                .into_iter()
+                .map(|kind| (kind, cx.focus_handle()))
+                .collect(),
             generation: 0,
             task: None,
             _subscriptions: subscriptions,
@@ -133,7 +154,36 @@ impl ReplaceRemoteSecretDialog {
         self.panel.read(cx).host()
     }
 
+    /// The tab stop of a kind's row, for the kinds the connection carries.
+    pub(super) fn kind_focus(&self, kind: SecretKind) -> Option<&FocusHandle> {
+        let carried = self
+            .impact
+            .as_ref()
+            .is_some_and(|impact| impact.secrets.iter().any(|slot| slot.kind == kind));
+        self.kind_focus
+            .iter()
+            .find(|(candidate, _)| *candidate == kind)
+            .map(|(_, handle)| handle)
+            .filter(|_| carried)
+    }
+
+    /// Shows the typed value, or hides it again.
+    pub(crate) fn toggle_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revealed = !self.revealed;
+        self.apply_mask(window, cx);
+        cx.notify();
+    }
+
+    fn apply_mask(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let masked = !self.revealed;
+        for input in [&self.line, &self.passphrase] {
+            input.update(cx, |input, cx| input.set_masked(masked, window, cx));
+        }
+    }
+
     fn clear_inputs_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revealed = false;
+        self.apply_mask(window, cx);
         for input in [&self.line, &self.passphrase] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -305,10 +355,13 @@ impl ReplaceRemoteSecretDialog {
                 }
             }
             ReplacementResult::Refused(refusal) => {
-                self.report_refusal(target, kind, &refusal, cx);
+                // A dialog that is open shows the refusal itself. Only one that
+                // arrives after the dialog closed has nowhere else to appear.
                 if current {
                     self.phase = Phase::Refused(refusal);
                     cx.notify();
+                } else {
+                    self.report_refusal(target, kind, &refusal, cx);
                 }
             }
         }

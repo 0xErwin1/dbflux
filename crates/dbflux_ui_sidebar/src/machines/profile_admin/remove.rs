@@ -35,6 +35,17 @@ pub(crate) enum Phase {
     Refused(AdminRefusal),
 }
 
+/// The sentence under a removal's title: what was deleted, how many agents
+/// still bound by policy will be refused (none: nothing is said of agents),
+/// and where it is recorded.
+pub(crate) fn removed_body(agents_bound: u32) -> String {
+    match agents_bound {
+        0 => dbflux_i18n::t!("machines.admin.remove.done_body_none"),
+        1 => dbflux_i18n::t!("machines.admin.remove.done_body_one"),
+        count => dbflux_i18n::t!("machines.admin.remove.done_body", count = count),
+    }
+}
+
 pub struct RemoveRemoteProfileDialog {
     pub(super) panel: Entity<MachinesPanel>,
     pub(super) visible: bool,
@@ -91,8 +102,14 @@ impl RemoveRemoteProfileDialog {
     }
 
     pub fn open(&mut self, target: AdminTarget, window: &mut Window, cx: &mut Context<Self>) {
-        self.typed
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        let placeholder = dbflux_i18n::t!(
+            "machines.admin.remove.type_name_placeholder",
+            name = target.name.clone()
+        );
+        self.typed.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_placeholder(placeholder, window, cx);
+        });
         self.target = Some(target);
         self.impact = None;
         self.challenge = None;
@@ -244,7 +261,7 @@ impl RemoveRemoteProfileDialog {
             }
             RemovalResult::Refused(refusal) => {
                 if current {
-                    self.refused(target, refusal, cx);
+                    self.refused(refusal, cx);
                 } else {
                     self.report_refusal(target, &refusal, cx);
                 }
@@ -271,18 +288,15 @@ impl RemoveRemoteProfileDialog {
                 name = target.name.clone(),
                 machine = target.machine_name.clone()
             ))
-            .body(dbflux_i18n::t!(
-                "machines.admin.remove.done_body",
-                count = agents_bound
-            ))
+            .body(removed_body(agents_bound))
             .push(cx),
         }
     }
 
-    /// Shows a refusal in the dialog. A turned-away name keeps the dialog on
+    /// Shows a refusal in the dialog, which is its only surface. A turned-away name keeps the dialog on
     /// its confirmation, with the machine's fresh challenge, instead of
     /// replacing it with an error.
-    fn refused(&mut self, target: &AdminTarget, refusal: AdminRefusal, cx: &mut Context<Self>) {
+    fn refused(&mut self, refusal: AdminRefusal, cx: &mut Context<Self>) {
         match refusal {
             AdminRefusal::ConfirmationRefused { challenge } => {
                 self.challenge = challenge;
@@ -293,10 +307,7 @@ impl RemoveRemoteProfileDialog {
                 self.challenge = challenge;
                 self.phase = Phase::Confirm;
             }
-            other => {
-                self.report_refusal(target, &other, cx);
-                self.phase = Phase::Refused(other);
-            }
+            other => self.phase = Phase::Refused(other),
         }
         cx.notify();
     }
@@ -340,7 +351,9 @@ impl RemoveRemoteProfileDialog {
         match &self.phase {
             Phase::Refused(AdminRefusal::ApprovalsPending { .. }) => {
                 self.close(cx);
-                cx.emit(RemoteAdminEvent::OpenApprovals);
+                cx.emit(RemoteAdminEvent::OpenApprovals {
+                    machine_id: target.machine_id,
+                });
             }
             Phase::Refused(AdminRefusal::StoreLocked) => {
                 self.close(cx);

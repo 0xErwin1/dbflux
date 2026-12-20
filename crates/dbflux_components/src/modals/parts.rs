@@ -3,13 +3,29 @@
 
 use std::ops::Range;
 
-use gpui::{App, Div, Font, SharedString, StyledText, TextRun, Window};
+use gpui::{App, Div, Font, SharedString, Styled as _, StyledText, TextRun, Window, div};
 use gpui_component::ActiveTheme as _;
+
+use crate::tokens::ModalMetrics;
 
 pub use bolt::modals::parts::{
     inline_code, modal_field, modal_form_row, modal_frame, modal_hint, modal_lead,
     modal_value_field,
 };
+
+/// The 2 px warning edge along the top of a modal card, for a dialog that
+/// says a step is needed first (approvals to decide, a store to unlock) rather
+/// than that something failed. `Modal` draws only the red edge of
+/// `ModalVariant::Danger`; add this with `Modal::child` on a default modal.
+pub fn modal_warning_edge(cx: &App) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(ModalMetrics::DANGER_EDGE)
+        .bg(cx.theme().warning)
+}
 
 /// Words drawn as keywords in a [`modal_code`] statement.
 const SQL_KEYWORDS: &[&str] = &[

@@ -2,13 +2,15 @@
 
 use dbflux_components::controls::{Button, Input};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_hint, modal_lead};
+use dbflux_components::modals::{
+    Modal, ModalVariant, modal_field, modal_hint, modal_lead, modal_warning_edge,
+};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Text};
 use dbflux_components::tokens::{Heights, ModalMetrics, Spacing};
 use dbflux_ipc::daemon_socket::{ProfileImpact, SecretKind};
 use dbflux_machine_link::AdminRefusal;
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, Div, Window, div, px};
+use gpui::{AnyElement, ClickEvent, Context, Div, SharedString, Window, div, px};
 use gpui_component::ActiveTheme;
 
 use super::remove::{Phase, RemoveRemoteProfileDialog};
@@ -277,26 +279,51 @@ impl RemoveRemoteProfileDialog {
             ))
     }
 
-    fn pending_lines(&self, refusal: &AdminRefusal) -> Vec<AnyElement> {
+    /// One row per call parked for a person: a clock, the tool and its
+    /// classification, and who has waited how long.
+    fn pending_lines(&self, refusal: &AdminRefusal, cx: &gpui::App) -> Vec<AnyElement> {
         let AdminRefusal::ApprovalsPending { pending } = refusal else {
             return Vec::new();
         };
+        let (warning, muted) = (cx.theme().warning, cx.theme().muted_foreground);
         let now = now_epoch_ms();
         pending
             .iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(index, item)| {
                 div()
+                    .id(SharedString::from(format!(
+                        "remove-remote-profile-pending-{index}"
+                    )))
                     .flex()
-                    .flex_col()
-                    .child(Text::body(format!(
-                        "{} · {}",
-                        item.tool_id, item.classification
-                    )))
-                    .child(Text::label(dbflux_i18n::t!(
-                        "machines.admin.remove.pending_line",
-                        actor = item.actor_id.clone(),
-                        waiting = waiting_text(item, now)
-                    )))
+                    .items_start()
+                    .gap(Spacing::SM)
+                    .child(
+                        Icon::new(AppIcon::Clock)
+                            .size(Heights::ICON_SM)
+                            .color(warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(Text::body(format!(
+                                "{} · {}",
+                                item.tool_id, item.classification
+                            )))
+                            .child(
+                                div()
+                                    .text_size(ModalMetrics::FIELD_LABEL_FONT)
+                                    .text_color(muted)
+                                    .child(dbflux_i18n::t!(
+                                        "machines.admin.remove.pending_line",
+                                        actor = item.actor_id.clone(),
+                                        waiting = waiting_text(item, now)
+                                    )),
+                            ),
+                    )
                     .into_any_element()
             })
             .collect()
@@ -431,7 +458,7 @@ impl RemoveRemoteProfileDialog {
             .flex_col()
             .gap(ModalMetrics::BODY_GAP)
             .child(modal_lead(lead, cx));
-        for line in self.pending_lines(refusal) {
+        for line in self.pending_lines(refusal, cx) {
             body = body.child(line);
         }
         if let Some(banner) = banner {
@@ -553,6 +580,14 @@ impl Render for RemoveRemoteProfileDialog {
             )
         };
 
+        let needs_a_step = matches!(
+            self.phase,
+            Phase::Refused(
+                AdminRefusal::ApprovalsPending { .. }
+                    | AdminRefusal::StoreLocked
+                    | AdminRefusal::StoreNotInitialized
+            )
+        );
         let title = match &self.phase {
             Phase::Refused(_) => dbflux_i18n::t!(
                 "machines.admin.remove.failed_title",
@@ -578,7 +613,16 @@ impl Render for RemoveRemoteProfileDialog {
             } else {
                 AppIcon::Trash2
             })
-            .variant(ModalVariant::Danger)
+            .when(needs_a_step, |modal| {
+                modal
+                    .icon_color(cx.theme().warning)
+                    .child(modal_warning_edge(cx))
+            })
+            .variant(if needs_a_step {
+                ModalVariant::Default
+            } else {
+                ModalVariant::Danger
+            })
             .width(px(DIALOG_WIDTH))
             .focus_handle(self.focus.handle())
             .on_close({

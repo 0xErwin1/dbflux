@@ -55,6 +55,11 @@ const REPLACE_DIALOG: SurfaceRegistry = SurfaceRegistry {
         ),
         ("replace-remote-secret-follow-up", KeyboardPath::TabStop),
         ("replace-remote-secret-kind-*", KeyboardPath::TabStop),
+        ("replace-remote-secret-reveal", KeyboardPath::TabStop),
+        (
+            "replace-remote-secret-passphrase-reveal",
+            KeyboardPath::TabStop,
+        ),
     ],
 };
 
@@ -512,7 +517,12 @@ fn pending_approvals_refuse_the_removal_and_lead_to_the_approvals(cx: &mut TestA
     window.run_until_parked();
     assert_eq!(
         *opened.events.borrow(),
-        vec![RemoteAdminEvent::Closed, RemoteAdminEvent::OpenApprovals]
+        vec![
+            RemoteAdminEvent::Closed,
+            RemoteAdminEvent::OpenApprovals {
+                machine_id: opened.target.machine_id.clone()
+            }
+        ]
     );
 }
 
@@ -932,4 +942,262 @@ fn every_clickable_element_of_the_replacement_dialog_has_a_keyboard_path(cx: &mu
         matches!(replace_phase(&opened, window), ReplacePhase::Refused(_))
     });
     coverage().assert_covered(&capture.frame(window));
+}
+
+// ---------------------------------------------------------------------------
+// Refusals are shown in the dialog, not as notifications
+// ---------------------------------------------------------------------------
+
+fn toasts_raised(window: &mut VisualTestContext) -> usize {
+    window.update(|_, cx| {
+        cx.global::<dbflux_ui_base::toast::ToastGlobal>()
+            .host
+            .read(cx)
+            .toast_count()
+    })
+}
+
+fn frame_of(window: &mut VisualTestContext) -> gpui::AccessibilityFrame {
+    FrameCapture::observe(window).frame(window)
+}
+
+fn drawn(frame: &gpui::AccessibilityFrame, id: &str) -> bool {
+    frame.nodes().any(|(_, node)| node.id() == id)
+}
+
+fn placeholder_of(frame: &gpui::AccessibilityFrame, id: &str) -> Option<String> {
+    frame
+        .nodes()
+        .find(|(_, node)| node.id() == id)
+        .and_then(|(_, node)| frame.accessibility_node(node))
+        .and_then(|node| node.placeholder().map(str::to_string))
+}
+
+#[gpui::test]
+fn a_removal_refusal_shown_in_the_dialog_raises_no_toast(cx: &mut TestAppContext) {
+    let (opened, window) = open_remove(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![error("audit_unavailable", None)],
+    );
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.confirm(cx));
+    wait_until(window, |window| {
+        matches!(remove_phase(&opened, window), RemovePhase::Refused(_))
+    });
+
+    assert_eq!(toasts_raised(window), 0, "the dialog is the surface");
+}
+
+#[gpui::test]
+fn pending_approvals_shown_in_the_dialog_raise_no_toast(cx: &mut TestAppContext) {
+    let (opened, window) = open_remove(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![OperatorReply::RemovalRefused {
+            code: error_code::APPROVALS_PENDING.to_string(),
+            message: "two calls".to_string(),
+            pending: vec![pending("update_records")],
+        }],
+    );
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.confirm(cx));
+    wait_until(window, |window| {
+        matches!(remove_phase(&opened, window), RemovePhase::Refused(_))
+    });
+
+    assert_eq!(toasts_raised(window), 0);
+}
+
+#[gpui::test]
+fn a_replacement_refusal_shown_in_the_dialog_raises_no_toast(cx: &mut TestAppContext) {
+    let (opened, window) = open_replace(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![error("secrets_locked", None)],
+    );
+    type_into(&opened, window, |dialog| dialog.line.clone(), "value");
+    opened
+        .dialog
+        .update_in(window, |dialog, window, cx| dialog.submit(window, cx));
+    wait_until(window, |window| {
+        matches!(replace_phase(&opened, window), ReplacePhase::Refused(_))
+    });
+
+    assert_eq!(toasts_raised(window), 0, "the dialog is the surface");
+}
+
+#[gpui::test]
+fn a_refusal_that_arrives_after_the_dialog_closed_is_still_reported(cx: &mut TestAppContext) {
+    let (opened, window) = open_remove(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![],
+    );
+    let target = opened.target.clone();
+    opened.dialog.update(window, |dialog, cx| {
+        dialog.finish(
+            &target,
+            0,
+            u64::MAX,
+            dbflux_machine_link::RemovalResult::Refused(AdminRefusal::StoreLocked),
+            cx,
+        )
+    });
+
+    assert_eq!(
+        toasts_raised(window),
+        1,
+        "no dialog shows it, so a toast does"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What the boards draw
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_replacement_dialog_lists_pending_approvals_among_what_it_affects(cx: &mut TestAppContext) {
+    let mut with_pending = impact(false, vec![SecretKind::DatabasePassword]);
+    with_pending.pending_approvals = vec![pending("update_records"), pending("alter_table")];
+    let (_opened, window) = open_replace(cx, with_pending, vec![]);
+    let frame = frame_of(window);
+
+    assert!(drawn(&frame, "replace-remote-secret-pending"));
+    assert!(!drawn(&frame, "replace-remote-secret-no-pending"));
+}
+
+#[gpui::test]
+fn the_replacement_dialog_says_nothing_waits_when_no_approval_is_pending(cx: &mut TestAppContext) {
+    let (_opened, window) = open_replace(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![],
+    );
+    let frame = frame_of(window);
+
+    assert!(drawn(&frame, "replace-remote-secret-no-pending"));
+    assert!(!drawn(&frame, "replace-remote-secret-pending"));
+}
+
+#[gpui::test]
+fn the_new_value_fields_say_what_to_type(cx: &mut TestAppContext) {
+    let (_opened, window) = open_replace(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![],
+    );
+    let frame = frame_of(window);
+
+    assert_eq!(
+        placeholder_of(&frame, "replace-remote-secret-value").as_deref(),
+        Some("Type or paste the new password")
+    );
+}
+
+#[gpui::test]
+fn the_kind_list_marks_each_row_stored_or_not_set(cx: &mut TestAppContext) {
+    let (_opened, window) = open_replace(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![],
+    );
+    let frame = frame_of(window);
+
+    assert!(drawn(
+        &frame,
+        "replace-remote-secret-status-database-password"
+    ));
+    assert!(drawn(&frame, "replace-remote-secret-status-proxy-password"));
+}
+
+#[gpui::test]
+fn the_server_not_changed_note_is_a_callout(cx: &mut TestAppContext) {
+    let (_opened, window) = open_replace(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![],
+    );
+
+    assert!(drawn(
+        &frame_of(window),
+        "replace-remote-secret-not-the-server"
+    ));
+}
+
+#[gpui::test]
+fn the_production_name_field_says_to_type_the_name(cx: &mut TestAppContext) {
+    let (_opened, window) =
+        open_remove(cx, impact(true, vec![SecretKind::DatabasePassword]), vec![]);
+
+    assert_eq!(
+        placeholder_of(&frame_of(window), "remove-remote-profile-name").as_deref(),
+        Some("Type shop-eu")
+    );
+}
+
+#[gpui::test]
+fn each_pending_call_of_the_refusal_is_its_own_row(cx: &mut TestAppContext) {
+    let (opened, window) = open_remove(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![OperatorReply::RemovalRefused {
+            code: error_code::APPROVALS_PENDING.to_string(),
+            message: "two calls".to_string(),
+            pending: vec![pending("update_records"), pending("alter_table")],
+        }],
+    );
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.confirm(cx));
+    wait_until(window, |window| {
+        matches!(remove_phase(&opened, window), RemovePhase::Refused(_))
+    });
+    let frame = frame_of(window);
+
+    assert!(drawn(&frame, "remove-remote-profile-pending-0"));
+    assert!(drawn(&frame, "remove-remote-profile-pending-1"));
+}
+
+#[test]
+fn the_removal_notice_names_the_agents_only_when_some_are_bound() {
+    use super::remove::removed_body;
+
+    assert_eq!(
+        removed_body(0),
+        "The connection and its stored secrets are deleted. The removal is in the machine's audit log."
+    );
+    assert_eq!(
+        removed_body(1),
+        "The connection and its stored secrets are deleted. 1 agent bound to it by policy is refused on its next call. The removal is in the machine's audit log."
+    );
+    assert_eq!(
+        removed_body(2),
+        "The connection and its stored secrets are deleted. 2 agents bound to it by policy are refused on their next call. The removal is in the machine's audit log."
+    );
+}
+
+#[gpui::test]
+fn the_eye_shows_the_typed_value_and_picking_another_kind_hides_it_again(cx: &mut TestAppContext) {
+    let (opened, window) = open_replace(
+        cx,
+        impact(
+            false,
+            vec![SecretKind::DatabasePassword, SecretKind::TunnelPassword],
+        ),
+        vec![],
+    );
+    assert!(drawn(&frame_of(window), "replace-remote-secret-reveal"));
+
+    opened.dialog.update_in(window, |dialog, window, cx| {
+        dialog.toggle_reveal(window, cx)
+    });
+    assert!(opened.dialog.read_with(window, |dialog, _| dialog.revealed));
+
+    opened.dialog.update_in(window, |dialog, window, cx| {
+        dialog.select(SecretKind::TunnelPassword, window, cx)
+    });
+    assert!(!opened.dialog.read_with(window, |dialog, _| dialog.revealed));
 }

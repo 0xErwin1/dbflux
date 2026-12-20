@@ -34,9 +34,15 @@ impl Workspace {
                     .update(cx, |dialog, cx| dialog.open(machine_id, window, cx));
             }
             #[cfg(feature = "mcp")]
-            RemoteAdminEvent::OpenApprovals => self.open_mcp_approvals(window, cx),
+            RemoteAdminEvent::OpenApprovals { machine_id } => {
+                crate::ui::document::McpApprovalsView::request_machine_source(
+                    machine_id.clone(),
+                    cx,
+                );
+                self.open_mcp_approvals(window, cx);
+            }
             #[cfg(not(feature = "mcp"))]
-            RemoteAdminEvent::OpenApprovals => {}
+            RemoteAdminEvent::OpenApprovals { .. } => {}
             RemoteAdminEvent::Closed => {}
         }
     }

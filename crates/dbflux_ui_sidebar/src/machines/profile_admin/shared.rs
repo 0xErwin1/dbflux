@@ -47,8 +47,11 @@ pub enum RemoteAdminEvent {
     OpenUnlock {
         machine_id: String,
     },
-    /// The queue of executions waiting for a person.
-    OpenApprovals,
+    /// The queue of executions waiting for a person, showing the calls of
+    /// this machine.
+    OpenApprovals {
+        machine_id: String,
+    },
     Closed,
 }
 
