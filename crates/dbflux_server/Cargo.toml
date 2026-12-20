@@ -94,6 +94,10 @@ dbflux_driver_s3 = { workspace = true, optional = true }
 dbflux_driver_aws_secrets = { workspace = true, optional = true }
 dbflux_driver_redshift = { workspace = true, optional = true }
 dbflux_driver_mssql = { workspace = true, optional = true }
+dbflux_driver_influxdb = { workspace = true, optional = true }
+dbflux_driver_clickhouse = { workspace = true, optional = true }
+dbflux_driver_trino = { workspace = true, optional = true }
+dbflux_driver_presto = { workspace = true, optional = true }
 # Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
 # refuses to disable the defaults of an inherited workspace dependency, and the
 # defaults would put the embedded SQLite engine in the server's tree (S7).
@@ -166,12 +170,12 @@ mongodb = ["dbflux_app/mongodb"]
 redis = ["dbflux_app/redis"]
 dynamodb = ["dbflux_app/dynamodb", "dep:dbflux_driver_dynamodb", "dep:dbflux_aws"]
 cloudwatch = ["dbflux_app/cloudwatch", "dep:dbflux_driver_cloudwatch", "dep:dbflux_aws"]
-influxdb = ["dbflux_app/influxdb"]
+influxdb = ["dbflux_app/influxdb", "dep:dbflux_driver_influxdb"]
 mssql = ["dbflux_app/mssql", "dep:dbflux_driver_mssql"]
 redshift = ["dbflux_app/redshift", "dep:dbflux_driver_redshift"]
-clickhouse = ["dbflux_app/clickhouse"]
-trino = ["dbflux_app/trino"]
-presto = ["dbflux_app/presto"]
+clickhouse = ["dbflux_app/clickhouse", "dep:dbflux_driver_clickhouse"]
+trino = ["dbflux_app/trino", "dep:dbflux_driver_trino"]
+presto = ["dbflux_app/presto", "dep:dbflux_driver_presto"]
 turso = ["dbflux_app/turso"]
 s3 = ["dbflux_app/s3", "dep:dbflux_driver_s3", "dep:dbflux_aws"]
 aws_secrets = ["dbflux_app/aws_secrets", "dep:dbflux_driver_aws_secrets", "dep:dbflux_aws"]

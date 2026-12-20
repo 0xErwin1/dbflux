@@ -115,7 +115,7 @@ flowchart TB
 
 - Language: Rust 2024 edition (crates/dbflux/Cargo.toml).
 - UI: `gpui`, `gpui-component` (Cargo.toml).
-- Databases: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql` (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb` (DynamoDB), and HTTP via `reqwest` (ClickHouse) (Cargo.toml).
+- Databases: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql` (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb` (DynamoDB), and HTTP via the shared `dbflux_egress_http` client (ClickHouse, Trino, Presto, InfluxDB) (Cargo.toml).
 - AWS auth/integration: `aws-config`, `aws-sdk-sso`, `aws-sdk-ssooidc`, `aws-sdk-sts`, `aws-sdk-secretsmanager`, `aws-sdk-ssm` (`dbflux_aws`).
 - IPC/RPC: `interprocess` local sockets + `postcard` message framing (`dbflux_ipc`, `dbflux_driver_ipc`, `dbflux_driver_host`).
 - SSH: `ssh2` via `dbflux_ssh` (crates/dbflux_ssh/src/lib.rs).
@@ -523,7 +523,7 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT proxy tunnel
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP handshake, tunnel loop
-  dbflux_egress_http/       # Verified-TLS hyper connector over provided streams (no GPUI)
+  dbflux_egress_http/       # Verified-TLS hyper connector over provided streams, plus the blocking HTTP client the HTTP drivers share (no GPUI)
     src/connector.rs        # ProvidedStreamConnector: dial through a StreamDialer, rustls with the real host as SNI
     src/tls.rs              # TlsSettings (web PKI roots + optional authorities), install_process_authorities
   dbflux_ssh/               # SSH tunnel support
@@ -786,7 +786,7 @@ See `docs/DASHBOARDS.md` for the full reference (including instance metrics and 
 - `adaptive_sleep()`: 50ms when idle, 1ms when connections exist, skip when data was transferred.
 - `crates/dbflux_proxy/`: SOCKS5 and HTTP CONNECT proxy tunnel via `TunnelConnector` impl.
 - `crates/dbflux_ssh/`: SSH tunnel via `TunnelConnector` impl. All SSH operations serialized to a single thread for libssh2 safety.
-- `crates/dbflux_egress_http/`: the daemon's HTTP egress. `ProvidedStreamConnector` is a hyper `Service<Uri>` that asks a `StreamDialer` (a proxy or SSH hop, never a local listener) for a stream to the real `host:port` and runs rustls over it with that host as the server name, against the bundled web PKI roots plus the daemon's `egress_ca_file`; there is no way to skip verification. `dbflux_aws::egress` builds the AWS SDK's HTTP client on it (`AwsEgress`), and the DynamoDB, CloudWatch Logs, S3 and AWS Secrets drivers use it in daemon mode. See `docs/HEADLESS_SERVER.md` § AWS drivers.
+- `crates/dbflux_egress_http/`: the daemon's HTTP egress. `ProvidedStreamConnector` is a hyper `Service<Uri>` that asks a `StreamDialer` (a proxy or SSH hop, never a local listener) for a stream to the real `host:port` and runs rustls over it with that host as the server name, against the bundled web PKI roots plus the daemon's `egress_ca_file`; there is no way to skip verification. `dbflux_aws::egress` builds the AWS SDK's HTTP client on it (`AwsEgress`), and the DynamoDB, CloudWatch Logs, S3 and AWS Secrets drivers use it in daemon mode. See `docs/HEADLESS_SERVER.md` § AWS drivers. `client` is the small blocking HTTP client (hyper-util's legacy client over that connector: query pairs, headers, basic and bearer auth, bytes and JSON bodies, timeouts, gzip, keep-alive, streamed response bodies, no redirects) that Trino, Presto, InfluxDB and ClickHouse use on every path: strict in the daemon (`https://` only, through the profile's hop, no environment proxy), and on the desktop with `http://` allowed and the proxy environment variables honoured. See `docs/HEADLESS_SERVER.md` § HTTP drivers.
 - Proxy+SSH are mutually exclusive per connection (enforced in `ConnectProfileParams::execute()`).
 - `CreateTunnelFn` callback in `dbflux_core` avoids circular dependency: the app crate supplies the real proxy implementation.
 
@@ -945,7 +945,7 @@ The channel/branding model is a runtime seam: UI and app code read `ReleaseChann
   - Discovers databases, tables, views, columns, and engine metadata without representing databases as schemas
   - Supports read-oriented SQL and visual SELECT generation; structured mutations, DDL, transactions, SSH tunneling, and generic query parameters are not exposed
 - **Trino**: `crates/dbflux_driver_trino/` — `DatabaseCategory::Relational` and `QueryLanguage::Sql` driver for a Trino coordinator:
-  - Speaks the REST client protocol with `reqwest`: posts the statement, follows `nextUri` until the result completes, retries 429/502/503/504 a bounded number of times, and cancels with `DELETE` on the latest `nextUri`
+  - Speaks the REST client protocol with the shared HTTP client (`dbflux_egress_http::client`): posts the statement, follows `nextUri` until the result completes, retries 429/502/503/504 a bounded number of times, and cancels with `DELETE` on the latest `nextUri`
   - Catalogs are databases and schemas group tables and views under `SchemaLoadingStrategy::LazyPerDatabase`, discovered from each catalog's `information_schema`; `USE` and `SET SESSION` change the session for the following requests
   - Declares no mutation, DDL, or transaction contract, because writes depend on the connector behind each catalog; a request that requires read-only execution only sends statements classified as reads
 - **Presto**: `crates/dbflux_driver_presto/` — `DatabaseCategory::Relational` and `QueryLanguage::Sql` driver for a Presto coordinator, built on the protocol client, connection, introspection, type mapping, and dialect of `dbflux_driver_trino` through its `Product` descriptor:
@@ -1081,8 +1081,8 @@ DBFlux supports the Model Context Protocol (MCP) for AI client integration with 
 - MongoDB: `mongodb` async driver with BSON handling, query parser for `db.collection.method()` syntax, collection/index discovery, document CRUD, shell query generation, and collection description support for MCP/UI metadata workflows (crates/dbflux_driver_mongodb/src/driver.rs).
 - Redis: `redis` driver with key-value API for all Redis types, variadic commands, keyspace support, key scanning, and command generation (crates/dbflux_driver_redis/src/driver.rs).
 - DynamoDB: `aws-sdk-dynamodb` driver with AWS profile/region support for remote DynamoDB, plus optional endpoint override for local emulators and tests (crates/dbflux_driver_dynamodb/src/driver.rs).
-- ClickHouse: HTTP(S) driver using `reqwest` with dynamic JSON decoding, database/table discovery, and read-oriented SQL support for self-hosted ClickHouse and ClickHouse Cloud (crates/dbflux_driver_clickhouse/src/driver.rs).
-- Trino: REST client protocol driver using `reqwest` with `nextUri` polling, cancellation, catalog/schema discovery from `information_schema`, and read-oriented SQL support for a Trino coordinator (crates/dbflux_driver_trino/src/driver.rs).
+- ClickHouse: HTTP(S) driver using the shared HTTP client (`dbflux_egress_http::client`) with dynamic JSON decoding, database/table discovery, and read-oriented SQL support for self-hosted ClickHouse and ClickHouse Cloud (crates/dbflux_driver_clickhouse/src/driver.rs).
+- Trino: REST client protocol driver using the shared HTTP client (`dbflux_egress_http::client`) with `nextUri` polling, cancellation, catalog/schema discovery from `information_schema`, and read-oriented SQL support for a Trino coordinator (crates/dbflux_driver_trino/src/driver.rs).
 - Presto: REST client protocol driver that reuses the Trino driver's client with Presto's headers, `OFFSET` handling, and error classification, for a Presto coordinator (crates/dbflux_driver_presto/src/driver/mod.rs).
 - TursoDB: `turso_serverless` driver over Hrana HTTP with per-profile Tokio bridging, PRAGMA-based schema discovery, typed CRUD, and per-stream execution sessions for interactive transactions (crates/dbflux_driver_turso/src/connection.rs).
 - DuckDB: bundled `duckdb` driver for files, in-memory databases, and DuckLake catalogs, with one shared instance per file, catalog-per-database discovery, query cancellation, and read-only transactions (crates/dbflux_driver_duckdb/src/connection.rs).

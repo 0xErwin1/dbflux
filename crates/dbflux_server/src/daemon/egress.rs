@@ -5,9 +5,10 @@
 //! its database at startup, or received through an operator copy:
 //!
 //! - A profile whose driver has a strict gate (PostgreSQL, MySQL and MariaDB,
-//!   Redshift, SQL Server and the AWS SDK drivers: DynamoDB, CloudWatch Logs,
-//!   S3 and AWS Secrets Manager) gets the gate's connection setting turned on, so the driver
-//!   refuses every mode that does not verify the server, naming the mode.
+//!   Redshift, SQL Server, the AWS SDK drivers: DynamoDB, CloudWatch Logs, S3
+//!   and the AWS secret stores, and the HTTP drivers: Trino, Presto, InfluxDB
+//!   and ClickHouse) gets the gate's connection setting turned on, so the
+//!   driver refuses every mode that does not verify the server, naming the mode.
 //!   The setting's key is the driver's own constant, re-exported for this
 //!   purpose; the daemon never repeats the string.
 //! - A profile whose driver has no strict gate is unavailable: a session on
@@ -47,6 +48,14 @@ const GATED_DRIVERS: &[&str] = &[
     "redshift",
     #[cfg(feature = "mssql")]
     "mssql",
+    #[cfg(feature = "trino")]
+    "trino",
+    #[cfg(feature = "presto")]
+    "presto",
+    #[cfg(feature = "influxdb")]
+    "influxdb",
+    #[cfg(feature = "clickhouse")]
+    "clickhouse",
 ];
 
 /// The connection setting that turns on a driver's strict egress gate, or
@@ -69,6 +78,14 @@ fn strict_setting_of(driver_id: &str) -> Option<&'static str> {
         "redshift" => Some(dbflux_driver_redshift::driver::STRICT_EGRESS_TLS_SETTING),
         #[cfg(feature = "mssql")]
         "mssql" => Some(dbflux_driver_mssql::driver::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "trino")]
+        "trino" => Some(dbflux_driver_trino::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "presto")]
+        "presto" => Some(dbflux_driver_presto::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "influxdb")]
+        "influxdb" => Some(dbflux_driver_influxdb::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "clickhouse")]
+        "clickhouse" => Some(dbflux_driver_clickhouse::STRICT_EGRESS_TLS_SETTING),
         _ => None,
     }
 }

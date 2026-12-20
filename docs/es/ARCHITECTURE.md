@@ -139,7 +139,7 @@ flowchart TB
 - UI: `gpui`, `gpui-component` (Cargo.toml).
 - Bases de datos: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql`
   (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb`
-  (DynamoDB), y HTTP vía `reqwest` (ClickHouse) (Cargo.toml).
+  (DynamoDB), y HTTP vía el cliente compartido `dbflux_egress_http` (ClickHouse, Trino, Presto, InfluxDB) (Cargo.toml).
 - Auth/integración AWS: `aws-config`, `aws-sdk-sso`, `aws-sdk-ssooidc`,
   `aws-sdk-sts`, `aws-sdk-secretsmanager`, `aws-sdk-ssm` (`dbflux_aws`).
 - IPC/RPC: sockets locales `interprocess` + framing de mensajes `postcard`
@@ -550,7 +550,7 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT proxy tunnel
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP handshake, tunnel loop
-  dbflux_egress_http/       # Conector hyper con TLS verificado sobre streams provistos (sin GPUI)
+  dbflux_egress_http/       # Conector hyper con TLS verificado sobre streams provistos, más el cliente HTTP bloqueante que comparten los drivers HTTP (sin GPUI)
     src/connector.rs        # ProvidedStreamConnector: marca a través de un StreamDialer, rustls con el host real como SNI
     src/tls.rs              # TlsSettings (raíces web PKI + autoridades opcionales), install_process_authorities
   dbflux_ssh/               # SSH tunnel support
@@ -1317,7 +1317,7 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
 - `crates/dbflux_ssh/`: tunnel SSH vía implementación de `TunnelConnector`.
   Todas las operaciones SSH se serializan a un único thread por seguridad de
   libssh2.
-- `crates/dbflux_egress_http/`: el egress HTTP del daemon. `ProvidedStreamConnector` es un `Service<Uri>` de hyper que pide a un `StreamDialer` (un salto de proxy o SSH, nunca un listener local) un stream hacia el `host:port` real y ejecuta rustls sobre él con ese host como nombre de servidor, contra las raíces web PKI incluidas más el `egress_ca_file` del daemon; no hay forma de omitir la verificación. `dbflux_aws::egress` construye sobre él el cliente HTTP del SDK de AWS (`AwsEgress`), y los drivers de DynamoDB, CloudWatch Logs, S3 y AWS Secrets lo usan en modo daemon. Ver `docs/HEADLESS_SERVER.md` § AWS drivers.
+- `crates/dbflux_egress_http/`: el egress HTTP del daemon. `ProvidedStreamConnector` es un `Service<Uri>` de hyper que pide a un `StreamDialer` (un salto de proxy o SSH, nunca un listener local) un stream hacia el `host:port` real y ejecuta rustls sobre él con ese host como nombre de servidor, contra las raíces web PKI incluidas más el `egress_ca_file` del daemon; no hay forma de omitir la verificación. `dbflux_aws::egress` construye sobre él el cliente HTTP del SDK de AWS (`AwsEgress`), y los drivers de DynamoDB, CloudWatch Logs, S3 y AWS Secrets lo usan en modo daemon. Ver `docs/HEADLESS_SERVER.md` § AWS drivers. `client` es el pequeño cliente HTTP bloqueante (el cliente legacy de hyper-util sobre ese conector: pares de consulta, cabeceras, autenticación basic y bearer, cuerpos en bytes y JSON, timeouts, gzip, keep-alive, cuerpos de respuesta en streaming, sin redirecciones) que Trino, Presto, InfluxDB y ClickHouse usan en todas las rutas: estricto en el daemon (solo `https://`, a través del salto del perfil, sin proxy de entorno) y, en el escritorio, con `http://` permitido y las variables de entorno de proxy respetadas. Ver `docs/HEADLESS_SERVER.md` § HTTP drivers.
 - Proxy+SSH son mutuamente excluyentes por conexión (impuesto en
   `ConnectProfileParams::execute()`).
 - El callback `CreateTunnelFn` en `dbflux_core` evita una dependencia circular:
@@ -1630,7 +1630,7 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
 - **Trino**: `crates/dbflux_driver_trino/` — driver
   `DatabaseCategory::Relational` y `QueryLanguage::Sql` para un coordinator
   Trino:
-  - Habla el protocolo REST de cliente con `reqwest`: envía la sentencia,
+  - Habla el protocolo REST de cliente con el cliente HTTP compartido (`dbflux_egress_http::client`): envía la sentencia,
     sigue `nextUri` hasta completar el resultado, reintenta 429/502/503/504 un
     número acotado de veces y cancela con `DELETE` sobre el último `nextUri`
   - Los catalogs son databases y los schemas agrupan tables y views bajo
@@ -2017,11 +2017,11 @@ IA con una capa completa de gobernanza:
 - DynamoDB: driver `aws-sdk-dynamodb` con soporte de AWS profile/region para
   DynamoDB remoto, más override de endpoint opcional para emuladores locales y
   tests (crates/dbflux_driver_dynamodb/src/driver.rs).
-- ClickHouse: driver HTTP(S) usando `reqwest` con decodificación dinámica de
+- ClickHouse: driver HTTP(S) usando el cliente HTTP compartido (`dbflux_egress_http::client`) con decodificación dinámica de
   JSON, descubrimiento de database/table, y soporte de SQL orientado a lectura
   para ClickHouse self-hosted y ClickHouse Cloud
   (crates/dbflux_driver_clickhouse/src/driver.rs).
-- Trino: driver del protocolo REST de cliente usando `reqwest` con sondeo de
+- Trino: driver del protocolo REST de cliente usando el cliente HTTP compartido (`dbflux_egress_http::client`) con sondeo de
   `nextUri`, cancelación, descubrimiento de catalog/schema desde
   `information_schema`, y soporte de SQL orientado a lectura para un
   coordinator Trino (crates/dbflux_driver_trino/src/driver.rs).

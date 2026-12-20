@@ -115,7 +115,7 @@ flowchart TB
 
 - 语言：Rust 2024 edition（crates/dbflux/Cargo.toml）。
 - 界面：`gpui`、`gpui-component`（Cargo.toml）。
-- 数据库：`tokio-postgres`（PostgreSQL）、`rusqlite`（SQLite）、`mysql`（MySQL/MariaDB）、`mongodb`（MongoDB）、`redis`（Redis）、`aws-sdk-dynamodb`（DynamoDB），以及基于 `reqwest` 的 HTTP（ClickHouse）（Cargo.toml）。
+- 数据库：`tokio-postgres`（PostgreSQL）、`rusqlite`（SQLite）、`mysql`（MySQL/MariaDB）、`mongodb`（MongoDB）、`redis`（Redis）、`aws-sdk-dynamodb`（DynamoDB），以及基于共享 `dbflux_egress_http` 客户端的 HTTP（ClickHouse、Trino、Presto、InfluxDB）（Cargo.toml）。
 - AWS 认证/集成：`aws-config`、`aws-sdk-sso`、`aws-sdk-ssooidc`、`aws-sdk-sts`、`aws-sdk-secretsmanager`、`aws-sdk-ssm`（`dbflux_aws`）。
 - IPC/RPC：`interprocess` 本地 Socket + `postcard` 消息分帧（`dbflux_ipc`、`dbflux_driver_ipc`、`dbflux_driver_host`）。
 - SSH：经由 `dbflux_ssh` 使用 `ssh2`（crates/dbflux_ssh/src/lib.rs）。
@@ -523,7 +523,7 @@ crates/
     src/lib.rs              # Tunnel、TunnelConnector、ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT 代理隧道
     src/lib.rs              # ProxyTunnelConfig、SOCKS5/HTTP 握手、隧道循环
-  dbflux_egress_http/       # 基于所提供流的已验证 TLS hyper 连接器（无 GPUI）
+  dbflux_egress_http/       # 基于所提供流的已验证 TLS hyper 连接器，以及 HTTP 驱动共享的阻塞式 HTTP 客户端（无 GPUI）
     src/connector.rs        # ProvidedStreamConnector：经 StreamDialer 拨号，以真实主机作为 SNI 运行 rustls
     src/tls.rs              # TlsSettings（Web PKI 根 + 可选证书颁发机构）、install_process_authorities
   dbflux_ssh/               # SSH 隧道支持
@@ -777,7 +777,7 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - `adaptive_sleep()`：空闲时 50ms，存在连接时 1ms，已传输数据时跳过。
 - `crates/dbflux_proxy/`：经由 `TunnelConnector` 实现 SOCKS5 与 HTTP CONNECT 代理隧道。
 - `crates/dbflux_ssh/`：经由 `TunnelConnector` 实现 SSH 隧道。为保障 libssh2 的安全，所有 SSH 操作都串行到单个线程上。
-- `crates/dbflux_egress_http/`：守护进程的 HTTP 出口。`ProvidedStreamConnector` 是一个 hyper `Service<Uri>`，向 `StreamDialer`（代理或 SSH 跳转，绝不是本地监听端口）索取通往真实 `host:port` 的流，并在其上以该主机作为服务器名运行 rustls，按内置的 Web PKI 根加上守护进程的 `egress_ca_file` 校验；无法跳过校验。`dbflux_aws::egress` 在其上构建 AWS SDK 的 HTTP 客户端（`AwsEgress`），DynamoDB、CloudWatch Logs、S3 与 AWS Secrets 驱动在守护进程模式下使用它。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
+- `crates/dbflux_egress_http/`：守护进程的 HTTP 出口。`ProvidedStreamConnector` 是一个 hyper `Service<Uri>`，向 `StreamDialer`（代理或 SSH 跳转，绝不是本地监听端口）索取通往真实 `host:port` 的流，并在其上以该主机作为服务器名运行 rustls，按内置的 Web PKI 根加上守护进程的 `egress_ca_file` 校验；无法跳过校验。`dbflux_aws::egress` 在其上构建 AWS SDK 的 HTTP 客户端（`AwsEgress`），DynamoDB、CloudWatch Logs、S3 与 AWS Secrets 驱动在守护进程模式下使用它。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。 `client` 是 Trino、Presto、InfluxDB 和 ClickHouse 在所有路径上使用的小型阻塞式 HTTP 客户端（该连接器之上的 hyper-util legacy 客户端：查询参数、请求头、basic 与 bearer 认证、字节与 JSON 请求体、超时、gzip、keep-alive、流式响应体、不跟随重定向）：在守护进程中是严格模式（仅 `https://`，经由配置的跳转，不使用环境代理），在桌面端则允许 `http://` 并遵循代理环境变量。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
 - 每个连接的代理与 SSH 互斥（在 `ConnectProfileParams::execute()` 中强制）。
 - `dbflux_core` 中的 `CreateTunnelFn` 回调避免了循环依赖：由 app crate 提供真实的代理实现。
 
@@ -936,7 +936,7 @@ stateDiagram-v2
   - 发现数据库、表、视图、列与引擎元数据，但不把数据库表示成 schema
   - 支持以读取为主的 SQL 与可视化 SELECT 生成；不暴露结构化变更、DDL、事务、SSH 隧道与通用查询参数
 - **Trino**：`crates/dbflux_driver_trino/` —— 面向 Trino 协调器的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序：
-  - 使用 `reqwest` 走 REST 客户端协议：提交语句，跟随 `nextUri` 直到结果完成，对 429/502/503/504 做有限次重试，并通过对最新 `nextUri` 发送 `DELETE` 来取消
+  - 使用共享 HTTP 客户端（`dbflux_egress_http::client`）走 REST 客户端协议：提交语句，跟随 `nextUri` 直到结果完成，对 429/502/503/504 做有限次重试，并通过对最新 `nextUri` 发送 `DELETE` 来取消
   - 目录即数据库，Schema 在 `SchemaLoadingStrategy::LazyPerDatabase` 下对表和视图分组，从每个目录的 `information_schema` 发现；`USE` 与 `SET SESSION` 会改变后续请求的会话
   - 不声明变更、DDL 或事务契约，因为写入取决于各目录背后的连接器；要求只读执行的请求只会发送被归类为读取的语句
 - **Presto**：`crates/dbflux_driver_presto/` —— 面向 Presto 协调器的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序，通过 `Product` 描述符复用 `dbflux_driver_trino` 的协议客户端、连接、元数据发现、类型映射与方言：
@@ -1072,8 +1072,8 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 - MongoDB：`mongodb` 异步驱动程序，带 BSON 处理、针对 `db.collection.method()` 语法的查询解析器、集合/索引发现、文档 CRUD、shell 查询生成，以及面向 MCP/界面元数据工作流的集合描述支持（crates/dbflux_driver_mongodb/src/driver.rs）。
 - Redis：`redis` 驱动程序，带面向所有 Redis 类型的键值 API、变参命令、键空间支持、键扫描与命令生成（crates/dbflux_driver_redis/src/driver.rs）。
 - DynamoDB：`aws-sdk-dynamodb` 驱动程序，支持 AWS 配置/区域以连接远端 DynamoDB，并可为本地模拟器与测试覆盖端点（crates/dbflux_driver_dynamodb/src/driver.rs）。
-- ClickHouse：使用 `reqwest` 的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
-- Trino：使用 `reqwest` 的 REST 客户端协议驱动程序，带 `nextUri` 轮询、取消、基于 `information_schema` 的目录/Schema 发现，以及面向 Trino 协调器的以读取为主的 SQL 支持（crates/dbflux_driver_trino/src/driver.rs）。
+- ClickHouse：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
+- Trino：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 REST 客户端协议驱动程序，带 `nextUri` 轮询、取消、基于 `information_schema` 的目录/Schema 发现，以及面向 Trino 协调器的以读取为主的 SQL 支持（crates/dbflux_driver_trino/src/driver.rs）。
 - Presto：复用 Trino 驱动程序客户端的 REST 客户端协议驱动程序，带 Presto 的请求头、`OFFSET` 处理与错误分类，面向 Presto 协调器（crates/dbflux_driver_presto/src/driver/mod.rs）。
 - TursoDB：基于 Hrana HTTP 的 `turso_serverless` 驱动程序，带按配置的 Tokio 桥接、基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
 - DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection.rs）。

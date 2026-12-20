@@ -486,6 +486,22 @@ jobs:
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_presto --locked --test live_integration -- --ignored --test-threads=1
 
+      - name: Run InfluxDB provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_influxdb --locked --test provided_stream_live -- --ignored --test-threads=1
+
+      - name: Run ClickHouse provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_clickhouse --locked --test provided_stream_live -- --ignored --test-threads=1
+
+      - name: Run Trino provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_trino --locked --test provided_stream_live -- --ignored --test-threads=1
+
+      - name: Run Presto provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_presto --locked --test provided_stream_live -- --ignored --test-threads=1
+
       - name: Run TursoDB live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_turso --locked --test live_integration -- --ignored --test-threads=1
