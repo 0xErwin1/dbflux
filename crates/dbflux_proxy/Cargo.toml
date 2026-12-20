@@ -19,12 +19,19 @@ log = "0.4"
 socks = "0.3"
 native-tls = "0.2"
 zeroize = "1.8"
+# TLS to an HTTPS proxy. The provider is named explicitly: the workspace links
+# both `ring` and `aws-lc-rs`, so rustls cannot pick one by itself.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+webpki-roots = "1"
+# `poll(2)` for the bridge between the proxy's TLS session and a socket pair.
+rustix = { version = "1", features = ["event", "std"] }
 
 [dev-dependencies]
 testcontainers = { version = "0.27", features = ["blocking"] }
 postgres = "0.19"
 uuid.workspace = true
 env_logger.workspace = true
+rcgen = "0.14"
 
 [lints]
 workspace = true

@@ -14,46 +14,114 @@ use serde_json::json;
 use super::harness::{FakeDatabase, Harness, ProfileSetup, ProxyRow};
 
 /// A proxy that records the head of each request it receives and answers it
-/// with `answer`.
+/// with `answer`. The TLS flavour is an HTTPS proxy with a certificate for
+/// `127.0.0.1` from a CA of its own, which the daemon is configured to trust.
 struct FakeProxy {
     port: u16,
     requests: Receiver<String>,
+    ca_pem: Option<String>,
+}
+
+/// One connection of the fake: reads the request head, reports it, answers.
+fn serve_connection<S: Read + Write>(
+    mut stream: S,
+    sender: &mpsc::Sender<String>,
+    answer: &'static str,
+) {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).is_err() {
+            return;
+        }
+        head.push(byte[0]);
+    }
+    sender
+        .send(String::from_utf8_lossy(&head).into_owned())
+        .ok();
+    stream.write_all(answer.as_bytes()).ok();
+    stream.flush().ok();
+    // Holds the stream the way a relay would, until the daemon's driver lets
+    // go of it.
+    let mut sink = [0_u8; 64];
+    while stream.read(&mut sink).is_ok_and(|count| count > 0) {}
+}
+
+fn tls_server_config() -> (std::sync::Arc<rustls::ServerConfig>, String) {
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("CA params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let ca_key = rcgen::KeyPair::generate().expect("CA key");
+    let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let key = rcgen::KeyPair::generate().expect("proxy key");
+    let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .expect("proxy params")
+        .signed_by(&key, &issuer)
+        .expect("proxy certificate");
+    let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.der().clone()],
+        rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).expect("key"),
+    )
+    .expect("server config");
+    (std::sync::Arc::new(config), ca.pem())
 }
 
 impl FakeProxy {
-    fn answering(answer: &'static str) -> Self {
+    fn answering_tls(answer: &'static str) -> Self {
+        let (config, ca_pem) = tls_server_config();
+        Self::start(answer, Some((config, ca_pem)))
+    }
+
+    fn start(
+        answer: &'static str,
+        tls: Option<(std::sync::Arc<rustls::ServerConfig>, String)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fake proxy");
         let port = listener.local_addr().expect("address").port();
         let (sender, requests) = mpsc::channel();
+        let (config, ca_pem) = match tls {
+            Some((config, ca_pem)) => (Some(config), Some(ca_pem)),
+            None => (None, None),
+        };
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
+                let Ok(stream) = stream else { return };
                 let sender = sender.clone();
-                std::thread::spawn(move || {
-                    let mut head = Vec::new();
-                    let mut byte = [0_u8; 1];
-                    while !head.ends_with(b"\r\n\r\n") {
-                        if stream.read_exact(&mut byte).is_err() {
+                let config = config.clone();
+                std::thread::spawn(move || match config {
+                    Some(config) => {
+                        let Ok(connection) = rustls::ServerConnection::new(config) else {
                             return;
-                        }
-                        head.push(byte[0]);
+                        };
+                        serve_connection(
+                            rustls::StreamOwned::new(connection, stream),
+                            &sender,
+                            answer,
+                        );
                     }
-                    sender
-                        .send(String::from_utf8_lossy(&head).into_owned())
-                        .ok();
-                    stream.write_all(answer.as_bytes()).ok();
-                    // Holds the stream the way a relay would, until the
-                    // daemon's driver lets go of it.
-                    let mut sink = [0_u8; 64];
-                    while stream.read(&mut sink).is_ok_and(|count| count > 0) {}
+                    None => serve_connection(stream, &sender, answer),
                 });
             }
         });
-        Self { port, requests }
+        Self {
+            port,
+            requests,
+            ca_pem,
+        }
     }
 
     fn established() -> Self {
-        Self::answering("HTTP/1.1 200 Connection established\r\n\r\n")
+        Self::answering_tls("HTTP/1.1 200 Connection established\r\n\r\n")
     }
 
     fn request(&self) -> String {
@@ -82,6 +150,8 @@ async fn through(row: ProxyRow, setup: ProfileSetup) -> Harness {
 
 fn basic_row(proxy: &FakeProxy) -> ProxyRow {
     ProxyRow {
+        kind: ProxyKind::Https,
+        ca_pem: proxy.ca_pem.clone(),
         port: proxy.port,
         username: Some("alice"),
         password: Some("s3cret-proxy-password"),
@@ -127,7 +197,7 @@ async fn a_proxied_profile_connects_through_the_proxy_with_its_stored_password()
     assert!(
         transported[0]
             .route
-            .starts_with("HTTP CONNECT proxy 127.0.0.1:")
+            .starts_with("HTTPS CONNECT proxy 127.0.0.1:")
     );
     assert_eq!(
         harness
@@ -162,7 +232,7 @@ async fn the_hop_is_audited_without_its_credentials() {
     assert!(summary.contains("operator-uid-4242"), "{summary}");
     assert!(summary.contains("localhost"), "{summary}");
     assert!(
-        summary.contains(&format!("HTTP CONNECT proxy 127.0.0.1:{}", proxy.port)),
+        summary.contains(&format!("HTTPS CONNECT proxy 127.0.0.1:{}", proxy.port)),
         "{summary}"
     );
     let everything = format!("{hop:?}");
@@ -176,7 +246,7 @@ async fn the_hop_is_audited_without_its_credentials() {
 
 #[tokio::test]
 async fn bad_proxy_credentials_are_refused_and_the_password_is_never_echoed() {
-    let proxy = FakeProxy::answering(
+    let proxy = FakeProxy::answering_tls(
         "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\n\r\n",
     );
     let harness = through(basic_row(&proxy), ProfileSetup::default()).await;
@@ -280,11 +350,12 @@ async fn a_disabled_proxy_is_refused_instead_of_connecting_directly() {
 }
 
 #[tokio::test]
-async fn an_https_proxy_is_refused_with_its_reason() {
+async fn a_login_over_plain_http_is_refused_with_its_reason_before_the_proxy_is_dialled() {
     let proxy = FakeProxy::established();
     let harness = through(
         ProxyRow {
-            kind: ProxyKind::Https,
+            kind: ProxyKind::Http,
+            ca_pem: None,
             ..basic_row(&proxy)
         },
         ProfileSetup::default(),
@@ -296,13 +367,62 @@ async fn an_https_proxy_is_refused_with_its_reason() {
     let answer = peer.execute(&session, "SELECT 1").await;
 
     assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
+    let message = answer["message"].as_str().expect("a message");
     assert!(
-        answer["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("HTTPS proxy")),
-        "{answer}"
+        message.contains("clear") && message.contains("HTTPS"),
+        "{message}"
+    );
+    assert!(!message.contains("s3cret-proxy-password"), "{message}");
+    assert!(proxy.saw_nothing());
+}
+
+#[tokio::test]
+async fn a_login_over_socks5_is_refused_with_its_reason_before_the_proxy_is_dialled() {
+    let proxy = FakeProxy::established();
+    let harness = through(
+        ProxyRow {
+            kind: ProxyKind::Socks5,
+            ca_pem: None,
+            ..basic_row(&proxy)
+        },
+        ProfileSetup::default(),
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "egress_unverifiable", "{answer}");
+    let message = answer["message"].as_str().expect("a message");
+    assert!(
+        message.contains("SOCKS5") && message.contains("clear"),
+        "{message}"
     );
     assert!(proxy.saw_nothing());
+}
+
+#[tokio::test]
+async fn an_https_proxy_the_daemon_does_not_trust_is_refused_before_any_login_is_sent() {
+    let proxy = FakeProxy::established();
+    let harness = through(
+        ProxyRow {
+            ca_pem: None,
+            ..basic_row(&proxy)
+        },
+        ProfileSetup::default(),
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert_eq!(answer["code"], "connect_failed", "{answer}");
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("certificate"), "{message}");
+    assert!(!message.contains("s3cret-proxy-password"), "{message}");
+    assert!(proxy.saw_nothing(), "no CONNECT reached the proxy");
 }
 
 #[tokio::test]

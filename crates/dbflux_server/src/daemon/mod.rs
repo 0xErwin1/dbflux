@@ -243,7 +243,10 @@ async fn start_serving(
     // C6: a proxy or an SSH tunnel is never a listener on this host. Every
     // connect path, the agents' and the operator's, asks this transport how a
     // profile reaches its database and hands the driver a stream.
-    let transports = std::sync::Arc::new(transport::DaemonTransports::new(&state, store.clone()));
+    let proxy_ca = read_proxy_ca(settings)?;
+    let transports = std::sync::Arc::new(
+        transport::DaemonTransports::new(&state, store.clone()).with_proxy_ca_pem(proxy_ca),
+    );
     state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
 
     let agent_policy = PeerPolicy::from_identity_map(settings.identities());
@@ -399,6 +402,24 @@ async fn bind_operator_listener(
             .await?)
         }
     }
+}
+
+/// The CA bundle the configuration names for HTTPS proxies. A file that
+/// cannot be read or holds no certificate stops the daemon: a proxy would
+/// otherwise be verified against less than the operator meant.
+fn read_proxy_ca(settings: &DaemonSettings) -> Result<Option<Vec<u8>>, DaemonError> {
+    let Some(path) = settings.proxy_ca_file() else {
+        return Ok(None);
+    };
+    let refuse = |message: String| {
+        DaemonError::Startup(DaemonStartupError::ProxyCaFile {
+            path: path.to_path_buf(),
+            message,
+        })
+    };
+    let pem = std::fs::read(path).map_err(|error| refuse(error.to_string()))?;
+    transport::check_proxy_ca_pem(&pem).map_err(refuse)?;
+    Ok(Some(pem))
 }
 
 /// The daemon's storage, opened only after the sockets are verified.

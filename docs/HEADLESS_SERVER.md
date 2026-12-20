@@ -211,18 +211,38 @@ the hop only relays bytes.
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
   something the daemon guesses.
-- **Proxies.** HTTP CONNECT and SOCKS5, with no authentication or Basic /
-  username-and-password authentication. The proxy row is read from the daemon's own
-  database and its password from the encrypted store (`proxy_secret`); a locked
-  store refuses with `secrets_locked` before the proxy is dialled. The whole
-  handshake is bounded (15 s), header lines and counts are capped, SOCKS5 sends host
-  names for the proxy to resolve, and the answer is trusted for nothing but "the
-  tunnel is open": a non-2xx answer, a redirect, bad credentials (without echoing
-  them) and an NTLM or Negotiate challenge are refused with their reason. `no_proxy`
-  is honoured: a target it matches connects directly, with the proxy taken out of
-  the profile. A disabled proxy is refused, never connected around. **HTTPS proxies
-  are refused**: the stream a driver gets is a connected socket, and TLS to the proxy
-  itself cannot be part of one.
+- **Proxies.** HTTP CONNECT, HTTPS CONNECT and SOCKS5. The proxy row is read from
+  the daemon's own database and its password from the encrypted store
+  (`proxy_secret`); a locked store refuses with `secrets_locked` before the proxy is
+  dialled. The whole handshake is bounded (15 s, TLS handshake included), header
+  lines and counts are capped, SOCKS5 sends host names for the proxy to resolve, and
+  the answer is trusted for nothing but "the tunnel is open": a non-2xx answer, a
+  redirect, bad credentials (without echoing them) and an NTLM or Negotiate
+  challenge are refused with their reason. `no_proxy` is honoured: a target it
+  matches connects directly, with the proxy taken out of the profile. A disabled
+  proxy is refused, never connected around.
+  - **HTTPS proxies.** The hop to the proxy is TLS verified like any other: the
+    public web roots plus the CA bundle named by `proxy_ca_file` in the daemon's
+    configuration (a PEM file, read at start; a file that is unreadable or holds no
+    certificate stops the daemon), the proxy's host name as the server name, and no
+    way to switch verification off. The CONNECT request, with its Basic login, is
+    sent only after that handshake, and the database's own TLS (verified against the
+    database host name, as for every proxy) runs inside the tunnel, so the proxy
+    sees neither the login of the database nor its traffic. The daemon bridges the
+    TLS session to the proxy onto one end of a socket pair and gives the driver the
+    other end, exactly as for an SSH channel; no port is bound, and a cancel opens
+    its own TLS session to the proxy.
+    ```toml
+    proxy_ca_file = "/etc/dbflux/proxy-ca.pem"
+    ```
+
+  - **Credentials need HTTPS.** HTTP Basic and the SOCKS5 username/password method
+    send the password in clear on the hop to the proxy, so a proxy profile that has a
+    login and whose scheme is `http` or `socks5` is refused with
+    `egress_unverifiable` and the reason, before anything is dialled. There is no
+    exception and no option: put the login on an HTTPS proxy, drop it, or use an SSH
+    tunnel. A proxy without a login is dialled as before, and the audit row's `via`
+    (`HTTPS CONNECT proxy host:port`) never carries a credential.
 - **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
   host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is
   never trusted on first use. The channel is bridged onto one end of a socket pair
@@ -784,7 +804,7 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
 | `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
-| `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, an HTTPS proxy, or not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
+| `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, has a login over `http` or `socks5`, or is not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 

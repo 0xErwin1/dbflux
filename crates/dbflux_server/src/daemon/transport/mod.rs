@@ -11,8 +11,10 @@
 //! - **Proxy.** The proxy row is read from the daemon's own database and its
 //!   password from the encrypted store (a locked store refuses with the
 //!   unlock guidance). `no_proxy` is honoured: a target it matches connects
-//!   direct, with the proxy taken out of the profile. HTTPS proxies and NTLM
-//!   authentication are refused with their reason.
+//!   direct, with the proxy taken out of the profile. An HTTPS proxy is dialled
+//!   with verified TLS (public roots plus the configuration's `proxy_ca_file`);
+//!   a login is refused unless the proxy is HTTPS, and NTLM authentication is
+//!   refused with its reason.
 //! - **SSH tunnel.** The bastion's key is pinned when the profile carries a
 //!   pin, and otherwise must already be recorded: a key is never trusted on
 //!   first use (C1). The stream is a `direct-tcpip` channel bridged onto a
@@ -36,7 +38,7 @@ use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
 use dbflux_core::{
     AccessKind, ConnectionProfile, DbDriver, EgressFailure, EgressPlan, EgressTransport, ProxyAuth,
-    ProxyProfile, StreamDialer, host_matches_no_proxy,
+    ProxyKind, ProxyProfile, StreamDialer, host_matches_no_proxy,
 };
 use dbflux_mcp_server::state::ServerState;
 use dbflux_proxy::dial::ProxyDialer;
@@ -61,6 +63,8 @@ pub(crate) struct DaemonTransports {
     /// Where the bastion's recorded keys live, when not the daemon's own
     /// store (a test passes its own).
     known_hosts: Option<PathBuf>,
+    /// Extra CA certificates (PEM) an HTTPS proxy may be verified against.
+    proxy_ca_pem: Option<Vec<u8>>,
     /// Replaces the runtime's audit service as the hop's sink, so a test can
     /// make the write fail.
     #[cfg(test)]
@@ -75,9 +79,17 @@ impl DaemonTransports {
             drivers: Arc::clone(&state.driver_registry),
             runtime: Arc::clone(&state.runtime),
             known_hosts: None,
+            proxy_ca_pem: None,
             #[cfg(test)]
             audit_sink: None,
         }
+    }
+
+    /// Trusts `pem` for HTTPS proxies besides the public roots.
+    #[must_use]
+    pub(crate) fn with_proxy_ca_pem(mut self, pem: Option<Vec<u8>>) -> Self {
+        self.proxy_ca_pem = pem;
+        self
     }
 
     fn plan_proxy(
@@ -134,8 +146,13 @@ impl DaemonTransports {
                 Some(self.read_secret(profile, PROXY_SECRET_ENTRY, "the proxy's password")?)
             }
         };
-        let dialer = ProxyDialer::from_profile(&proxy, password.as_ref())
+        let mut dialer = ProxyDialer::from_profile(&proxy, password.as_ref())
             .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
+        if let (Some(pem), ProxyKind::Https) = (&self.proxy_ca_pem, proxy.kind) {
+            dialer = dialer
+                .with_extra_root_certificates_pem(pem)
+                .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
+        }
         let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
         self.audit(requester, profile, target, Some(&dialer), "")?;
         Ok(EgressPlan {
@@ -329,6 +346,17 @@ fn pinned_fingerprint(profile: &ConnectionProfile) -> Result<Option<String>, Egr
     dbflux_ssh::parse_host_key_pin(HOST_KEY_PIN_SETTING, value)
         .map(Some)
         .map_err(|error| EgressFailure::Failed(error.to_string()))
+}
+
+/// Whether `pem` holds at least one usable CA certificate.
+pub(crate) fn check_proxy_ca_pem(pem: &[u8]) -> Result<(), String> {
+    let mut profile = ProxyProfile::new("proxy_ca_file", ProxyKind::Https);
+    profile.host = "proxy.invalid".to_string();
+    let dialer = ProxyDialer::from_profile(&profile, None).map_err(|error| error.to_string())?;
+    dialer
+        .with_extra_root_certificates_pem(pem)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// The proxy row `id` from the daemon's own database, by id: the lookup

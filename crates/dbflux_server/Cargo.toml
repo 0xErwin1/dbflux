@@ -110,6 +110,8 @@ dbflux_storage = { workspace = true, features = ["test-support"] }
 # `libc` sends SIGTERM to the daemon the shutdown tests start: an operator stops
 # a unit with a signal, and the test must do the same.
 libc = "0.2"
+# Test certificates for the fake HTTPS proxy.
+rcgen = "0.14"
 rmcp = { version = "2.0.0", features = ["client", "transport-async-rw"] }
 serde_json.workspace = true
 tempfile = "3.10"

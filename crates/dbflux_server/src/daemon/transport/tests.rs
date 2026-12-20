@@ -34,6 +34,7 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
             drivers: Arc::new(drivers),
             runtime: Arc::new(tokio::sync::RwLock::new(runtime)),
             known_hosts: Some(scratch.path().join("known_hosts")),
+            proxy_ca_pem: None,
             audit_sink: None,
         },
         scratch,
