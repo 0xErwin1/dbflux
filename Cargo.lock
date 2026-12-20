@@ -3628,7 +3628,6 @@ dependencies = [
  "dbflux_egress_http",
  "dbflux_proxy",
  "dbflux_test_support",
- "log",
  "serde_json",
  "tokio",
 ]
