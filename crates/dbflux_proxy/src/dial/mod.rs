@@ -173,17 +173,8 @@ impl ProxyDialer {
                 profile.name
             )));
         }
-        if matches!(profile.auth, ProxyAuth::Basic { .. })
-            && protocol != DialProtocol::HttpsConnect
-            && !allow_clear_login
-        {
-            return Err(DbError::NotSupported(format!(
-                "the proxy '{}' has a login and its scheme is {}, which sends the password in \
-                 clear to the proxy; credentials are only sent over an HTTPS proxy, so use an \
-                 HTTPS proxy, drop the login, or use an SSH tunnel",
-                profile.name,
-                protocol.label()
-            )));
+        if !allow_clear_login && let Some(reason) = profile.clear_login_refusal() {
+            return Err(DbError::NotSupported(reason));
         }
         let login = match &profile.auth {
             ProxyAuth::None => None,

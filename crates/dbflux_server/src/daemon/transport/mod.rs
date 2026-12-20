@@ -140,6 +140,11 @@ impl DaemonTransports {
             });
         }
 
+        // A login that would cross the hop in clear is refused before the
+        // store is read, so a locked store answers with this reason too.
+        if let Some(reason) = proxy.clear_login_refusal() {
+            return Err(EgressFailure::Unverifiable(reason));
+        }
         let password = match &proxy.auth {
             ProxyAuth::None => None,
             ProxyAuth::Basic { .. } => {

@@ -32,6 +32,10 @@ postgres = "0.19"
 uuid.workspace = true
 env_logger.workspace = true
 rcgen = "0.14"
+tempfile = "3.10"
+# The live HTTPS-proxy test connects a real PostgreSQL driver through the proxy.
+dbflux_driver_postgres.workspace = true
+dbflux_test_support.workspace = true
 
 [lints]
 workspace = true

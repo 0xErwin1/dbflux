@@ -377,6 +377,38 @@ async fn a_login_over_plain_http_is_refused_with_its_reason_before_the_proxy_is_
 }
 
 #[tokio::test]
+async fn a_login_over_plain_http_is_refused_before_a_locked_store_is_read() {
+    for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+        let proxy = FakeProxy::established();
+        let harness = through(
+            ProxyRow {
+                kind,
+                ca_pem: None,
+                store_locked: true,
+                ..basic_row(&proxy)
+            },
+            ProfileSetup::default(),
+        )
+        .await;
+        let mut peer = harness.full_peer().await;
+        let session = peer.open_session(&harness.profile_id).await;
+
+        let answer = peer.execute(&session, "SELECT 1").await;
+
+        assert_eq!(
+            answer["code"], "egress_unverifiable",
+            "a login in clear is refused whatever the store's state: {answer}"
+        );
+        let message = answer["message"].as_str().expect("a message");
+        assert!(
+            message.contains("clear") && message.contains("HTTPS"),
+            "{message}"
+        );
+        assert!(proxy.saw_nothing());
+    }
+}
+
+#[tokio::test]
 async fn a_login_over_socks5_is_refused_with_its_reason_before_the_proxy_is_dialled() {
     let proxy = FakeProxy::established();
     let harness = through(

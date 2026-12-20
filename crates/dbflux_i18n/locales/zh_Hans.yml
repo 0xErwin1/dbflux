@@ -7452,6 +7452,9 @@ machines:
       alias:
         title: "SSH 配置别名。"
         body: "别名 %{alias} 位于此电脑的 ~/.ssh/config；请把它的主机、端口和用户复制到连接中。"
+      proxy_login:
+        title: "代理 %{name}。"
+        body: "该代理带有登录凭据，其方案为 %{scheme}，密码将以明文发送。机器只通过 HTTPS 代理发送登录凭据：请将代理改为 HTTPS、移除其登录凭据，或复制不带该代理的连接。"
       loopback:
         title: "主机 %{host}。"
         body: "该地址是此电脑，而不是机器。请复制通过网络访问数据库的连接。"

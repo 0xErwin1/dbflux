@@ -239,7 +239,9 @@ the hop only relays bytes.
   - **Credentials need HTTPS.** HTTP Basic and the SOCKS5 username/password method
     send the password in clear on the hop to the proxy, so a proxy profile that has a
     login and whose scheme is `http` or `socks5` is refused with
-    `egress_unverifiable` and the reason, before anything is dialled. There is no
+    `egress_unverifiable` and the reason, before anything is dialled and before the encrypted store is read (a locked store
+    answers with this reason too). `copy_profile` refuses such a proxy the same way and
+    stores nothing, and the desktop's copy preview lists it as a blocking reason. There is no
     exception and no option: put the login on an HTTPS proxy, drop it, or use an SSH
     tunnel. A proxy without a login is dialled as before, and the audit row's `via`
     (`HTTPS CONNECT proxy host:port`) never carries a credential.

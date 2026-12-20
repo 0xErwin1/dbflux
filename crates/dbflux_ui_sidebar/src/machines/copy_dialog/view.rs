@@ -125,7 +125,7 @@ fn section(key: &str, cx: &gpui::App) -> Div {
 }
 
 /// What a refused reference says, from the field and what it reads from.
-fn refusal_text(refusal: &ReferenceRefusal) -> (String, String) {
+pub(super) fn refusal_text(refusal: &ReferenceRefusal) -> (String, String) {
     let field = refusal.field.clone();
     let subject = refusal.subject.clone();
     let detail = refusal.detail.clone().unwrap_or_default();
@@ -176,6 +176,10 @@ fn refusal_text(refusal: &ReferenceRefusal) -> (String, String) {
         ReferenceKind::SshConfigAlias => (
             dbflux_i18n::t!("machines.copy.refusal.alias.title"),
             dbflux_i18n::t!("machines.copy.refusal.alias.body", alias = subject),
+        ),
+        ReferenceKind::ClearProxyLogin => (
+            dbflux_i18n::t!("machines.copy.refusal.proxy_login.title", name = subject),
+            dbflux_i18n::t!("machines.copy.refusal.proxy_login.body", scheme = detail),
         ),
         ReferenceKind::LoopbackHost => (
             dbflux_i18n::t!("machines.copy.refusal.loopback.title", host = subject),

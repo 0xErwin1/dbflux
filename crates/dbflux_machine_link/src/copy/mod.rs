@@ -166,6 +166,9 @@ pub enum ReferenceKind {
     SshConfigAlias,
     /// The host is this computer, which is not the machine.
     LoopbackHost,
+    /// The saved proxy has a login and its scheme is `http` or `socks5`: the
+    /// password would cross the hop to the proxy in clear.
+    ClearProxyLogin,
 }
 
 /// One value that cannot cross the link, with where it reads from.
@@ -305,6 +308,17 @@ impl CopySource {
                 field: "connection".to_string(),
                 subject: String::new(),
                 detail: None,
+            });
+        }
+
+        if let Some(saved) = &self.proxy
+            && saved.clear_login_refusal().is_some()
+        {
+            found.push(Refusal {
+                kind: ReferenceKind::ClearProxyLogin,
+                field: "proxy".to_string(),
+                subject: saved.name.clone(),
+                detail: Some(saved.kind.label().to_string()),
             });
         }
 

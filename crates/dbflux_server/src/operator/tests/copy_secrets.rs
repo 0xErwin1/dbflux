@@ -59,7 +59,7 @@ fn ssh_tunnel() -> SshTunnelProfile {
 }
 
 fn proxy() -> ProxyProfile {
-    let mut proxy = ProxyProfile::new("corp proxy", ProxyKind::Socks5);
+    let mut proxy = ProxyProfile::new("corp proxy", ProxyKind::Https);
     proxy.host = "proxy.corp.invalid".to_string();
     proxy.auth = ProxyAuth::Basic {
         username: "svc".to_string(),

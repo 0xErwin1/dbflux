@@ -923,6 +923,7 @@ fn a_saved_proxy_is_kept_with_the_copy_under_a_fresh_id() {
 #[test]
 fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
     let mut saved = saved_proxy();
+    saved.kind = dbflux_core::ProxyKind::Https;
     saved.auth = dbflux_core::ProxyAuth::Basic {
         username: "svc".to_string(),
     };
@@ -957,6 +958,47 @@ fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
             .contains_key(PROXY_SECRET_ENTRY),
         "a connect parameter, not a config field"
     );
+}
+
+#[test]
+fn a_login_over_http_or_socks5_is_refused_at_copy_time_and_nothing_is_kept() {
+    for kind in [dbflux_core::ProxyKind::Http, dbflux_core::ProxyKind::Socks5] {
+        let mut saved = saved_proxy();
+        saved.kind = kind;
+        saved.auth = dbflux_core::ProxyAuth::Basic {
+            username: "svc-login".to_string(),
+        };
+        let profile = profile_through_proxy(&saved);
+
+        let refusal = normalize_with_inline_access(
+            profile,
+            vec![secret(PROXY_SECRET_ENTRY, "proxy-pass")],
+            None,
+            declared(None, Some(saved)),
+        )
+        .expect_err("a login in clear is refused");
+
+        assert!(refusal.reason.contains("clear"), "{}", refusal.reason);
+        assert!(refusal.reason.contains("HTTPS"), "{}", refusal.reason);
+        assert!(refusal.reason.contains(kind.label()), "{}", refusal.reason);
+        assert!(
+            !refusal.reason.contains("svc-login") && !refusal.reason.contains("proxy-pass"),
+            "{}",
+            refusal.reason
+        );
+    }
+}
+
+#[test]
+fn a_proxy_without_a_login_is_kept_whatever_its_scheme() {
+    for kind in [dbflux_core::ProxyKind::Http, dbflux_core::ProxyKind::Socks5] {
+        let mut saved = saved_proxy();
+        saved.kind = kind;
+        let profile = profile_through_proxy(&saved);
+
+        normalize_with_inline_access(profile, vec![], None, declared(None, Some(saved)))
+            .expect("no login, nothing travels in clear");
+    }
 }
 
 #[test]

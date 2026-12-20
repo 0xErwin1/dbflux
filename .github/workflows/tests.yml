@@ -373,6 +373,14 @@ jobs:
         if: matrix.group == 'postgres'
         run: cargo test -p dbflux_driver_postgres --locked --test provided_stream_live -- --ignored
 
+      # A real squid with `https_port` in front of a TLS PostgreSQL: verified
+      # TLS to the proxy and to the database inside the tunnel, and a cancel.
+      # The squid image is pulled by the test itself: the pre-pull list only
+      # holds images that dbflux_test_support starts.
+      - name: Run HTTPS proxy live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_proxy --locked --test https_proxy_live -- --ignored
+
       # The SSH dialer tests start a throwaway sshd on a loopback port as the
       # runner's own user, so they need the OpenSSH server binary and
       # ssh-keygen but no service and no root configuration.
