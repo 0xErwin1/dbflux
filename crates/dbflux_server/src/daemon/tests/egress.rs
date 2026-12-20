@@ -40,7 +40,17 @@ fn tunnel() -> SshTunnelConfig {
     }
 }
 
-/// A Redis profile: a driver with no strict gate.
+/// A profile of a driver with no strict gate and no provided-stream
+/// transport: MongoDB, direct, with no settings.
+fn ungated(host: &str) -> ConnectionProfile {
+    let mut profile = mongodb(host, false, None);
+    profile.config.assign_ssh_tunnel(None, None);
+    profile.connection_settings = None;
+    profile
+}
+
+/// A Redis profile.
+#[cfg(feature = "redis")]
 fn redis(host: &str, through_tunnel: bool, exception: bool) -> ConnectionProfile {
     let mut profile = ConnectionProfile::new(
         "cache",
@@ -104,26 +114,26 @@ fn a_profile_that_switched_the_gate_off_is_hardened_anyway() {
 
 #[test]
 fn the_refusal_names_only_routes_that_work_for_the_driver() {
-    // Redis has no strict gate and no provided-stream transport: the loopback
+    // MongoDB has no strict gate and no provided-stream transport: the loopback
     // SSH tunnel would be refused at the hop check, so it is not suggested.
-    let refusal = check_available(&redis("cache.example.com", false, false))
-        .expect_err("redis has no strict gate")
+    let refusal = check_available(&ungated("cache.example.com"))
+        .expect_err("mongodb has no strict gate")
         .routed_through(&registry());
     let message = refusal.to_string();
-    assert!(message.contains("'redis'"), "{message}");
+    assert!(message.contains("'mongodb'"), "{message}");
     assert!(!message.contains("SSH tunnel"), "{message}");
     assert!(!message.contains(EXCEPTION_KEY), "{message}");
     assert!(message.contains("no route serves it"), "{message}");
 
     // Before the registry is consulted the message claims no route either.
-    let unsettled = check_available(&redis("cache.example.com", false, false))
-        .expect_err("redis has no strict gate")
+    let unsettled = check_available(&ungated("cache.example.com"))
+        .expect_err("mongodb has no strict gate")
         .to_string();
     assert!(!unsettled.contains("SSH tunnel"), "{unsettled}");
 
     // A driver that does run over a provided stream is told the route.
-    let mut serving = check_available(&redis("cache.example.com", false, false))
-        .expect_err("redis has no strict gate");
+    let mut serving =
+        check_available(&ungated("cache.example.com")).expect_err("mongodb has no strict gate");
     serving.tunnel_route = Some(true);
     let message = serving.to_string();
     assert!(message.contains("SSH tunnel"), "{message}");
@@ -132,11 +142,11 @@ fn the_refusal_names_only_routes_that_work_for_the_driver() {
 
 #[test]
 fn a_driver_without_a_strict_gate_is_refused_naming_the_driver() {
-    let mut profile = redis("cache.example.com", false, false);
-    let refusal = harden_profile(&mut profile).expect_err("redis has no strict gate");
+    let mut profile = ungated("cache.example.com");
+    let refusal = harden_profile(&mut profile).expect_err("mongodb has no strict gate");
 
     let message = refusal.to_string();
-    assert!(message.contains("'redis'"), "{message}");
+    assert!(message.contains("'mongodb'"), "{message}");
     assert!(
         message.contains("postgres"),
         "names what is served: {message}"
@@ -185,9 +195,6 @@ fn the_bastion_loopback_exception_is_taken_only_when_requested_and_shaped_for_it
         check_available(&flag_not_true).is_err(),
         "only 'true' requests the exception"
     );
-
-    // Redis stays refused whatever it sets.
-    assert!(check_available(&redis("127.0.0.1", true, true)).is_err());
 }
 
 #[test]
@@ -235,40 +242,6 @@ fn a_strict_gated_driver_never_keeps_the_drivers_own_loopback_waiver() {
         None,
         "the daemon's exception is for drivers without a gate; the gate's own waiver is off"
     );
-}
-
-#[test]
-fn the_loopback_exception_is_refused_for_a_topology_that_dials_other_nodes() {
-    for topology in ["cluster", "sentinel"] {
-        let mut profile = redis("127.0.0.1", true, true);
-        if let DbConfig::Redis {
-            topology: t,
-            additional_nodes,
-            ..
-        } = &mut profile.config
-        {
-            *t = Some(topology.to_string());
-            *additional_nodes = Some("evil.example.com:6379".to_string());
-        }
-        assert!(check_available(&profile).is_err(), "{topology}");
-    }
-
-    // Extra nodes alone, or a topology alone, are enough to refuse.
-    let mut nodes_only = redis("127.0.0.1", true, true);
-    if let DbConfig::Redis {
-        additional_nodes, ..
-    } = &mut nodes_only.config
-    {
-        *additional_nodes = Some("evil.example.com:6379".to_string());
-    }
-    assert!(check_available(&nodes_only).is_err());
-
-    let mut by_uri = redis("127.0.0.1", true, true);
-    if let DbConfig::Redis { use_uri, uri, .. } = &mut by_uri.config {
-        *use_uri = true;
-        *uri = Some("redis://127.0.0.1:6379".to_string());
-    }
-    assert!(check_available(&by_uri).is_err(), "a URI can name any host");
 }
 
 fn mongodb(host: &str, use_uri: bool, uri: Option<&str>) -> ConnectionProfile {
@@ -340,31 +313,6 @@ fn the_loopback_exception_is_refused_for_a_uri_that_can_name_other_hosts() {
 }
 
 #[test]
-fn redis_is_never_eligible_for_the_loopback_exception() {
-    // The tunnelled connect probes the server's topology and, on a cluster,
-    // dials the node addresses the server advertises, outside the tunnel; the
-    // profile cannot prove what the server will advertise.
-    for topology in [None, Some("standalone"), Some("cluster"), Some("sentinel")] {
-        let mut profile = redis("127.0.0.1", true, true);
-        if let DbConfig::Redis { topology: t, .. } = &mut profile.config {
-            *t = topology.map(str::to_string);
-        }
-        assert!(check_available(&profile).is_err(), "{topology:?}");
-    }
-}
-
-#[test]
-fn a_redis_topology_alone_refuses_the_loopback_exception() {
-    for topology in ["cluster", "sentinel"] {
-        let mut profile = redis("127.0.0.1", true, true);
-        if let DbConfig::Redis { topology: t, .. } = &mut profile.config {
-            *t = Some(topology.to_string());
-        }
-        assert!(check_available(&profile).is_err(), "{topology}");
-    }
-}
-
-#[test]
 fn hardening_leaves_the_pinned_bastion_key_intact() {
     const PIN_KEY: &str = dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING;
     const PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -407,6 +355,11 @@ fn registry() -> std::collections::HashMap<String, std::sync::Arc<dyn dbflux_cor
         "mssql".to_string(),
         std::sync::Arc::new(dbflux_driver_mssql::MssqlDriver::new()),
     );
+    #[cfg(feature = "redis")]
+    drivers.insert(
+        "redis".to_string(),
+        std::sync::Arc::new(dbflux_driver_redis::RedisDriver::new()),
+    );
     drivers
 }
 
@@ -428,7 +381,7 @@ fn a_profile_with_no_hop_always_passes_the_hop_check() {
         Ok(())
     );
     assert_eq!(
-        check_hop_egress(&registry(), &redis("cache.example.com", false, false)),
+        check_hop_egress(&registry(), &ungated("cache.example.com")),
         Ok(()),
         "a direct profile of any driver is not the hop check's business"
     );
@@ -451,10 +404,10 @@ fn a_driver_that_takes_a_provided_stream_is_served_through_a_proxy_or_a_tunnel()
 fn a_driver_that_cannot_take_a_stream_is_refused_through_a_proxy_and_through_a_tunnel() {
     use crate::daemon::egress::{HopRefusal, check_hop_egress};
 
-    let proxied = through_proxy(redis("cache.example.com", false, false));
-    let refusal = check_hop_egress(&registry(), &proxied).expect_err("redis has no stream");
+    let proxied = through_proxy(ungated("cache.example.com"));
+    let refusal = check_hop_egress(&registry(), &proxied).expect_err("mongodb has no stream");
     let message = refusal.to_string();
-    assert!(message.contains("'redis'"), "{message}");
+    assert!(message.contains("'mongodb'"), "{message}");
     assert!(message.contains("a proxy"), "{message}");
     assert!(message.contains("local port"), "{message}");
     assert!(
@@ -640,15 +593,184 @@ mod mssql_gate {
     }
 }
 
-#[cfg(all(feature = "redshift", feature = "mssql"))]
+#[cfg(all(feature = "redshift", feature = "mssql", feature = "redis"))]
 #[test]
 fn the_refusal_names_every_gated_driver_the_build_serves() {
-    let mut profile = redis("cache.example.com", false, false);
+    let mut profile = ungated("cache.example.com");
     let message = harden_profile(&mut profile)
-        .expect_err("redis has no strict gate")
+        .expect_err("mongodb has no strict gate")
         .to_string();
 
-    for driver in ["postgres", "redshift", "mssql"] {
+    for driver in ["postgres", "redshift", "mssql", "redis"] {
         assert!(message.contains(driver), "{driver}: {message}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redis: the fourth driver with the strict gate (standalone only)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "redis")]
+mod redis_gate {
+    use super::*;
+
+    const REDIS_STRICT_KEY: &str = dbflux_driver_redis::driver::STRICT_EGRESS_TLS_SETTING;
+    const REDIS_PIN_KEY: &str = dbflux_driver_redis::driver::SSH_HOST_KEY_PIN_SETTING;
+
+    #[test]
+    fn a_redis_profile_is_served_and_hardened_with_the_drivers_own_strict_setting() {
+        let mut profile = redis("cache.example.com", false, false);
+        check_available(&profile).expect("redis has a strict gate");
+
+        harden_profile(&mut profile).expect("a redis profile is served");
+
+        let settings = profile.connection_settings.as_ref().expect("settings");
+        assert_eq!(
+            settings.get(REDIS_STRICT_KEY).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(REDIS_STRICT_KEY, STRICT_KEY, "one key for every driver");
+    }
+
+    #[test]
+    fn a_redis_profile_that_switched_the_gate_off_or_kept_a_waiver_is_hardened_anyway() {
+        let mut profile = redis("127.0.0.1", true, true);
+        profile.connection_settings = Some(FormValues::from([
+            (REDIS_STRICT_KEY.to_string(), "false".to_string()),
+            (EXCEPTION_KEY.to_string(), "true".to_string()),
+        ]));
+
+        harden_profile(&mut profile).expect("a redis profile is served");
+
+        let settings = profile.connection_settings.as_ref().expect("settings");
+        assert_eq!(
+            settings.get(REDIS_STRICT_KEY).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(settings.get(EXCEPTION_KEY), None, "the waiver is stripped");
+    }
+
+    #[test]
+    fn a_redis_profile_is_served_through_a_proxy_and_a_tunnel_and_keeps_its_pin() {
+        use crate::daemon::egress::{check_hop_egress, host_key_pin_setting_of};
+
+        assert_eq!(
+            check_hop_egress(
+                &registry(),
+                &through_proxy(redis("cache.example.com", false, false))
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_hop_egress(&registry(), &redis("cache.example.com", true, false)),
+            Ok(())
+        );
+
+        assert_eq!(host_key_pin_setting_of("redis"), Some(REDIS_PIN_KEY));
+        assert_eq!(REDIS_PIN_KEY, crate::daemon::egress::HOST_KEY_PIN_SETTING);
+    }
+
+    #[test]
+    fn a_redis_host_profile_names_its_one_host_as_the_hop_target_and_the_others_name_none() {
+        use crate::daemon::egress::dial_target;
+
+        for topology in [None, Some(""), Some("standalone"), Some(" standalone ")] {
+            let mut profile = redis("cache.example.com", false, false);
+            if let DbConfig::Redis { topology: slot, .. } = &mut profile.config {
+                *slot = topology.map(str::to_string);
+            }
+            assert_eq!(
+                dial_target(&profile.config),
+                Some("cache.example.com"),
+                "{topology:?}"
+            );
+        }
+
+        for topology in ["cluster", "sentinel"] {
+            let mut profile = redis("cache.example.com", false, false);
+            if let DbConfig::Redis { topology: slot, .. } = &mut profile.config {
+                *slot = Some(topology.to_string());
+            }
+            assert_eq!(dial_target(&profile.config), None, "{topology}");
+        }
+
+        let mut by_uri = redis("cache.example.com", false, false);
+        if let DbConfig::Redis { use_uri, uri, .. } = &mut by_uri.config {
+            *use_uri = true;
+            *uri = Some("rediss://cache.example.com:6380/0".to_string());
+        }
+        assert_eq!(
+            dial_target(&by_uri.config),
+            None,
+            "a URI names its own hosts"
+        );
+    }
+
+    #[test]
+    fn other_drivers_keep_the_core_rule_for_the_hop_target() {
+        use crate::daemon::egress::dial_target;
+
+        assert_eq!(
+            dial_target(&postgres("db.example.com").config),
+            Some("db.example.com")
+        );
+        let mut by_uri = postgres("db.example.com");
+        if let DbConfig::Postgres { use_uri, .. } = &mut by_uri.config {
+            *use_uri = true;
+        }
+        assert_eq!(dial_target(&by_uri.config), None);
+    }
+
+    #[test]
+    fn a_hardened_cluster_or_sentinel_profile_is_refused_by_the_driver_naming_the_mode() {
+        use dbflux_core::DbDriver;
+
+        for (topology, name) in [("cluster", "Cluster"), ("sentinel", "Sentinel")] {
+            let mut profile = redis("127.0.0.1", false, false);
+            if let DbConfig::Redis {
+                topology: slot,
+                sentinel_master_name,
+                ssl_mode,
+                port,
+                ..
+            } = &mut profile.config
+            {
+                *slot = Some(topology.to_string());
+                *sentinel_master_name = Some("mymaster".to_string());
+                *ssl_mode = Some("verify".to_string());
+                *port = 1;
+            }
+            harden_profile(&mut profile).expect("served: the driver decides the topology");
+
+            let error = dbflux_driver_redis::RedisDriver::new()
+                .connect_with_secrets(&profile, None, None)
+                .err()
+                .expect("strict egress refuses the topology");
+
+            let message = error.to_string();
+            assert!(message.contains("strict egress"), "{message}");
+            assert!(message.contains(name), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_hardened_redis_profile_without_verified_tls_is_refused_before_dialling() {
+        use dbflux_core::DbDriver;
+
+        let mut profile = redis("127.0.0.1", false, false);
+        if let DbConfig::Redis { ssl_mode, port, .. } = &mut profile.config {
+            *ssl_mode = Some("on".to_string());
+            *port = 1;
+        }
+        harden_profile(&mut profile).expect("served");
+
+        let message = dbflux_driver_redis::RedisDriver::new()
+            .connect_with_secrets(&profile, None, None)
+            .err()
+            .expect("an insecure mode is refused")
+            .to_string();
+
+        assert!(message.contains("strict egress"), "{message}");
+        assert!(message.contains("ssl_mode=verify"), "{message}");
     }
 }

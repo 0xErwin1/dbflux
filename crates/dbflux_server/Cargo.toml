@@ -87,6 +87,7 @@ dbflux_driver_postgres = { workspace = true, optional = true }
 dbflux_driver_mysql = { workspace = true, optional = true }
 dbflux_driver_redshift = { workspace = true, optional = true }
 dbflux_driver_mssql = { workspace = true, optional = true }
+dbflux_driver_redis = { workspace = true, optional = true }
 # Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
 # refuses to disable the defaults of an inherited workspace dependency, and the
 # defaults would put the embedded SQLite engine in the server's tree (S7).
@@ -151,7 +152,7 @@ default = [
 postgres = ["dbflux_app/postgres", "dep:dbflux_driver_postgres"]
 mysql = ["dbflux_app/mysql", "dep:dbflux_driver_mysql"]
 mongodb = ["dbflux_app/mongodb"]
-redis = ["dbflux_app/redis"]
+redis = ["dbflux_app/redis", "dep:dbflux_driver_redis"]
 dynamodb = ["dbflux_app/dynamodb"]
 cloudwatch = ["dbflux_app/cloudwatch"]
 influxdb = ["dbflux_app/influxdb"]

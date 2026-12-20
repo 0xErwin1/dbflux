@@ -29,7 +29,7 @@
 //!   path with no content beside it is a file on the server itself, kept only
 //!   when the server can trust it.
 //! - A pinned bastion host key is carried as the connection setting
-//!   `ssh_host_key_pin`, which the PostgreSQL, MySQL/MariaDB, Redshift and SQL Server drivers hand
+//!   `ssh_host_key_pin`, which the PostgreSQL, MySQL/MariaDB, Redshift, SQL Server and Redis drivers hand
 //!   to the SSH layer: the tunnel connects only to a bastion presenting that
 //!   key (C1). The pin may arrive in that setting of the profile or beside it
 //!   in the copy frame; both are validated with the SSH layer's own parser and
@@ -51,7 +51,7 @@ use super::inline_access::{
     CopyRefusal, InlineAccess, inline_carried_tunnel, is_connect_parameter, match_carried_access,
     refuse_cross_profile_references, take_carried_proxy,
 };
-use crate::daemon::egress::{HOST_KEY_PIN_SETTING, host_key_pin_setting_of};
+use crate::daemon::egress::{HOST_KEY_PIN_SETTING, dial_target, host_key_pin_setting_of};
 use crate::store::STORE_PROVIDER_ID;
 
 /// The copy frame's field that carries a pin beside the profile, as a refusal
@@ -241,7 +241,7 @@ fn validate_tunnel(
     // reported as verified while nothing checks it.
     if tunnel.is_some()
         && host_key_pin_setting_of(&profile.driver_id()).is_some()
-        && profile.config.single_dial_host().is_none()
+        && dial_target(&profile.config).is_none()
         && (bastion_host_key.is_some() || setting_pin(profile).is_some())
     {
         return Err(

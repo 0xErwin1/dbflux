@@ -48,7 +48,7 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use super::carried::{CarriedContent, CarriedRoot, LeasedDialer};
-use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
+use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress, dial_target};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
 use crate::store::{SecretStoreHandle, StoreError, secrets_locked_message};
 
@@ -109,7 +109,7 @@ impl DaemonTransports {
             )
         })?;
         let proxy = self.load_proxy(proxy_id)?;
-        let Some(target) = profile.config.single_dial_host() else {
+        let Some(target) = dial_target(&profile.config) else {
             return Err(EgressFailure::Unverifiable(
                 "the profile dials several hosts, and a proxy stream leads to one target; name \
                  the one host the proxy connects to"
@@ -175,9 +175,7 @@ impl DaemonTransports {
                     .to_string(),
             ));
         };
-        let target = profile
-            .config
-            .single_dial_host()
+        let target = dial_target(&profile.config)
             .ok_or_else(|| {
                 EgressFailure::Unverifiable(
                     "the profile dials several hosts, and an SSH channel leads to one target; \

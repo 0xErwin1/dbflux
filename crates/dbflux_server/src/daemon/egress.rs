@@ -5,8 +5,9 @@
 //! its database at startup, or received through an operator copy:
 //!
 //! - A profile whose driver has a strict gate (PostgreSQL, MySQL, MariaDB,
-//!   Redshift and SQL Server today) gets the gate's connection setting turned on, so the driver
-//!   refuses every mode that does not verify the server, naming the mode.
+//!   Redshift, SQL Server and Redis today) gets the gate's connection setting
+//!   turned on, so the driver refuses every mode that does not verify the
+//!   server, naming the mode.
 //!   The setting's key is the driver's own constant, re-exported for this
 //!   purpose; the daemon never repeats the string.
 //! - A profile whose driver has no strict gate is unavailable: a session on
@@ -38,6 +39,8 @@ const GATED_DRIVERS: &[&str] = &[
     "redshift",
     #[cfg(feature = "mssql")]
     "mssql",
+    #[cfg(feature = "redis")]
+    "redis",
 ];
 
 /// The connection setting that turns on a driver's strict egress gate, or
@@ -52,6 +55,8 @@ fn strict_setting_of(driver_id: &str) -> Option<&'static str> {
         "redshift" => Some(dbflux_driver_redshift::driver::STRICT_EGRESS_TLS_SETTING),
         #[cfg(feature = "mssql")]
         "mssql" => Some(dbflux_driver_mssql::driver::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "redis")]
+        "redis" => Some(dbflux_driver_redis::driver::STRICT_EGRESS_TLS_SETTING),
         _ => None,
     }
 }
@@ -70,6 +75,8 @@ pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
         "redshift" => Some(dbflux_driver_redshift::driver::SSH_HOST_KEY_PIN_SETTING),
         #[cfg(feature = "mssql")]
         "mssql" => Some(dbflux_driver_mssql::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "redis")]
+        "redis" => Some(dbflux_driver_redis::driver::SSH_HOST_KEY_PIN_SETTING),
         _ => None,
     }
 }
@@ -255,6 +262,34 @@ pub(crate) fn check_hop_egress(
         hop: if proxy { "a proxy" } else { "an SSH tunnel" },
         served,
     })
+}
+
+/// The one host a hop leads to, or `None` when the profile dials several or
+/// names them in a URI the daemon does not read.
+///
+/// It is the core's single-host rule, with one addition: a Redis profile in
+/// host mode dials its one host. Redis alone returns `None` from the core rule,
+/// because on the desktop a cluster or a Sentinel makes the driver dial nodes the
+/// server advertises. Strict egress serves the standalone topology only, and the
+/// driver refuses the others before dialling, so under it the host is the only
+/// target; a Cluster or Sentinel profile still returns `None` here, so its hop
+/// is refused before a proxy or an SSH session is opened for it.
+pub(crate) fn dial_target(config: &DbConfig) -> Option<&str> {
+    match config {
+        DbConfig::Redis {
+            use_uri: false,
+            host,
+            topology,
+            ..
+        } if matches!(
+            topology.as_deref().map(str::trim),
+            None | Some("") | Some("standalone")
+        ) =>
+        {
+            Some(host.as_str())
+        }
+        other => other.single_dial_host(),
+    }
 }
 
 /// Whether the profile asks for the bastion-loopback exception and is shaped
