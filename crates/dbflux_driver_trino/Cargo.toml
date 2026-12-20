@@ -17,12 +17,14 @@ base64.workspace = true
 chrono.workspace = true
 dbflux_core = { path = "../dbflux_core" }
 log.workspace = true
-reqwest = { workspace = true, default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
+dbflux_egress_http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+dbflux_egress_http = { workspace = true, features = ["test-support"] }
+dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
 
 [lints]

@@ -1,3 +1,4 @@
+mod egress;
 pub(crate) mod stub;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use dbflux_core::QueryHandle;
 use dbflux_core::secrecy::SecretString;
+use dbflux_egress_http::EgressPolicy;
 use serde_json::json;
 
 use super::{ProtocolClient, ProtocolError, ProtocolFlavor, ProtocolSettings, StatementOptions};
@@ -29,6 +31,7 @@ pub(crate) fn client_with(
         catalog: catalog.map(str::to_string),
         schema: schema.map(str::to_string),
         timeout: Duration::from_secs(10),
+        egress: EgressPolicy::desktop(),
     })
     .unwrap()
 }
@@ -42,6 +45,7 @@ pub(crate) fn client_for_flavor(endpoint: &str, flavor: ProtocolFlavor) -> Proto
         catalog: Some("hive".to_string()),
         schema: None,
         timeout: Duration::from_secs(10),
+        egress: EgressPolicy::desktop(),
     })
     .unwrap()
 }
@@ -905,6 +909,7 @@ fn rejects_unsafe_endpoints_and_passwords_over_http() {
         catalog: None,
         schema: None,
         timeout: Duration::from_secs(5),
+        egress: EgressPolicy::desktop(),
     })
     .err()
     .unwrap();
@@ -928,6 +933,7 @@ fn flavor_prefix_drives_the_header_names() {
         catalog: Some("c".to_string()),
         schema: None,
         timeout: Duration::from_secs(5),
+        egress: EgressPolicy::desktop(),
     })
     .unwrap();
 
@@ -952,6 +958,7 @@ fn presto_flavor_sends_presto_headers_and_no_client_capabilities() {
         catalog: Some("tpch".to_string()),
         schema: Some("tiny".to_string()),
         timeout: Duration::from_secs(5),
+        egress: EgressPolicy::desktop(),
     })
     .unwrap();
 
@@ -987,6 +994,7 @@ fn presto_flavor_applies_presto_session_headers() {
         catalog: None,
         schema: None,
         timeout: Duration::from_secs(5),
+        egress: EgressPolicy::desktop(),
     })
     .unwrap();
 

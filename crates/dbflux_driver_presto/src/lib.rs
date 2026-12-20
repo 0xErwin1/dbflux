@@ -18,5 +18,6 @@
 pub mod driver;
 pub mod error_formatter;
 
+pub use dbflux_driver_trino::STRICT_EGRESS_TLS_SETTING;
 pub use driver::{METADATA, PRESTO, PRESTO_FORM, PrestoDriver};
 pub use error_formatter::PrestoErrorFormatter;
