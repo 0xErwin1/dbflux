@@ -737,6 +737,36 @@ class SetupScript(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("dbflux-server store init --store", result.stdout)
 
+    def run_enable_units(self, scratch, store_exists):
+        log = Path(scratch, "systemctl.log")
+        if store_exists:
+            store = Path(scratch, "dbflux", "store.db")
+            store.parent.mkdir(parents=True)
+            store.write_bytes(b"store")
+        snippet = f'systemctl() {{ printf "%s\\n" "$*" >>"{log}"; }}\nenable_units'
+        result = self.source_and_run(snippet, scratch, {"DBFLUX_STATE_ROOT": scratch})
+        calls = log.read_text().splitlines() if log.exists() else []
+        return result, calls
+
+    def test_the_sockets_are_not_enabled_while_no_store_exists(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, calls = self.run_enable_units(scratch, store_exists=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["daemon-reload"])
+        self.assertIn("dbflux-server store init --store", result.stdout)
+        self.assertIn("systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket", result.stdout)
+        self.assertNotIn("enabled dbflux-server-agent.socket", result.stdout)
+
+    def test_the_sockets_are_enabled_when_a_store_exists(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, calls = self.run_enable_units(scratch, store_exists=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            calls, ["daemon-reload", "enable --now dbflux-server-agent.socket dbflux-server-operator.socket"]
+        )
+        self.assertIn("enabled dbflux-server-agent.socket", result.stdout)
+        self.assertNotIn("NOT enabled", result.stdout)
+
     def test_the_completion_message_says_to_restart_only_when_a_registration_changed(self):
         with tempfile.TemporaryDirectory() as scratch:
             changed = self.source_and_run("registration_changed=true\nreport_done", scratch)
