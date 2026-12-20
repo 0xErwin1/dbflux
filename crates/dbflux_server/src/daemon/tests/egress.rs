@@ -290,16 +290,21 @@ fn the_loopback_exception_is_refused_for_mongodb_uris_and_host_lists() {
 
 #[test]
 fn the_loopback_exception_is_refused_for_a_uri_that_can_name_other_hosts() {
-    let mut profile = mongodb("127.0.0.1", true, Some("mongodb://127.0.0.1/?replicaSet=rs0"));
+    let profile = mongodb(
+        "127.0.0.1",
+        true,
+        Some("mongodb://127.0.0.1/?replicaSet=rs0"),
+    );
     assert!(check_available(&profile).is_err());
 
     // A driver with a strict gate is served, whatever its URI names: the gate
     // verifies every host the URI can dial, and the exception does not apply.
-    profile.config = dbflux_core::DbConfig::default_sqlserver();
-    if let DbConfig::SqlServer { use_uri, uri, .. } = &mut profile.config {
+    let mut config = dbflux_core::DbConfig::default_sqlserver();
+    if let DbConfig::SqlServer { use_uri, uri, .. } = &mut config {
         *use_uri = true;
         *uri = Some("sqlserver://127.0.0.1;failoverPartner=evil.example.com".to_string());
     }
+    let profile = ConnectionProfile::new("ms", config);
     #[cfg(feature = "mssql")]
     assert!(check_available(&profile).is_ok());
     #[cfg(not(feature = "mssql"))]
@@ -540,7 +545,10 @@ mod redshift_gate {
         assert_eq!(check_hop_egress(&registry(), &tunnelled), Ok(()));
 
         assert_eq!(host_key_pin_setting_of("redshift"), Some(REDSHIFT_PIN_KEY));
-        assert_eq!(REDSHIFT_PIN_KEY, crate::daemon::egress::HOST_KEY_PIN_SETTING);
+        assert_eq!(
+            REDSHIFT_PIN_KEY,
+            crate::daemon::egress::HOST_KEY_PIN_SETTING
+        );
     }
 }
 

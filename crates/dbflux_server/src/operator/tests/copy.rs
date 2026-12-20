@@ -703,12 +703,11 @@ fn a_copied_pin_survives_the_daemons_hardening() {
 /// does, so a copy carries the pin and refuses it where it would never be read.
 #[cfg(any(feature = "redshift", feature = "mssql"))]
 fn pin_enforcing_configs() -> Vec<(&'static str, DbConfig)> {
-    #[allow(unused_mut)]
     let mut configs: Vec<(&'static str, DbConfig)> = Vec::new();
     #[cfg(feature = "redshift")]
-    configs.push(("redshift", DbConfig::default_redshift()));
+    configs.extend([("redshift", DbConfig::default_redshift())]);
     #[cfg(feature = "mssql")]
-    configs.push(("mssql", DbConfig::default_sqlserver()));
+    configs.extend([("mssql", DbConfig::default_sqlserver())]);
     configs
 }
 
