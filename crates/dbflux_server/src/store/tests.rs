@@ -2808,6 +2808,7 @@ fn a_batch_can_replace_some_entries_and_remove_others_in_one_publication() {
         generation + 1
     );
     drop(directory);
+}
 
 // ---------------------------------------------------------------------------
 // Locked memory (C9')
