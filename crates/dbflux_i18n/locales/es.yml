@@ -7386,6 +7386,12 @@ machines:
     tls_unverified: "La máquina se conecta con TLS verificado; esta conexión usa sslmode=%{mode} aquí, así que allí se rechaza al conectar, nombrando el modo. Define sslmode=verify-full para copiar una conexión que funcione."
     password_title: "Contraseña"
     password_line: "al almacén de secretos de la máquina, ligada a este perfil"
+    file:
+      ssh_private_key: "Clave privada SSH"
+      tls_client_key: "Clave de cliente TLS"
+      tls_client_cert: "Certificado de cliente TLS"
+      tls_root_ca: "CA raíz TLS"
+    file_line: "%{path} · el contenido del archivo va al almacén de secretos de la máquina, ligado a este perfil; la ruta se queda aquí"
     tunnel_title: "Túnel SSH guardado"
     tunnel_line: "%{name} · %{endpoint} · incluido"
     tunnel_line_secret: "%{name} · %{endpoint} · incluido, la contraseña va al almacén"
@@ -7457,12 +7463,22 @@ machines:
       loopback:
         title: "Host %{host}."
         body: "Esa dirección es este equipo, no la máquina. Copia una conexión que llegue a la base de datos por la red."
+      file_unreadable:
+        title: "Archivo para %{field}."
+        body: "%{path} no se puede leer en este equipo (%{reason}). Su contenido tiene que viajar con la copia, porque la ruta no significa nada en la máquina."
+      file_too_large:
+        title: "Archivo para %{field}."
+        body: "%{path} supera los %{limit} KiB que el almacén de la máquina guarda por archivo."
+      file_not_pem:
+        title: "Archivo para %{field}."
+        body: "%{path} no es texto PEM: un archivo de certificado o clave empieza con una línea -----BEGIN."
     result:
       copied_title: "%{profile} copiada a %{machine} como %{name}"
       copied_with_secrets: "Guardado en el almacén de secretos de %{machine}: %{items}. Los hooks y Lua se quedaron aquí."
       item_password: "la contraseña"
       item_tunnel: "las credenciales del túnel SSH"
       item_proxy: "las credenciales del proxy"
+      item_files: "los archivos de claves y certificados"
       copied_plain: "Los hooks y Lua se quedaron aquí."
       durability_title: "Copiada, pero puede no sobrevivir a un fallo"
       durability_body: "%{machine} aplicó la copia y la conserva, pero no pudo sincronizar con el disco el directorio de su almacén. Revisa el disco de la máquina."

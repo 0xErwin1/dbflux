@@ -21,6 +21,7 @@
 //! the shutdown stops the daemon immediately with its own exit code, so an
 //! operator is never trapped behind a bound.
 
+pub(crate) mod carried;
 mod config;
 pub(crate) mod egress;
 pub(crate) mod transport;
@@ -249,7 +250,25 @@ async fn start_serving(
     // C6: a proxy or an SSH tunnel is never a listener on this host. Every
     // connect path, the agents' and the operator's, asks this transport how a
     // profile reaches its database and hands the driver a stream.
-    let transports = std::sync::Arc::new(transport::DaemonTransports::new(&state, store.clone()));
+    let transports = std::sync::Arc::new(transport::DaemonTransports::new(
+        &state,
+        store.clone(),
+        settings.carried_directory().to_path_buf(),
+    ));
+    // Files an earlier run materialized for its connections are gone with
+    // those connections; whatever is left is stale and holds key material. A
+    // directory the daemon cannot trust does not stop it: a connection that
+    // needs carried files is refused with the reason instead, and nothing is
+    // written elsewhere.
+    match transports.carried_root().sweep_stale() {
+        Ok(0) => {}
+        Ok(removed) => {
+            log::warn!("removed {removed} stale carried-file entries left by an earlier run");
+        }
+        Err(reason) => {
+            log::warn!("connections that need carried TLS files will be refused: {reason}")
+        }
+    }
     state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
 
     let agent_policy = PeerPolicy::from_identity_map(settings.identities());

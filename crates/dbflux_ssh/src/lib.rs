@@ -394,6 +394,30 @@ enum EstablishError {
     Other(DbError),
 }
 
+/// What a session authenticates with besides the tunnel's own settings.
+///
+/// A key kept as content (a machine's store holds the key a copy carried) is
+/// handed to the SSH library from memory and never written to a file; a
+/// tunnel with `private_key` set offers that key and nothing else — no agent,
+/// no default key files of whoever runs the process.
+#[derive(Clone, Copy, Default)]
+pub struct SshCredentials<'a> {
+    /// The password, or the passphrase of the key.
+    pub secret: Option<&'a str>,
+    /// The content of the private key, in OpenSSH or PEM text.
+    pub private_key: Option<&'a str>,
+}
+
+impl std::fmt::Debug for SshCredentials<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SshCredentials")
+            .field("secret", &self.secret.map(|_| "[REDACTED]"))
+            .field("private_key", &self.private_key.map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Establish an SSH session using the provided configuration.
 ///
 /// This handles TCP connection, handshake, host-key verification and
@@ -404,7 +428,14 @@ pub fn establish_session(
     config: &SshTunnelConfig,
     secret: Option<&str>,
 ) -> Result<Session, DbError> {
-    flatten_establish_error(establish_session_with_expected_key(config, secret, None))
+    flatten_establish_error(establish_session_with_expected_key(
+        config,
+        SshCredentials {
+            secret,
+            private_key: None,
+        },
+        None,
+    ))
 }
 
 /// Like [`establish_session`], but the server must present the key
@@ -423,7 +454,10 @@ pub fn establish_session_pinned(
 ) -> Result<Session, DbError> {
     flatten_establish_error(establish_session_with_expected_key(
         config,
-        secret,
+        SshCredentials {
+            secret,
+            private_key: None,
+        },
         Some(pinned_fingerprint),
     ))
 }
@@ -438,10 +472,10 @@ fn flatten_establish_error(result: Result<Session, EstablishError>) -> Result<Se
 
 fn establish_session_with_expected_key(
     config: &SshTunnelConfig,
-    secret: Option<&str>,
+    credentials: SshCredentials<'_>,
     expected_host_key: Option<&str>,
 ) -> Result<Session, EstablishError> {
-    establish_session_verified(config, secret, |session, host, port| {
+    establish_session_verified(config, credentials, |session, host, port| {
         host_key::verify_host_key_typed(session, host, port, expected_host_key)
     })
 }
@@ -457,7 +491,7 @@ type HostKeyVerdict = Result<Result<(), SshHostKeyError>, DbError>;
 /// accepted.
 fn establish_session_verified(
     config: &SshTunnelConfig,
-    secret: Option<&str>,
+    credentials: SshCredentials<'_>,
     verify: impl FnOnce(&Session, &str, u16) -> HostKeyVerdict,
 ) -> Result<Session, EstablishError> {
     let total_start = std::time::Instant::now();
@@ -472,10 +506,16 @@ fn establish_session_verified(
     log::info!("[SSH] Phase 3/3: Authenticating as {}", config.user);
     let phase_start = std::time::Instant::now();
 
+    let secret = credentials.secret;
     match &config.auth_method {
         SshAuthMethod::PrivateKey { key_path } => {
-            authenticate_with_key(&session, &config.user, key_path.as_deref(), secret)
-                .map_err(EstablishError::Other)?;
+            match credentials.private_key {
+                Some(private_key) => {
+                    authenticate_with_key_content(&session, &config.user, private_key, secret)
+                }
+                None => authenticate_with_key(&session, &config.user, key_path.as_deref(), secret),
+            }
+            .map_err(EstablishError::Other)?;
         }
         SshAuthMethod::Password => {
             let password = secret
@@ -635,7 +675,14 @@ pub enum SshTestOutcome {
 /// refusals the Settings form renders with their fingerprints and a trust
 /// action.
 pub fn test_tunnel_connection(config: &SshTunnelConfig, secret: Option<&str>) -> SshTestOutcome {
-    match establish_session_with_expected_key(config, secret, None) {
+    match establish_session_with_expected_key(
+        config,
+        SshCredentials {
+            secret,
+            private_key: None,
+        },
+        None,
+    ) {
         Ok(_) => SshTestOutcome::Connected,
         Err(EstablishError::HostKey(error)) => match error {
             SshHostKeyError::Unknown {
@@ -766,6 +813,28 @@ fn expand_tilde(path: &Path) -> std::path::PathBuf {
 // ---------------------------------------------------------------------------
 // Host-key verification and enrollment (C1) live in `host_key`.
 // ---------------------------------------------------------------------------
+
+/// Authenticates with a key held in memory. Nothing else is offered: a key the
+/// operator handed over is the only identity this connection may use.
+fn authenticate_with_key_content(
+    session: &Session,
+    user: &str,
+    private_key: &str,
+    passphrase: Option<&str>,
+) -> Result<(), DbError> {
+    session
+        .userauth_pubkey_memory(user, None, private_key, passphrase)
+        .map_err(|error| {
+            DbError::connection_failed(format!("SSH key authentication failed: {error}"))
+        })?;
+    if session.authenticated() {
+        Ok(())
+    } else {
+        Err(DbError::connection_failed(
+            "SSH key authentication failed: the key was not accepted by the server".to_string(),
+        ))
+    }
+}
 
 fn authenticate_with_key(
     session: &Session,

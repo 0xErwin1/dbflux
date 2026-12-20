@@ -236,3 +236,35 @@ async fn a_proxied_profile_is_counted_while_the_store_is_locked_and_not_once_it_
     let after = peer.call(json!({"op": "store_status"})).await;
     assert_eq!(after["unavailable_profiles"], 0, "{after}");
 }
+
+#[test]
+fn a_profile_that_keeps_only_a_carried_file_in_the_store_waits_for_the_store() {
+    use dbflux_core::{CarriedFileKind, ConnectionProfile, DbConfig};
+    use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
+
+    use crate::operator::copy::normalize_copied_profile;
+    use crate::operator::store_status::needs_the_store;
+
+    let secret = |kind: CarriedFileKind| OperatorSecret {
+        field: kind.secret_name().to_string(),
+        value: SecretValue::new(
+            "-----BEGIN CERTIFICATE-----\nMIIBplanted\n-----END CERTIFICATE-----\n",
+        ),
+    };
+    let plain = ConnectionProfile::new("plain", DbConfig::default_postgres());
+    assert!(!needs_the_store(&plain));
+
+    let mut profile = ConnectionProfile::new("carried", DbConfig::default_postgres());
+    profile.config.set_carried_file_path(
+        CarriedFileKind::TlsRootCa,
+        Some("/desktop/pki/root".to_string()),
+    );
+    let normalized =
+        normalize_copied_profile(profile, vec![secret(CarriedFileKind::TlsRootCa)], None)
+            .expect("the copy is accepted");
+
+    assert!(
+        needs_the_store(&normalized.profile),
+        "a profile whose CA lives in the store cannot connect while it is locked"
+    );
+}

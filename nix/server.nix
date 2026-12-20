@@ -72,6 +72,8 @@ craneLib.buildPackage (
       for unit in dbflux-server.service dbflux-server-agent.socket dbflux-server-operator.socket; do
         install -m 0644 ${../packaging/systemd}/$unit "$unit_dir/$unit"
       done
+      install -d $out/lib/tmpfiles.d
+      install -m 0644 ${../packaging/systemd/dbflux-server.tmpfiles.conf} $out/lib/tmpfiles.d/dbflux-server.conf
       install -m 0644 ${../packaging/systemd/physical-tpm.conf.example} "$share_dir/physical-tpm.conf.example"
       for example in daemon.toml.example authorized_keys.agent.example authorized_keys.operator.example; do
         install -m 0644 ${../packaging/headless}/$example "$share_dir/$example"

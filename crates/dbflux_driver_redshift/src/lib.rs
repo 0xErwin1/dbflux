@@ -12,9 +12,11 @@
 pub mod connection;
 pub mod dialect;
 pub mod driver;
+pub(crate) mod egress;
 pub mod error_formatter;
 pub(crate) mod introspection;
 mod table_views;
+mod transport;
 pub mod types;
 
 pub use dialect::RedshiftDialect;

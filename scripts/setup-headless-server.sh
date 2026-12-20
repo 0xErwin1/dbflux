@@ -57,6 +57,7 @@ readonly STATE_DIR="${STATE_ROOT}/dbflux"
 readonly STORE_FILE="${STATE_DIR}/store.db"
 readonly SSH_HOME_ROOT="${DBFLUX_SSH_HOME_ROOT:-/var/lib/dbflux-ssh}"
 readonly UNIT_DIR="/etc/systemd/system"
+readonly TMPFILES_DIR="/etc/tmpfiles.d"
 # The release signing public key, armored, committed by the maintainer. The
 # script never fetches it: a key downloaded next to the artifacts would vouch
 # for itself.
@@ -510,6 +511,13 @@ install_units() {
         install -m 0644 -o root -g root "${PACKAGING_DIRECTORY}/systemd/${unit}" "${UNIT_DIR}/${unit}"
     done
     note "installed systemd units in $UNIT_DIR"
+    # The tmpfs directory for carried TLS files (C5): systemd recreates it at
+    # every boot from this file, and it is created now for the running system.
+    install -d -m 0755 -o root -g root "$TMPFILES_DIR"
+    install -m 0644 -o root -g root "${PACKAGING_DIRECTORY}/systemd/dbflux-server.tmpfiles.conf" \
+        "${TMPFILES_DIR}/dbflux-server.conf"
+    systemd-tmpfiles --create "${TMPFILES_DIR}/dbflux-server.conf"
+    note "created /run/dbflux-carried for the TLS files a connection carries"
 }
 
 operator_uid() {
@@ -526,6 +534,7 @@ write_daemon_config() {
     cat >"$temporary" <<CONFIG
 # Written by setup-headless-server.sh. See docs/HEADLESS_SERVER.md.
 socket_directory = "/run/dbflux"
+carried_directory = "/run/dbflux-carried"
 store_path = "${STORE_FILE}"
 agents_group = "${AGENTS_GROUP}"
 operator_group = "${OPERATOR_GROUP}"

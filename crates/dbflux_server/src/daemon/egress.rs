@@ -5,8 +5,8 @@
 //! its database at startup, or received through an operator copy:
 //!
 //! - A profile whose driver has a strict gate (PostgreSQL, MySQL and MariaDB,
-//!   and the AWS SDK drivers: DynamoDB, CloudWatch Logs, S3 and AWS Secrets
-//!   Manager) gets the gate's connection setting turned on, so the driver
+//!   Redshift, SQL Server and the AWS SDK drivers: DynamoDB, CloudWatch Logs,
+//!   S3 and AWS Secrets Manager) gets the gate's connection setting turned on, so the driver
 //!   refuses every mode that does not verify the server, naming the mode.
 //!   The setting's key is the driver's own constant, re-exported for this
 //!   purpose; the daemon never repeats the string.
@@ -43,6 +43,10 @@ const GATED_DRIVERS: &[&str] = &[
     "s3",
     #[cfg(feature = "aws_secrets")]
     "aws_secrets",
+    #[cfg(feature = "redshift")]
+    "redshift",
+    #[cfg(feature = "mssql")]
+    "mssql",
 ];
 
 /// The connection setting that turns on a driver's strict egress gate, or
@@ -61,6 +65,10 @@ fn strict_setting_of(driver_id: &str) -> Option<&'static str> {
         "s3" => Some(dbflux_driver_s3::STRICT_EGRESS_TLS_SETTING),
         #[cfg(feature = "aws_secrets")]
         "aws_secrets" => Some(dbflux_driver_aws_secrets::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "redshift")]
+        "redshift" => Some(dbflux_driver_redshift::driver::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "mssql")]
+        "mssql" => Some(dbflux_driver_mssql::driver::STRICT_EGRESS_TLS_SETTING),
         _ => None,
     }
 }
@@ -75,6 +83,10 @@ pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
         "postgres" => Some(dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING),
         #[cfg(feature = "mysql")]
         "mysql" | "mariadb" => Some(dbflux_driver_mysql::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "redshift")]
+        "redshift" => Some(dbflux_driver_redshift::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "mssql")]
+        "mssql" => Some(dbflux_driver_mssql::driver::SSH_HOST_KEY_PIN_SETTING),
         _ => None,
     }
 }
