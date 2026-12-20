@@ -2,9 +2,9 @@
 //! they ask the workspace to open, how a request reaches the machine, and the
 //! pieces of the layout the boards repeat.
 
-use bolt::primitives::BodySegment;
 use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry};
 use dbflux_components::icons::AppIcon;
+use dbflux_components::primitives::BodySegment;
 use dbflux_components::primitives::{BannerVariant, Icon, Text};
 use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing};
 use dbflux_driver_remote::sanitize_machine_text;
@@ -150,7 +150,7 @@ pub(super) fn code_banner(
         BannerVariant::Warning => AppIcon::Lock,
         _ => AppIcon::TriangleAlert,
     };
-    bolt::primitives::BannerBlock::new(variant, title)
+    dbflux_components::primitives::BannerBlock::new(variant, title)
         .id(id)
         .default_icon(icon)
         .with_body_segments(BodySegment::split_code(body, code))

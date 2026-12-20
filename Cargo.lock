@@ -4399,7 +4399,6 @@ name = "dbflux_ui_sidebar"
 version = "0.13.0-dev.0"
 dependencies = [
  "async-trait",
- "bolt",
  "dbflux_app",
  "dbflux_components",
  "dbflux_core",

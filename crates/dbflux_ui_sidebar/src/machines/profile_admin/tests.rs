@@ -1232,7 +1232,7 @@ fn the_approvals_follow_up_points_with_an_arrow(cx: &mut TestAppContext) {
 
 #[test]
 fn each_refusal_body_names_its_error_code_as_a_monospace_span() {
-    use bolt::primitives::BodySegment;
+    use dbflux_components::primitives::BodySegment;
 
     for (key, code) in [
         ("machines.admin.remove.store_locked_body", "secrets_locked"),
