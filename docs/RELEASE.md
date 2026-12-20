@@ -256,8 +256,8 @@ gets the warning only.
 
 | Current signing subkey | |
 |---|---|
-| Fingerprint | `5EEF 2B01 313B 230C F745  BEE9 A082 3E60 FB3E 5DA2` |
-| Primary key | `B39E B98E 8860 DAFB 0567  0073 A614 B7D2 5134 987A` |
+| Fingerprint | `4349 5179 6B50 9651 132B  4AE4 B788 C43A 4EE5 2371` |
+| Primary key | `9128 684B D722 C1DF 5135  8B86 3B61 55AC B5D0 7E49` |
 | Public key | `packaging/keys/dbflux-release-signing.asc` |
 
 #### Creating the signing subkey and loading the CI configuration (maintainer)
