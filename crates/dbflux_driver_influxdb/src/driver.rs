@@ -3,7 +3,7 @@
 //! Registers the driver with metadata and implements the `DbDriver` trait.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
@@ -12,6 +12,8 @@ use dbflux_core::{
     FormSection, FormTab, FormValues, Icon, InfluxVersion, QueryLanguage, SelectOption,
     TransferFamily, field, field_required, when_field_equals, with_default, with_help,
 };
+
+use dbflux_egress_http::EgressPolicy;
 
 use crate::connection::InfluxConnection;
 use crate::http::{AuthCreds, HttpClient};
@@ -31,6 +33,7 @@ pub static INFLUXDB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| Driver
     deployment_class: None,
     query_language: QueryLanguage::InfluxQuery,
     capabilities: DriverCapabilities::AUTHENTICATION
+        | DriverCapabilities::PROVIDED_STREAM
         | DriverCapabilities::MULTIPLE_DATABASES
         | DriverCapabilities::PAGINATION
         | DriverCapabilities::EXPORT_CSV
@@ -303,33 +306,18 @@ impl DbDriver for InfluxDriver {
         password: Option<&SecretString>,
         _ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let DbConfig::InfluxDB {
-            version,
-            url,
-            org,
-            default_bucket,
-            user,
-            ..
-        } = &profile.config
-        else {
-            return Err(DbError::InvalidProfile(
-                "Expected InfluxDB configuration".to_string(),
-            ));
-        };
+        let egress = EgressPolicy::from_settings(profile.connection_settings.as_ref())?;
+        connect_with_egress(profile, password, &egress)
+    }
 
-        let auth = build_auth_creds(user.as_deref(), *version, password)?;
-        let default_language = default_language_for_version(*version);
-
-        let http = HttpClient::new(url.clone(), auth, *version)
-            .map_err(|e| DbError::connection_failed(e.to_string()))?;
-
-        Ok(Box::new(InfluxConnection::new(
-            http,
-            *version,
-            default_language,
-            default_bucket.clone(),
-            org.clone(),
-        )))
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        connect_with_egress(profile, password, &EgressPolicy::through(transport))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -356,6 +344,40 @@ impl DbDriver for InfluxDriver {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+fn connect_with_egress(
+    profile: &ConnectionProfile,
+    password: Option<&SecretString>,
+    egress: &EgressPolicy,
+) -> Result<Box<dyn Connection>, DbError> {
+    let DbConfig::InfluxDB {
+        version,
+        url,
+        org,
+        default_bucket,
+        user,
+        ..
+    } = &profile.config
+    else {
+        return Err(DbError::InvalidProfile(
+            "Expected InfluxDB configuration".to_string(),
+        ));
+    };
+
+    let auth = build_auth_creds(user.as_deref(), *version, password)?;
+    let default_language = default_language_for_version(*version);
+
+    let http = HttpClient::with_egress(url.clone(), auth, *version, egress)
+        .map_err(|e| DbError::connection_failed(e.to_string()))?;
+
+    Ok(Box::new(InfluxConnection::new(
+        http,
+        *version,
+        default_language,
+        default_bucket.clone(),
+        org.clone(),
+    )))
+}
 
 /// Build the correct `AuthCreds` for the given version, optional username (v1 only),
 /// and optional password/token secret.
@@ -817,6 +839,213 @@ mod tests {
         match creds {
             AuthCreds::Token(t) => assert_eq!(t, "influx-token"),
             other => panic!("expected Token auth, got {:?}", other),
+        }
+    }
+
+    mod egress {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use dbflux_core::secrecy::SecretString;
+        use dbflux_core::{
+            ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, InfluxVersion,
+        };
+        use dbflux_egress_http::testing::{TlsHop, reply};
+
+        use crate::driver::{INFLUXDB_METADATA, InfluxDriver};
+
+        fn profile(url: &str, egress_tls: Option<&str>) -> ConnectionProfile {
+            let mut profile = ConnectionProfile::new(
+                "influx",
+                DbConfig::InfluxDB {
+                    version: InfluxVersion::V2,
+                    url: url.to_string(),
+                    org: Some("org".to_string()),
+                    default_bucket: None,
+                    retention_policy: None,
+                    user: None,
+                    request_timeout_seconds: None,
+                },
+            );
+            if let Some(value) = egress_tls {
+                profile.connection_settings = Some(
+                    [(
+                        crate::STRICT_EGRESS_TLS_SETTING.to_string(),
+                        value.to_string(),
+                    )]
+                    .into(),
+                );
+            }
+            profile
+        }
+
+        fn token() -> SecretString {
+            SecretString::new("secret-token".into())
+        }
+
+        /// A loopback HTTP server that counts the requests it answered.
+        fn serve() -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("address"));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut buffer = [0_u8; 4096];
+                    if stream.read(&mut buffer).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .ok();
+                }
+            });
+            (url, requests)
+        }
+
+        #[test]
+        fn the_driver_takes_a_provided_stream_and_names_its_gate() {
+            assert!(
+                INFLUXDB_METADATA
+                    .capabilities
+                    .contains(DriverCapabilities::PROVIDED_STREAM)
+            );
+            assert_eq!(crate::STRICT_EGRESS_TLS_SETTING, "egress_tls");
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_http_unconditionally() {
+            let (url, requests) = serve();
+
+            let error = InfluxDriver::new()
+                .connect_with_secrets(&profile(&url, Some("true")), Some(&token()), None)
+                .err()
+                .unwrap();
+
+            assert!(error.to_string().contains("https://"), "{error}");
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_a_url_it_cannot_read() {
+            let error = InfluxDriver::new()
+                .connect_with_secrets(&profile("not a url", Some("true")), Some(&token()), None)
+                .err()
+                .unwrap();
+
+            assert!(error.to_string().contains("https://"), "{error}");
+        }
+
+        #[test]
+        fn a_flag_that_is_not_a_boolean_refuses_the_connection() {
+            let error = InfluxDriver::new()
+                .connect_with_secrets(
+                    &profile("http://127.0.0.1:1", Some("1")),
+                    Some(&token()),
+                    None,
+                )
+                .err()
+                .unwrap();
+
+            assert!(matches!(error, DbError::InvalidProfile(_)), "{error:?}");
+        }
+
+        #[test]
+        fn a_desktop_profile_keeps_talking_http() {
+            let (url, requests) = serve();
+
+            for setting in [None, Some("false")] {
+                let connection = InfluxDriver::new()
+                    .connect_with_secrets(&profile(&url, setting), Some(&token()), None)
+                    .unwrap_or_else(|error| panic!("{setting:?}: {error}"));
+                connection.ping().expect("ping over http");
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        fn a_hop_reaches_the_real_host_over_verified_tls_with_the_token() {
+            let hop = TlsHop::trusted(
+                &["influx.example.test"],
+                Arc::new(|_| reply(200, &[], b"{}")),
+            );
+
+            let connection = InfluxDriver::new()
+                .connect_with_transport(
+                    &profile("https://influx.example.test:8086", None),
+                    Some(&token()),
+                    None,
+                    hop.dialer.clone(),
+                )
+                .unwrap();
+            connection.ping().unwrap();
+
+            assert_eq!(
+                hop.dialed(),
+                vec![("influx.example.test".to_string(), 8086)]
+            );
+            assert_eq!(
+                hop.server_names(),
+                vec![Some("influx.example.test".to_string())]
+            );
+            let request = &hop.requests()[0];
+            assert_eq!(request.path, "/api/v2/buckets");
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "authorization" && value == "Token secret-token")
+            );
+        }
+
+        #[test]
+        fn a_hop_makes_the_connection_strict_whatever_the_profile_says() {
+            let hop = TlsHop::trusted(
+                &["influx.example.test"],
+                Arc::new(|_| reply(200, &[], b"{}")),
+            );
+
+            let error = InfluxDriver::new()
+                .connect_with_transport(
+                    &profile("http://influx.example.test:8086", Some("false")),
+                    Some(&token()),
+                    None,
+                    hop.dialer.clone(),
+                )
+                .err()
+                .unwrap();
+
+            assert!(error.to_string().contains("https://"), "{error}");
+            assert!(hop.dialed().is_empty());
+        }
+
+        #[test]
+        fn a_certificate_nobody_trusts_is_refused_on_the_first_request() {
+            let hop = TlsHop::untrusted(
+                &["influx.example.test"],
+                Arc::new(|_| reply(200, &[], b"{}")),
+            );
+            let connection = InfluxDriver::new()
+                .connect_with_transport(
+                    &profile("https://influx.example.test:8086", None),
+                    Some(&token()),
+                    None,
+                    hop.dialer.clone(),
+                )
+                .unwrap();
+
+            let error = connection.ping().unwrap_err();
+
+            assert!(
+                error.to_string().to_lowercase().contains("certificate"),
+                "{error}"
+            );
+            assert!(hop.requests().is_empty());
         }
     }
 }
