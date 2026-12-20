@@ -25,7 +25,9 @@ use dbflux_core::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use uuid::Uuid;
 
-use super::{StreamRoute, connect as connect_over_transport};
+use super::StreamRoute;
+#[cfg(unix)]
+use super::connect as connect_over_transport;
 use crate::MssqlDriver;
 use crate::driver::egress::STRICT_EGRESS_TLS_SETTING;
 use crate::driver::{
