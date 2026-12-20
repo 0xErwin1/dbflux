@@ -19,6 +19,7 @@ use dbflux_ipc::{
     },
 };
 use std::{
+    io,
     os::unix::net::UnixStream,
     sync::{Arc, mpsc},
     thread,
@@ -27,24 +28,23 @@ use std::{
 use uuid::Uuid;
 
 /// Serves one request on a private socket pair and returns the reply body.
-fn exchange(executions: &Arc<McpExecutions>, body: IpcMessage) -> IpcResponse {
-    let (mut client, server) = UnixStream::pair().expect("private socket pair");
-    client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("read bound");
+fn exchange(executions: &Arc<McpExecutions>, body: IpcMessage) -> io::Result<IpcResponse> {
+    let (mut client, server) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_secs(10)))?;
     let (commands, _receive) = mpsc::channel();
     let handler = thread::spawn({
         let executions = executions.clone();
-        move || handle_connection(server, &commands, "fixture-token", &executions).expect("handler")
+        move || handle_connection(server, &commands, "fixture-token", &executions)
     });
     framing::send_msg(
         &mut client,
         &AppControlRequest::new(1, Some("fixture-token".into()), body),
-    )
-    .expect("request");
-    let response: AppControlResponse = framing::recv_msg(&mut client).expect("reply");
-    handler.join().expect("handler");
-    response.body
+    )?;
+    let response: AppControlResponse = framing::recv_msg(&mut client)?;
+    handler
+        .join()
+        .map_err(|_| io::Error::other("connection handler panicked"))??;
+    Ok(response.body)
 }
 
 fn registration(execution_id: Uuid) -> McpExecutionRegistration {
@@ -58,7 +58,7 @@ fn registration(execution_id: Uuid) -> McpExecutionRegistration {
 }
 
 #[test]
-fn a_build_without_telemetry_answers_the_usage_messages_as_unavailable() {
+fn a_build_without_telemetry_answers_the_usage_messages_as_unavailable() -> io::Result<()> {
     let executions = Arc::new(McpExecutions::new());
 
     assert_eq!(
@@ -67,7 +67,7 @@ fn a_build_without_telemetry_answers_the_usage_messages_as_unavailable() {
             IpcMessage::BeginMcpToolUsage {
                 session_nonce: Uuid::new_v4(),
             }
-        ),
+        )?,
         IpcResponse::McpToolUsageCapability { capability: None }
     );
     assert_eq!(
@@ -78,13 +78,14 @@ fn a_build_without_telemetry_answers_the_usage_messages_as_unavailable() {
                 capability: Uuid::new_v4(),
                 success: true,
             }
-        ),
+        )?,
         IpcResponse::McpToolUsageFinished { accepted: false }
     );
+    Ok(())
 }
 
 #[test]
-fn a_build_without_telemetry_still_shows_and_cancels_mcp_executions() {
+fn a_build_without_telemetry_still_shows_and_cancels_mcp_executions() -> io::Result<()> {
     let executions = Arc::new(McpExecutions::new());
     let execution_id = Uuid::now_v7();
     let poll = || IpcMessage::PollMcpExecution {
@@ -104,11 +105,11 @@ fn a_build_without_telemetry_still_shows_and_cancels_mcp_executions() {
                 profile_name: None,
                 classification: ExecutionClassification::Read,
             }
-        ),
+        )?,
         IpcResponse::McpExecutionRegistered { accepted: true }
     );
     assert_eq!(
-        exchange(&executions, poll()),
+        exchange(&executions, poll())?,
         IpcResponse::McpExecutionCancelRequested { cancel: false },
         "nobody asked for a cancel yet"
     );
@@ -119,7 +120,7 @@ fn a_build_without_telemetry_still_shows_and_cancels_mcp_executions() {
         CancelOutcome::Requested
     );
     assert_eq!(
-        exchange(&executions, poll()),
+        exchange(&executions, poll())?,
         IpcResponse::McpExecutionCancelRequested { cancel: true }
     );
     assert_eq!(
@@ -130,11 +131,11 @@ fn a_build_without_telemetry_still_shows_and_cancels_mcp_executions() {
                 status: McpExecutionStatus::Completed,
                 cancel_outcome: None,
             }
-        ),
+        )?,
         IpcResponse::McpExecutionFinished { accepted: true }
     );
     assert_eq!(
-        exchange(&executions, poll()),
+        exchange(&executions, poll())?,
         IpcResponse::McpExecutionCancelRequested { cancel: false },
         "a settled execution offers no cancel"
     );
@@ -146,8 +147,10 @@ fn a_build_without_telemetry_still_shows_and_cancels_mcp_executions() {
                 status: McpExecutionStatus::Completed,
                 cancel_outcome: None,
             }
-        ),
+        )?,
         IpcResponse::McpExecutionFinished { accepted: false },
         "the finish is only accepted once"
     );
+
+    Ok(())
 }
