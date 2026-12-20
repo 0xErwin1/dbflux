@@ -703,7 +703,7 @@ fn the_refusal_for_an_https_proxy_names_the_proxy_and_promises_no_clear_text() {
 #[cfg(not(unix))]
 #[test]
 fn an_https_proxy_is_refused_before_the_proxy_is_contacted() {
-    let proxy = FakeProxy::spawn_unreached(|_| Vec::new());
+    let proxy = FakeProxy::<Vec<u8>>::spawn_unreached(|_| Vec::new());
     let dialer = ProxyDialer::from_profile(
         &profile(ProxyKind::Https, proxy.port, ProxyAuth::None),
         None,
