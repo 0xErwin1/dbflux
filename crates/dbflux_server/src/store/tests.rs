@@ -2665,3 +2665,145 @@ fn a_batch_publishes_one_generation() {
     assert_eq!(read_u64(&path, super::format::GENERATION_OFFSET), 2);
     drop(directory);
 }
+
+#[test]
+fn removing_one_entry_leaves_every_other_entry_and_the_profile_bound_ones() {
+    let (directory, path) = fixture();
+    init_store(&path);
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    for (profile, name, value) in [
+        ("p-1", "alpha", "one"),
+        ("p-1", "beta", "two"),
+        ("p-2", "alpha", "three"),
+    ] {
+        unlocked
+            .set(profile, name, &secrecy::SecretString::from(value))
+            .expect("set an entry");
+    }
+    let generation = read_u64(&path, super::format::GENERATION_OFFSET);
+
+    unlocked.remove_entry("p-1", "alpha").expect("remove it");
+
+    assert!(matches!(
+        unlocked.get("p-1", "alpha"),
+        Err(StoreError::NotFound { .. })
+    ));
+    assert_eq!(
+        unlocked.get("p-1", "beta").expect("kept").expose_secret(),
+        "two"
+    );
+    assert_eq!(
+        unlocked.get("p-2", "alpha").expect("kept").expose_secret(),
+        "three",
+        "another profile's entry of the same name stays"
+    );
+    assert_eq!(
+        read_u64(&path, super::format::GENERATION_OFFSET),
+        generation + 1,
+        "the removal is one new publication"
+    );
+    drop(directory);
+}
+
+#[test]
+fn removing_an_entry_that_is_not_stored_is_not_found_and_publishes_nothing() {
+    let (directory, path) = store_with_entry();
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    let before = std::fs::read(&path).expect("read the store");
+
+    let Err(StoreError::NotFound { name, profile_id }) = unlocked.remove_entry("p-1", "beta")
+    else {
+        panic!("a missing entry is its own refusal");
+    };
+
+    assert_eq!((name.as_str(), profile_id.as_str()), ("beta", "p-1"));
+    assert_eq!(std::fs::read(&path).expect("read again"), before);
+    drop(directory);
+}
+
+#[test]
+fn the_entry_listing_names_profiles_and_entries_and_never_a_value() {
+    let (directory, path) = fixture();
+    init_store(&path);
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    unlocked
+        .set(
+            "p-2",
+            "token",
+            &secrecy::SecretString::from("listed-value-9c1"),
+        )
+        .expect("set");
+    unlocked
+        .set(
+            "p-1",
+            "alpha",
+            &secrecy::SecretString::from("other-value-9c1"),
+        )
+        .expect("set");
+
+    let names = unlocked.entry_names().expect("list");
+
+    assert_eq!(
+        names,
+        vec![
+            ("p-1".to_string(), "alpha".to_string()),
+            ("p-2".to_string(), "token".to_string()),
+        ]
+    );
+    assert!(!format!("{names:?}").contains("-9c1"));
+    drop(directory);
+}
+
+#[test]
+fn a_batch_can_replace_some_entries_and_remove_others_in_one_publication() {
+    let (directory, path) = fixture();
+    init_store(&path);
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    unlocked
+        .set("p-1", "key", &secrecy::SecretString::from("old key"))
+        .expect("set");
+    unlocked
+        .set(
+            "p-1",
+            "passphrase",
+            &secrecy::SecretString::from("old passphrase"),
+        )
+        .expect("set");
+    unlocked
+        .set(
+            "p-2",
+            "passphrase",
+            &secrecy::SecretString::from("other profile"),
+        )
+        .expect("set");
+    let generation = read_u64(&path, super::format::GENERATION_OFFSET);
+    let new_key = secrecy::SecretString::from("new key");
+
+    unlocked
+        .set_batch_removing("p-1", &[("key", &new_key)], &["passphrase", "never-stored"])
+        .expect("replace and remove");
+
+    assert_eq!(
+        unlocked
+            .get("p-1", "key")
+            .expect("replaced")
+            .expose_secret(),
+        "new key"
+    );
+    assert!(matches!(
+        unlocked.get("p-1", "passphrase"),
+        Err(StoreError::NotFound { .. })
+    ));
+    assert_eq!(
+        unlocked
+            .get("p-2", "passphrase")
+            .expect("another profile's entry stays")
+            .expose_secret(),
+        "other profile"
+    );
+    assert_eq!(
+        read_u64(&path, super::format::GENERATION_OFFSET),
+        generation + 1
+    );
+    drop(directory);
+}

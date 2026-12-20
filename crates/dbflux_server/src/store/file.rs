@@ -429,6 +429,70 @@ impl UnlockedStore {
         self.publish(header, entries)
     }
 
+    /// Replaces the entries of `batch` and removes the entries named in
+    /// `removals`, in one publication: an operator who replaces a key with one
+    /// that has no passphrase must not leave the old passphrase behind, and
+    /// must not be left with the key replaced and the passphrase not. A name
+    /// in `removals` that is not stored is not an error.
+    pub fn set_batch_removing(
+        &self,
+        profile_id: &str,
+        batch: &[(&str, &SecretString)],
+        removals: &[&str],
+    ) -> Result<(), StoreError> {
+        validate_batch(profile_id, batch)?;
+        if batch.is_empty() && removals.is_empty() {
+            return Ok(());
+        }
+
+        let _lock = lock_store(&self.path)?;
+        let (header, mut entries) = self.load()?;
+        entries.retain(|entry| {
+            !(entry.profile_id == profile_id.as_bytes()
+                && removals.iter().any(|name| entry.name == name.as_bytes()))
+        });
+        for (name, secret) in batch {
+            let sealed = self.seal_entry(&header, profile_id, name, secret)?;
+            entries.retain(|entry| {
+                !(entry.name == sealed.name && entry.profile_id == sealed.profile_id)
+            });
+            entries.push(sealed);
+        }
+        self.publish(header, entries)
+    }
+
+    /// Removes one entry bound to `profile_id`; [`StoreError::NotFound`] when
+    /// it is not stored.
+    pub fn remove_entry(&self, profile_id: &str, name: &str) -> Result<(), StoreError> {
+        let _lock = lock_store(&self.path)?;
+        let (header, mut entries) = self.load()?;
+        let before = entries.len();
+        entries.retain(|entry| {
+            !(entry.profile_id == profile_id.as_bytes() && entry.name == name.as_bytes())
+        });
+        if entries.len() == before {
+            return Err(StoreError::NotFound {
+                name: name.to_string(),
+                profile_id: profile_id.to_string(),
+            });
+        }
+        self.publish(header, entries)
+    }
+
+    /// The `(profile id, name)` of every entry, never a value.
+    pub fn entry_names(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let (_header, entries) = self.load()?;
+        Ok(entries
+            .iter()
+            .map(|entry| {
+                (
+                    String::from_utf8_lossy(&entry.profile_id).into_owned(),
+                    String::from_utf8_lossy(&entry.name).into_owned(),
+                )
+            })
+            .collect())
+    }
+
     /// Publishes `entries` after `mutate` changed the records without sealing
     /// them again, the way a holder of the file (not of the keys) could not:
     /// it lets a test reach the AEAD bindings underneath the region digest.
