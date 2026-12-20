@@ -5,6 +5,7 @@ mod menu;
 pub(crate) mod model;
 mod panel;
 mod pin_dialog;
+mod profile_admin;
 #[cfg(test)]
 mod test_support;
 pub(crate) mod tree;
@@ -15,8 +16,12 @@ pub use copy_dialog::{CopyConnectionDialog, CopyMachineEvent};
 pub use link_dialog::{LinkMachineClosed, LinkMachineDialog};
 pub use model::MachineAction;
 pub(crate) use model::MachineRow;
+pub(crate) use panel::RemoteBusy;
 pub use panel::{MachinesPanel, MachinesPanelEvent};
 pub use pin_dialog::{PinProblemClosed, PinProblemDialog};
+pub use profile_admin::{
+    AdminTarget, RemoteAdminEvent, RemoveRemoteProfileDialog, ReplaceRemoteSecretDialog,
+};
 pub use unlink_dialog::{UnlinkMachineClosed, UnlinkMachineDialog};
 pub use unlock_dialog::{UnlockMachineClosed, UnlockMachineDialog};
 

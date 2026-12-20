@@ -729,7 +729,19 @@ impl Sidebar {
                         if self.app_state.read(cx).is_remote_profile(profile_id)
                 );
                 if is_remote {
-                    return Self::remote_profile_menu(is_connected, connect_failed);
+                    let admin = match parse_node_id(item_id) {
+                        Some(SchemaNodeId::Profile { profile_id }) => self
+                            .app_state
+                            .read(cx)
+                            .remote_profile(profile_id)
+                            .is_some_and(|entry| {
+                                self.machines
+                                    .read(cx)
+                                    .supports_profile_admin(&entry.machine_id)
+                            }),
+                        _ => false,
+                    };
+                    return Self::remote_profile_menu(is_connected, connect_failed, admin);
                 }
 
                 if is_connected {
@@ -2062,6 +2074,16 @@ impl Sidebar {
             ContextMenuAction::Export => {
                 if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
                     cx.emit(SidebarEvent::RequestExportConnection { profile_id });
+                }
+            }
+            ContextMenuAction::ReplaceRemoteSecret => {
+                if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
+                    cx.emit(SidebarEvent::RequestReplaceRemoteSecret { profile_id });
+                }
+            }
+            ContextMenuAction::RemoveRemoteProfile => {
+                if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
+                    cx.emit(SidebarEvent::RequestRemoveRemoteProfile { profile_id });
                 }
             }
             ContextMenuAction::CopyToMachine => {

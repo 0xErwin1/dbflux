@@ -45,6 +45,7 @@ mod limits;
 mod listing;
 mod paging;
 mod policy;
+mod profile_admin;
 mod profile_copy;
 mod refusals;
 mod schema;
@@ -76,6 +77,7 @@ pub use limits::{
     CANCEL_BURST, CANCELS_PER_SECOND, MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID,
     REQUEST_BURST, REQUESTS_PER_SECOND,
 };
+pub use profile_admin::AgentSessions;
 pub use server::OperatorServer;
 pub use unlock::UNLOCK_FREE_ATTEMPTS;
 
@@ -119,6 +121,7 @@ struct ClientFeatures {
     store_status: bool,
     push_events: bool,
     approval_detail: bool,
+    profile_admin: bool,
 }
 
 impl ClientFeatures {
@@ -132,6 +135,7 @@ impl ClientFeatures {
             store_status: capabilities.contains(&OperatorCapability::StoreStatus),
             push_events: capabilities.contains(&OperatorCapability::PushEvents),
             approval_detail: capabilities.contains(&OperatorCapability::ApprovalDetail),
+            profile_admin: capabilities.contains(&OperatorCapability::ProfileAdmin),
         }
     }
 }

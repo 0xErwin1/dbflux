@@ -38,7 +38,7 @@ pub use mutation_confirm::{
 };
 pub use parts::{
     inline_code, modal_code, modal_emphasised, modal_field, modal_form_row, modal_frame,
-    modal_hint, modal_lead, modal_value_field,
+    modal_hint, modal_lead, modal_value_field, modal_warning_edge,
 };
 pub use schema_drift::{ModalSchemaDrift, SchemaDriftDismissed, SchemaDriftRefresh};
 pub use tunnel_auth::{

@@ -181,6 +181,16 @@ pub enum StoreCommand {
 
     /// Add or replace one named secret, bound to the profile it belongs to.
     Set(StoreSetArgs),
+
+    /// Remove one named secret bound to a profile: the offline revocation of
+    /// a credential, for a daemon that is down or an operator without the
+    /// desktop. It works while the daemon runs; the store's file lock orders
+    /// the two writers.
+    Remove(StoreRemoveArgs),
+
+    /// List the entries the store holds, as profile id and name. Never a
+    /// value.
+    List(StoreListArgs),
 }
 
 /// Arguments of `dbflux-server store init`.
@@ -265,6 +275,35 @@ pub struct StoreSetArgs {
     /// Read the secret from file descriptor FD instead of the terminal.
     #[arg(long, value_name = "FD")]
     pub fd: Option<i32>,
+
+    /// Path of the store file.
+    #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]
+    pub store: PathBuf,
+}
+
+/// Arguments of `dbflux-server store remove`.
+#[cfg(unix)]
+#[derive(Debug, Args)]
+pub struct StoreRemoveArgs {
+    /// Name of the secret entry to remove.
+    pub name: String,
+
+    /// The profile id the entry is bound to.
+    #[arg(long, value_name = "ID")]
+    pub profile: String,
+
+    /// Path of the store file.
+    #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]
+    pub store: PathBuf,
+}
+
+/// Arguments of `dbflux-server store list`.
+#[cfg(unix)]
+#[derive(Debug, Args)]
+pub struct StoreListArgs {
+    /// Only the entries bound to this profile id.
+    #[arg(long, value_name = "ID")]
+    pub profile: Option<String>,
 
     /// Path of the store file.
     #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]

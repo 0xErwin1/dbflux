@@ -125,6 +125,9 @@ pub(super) struct TreeRenderParams {
     pub failure_details: HashMap<Uuid, ConnectionFailure>,
     /// Profiles with a connect attempt in progress.
     pub connecting: HashSet<Uuid>,
+    /// Profiles of a linked machine whose removal or credential replacement
+    /// the machine has not answered yet (11, 12).
+    pub remote_busy: HashMap<Uuid, crate::machines::RemoteBusy>,
     /// Code-generation capabilities of each connected profile's driver.
     pub code_gen_capabilities: HashMap<Uuid, CodeGenCapabilities>,
     pub active_id: Option<Uuid>,
@@ -431,6 +434,7 @@ pub(super) fn render_tree_item(
             (entry.label.clone(), None)
         };
 
+    let remote_busy = profile_id.and_then(|id| params.remote_busy.get(&id).copied());
     let is_connecting = profile_id.is_some_and(|id| params.connecting.contains(&id));
     let connecting_tooltip: Option<SharedString> = is_connecting
         .then(|| SharedString::from(crate::labels::profile_connecting_label(&entry.label)));
@@ -755,6 +759,17 @@ pub(super) fn render_tree_item(
                                     .child(text),
                                 None => badge.child(StatusIndicator::new(status).label(text)),
                             }),
+                    )
+                })
+                .when_some(remote_busy, |el, busy| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("remote-busy-{item_id}")))
+                            .flex_shrink_0()
+                            .ml(TreeMetrics::GAP)
+                            .text_size(ShellMetrics::ROW_STATUS_FONT)
+                            .text_color(theme.muted_foreground)
+                            .child(dbflux_i18n::t!(busy.label_key())),
                     )
                 })
                 .when_some(connecting_tooltip, |el, tooltip| {

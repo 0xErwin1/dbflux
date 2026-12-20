@@ -1,0 +1,288 @@
+//! Administering a connection that lives on a machine (11, 12): the requests
+//! that remove it or replace one of its stored credentials, the reading of the
+//! machine's answer into the states the dialogs show, and the checks that
+//! keep a value of the wrong shape from ever leaving this computer.
+//!
+//! The machine decides. Nothing here reads a rule about the connection from
+//! anywhere but the machine's own `profile_impact` answer, and a refusal is
+//! shown as the machine gave it.
+
+use dbflux_ipc::daemon_socket::{
+    ConfirmationChallenge, OperatorOp, OperatorReply, PendingApprovalSummary, ProfileImpact,
+    SecretKind, SecretValue, StatementConfirmation, error_code,
+};
+
+/// The request that asks what removing or replacing would touch.
+pub fn impact_op(profile_id: &str) -> OperatorOp {
+    OperatorOp::ProfileImpact {
+        profile_id: profile_id.to_string(),
+    }
+}
+
+/// The request that removes the connection. A production connection carries
+/// the challenge's token and what the operator typed.
+pub fn remove_op(profile_id: &str, confirmation: Option<StatementConfirmation>) -> OperatorOp {
+    OperatorOp::RemoveProfile {
+        profile_id: profile_id.to_string(),
+        confirmation,
+    }
+}
+
+/// The request that replaces one credential. The values move into zeroizing
+/// strings here and are not kept anywhere else.
+pub fn replace_op(
+    profile_id: &str,
+    kind: SecretKind,
+    value: &str,
+    second_value: Option<&str>,
+) -> OperatorOp {
+    OperatorOp::ReplaceSecret {
+        profile_id: profile_id.to_string(),
+        kind,
+        value: SecretValue::new(value),
+        second_value: second_value.map(SecretValue::new),
+    }
+}
+
+/// Why the machine did not do what was asked, or could not be asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminRefusal {
+    /// Executions are waiting for a person on the connection.
+    ApprovalsPending {
+        pending: Vec<PendingApprovalSummary>,
+    },
+    /// The machine's store is locked.
+    StoreLocked,
+    /// The machine has no store.
+    StoreNotInitialized,
+    /// The machine could not write the audit row, so nothing was applied.
+    AuditUnavailable { message: String },
+    /// A production removal needs its name typed; the machine's challenge is
+    /// there when it can be answered.
+    ConfirmationRequired {
+        challenge: Option<ConfirmationChallenge>,
+    },
+    /// The typed confirmation was turned away and its token is spent; the
+    /// machine's fresh challenge is there when it can be answered.
+    ConfirmationRefused {
+        challenge: Option<ConfirmationChallenge>,
+    },
+    /// The connection does not carry the credential.
+    NotCarried,
+    /// The machine refused the shape of the value.
+    InvalidValue { message: String },
+    /// The machine has no such connection (any more).
+    UnknownProfile,
+    /// The machine does not serve the operation.
+    NotSupported,
+    /// The request never got an answer: the link is down or timed out.
+    Unreachable { detail: String },
+    /// Anything else the machine said.
+    Other { code: String, message: String },
+}
+
+impl AdminRefusal {
+    /// A failure that never reached the machine, or whose answer never came
+    /// back.
+    pub fn unreachable(detail: impl Into<String>) -> Self {
+        Self::Unreachable {
+            detail: detail.into(),
+        }
+    }
+
+    fn from_error(code: &str, message: &str, challenge: Option<&ConfirmationChallenge>) -> Self {
+        match code {
+            error_code::SECRETS_LOCKED => Self::StoreLocked,
+            error_code::STORE_NOT_INITIALIZED => Self::StoreNotInitialized,
+            error_code::AUDIT_UNAVAILABLE => Self::AuditUnavailable {
+                message: message.to_string(),
+            },
+            error_code::CONFIRMATION_REQUIRED => Self::ConfirmationRequired {
+                challenge: challenge.cloned(),
+            },
+            error_code::CONFIRMATION_REFUSED => Self::ConfirmationRefused {
+                challenge: challenge.cloned(),
+            },
+            error_code::SECRET_NOT_CARRIED => Self::NotCarried,
+            error_code::INVALID_REQUEST => Self::InvalidValue {
+                message: message.to_string(),
+            },
+            error_code::UNKNOWN_PROFILE => Self::UnknownProfile,
+            error_code::NOT_SUPPORTED => Self::NotSupported,
+            other => Self::Other {
+                code: other.to_string(),
+                message: message.to_string(),
+            },
+        }
+    }
+
+    fn from_reply(reply: &OperatorReply) -> Self {
+        match reply {
+            OperatorReply::Error {
+                code,
+                message,
+                confirmation,
+            } => Self::from_error(code, message, confirmation.as_ref()),
+            OperatorReply::RemovalRefused { code, pending, .. }
+                if code == error_code::APPROVALS_PENDING =>
+            {
+                Self::ApprovalsPending {
+                    pending: pending.clone(),
+                }
+            }
+            OperatorReply::RemovalRefused { code, message, .. } => Self::Other {
+                code: code.clone(),
+                message: message.clone(),
+            },
+            _ => Self::Other {
+                code: "unexpected_reply".to_string(),
+                message: "the machine answered with something that is not an answer to this \
+                          request"
+                    .to_string(),
+            },
+        }
+    }
+}
+
+/// What the machine said to `profile_impact`.
+pub fn read_impact(reply: &OperatorReply) -> Result<ProfileImpact, AdminRefusal> {
+    match reply {
+        OperatorReply::ProfileImpact { impact } => Ok((**impact).clone()),
+        other => Err(AdminRefusal::from_reply(other)),
+    }
+}
+
+/// How a removal ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalResult {
+    Removed {
+        /// How many agents a policy still binds to the removed connection.
+        agents_bound: u32,
+        /// Set when the removal may not survive a crash, or left stored
+        /// values behind.
+        warning: Option<String>,
+    },
+    Refused(AdminRefusal),
+}
+
+pub fn read_removal(reply: &OperatorReply) -> RemovalResult {
+    match reply {
+        OperatorReply::ProfileRemoved {
+            agents_bound,
+            warning,
+            ..
+        } => RemovalResult::Removed {
+            agents_bound: *agents_bound,
+            warning: warning.clone(),
+        },
+        other => RemovalResult::Refused(AdminRefusal::from_reply(other)),
+    }
+}
+
+/// How a replacement ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementResult {
+    Replaced {
+        kind: SecretKind,
+        /// How many open sessions of the connection the machine closed.
+        sessions_closed: u32,
+        warning: Option<String>,
+    },
+    Refused(AdminRefusal),
+}
+
+pub fn read_replacement(reply: &OperatorReply) -> ReplacementResult {
+    match reply {
+        OperatorReply::SecretReplaced {
+            kind,
+            sessions_closed,
+            warning,
+            ..
+        } => ReplacementResult::Replaced {
+            kind: *kind,
+            sessions_closed: *sessions_closed,
+            warning: warning.clone(),
+        },
+        other => ReplacementResult::Refused(AdminRefusal::from_reply(other)),
+    }
+}
+
+/// Whether what the operator typed answers the challenge: the connection's
+/// name, byte for byte. The machine checks it again.
+pub fn typed_name_matches(phrase: &str, typed: &str) -> bool {
+    !phrase.is_empty() && phrase == typed
+}
+
+/// Why a value is not sent: its shape is one the machine would refuse. Each
+/// names the field and never quotes the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeProblem {
+    /// Nothing was typed.
+    Empty,
+    /// The certificate is not PEM text.
+    NotACertificate,
+    /// The key is not a PEM key a TLS client can use.
+    NotATlsKey,
+    /// The key is not a PEM private key.
+    NotAPrivateKey,
+    /// A certificate is replaced together with its key.
+    MissingKey,
+    /// A passphrase was typed and left empty.
+    EmptyPassphrase,
+}
+
+fn is_pem_block(text: &str, labels: &[&str]) -> bool {
+    let trimmed = text.trim();
+    labels.iter().any(|label| {
+        trimmed.starts_with(&format!("-----BEGIN {label}-----"))
+            && trimmed.ends_with(&format!("-----END {label}-----"))
+    })
+}
+
+const TLS_KEY_LABELS: [&str; 3] = ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"];
+const SSH_KEY_LABELS: [&str; 4] = [
+    "OPENSSH PRIVATE KEY",
+    "PRIVATE KEY",
+    "RSA PRIVATE KEY",
+    "EC PRIVATE KEY",
+];
+
+/// Checks a replacement on this computer, before anything is sent, with the
+/// same rules the machine applies. `second` is the key of a certificate or
+/// the passphrase of a private key.
+pub fn check_replacement_shape(
+    kind: SecretKind,
+    value: &str,
+    second: Option<&str>,
+) -> Result<(), ShapeProblem> {
+    if value.is_empty() {
+        return Err(ShapeProblem::Empty);
+    }
+    match kind {
+        SecretKind::DatabasePassword | SecretKind::TunnelPassword | SecretKind::ProxyPassword => {
+            Ok(())
+        }
+        SecretKind::TunnelPrivateKey => {
+            if !is_pem_block(value, &SSH_KEY_LABELS) {
+                return Err(ShapeProblem::NotAPrivateKey);
+            }
+            if second.is_some_and(str::is_empty) {
+                return Err(ShapeProblem::EmptyPassphrase);
+            }
+            Ok(())
+        }
+        SecretKind::TlsClientCertificate => {
+            if !is_pem_block(value, &["CERTIFICATE"]) {
+                return Err(ShapeProblem::NotACertificate);
+            }
+            match second {
+                None | Some("") => Err(ShapeProblem::MissingKey),
+                Some(key) if !is_pem_block(key, &TLS_KEY_LABELS) => Err(ShapeProblem::NotATlsKey),
+                Some(_) => Ok(()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

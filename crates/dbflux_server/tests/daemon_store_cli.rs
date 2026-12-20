@@ -297,6 +297,35 @@ fn store_set_refuses_a_stdin_that_is_not_a_terminal() {
     );
 }
 
+#[test]
+fn store_remove_and_list_refuse_a_stdin_that_is_not_a_terminal() {
+    let directory = tempfile::tempdir().expect("create the scratch directory");
+    let store = store_file_with_entry(directory.path(), "p-1", "v");
+    let before = std::fs::read(&store).expect("read the store");
+
+    for arguments in [
+        vec!["store", "remove", "password", "--profile", "p-1"],
+        vec!["store", "list"],
+    ] {
+        let mut arguments = arguments;
+        let path = store.to_string_lossy().into_owned();
+        arguments.extend(["--store", path.as_str()]);
+
+        let (status, stderr) = run_without_terminal(&arguments);
+
+        assert!(!status.success(), "{arguments:?} must fail: {stderr}");
+        assert!(
+            stderr.contains("terminal"),
+            "the refusal must say why: {stderr}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&store).expect("read the store again"),
+        before,
+        "a refused command must not rewrite the store"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The daemon's unlock and value sources at startup (C9', C5)
 // ---------------------------------------------------------------------------

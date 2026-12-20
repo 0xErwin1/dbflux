@@ -179,6 +179,12 @@ impl EventHub {
         self.nudge.notify_one();
     }
 
+    /// Sends `event` to every connection that declared push events.
+    pub(super) fn announce(&self, event: &OperatorEvent) {
+        self.publish(event);
+        self.nudge();
+    }
+
     fn publish(&self, event: &OperatorEvent) {
         let subscribers: Vec<Arc<Subscription>> = lock_or_recover(&self.subscribers)
             .values()
