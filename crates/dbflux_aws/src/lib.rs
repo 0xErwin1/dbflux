@@ -2,6 +2,7 @@ mod accounts;
 mod auth;
 mod config;
 mod edit;
+pub mod egress;
 mod parameters;
 #[cfg(feature = "rds-iam")]
 pub mod rds_iam;

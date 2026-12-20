@@ -24,6 +24,12 @@ aws-sdk-rds = { version = "1", default-features = false, optional = true }
 dbflux_core = { path = "../dbflux_core" }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-credential-types = "1"
+aws-smithy-runtime-api = { version = "1", features = ["http-1x"] }
+aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
+aws-types = "1"
+dbflux_egress_http = { workspace = true }
+http = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 aws-runtime = "1"
 aws-sdk-sso = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-sts = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a"] }
@@ -43,5 +49,10 @@ hex = { workspace = true }
 futures-lite = "2"
 
 [dev-dependencies]
+aws-config = { version = "1", default-features = false, features = ["test-util"] }
+dbflux_egress_http = { workspace = true, features = ["test-support"] }
+hyper = { version = "1", default-features = false, features = ["http1"] }
+http-body-util = "0.1"
+bytes = "1"
 tokio = { workspace = true, features = ["rt", "macros"] }
 tempfile = "3"
