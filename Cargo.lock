@@ -3910,6 +3910,7 @@ dependencies = [
  "tokio-rustls",
  "tower-service",
  "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]

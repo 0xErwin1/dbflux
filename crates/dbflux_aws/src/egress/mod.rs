@@ -82,22 +82,28 @@ impl AwsEgress {
     /// keeps the desktop behavior; a value that is neither `true` nor `false`
     /// refuses the connection instead of silently staying non-strict.
     pub fn from_profile(profile: &ConnectionProfile) -> Result<Self, DbError> {
-        let Some(value) = profile
+        let value = profile
             .connection_settings
             .as_ref()
-            .and_then(|settings| settings.get(STRICT_EGRESS_TLS_SETTING))
-        else {
-            return Ok(Self::desktop());
+            .and_then(|settings| settings.get(STRICT_EGRESS_TLS_SETTING));
+        let requested = match value {
+            None => false,
+            Some(value) if value.eq_ignore_ascii_case("true") => true,
+            Some(value) if value.eq_ignore_ascii_case("false") => false,
+            Some(value) => {
+                return Err(DbError::InvalidProfile(format!(
+                    "the connection setting '{STRICT_EGRESS_TLS_SETTING}' must be 'true' or \
+                     'false' (in any case), but it is '{value}'"
+                )));
+            }
         };
-        if value.eq_ignore_ascii_case("true") {
+        // A daemon never serves a connection outside strict egress, whatever
+        // the profile says: the setting is data a copy or an older store can
+        // carry, the daemon's own mode is not.
+        if requested || is_daemon_mode() {
             Ok(Self::strict())
-        } else if value.eq_ignore_ascii_case("false") {
-            Ok(Self::desktop())
         } else {
-            Err(DbError::InvalidProfile(format!(
-                "the connection setting '{STRICT_EGRESS_TLS_SETTING}' must be 'true' or 'false' \
-                 (in any case), but it is '{value}'"
-            )))
+            Ok(Self::desktop())
         }
     }
 
@@ -270,7 +276,14 @@ impl AwsEgress {
                 reason: error.to_string(),
             })
         })?;
-        check_shared_config(&sections).map_err(refusal)
+        let environment_keys = profile.is_none()
+            && env
+                .get("AWS_ACCESS_KEY_ID")
+                .is_ok_and(|value| !value.is_empty())
+            && env
+                .get("AWS_SECRET_ACCESS_KEY")
+                .is_ok_and(|value| !value.is_empty());
+        check_shared_config(&sections, environment_keys).map_err(refusal)
     }
 }
 

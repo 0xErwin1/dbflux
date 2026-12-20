@@ -48,6 +48,11 @@ fn an_ip_literal_in_any_notation_is_refused() {
         "https://2130706433",
         "https://0x7f.1",
         "https://0x7f000001",
+        "https://0177.0.0.1",
+        "https://127.1",
+        "https://[::ffff:127.0.0.1]",
+        "https://[::]",
+        "https://0",
     ] {
         assert!(
             matches!(
@@ -65,6 +70,7 @@ fn localhost_in_any_spelling_is_refused() {
         "https://localhost",
         "https://LOCALHOST:4566",
         "https://localhost.",
+        "https://localhost..",
         "https://api.localhost",
     ] {
         assert!(
@@ -126,16 +132,29 @@ impl Config {
     }
 
     fn env(&self) -> Env {
+        self.env_with(&[])
+    }
+
+    fn env_with(&self, extra: &[(&str, &str)]) -> Env {
         let config = self.directory.path().join("config");
         let credentials = self.directory.path().join("no-credentials");
-        Env::from_slice(&[
+        let mut pairs = vec![
             ("HOME", self.directory.path().to_str().expect("utf8")),
             ("AWS_CONFIG_FILE", config.to_str().expect("utf8")),
             (
                 "AWS_SHARED_CREDENTIALS_FILE",
                 credentials.to_str().expect("utf8"),
             ),
-        ])
+        ];
+        pairs.extend_from_slice(extra);
+        Env::from_slice(&pairs)
+    }
+
+    async fn check_with(&self, env: &Env, profile: Option<&str>) -> Result<(), String> {
+        AwsEgress::strict()
+            .check_shared_config_files(env, &Fs::real(), profile)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn check(&self, profile: Option<&str>) -> Result<(), String> {
@@ -212,4 +231,57 @@ async fn a_missing_shared_config_is_accepted() {
         .check_shared_config_files(&env, &Fs::real(), None)
         .await
         .expect("an absent file has nothing to refuse");
+}
+
+const KEYS: &str = "aws_access_key_id = AKIATEST\naws_secret_access_key = secret\n";
+
+#[tokio::test]
+async fn a_profile_with_static_keys_is_not_refused_for_a_process_it_never_runs() {
+    let config = Config::new(&format!(
+        "[profile default]\ncredential_process = /bin/true\n\n[profile keyed]\n{KEYS}"
+    ));
+    config
+        .check(Some("keyed"))
+        .await
+        .expect("the default profile is not on this chain");
+}
+
+#[tokio::test]
+async fn static_keys_in_the_environment_end_the_chain_before_the_default_profile() {
+    let config = Config::new("[profile default]\ncredential_process = /bin/true\n");
+    let env = config.env_with(&[
+        ("AWS_ACCESS_KEY_ID", "AKIATEST"),
+        ("AWS_SECRET_ACCESS_KEY", "secret"),
+    ]);
+    config
+        .check_with(&env, None)
+        .await
+        .expect("the environment's keys are used first");
+
+    let message = config
+        .check_with(&config.env(), None)
+        .await
+        .expect_err("without keys the default profile is the chain");
+    assert!(message.contains("credential_process"), "{message}");
+}
+
+#[tokio::test]
+async fn a_source_profile_with_static_keys_ends_the_chain() {
+    let config = Config::new(&format!(
+        "[profile admin]\nrole_arn = arn:aws:iam::1:role/x\nsource_profile = base\n\n\
+         [profile base]\n{KEYS}credential_process = /bin/false\n"
+    ));
+    config
+        .check(Some("admin"))
+        .await
+        .expect("keys of a source profile win over its credential_process");
+}
+
+#[tokio::test]
+async fn credential_process_beside_static_keys_in_the_selected_profile_is_refused() {
+    let config = Config::new(&format!(
+        "[profile both]\n{KEYS}credential_process = /bin/false\n"
+    ));
+    let message = config.check(Some("both")).await.expect_err("it runs first");
+    assert!(message.contains("credential_process"), "{message}");
 }

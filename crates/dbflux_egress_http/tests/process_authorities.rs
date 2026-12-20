@@ -71,3 +71,29 @@ fn an_empty_or_malformed_authority_is_refused() {
         install_process_authorities(pem).expect_err("not an authority");
     }
 }
+
+#[test]
+fn a_certificate_that_is_not_an_authority_is_refused_and_one_that_is_is_accepted() {
+    let issued = rcgen::generate_simple_self_signed(vec!["s3.corp.example".to_string()])
+        .expect("self-signed leaf");
+    let encoded = issued.cert.pem();
+    let refusal = dbflux_egress_http::check_authorities(encoded.as_bytes())
+        .expect_err("a self-signed leaf is not a certificate authority");
+    assert!(
+        matches!(refusal, EgressHttpError::InvalidAuthority(_)),
+        "{refusal}"
+    );
+    assert!(
+        refusal.to_string().contains("CA"),
+        "the message names the cause: {refusal}"
+    );
+    install_process_authorities(encoded.as_bytes()).expect_err("installing it is refused too");
+
+    let authority = Authority::new();
+    dbflux_egress_http::check_authorities(authority.pem.as_bytes())
+        .expect("a certificate authority is accepted");
+
+    let mixed = format!("{}{}", authority.pem, encoded);
+    dbflux_egress_http::check_authorities(mixed.as_bytes())
+        .expect_err("every certificate in the file must be an authority");
+}

@@ -358,13 +358,26 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   `services` setting in the `~/.aws` profile in use (or one it reaches through
   `source_profile`), are refused: an endpoint comes from the DBFlux profile, where it
   is reviewed.
-- **Credential sources.** A `credential_process` in the shared-config profile in use
-  is refused, because it runs a command outside the verified client. The EC2 instance
-  metadata service and the ECS container endpoint are plain http on a link-local
-  address; the client refuses plain http, so they are unavailable and the daemon does
-  not send the request through a proxy or a bastion. Static access keys, environment
-  keys, SSO (`sso_session` and legacy), roles through `source_profile`, and a web
-  identity token file work.
+- **Hosts are not resolved by the check.** The endpoint check looks at the spelling of
+  the host, never at what it resolves to. A DNS name that resolves to this machine (an
+  entry in `/etc/hosts`, a wildcard record) passes it, and the connection still needs a
+  certificate that the bundled roots or the `egress_ca_file` authority vouch for under
+  that name, so the name resolving to a local service gains nothing without one.
+- **Credential sources.** A `credential_process` in the credential chain the connection
+  actually uses is refused, because it runs a command outside the verified client: the
+  shared-config profile in use, and the profiles it reaches through `role_arn` and
+  `source_profile` until one has static keys. A `credential_process` in a profile that
+  chain never reaches (the `default` profile of a connection that names another, or
+  one that environment keys answer before any profile) does not stop the connection.
+  The EC2 instance metadata service and the ECS container endpoint are plain http on a
+  link-local address; the client refuses plain http, so they are unavailable and the
+  daemon does not send the request through a proxy or a bastion. If the operator sets
+  `AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_EC2_METADATA_SERVICE_ENDPOINT` to an
+  `https://` URL, the SDK follows it over the same verified TLS (and the hop, when
+  there is one); the endpoint checks above do not apply to these two variables, which
+  only the operator's environment can set. Static access keys, environment keys, SSO
+  (`sso_session` and legacy), roles through `source_profile`, and a web identity token
+  file work.
 - **Cancel and other work.** These drivers have no cancel request; every call is its
   own request over the same route.
 - **The daemon's other AWS calls.** The AWS auth providers, the Secrets Manager and
@@ -384,8 +397,11 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   bundled web PKI roots (an on-prem S3, MinIO, a TLS front for LocalStack). It applies to
   the whole daemon and never to one profile. The daemon reads and checks it before it
   binds anything: a relative path, an unreadable file, an empty file, a file with no PEM
-  certificate and a certificate that cannot anchor trust each stop the daemon with the
-  key named. Leave it out to trust the bundled roots only.
+  certificate, a certificate that cannot anchor trust and a certificate that is not a
+  certificate authority (no `basicConstraints` `CA:TRUE`, such as a self-signed server
+  certificate) each stop the daemon with the key named; put the authority that signed
+  the endpoint's certificate in the file, not the endpoint's own certificate.
+  Leave it out to trust the bundled roots only.
 
 ### Copying a profile with an SSH tunnel
 
