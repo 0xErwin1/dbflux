@@ -66,6 +66,35 @@ pub struct AwsEgress {
     strict: bool,
     dialer: Option<Arc<dyn StreamDialer>>,
     authorities: Vec<Vec<u8>>,
+    #[cfg(feature = "test-support")]
+    shared_config: Option<SharedConfigHome>,
+}
+
+/// A shared AWS config the loader reads instead of the process's own
+/// environment and `~/.aws`, so a test can give a driver a risky or an
+/// endpoint-carrying profile without touching process-wide state.
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+pub struct SharedConfigHome {
+    env: Env,
+}
+
+#[cfg(feature = "test-support")]
+impl SharedConfigHome {
+    /// Reads `config_file` as the shared config file, with no credentials
+    /// file, no instance metadata and no environment variables of its own.
+    pub fn new(config_file: &std::path::Path) -> Self {
+        let directory = config_file.parent().unwrap_or(config_file);
+        let credentials = directory.join("no-credentials");
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let env = Env::from_slice(&[
+            ("HOME", text(directory).as_str()),
+            ("AWS_CONFIG_FILE", text(config_file).as_str()),
+            ("AWS_SHARED_CREDENTIALS_FILE", text(&credentials).as_str()),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+        ]);
+        Self { env }
+    }
 }
 
 impl AwsEgress {
@@ -89,7 +118,7 @@ impl AwsEgress {
         Self {
             strict: true,
             dialer: Some(dialer),
-            authorities: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -126,6 +155,13 @@ impl AwsEgress {
     /// PKI roots, for a service whose certificate a private authority signs.
     pub fn with_authority_pem(mut self, pem: &[u8]) -> Self {
         self.authorities.push(pem.to_vec());
+        self
+    }
+
+    /// Makes the loader read `home` instead of the process environment.
+    #[cfg(feature = "test-support")]
+    pub fn with_shared_config(mut self, home: SharedConfigHome) -> Self {
+        self.shared_config = Some(home);
         self
     }
 
@@ -188,6 +224,20 @@ impl AwsEgress {
         profile: Option<&str>,
         credentials: CredentialSource,
     ) -> Result<SdkConfig, DbError> {
+        #[cfg(feature = "test-support")]
+        if let Some(home) = &self.shared_config {
+            let env = home.env.clone();
+            return self
+                .load_with(
+                    &[],
+                    (&home.env, &Fs::real()),
+                    region,
+                    profile,
+                    credentials,
+                    move |loader| loader.env(env).fs(Fs::real()),
+                )
+                .await;
+        }
         let names: Vec<String> = std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
             .collect();
