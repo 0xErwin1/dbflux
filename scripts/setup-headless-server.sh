@@ -6,10 +6,10 @@
 # It creates the OS users and groups, installs the two binaries behind a
 # digest check, installs the hardened systemd units, writes the daemon
 # configuration, registers each agent and the operator key, initialises the
-# encrypted store and enables the sockets. It is safe to run again: every step
-# checks what already exists and leaves it alone. It never overwrites the
-# configuration file except to replace the uid of a recreated agent, a key file
-# or a store.
+# encrypted store and enables the sockets once a store exists. It is safe to run
+# again: every step checks what already exists and leaves it alone. It never
+# overwrites the configuration file except to replace the uid of a recreated
+# agent, a key file or a store.
 #
 # Usage (as root):
 #   setup-headless-server.sh \
@@ -18,10 +18,15 @@
 #     --operator-key ./operator.pub --operator-from 203.0.113.7 \
 #     --agent claude=./claude.pub --agent-from 198.51.100.0/24
 #
-# The two digests come from the signed release's .sha256 files, after
-# verifying their GPG signatures (docs/RELEASE.md). The script checks the
-# binaries against them before it installs anything, and writes them to the
-# root-owned file the unit checks at every start (C11).
+# The two digests are the ones you computed or were given for the exact binaries
+# you are installing; the release workflow does not build or sign
+# dbflux-server or dbflux-agent, so no published signature vouches for them. The
+# script checks the binaries against the digests before it installs anything,
+# which catches a file damaged or swapped between you obtaining the digest and
+# running this, and writes them to the root-owned file the unit checks at every
+# start (C11): that check catches a binary replaced after the install. It does
+# not make a binary trustworthy; the digest is only as good as where it came
+# from (docs/HEADLESS_SERVER.md, "What the digest protects").
 
 set -euo pipefail
 
@@ -69,6 +74,8 @@ skip_store_init=false
 # reads them once, at start.
 registration_changed=false
 enable_sockets=true
+# Set when the sockets were left disabled because no store exists yet.
+sockets_deferred=false
 agent_specs=()
 # Public-key blob -> the account it is for, across --operator-key and --agent.
 declare -A claimed_keys=()
@@ -79,9 +86,9 @@ Usage: setup-headless-server.sh [options]    (run as root)
 
 Required:
   --server-binary PATH     the dbflux-server binary to install
-  --server-sha256 HEX      its SHA-256 from the signed release
+  --server-sha256 HEX      its SHA-256 (from your own build or a source you trust)
   --agent-binary PATH      the dbflux-agent forwarder to install
-  --agent-sha256 HEX       its SHA-256 from the signed release
+  --agent-sha256 HEX       its SHA-256 (from your own build or a source you trust)
 
 Operator and agents (each needs a source address, never "anywhere"):
   --operator-key FILE      the operator's SSH public key file
@@ -91,7 +98,10 @@ Operator and agents (each needs a source address, never "anywhere"):
   --agent-from PATTERN     sshd from= pattern for every --agent key
 
 Other:
-  --skip-store-init        do not create the encrypted store
+  --skip-store-init        do not create the encrypted store. The sockets are then
+                           not enabled either, because the daemon they start has
+                           no store to unlock: run the printed commands, or run
+                           the script again once a store exists
   --no-enable              install everything but do not enable the sockets
   -h, --help               show this help
 
@@ -242,8 +252,8 @@ validate_arguments() {
     [[ -n "$agent_binary" ]] || die "--agent-binary is required"
     [[ -f "$server_binary" ]] || die "not a file: $server_binary"
     [[ -f "$agent_binary" ]] || die "not a file: $agent_binary"
-    is_hex_digest "$server_sha256" || die "--server-sha256 must be 64 hex characters from the signed release"
-    is_hex_digest "$agent_sha256" || die "--agent-sha256 must be 64 hex characters from the signed release"
+    is_hex_digest "$server_sha256" || die "--server-sha256 must be 64 hex characters"
+    is_hex_digest "$agent_sha256" || die "--agent-sha256 must be 64 hex characters"
 
     if [[ -n "$operator_key_file" ]]; then
         [[ -n "$operator_from" ]] || die "--operator-key needs --operator-from: a key with no source restriction works from anywhere"
@@ -508,9 +518,20 @@ init_store() {
     runuser -u "$DAEMON_USER" -- "${INSTALL_DIR}/dbflux-server" store init --store "$STORE_FILE"
 }
 
+# Socket activation starts the daemon at the first connection, so enabling the
+# sockets before a store exists would start a daemon with nothing to unlock and
+# take agents' connections. The sockets wait for the store instead.
 enable_units() {
     [[ "$enable_sockets" == true ]] || return 0
     systemctl daemon-reload
+    if [[ ! -e "$STORE_FILE" ]]; then
+        sockets_deferred=true
+        note "warning: the sockets were NOT enabled: no store exists at $STORE_FILE"
+        note "create it, then enable the sockets (or run this script again):"
+        note "  runuser -u $DAEMON_USER -- ${INSTALL_DIR}/dbflux-server store init --store $STORE_FILE"
+        note "  systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket"
+        return 0
+    fi
     systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket
     note "enabled dbflux-server-agent.socket and dbflux-server-operator.socket"
 }
@@ -526,6 +547,10 @@ report_done() {
         note "a registration changed: a running daemon reads its agents once, so restart it"
         note "  systemctl restart dbflux-server.service"
         note "then unlock the store again."
+    fi
+    if [[ "$sockets_deferred" == true ]]; then
+        note "done, but the daemon is not reachable yet: create the store and enable the sockets as printed above"
+        return 0
     fi
     note "done. Next: unlock the store from the desktop, then see docs/HEADLESS_SERVER.md § Deployment"
 }
