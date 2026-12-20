@@ -369,6 +369,10 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   `source_profile` until one has static keys. A `credential_process` in a profile that
   chain never reaches (the `default` profile of a connection that names another, or
   one that environment keys answer before any profile) does not stop the connection.
+  An S3 or AWS Secrets connection whose profile carries its own static access key and
+  secret never reads a shared-config profile for credentials, so it skips this check
+  (a `credential_process` in `~/.aws` does not stop it); the endpoint checks above
+  still apply to it.
   The EC2 instance metadata service and the ECS container endpoint are plain http on a
   link-local address; the client refuses plain http, so they are unavailable and the
   daemon does not send the request through a proxy or a bastion. If the operator sets

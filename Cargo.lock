@@ -3568,6 +3568,7 @@ dependencies = [
  "dbflux_proxy",
  "dbflux_test_support",
  "log",
+ "tempfile",
  "tokio",
 ]
 
@@ -3850,6 +3851,7 @@ dependencies = [
  "dbflux_proxy",
  "dbflux_test_support",
  "log",
+ "tempfile",
  "tokio",
  "urlencoding",
 ]

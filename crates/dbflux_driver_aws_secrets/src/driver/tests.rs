@@ -380,7 +380,11 @@ mod strict_egress {
         ProvidedStream, StreamDialer, TransportKind, TransportRoute,
     };
 
-    use super::super::{AWS_SECRETS_METADATA, AwsSecretsDriver, load_sdk_config, profile_config};
+    use super::super::{
+        AWS_SECRETS_METADATA, AwsSecretsDriver, AwsSecretsProfileConfig, load_sdk_config,
+        profile_config,
+    };
+    use dbflux_core::secrecy::SecretString;
 
     struct NeverDialer;
 
@@ -485,6 +489,125 @@ mod strict_egress {
             .expect("refused");
         let text = message(error);
         assert!(text.contains(STRICT_EGRESS_TLS_SETTING), "{text}");
+    }
+
+    /// Points the SDK's shared config at a test file for the life of the guard.
+    /// The variables are process-wide, so the guard also serializes the tests.
+    struct SharedConfig {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _directory: tempfile::TempDir,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    const SHARED_CONFIG_VARIABLES: [&str; 6] = [
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_PROFILE",
+        "AWS_ENDPOINT_URL",
+    ];
+
+    impl SharedConfig {
+        #[expect(
+            unsafe_code,
+            reason = "test-only process environment, serialized by LOCK"
+        )]
+        fn new(config: &str) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let directory = tempfile::tempdir().expect("temp dir");
+            let config_path = directory.path().join("config");
+            std::fs::write(&config_path, config).expect("config");
+            let saved = SHARED_CONFIG_VARIABLES
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            // SAFETY: every test that reads these variables holds `LOCK`.
+            unsafe {
+                for name in SHARED_CONFIG_VARIABLES {
+                    std::env::remove_var(name);
+                }
+                std::env::set_var("AWS_CONFIG_FILE", &config_path);
+                std::env::set_var(
+                    "AWS_SHARED_CREDENTIALS_FILE",
+                    directory.path().join("no-credentials"),
+                );
+            }
+            Self {
+                _lock: lock,
+                _directory: directory,
+                saved,
+            }
+        }
+    }
+
+    impl Drop for SharedConfig {
+        #[expect(
+            unsafe_code,
+            reason = "test-only process environment, serialized by LOCK"
+        )]
+        fn drop(&mut self) {
+            // SAFETY: the lock is still held until this guard's fields drop.
+            unsafe {
+                for (name, value) in &self.saved {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    const RISKY_DEFAULT: &str = "[profile default]\ncredential_process = /bin/true\n";
+
+    #[test]
+    fn static_keys_skip_the_credential_process_check_under_strict_egress() {
+        let _config = SharedConfig::new(RISKY_DEFAULT);
+        let config = static_config();
+        let secret = SecretString::from("secret".to_string());
+        load_sdk_config(&config, Some(&secret), &AwsEgress::strict())
+            .expect("static keys never read the default profile");
+    }
+
+    #[test]
+    fn without_static_keys_a_credential_process_is_refused_under_strict_egress() {
+        let _config = SharedConfig::new(RISKY_DEFAULT);
+        let mut config = static_config();
+        config.access_key_id = None;
+        let error = load_sdk_config(&config, None, &AwsEgress::strict())
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(message(error).contains("credential_process"));
+
+        let mut keyless = static_config();
+        keyless.access_key_id = Some("AKIATEST".to_string());
+        let error = load_sdk_config(&keyless, None, &AwsEgress::strict())
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(message(error).contains("credential_process"));
+    }
+
+    #[test]
+    fn an_endpoint_in_the_shared_config_is_refused_even_with_static_keys() {
+        let _config = SharedConfig::new(
+            "[profile default]\ncredential_process = /bin/true\nendpoint_url = https://example.com\n",
+        );
+        let secret = SecretString::from("secret".to_string());
+        let error = load_sdk_config(&static_config(), Some(&secret), &AwsEgress::strict())
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(message(error).contains("endpoint_url"));
+    }
+
+    fn static_config() -> AwsSecretsProfileConfig {
+        AwsSecretsProfileConfig {
+            region: "us-east-1".to_string(),
+            profile: None,
+            access_key_id: Some("AKIATEST".to_string()),
+            endpoint: None,
+        }
     }
 
     #[test]

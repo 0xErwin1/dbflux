@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use aws_config::SdkConfig;
 use aws_sdk_secretsmanager::config::Credentials;
 use chrono::{DateTime, TimeZone, Utc};
-use dbflux_aws::egress::AwsEgress;
+use dbflux_aws::egress::{AwsEgress, CredentialSource};
 use dbflux_core::SecretStoreSource;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
@@ -390,9 +390,6 @@ fn load_sdk_config(
     secret_access_key: Option<&SecretString>,
     egress: &AwsEgress,
 ) -> Result<ResolvedSdkConfig, DbError> {
-    let shared =
-        runtime().block_on(egress.load_sdk_config(&config.region, config.profile.as_deref()))?;
-
     let static_credentials = match (&config.access_key_id, secret_access_key) {
         (Some(access_key_id), Some(secret_access_key)) => Some(Credentials::new(
             access_key_id,
@@ -403,6 +400,17 @@ fn load_sdk_config(
         )),
         _ => None,
     };
+
+    let credentials = if static_credentials.is_some() {
+        CredentialSource::Supplied
+    } else {
+        CredentialSource::Chain
+    };
+    let shared = runtime().block_on(egress.load_sdk_config_with(
+        &config.region,
+        config.profile.as_deref(),
+        credentials,
+    ))?;
 
     Ok(ResolvedSdkConfig {
         shared,
