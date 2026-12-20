@@ -237,6 +237,7 @@ glibc 2.35 下限），并在其他发布资源旁发布：
 | 指纹 | `4349 5179 6B50 9651 132B  4AE4 B788 C43A 4EE5 2371` |
 | 主密钥 | `9128 684B D722 C1DF 5135  8B86 3B61 55AC B5D0 7E49` |
 | 公钥 | `packaging/keys/dbflux-release-signing.asc` |
+| 密钥服务器 | `keyserver.ubuntu.com`、`keys.openpgp.org`（按指纹查询） |
 
 #### 创建签名子密钥并加载 CI 配置（维护者）
 

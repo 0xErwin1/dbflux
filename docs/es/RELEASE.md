@@ -332,6 +332,7 @@ recibe la advertencia.
 | Huella | `4349 5179 6B50 9651 132B  4AE4 B788 C43A 4EE5 2371` |
 | Clave principal | `9128 684B D722 C1DF 5135  8B86 3B61 55AC B5D0 7E49` |
 | Clave pública | `packaging/keys/dbflux-release-signing.asc` |
+| Servidores de claves | `keyserver.ubuntu.com`, `keys.openpgp.org` (por huella) |
 
 #### Crear la subclave de firma y cargar la configuración de CI (mantenedor)
 

@@ -259,6 +259,7 @@ gets the warning only.
 | Fingerprint | `4349 5179 6B50 9651 132B  4AE4 B788 C43A 4EE5 2371` |
 | Primary key | `9128 684B D722 C1DF 5135  8B86 3B61 55AC B5D0 7E49` |
 | Public key | `packaging/keys/dbflux-release-signing.asc` |
+| Keyservers | `keyserver.ubuntu.com`, `keys.openpgp.org` (by fingerprint) |
 
 #### Creating the signing subkey and loading the CI configuration (maintainer)
 
