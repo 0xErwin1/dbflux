@@ -11,6 +11,7 @@ use dbflux_core::{
 };
 use dbflux_mcp::McpRuntime;
 
+use super::CarriedRoot;
 use super::{DaemonTransports, HOST_KEY_PIN_SETTING, hop_event, pinned_fingerprint};
 use crate::store::SecretStoreHandle;
 
@@ -34,6 +35,7 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
             drivers: Arc::new(drivers),
             runtime: Arc::new(tokio::sync::RwLock::new(runtime)),
             known_hosts: Some(scratch.path().join("known_hosts")),
+            carried_root: CarriedRoot::under(scratch.path()),
             audit_sink: None,
         },
         scratch,
@@ -206,4 +208,169 @@ fn a_hop_whose_audit_row_cannot_be_written_is_refused() {
                 && reason.contains("read-only")),
         "{failure}"
     );
+}
+
+// --- the files a copy carried (C5) --------------------------------------------
+
+mod carried {
+    use std::io::{Read, Write};
+
+    use dbflux_core::{CarriedFileKind, SshAuthMethod, SshTunnelConfig, ValueRef};
+    use secrecy::SecretString;
+
+    use super::super::sshd_support::{Sshd, echo_target, hold_the_socket_lock};
+    use super::*;
+    use crate::store::{Argon2Params, Passphrase, Store};
+
+    const CERTIFICATE: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBplanted\n-----END CERTIFICATE-----\n";
+
+    fn passphrase() -> Passphrase {
+        Passphrase::new(b"a passphrase for the planner tests".to_vec())
+    }
+
+    fn referencing(profile: &mut ConnectionProfile, kind: CarriedFileKind) {
+        profile.value_refs.insert(
+            kind.secret_name().to_string(),
+            ValueRef::Secret {
+                provider: crate::store::STORE_PROVIDER_ID.to_string(),
+                locator: format!("{}/{}", profile.id, kind.secret_name()),
+                json_key: None,
+            },
+        );
+    }
+
+    fn with_unlocked_store(planner: &mut DaemonTransports, scratch: &std::path::Path) {
+        let path = scratch.join("carried-store.bin");
+        Store::init(&path, &passphrase(), &Argon2Params::new(8, 1, 1)).expect("init");
+        planner.store = SecretStoreHandle::open(path);
+        planner.store.unlock(&passphrase()).expect("unlock");
+    }
+
+    #[test]
+    fn a_profile_whose_ca_lives_in_the_store_gets_its_file_for_exactly_the_life_of_the_connection()
+    {
+        let (mut planner, scratch) = transports(None);
+        with_unlocked_store(&mut planner, scratch.path());
+        let mut profile = postgres();
+        referencing(&mut profile, CarriedFileKind::TlsRootCa);
+        planner
+            .store
+            .set(
+                &profile.id.to_string(),
+                "tls_root_ca",
+                &SecretString::from(CERTIFICATE.to_string()),
+            )
+            .expect("store the CA");
+
+        let plan = planner.plan(&profile, "operator-uid-1").expect("a plan");
+
+        let path = plan
+            .profile
+            .config
+            .carried_file_path(CarriedFileKind::TlsRootCa)
+            .expect("the driver is handed a path");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), CERTIFICATE);
+        let dialer = plan.dialer.expect("the dialer is what keeps the file");
+        assert_eq!(dialer.route().via, "direct");
+        drop(plan.profile);
+        assert!(std::path::Path::new(&path).exists(), "the connection lives");
+
+        drop(dialer);
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "the file went with the connection"
+        );
+    }
+
+    #[test]
+    fn a_failed_plan_leaves_no_file_behind() {
+        let (mut planner, scratch) = transports(None);
+        with_unlocked_store(&mut planner, scratch.path());
+        let mut profile = postgres();
+        referencing(&mut profile, CarriedFileKind::TlsRootCa);
+        planner
+            .store
+            .set(
+                &profile.id.to_string(),
+                "tls_root_ca",
+                &SecretString::from(CERTIFICATE.to_string()),
+            )
+            .expect("store the CA");
+        profile.access_kind = Some(AccessKind::Ssh {
+            ssh_tunnel_profile_id: uuid::Uuid::new_v4(),
+        });
+
+        let failure = refusal(planner.plan(&profile, "operator-uid-1"));
+
+        assert!(
+            matches!(failure, EgressFailure::Unverifiable(_)),
+            "{failure}"
+        );
+        let leftovers = std::fs::read_dir(planner.carried_root().directory())
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "a refused plan removes what it wrote");
+    }
+
+    #[test]
+    fn a_locked_store_refuses_a_profile_that_references_a_carried_file() {
+        let (planner, _scratch) = transports(None);
+        let mut profile = postgres();
+        referencing(&mut profile, CarriedFileKind::TlsClientKey);
+
+        let failure = refusal(planner.plan(&profile, "operator-uid-1"));
+
+        assert!(
+            matches!(failure, EgressFailure::SecretsLocked(_)),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs sshd and ssh-keygen on the machine"]
+    fn a_tunnel_with_a_private_key_in_the_store_connects_through_the_provided_stream_dialer() {
+        let _socket_lock = hold_the_socket_lock();
+        let sshd = Sshd::start();
+        let (target_port, _target) = echo_target();
+        let (mut planner, scratch) = transports(None);
+        with_unlocked_store(&mut planner, scratch.path());
+        let mut profile = postgres();
+        if let DbConfig::Postgres { host, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+        }
+        profile.config.assign_ssh_tunnel(
+            Some(SshTunnelConfig {
+                host: "127.0.0.1".to_string(),
+                port: sshd.port,
+                user: Sshd::user(),
+                auth_method: SshAuthMethod::PrivateKey { key_path: None },
+                ssh_config_host: None,
+            }),
+            None,
+        );
+        profile.connection_settings = Some(FormValues::from([(
+            HOST_KEY_PIN_SETTING.to_string(),
+            sshd.fingerprint.clone(),
+        )]));
+        referencing(&mut profile, CarriedFileKind::SshPrivateKey);
+        planner
+            .store
+            .set(
+                &profile.id.to_string(),
+                "ssh_private_key",
+                &SecretString::from(sshd.user_key_content()),
+            )
+            .expect("store the key");
+
+        let plan = planner.plan(&profile, "operator-uid-1").expect("a plan");
+
+        assert!(plan.profile.config.ssh_tunnel().is_none(), "the hop is out");
+        let dialer = plan.dialer.expect("a dialer");
+        let mut stream = dialer.dial("127.0.0.1", target_port).expect("a channel");
+        stream.write_all(b"ok").expect("write");
+        let mut answer = [0_u8; 2];
+        stream.read_exact(&mut answer).expect("read");
+        assert_eq!(&answer, b"ok");
+    }
 }

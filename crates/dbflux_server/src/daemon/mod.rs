@@ -21,6 +21,7 @@
 //! the shutdown stops the daemon immediately with its own exit code, so an
 //! operator is never trapped behind a bound.
 
+pub(crate) mod carried;
 mod config;
 pub(crate) mod egress;
 pub(crate) mod transport;
@@ -244,6 +245,15 @@ async fn start_serving(
     // connect path, the agents' and the operator's, asks this transport how a
     // profile reaches its database and hands the driver a stream.
     let transports = std::sync::Arc::new(transport::DaemonTransports::new(&state, store.clone()));
+    // Files an earlier run materialized for its connections are gone with
+    // those connections; whatever is left is stale and holds key material.
+    let removed = transports
+        .carried_root()
+        .sweep_stale()
+        .map_err(DaemonError::CarriedFiles)?;
+    if removed > 0 {
+        log::warn!("removed {removed} stale carried-file entries left by an earlier run");
+    }
     state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
 
     let agent_policy = PeerPolicy::from_identity_map(settings.identities());
@@ -630,11 +640,20 @@ impl ShutdownSignals {
 #[non_exhaustive]
 pub enum DaemonError {
     Startup(DaemonStartupError),
-    Runtime { source: std::io::Error },
-    Signal { source: std::io::Error },
-    Hardening { source: std::io::Error },
+    Runtime {
+        source: std::io::Error,
+    },
+    Signal {
+        source: std::io::Error,
+    },
+    Hardening {
+        source: std::io::Error,
+    },
     Socket(DaemonSocketError),
     Storage(String),
+    /// The directory the carried TLS files are written under could not be
+    /// made private and emptied.
+    CarriedFiles(String),
 }
 
 impl From<DaemonStartupError> for DaemonError {
@@ -670,6 +689,10 @@ impl fmt::Display for DaemonError {
             Self::Storage(message) => {
                 write!(formatter, "cannot open the daemon storage: {message}")
             }
+            Self::CarriedFiles(message) => write!(
+                formatter,
+                "cannot prepare the directory for carried files: {message}"
+            ),
         }
     }
 }

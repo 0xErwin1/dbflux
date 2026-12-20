@@ -26,6 +26,8 @@
 //! reach the row.
 
 #[cfg(test)]
+mod sshd_support;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -40,10 +42,12 @@ use dbflux_core::{
 };
 use dbflux_mcp_server::state::ServerState;
 use dbflux_proxy::dial::ProxyDialer;
+use dbflux_ssh::SshCredentials;
 use dbflux_ssh::dial::SshStreamDialer;
 use secrecy::SecretString;
 use uuid::Uuid;
 
+use super::carried::{CarriedContent, CarriedRoot, LeasedDialer};
 use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
 use crate::store::{SecretStoreHandle, StoreError, secrets_locked_message};
@@ -61,6 +65,9 @@ pub(crate) struct DaemonTransports {
     /// Where the bastion's recorded keys live, when not the daemon's own
     /// store (a test passes its own).
     known_hosts: Option<PathBuf>,
+    /// Where the files a copy carried are written for a driver that reads
+    /// only paths.
+    carried_root: CarriedRoot,
     /// Replaces the runtime's audit service as the hop's sink, so a test can
     /// make the write fail.
     #[cfg(test)]
@@ -75,9 +82,16 @@ impl DaemonTransports {
             drivers: Arc::clone(&state.driver_registry),
             runtime: Arc::clone(&state.runtime),
             known_hosts: None,
+            carried_root: CarriedRoot::from_environment(),
             #[cfg(test)]
             audit_sink: None,
         }
+    }
+
+    /// The directory the carried files live under, so the daemon can empty it
+    /// when it starts.
+    pub(crate) fn carried_root(&self) -> &CarriedRoot {
+        &self.carried_root
     }
 
     fn plan_proxy(
@@ -148,6 +162,7 @@ impl DaemonTransports {
         &self,
         profile: &ConnectionProfile,
         requester: &str,
+        private_key: Option<&SecretString>,
     ) -> Result<EgressPlan, EgressFailure> {
         let Some(tunnel) = profile.config.ssh_tunnel().cloned() else {
             return Err(EgressFailure::Unverifiable(
@@ -170,18 +185,18 @@ impl DaemonTransports {
         let pin = pinned_fingerprint(profile)?;
         let secret = self.ssh_secret(profile, &tunnel)?;
 
+        let credentials = SshCredentials {
+            secret: secret.as_ref().map(secrecy::ExposeSecret::expose_secret),
+            private_key: private_key.map(secrecy::ExposeSecret::expose_secret),
+        };
         let dialer = match &self.known_hosts {
-            Some(path) => SshStreamDialer::connect_with_known_hosts(
+            Some(path) => SshStreamDialer::connect_with_known_hosts_and_credentials(
                 &tunnel,
-                secret.as_ref().map(secrecy::ExposeSecret::expose_secret),
+                credentials,
                 pin.as_deref(),
                 path,
             ),
-            None => SshStreamDialer::connect(
-                &tunnel,
-                secret.as_ref().map(secrecy::ExposeSecret::expose_secret),
-                pin.as_deref(),
-            ),
+            None => SshStreamDialer::connect_with_credentials(&tunnel, credentials, pin.as_deref()),
         }
         .map_err(|error| EgressFailure::Failed(error.to_string()))?;
         let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
@@ -299,14 +314,23 @@ impl EgressTransport for DaemonTransports {
         if let Err(refusal) = check_hop_egress(&self.drivers, profile) {
             return Err(EgressFailure::Unverifiable(refusal.to_string()));
         }
-        match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
-            (true, _) => self.plan_proxy(profile, requester),
-            (false, true) => self.plan_ssh(profile, requester),
-            (false, false) => Ok(EgressPlan {
+        let content = CarriedContent::load(&self.store, profile)?;
+        let (profile, files) = content.prepare(profile, &self.carried_root)?;
+        let profile = &profile;
+        let mut plan = match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
+            (true, _) => self.plan_proxy(profile, requester)?,
+            (false, true) => self.plan_ssh(profile, requester, content.ssh_private_key.as_ref())?,
+            (false, false) => EgressPlan {
                 profile: profile.clone(),
                 dialer: None,
-            }),
+            },
+        };
+        // The dialer is what the connection holds for as long as it lives, so
+        // it is what keeps the materialized files until the connection ends.
+        if let Some(files) = files {
+            plan.dialer = Some(Arc::new(LeasedDialer::new(plan.dialer.take(), files)));
         }
+        Ok(plan)
     }
 }
 
