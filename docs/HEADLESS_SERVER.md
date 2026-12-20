@@ -317,6 +317,82 @@ A client that did not declare the capability and sends either field gets
 refusal it always got. The copy is audited, undone when its audit row cannot be
 written (the proxy row included), and its values are zeroized like any other.
 
+### Copying the files a connection names by path
+
+A connection can name files by path: the private key of an SSH tunnel, and the root
+CA, client certificate and client key of a PostgreSQL or MySQL/MariaDB connection.
+On the desktop those are paths on the desktop, which mean nothing on the machine,
+so the copy carries the **content** and the machine never keeps a path of the
+desktop.
+
+`copy_profile` has no new field. Each file arrives as a secret in `secrets`, named
+after its kind:
+
+| Secret name | Profile field it replaces |
+|---|---|
+| `ssh_private_key` | the inline SSH tunnel's `key_path` (a tunnel that authenticates with a key) |
+| `tls_root_ca` | `ssl_root_cert_path` |
+| `tls_client_cert` | `ssl_client_cert_path` |
+| `tls_client_key` | `ssl_client_key_path` |
+
+```json
+{"op": "copy_profile", "profile": {…},
+ "secrets": [{"field": "tls_root_ca", "value": "-----BEGIN CERTIFICATE-----\n…"}]}
+```
+
+- **The content.** It must be PEM text (it starts with a `-----BEGIN` line), not
+  empty and at most 64 KiB, the store's limit for one entry; anything else refuses
+  the copy, naming the secret and never quoting it. A secret for a file the profile
+  has no place for (a key for a password tunnel, a CA for a driver without TLS
+  files) is refused too.
+- **The stored profile.** The path is removed and the profile keeps a store
+  reference under the secret's name, like every other secret of the copy, bound to
+  the new profile id. `store_status` counts such a profile in `unavailable_profiles`
+  while the store is locked, and unlocking changes nothing else.
+- **The desktop.** The copy dialog reads each file when it opens: bounded to 64 KiB,
+  as text, off the foreground. A file that cannot be read, is too large or is not PEM
+  text blocks the copy and the refusal names the field, the path and the reason;
+  nothing is sent. **What travels** has one row per file. Paths of the desktop are
+  not sent.
+- **A file on the machine.** An operator can point a profile at a file that already
+  lives on the machine by sending the path in the profile and **no** secret of that
+  kind. The daemon keeps the path only when the file is a regular file owned by root
+  or by the daemon's user, not writable by its group or by others, in a directory
+  with the same ownership and no group or other write, and (for a private key, which
+  is `ssh_private_key` and `tls_client_key`) not accessible to its group or to others;
+  the path must be absolute. Otherwise the copy is refused with the reason, naming the
+  field. The same check runs again at every connect, because the file can change. A
+  VM's own `/etc/dbflux/pg-tls/ca.crt` passes when root owns it and it is mode 0644.
+  The desktop dialog has no control for this choice yet (a new control needs an
+  approved artboard); the protocol and `dbflux_machine_link` support it.
+- **A URI profile.** A connection URI that names a file parameter (`sslrootcert`,
+  `sslcert`, `sslkey`, `ssl-ca`, `ssl-cert`, `ssl-key`, `tlsCAFile`,
+  `tlsCertificateKeyFile`) hides a path inside a string, so the copy is refused;
+  copy the connection in host and port mode.
+
+**At connect.** The daemon reads the content from the store only for a profile that
+references it, so a locked store refuses only the profiles that need it
+(`secrets_locked`). How each consumer receives it:
+
+| Content | Consumer | Delivered |
+|---|---|---|
+| `ssh_private_key` | the SSH layer, `userauth_pubkey_memory` | in memory; no file is ever written, and nothing else is offered (no agent, no default key files) |
+| `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL and MySQL drivers | as a path: both drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
+
+The files are written to `dbflux-carried/` under `$RUNTIME_DIRECTORY` (a unit that
+sets `RuntimeDirectory=` gets a memory-backed directory) and under the unit's private
+`/tmp` otherwise. The directory is owned by the daemon's user with mode 0700, each
+connection has its own 0700 directory, and each file is 0600. The connection holds a
+dialer that owns them: the files are overwritten and removed when the connection
+closes or a connect fails, and the daemon removes everything under `dbflux-carried/`
+when it starts, before it serves anything, never following a link. Such a connection
+dials its database itself and hands the driver the stream (`direct` in the hop's
+route) so that the dialer lives as long as the connection; the driver still verifies
+TLS against the real host.
+
+The content is a `SecretString`/`SecretValue`: it is zeroized, never in a log record,
+an audit row, an error or a `Debug` rendering.
+
 ### The store's status
 
 `store_status`, advertised as `store_status`, tells the desktop what an unlock
@@ -1247,8 +1323,10 @@ The preview is computed on this computer from the connection and what it referen
 **What travels** lists the connection, its TLS mode (a mode that does not verify the
 server warns, because the machine refuses it when it connects), the password, a saved
 SSH tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords
-as the `ssh_secret` and `proxy_secret` entries of the store) and the bastion's host
-key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
+as the `ssh_secret` and `proxy_secret` entries of the store), one row per SSH key or
+TLS file the connection names by path (its content goes into the store; see
+[Copying the files a connection names by path](#copying-the-files-a-connection-names-by-path))
+and the bastion's host key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
 never carries them. A connection that reads an environment variable, a dotenv file,
 a file, a secret or parameter provider, an auth profile, managed access or an SSH
 config alias, or whose host is this computer's loopback without a tunnel, is blocked,
