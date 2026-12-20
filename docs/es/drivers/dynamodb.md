@@ -51,6 +51,7 @@ Driver de AWS DynamoDB para DBFlux, construido sobre el SDK
 - Paginación vía page tokens (`PaginationStyle::PageToken`).
 - Identidad del cliente: cada request lleva `dbflux-<versión>` como app name del
   SDK de AWS, visible en el campo `userAgent` de CloudTrail.
+- Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy o un salto SSH le entrega un stream hacia el host real del servicio y no se abre ningún listener local; el TLS se verifica contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § AWS drivers.
 
 ## Limitaciones
 
@@ -103,3 +104,4 @@ Driver de AWS DynamoDB para DBFlux, construido sobre el SDK
 - Sin constructor visual de consultas de documentos (`DocumentFeatures::VISUAL_BUILDER`
   no se declara): el botón Constructor de la cabecera de la colección aparece
   deshabilitado para las tablas de DynamoDB.
+- En modo daemon (`egress_tls = "true"`) un endpoint personalizado debe ser una URL `https://` con un nombre de host DNS (sin dirección IP, `localhost` ni información de usuario); se rechaza una variable `AWS_ENDPOINT_URL*` o una entrada `endpoint_url`/`services` en el perfil de `~/.aws` en uso; se rechaza `credential_process`; y los endpoints de credenciales del servicio de metadatos de EC2 y del contenedor de ECS no están disponibles porque usan http sin cifrar. No se puede configurar una autoridad certificadora privada para estas conexiones.

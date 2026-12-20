@@ -225,6 +225,11 @@ loopback exception below.
   A profile that never set an SSL mode is refused as `prefer`. The daemon also
   removes `egress_tunnel_loopback` from these profiles: the exception below is not
   a way around verification for a driver that has the gate.
+- DynamoDB, CloudWatch Logs, S3 and AWS Secrets Manager profiles get the same
+  `egress_tls = "true"`, which makes the driver talk to its AWS service only over
+  TLS verified against the service's host name, with the refusals listed under
+  [AWS drivers](#aws-drivers) below. The daemon removes `egress_tunnel_loopback`
+  from these profiles too.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is admitted by this TLS rule only
@@ -242,10 +247,11 @@ loopback exception below.
   itself uses whatever the profile asks for. The exception relaxes TLS only. It
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
-  stream is served through one. Those are PostgreSQL, MySQL and MariaDB, and they
-  have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
-  the waiver never applies to them and they connect only over verified TLS. No driver
-  takes the exception through a tunnel today.
+  stream is served through one. Those are PostgreSQL, MySQL and MariaDB and the AWS
+  SDK drivers, and they all have the gate, so the daemon removes
+  `egress_tunnel_loopback` from their profiles: the waiver never applies to them and
+  they connect only over verified TLS. No driver takes the exception through a tunnel
+  today.
 
 ### Proxies and SSH tunnels without a local listener
 
@@ -260,7 +266,8 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL and MariaDB. Every other driver is refused with
+  PostgreSQL, MySQL and MariaDB, DynamoDB, CloudWatch Logs, S3 and AWS Secrets
+  Manager. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -298,7 +305,52 @@ the hop only relays bytes.
 PostgreSQL and MySQL/MariaDB run over a provided stream through patched copies of
 the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and 130
 added lines; see each `VENDOR.md`), because the published crates only dial their
-own socket. The patches are meant to be replaced by an upstream entry point.
+own socket. The patches are meant to be replaced by an upstream entry point. The AWS
+drivers need no patch: they run over a provided stream through
+`dbflux_egress_http`, a hyper connector that asks the daemon's dialer for a stream to
+the real `host:port` and runs rustls over it (see the next section).
+
+### AWS drivers
+
+DynamoDB, CloudWatch Logs, S3 and AWS Secrets Manager (with its Systems Manager and
+EC2 clients) reach AWS through the AWS SDK, which opens its own sockets, honours
+proxy environment variables and accepts `http://` endpoints. In daemon mode the SDK
+is given a different HTTP client instead, the same one for the service calls and for
+the credential, SSO and STS calls the SDK makes while it resolves credentials:
+
+- **Connection.** The client asks the profile's hop for a stream to the service's
+  real `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS
+  over it with the service's host name as the server name, so the hop only relays
+  bytes and no local port is bound. A profile with no hop connects directly with the
+  same client. Certificates are verified against the bundled web PKI roots; there is
+  no setting that skips verification, and `http://` is refused with no connection
+  attempt.
+- **Endpoint override.** In daemon mode a profile's endpoint must be an `https://`
+  URL whose host is a DNS name. An IP address in any notation (`127.0.0.1`,
+  `169.254.169.254`, `[::1]`, `2130706433`, `0x7f.1`), `localhost` and `*.localhost`,
+  and user information in the URL are refused, naming the endpoint. To reach an
+  emulator (LocalStack, MinIO, DynamoDB Local) from a daemon, front it with TLS under
+  a public name; a private certificate authority cannot be configured for these
+  drivers.
+- **Endpoints from outside the profile.** An `AWS_ENDPOINT_URL` or
+  `AWS_ENDPOINT_URL_<SERVICE>` environment variable, and an `endpoint_url` or a
+  `services` setting in the `~/.aws` profile in use (or one it reaches through
+  `source_profile`), are refused: an endpoint comes from the DBFlux profile, where it
+  is reviewed.
+- **Credential sources.** A `credential_process` in the shared-config profile in use
+  is refused, because it runs a command outside the verified client. The EC2 instance
+  metadata service and the ECS container endpoint are plain http on a link-local
+  address; the client refuses plain http, so they are unavailable and the daemon does
+  not send the request through a proxy or a bastion. Static access keys, environment
+  keys, SSO (`sso_session` and legacy), roles through `source_profile`, and a web
+  identity token file work.
+- **Cancel and other work.** These drivers have no cancel request; every call is its
+  own request over the same route.
+- **Not covered.** The AWS auth providers and value-ref providers of the desktop
+  (SSO login, Secrets Manager and Parameter Store references, RDS IAM tokens) keep
+  the SDK's own client. A copied profile cannot name them (a copy that references an
+  auth profile or a value ref is refused), but a profile already in the daemon's own
+  database that does is not covered by these rules.
 
 ### Copying a profile with an SSH tunnel
 

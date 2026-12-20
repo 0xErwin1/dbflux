@@ -31,6 +31,7 @@ AWS CloudWatch Logs Insights 查询，源上下文由编辑器管理。
 - 指标目录可从连接的侧边栏树中浏览（指标 > 命名空间 > 指标）。点击某个指标叶子会打开一个已预填默认值的图表（平均值 / 5 分钟周期 / 跨所有维度聚合），并立即执行。图表文档中的选择器侧栏可用于细化维度、周期与统计方式。
 - 客户端身份：每个请求都以 `dbflux-<version>` 作为 AWS SDK 应用名，可在 CloudTrail 的 `userAgent` 字段中看到。
 - `CloudWatchLanguageService`（`language_service.rs`）如实反映了这三种查询面都是只读的：`detect_dangerous` 始终返回 `None`，`classify_execution` 始终报告 `Read`，而不会对 Logs Insights QL / PPL / OpenSearch SQL 文本套用 SQL 的危险查询启发式规则或 SQL 语法（这些方言都没有查询形状的变更或删除面；删除日志组/日志流属于管理 API 动作，而非查询）。
+- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会提供一条通往真实服务主机的流，不会打开任何本地监听端口；TLS 按该主机名校验。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
 
 ## 限制
 
@@ -48,3 +49,4 @@ AWS CloudWatch Logs Insights 查询，源上下文由编辑器管理。
 - 没有写入权限探测：`Connection::probe_write_privilege` 有意保持 trait 默认值（`WritePrivilege::Unknown`），因为可靠的检查需要 `iam:SimulatePrincipalPolicy`，而连接所用的角色通常不具备该权限。
 - 没有实例指标与实例检查器（未声明 `INSTANCE_METRICS`/`INSTANCE_INSPECTOR`）：CloudWatch Logs 自身的服务端指标属于 CloudWatch Metrics，因此再提供一个按驱动程序的 `InstanceCatalog` 只会重复这一层，而不是新增能力。
 - 没有 `QueryGenerator`：`Connection::query_generator()` 保持 trait 默认值（`None`）。Logs Insights QL、PPL 与 OpenSearch SQL 都是只读查询面，没有可供预览的变更/DDL 形状。
+- 在守护进程模式（`egress_tls = "true"`）下，自定义端点必须是带 DNS 主机名的 `https://` URL（不允许 IP 地址、`localhost` 或用户信息）；`AWS_ENDPOINT_URL*` 环境变量以及正在使用的 `~/.aws` 配置档中的 `endpoint_url`/`services` 条目会被拒绝；`credential_process` 会被拒绝；EC2 实例元数据与 ECS 容器凭据端点因为是明文 http 而不可用。这些连接无法配置私有证书颁发机构。

@@ -9,6 +9,9 @@
 #[cfg(feature = "postgres")]
 mod egress;
 
+// The AWS SDK drivers carry the same gate; each is compiled in on its own feature.
+mod egress_aws;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
