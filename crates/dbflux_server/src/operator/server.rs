@@ -20,6 +20,7 @@ use super::confirmation::DEFAULT_CONFIRMATION_TTL;
 use super::events::EventHub;
 use super::limits::UidRates;
 use super::paging::{DEFAULT_CURSOR_TTL, RETAINED_BYTES_BUDGET, RetainedBudget};
+use super::profile_admin::RemovalChallenges;
 use super::sessions::OperatorSession;
 use super::tasks::{ConnectionTasks, StatementTasks};
 use super::transport::FrameReader;
@@ -64,6 +65,12 @@ pub struct OperatorServer {
     pub(super) started_at_epoch_ms: i64,
     /// The connections that want push events and the task that reads them.
     pub(super) events: Arc<EventHub>,
+    /// The challenges issued for removing a production connection and not yet
+    /// spent.
+    pub(super) removal_challenges: Arc<StdMutex<RemovalChallenges>>,
+    /// The agent socket's sessions, closed with the operator's when a
+    /// connection's credential changes or the connection is removed.
+    pub(super) agent_sessions: Option<Arc<dyn super::AgentSessions>>,
 }
 
 impl OperatorServer {
@@ -87,6 +94,8 @@ impl OperatorServer {
             confirmation_ttl: DEFAULT_CONFIRMATION_TTL,
             started_at_epoch_ms: now_epoch_ms(),
             events: Arc::new(EventHub::new()),
+            removal_challenges: Arc::new(StdMutex::new(RemovalChallenges::default())),
+            agent_sessions: None,
         }
     }
 
@@ -140,6 +149,8 @@ impl OperatorServer {
             confirmation_ttl: self.confirmation_ttl,
             started_at_epoch_ms: self.started_at_epoch_ms,
             events: Arc::clone(&self.events),
+            removal_challenges: Arc::clone(&self.removal_challenges),
+            agent_sessions: self.agent_sessions.clone(),
         }
     }
 

@@ -249,7 +249,8 @@ async fn start_serving(
     let agent_policy = PeerPolicy::from_identity_map(settings.identities());
     let limits: DaemonLimits = settings.limits().clone();
     let server = DaemonServer::new(state.clone(), limits.clone());
-    let operator_server = crate::operator::OperatorServer::new(state, store, limits);
+    let operator_server = crate::operator::OperatorServer::new(state, store, limits)
+        .with_agent_sessions(std::sync::Arc::new(server.clone()));
     Ok(Running {
         agent_socket,
         operator_socket,

@@ -32,6 +32,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize, de::Deserializer, de::Visitor, ser::Serializer};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+use super::profile_admin::{ProfileImpact, SecretKind};
 use crate::driver_protocol::{
     DriverRequestBody, DriverResponseBody, QueryRequestDto, QueryResultSetsDto,
 };
@@ -110,6 +111,12 @@ pub enum OperatorCapability {
     /// asked, which rule sent it to approval, what it runs as, and an estimate
     /// and a sample of the rows it would affect, read without writing.
     ApprovalDetail,
+    /// Administering the connections of the machine: `profile_impact` reads
+    /// what a removal or a replacement would touch, `remove_profile` removes a
+    /// connection with what is stored for it, and `replace_secret` overwrites
+    /// one stored credential. The daemon pushes `profile_removed` and
+    /// `secret_replaced` events for them.
+    ProfileAdmin,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -119,7 +126,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 13] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 14] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -133,6 +140,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 13] = [
     OperatorCapability::StoreStatus,
     OperatorCapability::PushEvents,
     OperatorCapability::ApprovalDetail,
+    OperatorCapability::ProfileAdmin,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -499,6 +507,16 @@ pub enum OperatorEvent {
         unavailable_profiles: u32,
         agent_calls_refused: u64,
     },
+    /// A connection was removed from the machine, by this operator or by
+    /// another connection. It carries the id only: the name is gone with the
+    /// profile.
+    ProfileRemoved { profile_id: String },
+    /// One credential of a connection was replaced. It names the kind and
+    /// never a value.
+    SecretReplaced {
+        profile_id: String,
+        kind: SecretKind,
+    },
     /// An event this build does not know, from a daemon newer than it. It is
     /// never sent.
     #[serde(other)]
@@ -740,6 +758,35 @@ pub enum OperatorOp {
     GetPendingApproval {
         pending_id: String,
     },
+    /// What removing a connection or replacing its credentials would touch:
+    /// its pending approvals, the agents bound to it, the credentials it
+    /// carries and, for a production connection, the challenge to type its
+    /// name against. Read-only. Needs [`OperatorCapability::ProfileAdmin`].
+    ProfileImpact {
+        profile_id: String,
+    },
+    /// Removes a connection from the machine together with what is stored for
+    /// it. Refused while it has pending approvals, while the store is locked
+    /// and the connection holds stored credentials, and when the audit row
+    /// cannot be written first. A production connection needs `confirmation`,
+    /// the answer to the challenge of `profile_impact` or of the refusal that
+    /// asked for it. Needs [`OperatorCapability::ProfileAdmin`].
+    RemoveProfile {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<StatementConfirmation>,
+    },
+    /// Overwrites one credential of a connection. `value` is the new one and
+    /// `second_value` the companion the kind names (the key's passphrase, or
+    /// the TLS key). The value never reaches a log, an audit row or an error.
+    /// Needs [`OperatorCapability::ProfileAdmin`].
+    ReplaceSecret {
+        profile_id: String,
+        kind: SecretKind,
+        value: SecretValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_value: Option<SecretValue>,
+    },
 }
 
 fn default_audit_limit() -> u32 {
@@ -761,6 +808,9 @@ impl OperatorOp {
             Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
             Self::StoreStatus => Some(OperatorCapability::StoreStatus),
             Self::GetPendingApproval { .. } => Some(OperatorCapability::ApprovalDetail),
+            Self::ProfileImpact { .. }
+            | Self::RemoveProfile { .. }
+            | Self::ReplaceSecret { .. } => Some(OperatorCapability::ProfileAdmin),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
             Self::CopyProfile {
                 ssh_tunnel_profile,
@@ -910,6 +960,38 @@ pub enum OperatorReply {
         /// because the store was locked or missing, on behalf of the agent
         /// socket. A count: it names no agent and no call.
         agent_calls_refused: u64,
+    },
+    /// The answer to `profile_impact`.
+    ProfileImpact {
+        impact: Box<ProfileImpact>,
+    },
+    /// The answer to `remove_profile`: the connection and what was stored for
+    /// it are gone.
+    ProfileRemoved {
+        profile_id: String,
+        /// How many agents a policy assignment still binds to the removed
+        /// connection; their next call is refused. The policy is not edited.
+        agents_bound: u32,
+        /// Set when the removal is in place but may not survive a crash, or
+        /// when what was stored for it could not all be removed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
+    /// The answer to `remove_profile` when pending approvals refuse it.
+    RemovalRefused {
+        code: String,
+        message: String,
+        pending: Vec<PendingApprovalSummary>,
+    },
+    /// The answer to `replace_secret`.
+    SecretReplaced {
+        profile_id: String,
+        kind: SecretKind,
+        /// How many open sessions of the connection were closed, so the next
+        /// connection uses the new value.
+        sessions_closed: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     Error {
         code: String,
@@ -1079,6 +1161,13 @@ pub mod error_code {
     /// The copy reaches its database through something the daemon cannot
     /// verify end to end (a proxy hop), so it does not take the copy.
     pub const EGRESS_UNVERIFIABLE: &str = "egress_unverifiable";
+    /// The connection has executions waiting for a person; removing it would
+    /// leave them waiting on a connection that is gone. The refusal lists
+    /// them.
+    pub const APPROVALS_PENDING: &str = "approvals_pending";
+    /// The connection does not carry the kind of credential the request
+    /// names.
+    pub const SECRET_NOT_CARRIED: &str = "secret_not_carried";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -2137,5 +2226,105 @@ mod tests {
             serde_json::to_string(&OperatorCapability::Unknown).expect("serialize"),
             "\"unknown\""
         );
+    }
+
+    #[test]
+    fn the_profile_admin_operations_need_their_capability_and_round_trip() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::ProfileAdmin));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::ProfileAdmin).expect("name"),
+            r#""profile_admin""#
+        );
+        let operations = [
+            OperatorOp::ProfileImpact {
+                profile_id: "p".to_string(),
+            },
+            OperatorOp::RemoveProfile {
+                profile_id: "p".to_string(),
+                confirmation: None,
+            },
+            OperatorOp::ReplaceSecret {
+                profile_id: "p".to_string(),
+                kind: SecretKind::TlsClientCertificate,
+                value: SecretValue::new("certificate text"),
+                second_value: Some(SecretValue::new("key text")),
+            },
+        ];
+        for operation in operations {
+            assert_eq!(
+                operation.required_capability(),
+                Some(OperatorCapability::ProfileAdmin),
+                "{operation:?}"
+            );
+            let line = serde_json::to_string(&request(4, Some(1), operation)).expect("serialize");
+            let parsed: OperatorRequest = serde_json::from_str(&line).expect("parse");
+            assert_eq!(parsed.id, 4);
+        }
+
+        let line = serde_json::to_string(&request(
+            4,
+            Some(1),
+            OperatorOp::ReplaceSecret {
+                profile_id: "p".to_string(),
+                kind: SecretKind::DatabasePassword,
+                value: SecretValue::new("hunter2"),
+                second_value: None,
+            },
+        ))
+        .expect("serialize");
+        assert!(line.contains(r#""op":"replace_secret""#), "{line}");
+        assert!(line.contains(r#""kind":"database_password""#), "{line}");
+        assert!(!line.contains("second_value"), "{line}");
+    }
+
+    #[test]
+    fn a_replace_request_never_shows_its_values_when_it_is_debug_printed() {
+        let operation = OperatorOp::ReplaceSecret {
+            profile_id: "p".to_string(),
+            kind: SecretKind::TunnelPrivateKey,
+            value: SecretValue::new("the-key-text"),
+            second_value: Some(SecretValue::new("the-passphrase")),
+        };
+
+        let rendered = format!("{operation:?}");
+
+        assert!(!rendered.contains("the-key-text"), "{rendered}");
+        assert!(!rendered.contains("the-passphrase"), "{rendered}");
+    }
+
+    #[test]
+    fn the_profile_admin_events_and_replies_have_their_wire_names() {
+        let removed = serde_json::to_value(OperatorEventFrame::new(
+            1,
+            0,
+            OperatorEvent::ProfileRemoved {
+                profile_id: "p".to_string(),
+            },
+        ))
+        .expect("serialize");
+        assert_eq!(removed["event"], "profile_removed");
+        let replaced = serde_json::to_value(OperatorEventFrame::new(
+            2,
+            0,
+            OperatorEvent::SecretReplaced {
+                profile_id: "p".to_string(),
+                kind: SecretKind::ProxyPassword,
+            },
+        ))
+        .expect("serialize");
+        assert_eq!(replaced["event"], "secret_replaced");
+        assert_eq!(replaced["kind"], "proxy_password");
+
+        let refused = serde_json::to_value(OperatorResponse {
+            id: 3,
+            reply: OperatorReply::RemovalRefused {
+                code: error_code::APPROVALS_PENDING.to_string(),
+                message: "two calls are waiting".to_string(),
+                pending: Vec::new(),
+            },
+        })
+        .expect("serialize");
+        assert_eq!(refused["type"], "removal_refused");
+        assert_eq!(refused["code"], "approvals_pending");
     }
 }

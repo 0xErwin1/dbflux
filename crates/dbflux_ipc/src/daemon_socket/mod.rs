@@ -80,6 +80,7 @@ mod listener;
 mod operator_protocol;
 #[cfg(unix)]
 mod peer;
+mod profile_admin;
 #[cfg(unix)]
 pub use activation::{
     ACTIVATION_VARIABLES, AGENT_SOCKET_NAME, FIRST_INHERITED_FD, InheritedChannelListeners,
@@ -116,6 +117,7 @@ pub use operator_protocol::{
 pub use peer::{
     AcceptOutcome, PeerConnection, PeerPolicy, PeerRefusal, connect_daemon_socket, current_uid,
 };
+pub use profile_admin::{BoundAgent, ProfileImpact, ProfileSecretSlot, SecretKind};
 
 #[cfg(test)]
 mod tests;
