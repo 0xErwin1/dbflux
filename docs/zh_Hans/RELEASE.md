@@ -110,6 +110,7 @@ git push origin vX.Y.Z[-suffix.N]
 | 层 | 覆盖内容 | Secret | 缺失时 |
 |----|----------|--------|--------|
 | GPG 分离签名（`.asc`）和 `.sha256` | 下载的文件本身 | `GPG_PRIVATE_KEY`、`GPG_PASSPHRASE` | 构建失败。每个 release 都必须签名。 |
+| `SHA256SUMS` 的分离式 GPG 签名（`SHA256SUMS.asc`） | 无头服务器二进制文件 `dbflux-server` 和 `dbflux-agent` | `RELEASE_SIGNING_KEY`、`RELEASE_SIGNING_KEY_PASSPHRASE`（专用签名子密钥，不是上面的密钥）以及 `RELEASE_SIGNING_FINGERPRINT` 变量 | 标签发布会失败。nightly 不发布服务器资源并给出警告。见下文“无头服务器签名”。 |
 | 构建来源证明（provenance attestation） | 产出该制品的 workflow 运行和 commit | 无（无密钥 OIDC） | 始终开启。 |
 | `.app` 上的 macOS 代码签名 | 钥匙串和 Gatekeeper 所看到的应用身份 | `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD` | bundle 以 ad-hoc 方式签名并给出警告。 |
 | Windows Authenticode（稳定版和 RC） | 便携 ZIP 和安装程序中的 `dbflux.exe`，以及安装程序可执行文件 | `SIGNPATH_API_TOKEN` | 稳定版和 RC 的 Windows 构建失败；nightly 不请求 Authenticode 签名。 |
@@ -204,6 +205,92 @@ DBFlux 自身不会自更新。
 `scripts/check_release_links.py`。文档、其翻译或网站安装区块中的
 `releases/latest/download/` 链接若指向本次发布不包含的文件，任务会失败，
 而不是发布一个 404 链接。
+
+### 无头服务器签名
+
+`.github/workflows/build-server.yml` 由 `release.yml` 和 `nightly.yml` 调用，为 Linux
+x86_64 和 aarch64 构建 `dbflux-server` 与 `dbflux-agent`（在各架构原生 runner 上使用
+Ubuntu 22.04 容器，`--locked`，release profile，像桌面构建一样写入工作区版本，并检查
+glibc 2.35 下限），并在其他发布资源旁发布：
+
+| 资源 | 内容 |
+|------|------|
+| `dbflux-server-linux-x86_64`、`dbflux-server-linux-aarch64` | 守护进程 |
+| `dbflux-agent-linux-x86_64`、`dbflux-agent-linux-aarch64` | 代理转发器 |
+| `SHA256SUMS` | 四个二进制文件的 `sha256sum` |
+| `SHA256SUMS.asc` | `SHA256SUMS` 的分离式 ASCII armor GPG 签名 |
+
+名称不含版本号，与滚动的 nightly 资源相同。工作流把 `RELEASE_SIGNING_KEY` 仓库密钥中的
+签名子密钥导入临时 `GNUPGHOME`，用 `--local-user <RELEASE_SIGNING_FINGERPRINT>!`（恰好是
+该子密钥）签名，步骤结束时清除该目录，然后用提交在
+`packaging/keys/dbflux-release-signing.asc` 的公钥，通过
+`scripts/setup-headless-server.sh --verify-only` 验证结果，因此不会发布无人能验证的签名。
+用户用同样的方式检查（[无头服务器](HEADLESS_SERVER.md#install)）。
+
+缺少配置绝不会静默成功。在官方仓库中，标签发布（或手动触发 `release.yml`）在以下情况会
+**失败**：`RELEASE_SIGNING_KEY` 未设置、`RELEASE_SIGNING_FINGERPRINT` 不是指纹、导入的密钥
+不含该子密钥，或公钥文件未提交。nightly 则会构建并给出警告，但不发布服务器资源，因此缺少
+密钥不会让桌面 nightly 停下。Fork 没有这个密钥，只会看到警告。
+
+| 当前签名子密钥 | |
+|---|---|
+| 指纹 | `4349 5179 6B50 9651 132B  4AE4 B788 C43A 4EE5 2371` |
+| 主密钥 | `9128 684B D722 C1DF 5135  8B86 3B61 55AC B5D0 7E49` |
+| 公钥 | `packaging/keys/dbflux-release-signing.asc` |
+| 密钥服务器 | `keyserver.ubuntu.com`、`keys.openpgp.org`（按指纹查询） |
+
+#### 创建签名子密钥并加载 CI 配置（维护者）
+
+请在自己的机器上操作，不要在 CI 或共享主机上。仓库、工作流和代理都不会生成、读取或保存
+私钥。
+
+1. 给你的发布密钥添加一个专用签名子密钥，并设置你会续期的有效期（一年是个不错的起点）：
+
+   ```bash
+   gpg --quick-add-key <PRIMARY_FINGERPRINT> ed25519 sign 1y
+   gpg --list-keys --with-subkey-fingerprints <PRIMARY_FINGERPRINT>   # 记下新子密钥的指纹
+   ```
+
+2. 只导出该子密钥（`!` 精确选中它，主密钥不会被导出），并给导出的副本设置独立口令：
+
+   ```bash
+   scratch="$(mktemp -d)"
+   gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --import "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --pinentry-mode loopback --change-passphrase "<SUBKEY_FINGERPRINT>"
+   GNUPGHOME="$scratch/home" gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/ci-subkey.asc"
+   ```
+
+3. 加载两个仓库密钥和一个仓库变量（设置页面，或用 `gh`；账户遵循仓库的 `gh` 约定），然后
+   删除临时目录：
+
+   - 密钥 `RELEASE_SIGNING_KEY`：`ci-subkey.asc` 的内容；
+   - 密钥 `RELEASE_SIGNING_KEY_PASSPHRASE`：第 2 步的口令；
+   - 变量 `RELEASE_SIGNING_FINGERPRINT`：该子密钥的指纹。
+
+4. 导出只含该子密钥的公钥并提交，同时在同一个 pull request 中把指纹填入上表：
+
+   ```bash
+   gpg --armor --export "<SUBKEY_FINGERPRINT>!" > packaging/keys/dbflux-release-signing.asc
+   gpg --show-keys --fingerprint packaging/keys/dbflux-release-signing.asc
+   ```
+
+   还要把指纹发布在下载内容无法篡改的地方（发布说明和网站），让用户能与已提交的文件对照。
+
+在第 4 步合并之前，标签发布会按设计失败，安装脚本也会拒绝已签名的发布，并提示密钥应放在
+哪里。
+
+#### 轮换与吊销
+
+- **常规轮换（到期、新子密钥）。** 创建新子密钥（第 1-3 步），提交同时包含**两个**子密钥的
+  公钥文件，然后把 `RELEASE_SIGNING_FINGERPRINT` 更新为新指纹。由旧子密钥签名的发布仍可用
+  已提交的文件验证。只有在你仍支持的发布都不是由旧子密钥签名时，才从文件中移除它。
+- **泄露。** 吊销该子密钥（`gpg --edit-key <PRIMARY_FINGERPRINT>`，然后 `key N` 和
+  `revkey`），重新导出带吊销信息的公钥并提交，删除仓库密钥，再创建新子密钥。被吊销的子密钥
+  会让 `gpgv` 拒绝其签名，包括旧发布的签名，因此对仍需可安装的发布，用新子密钥重新签署其
+  `SHA256SUMS`，并在公告中说明。已安装的服务器保留单元每次启动时检查的摘要文件；请与新的已
+  签名 `SHA256SUMS` 对照。
+- 用 `--signing-key-fingerprint` 固定了旧指纹的用户必须改为固定新指纹。
 
 ## 切出流程：`main` → `release/vX.Y`
 

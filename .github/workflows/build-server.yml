@@ -1,0 +1,323 @@
+name: Build headless server
+
+# Builds dbflux-server and dbflux-agent for Linux x86_64 and aarch64, writes a
+# SHA256SUMS over the four binaries and signs it with the release signing
+# subkey (docs/RELEASE.md § Headless server signing). Called by release.yml and
+# nightly.yml; it publishes nothing itself: the caller uploads the
+# `headless-server-release` artifact with the other release assets.
+#
+# The key never leaves this workflow's signing step: it is imported into an
+# ephemeral GNUPGHOME that is wiped when the step ends, and the produced
+# signature is verified by the same script users run (setup-headless-server.sh
+# --verify-only) against the public key committed in packaging/keys/.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version string without leading v (e.g. 0.7.0 or 0.7.0-nightly+abc1234)'
+        required: true
+        type: string
+      require_signing:
+        description: 'Fail when the signing key is not configured (tag releases). Nightly passes false: it publishes without the server assets and warns.'
+        required: true
+        type: boolean
+    secrets:
+      RELEASE_SIGNING_KEY:
+        description: 'Armored private signing subkey, exported without the primary key (docs/RELEASE.md)'
+        required: false
+      RELEASE_SIGNING_KEY_PASSPHRASE:
+        description: 'Passphrase of that subkey'
+        required: false
+    outputs:
+      signed:
+        description: 'true when the headless-server-release artifact exists and is signed'
+        value: ${{ jobs.sign.outputs.signed }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build server ${{ matrix.arch }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs_on: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - arch: aarch64
+            runs_on: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Same stamp as build.yml: the binaries report the release version and the
+      # build can stay --locked because no dependency is re-resolved.
+      - name: Stamp workspace version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          MATCHES=$(grep -c '^version = "' Cargo.toml)
+          if [ "$MATCHES" -ne 1 ]; then
+            echo "::error::Expected exactly 1 workspace version line in Cargo.toml, found $MATCHES."
+            exit 1
+          fi
+          sed -i "s|^version = \".*\"|version = \"${VERSION}\"|" Cargo.toml
+          grep -qF "version = \"${VERSION}\"" Cargo.toml \
+            || { echo "::error::Version stamp did not apply."; exit 1; }
+          LOCK_OLD=$(awk '
+            /^\[\[package\]\]$/ { name = "" }
+            /^name = / { name = $3 }
+            name == "\"dbflux\"" && /^version = / { gsub(/"/, "", $3); print $3; exit }
+          ' Cargo.lock)
+          if [ -z "$LOCK_OLD" ]; then
+            echo "::error::Cargo.lock has no dbflux package version."
+            exit 1
+          fi
+          if [ "$LOCK_OLD" = "$VERSION" ]; then
+            if ! git diff --quiet -- Cargo.lock; then
+              echo "::error::Cargo.lock already carries ${VERSION} but differs from the commit."
+              exit 1
+            fi
+          else
+            awk -v old="$LOCK_OLD" -v new="$VERSION" -v countfile="$RUNNER_TEMP/lock-stamp-count" '
+              function flush(   i, is_path) {
+                is_path = 1
+                for (i = 1; i <= n; i++) if (buf[i] ~ /^source = /) is_path = 0
+                for (i = 1; i <= n; i++) {
+                  if (is_path && buf[i] == "version = \"" old "\"") {
+                    buf[i] = "version = \"" new "\""
+                    changed++
+                  }
+                  print buf[i]
+                }
+                n = 0
+              }
+              /^\[\[package\]\]$/ { flush() }
+              { buf[++n] = $0 }
+              END { flush(); print changed + 0 > countfile }
+            ' Cargo.lock > Cargo.lock.stamped
+            mv Cargo.lock.stamped Cargo.lock
+            STAMPED=$(cat "$RUNNER_TEMP/lock-stamp-count")
+            if [ "$STAMPED" -lt 1 ]; then
+              echo "::error::Lockfile version stamp did not apply to any workspace member."
+              exit 1
+            fi
+            NUMSTAT=$(git diff --numstat Cargo.lock | cut -f1,2)
+            if [ "$NUMSTAT" != "$(printf '%s\t%s' "$STAMPED" "$STAMPED")" ] \
+              || git diff -U0 Cargo.lock | grep '^[+-][^+-]' | grep -qv '^[+-]version = '; then
+              echo "::error::Lockfile stamp changed more than the workspace versions."
+              exit 1
+            fi
+          fi
+          cp Cargo.lock "$RUNNER_TEMP/Cargo.lock.stamped"
+
+      # Built in the Ubuntu 22.04 container the desktop Linux build uses, on the
+      # native runner of each architecture, so the binaries keep the glibc 2.35
+      # floor and run on the servers the desktop package runs on. Like the
+      # desktop Linux build, it does not use a Rust cache: the cold build fits
+      # the timeout, and a cache saved on a tag ref would crowd out main's.
+      - name: Build dbflux-server and dbflux-agent
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cat > "$RUNNER_TEMP/build-in-container.sh" <<'CONTAINER'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config cmake \
+            libssl-dev libdbus-1-dev
+
+          # .cargo/config.toml links the x86_64 target with mold; the pinned
+          # release is the one appimage-build.sh uses (Jammy's own mold 1.0.3
+          # miscompiled a desktop dependency).
+          if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
+            MOLD_ARCHIVE=mold-2.41.0-x86_64-linux.tar.gz
+            MOLD_SHA256=a3696680d99e692970590a178bc3a33d78d60d1c6dc9db7a11b557b02b751f5d
+            curl --fail --silent --show-error --location --retry 5 --output "/tmp/$MOLD_ARCHIVE" \
+              "https://github.com/rui314/mold/releases/download/v2.41.0/$MOLD_ARCHIVE"
+            printf '%s  %s\n' "$MOLD_SHA256" "/tmp/$MOLD_ARCHIVE" | sha256sum --check
+            tar -xzf "/tmp/$MOLD_ARCHIVE" -C /usr/local --strip-components=1
+          fi
+
+          export PATH="${CARGO_HOME}/bin:$PATH"
+          rustup target add "$TARGET"
+          cargo build --release --locked -p dbflux_server -p dbflux_agent --target "$TARGET"
+          CONTAINER
+
+          docker run --rm \
+            -v "$PWD:/work" -w /work \
+            -v "$HOME/.cargo:/rust/cargo" -v "$HOME/.rustup:/rust/rustup" \
+            -v "$RUNNER_TEMP/build-in-container.sh:/build-in-container.sh:ro" \
+            -e CARGO_HOME=/rust/cargo -e RUSTUP_HOME=/rust/rustup -e TARGET \
+            ubuntu:22.04 bash /build-in-container.sh
+          sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" "$HOME/.rustup"
+
+          cmp Cargo.lock "$RUNNER_TEMP/Cargo.lock.stamped" \
+            || { echo "::error::The build changed Cargo.lock: a dependency was re-resolved."; exit 1; }
+
+      - name: Collect the binaries and check their glibc floor
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          for binary in dbflux-server dbflux-agent; do
+            cp "target/${TARGET}/release/${binary}" "dist/${binary}-linux-${ARCH}"
+            NEWEST="$(objdump -T "dist/${binary}-linux-${ARCH}" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)"
+            echo "${binary}-linux-${ARCH} needs glibc ${NEWEST:-<none>}"
+            if [ -n "$NEWEST" ] && [ "$(printf '%s\n%s\n' "$NEWEST" 2.35 | sort -V | tail -n 1)" != "2.35" ]; then
+              echo "::error::${binary}-linux-${ARCH} needs glibc ${NEWEST}, newer than the 2.35 floor of the Ubuntu 22.04 build."
+              exit 1
+            fi
+          done
+
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: headless-server-bin-${{ matrix.arch }}
+          path: dist/dbflux-*
+          if-no-files-found: error
+
+  sign:
+    name: Sign SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      signed: ${{ steps.configuration.outputs.signed }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # A missing key must be a visible failure on a release, never a release
+      # without its signature that reads as success. A fork has no key and no
+      # right to one, so it only warns.
+      - name: Check the signing configuration
+        id: configuration
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          FINGERPRINT: ${{ vars.RELEASE_SIGNING_FINGERPRINT }}
+          REQUIRE_SIGNING: ${{ inputs.require_signing }}
+          CANONICAL: ${{ github.repository == '0xErwin1/dbflux' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_KEY" ]; then
+            if [ "$REQUIRE_SIGNING" = true ] && [ "$CANONICAL" = true ]; then
+              echo "::error::The RELEASE_SIGNING_KEY secret is not set, so SHA256SUMS cannot be signed and this release would ship unsigned headless-server binaries. Create the signing subkey and load the secret (docs/RELEASE.md § Headless server signing), then re-run."
+              exit 1
+            fi
+            echo "::warning::The RELEASE_SIGNING_KEY secret is not set; the headless-server binaries were built but NOT published because they cannot be signed."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          FINGERPRINT="$(printf '%s' "$FINGERPRINT" | tr -d '[:space:]')"
+          if ! printf '%s' "$FINGERPRINT" | grep -Eq '^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$'; then
+            echo "::error::The RELEASE_SIGNING_FINGERPRINT repository variable must hold the signing subkey's fingerprint (40 or 64 hex characters)."
+            exit 1
+          fi
+          if [ ! -f packaging/keys/dbflux-release-signing.asc ]; then
+            echo "::error::packaging/keys/dbflux-release-signing.asc is not committed: a signature nobody can verify must not be published. Commit the public key (docs/RELEASE.md § Headless server signing)."
+            exit 1
+          fi
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download the binaries
+        if: steps.configuration.outputs.signed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: dist
+          pattern: headless-server-bin-*
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        if: steps.configuration.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          cd dist
+          COUNT="$(find . -maxdepth 1 -type f -name 'dbflux-*' | wc -l)"
+          if [ "$COUNT" -ne 4 ]; then
+            echo "::error::Expected 4 binaries (server and agent, x86_64 and aarch64), found $COUNT."
+            ls -l
+            exit 1
+          fi
+          sha256sum dbflux-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sign SHA256SUMS
+        if: steps.configuration.outputs.signed == 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SIGNING_KEY_PASSPHRASE: ${{ secrets.RELEASE_SIGNING_KEY_PASSPHRASE }}
+          FINGERPRINT: ${{ vars.RELEASE_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          FINGERPRINT="$(printf '%s' "$FINGERPRINT" | tr -d '[:space:]' | tr a-f A-F)"
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/release-signing.XXXXXX")"
+          export GNUPGHOME
+          wipe() {
+            gpgconf --kill all || true
+            find "$GNUPGHOME" -type f -exec shred -u {} + 2>/dev/null || true
+            rm -rf -- "$GNUPGHOME"
+          }
+          trap wipe EXIT
+
+          printf '%s\n' "$SIGNING_KEY_PASSPHRASE" > "$GNUPGHOME/passphrase"
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --quiet --pinentry-mode loopback \
+            --passphrase-file "$GNUPGHOME/passphrase" --import
+          if ! gpg --list-secret-keys --with-colons --with-subkey-fingerprints \
+            | awk -F: '$1 == "fpr" { print toupper($10) }' | grep -qx "$FINGERPRINT"; then
+            echo "::error::The imported key has no secret key or subkey with fingerprint ${FINGERPRINT} (RELEASE_SIGNING_FINGERPRINT)."
+            exit 1
+          fi
+
+          # The "!" makes gpg use exactly that (sub)key and never fall back to another.
+          gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/passphrase" \
+            --local-user "${FINGERPRINT}!" --armor --detach-sign \
+            --output dist/SHA256SUMS.asc dist/SHA256SUMS
+
+      # The signature is checked the way a user checks it, with the committed
+      # public key and a home that never held the private key.
+      - name: Verify the signature with the committed public key
+        if: steps.configuration.outputs.signed == 'true'
+        env:
+          FINGERPRINT: ${{ vars.RELEASE_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          FINGERPRINT="$(printf '%s' "$FINGERPRINT" | tr -d '[:space:]')"
+          bash scripts/setup-headless-server.sh --verify-only \
+            --server-binary dist/dbflux-server-linux-x86_64 \
+            --agent-binary dist/dbflux-agent-linux-x86_64 \
+            --sha256sums dist/SHA256SUMS \
+            --signing-key-fingerprint "$FINGERPRINT"
+          bash scripts/setup-headless-server.sh --verify-only \
+            --server-binary dist/dbflux-server-linux-aarch64 \
+            --agent-binary dist/dbflux-agent-linux-aarch64 \
+            --sha256sums dist/SHA256SUMS \
+            --signing-key-fingerprint "$FINGERPRINT"
+
+      - name: Upload the signed release assets
+        if: steps.configuration.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: headless-server-release
+          path: |
+            dist/dbflux-*
+            dist/SHA256SUMS
+            dist/SHA256SUMS.asc
+          if-no-files-found: error
