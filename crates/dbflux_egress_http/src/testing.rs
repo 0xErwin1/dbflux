@@ -80,6 +80,7 @@ pub struct Identity {
 pub struct Recorded {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub host: Option<String>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -170,6 +171,7 @@ where
             let recorded = Recorded {
                 method: parts.method.to_string(),
                 path: parts.uri.path().to_string(),
+                query: parts.uri.query().map(str::to_string),
                 host: parts
                     .headers
                     .get("host")
@@ -381,4 +383,92 @@ async fn relay(
     let mut upstream = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port)).await?;
     tokio::io::copy_bidirectional(&mut tls, &mut upstream).await?;
     Ok(())
+}
+
+/// A response with `status`, `headers` and `body`, for a [`Handler`].
+pub fn reply(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder().status(status);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .expect("a valid response")
+}
+
+/// The authority every [`TlsHop`] of this process is signed by, installed as
+/// the process-wide authority so the connectors of the process trust it. It
+/// is shared because the process-wide authority can be installed only once.
+pub fn shared_authority() -> &'static Authority {
+    static SHARED: std::sync::OnceLock<Authority> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| {
+        let authority = Authority::new();
+        crate::install_process_authorities(authority.pem.as_bytes())
+            .expect("the shared authority installs");
+        authority
+    })
+}
+
+/// A hop for the driver tests: a dialer whose every stream is served by a TLS
+/// server for `names` that answers with `handler`. Which authority signed the
+/// certificate decides whether the process trusts it.
+pub struct TlsHop {
+    _runtime: tokio::runtime::Runtime,
+    pub server: Arc<FakeServer>,
+    pub dialer: Arc<PairDialer>,
+}
+
+impl TlsHop {
+    /// A server whose certificate for `names` the process trusts.
+    pub fn trusted(names: &[&str], handler: Handler) -> Self {
+        Self::build(shared_authority(), names, handler)
+    }
+
+    /// A server whose certificate for `names` was signed by an authority
+    /// nobody trusts.
+    pub fn untrusted(names: &[&str], handler: Handler) -> Self {
+        // The shared authority is installed first, so a test that mixes the
+        // two cannot be fooled into trusting this one.
+        shared_authority();
+        Self::build(&Authority::new(), names, handler)
+    }
+
+    fn build(authority: &Authority, names: &[&str], handler: Handler) -> Self {
+        let runtime = tokio::runtime::Runtime::new().expect("hop runtime");
+        let server = Arc::new(FakeServer::with_handler(authority.issue(names), handler));
+        let dialer = {
+            let _guard = runtime.enter();
+            PairDialer::new(Arc::clone(&server))
+        };
+        Self {
+            _runtime: runtime,
+            server,
+            dialer,
+        }
+    }
+
+    /// The `host:port` targets the hop was asked to dial.
+    pub fn dialed(&self) -> Vec<(String, u16)> {
+        self.dialer.dialed.lock().expect("dialed").clone()
+    }
+
+    /// The TLS server names the clients sent.
+    pub fn server_names(&self) -> Vec<Option<String>> {
+        self.server
+            .observed
+            .lock()
+            .expect("observed")
+            .server_names
+            .clone()
+    }
+
+    /// The requests the server answered.
+    pub fn requests(&self) -> Vec<Recorded> {
+        self.server
+            .observed
+            .lock()
+            .expect("observed")
+            .requests
+            .clone()
+    }
 }

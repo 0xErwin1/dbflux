@@ -13,6 +13,7 @@ use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::environment::{EnvironmentProxy, Hop};
 use crate::stream::Transport;
 use crate::{EgressHttpError, TlsSettings};
 
@@ -23,6 +24,10 @@ pub enum Route {
     Direct,
     /// A hop (proxy or SSH channel) opens the stream. Nothing is ever bound.
     Through(Arc<dyn StreamDialer>),
+    /// The proxy variables of the process (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`, `NO_PROXY`) decide per target. For the desktop only: a
+    /// daemon's hop is the profile's, never the environment's.
+    Environment(Arc<EnvironmentProxy>),
 }
 
 /// A hyper connector (`tower_service::Service<Uri>`) that opens every
@@ -33,6 +38,7 @@ pub struct ProvidedStreamConnector {
     route: Route,
     tls: Arc<rustls::ClientConfig>,
     connect_timeout: Option<Duration>,
+    plain_http: bool,
 }
 
 impl fmt::Debug for ProvidedStreamConnector {
@@ -47,7 +53,16 @@ impl ProvidedStreamConnector {
             route,
             tls: tls.client_config()?,
             connect_timeout: None,
+            plain_http: false,
         })
+    }
+
+    /// Also connects to `http://` targets, without TLS. The strict default
+    /// refuses them; this is the desktop's choice for a database it reaches
+    /// on a trusted network, never a daemon's.
+    pub fn allow_plain_http(mut self) -> Self {
+        self.plain_http = true;
+        self
     }
 
     /// Bounds the dial plus the TLS handshake of every connection.
@@ -58,22 +73,33 @@ impl ProvidedStreamConnector {
 
     async fn connect(self, uri: http::Uri) -> Result<EgressConnection, EgressHttpError> {
         let host = uri.host().ok_or(EgressHttpError::MissingHost)?;
-        if uri.scheme_str() != Some("https") {
-            return Err(EgressHttpError::PlainHttpRefused {
-                host: host.to_string(),
-            });
-        }
+        let https = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") if self.plain_http => false,
+            _ => {
+                return Err(EgressHttpError::PlainHttpRefused {
+                    host: host.to_string(),
+                });
+            }
+        };
         // `Uri::host` keeps the brackets of an IPv6 literal.
         let host = host
             .strip_prefix('[')
             .and_then(|inner| inner.strip_suffix(']'))
             .unwrap_or(host)
             .to_string();
-        let port = uri.port_u16().unwrap_or(443);
+        let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
+
+        let (transport, proxied) = self.open(https, host.clone(), port).await?;
+        if !https {
+            return Ok(EgressConnection {
+                stream: TokioIo::new(Stream::Plain(transport)),
+                http2: false,
+                proxied,
+            });
+        }
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| EgressHttpError::InvalidServerName(host.clone()))?;
-
-        let transport = self.open(host, port).await?;
         let connector = TlsConnector::from(Arc::clone(&self.tls));
         let stream = connector
             .connect(server_name, transport)
@@ -81,35 +107,60 @@ impl ProvidedStreamConnector {
             .map_err(EgressHttpError::Handshake)?;
         let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
         Ok(EgressConnection {
-            stream: TokioIo::new(stream),
+            stream: TokioIo::new(Stream::Tls(Box::new(stream))),
             http2,
+            proxied: false,
         })
     }
 
-    async fn open(&self, host: String, port: u16) -> Result<Transport, EgressHttpError> {
+    /// Opens the transport to `host:port`. The flag says the stream goes to a
+    /// forward proxy that expects the request in absolute form.
+    async fn open(
+        &self,
+        https: bool,
+        host: String,
+        port: u16,
+    ) -> Result<(Transport, bool), EgressHttpError> {
         match &self.route {
-            Route::Direct => {
-                let stream = tokio::net::TcpStream::connect((host.as_str(), port))
-                    .await
-                    .map_err(EgressHttpError::Io)?;
-                stream.set_nodelay(true).map_err(EgressHttpError::Io)?;
-                Ok(Transport::Tcp(stream))
-            }
-            Route::Through(dialer) => {
-                let dialer = Arc::clone(dialer);
-                // A hop may establish an SSH session while it dials.
-                let provided = tokio::task::spawn_blocking(move || dialer.dial(&host, port))
-                    .await
-                    .map_err(|error| {
-                        EgressHttpError::Io(io::Error::other(format!(
-                            "the dial task did not finish: {error}"
-                        )))
-                    })?
-                    .map_err(EgressHttpError::Dial)?;
-                Transport::register(provided).map_err(EgressHttpError::Io)
+            Route::Direct => Ok((direct(&host, port).await?, false)),
+            Route::Through(dialer) => Ok((dial(Arc::clone(dialer), host, port).await?, false)),
+            Route::Environment(environment) => {
+                match environment
+                    .resolve(https, &host)
+                    .map_err(|reason| EgressHttpError::Io(io::Error::other(reason)))?
+                {
+                    Hop::Direct => Ok((direct(&host, port).await?, false)),
+                    Hop::Dial(dialer) => Ok((dial(dialer, host, port).await?, false)),
+                    Hop::Forward { host, port, .. } => Ok((direct(&host, port).await?, true)),
+                }
             }
         }
     }
+}
+
+async fn direct(host: &str, port: u16) -> Result<Transport, EgressHttpError> {
+    let stream = tokio::net::TcpStream::connect((host, port))
+        .await
+        .map_err(EgressHttpError::Io)?;
+    stream.set_nodelay(true).map_err(EgressHttpError::Io)?;
+    Ok(Transport::Tcp(stream))
+}
+
+async fn dial(
+    dialer: Arc<dyn StreamDialer>,
+    host: String,
+    port: u16,
+) -> Result<Transport, EgressHttpError> {
+    // A hop may establish an SSH session while it dials.
+    let provided = tokio::task::spawn_blocking(move || dialer.dial(&host, port))
+        .await
+        .map_err(|error| {
+            EgressHttpError::Io(io::Error::other(format!(
+                "the dial task did not finish: {error}"
+            )))
+        })?
+        .map_err(EgressHttpError::Dial)?;
+    Transport::register(provided).map_err(EgressHttpError::Io)
 }
 
 impl tower_service::Service<http::Uri> for ProvidedStreamConnector {
@@ -135,23 +186,70 @@ impl tower_service::Service<http::Uri> for ProvidedStreamConnector {
     }
 }
 
-/// A connection the connector opened: verified TLS over the routed stream.
-pub struct EgressConnection {
-    stream: TokioIo<TlsStream<Transport>>,
-    http2: bool,
+/// The stream of a connection: TLS over the routed stream, or the routed
+/// stream itself when `http://` was allowed.
+enum Stream {
+    Tls(Box<TlsStream<Transport>>),
+    Plain(Transport),
 }
 
-impl Connection for EgressConnection {
-    fn connected(&self) -> Connected {
-        let connected = Connected::new();
-        if self.http2 {
-            connected.negotiated_h2()
-        } else {
-            connected
+impl tokio::io::AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(context, buffer),
+            Self::Plain(stream) => Pin::new(stream).poll_read(context, buffer),
         }
     }
 }
 
+impl tokio::io::AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(context, buffer),
+            Self::Plain(stream) => Pin::new(stream).poll_write(context, buffer),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(context),
+            Self::Plain(stream) => Pin::new(stream).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(context),
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(context),
+        }
+    }
+}
+
+/// A connection the connector opened: verified TLS over the routed stream, or
+/// the plain routed stream when the connector allows `http://`.
+pub struct EgressConnection {
+    stream: TokioIo<Stream>,
+    http2: bool,
+    proxied: bool,
+}
+
+impl Connection for EgressConnection {
+    fn connected(&self) -> Connected {
+        let mut connected = Connected::new().proxy(self.proxied);
+        if self.http2 {
+            connected = connected.negotiated_h2();
+        }
+        connected
+    }
+}
 impl hyper::rt::Read for EgressConnection {
     fn poll_read(
         self: Pin<&mut Self>,
