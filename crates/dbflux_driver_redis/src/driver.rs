@@ -46,6 +46,16 @@ use crate::transport::{
 };
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 
+use crate::egress::{EgressTlsPolicy, enforce_strict, host_key_pin_from_profile};
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1') and to pin the SSH bastion's host key (C1).
+/// Re-exported so the daemon references the exact keys instead of restating
+/// them.
+pub use crate::egress::{SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING};
+
+mod provided;
+
 pub static REDIS_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![
         FormTab {
@@ -199,6 +209,7 @@ pub static REDIS_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMet
             | DriverCapabilities::KV_STREAM_DELETE.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::INSTANCE_METRICS.bits()
             | DriverCapabilities::INSTANCE_INSPECTOR.bits()
@@ -384,6 +395,7 @@ impl RedisDriver {
                 )))),
                 active_database: Mutex::new(None),
                 _ssh_tunnel: params.ssh_tunnel,
+                _transport: None,
             }));
         }
 
@@ -426,10 +438,11 @@ impl RedisDriver {
 
                 Ok(Box::new(RedisConnection {
                     connection: Arc::new(Mutex::new(RedisTransport::Standalone(Arc::new(
-                        Mutex::new(connection),
+                        Mutex::new(connection.into()),
                     )))),
                     active_database: Mutex::new(params.database),
                     _ssh_tunnel: params.ssh_tunnel,
+                    _transport: None,
                 }))
             }
             TopologyProbe::Cluster => {
@@ -451,6 +464,7 @@ impl RedisDriver {
                     )))),
                     active_database: Mutex::new(None),
                     _ssh_tunnel: params.ssh_tunnel,
+                    _transport: None,
                 }))
             }
             TopologyProbe::SentinelService => Err(unconfigured_sentinel_topology()),
@@ -519,6 +533,7 @@ impl RedisDriver {
                 )))),
                 active_database: Mutex::new(None),
                 _ssh_tunnel: None,
+                _transport: None,
             }));
         }
 
@@ -546,10 +561,11 @@ impl RedisDriver {
 
                 Ok(Box::new(RedisConnection {
                     connection: Arc::new(Mutex::new(RedisTransport::Standalone(Arc::new(
-                        Mutex::new(connection),
+                        Mutex::new(connection.into()),
                     )))),
                     active_database: Mutex::new(database),
                     _ssh_tunnel: None,
+                    _transport: None,
                 }))
             }
             TopologyProbe::Cluster => {
@@ -582,6 +598,7 @@ impl RedisDriver {
                     )))),
                     active_database: Mutex::new(None),
                     _ssh_tunnel: None,
+                    _transport: None,
                 }))
             }
             TopologyProbe::SentinelService => Err(unconfigured_sentinel_topology()),
@@ -594,9 +611,15 @@ impl RedisDriver {
         config: &ExtractedRedisConfig,
         ssh_secret: Option<&str>,
         password: Option<&str>,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let OpenedSshTunnel { tunnel, .. } =
-            dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, &config.host, config.port)?;
+        let OpenedSshTunnel { tunnel, .. } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            &config.host,
+            config.port,
+            host_key_pin,
+        )?;
         let local_port = tunnel.local_port();
 
         self.connect_direct(DirectConnectParams {
@@ -938,6 +961,9 @@ impl DbDriver for RedisDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
+        enforce_strict(&egress_policy, &profile.config).map_err(DbError::from)?;
         let config = extract_redis_config(&profile.config)?;
 
         let password = password.map(|value| value.expose_secret());
@@ -962,7 +988,13 @@ impl DbDriver for RedisDriver {
         }
 
         if let Some(tunnel_config) = config.ssh_tunnel.as_ref() {
-            self.connect_via_ssh_tunnel(tunnel_config, &config, ssh_secret, password)
+            self.connect_via_ssh_tunnel(
+                tunnel_config,
+                &config,
+                ssh_secret,
+                password,
+                host_key_pin.as_deref(),
+            )
         } else {
             self.connect_direct(DirectConnectParams {
                 host: &config.host,
@@ -980,6 +1012,16 @@ impl DbDriver for RedisDriver {
                 ssh_tunnel: None,
             })
         }
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        provided::connect(profile, password, transport)
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -1211,6 +1253,9 @@ pub struct RedisConnection {
     connection: Arc<Mutex<RedisTransport>>,
     active_database: Mutex<Option<u32>>,
     _ssh_tunnel: Option<SshTunnel>,
+    /// The hop a provided-stream session runs over; held so the hop lives as
+    /// long as the connection does.
+    _transport: Option<Arc<dyn dbflux_core::StreamDialer>>,
 }
 
 impl RedisConnection {
@@ -3322,7 +3367,7 @@ fn probe_write_privilege_fallback(
 }
 
 fn authenticate(
-    conn: &mut redis::Connection,
+    conn: &mut dyn redis::ConnectionLike,
     user: Option<&str>,
     password: Option<&str>,
 ) -> redis::RedisResult<()> {
@@ -3353,7 +3398,7 @@ fn select_db(conn: &mut dyn redis::ConnectionLike, db_index: u32) -> redis::Redi
 /// aborts detection; a `ROLE` reply that some managed providers reject as an
 /// unsupported command is treated as "not a Sentinel" (see
 /// `classify_role_reply`) and detection falls through to `INFO cluster`.
-fn detect_topology(conn: &mut redis::Connection) -> redis::RedisResult<TopologyProbe> {
+fn detect_topology(conn: &mut dyn redis::ConnectionLike) -> redis::RedisResult<TopologyProbe> {
     let role_reply = redis::cmd("ROLE").query::<redis::Role>(conn);
 
     match (classify_role_reply(&role_reply), role_reply) {
@@ -3369,7 +3414,7 @@ fn detect_topology(conn: &mut redis::Connection) -> redis::RedisResult<TopologyP
 }
 
 fn detect_topology_via_cluster_info(
-    conn: &mut redis::Connection,
+    conn: &mut dyn redis::ConnectionLike,
 ) -> redis::RedisResult<TopologyProbe> {
     let info: String = redis::cmd("INFO").arg("cluster").query(conn)?;
 
@@ -3515,11 +3560,12 @@ fn connect_sentinel_master(
 
     Ok(Box::new(RedisConnection {
         connection: Arc::new(Mutex::new(RedisTransport::SentinelMaster {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(connection.into())),
             resolver: Mutex::new(resolver),
         })),
         active_database: Mutex::new(database),
         _ssh_tunnel: ssh_tunnel,
+        _transport: None,
     }))
 }
 
