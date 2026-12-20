@@ -370,3 +370,135 @@ fn a_blank_access_key_id_counts_as_no_static_key() {
     require_static_secret(&static_key_config(Some("   ")), None)
         .expect("a blank id reaches the default credential chain");
 }
+
+mod strict_egress {
+    use std::sync::Arc;
+
+    use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING};
+    use dbflux_core::{
+        ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
+        ProvidedStream, StreamDialer, TransportKind, TransportRoute,
+    };
+
+    use super::super::{AWS_SECRETS_METADATA, AwsSecretsDriver, load_sdk_config, profile_config};
+
+    struct NeverDialer;
+
+    impl StreamDialer for NeverDialer {
+        fn dial(&self, _host: &str, _port: u16) -> Result<ProvidedStream, DbError> {
+            panic!("a profile that is refused must not use the hop");
+        }
+
+        fn route(&self) -> TransportRoute {
+            TransportRoute {
+                kind: TransportKind::Proxy,
+                via: "test".to_string(),
+            }
+        }
+    }
+
+    fn profile(endpoint: Option<&str>, setting: Option<&str>) -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new(
+            "aws",
+            DbConfig::AwsSecrets {
+                region: "us-east-1".to_string(),
+                profile: None,
+                access_key_id: None,
+                endpoint: endpoint.map(str::to_string),
+            },
+        );
+        if let Some(value) = setting {
+            profile.connection_settings = Some(FormValues::from([(
+                STRICT_EGRESS_TLS_SETTING.to_string(),
+                value.to_string(),
+            )]));
+        }
+        profile
+    }
+
+    fn message(error: DbError) -> String {
+        assert!(matches!(error, DbError::InvalidProfile(_)), "{error:?}");
+        error.to_string()
+    }
+
+    #[test]
+    fn the_driver_advertises_the_provided_stream_transport_and_the_shared_gate() {
+        assert!(
+            AWS_SECRETS_METADATA
+                .capabilities
+                .contains(DriverCapabilities::PROVIDED_STREAM)
+        );
+        assert_eq!(crate::STRICT_EGRESS_TLS_SETTING, "egress_tls");
+    }
+
+    #[test]
+    fn a_strict_profile_refuses_a_plain_http_endpoint_on_every_connect_path() {
+        let strict = profile(Some("http://localhost:4566"), Some("true"));
+        let driver = AwsSecretsDriver::new();
+
+        let direct = driver.connect_with_secrets(&strict, None, None).err();
+        assert!(message(direct.expect("refused")).contains("https"));
+        let tested = driver.test_connection(&strict).err();
+        assert!(message(tested.expect("refused")).contains("https"));
+        let routed = driver
+            .connect_with_transport(&strict, None, None, Arc::new(NeverDialer))
+            .err();
+        assert!(message(routed.expect("refused")).contains("https"));
+    }
+
+    #[test]
+    fn a_hop_makes_the_profile_strict_without_the_setting() {
+        let routed = driver_connect_with_transport_on(&profile(Some("http://example.com"), None));
+        assert!(message(routed).contains("https"));
+    }
+
+    fn driver_connect_with_transport_on(profile: &ConnectionProfile) -> DbError {
+        AwsSecretsDriver::new()
+            .connect_with_transport(profile, None, None, Arc::new(NeverDialer))
+            .err()
+            .expect("refused")
+    }
+
+    #[test]
+    fn a_strict_profile_refuses_an_address_or_localhost_endpoint() {
+        for endpoint in [
+            "https://127.0.0.1:8000",
+            "https://10.0.0.5",
+            "https://169.254.169.254",
+            "https://[::1]:8000",
+            "https://localhost:4566",
+        ] {
+            let strict = profile(Some(endpoint), Some("true"));
+            let error = AwsSecretsDriver::new()
+                .connect_with_secrets(&strict, None, None)
+                .err()
+                .expect("refused");
+            assert!(message(error).contains("DNS name"), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_gate_value_refuses_the_connection() {
+        let error = AwsSecretsDriver::new()
+            .connect_with_secrets(&profile(None, Some("yes")), None, None)
+            .err()
+            .expect("refused");
+        let text = message(error);
+        assert!(text.contains(STRICT_EGRESS_TLS_SETTING), "{text}");
+    }
+
+    #[test]
+    fn without_the_gate_the_desktop_keeps_its_endpoints() {
+        for setting in [None, Some("false")] {
+            let desktop = profile(Some("http://localhost:4566"), setting);
+            let egress = AwsEgress::from_profile(&desktop).expect("policy");
+            assert!(!egress.is_strict());
+            egress
+                .check_endpoint(Some("http://localhost:4566"))
+                .expect("the desktop accepts a local endpoint");
+            let config = profile_config(&desktop.config).expect("config");
+            load_sdk_config(&config, None, &egress)
+                .expect("a desktop config loads for a local endpoint");
+        }
+    }
+}

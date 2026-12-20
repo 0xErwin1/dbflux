@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 dbflux_core.workspace = true
+dbflux_aws.workspace = true
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -24,6 +25,8 @@ log.workspace = true
 tokio = { workspace = true }
 
 [dev-dependencies]
+dbflux_egress_http = { workspace = true, features = ["test-support"] }
+dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
 
 [lints]

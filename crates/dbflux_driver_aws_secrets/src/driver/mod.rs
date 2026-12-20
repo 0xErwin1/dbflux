@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use aws_config::{AppName, BehaviorVersion, Region, SdkConfig};
+use aws_config::SdkConfig;
 use aws_sdk_secretsmanager::config::Credentials;
 use chrono::{DateTime, TimeZone, Utc};
+use dbflux_aws::egress::AwsEgress;
 use dbflux_core::SecretStoreSource;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
@@ -28,7 +29,8 @@ pub static AWS_SECRETS_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| Dri
     capabilities: DriverCapabilities::from_bits_truncate(
         DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::SECRET_STORE.bits()
-            | DriverCapabilities::REGION_SWITCH.bits(),
+            | DriverCapabilities::REGION_SWITCH.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits(),
     ),
     default_port: None,
     uri_scheme: "aws-secrets".into(),
@@ -195,11 +197,31 @@ impl DbDriver for AwsSecretsDriver {
     ) -> Result<Box<dyn Connection>, DbError> {
         require_static_secret(&profile.config, password)?;
 
-        Ok(Box::new(connect_internal(profile, password)?))
+        Ok(Box::new(connect_internal(
+            profile,
+            password,
+            &AwsEgress::from_profile(profile)?,
+        )?))
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        require_static_secret(&profile.config, password)?;
+
+        Ok(Box::new(connect_internal(
+            profile,
+            password,
+            &AwsEgress::through(transport),
+        )?))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
-        connect_internal(profile, None).map(|_connection| ())
+        connect_internal(profile, None, &AwsEgress::from_profile(profile)?).map(|_connection| ())
     }
 
     /// A connection reaches one region, so moving it keeps every other part of
@@ -272,9 +294,11 @@ fn require_static_secret(
 fn connect_internal(
     profile: &ConnectionProfile,
     password: Option<&SecretString>,
+    egress: &AwsEgress,
 ) -> Result<AwsSecretsConnection, DbError> {
     let config = profile_config(&profile.config)?;
-    let sdk_config = load_sdk_config(&config, password);
+    egress.check_endpoint(config.endpoint.as_deref())?;
+    let sdk_config = load_sdk_config(&config, password, egress)?;
 
     let connection = AwsSecretsConnection {
         secrets_manager: SecretsManagerStore::new(
@@ -364,20 +388,10 @@ struct ResolvedSdkConfig {
 fn load_sdk_config(
     config: &AwsSecretsProfileConfig,
     secret_access_key: Option<&SecretString>,
-) -> ResolvedSdkConfig {
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(config.region.clone()));
-
-    match AppName::new(dbflux_core::client_identity_token()) {
-        Ok(app_name) => loader = loader.app_name(app_name),
-        Err(error) => log::warn!("failed to set AWS SDK app name: {error}"),
-    }
-
-    if let Some(profile) = &config.profile {
-        loader = loader.profile_name(profile);
-    }
-
-    let shared = runtime().block_on(loader.load());
+    egress: &AwsEgress,
+) -> Result<ResolvedSdkConfig, DbError> {
+    let shared =
+        runtime().block_on(egress.load_sdk_config(&config.region, config.profile.as_deref()))?;
 
     let static_credentials = match (&config.access_key_id, secret_access_key) {
         (Some(access_key_id), Some(secret_access_key)) => Some(Credentials::new(
@@ -390,10 +404,10 @@ fn load_sdk_config(
         _ => None,
     };
 
-    ResolvedSdkConfig {
+    Ok(ResolvedSdkConfig {
         shared,
         static_credentials,
-    }
+    })
 }
 
 fn secrets_manager_client(

@@ -76,7 +76,7 @@ impl ParameterStore {
         name: Option<&str>,
     ) -> DbError
     where
-        E: aws_sdk_ssm::error::ProvideErrorMetadata,
+        E: aws_sdk_ssm::error::ProvideErrorMetadata + std::error::Error + 'static,
     {
         let target = match name {
             Some(name) => ErrorTarget::Secret {

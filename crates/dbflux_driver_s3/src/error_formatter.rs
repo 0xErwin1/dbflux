@@ -154,7 +154,7 @@ impl S3ErrorFormatter {
         target: ErrorTarget,
     ) -> FormattedError
     where
-        E: ProvideErrorMetadata,
+        E: ProvideErrorMetadata + std::error::Error + 'static,
     {
         if let Some(service_error) = error.as_service_error() {
             let code = service_error.code();
@@ -162,7 +162,10 @@ impl S3ErrorFormatter {
             return self.format_from_code(code, message, config, &target);
         }
 
-        self.format_sdk_message(&error.to_string(), config, &target)
+        match dbflux_aws::egress::egress_failure(error) {
+            Some(failure) => failure,
+            None => self.format_sdk_message(&error.to_string(), config, &target),
+        }
     }
 }
 

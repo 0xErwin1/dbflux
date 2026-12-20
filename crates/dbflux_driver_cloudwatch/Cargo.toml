@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 dbflux_core.workspace = true
+dbflux_aws.workspace = true
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-cloudwatch = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -25,4 +26,6 @@ serde_json = { workspace = true }
 log = "0.4"
 
 [dev-dependencies]
+dbflux_egress_http = { workspace = true, features = ["test-support"] }
+dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
