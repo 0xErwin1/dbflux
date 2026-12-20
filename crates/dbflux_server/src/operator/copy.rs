@@ -23,7 +23,7 @@
 //!   literal `password` moves into the store too: the daemon's profile
 //!   database keeps literals in the clear, and a password is never that.
 //! - A pinned bastion host key is carried as the connection setting
-//!   `ssh_host_key_pin`, which the PostgreSQL and MySQL/MariaDB drivers hand
+//!   `ssh_host_key_pin`, which the PostgreSQL, MySQL/MariaDB, Redshift and SQL Server drivers hand
 //!   to the SSH layer: the tunnel connects only to a bastion presenting that
 //!   key (C1). The pin may arrive in that setting of the profile or beside it
 //!   in the copy frame; both are validated with the SSH layer's own parser and

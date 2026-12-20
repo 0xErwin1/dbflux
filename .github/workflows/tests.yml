@@ -373,6 +373,12 @@ jobs:
         if: matrix.group == 'postgres'
         run: cargo test -p dbflux_driver_postgres --locked --test provided_stream_live -- --ignored
 
+      # Redshift has no emulator, so this suite runs the same wire protocol
+      # against the PostgreSQL 16 image started with TLS.
+      - name: Run Redshift provided-stream live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_driver_redshift --locked --test provided_stream_live -- --ignored
+
       # The SSH dialer tests start a throwaway sshd on a loopback port as the
       # runner's own user, so they need the OpenSSH server binary and
       # ssh-keygen but no service and no root configuration.
@@ -435,6 +441,10 @@ jobs:
       - name: Run MSSQL live integration tests
         if: matrix.group == 'mssql'
         run: cargo test -p dbflux_driver_mssql --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run MSSQL provided-stream live integration tests
+        if: matrix.group == 'mssql'
+        run: cargo test -p dbflux_driver_mssql --locked --test provided_stream_live -- --ignored --test-threads=1
 
       - name: Run MSSQL query safety collector regression
         if: matrix.group == 'mssql'

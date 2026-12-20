@@ -699,6 +699,52 @@ fn a_copied_pin_survives_the_daemons_hardening() {
     assert_eq!(pin_of(&profile), Some(VALID_PIN));
 }
 
+/// Redshift and SQL Server enforce the pinned bastion key the way PostgreSQL
+/// does, so a copy carries the pin and refuses it where it would never be read.
+#[cfg(any(feature = "redshift", feature = "mssql"))]
+fn pin_enforcing_configs() -> Vec<(&'static str, DbConfig)> {
+    #[allow(unused_mut)]
+    let mut configs: Vec<(&'static str, DbConfig)> = Vec::new();
+    #[cfg(feature = "redshift")]
+    configs.push(("redshift", DbConfig::default_redshift()));
+    #[cfg(feature = "mssql")]
+    configs.push(("mssql", DbConfig::default_sqlserver()));
+    configs
+}
+
+#[cfg(any(feature = "redshift", feature = "mssql"))]
+#[test]
+fn a_pin_for_redshift_and_sql_server_travels_with_the_copy() {
+    for (driver, config) in pin_enforcing_configs() {
+        let mut profile = ConnectionProfile::new("copied", config);
+        profile.config.assign_ssh_tunnel(Some(tunnel()), None);
+        profile.connection_settings = Some(dbflux_core::FormValues::from([(
+            PIN_KEY.to_string(),
+            VALID_PIN.to_string(),
+        )]));
+
+        let normalized = normalize_copied_profile(profile, vec![], None)
+            .unwrap_or_else(|reason| panic!("{driver} enforces the pin: {reason}"));
+
+        assert_eq!(pin_of(&normalized.profile), Some(VALID_PIN), "{driver}");
+    }
+}
+
+#[cfg(any(feature = "redshift", feature = "mssql"))]
+#[test]
+fn the_pin_key_of_redshift_and_sql_server_is_the_shared_one() {
+    #[cfg(feature = "redshift")]
+    assert_eq!(
+        dbflux_driver_redshift::driver::SSH_HOST_KEY_PIN_SETTING,
+        PIN_KEY
+    );
+    #[cfg(feature = "mssql")]
+    assert_eq!(
+        dbflux_driver_mssql::driver::SSH_HOST_KEY_PIN_SETTING,
+        PIN_KEY
+    );
+}
+
 #[test]
 fn the_shared_pin_key_is_the_one_the_drivers_read() {
     assert_eq!(crate::daemon::egress::HOST_KEY_PIN_SETTING, PIN_KEY);

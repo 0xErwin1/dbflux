@@ -165,12 +165,25 @@ Every profile the daemon loads at startup or receives through a copy reaches its
 database over verified TLS, or is not served, except a profile admitted by the
 loopback exception below.
 
-- PostgreSQL, MySQL and MariaDB profiles get `egress_tls = "true"` in their
-  connection settings, whatever the profile said, so the driver refuses every mode
-  that does not verify the server (`verify-full` for PostgreSQL), naming the mode.
-  A profile that never set an SSL mode is refused as `prefer`. The daemon also
-  removes `egress_tunnel_loopback` from these profiles: the exception below is not
-  a way around verification for a driver that has the gate.
+- PostgreSQL, MySQL, MariaDB, Redshift and SQL Server profiles get `egress_tls = "true"`
+  in their connection settings, whatever the profile said, so the driver refuses every
+  mode that does not verify the server, naming the mode. A profile that never set an SSL
+  mode is refused as `prefer` (PostgreSQL, Redshift). The daemon also removes
+  `egress_tunnel_loopback` from these profiles: the exception below is not a way around
+  verification for a driver that has the gate.
+  - **PostgreSQL and Redshift** accept `verify-full` only. For Redshift that is every
+    form of the connection: `disable`, `allow`, `prefer`, `require`, `verify-ca`, a
+    misspelled or unset mode (read as `prefer`) and a `redshift://` or `postgresql://` URI
+    without `sslmode=verify-full` are refused before anything is dialled. A custom root CA
+    is still accepted.
+  - **SQL Server** accepts encryption required with the certificate and its host name
+    verified: `ssl_mode = required` with `trust_server_certificate` off, and a custom root
+    CA is allowed. `off`, `disabled`, `on`, any other spelling, a profile that trusts the
+    certificate, a `sqlserver://` or `mssql://` URL whose `encrypt` is not `required` (or
+    `strict`) or that sets `trust=true`, and an ADO.NET or JDBC connection string (whose
+    `Encrypt` and `TrustServerCertificate` cannot be read back from the parsed
+    configuration) are refused before anything is dialled. A profile that uses a URI stores
+    `on` and trust in its own fields; the gate reads the URL, not those fields.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is admitted by this TLS rule only
@@ -188,8 +201,8 @@ loopback exception below.
   itself uses whatever the profile asks for. The exception relaxes TLS only. It
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
-  stream is served through one. Those are PostgreSQL, MySQL and MariaDB, and they
-  have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift and SQL
+  Server, and they have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
   the waiver never applies to them and they connect only over verified TLS. No driver
   takes the exception through a tunnel today.
 
@@ -206,7 +219,7 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL and MariaDB. Every other driver is refused with
+  PostgreSQL, MySQL, MariaDB, Redshift and SQL Server. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -228,8 +241,9 @@ the hop only relays bytes.
   never trusted on first use. The channel is bridged onto one end of a socket pair
   inside the daemon, so there is no port and no forwarding thread bound to one. A
   password or key passphrase comes from the store (`ssh_secret`).
-- **Cancel.** A cancel request (PostgreSQL's cancel packet, MySQL's `KILL QUERY`)
-  opens its own stream through the same hop and is verified the same way.
+- **Cancel.** A cancel request (the PostgreSQL and Redshift cancel packet, MySQL's
+  `KILL QUERY`, SQL Server's `KILL <spid>` connection) opens its own stream through the
+  same hop and is verified the same way; so does a SQL Server reconnect.
 - **Audit.** Every hop writes a `connection` row, `egress_hop`, naming who asked (the
   operator's uid or the agent's client id), the profile, the target and the hop's
   address. It never carries a proxy login, a password or a key. The row gates the
@@ -241,10 +255,16 @@ the hop only relays bytes.
 - **The desktop is unchanged.** Its connections keep opening the loopback tunnel
   and proxy listener they always did; this applies to the daemon only.
 
-PostgreSQL and MySQL/MariaDB run over a provided stream through patched copies of
-the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and 130
-added lines; see each `VENDOR.md`), because the published crates only dial their
-own socket. The patches are meant to be replaced by an upstream entry point.
+PostgreSQL, Redshift and MySQL/MariaDB run over a provided stream through patched
+copies of the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and
+130 added lines; see each `VENDOR.md`), because the published crates only dial their own
+socket; Redshift uses the same `postgres` copy. The patches are meant to be replaced by
+an upstream entry point. SQL Server needs no patch: the `tiberius` client takes any
+stream, so the driver hands it the provided one with the real host name for the
+certificate check. Through a stream, a SQL Server named instance (found with the SQL
+Browser over UDP) and an ADO.NET or JDBC connection string are refused, because neither
+names the one host and port the stream leads to; give the TCP port, a `sqlserver://`
+URL or the host and port fields.
 
 ### Copying a profile with an SSH tunnel
 
@@ -257,9 +277,9 @@ as the same setting; the frame did not change. The copy validates the pin with
 the parser the drivers use when they connect: a malformed pin, two different pins
 (one in the setting, one beside the profile), or a pin on a profile with no tunnel
 refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
-that does not enforce it (every driver but PostgreSQL, MySQL and MariaDB) is
-refused too, because it would be reported as verified while nothing checks it.
-This holds for the setting under every driver, not only the three that enforce it.
+that does not enforce it (every driver but PostgreSQL, MySQL, MariaDB, Redshift and SQL
+Server) is refused too, because it would be reported as verified while nothing checks it.
+This holds for the setting under every driver, not only the five that enforce it.
 Strict egress leaves the pin as it is.
 
 A pinned copy whose pin matches a bastion key different from the one the daemon

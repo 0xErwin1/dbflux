@@ -41,7 +41,21 @@ use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-type TiberiusClient = Client<Compat<TcpStream>>;
+use self::egress::{
+    EgressTlsPolicy, enforce_verified_form, enforce_verified_uri, host_key_pin_from_profile,
+};
+use self::transport::{SessionStream, StreamRoute};
+
+mod egress;
+mod transport;
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1') and to pin the SSH bastion's host key (C1).
+/// Re-exported so the daemon references the exact keys instead of restating
+/// them.
+pub use self::egress::{SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING};
+
+type TiberiusClient = Client<Compat<SessionStream>>;
 
 pub static SQLSERVER_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![
@@ -132,6 +146,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SCHEMAS.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -870,20 +885,43 @@ impl DbDriver for MssqlDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
         let config = extract_mssql_config(&profile.config)?;
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            return self.connect_with_uri(
+                config.uri.as_deref().unwrap_or(""),
+                password,
+                &egress_policy,
+            );
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
-            self.connect_via_ssh_tunnel(tunnel_config, ssh_secret, &config, password)
+            self.connect_via_ssh_tunnel(
+                tunnel_config,
+                ssh_secret,
+                &config,
+                password,
+                &egress_policy,
+                host_key_pin.as_deref(),
+            )
         } else {
-            self.connect_direct(&config, password)
+            self.connect_direct(&config, password, &egress_policy)
         }
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        transport::connect(profile, password, transport)
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -1209,7 +1247,7 @@ fn encryption_for(ssl_mode: &str) -> EncryptionLevel {
     }
 }
 
-fn build_tiberius_config(params: &MssqlConnectParams) -> Config {
+pub(crate) fn build_tiberius_config(params: &MssqlConnectParams) -> Config {
     let mut config = Config::new();
     config.host(params.host);
 
@@ -1255,16 +1293,16 @@ fn manual_mode_application_name() -> &'static str {
     dbflux_core::client_identity()
 }
 
-struct MssqlConnectParams<'a> {
-    host: &'a str,
-    port: u16,
-    user: &'a str,
-    password: &'a str,
-    database: Option<&'a str>,
-    instance: Option<&'a str>,
-    ssl_mode: &'a str,
-    trust_server_certificate: bool,
-    ssl_root_cert_path: Option<&'a str>,
+pub(crate) struct MssqlConnectParams<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) user: &'a str,
+    pub(crate) password: &'a str,
+    pub(crate) database: Option<&'a str>,
+    pub(crate) instance: Option<&'a str>,
+    pub(crate) ssl_mode: &'a str,
+    pub(crate) trust_server_certificate: bool,
+    pub(crate) ssl_root_cert_path: Option<&'a str>,
 }
 
 fn build_runtime() -> Result<Runtime, DbError> {
@@ -1285,14 +1323,32 @@ fn without_command_timeout(mut config: Config) -> Config {
 }
 
 async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::error::Error> {
+    establish_tiberius_via(config, None).await
+}
+
+/// Opens a session, over the stream `route` provides when there is one and
+/// over a socket of its own otherwise. The session, a reconnect and the
+/// `KILL` connection all come through here, so a session made over a hop is
+/// never reopened outside it.
+async fn establish_tiberius_via(
+    config: Config,
+    route: Option<&StreamRoute>,
+) -> Result<TiberiusClient, tiberius::error::Error> {
     let config = without_command_timeout(config);
-    // `connect_named` falls back to a direct `host:port` connect when no
-    // instance is set, and performs a SQL Browser (UDP 1434) lookup when
-    // one is. Using it unconditionally keeps the two paths in one place.
-    let tcp = TcpStream::connect_named(&config).await?;
-    tcp.set_nodelay(true)?;
-    enable_tcp_keepalive(&tcp)?;
-    Client::connect(config, tcp.compat_write()).await
+    let stream = match route {
+        Some(route) => route.open_session_stream()?,
+        None => {
+            // `connect_named` falls back to a direct `host:port` connect when
+            // no instance is set, and performs a SQL Browser (UDP 1434) lookup
+            // when one is. Using it unconditionally keeps the two paths in one
+            // place.
+            let tcp = TcpStream::connect_named(&config).await?;
+            tcp.set_nodelay(true)?;
+            enable_tcp_keepalive(&tcp)?;
+            SessionStream::Tcp(tcp)
+        }
+    };
+    Client::connect(config, stream.compat_write()).await
 }
 
 /// How long a session may sit idle before the OS starts probing the peer.
@@ -1303,7 +1359,10 @@ async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::
 /// keeps the flow alive.
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 
-fn enable_tcp_keepalive(tcp: &TcpStream) -> std::io::Result<()> {
+fn enable_tcp_keepalive<S>(tcp: &S) -> std::io::Result<()>
+where
+    for<'a> socket2::SockRef<'a>: From<&'a S>,
+{
     let keepalive = socket2::TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE);
     socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive)
 }
@@ -1390,8 +1449,10 @@ impl MssqlDriver {
         &self,
         base_uri: &str,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
         let uri = inject_password_into_mssql_uri(base_uri, password);
+        enforce_verified_uri(egress_policy, &uri).map_err(DbError::from)?;
         log::info!("Connecting to SQL Server via URI {}", sanitize_uri(&uri));
 
         // Prefer our own URL parser when the URI looks like one
@@ -1453,6 +1514,7 @@ impl MssqlDriver {
             })),
             current_database: Mutex::new(database),
             ssh_tunnel: None,
+            route: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             spid: Arc::new(AtomicI32::new(spid)),
             reconnect_config: Arc::new(reconnect_config),
@@ -1465,7 +1527,15 @@ impl MssqlDriver {
         &self,
         config: &ExtractedMssqlConfig,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        enforce_verified_form(
+            egress_policy,
+            &config.ssl_mode,
+            config.trust_server_certificate,
+            &config.host,
+        )
+        .map_err(DbError::from)?;
         log::info!(
             "Connecting directly to SQL Server at {}:{} as {} (database: {:?}, instance: {:?}, ssl_mode: {})",
             config.host,
@@ -1490,7 +1560,8 @@ impl MssqlDriver {
             ssl_root_cert_path: config.ssl_root_cert_path.as_deref(),
         });
 
-        let established = establish_mssql_session(tiberius_config, &config.host, config.port)?;
+        let established =
+            establish_mssql_session(tiberius_config, &config.host, config.port, None)?;
 
         log::info!(
             "Successfully connected to {}:{} (spid: {}, database: {:?})",
@@ -1516,11 +1587,26 @@ impl MssqlDriver {
         ssh_secret: Option<&str>,
         config: &ExtractedMssqlConfig,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let total_start = Instant::now();
 
-        let OpenedSshTunnel { tunnel, ssh_host } =
-            dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, &config.host, config.port)?;
+        enforce_verified_form(
+            egress_policy,
+            &config.ssl_mode,
+            config.trust_server_certificate,
+            &config.host,
+        )
+        .map_err(DbError::from)?;
+
+        let OpenedSshTunnel { tunnel, ssh_host } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            &config.host,
+            config.port,
+            host_key_pin,
+        )?;
         let local_port = tunnel.local_port();
 
         let tiberius_config = build_tiberius_config(&MssqlConnectParams {
@@ -1541,7 +1627,8 @@ impl MssqlDriver {
         // the SSH tunnel owns. As long as the `SshTunnel` value lives on
         // `MssqlConnection`, the tunnel stays open and a fresh connection
         // (for KILL or for reconnect) can reuse it.
-        let established = establish_mssql_session(tiberius_config, &config.host, config.port)?;
+        let established =
+            establish_mssql_session(tiberius_config, &config.host, config.port, None)?;
 
         log::info!(
             "[CONNECT] Total connection time: {:.2}ms ({}:{} via SSH {}, spid: {})",
@@ -1564,12 +1651,14 @@ impl MssqlDriver {
 }
 
 /// Bundle of pieces produced by `establish_mssql_session`.
-struct EstablishedMssqlSession {
+pub(crate) struct EstablishedMssqlSession {
     client: TiberiusClient,
     runtime: Runtime,
     spid: i32,
     database: Option<String>,
     reconnect_config: tiberius::Config,
+    /// The provided stream route the session was made over, when it was.
+    route: Option<StreamRoute>,
 }
 
 /// Resolve the connection's effective database: the session's actual
@@ -1587,30 +1676,44 @@ fn resolve_session_database(session: Option<String>, configured: Option<String>)
 /// Shared by `connect_direct` and `connect_via_ssh_tunnel` so the
 /// runtime/client/session plumbing lives in one place. `host`/`port` are
 /// only used to format a meaningful error if the dial fails.
-fn establish_mssql_session(
+pub(crate) fn establish_mssql_session(
     tiberius_config: Config,
     host: &str,
     port: u16,
+    route: Option<StreamRoute>,
+) -> Result<EstablishedMssqlSession, DbError> {
+    establish_session_mapping(tiberius_config, route, |error| {
+        format_mssql_connect_error(error, host, port)
+    })
+}
+
+/// Like [`establish_mssql_session`], with the caller's own mapping of a
+/// failure, so the URI form can name its sanitized URI.
+pub(crate) fn establish_session_mapping(
+    tiberius_config: Config,
+    route: Option<StreamRoute>,
+    map_error: impl Fn(&tiberius::error::Error) -> DbError,
 ) -> Result<EstablishedMssqlSession, DbError> {
     let reconnect_config = tiberius_config.clone();
     let runtime = build_runtime()?;
     let (client, spid, database) = runtime
-        .block_on(async move {
-            let mut client = establish_tiberius(tiberius_config).await?;
+        .block_on(async {
+            let mut client = establish_tiberius_via(tiberius_config, route.as_ref()).await?;
             let (spid, database) = capture_session_info(&mut client).await?;
             Ok::<_, tiberius::error::Error>((client, spid, database))
         })
-        .map_err(|e| format_mssql_connect_error(&e, host, port))?;
+        .map_err(|e| map_error(&e))?;
     Ok(EstablishedMssqlSession {
         client,
         runtime,
         spid,
         database,
         reconnect_config,
+        route,
     })
 }
 
-fn build_mssql_connection(
+pub(crate) fn build_mssql_connection(
     session: EstablishedMssqlSession,
     current_database: Option<String>,
     ssh_tunnel: Option<SshTunnel>,
@@ -1622,6 +1725,7 @@ fn build_mssql_connection(
         })),
         current_database: Mutex::new(current_database),
         ssh_tunnel,
+        route: session.route,
         cancelled: Arc::new(AtomicBool::new(false)),
         spid: Arc::new(AtomicI32::new(session.spid)),
         reconnect_config: Arc::new(session.reconnect_config),
@@ -1644,6 +1748,10 @@ pub struct MssqlConnection {
     current_database: Mutex<Option<String>>,
     #[allow(dead_code)]
     ssh_tunnel: Option<SshTunnel>,
+    /// The provided stream route the session was made over, when it was: a
+    /// reconnect and the `KILL` connection open their streams through it, and
+    /// it keeps the hop alive.
+    route: Option<StreamRoute>,
     cancelled: Arc<AtomicBool>,
 
     // Cancellation state. `spid` is the server-side session id captured at
@@ -1666,6 +1774,7 @@ pub struct MssqlConnection {
 struct MssqlCancelHandle {
     cancelled: Arc<AtomicBool>,
     spid: Arc<AtomicI32>,
+    route: Option<StreamRoute>,
     reconnect_config: Arc<tiberius::Config>,
     poisoned: Arc<AtomicBool>,
 }
@@ -1697,10 +1806,9 @@ impl QueryCancelHandle for MssqlCancelHandle {
             .map_err(|e| DbError::query_failed(format!("Failed to start KILL runtime: {}", e)))?;
 
         let config = (*self.reconnect_config).clone();
+        let route = self.route.clone();
         let result: Result<(), tiberius::error::Error> = rt.block_on(async move {
-            let tcp = TcpStream::connect_named(&config).await?;
-            tcp.set_nodelay(true)?;
-            let mut killer = Client::connect(config, tcp.compat_write()).await?;
+            let mut killer = establish_tiberius_via(config, route.as_ref()).await?;
             killer
                 .simple_query(format!("KILL {}", spid))
                 .await?
@@ -2506,6 +2614,7 @@ impl Connection for MssqlConnection {
         Arc::new(MssqlCancelHandle {
             cancelled: self.cancelled.clone(),
             spid: self.spid.clone(),
+            route: self.route.clone(),
             reconnect_config: self.reconnect_config.clone(),
             poisoned: self.poisoned.clone(),
         })
@@ -2530,6 +2639,7 @@ impl Connection for MssqlConnection {
         log::info!("[CLEANUP] Reconnecting SQL Server connection after KILL or lost transport");
 
         let config = (*self.reconnect_config).clone();
+        let route = self.route.clone();
         let active_database = self
             .current_database
             .lock()
@@ -2557,7 +2667,7 @@ impl Connection for MssqlConnection {
             guard.client = None;
 
             let session = guard.runtime.block_on(async move {
-                let mut client = establish_tiberius(config).await.map_err(|e| {
+                let mut client = establish_tiberius_via(config, route.as_ref()).await.map_err(|e| {
                     log::error!("[CLEANUP] Reconnect failed: {}", e);
                     // Address fields aren't worth reconstructing here — the
                     // message from tiberius is already host-aware via
@@ -8472,6 +8582,7 @@ mod query_safety_tests {
             })),
             current_database: Mutex::new(None),
             ssh_tunnel: None,
+            route: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             spid: Arc::new(AtomicI32::new(0)),
             reconnect_config: Arc::new(tiberius::Config::new()),

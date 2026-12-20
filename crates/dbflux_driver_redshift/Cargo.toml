@@ -22,12 +22,18 @@ native-tls = "0.2"
 postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 postgres-native-tls = "0.5"
 serde_json = { workspace = true }
+# The provided stream is registered with the connection's own runtime.
+tokio = { workspace = true, features = ["net"] }
 urlencoding.workspace = true
 uuid = { workspace = true }
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tokio.workspace = true
 dbflux_test_support.workspace = true
+dbflux_proxy.workspace = true
+# The provided-stream live suite starts its own PostgreSQL container, with TLS.
+testcontainers = { version = "0.27", features = ["blocking"] }
 
 [lints]
 workspace = true
