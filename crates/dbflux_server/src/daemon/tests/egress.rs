@@ -318,21 +318,24 @@ fn the_loopback_exception_is_refused_for_mongodb_uris_and_host_lists() {
 
 #[test]
 fn the_loopback_exception_is_refused_for_a_uri_that_can_name_other_hosts() {
-    let mut profile = redis("127.0.0.1", true, true);
-    profile.config = DbConfig::SqlServer {
-        use_uri: true,
-        uri: Some("sqlserver://127.0.0.1;failoverPartner=evil.example.com".to_string()),
-        host: "127.0.0.1".to_string(),
-        port: 1433,
-        user: "sa".to_string(),
-        database: None,
-        instance: None,
-        ssl_mode: None,
-        trust_server_certificate: false,
-        ssl_root_cert_path: None,
-        ssh_tunnel: Some(tunnel()),
-        ssh_tunnel_profile_id: None,
-    };
+    let profile = mongodb(
+        "127.0.0.1",
+        true,
+        Some("mongodb://127.0.0.1/?replicaSet=rs0"),
+    );
+    assert!(check_available(&profile).is_err());
+
+    // A driver with a strict gate is served, whatever its URI names: the gate
+    // verifies every host the URI can dial, and the exception does not apply.
+    let mut config = dbflux_core::DbConfig::default_sqlserver();
+    if let DbConfig::SqlServer { use_uri, uri, .. } = &mut config {
+        *use_uri = true;
+        *uri = Some("sqlserver://127.0.0.1;failoverPartner=evil.example.com".to_string());
+    }
+    let profile = ConnectionProfile::new("ms", config);
+    #[cfg(feature = "mssql")]
+    assert!(check_available(&profile).is_ok());
+    #[cfg(not(feature = "mssql"))]
     assert!(check_available(&profile).is_err());
 }
 
@@ -393,6 +396,16 @@ fn registry() -> std::collections::HashMap<String, std::sync::Arc<dyn dbflux_cor
     drivers.insert(
         "postgres".to_string(),
         std::sync::Arc::new(dbflux_driver_postgres::PostgresDriver::new()),
+    );
+    #[cfg(feature = "redshift")]
+    drivers.insert(
+        "redshift".to_string(),
+        std::sync::Arc::new(dbflux_driver_redshift::RedshiftDriver::new()),
+    );
+    #[cfg(feature = "mssql")]
+    drivers.insert(
+        "mssql".to_string(),
+        std::sync::Arc::new(dbflux_driver_mssql::MssqlDriver::new()),
     );
     drivers
 }
@@ -498,4 +511,144 @@ fn a_saved_tunnel_reference_counts_as_a_tunnel() {
         check_hop_egress(&registry(), &referenced),
         Err(HopRefusal::Ambiguous)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Redshift and SQL Server: the second and third drivers with the strict gate
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "redshift")]
+mod redshift_gate {
+    use super::*;
+
+    const REDSHIFT_STRICT_KEY: &str = dbflux_driver_redshift::driver::STRICT_EGRESS_TLS_SETTING;
+    const REDSHIFT_PIN_KEY: &str = dbflux_driver_redshift::driver::SSH_HOST_KEY_PIN_SETTING;
+
+    fn redshift() -> ConnectionProfile {
+        ConnectionProfile::new("rs", DbConfig::default_redshift())
+    }
+
+    #[test]
+    fn a_redshift_profile_is_served_and_hardened_with_the_drivers_own_strict_setting() {
+        let mut profile = redshift();
+        check_available(&profile).expect("redshift has a strict gate");
+
+        harden_profile(&mut profile).expect("a redshift profile is served");
+
+        let settings = profile.connection_settings.as_ref().expect("settings");
+        assert_eq!(
+            settings.get(REDSHIFT_STRICT_KEY).map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn a_redshift_profile_that_switched_the_gate_off_or_kept_a_waiver_is_hardened_anyway() {
+        let mut profile = redshift();
+        profile.connection_settings = Some(FormValues::from([
+            (REDSHIFT_STRICT_KEY.to_string(), "false".to_string()),
+            (EXCEPTION_KEY.to_string(), "true".to_string()),
+        ]));
+
+        harden_profile(&mut profile).expect("a redshift profile is served");
+
+        let settings = profile.connection_settings.as_ref().expect("settings");
+        assert_eq!(
+            settings.get(REDSHIFT_STRICT_KEY).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(settings.get(EXCEPTION_KEY), None, "the waiver is stripped");
+    }
+
+    #[test]
+    fn a_redshift_profile_is_served_through_a_proxy_and_a_tunnel_and_keeps_its_pin() {
+        use crate::daemon::egress::{check_hop_egress, host_key_pin_setting_of};
+
+        assert_eq!(
+            check_hop_egress(&registry(), &through_proxy(redshift())),
+            Ok(())
+        );
+        let mut tunnelled = redshift();
+        tunnelled.config.assign_ssh_tunnel(Some(tunnel()), None);
+        assert_eq!(check_hop_egress(&registry(), &tunnelled), Ok(()));
+
+        assert_eq!(host_key_pin_setting_of("redshift"), Some(REDSHIFT_PIN_KEY));
+        assert_eq!(
+            REDSHIFT_PIN_KEY,
+            crate::daemon::egress::HOST_KEY_PIN_SETTING
+        );
+    }
+}
+
+#[cfg(feature = "mssql")]
+mod mssql_gate {
+    use super::*;
+
+    const MSSQL_STRICT_KEY: &str = dbflux_driver_mssql::driver::STRICT_EGRESS_TLS_SETTING;
+    const MSSQL_PIN_KEY: &str = dbflux_driver_mssql::driver::SSH_HOST_KEY_PIN_SETTING;
+
+    fn mssql() -> ConnectionProfile {
+        ConnectionProfile::new("ms", DbConfig::default_sqlserver())
+    }
+
+    #[test]
+    fn a_sql_server_profile_is_served_and_hardened_with_the_drivers_own_strict_setting() {
+        let mut profile = mssql();
+        check_available(&profile).expect("sql server has a strict gate");
+
+        harden_profile(&mut profile).expect("a sql server profile is served");
+
+        let settings = profile.connection_settings.as_ref().expect("settings");
+        assert_eq!(
+            settings.get(MSSQL_STRICT_KEY).map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn a_sql_server_profile_that_switched_the_gate_off_or_kept_a_waiver_is_hardened_anyway() {
+        let mut profile = mssql();
+        profile.connection_settings = Some(FormValues::from([
+            (MSSQL_STRICT_KEY.to_string(), "false".to_string()),
+            (EXCEPTION_KEY.to_string(), "true".to_string()),
+        ]));
+
+        harden_profile(&mut profile).expect("a sql server profile is served");
+
+        let settings = profile.connection_settings.as_ref().expect("settings");
+        assert_eq!(
+            settings.get(MSSQL_STRICT_KEY).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(settings.get(EXCEPTION_KEY), None, "the waiver is stripped");
+    }
+
+    #[test]
+    fn a_sql_server_profile_is_served_through_a_proxy_and_a_tunnel_and_keeps_its_pin() {
+        use crate::daemon::egress::{check_hop_egress, host_key_pin_setting_of};
+
+        assert_eq!(
+            check_hop_egress(&registry(), &through_proxy(mssql())),
+            Ok(())
+        );
+        let mut tunnelled = mssql();
+        tunnelled.config.assign_ssh_tunnel(Some(tunnel()), None);
+        assert_eq!(check_hop_egress(&registry(), &tunnelled), Ok(()));
+
+        assert_eq!(host_key_pin_setting_of("mssql"), Some(MSSQL_PIN_KEY));
+        assert_eq!(MSSQL_PIN_KEY, crate::daemon::egress::HOST_KEY_PIN_SETTING);
+    }
+}
+
+#[cfg(all(feature = "redshift", feature = "mssql"))]
+#[test]
+fn the_refusal_names_every_gated_driver_the_build_serves() {
+    let mut profile = redis("cache.example.com", false, false);
+    let message = harden_profile(&mut profile)
+        .expect_err("redis has no strict gate")
+        .to_string();
+
+    for driver in ["postgres", "redshift", "mssql"] {
+        assert!(message.contains(driver), "{driver}: {message}");
+    }
 }
