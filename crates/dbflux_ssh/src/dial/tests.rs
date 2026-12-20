@@ -15,6 +15,7 @@ use dbflux_core::{SshAuthMethod, SshTunnelConfig, StreamDialer, TransportKind};
 
 use super::SshStreamDialer;
 use super::bridge::{Bridge, Remote};
+use crate::SshCredentials;
 use crate::host_key;
 
 // --- the bridge, against a stand-in for the channel --------------------------
@@ -490,7 +491,7 @@ fn the_listener_check_sees_the_desktop_tunnel_bind_a_port() {
     let known_hosts = sshd.known_hosts();
     let session = crate::flatten_establish_error(crate::establish_session_verified(
         &sshd.config(),
-        None,
+        crate::SshCredentials::default(),
         |session, host, port| {
             let (key, _) = session.host_key().unwrap();
             host_key::verify_host_key_at_typed(
@@ -514,5 +515,91 @@ fn the_listener_check_sees_the_desktop_tunnel_bind_a_port() {
             .any(|(port, _)| *port == tunnel.local_port() && !before.contains(&(*port, 0))),
         "the desktop tunnel listens on 127.0.0.1:{}, and the detector must see it",
         tunnel.local_port()
+    );
+}
+
+impl Sshd {
+    /// The tunnel with no key file at all: whatever authenticates it came
+    /// from memory.
+    fn config_without_a_key_file(&self) -> SshTunnelConfig {
+        SshTunnelConfig {
+            auth_method: SshAuthMethod::PrivateKey { key_path: None },
+            ..self.config()
+        }
+    }
+
+    fn user_key_content(&self) -> String {
+        std::fs::read_to_string(self.directory.path().join("user_key")).unwrap()
+    }
+}
+
+#[test]
+#[ignore = "needs sshd and ssh-keygen on the machine"]
+fn a_private_key_held_as_content_opens_a_channel_with_no_key_file() {
+    let _socket_lock = hold_the_socket_lock();
+    let sshd = Sshd::start();
+    let (target_port, _target) = echo_target();
+    let content = sshd.user_key_content();
+
+    let dialer = SshStreamDialer::connect_with_known_hosts_and_credentials(
+        &sshd.config_without_a_key_file(),
+        SshCredentials {
+            secret: None,
+            private_key: Some(&content),
+        },
+        Some(&sshd.fingerprint),
+        &sshd.known_hosts(),
+    )
+    .unwrap();
+
+    let mut stream = dialer.dial("127.0.0.1", target_port).unwrap();
+    stream.write_all(b"ok").unwrap();
+    let mut answer = [0_u8; 2];
+    stream.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"ok");
+}
+
+#[test]
+#[ignore = "needs sshd and ssh-keygen on the machine"]
+fn a_key_the_server_does_not_know_is_refused_and_the_error_never_carries_it() {
+    let _socket_lock = hold_the_socket_lock();
+    let sshd = Sshd::start();
+    let stranger = sshd.directory.path().join("stranger");
+    run_keygen(&stranger, "stranger");
+    let content = std::fs::read_to_string(&stranger).unwrap();
+
+    let error = SshStreamDialer::connect_with_known_hosts_and_credentials(
+        &sshd.config_without_a_key_file(),
+        SshCredentials {
+            secret: None,
+            private_key: Some(&content),
+        },
+        Some(&sshd.fingerprint),
+        &sshd.known_hosts(),
+    )
+    .unwrap_err();
+
+    let message = error.to_string();
+    assert!(
+        message.contains("SSH key authentication failed"),
+        "{message}"
+    );
+    let body = content
+        .lines()
+        .find(|line| !line.starts_with("-----") && !line.is_empty())
+        .unwrap();
+    assert!(!message.contains(body), "the key leaked into the error");
+}
+
+#[test]
+fn credentials_never_print_their_values() {
+    let credentials = SshCredentials {
+        secret: Some("hunter2"),
+        private_key: Some("KEYBODY"),
+    };
+    let printed = format!("{credentials:?}");
+    assert!(
+        !printed.contains("hunter2") && !printed.contains("KEYBODY"),
+        "{printed}"
     );
 }

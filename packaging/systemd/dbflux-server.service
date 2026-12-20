@@ -92,6 +92,15 @@ ProtectSystem=strict
 StateDirectory=dbflux dbflux/config dbflux/cache dbflux/state
 StateDirectoryMode=0700
 
+# C5, C11: the one place outside the state directory the daemon may write, a
+# tmpfs directory owned by `dbflux` with mode 0700 that systemd-tmpfiles creates
+# (dbflux-server.tmpfiles.conf). It holds the TLS files a connection carries
+# from the desktop for as long as the connection lives, so they never reach the
+# disk. `-` lets the unit start without it; the daemon then refuses a connection
+# that needs a carried file instead of writing it elsewhere. There is no
+# RuntimeDirectory= (C10').
+ReadWritePaths=-/run/dbflux-carried
+
 # C5: the daemon resolves values only through the encrypted store and files
 # under $CREDENTIALS_DIRECTORY, which systemd creates for this unit. The
 # optional physical-TPM credential is added by physical-tpm.conf.example,

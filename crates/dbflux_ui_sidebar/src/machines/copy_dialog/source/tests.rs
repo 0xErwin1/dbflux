@@ -88,6 +88,8 @@ fn gathered(profile: ConnectionProfile, keyring: Keyring, saved: bool) -> Gather
             has_tunnel_secret: false,
             has_proxy_secret: false,
             recorded_bastion_key: None,
+            file_problems: Vec::new(),
+            server_local_files: Vec::new(),
         },
     }
 }
@@ -230,4 +232,79 @@ fn the_version_is_the_first_number_of_whatever_the_server_answers() {
     }
     assert_eq!(extract_version("unknown"), None);
     assert_eq!(extract_version(""), None);
+}
+
+fn with_files(profile: &mut ConnectionProfile, files: &[(dbflux_core::CarriedFileKind, &str)]) {
+    for (kind, path) in files {
+        assert!(
+            profile
+                .config
+                .set_carried_file_path(*kind, Some((*path).to_string()))
+        );
+    }
+}
+
+#[test]
+fn the_files_a_connection_names_are_read_listed_and_sent_by_kind() {
+    use dbflux_core::CarriedFileKind;
+
+    let directory = tempfile::tempdir().expect("scratch");
+    let root = directory.path().join("root");
+    let client = directory.path().join("client");
+    let pem =
+        |label: &str| format!("-----BEGIN {label}-----\nMIIBplanted\n-----END {label}-----\n");
+    std::fs::write(&root, pem("CERTIFICATE")).expect("write");
+    std::fs::write(&client, pem("PRIVATE KEY")).expect("write");
+    let mut profile = postgres();
+    with_files(
+        &mut profile,
+        &[
+            (CarriedFileKind::TlsRootCa, root.to_str().expect("utf-8")),
+            (
+                CarriedFileKind::TlsClientKey,
+                client.to_str().expect("utf-8"),
+            ),
+        ],
+    );
+
+    let (source, secrets) = gathered(profile, keyring_with(&[]), false).resolve();
+
+    assert!(source.file_problems.is_empty());
+    let preview = source.preview();
+    assert_eq!(preview.files.len(), 2, "both files are listed");
+    let sent = sent_fields(&source, secrets);
+    let names: Vec<&str> = sent.iter().map(|(field, _)| field.as_str()).collect();
+    assert_eq!(names, ["tls_client_key", "tls_root_ca"]);
+    assert!(sent.iter().all(|(_, value)| value.contains("-----BEGIN ")));
+}
+
+#[test]
+fn a_file_that_cannot_be_read_blocks_the_copy_and_no_other_file_is_kept() {
+    use dbflux_core::CarriedFileKind;
+
+    let directory = tempfile::tempdir().expect("scratch");
+    let root = directory.path().join("root");
+    std::fs::write(
+        &root,
+        "-----BEGIN CERTIFICATE-----\nMIIBplanted\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write");
+    let absent = directory.path().join("absent");
+    let mut profile = postgres();
+    with_files(
+        &mut profile,
+        &[
+            (CarriedFileKind::TlsRootCa, root.to_str().expect("utf-8")),
+            (
+                CarriedFileKind::TlsClientKey,
+                absent.to_str().expect("utf-8"),
+            ),
+        ],
+    );
+
+    let (source, secrets) = gathered(profile, keyring_with(&[]), false).resolve();
+
+    assert_eq!(source.file_problems.len(), 1);
+    assert!(!source.preview().can_copy());
+    assert!(secrets.files.is_empty(), "a refused copy keeps no content");
 }

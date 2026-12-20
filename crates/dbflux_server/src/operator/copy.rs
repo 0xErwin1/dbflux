@@ -22,6 +22,12 @@
 //!   through the store, so the copy never depends on the desktop's keyring. A
 //!   literal `password` moves into the store too: the daemon's profile
 //!   database keeps literals in the clear, and a password is never that.
+//! - The files a profile names by path (the SSH private key, the TLS root CA,
+//!   client certificate and client key) travel as content: each arrives as a
+//!   secret named after its kind, goes into the store, and the stored profile
+//!   keeps a store reference and no path of the desktop ([`super::carry`]). A
+//!   path with no content beside it is a file on the server itself, kept only
+//!   when the server can trust it.
 //! - A pinned bastion host key is carried as the connection setting
 //!   `ssh_host_key_pin`, which the PostgreSQL and MySQL/MariaDB drivers hand
 //!   to the SSH layer: the tunnel connects only to a bastion presenting that
@@ -40,6 +46,7 @@ use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
 
 use dbflux_ssh::parse_host_key_pin;
 
+use super::carry::carry_files;
 use super::inline_access::{
     CopyRefusal, InlineAccess, inline_carried_tunnel, is_connect_parameter, match_carried_access,
     refuse_cross_profile_references, take_carried_proxy,
@@ -113,6 +120,7 @@ pub(crate) fn normalize_with_inline_access(
     inline_carried_tunnel(&mut profile, &carried)?;
     validate_tunnel(&profile, &store_entries, bastion_host_key)?;
     carry_host_key_pin(&mut profile, bastion_host_key)?;
+    carry_files(&mut profile, &store_entries)?;
 
     // A literal password never reaches the profile database: the desktop's
     // config loader would persist it in the clear. It moves into the store
