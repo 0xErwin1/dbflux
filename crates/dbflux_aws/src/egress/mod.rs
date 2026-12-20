@@ -45,6 +45,21 @@ pub use http_client::EgressHttpClient;
 /// sets one key on a profile regardless of its driver.
 pub const STRICT_EGRESS_TLS_SETTING: &str = "egress_tls";
 
+/// Where the credentials of a connection come from, which decides whether the
+/// shared-config credential sources are inspected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CredentialSource {
+    /// The SDK resolves them: its default chain, or the named profile's. Under
+    /// strict egress the chain it would use is checked for a `credential_process`.
+    #[default]
+    Chain,
+    /// The caller sets the credentials provider on the client itself (static
+    /// access keys), so no shared-config profile is ever read for credentials
+    /// and its credential sources are not checked. The endpoint checks still
+    /// apply: they guard where the traffic goes, not who signs it.
+    Supplied,
+}
+
 /// How an AWS driver reaches its service.
 #[derive(Clone, Default)]
 pub struct AwsEgress {
@@ -160,31 +175,44 @@ impl AwsEgress {
         region: &str,
         profile: Option<&str>,
     ) -> Result<SdkConfig, DbError> {
+        self.load_sdk_config_with(region, profile, CredentialSource::Chain)
+            .await
+    }
+
+    /// [`Self::load_sdk_config`] for a caller that says where its credentials
+    /// come from: with [`CredentialSource::Supplied`] the shared config's
+    /// credential sources are not checked, because none of them is used.
+    pub async fn load_sdk_config_with(
+        &self,
+        region: &str,
+        profile: Option<&str>,
+        credentials: CredentialSource,
+    ) -> Result<SdkConfig, DbError> {
         let names: Vec<String> = std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
             .collect();
         self.load_with(
             &names,
-            &Env::real(),
-            &Fs::real(),
+            (&Env::real(), &Fs::real()),
             region,
             profile,
+            credentials,
             |loader| loader,
         )
         .await
     }
 
     /// [`Self::load_sdk_config`] with the process's environment and file
-    /// system passed in: `names` are the variables the process has, `env` and
-    /// `fs` what the shared-config check reads, and `adjust` lets a test point
+    /// system passed in: `names` are the variables the process has, `(env, fs)`
+    /// what the shared-config check reads, and `adjust` lets a test point
     /// the SDK's own loader at the same place.
     pub(crate) async fn load_with(
         &self,
         names: &[String],
-        env: &Env,
-        fs: &Fs,
+        (env, fs): (&Env, &Fs),
         region: &str,
         profile: Option<&str>,
+        credentials: CredentialSource,
         adjust: impl FnOnce(ConfigLoader) -> ConfigLoader,
     ) -> Result<SdkConfig, DbError> {
         let mut loader =
@@ -199,7 +227,7 @@ impl AwsEgress {
             loader = loader.profile_name(profile);
         }
 
-        self.load_checked(names, env, fs, adjust(loader), profile)
+        self.load_checked(names, env, fs, adjust(loader), profile, credentials)
             .await
     }
 
@@ -220,8 +248,15 @@ impl AwsEgress {
         let names: Vec<String> = std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
             .collect();
-        self.load_checked(&names, &Env::real(), &Fs::real(), loader, profile)
-            .await
+        self.load_checked(
+            &names,
+            &Env::real(),
+            &Fs::real(),
+            loader,
+            profile,
+            CredentialSource::Chain,
+        )
+        .await
     }
 
     async fn load_checked(
@@ -231,10 +266,12 @@ impl AwsEgress {
         fs: &Fs,
         mut loader: ConfigLoader,
         profile: Option<&str>,
+        credentials: CredentialSource,
     ) -> Result<SdkConfig, DbError> {
         if let Some(client) = self.http_client()? {
             check_environment(names.iter().map(String::as_str)).map_err(refusal)?;
-            self.check_shared_config_files(env, fs, profile).await?;
+            self.check_shared_config_files(env, fs, profile, credentials)
+                .await?;
             loader = loader.http_client(client);
         }
 
@@ -263,6 +300,7 @@ impl AwsEgress {
         env: &Env,
         fs: &Fs,
         profile: Option<&str>,
+        credentials: CredentialSource,
     ) -> Result<(), DbError> {
         let sections = aws_config::profile::load(
             fs,
@@ -283,7 +321,8 @@ impl AwsEgress {
             && env
                 .get("AWS_SECRET_ACCESS_KEY")
                 .is_ok_and(|value| !value.is_empty());
-        check_shared_config(&sections, environment_keys).map_err(refusal)
+        let credentials_not_read = environment_keys || credentials == CredentialSource::Supplied;
+        check_shared_config(&sections, credentials_not_read).map_err(refusal)
     }
 }
 

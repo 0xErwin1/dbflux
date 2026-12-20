@@ -7,7 +7,7 @@ use aws_types::os_shim_internal::{Env, Fs};
 use dbflux_egress_http::testing::{Authority, FakeServer, PairDialer};
 
 use super::client::xml;
-use crate::egress::AwsEgress;
+use crate::egress::{AwsEgress, CredentialSource};
 
 const ASSUMED_ROLE: &str = r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><AssumedRoleUser><AssumedRoleId>AROATEST:session</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/target/session</Arn></AssumedRoleUser><Credentials><AccessKeyId>ASIAASSUMED</AccessKeyId><SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult><ResponseMetadata><RequestId>request-2</RequestId></ResponseMetadata></AssumeRoleResponse>"#;
 
@@ -42,16 +42,27 @@ impl Home {
         names: &[&str],
         profile: Option<&str>,
     ) -> Result<aws_config::SdkConfig, String> {
+        self.load_from(egress, names, profile, CredentialSource::Chain)
+            .await
+    }
+
+    async fn load_from(
+        &self,
+        egress: &AwsEgress,
+        names: &[&str],
+        profile: Option<&str>,
+        credentials: CredentialSource,
+    ) -> Result<aws_config::SdkConfig, String> {
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let env = self.env.clone();
         let _keep = &self.directory;
         egress
             .load_with(
                 &names,
-                &self.env,
-                &Fs::real(),
+                (&self.env, &Fs::real()),
                 "us-east-1",
                 profile,
+                credentials,
                 move |loader| loader.env(env).fs(Fs::real()),
             )
             .await
@@ -172,4 +183,38 @@ async fn a_strict_load_refuses_an_endpoint_in_the_shared_config() {
         .await
         .expect_err("refused");
     assert!(message.contains("services"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credentials_the_caller_supplies_skip_the_credential_source_check_only() {
+    let risky_default = "[profile default]\ncredential_process = /bin/true\n";
+    let home = Home::new(risky_default, &[]);
+    let message = home
+        .load(&AwsEgress::strict(), &[], None)
+        .await
+        .expect_err("the default chain would run the command");
+    assert!(message.contains("credential_process"), "{message}");
+    home.load_from(&AwsEgress::strict(), &[], None, CredentialSource::Supplied)
+        .await
+        .expect("static keys the driver sets never read the default profile");
+
+    let endpoint = Home::new(
+        "[profile default]\ncredential_process = /bin/true\nendpoint_url = https://example.com\n",
+        &[],
+    );
+    let message = endpoint
+        .load_from(&AwsEgress::strict(), &[], None, CredentialSource::Supplied)
+        .await
+        .expect_err("an endpoint in the shared config is refused whoever signs");
+    assert!(message.contains("endpoint_url"), "{message}");
+    let environment = Home::new("", &[]);
+    environment
+        .load_from(
+            &AwsEgress::strict(),
+            &["AWS_ENDPOINT_URL_S3"],
+            None,
+            CredentialSource::Supplied,
+        )
+        .await
+        .expect_err("an endpoint from the environment is refused too");
 }

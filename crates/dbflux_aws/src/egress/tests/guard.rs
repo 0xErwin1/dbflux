@@ -1,6 +1,8 @@
 use aws_types::os_shim_internal::{Env, Fs};
 
-use crate::egress::{AwsEgress, EgressRefusal, check_endpoint, check_environment};
+use crate::egress::{
+    AwsEgress, CredentialSource, EgressRefusal, check_endpoint, check_environment,
+};
 
 #[test]
 fn a_public_https_service_host_is_accepted() {
@@ -152,14 +154,14 @@ impl Config {
 
     async fn check_with(&self, env: &Env, profile: Option<&str>) -> Result<(), String> {
         AwsEgress::strict()
-            .check_shared_config_files(env, &Fs::real(), profile)
+            .check_shared_config_files(env, &Fs::real(), profile, CredentialSource::Chain)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn check(&self, profile: Option<&str>) -> Result<(), String> {
         AwsEgress::strict()
-            .check_shared_config_files(&self.env(), &Fs::real(), profile)
+            .check_shared_config_files(&self.env(), &Fs::real(), profile, CredentialSource::Chain)
             .await
             .map_err(|error| error.to_string())
     }
@@ -228,7 +230,7 @@ async fn a_missing_shared_config_is_accepted() {
         ),
     ]);
     AwsEgress::strict()
-        .check_shared_config_files(&env, &Fs::real(), None)
+        .check_shared_config_files(&env, &Fs::real(), None, CredentialSource::Chain)
         .await
         .expect("an absent file has nothing to refuse");
 }

@@ -105,8 +105,10 @@ impl TlsSettings {
     }
 
     /// Trusts the PEM certificate(s) in `pem` in addition to the web PKI roots.
+    /// Every certificate must be a certificate authority, as for
+    /// [`check_authorities`].
     pub fn with_ca_pem(mut self, pem: &[u8]) -> Result<Self, EgressHttpError> {
-        self.extra_authorities.extend(parse_authorities(pem)?);
+        self.extra_authorities.extend(checked_authorities(pem)?);
         Ok(self)
     }
 

@@ -97,3 +97,22 @@ fn a_certificate_that_is_not_an_authority_is_refused_and_one_that_is_is_accepted
     dbflux_egress_http::check_authorities(mixed.as_bytes())
         .expect_err("every certificate in the file must be an authority");
 }
+
+#[test]
+fn a_connector_only_takes_certificate_authorities_too() {
+    let issued = rcgen::generate_simple_self_signed(vec!["s3.corp.example".to_string()])
+        .expect("self-signed leaf");
+    let encoded = issued.cert.pem();
+    let refusal = TlsSettings::new()
+        .with_ca_pem(encoded.as_bytes())
+        .expect_err("a leaf cannot anchor trust for one connector either");
+    assert!(
+        matches!(refusal, EgressHttpError::InvalidAuthority(_)),
+        "{refusal}"
+    );
+    assert!(refusal.to_string().contains("CA"), "{refusal}");
+
+    TlsSettings::new()
+        .with_ca_pem(Authority::new().pem.as_bytes())
+        .expect("a certificate authority is accepted");
+}

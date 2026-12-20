@@ -23,3 +23,9 @@ pub use config::{
 };
 pub use parameters::AwsSsmParameterProvider;
 pub use secrets::AwsSecretsManagerProvider;
+
+/// Serializes the tests of this crate that bind a listening TCP socket or
+/// compare the process's listening sockets: the count is process-wide, so a
+/// listener another test holds would change it between two reads.
+#[cfg(test)]
+pub(crate) static SOCKET_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
