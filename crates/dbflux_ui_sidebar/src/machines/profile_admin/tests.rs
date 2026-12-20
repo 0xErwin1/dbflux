@@ -1231,25 +1231,22 @@ fn the_approvals_follow_up_points_with_an_arrow(cx: &mut TestAppContext) {
 }
 
 #[test]
-fn an_error_code_in_a_sentence_is_marked_for_monospace() {
-    use super::shared::code_segments;
+fn each_refusal_body_names_its_error_code_as_a_monospace_span() {
+    use bolt::primitives::BodySegment;
 
-    let segments = code_segments(
-        "refused until the store is unlocked (secrets_locked). Nothing was removed.",
-        "secrets_locked",
-    );
-    assert_eq!(
-        segments,
-        vec![
-            ("refused until the store is unlocked (".to_string(), false),
-            ("secrets_locked".to_string(), true),
-            (("). Nothing was removed.").to_string(), false),
-        ]
-    );
-    assert_eq!(
-        code_segments("no code here", "secrets_locked"),
-        vec![("no code here".to_string(), false)]
-    );
+    for (key, code) in [
+        ("machines.admin.remove.store_locked_body", "secrets_locked"),
+        ("machines.admin.replace.store_locked_body", "secrets_locked"),
+        ("machines.admin.remove.audit_body", "audit_unavailable"),
+        ("machines.admin.replace.audit_body", "audit_unavailable"),
+    ] {
+        let body = dbflux_i18n::t!(key, machine = "vps-agents");
+        let codes: Vec<_> = BodySegment::split_code(&body, code)
+            .into_iter()
+            .filter(BodySegment::is_code)
+            .collect();
+        assert_eq!(codes, vec![BodySegment::code(code)], "{key}: {body}");
+    }
 }
 
 #[test]

@@ -2,19 +2,16 @@
 //! they ask the workspace to open, how a request reaches the machine, and the
 //! pieces of the layout the boards repeat.
 
+use bolt::primitives::BodySegment;
 use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry};
-use dbflux_components::fonts;
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{BannerVariant, Chamfer, Icon, Text};
-use dbflux_components::semantic::BannerColors;
-use dbflux_components::tokens::{
-    ChamferCut, ChromeColors, Feedback, FontSizes, Heights, ModalMetrics, ShellMetrics, Spacing,
-};
+use dbflux_components::primitives::{BannerVariant, Icon, Text};
+use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing};
 use dbflux_driver_remote::sanitize_machine_text;
 use dbflux_ipc::daemon_socket::{BoundAgent, OperatorOp, OperatorReply, PendingApprovalSummary};
 use dbflux_machine_link::AdminRefusal;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, FontWeight, StyledText, TextRun, Window, div};
+use gpui::{AnyElement, App, FontWeight, div};
 use gpui_component::ActiveTheme;
 use uuid::Uuid;
 
@@ -139,120 +136,25 @@ pub(super) fn replace_pending_title(count: usize) -> String {
     }
 }
 
-/// A text cut into runs, each marked when it is the machine's error code,
-/// which the boards set in monospace.
-pub(super) fn code_segments(text: &str, code: &str) -> Vec<(String, bool)> {
-    let mut segments = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(code) {
-        if at > 0 {
-            segments.push((rest[..at].to_string(), false));
-        }
-        segments.push((code.to_string(), true));
-        rest = &rest[at + code.len()..];
-    }
-    if !rest.is_empty() {
-        segments.push((rest.to_string(), false));
-    }
-    segments
-}
-
-/// What a refusal callout says: a title, a body that may name the machine's
-/// error code, and the machine's own words below it.
-pub(super) struct Callout {
-    pub id: &'static str,
-    pub variant: BannerVariant,
-    pub title: String,
-    pub body: String,
-    /// The error code inside `body` that the boards set in monospace.
-    pub code: &'static str,
-    pub detail: Option<String>,
-}
-
-/// A banner like `BannerBlock`, whose body sets the machine's error code in
-/// monospace, as boards 11 and 12 draw it.
-pub(super) fn code_callout(callout: Callout, window: &Window, cx: &App) -> AnyElement {
-    let accent = match callout.variant {
-        BannerVariant::Info => BannerColors::for_current(cx).info_fg,
-        BannerVariant::Success => BannerColors::for_current(cx).success_fg,
-        BannerVariant::Warning => BannerColors::for_current(cx).warning_fg,
-        BannerVariant::Danger => BannerColors::for_current(cx).error_fg,
-    };
-    let icon = match callout.variant {
+/// A refusal banner whose body names the machine's error code in monospace,
+/// as boards 11 and 12 draw it. The chrome is bolt's `BannerBlock`.
+pub(super) fn code_banner(
+    id: &'static str,
+    variant: BannerVariant,
+    title: String,
+    body: &str,
+    code: &str,
+    detail: Option<String>,
+) -> AnyElement {
+    let icon = match variant {
         BannerVariant::Warning => AppIcon::Lock,
         _ => AppIcon::TriangleAlert,
     };
-    let theme = cx.theme();
-    let text_color = theme.foreground;
-    let base = window.text_style().font();
-    let mut mono = base.clone();
-    mono.family = fonts::editor_family(cx);
-    let run = |len: usize, font: &gpui::Font| TextRun {
-        len,
-        font: font.clone(),
-        color: text_color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let runs: Vec<TextRun> = code_segments(&callout.body, callout.code)
-        .iter()
-        .map(|(text, is_code)| run(text.len(), if *is_code { &mono } else { &base }))
-        .collect();
-
-    div()
-        .id(callout.id)
-        .relative()
-        .flex()
-        .items_start()
-        .w_full()
-        .min_w_0()
-        .gap(Feedback::BANNER_GAP)
-        .py(Feedback::BANNER_PADDING_Y)
-        .px(Feedback::BANNER_PADDING_X)
-        .child(
-            Chamfer::new(ChamferCut::INPUT)
-                .fill(accent.opacity(Feedback::BANNER_FILL_ALPHA))
-                .left_edge(accent, Feedback::BANNER_STRIPE),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .child(Icon::new(icon).size(Heights::ICON_SM).color(accent)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(Spacing::XXS)
-                .child(
-                    div()
-                        .text_size(FontSizes::BASE)
-                        .text_color(ChromeColors::strong(theme))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(callout.title),
-                )
-                .child(
-                    div()
-                        .text_size(FontSizes::BASE)
-                        .text_color(text_color)
-                        .child(StyledText::new(callout.body).with_runs(runs)),
-                )
-                .when_some(callout.detail, |content, detail| {
-                    content.child(
-                        div()
-                            .px(Spacing::SM)
-                            .py(Spacing::XS)
-                            .bg(theme.background)
-                            .font_family(fonts::editor_family(cx))
-                            .text_size(FontSizes::XS)
-                            .text_color(text_color)
-                            .child(detail),
-                    )
-                }),
-        )
+    bolt::primitives::BannerBlock::new(variant, title)
+        .id(id)
+        .default_icon(icon)
+        .with_body_segments(BodySegment::split_code(body, code))
+        .when_some(detail, |banner, detail| banner.with_pre(detail))
         .into_any_element()
 }
 
