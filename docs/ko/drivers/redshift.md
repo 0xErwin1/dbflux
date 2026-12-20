@@ -23,6 +23,8 @@ Amazon Redshift 드라이버(읽기 전용 v1)로, `dbflux_driver_postgres` 위�
 - `RedshiftErrorFormatter`는 일반적인 연결 및 쿼리 실패(시간 초과, 연결 거부, 인증 실패, 접근할 수 없는 클러스터, `SQLSTATE`가 포함된 쿼리 오류)를 원시 디버그 출력 대신 명확한 드라이버 형식의 메시지로 매핑합니다.
 - 연결 URI가 자체 `application_name` 쿼리 매개변수를 이미 설정하지 않는 한 모든 연결에서 `application_name`을 `dbflux/<version>`으로 보고합니다.
 - 서버가 문을 거부한 위치를 보고합니다. 구문 오류나 알 수 없는 이름에는 문제가 된 토큰의 위치가 포함되며(`ErrorPosition::Original`, 1부터 시작하는 문자 인덱스를 드라이버가 전송한 SQL 안의 바이트 오프셋으로 변환), 편집기가 그 토큰을 표시합니다. 서버가 생성한 쿼리 안의 위치(`ErrorPosition::Internal`)는 무시합니다. 편집기는 전송된 텍스트가 편집기의 텍스트와 여전히 일치하는 동안에만 토큰을 표시합니다. 오류가 돌아오기 전에 편집하거나 전송 전에 텍스트가 바뀌면 표시가 없습니다.
+- 헤드리스 데몬, 엄격한 egress (C1'): 연결 설정에 `egress_tls = "true"`가 있는 프로필(데몬이 서비스하는 모든 Redshift 프로필에 이 값을 설정합니다)은 `verify-full`로만 연결합니다. 그 외의 모드는 아무것도 접속하기 전에 모드 이름을 밝히는 메시지와 함께 거부됩니다: `disable`, `allow`, `prefer`, `require`, `verify-ca`, 철자가 틀린 모드와 설정하지 않은 모드(둘 다 `prefer`로 읽힘)이며, 폼과 `redshift://`/`postgresql://` URI에 모두 적용됩니다(`sslmode`가 없는 URI는 `prefer`). 사용자 지정 루트 CA는 계속 허용되고, 값이 `true`나 `false`가 아닌 설정은 연결을 거부합니다. Redshift에는 배스천 루프백 예외가 없습니다.
+- 헤드리스 데몬, 제공된 스트림 (C6): 드라이버는 `PROVIDED_STREAM`을 선언하고 `DbDriver::connect_with_transport`를 구현합니다. 프록시나 SSH 터널을 통할 때 데몬이 연결된 스트림을 넘겨 주고, 드라이버는 그 위에서 프로토콜을 실행하며 인증서는 실제 클러스터 호스트 이름으로 검증됩니다(TLS ClientHello가 이를 서버 이름으로 담습니다). 로컬 포트의 리스너는 없습니다. 쿼리 취소는 같은 dialer를 통해 자체 스트림을 열고, 세션이 TLS를 사용했다면 TLS로 보냅니다. `ssh_host_key_pin`(`SHA256:<base64>`)은 드라이버가 직접 여는 터널의 배스천 호스트 키를 고정합니다.
 
 ## 제한 사항
 
@@ -41,3 +43,4 @@ Amazon Redshift 드라이버(읽기 전용 v1)로, `dbflux_driver_postgres` 위�
 - `SUPER`/`VARBYTE`/`GEOMETRY`/`GEOGRAPHY`/`HLLSKETCH`에 사용되는 확장 타입 OID 값과 스토리지 힌트에 사용되는 정확한 `SVV_TABLE_INFO`/`PG_TABLE_DEF` 쿼리 형태는 `#[ignore]`된 라이브 통합 테스트(`crates/dbflux_driver_redshift/tests/live_integration.rs`)로만 검증됩니다. 로컬이나 Docker 기반 Redshift 엔진이 존재하지 않기 때문입니다. 실제 클러스터에 대해 `cargo nextest run -p dbflux_driver_redshift --run-ignored all`로 명시적으로 실행하세요.
 - `NUMERIC`/`DECIMAL` 값은 디코딩됩니다: 드라이버는 PostgreSQL 바이너리 `NUMERIC` 와이어 형식을 정확한 `Value::Decimal` 문자열로 직접 파싱합니다(열에 선언된 scale까지의 정수/소수 재구성, `NaN`/±`Infinity` 포함). 형식이 잘못된 페이로드는 데이터를 손상시키는 대신 안전하게 대체됩니다. 바이너리 디코더는 합성 와이어 페이로드에 대한 단위 테스트로 검증되며, 엔드투엔드 충실도는 여전히 `#[ignore]`된 통합 테스트를 통해 라이브 클러스터에서만 검증됩니다.
 - 읽기 전용 강제: DBFlux가 읽기로 무인 실행하는 요청(MCP `execute_script`에서 `Read` 또는 `Metadata`로 분류된 스크립트, 편집기 자동 새로 고침)은 드라이버가 읽기가 아닌 문을 자체적으로 거부하는 것에 더해 `BEGIN READ ONLY` 안에서 실행된 뒤 롤백됩니다. 외부 효과가 있는 함수는 막지 못합니다. 실제 경계는 여전히 최소 권한 데이터베이스 자격 증명입니다.
+- 제공된 스트림을 통할 때는 여러 호스트를 나열하거나 유닉스 소켓을 가리키는 연결 URI가 거부됩니다. 스트림은 하나의 호스트로 이어지기 때문입니다. Redshift 에뮬레이터가 없으므로 스트림 경로는 가짜 와이어 서버를 쓰는 단위 테스트와, TLS를 켠 PostgreSQL 16에 같은 와이어 프로토콜을 실행하는 `#[ignore]` 라이브 테스트(`tests/provided_stream_live.rs`)로 검증됩니다. TLS를 사용한 세션의 취소는 이제 세션을 연 커넥터로 TLS를 통해 전송됩니다. 이전에는 항상 평문으로 전송되었습니다.

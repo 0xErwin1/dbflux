@@ -30,6 +30,15 @@ urlencoding = "2"
 
 [dev-dependencies]
 dbflux_test_support.workspace = true
+dbflux_proxy.workspace = true
+# The provided-stream live suite starts its own SQL Server container, with TLS.
+testcontainers = { version = "0.27", features = ["blocking"] }
+# The fake server in the transport tests terminates TLS the way SQL Server does.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+uuid = { workspace = true }
+# A root and a leaf certificate for the fake server, generated per run: a CA
+# certificate cannot serve as the end entity the client verifies.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 
 [lints]
 workspace = true

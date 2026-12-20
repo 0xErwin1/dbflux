@@ -33,6 +33,9 @@ DBFlux용 Microsoft SQL Server 드라이버로, [`tiberius`](https://crates.io/c
 - 안전하게 제한할 수 없는 요청은 실행 전에, 보류 중인 취소 신호를 지우지 않고 거부합니다: 요청된 명령문 타임아웃, 그리고 드라이버의 인스턴스 메트릭이나 검사기를 향한 행 제한 요청이 그렇습니다.
 - 데이터 전송 엔진: 네이티브 다중 행 `INSERT` 벌크 로드(`BULK_INSERT`, T-SQL의 `VALUES` 행 제한에 따라 문당 최대 1000행으로 제한, `DriverLimits::max_bulk_insert_rows`로 노출)와 소스 테이블의 열로부터 만드는 드라이버 네이티브 `CREATE TABLE` DDL을 지원합니다(`TRUNCATE_TABLE`도 지원됩니다).
 - 쓰기 권한 프로브: 연결 후 `DATABASEPROPERTYEX(DB_NAME(), 'Updateability')`로 데이터베이스가 읽기 전용인지(예: Always On 읽기 가능 보조 복제본) 확인하고, 그렇지 않으면 `HAS_PERMS_BY_NAME`을 통해 로그인이 표시되는 비시스템 기본 테이블 중 하나라도 `INSERT`/`UPDATE`/`DELETE` 권한을 갖는지 검사하여, 서버가 어차피 쓰기를 거부할 상황이라면 해석된 변경 정책을 읽기 전용으로 강화합니다(부작용 없음; 빈 데이터베이스는 판별 근거가 없으므로 정책을 변경하지 않습니다).
+- 헤드리스 데몬, 엄격한 egress (C1'): 연결 설정에 `egress_tls = "true"`가 있는 프로필(데몬이 서비스하는 모든 SQL Server 프로필에 이 값을 설정합니다)은 암호화가 필수이고 서버 인증서와 호스트 이름이 검증될 때만 연결합니다: `trust_server_certificate` 없이 `ssl_mode = required`이며, 사용자 지정 루트 CA는 허용됩니다. 그 외에는 아무것도 접속하기 전에 설정 이름을 밝히는 메시지와 함께 거부됩니다: `off`, `disabled`, `on`과 모드의 다른 모든 철자, 여전히 인증서를 신뢰하는 프로필, `encrypt`가 `required`/`strict`가 아니거나(`encrypt`가 없으면 `on`) `trust=true`를 설정한 `sqlserver://`/`mssql://` URL, 그리고 파싱된 설정에서 `Encrypt`와 `TrustServerCertificate`를 다시 읽을 수 없는 ADO.NET 또는 JDBC 문자열입니다. URI 프로필은 자체 필드에 `on`과 신뢰를 저장하므로 게이트는 URL 자체를 읽습니다. SQL Server에는 배스천 루프백 예외가 없습니다.
+- 헤드리스 데몬, 제공된 스트림 (C6): 드라이버는 `PROVIDED_STREAM`을 선언하고 `DbDriver::connect_with_transport`를 구현합니다. 프록시나 SSH 터널을 통할 때 데몬이 연결된 스트림을 넘겨 주고, 세션은 실제 호스트 이름으로 구성된 tiberius로 그 위에서 실행되므로 인증서는 데이터베이스를 기준으로 검증되고 ClientHello가 이를 서버 이름으로 담습니다. 로컬 포트의 리스너는 없습니다. 재연결과 문장을 취소하는 `KILL <spid>` 연결은 같은 dialer에 각자의 스트림을 요청합니다. `ssh_host_key_pin`(`SHA256:<base64>`)은 드라이버가 직접 여는 터널의 배스천 호스트 키를 고정합니다.
+
 ### 인스턴스 메트릭
 
 `sys.dm_os_performance_counters`에서 가져온, 엄선된 실시간 서버 메트릭 집합을 노출합니다:
@@ -191,3 +194,4 @@ DBFlux용 Microsoft SQL Server 드라이버로, [`tiberius`](https://crates.io/c
 - 데이터 전송 엔진의 마이그레이션 경로에 대한 참조 무결성 토글이 없습니다(`DriverCapabilities::DISABLE_FK_CHECKS`가 설정되지 않음; `Connection::set_referential_integrity`는 `NotSupported`를 반환합니다). SQL Server는 `ALTER TABLE ... NOCHECK CONSTRAINT`로 테이블별로 FK 검사를 비활성화하는데, 이는 엔진의 단일 전역 토글에 맞지 않습니다. 테이블별 변형은 향후 추가 가능성이 있습니다.
 - 데이터베이스가 강제하는 읽기 전용 모드가 없습니다. 이를 요구하는 요청은 거부되므로 MCP `execute_script`는 `Read` 또는 `Metadata`로 분류된 스크립트를 쓰기로 처리하며, SQL Server 연결에서는 편집기 자동 새로 고침을 사용할 수 없습니다.
 - 분석된 쿼리 계획(실측 행 수와 시간)은 아직 지원되지 않으며, `SHOWPLAN_XML`의 예상 계획만 제공됩니다.
+- 제공된 스트림을 통할 때는 이름이 있는 인스턴스(UDP로 SQL Browser 서비스를 통해 찾음)와 ADO.NET 또는 JDBC 연결 문자열이 거부됩니다. 인스턴스의 TCP 포트, `sqlserver://`/`mssql://` URL 또는 호스트와 포트 필드를 사용하세요. 스트림 경로는 가짜 TDS 서버(pre-login과 TLS 핸드셰이크)를 쓰는 단위 테스트와, TLS 인증서를 가진 SQL Server에 대한 `#[ignore]` 라이브 테스트(`tests/provided_stream_live.rs`)로 검증됩니다.
