@@ -348,6 +348,52 @@ fn a_loopback_host_without_a_tunnel_is_this_computer_not_the_machine() {
 }
 
 #[test]
+fn a_standalone_redis_loopback_host_without_a_tunnel_is_this_computer_not_the_machine() {
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+        if let DbConfig::Redis { host: slot, .. } = &mut profile.config {
+            *slot = host.to_string();
+        }
+
+        let preview = source(profile).preview();
+
+        assert_eq!(
+            reasons(&preview),
+            vec![(ReferenceKind::LoopbackHost, "host".to_string())],
+            "{host}"
+        );
+        assert_eq!(preview.refusals[0].subject, host);
+    }
+}
+
+#[test]
+fn a_cluster_or_sentinel_redis_profile_names_no_single_host_so_the_loopback_rule_skips_it() {
+    for topology in ["cluster", "sentinel"] {
+        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+        if let DbConfig::Redis {
+            host,
+            topology: slot,
+            sentinel_master_name,
+            ..
+        } = &mut profile.config
+        {
+            *host = "127.0.0.1".to_string();
+            *slot = Some(topology.to_string());
+            *sentinel_master_name = Some("mymaster".to_string());
+        }
+
+        let preview = source(profile).preview();
+
+        assert!(
+            !reasons(&preview)
+                .iter()
+                .any(|(kind, _)| *kind == ReferenceKind::LoopbackHost),
+            "{topology}: the rule reads a single host, and this profile names several"
+        );
+    }
+}
+
+#[test]
 fn a_loopback_host_behind_a_tunnel_is_the_bastions_own_loopback() {
     let copy = with_saved_tunnel(
         source(postgres("127.0.0.1", Some("verify-full"))),
