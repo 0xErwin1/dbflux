@@ -103,6 +103,34 @@ fn a_profile_that_switched_the_gate_off_is_hardened_anyway() {
 }
 
 #[test]
+fn the_refusal_names_only_routes_that_work_for_the_driver() {
+    // Redis has no strict gate and no provided-stream transport: the loopback
+    // SSH tunnel would be refused at the hop check, so it is not suggested.
+    let refusal = check_available(&redis("cache.example.com", false, false))
+        .expect_err("redis has no strict gate")
+        .routed_through(&registry());
+    let message = refusal.to_string();
+    assert!(message.contains("'redis'"), "{message}");
+    assert!(!message.contains("SSH tunnel"), "{message}");
+    assert!(!message.contains(EXCEPTION_KEY), "{message}");
+    assert!(message.contains("no route serves it"), "{message}");
+
+    // Before the registry is consulted the message claims no route either.
+    let unsettled = check_available(&redis("cache.example.com", false, false))
+        .expect_err("redis has no strict gate")
+        .to_string();
+    assert!(!unsettled.contains("SSH tunnel"), "{unsettled}");
+
+    // A driver that does run over a provided stream is told the route.
+    let mut serving = check_available(&redis("cache.example.com", false, false))
+        .expect_err("redis has no strict gate");
+    serving.tunnel_route = Some(true);
+    let message = serving.to_string();
+    assert!(message.contains("SSH tunnel"), "{message}");
+    assert!(message.contains(EXCEPTION_KEY), "{message}");
+}
+
+#[test]
 fn a_driver_without_a_strict_gate_is_refused_naming_the_driver() {
     let mut profile = redis("cache.example.com", false, false);
     let refusal = harden_profile(&mut profile).expect_err("redis has no strict gate");
