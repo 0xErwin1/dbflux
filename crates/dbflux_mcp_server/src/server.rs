@@ -3437,6 +3437,7 @@ mod tests {
 
     /// Replacing a credential closes the sessions of every agent on that
     /// connection and leaves the other connections and agents alone.
+    #[cfg(unix)]
     #[tokio::test]
     async fn closing_a_connections_sessions_reaches_every_agent_that_holds_one() {
         let profile = ConnectionProfile::new("shared", DbConfig::default_postgres());

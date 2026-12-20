@@ -250,7 +250,7 @@ fn open_remove(
     impact: ProfileImpact,
     removals: Vec<OperatorReply>,
 ) -> (Opened<RemoveRemoteProfileDialog>, &mut VisualTestContext) {
-    open(
+    let (opened, window) = open(
         cx,
         machine(impact, removals, Vec::new()),
         true,
@@ -258,7 +258,13 @@ fn open_remove(
         |dialog, target, window| {
             dialog.update_in(window, |dialog, window, cx| dialog.open(target, window, cx));
         },
-    )
+    );
+    // The impact answer comes from the machine's own thread; the dialog is
+    // only asked about once it has left Loading.
+    wait_until(window, |window| {
+        remove_phase(&opened, window) != RemovePhase::Loading
+    });
+    (opened, window)
 }
 
 fn open_replace(
@@ -266,7 +272,7 @@ fn open_replace(
     impact: ProfileImpact,
     replacements: Vec<OperatorReply>,
 ) -> (Opened<ReplaceRemoteSecretDialog>, &mut VisualTestContext) {
-    open(
+    let (opened, window) = open(
         cx,
         machine(impact, Vec::new(), replacements),
         true,
@@ -274,7 +280,13 @@ fn open_replace(
         |dialog, target, window| {
             dialog.update_in(window, |dialog, window, cx| dialog.open(target, window, cx));
         },
-    )
+    );
+    // The impact answer comes from the machine's own thread; the dialog is
+    // only asked about once it has left Loading.
+    wait_until(window, |window| {
+        replace_phase(&opened, window) != ReplacePhase::Loading
+    });
+    (opened, window)
 }
 
 fn remove_phase(
