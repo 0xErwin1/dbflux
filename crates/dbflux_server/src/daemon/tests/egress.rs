@@ -671,57 +671,6 @@ mod redis_gate {
     }
 
     #[test]
-    fn a_redis_host_profile_names_its_one_host_as_the_hop_target_and_the_others_name_none() {
-        use crate::daemon::egress::dial_target;
-
-        for topology in [None, Some(""), Some("standalone"), Some(" standalone ")] {
-            let mut profile = redis("cache.example.com", false, false);
-            if let DbConfig::Redis { topology: slot, .. } = &mut profile.config {
-                *slot = topology.map(str::to_string);
-            }
-            assert_eq!(
-                dial_target(&profile.config),
-                Some("cache.example.com"),
-                "{topology:?}"
-            );
-        }
-
-        for topology in ["cluster", "sentinel"] {
-            let mut profile = redis("cache.example.com", false, false);
-            if let DbConfig::Redis { topology: slot, .. } = &mut profile.config {
-                *slot = Some(topology.to_string());
-            }
-            assert_eq!(dial_target(&profile.config), None, "{topology}");
-        }
-
-        let mut by_uri = redis("cache.example.com", false, false);
-        if let DbConfig::Redis { use_uri, uri, .. } = &mut by_uri.config {
-            *use_uri = true;
-            *uri = Some("rediss://cache.example.com:6380/0".to_string());
-        }
-        assert_eq!(
-            dial_target(&by_uri.config),
-            None,
-            "a URI names its own hosts"
-        );
-    }
-
-    #[test]
-    fn other_drivers_keep_the_core_rule_for_the_hop_target() {
-        use crate::daemon::egress::dial_target;
-
-        assert_eq!(
-            dial_target(&postgres("db.example.com").config),
-            Some("db.example.com")
-        );
-        let mut by_uri = postgres("db.example.com");
-        if let DbConfig::Postgres { use_uri, .. } = &mut by_uri.config {
-            *use_uri = true;
-        }
-        assert_eq!(dial_target(&by_uri.config), None);
-    }
-
-    #[test]
     fn a_hardened_cluster_or_sentinel_profile_is_refused_by_the_driver_naming_the_mode() {
         use dbflux_core::DbDriver;
 

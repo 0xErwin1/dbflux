@@ -264,34 +264,6 @@ pub(crate) fn check_hop_egress(
     })
 }
 
-/// The one host a hop leads to, or `None` when the profile dials several or
-/// names them in a URI the daemon does not read.
-///
-/// It is the core's single-host rule, with one addition: a Redis profile in
-/// host mode dials its one host. Redis alone returns `None` from the core rule,
-/// because on the desktop a cluster or a Sentinel makes the driver dial nodes the
-/// server advertises. Strict egress serves the standalone topology only, and the
-/// driver refuses the others before dialling, so under it the host is the only
-/// target; a Cluster or Sentinel profile still returns `None` here, so its hop
-/// is refused before a proxy or an SSH session is opened for it.
-pub(crate) fn dial_target(config: &DbConfig) -> Option<&str> {
-    match config {
-        DbConfig::Redis {
-            use_uri: false,
-            host,
-            topology,
-            ..
-        } if matches!(
-            topology.as_deref().map(str::trim),
-            None | Some("") | Some("standalone")
-        ) =>
-        {
-            Some(host.as_str())
-        }
-        other => other.single_dial_host(),
-    }
-}
-
 /// Whether the profile asks for the bastion-loopback exception and is shaped
 /// for it: an SSH tunnel whose database target is the bastion's loopback.
 fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {

@@ -17,7 +17,9 @@ async-trait = { workspace = true }
 dbflux_core.workspace = true
 dbflux_ssh.workspace = true
 log.workspace = true
-redis = { version = "0.27", features = ["tls-rustls", "cluster", "sentinel"] }
+# `tls-rustls-insecure` builds the desktop's `ssl_mode = on` and `#insecure` URIs;
+# strict egress and the provided-stream path refuse them before it matters.
+redis = { version = "0.27", features = ["tls-rustls", "tls-rustls-insecure", "cluster", "sentinel"] }
 # The provided-stream session does its own TLS (C6) with the provider named
 # explicitly, as the other drivers do.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }

@@ -763,9 +763,14 @@ impl DbConfig {
     /// sentinel topology that can reach addresses the profile never names.
     /// `None` otherwise.
     ///
-    /// Redis is always `None`: a tunnelled connect probes the server's
-    /// topology and, on a cluster, may dial the node addresses the server
-    /// advertises. The match is exhaustive with no wildcard arm, so a driver
+    /// Redis names its host in host mode with the standalone topology (absent,
+    /// empty or `standalone`) and no additional seed nodes. A Cluster or
+    /// Sentinel topology, extra nodes and a URI are `None`: they dial other
+    /// addresses. A host-mode profile with no topology still lets the driver
+    /// probe the server, and a server that answers as a cluster advertises
+    /// node addresses the profile never names; a caller that must not dial
+    /// them has to refuse that outcome itself, as the daemon's Redis driver
+    /// does under strict egress. The match is exhaustive with no wildcard arm, so a driver
     /// added later must declare what it dials before a caller can trust it.
     pub fn single_dial_host(&self) -> Option<&str> {
         match self {
@@ -777,7 +782,22 @@ impl DbConfig {
                 let names_several_hosts = host.contains(',') || host.contains("://");
                 (!*use_uri && !names_several_hosts).then_some(host.as_str())
             }
-            DbConfig::Redis { .. } => None,
+            DbConfig::Redis {
+                use_uri,
+                host,
+                topology,
+                additional_nodes,
+                ..
+            } => {
+                let standalone = matches!(
+                    topology.as_deref().map(str::trim),
+                    None | Some("") | Some("standalone")
+                );
+                let no_extra_nodes = additional_nodes
+                    .as_deref()
+                    .is_none_or(|nodes| nodes.trim().is_empty());
+                (!*use_uri && standalone && no_extra_nodes).then_some(host.as_str())
+            }
             DbConfig::SQLite { .. }
             | DbConfig::DynamoDB { .. }
             | DbConfig::CloudWatchLogs { .. }
@@ -3350,11 +3370,23 @@ mod tests {
     }
 
     #[test]
-    fn single_dial_host_is_none_for_redis_whatever_its_topology() {
-        let standalone = with_host(DbConfig::default_redis(), "127.0.0.1", false);
-        assert_eq!(standalone.single_dial_host(), None);
+    fn single_dial_host_names_the_host_of_a_standalone_host_mode_redis() {
+        for topology in [None, Some(""), Some("standalone"), Some(" standalone ")] {
+            let mut config = with_host(DbConfig::default_redis(), "cache.internal", false);
+            if let DbConfig::Redis { topology: slot, .. } = &mut config {
+                *slot = topology.map(str::to_string);
+            }
+            assert_eq!(
+                config.single_dial_host(),
+                Some("cache.internal"),
+                "{topology:?}"
+            );
+        }
+    }
 
-        for topology in ["standalone", "cluster", "sentinel"] {
+    #[test]
+    fn single_dial_host_is_none_for_redis_that_dials_other_nodes() {
+        for topology in ["cluster", "sentinel"] {
             let mut config = with_host(DbConfig::default_redis(), "127.0.0.1", false);
             if let DbConfig::Redis {
                 topology: slot,
@@ -3366,7 +3398,38 @@ mod tests {
                 *additional_nodes = Some("10.0.0.2:6379".to_string());
             }
             assert_eq!(config.single_dial_host(), None, "{topology}");
+
+            if let DbConfig::Redis {
+                additional_nodes, ..
+            } = &mut config
+            {
+                *additional_nodes = None;
+            }
+            assert_eq!(
+                config.single_dial_host(),
+                None,
+                "{topology} without extra nodes"
+            );
         }
+
+        let mut with_nodes = with_host(DbConfig::default_redis(), "127.0.0.1", false);
+        if let DbConfig::Redis {
+            additional_nodes, ..
+        } = &mut with_nodes
+        {
+            *additional_nodes = Some("10.0.0.2:6379".to_string());
+        }
+        assert_eq!(
+            with_nodes.single_dial_host(),
+            None,
+            "extra seed nodes are more than one host"
+        );
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_a_redis_uri() {
+        let config = with_host(DbConfig::default_redis(), "cache.internal", true);
+        assert_eq!(config.single_dial_host(), None);
     }
 
     #[test]

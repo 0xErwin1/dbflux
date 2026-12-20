@@ -466,3 +466,16 @@ impl StreamDialer for SilentDialer {
         }
     }
 }
+
+/// Installs the process-wide crypto provider the way the binaries do. The
+/// redis crate's own TLS (the desktop path) builds its configuration from the
+/// process default, and this test binary has two providers in its tree, so
+/// none can be picked automatically.
+pub(crate) fn install_default_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+    });
+}

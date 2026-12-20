@@ -56,6 +56,9 @@ pub use crate::egress::{SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING};
 
 mod provided;
 
+#[cfg(test)]
+mod insecure_tls_tests;
+
 pub static REDIS_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![
         FormTab {
