@@ -670,10 +670,93 @@ check_existing() {
     fi
 }
 
+# Prints "<deb> <rpm> <arch>" package names for a shared library soname, or
+# nothing when the soname is unknown. Keep it in step with the depends lists
+# in packaging/nfpm.deb.yaml and packaging/nfpm.rpm.yaml.
+runtime_library_packages() {
+    case "$1" in
+        libxkbcommon-x11.so.0) echo "libxkbcommon-x11-0 libxkbcommon-x11 libxkbcommon-x11" ;;
+        libxkbcommon.so.0)     echo "libxkbcommon0 libxkbcommon libxkbcommon" ;;
+        libxcb.so.1)           echo "libxcb1 libxcb libxcb" ;;
+        libdbus-1.so.3)        echo "libdbus-1-3 dbus-libs dbus" ;;
+        libssl.so.3)           echo "libssl3 openssl-libs openssl" ;;
+        libcrypto.so.3)        echo "libssl3 openssl-libs openssl" ;;
+        libsystemd.so.0)       echo "libsystemd0 systemd-libs systemd-libs" ;;
+        libgcc_s.so.1)         echo "libgcc-s1 libgcc gcc-libs" ;;
+        libstdc++.so.6)        echo "libstdc++6 libstdc++ gcc-libs" ;;
+        libzstd.so.1)          echo "libzstd1 libzstd zstd" ;;
+    esac
+}
+
+# Prints the space-separated list with the word added unless it is already in it.
+# Plain strings keep this working on bash older than 4.4, where namerefs and
+# empty arrays under `set -u` are unavailable or abort the script.
+append_unique() {
+    local list="$1" word="$2"
+    if [[ " $list " == *" $word "* ]]; then
+        echo "$list"
+    else
+        echo "${list:+$list }$word"
+    fi
+}
+
+# The release binary is dynamically linked, and a desktop without the X11
+# keyboard libraries installs it cleanly and then cannot start it (#1571).
+# Asks ldd which libraries the installed binary cannot load and names the
+# package for each. Returns 1 when any library is missing.
+check_runtime_libraries() {
+    local binary="$PREFIX/bin/$APP_NAME"
+
+    if ! command -v ldd &>/dev/null; then
+        warn "ldd not found; skipped checking the shared libraries DBFlux needs"
+        return 0
+    fi
+
+    local missing_libraries="" soname
+    while read -r soname; do
+        [[ -n "$soname" ]] && missing_libraries=$(append_unique "$missing_libraries" "$soname")
+    done < <(ldd "$binary" 2>/dev/null | awk '$2 == "=>" && $3 == "not" && $4 == "found" { print $1 }')
+
+    if [[ -z "$missing_libraries" ]]; then
+        return 0
+    fi
+
+    local deb="" rpm="" arch="" unknown="" packages deb_package rpm_package arch_package
+    for soname in $missing_libraries; do
+        packages=$(runtime_library_packages "$soname")
+        if [[ -z "$packages" ]]; then
+            unknown=$(append_unique "$unknown" "$soname")
+            continue
+        fi
+        read -r deb_package rpm_package arch_package <<< "$packages"
+        deb=$(append_unique "$deb" "$deb_package")
+        rpm=$(append_unique "$rpm" "$rpm_package")
+        arch=$(append_unique "$arch" "$arch_package")
+    done
+
+    warn "DBFlux was installed, but it cannot start until these libraries are installed: $missing_libraries"
+    echo "" >&2
+    if [[ -n "$deb" ]]; then
+        echo "Install them with your package manager:" >&2
+        echo "  Ubuntu/Debian: sudo apt install $deb" >&2
+        echo "  Fedora:        sudo dnf install $rpm" >&2
+        echo "  Arch:          sudo pacman -S $arch" >&2
+    fi
+    if [[ -n "$unknown" ]]; then
+        echo "  No known package provides: $unknown" >&2
+    fi
+    return 1
+}
+
 # Post-install message
 post_install() {
     echo ""
-    info "DBFlux installed successfully!"
+    local runtime_ready=true
+    if check_runtime_libraries; then
+        info "DBFlux installed successfully!"
+    else
+        runtime_ready=false
+    fi
     echo ""
 
     local bin_dir="$PREFIX/bin"
@@ -686,8 +769,10 @@ post_install() {
         echo ""
     fi
 
-    echo "Run 'dbflux' to start the application."
-    echo ""
+    if [[ "$runtime_ready" == "true" ]]; then
+        echo "Run 'dbflux' to start the application."
+        echo ""
+    fi
     echo "To uninstall:"
     if [[ "$REMOTE_MODE" == "true" ]]; then
         local sudo_prefix=""
