@@ -15,7 +15,10 @@ use gpui_component::ActiveTheme;
 use gpui_component::input::{Textarea, TextareaState};
 
 use super::replace::{Phase, ReplaceRemoteSecretDialog};
-use super::shared::{AdminTarget, bound_agents_text, effect_line, names_sentence, section_label};
+use super::shared::{
+    AdminTarget, Callout, bound_agents_text, code_callout, effect_line, names_sentence,
+    replace_pending_title, section_label,
+};
 use crate::machines::{escape_hint, execute_hint};
 
 const DIALOG_WIDTH: f32 = 600.0;
@@ -336,7 +339,7 @@ impl ReplaceRemoteSecretDialog {
             div().id("replace-remote-secret-pending").child(effect_line(
                 AppIcon::Clock,
                 warning,
-                dbflux_i18n::t!("machines.admin.replace.pending_title", count = pending),
+                replace_pending_title(pending),
                 dbflux_i18n::t!(
                     "machines.admin.replace.pending_body",
                     tools = names_sentence(&tools),
@@ -449,51 +452,49 @@ impl ReplaceRemoteSecretDialog {
         &self,
         target: &AdminTarget,
         refusal: &AdminRefusal,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let machine = target.machine_name.clone();
         let theme = cx.theme();
-        let (danger, warning) = (theme.danger, theme.warning);
+        let danger = theme.danger;
         let dropped = dbflux_i18n::t!("machines.admin.replace.dropped");
         let (lead, banner) = match refusal {
             AdminRefusal::StoreLocked | AdminRefusal::StoreNotInitialized => (
                 dropped,
-                Some(
-                    BannerBlock::new(
-                        BannerVariant::Warning,
-                        dbflux_i18n::t!(
+                Some(code_callout(
+                    Callout {
+                        id: "replace-remote-secret-locked",
+                        variant: BannerVariant::Warning,
+                        title: dbflux_i18n::t!(
                             "machines.admin.refused.store_locked_title",
                             machine = machine.clone()
                         ),
-                    )
-                    .id("replace-remote-secret-locked")
-                    .with_icon(
-                        Icon::new(AppIcon::Lock)
-                            .size(Heights::ICON_SM)
-                            .color(warning),
-                    )
-                    .with_body(dbflux_i18n::t!("machines.admin.replace.store_locked_body")),
-                ),
+                        body: dbflux_i18n::t!("machines.admin.replace.store_locked_body"),
+                        code: "secrets_locked",
+                        detail: None,
+                    },
+                    window,
+                    cx,
+                )),
             ),
             AdminRefusal::AuditUnavailable { message } => (
                 dropped,
-                Some(
-                    BannerBlock::new(
-                        BannerVariant::Danger,
-                        dbflux_i18n::t!("machines.admin.replace.audit_title"),
-                    )
-                    .id("replace-remote-secret-audit")
-                    .with_icon(
-                        Icon::new(AppIcon::TriangleAlert)
-                            .size(Heights::ICON_SM)
-                            .color(danger),
-                    )
-                    .with_body(dbflux_i18n::t!(
-                        "machines.admin.replace.audit_body",
-                        machine = machine.clone()
-                    ))
-                    .with_pre(message.clone()),
-                ),
+                Some(code_callout(
+                    Callout {
+                        id: "replace-remote-secret-audit",
+                        variant: BannerVariant::Danger,
+                        title: dbflux_i18n::t!("machines.admin.replace.audit_title"),
+                        body: dbflux_i18n::t!(
+                            "machines.admin.replace.audit_body",
+                            machine = machine.clone()
+                        ),
+                        code: "audit_unavailable",
+                        detail: Some(message.clone()),
+                    },
+                    window,
+                    cx,
+                )),
             ),
             AdminRefusal::Unreachable { detail } => (
                 dbflux_i18n::t!("machines.admin.replace.unreachable_lead"),
@@ -512,7 +513,8 @@ impl ReplaceRemoteSecretDialog {
                             .color(danger),
                     )
                     .with_body(dbflux_i18n::t!("machines.admin.replace.unreachable_body"))
-                    .with_pre(detail.clone()),
+                    .with_pre(detail.clone())
+                    .into_any_element(),
                 ),
             ),
             other => (
@@ -541,7 +543,8 @@ impl ReplaceRemoteSecretDialog {
                             dbflux_i18n::t!("machines.admin.refused.gone")
                         }
                         _ => String::new(),
-                    }),
+                    })
+                    .into_any_element(),
                 ),
             ),
         };
@@ -562,7 +565,7 @@ impl ReplaceRemoteSecretDialog {
         body
     }
 
-    fn follow_up(&self, target: &AdminTarget) -> (String, AppIcon) {
+    pub(super) fn follow_up(&self, target: &AdminTarget) -> (String, AppIcon) {
         match &self.phase {
             Phase::Refused(AdminRefusal::StoreLocked) => (
                 dbflux_i18n::t!(
@@ -595,7 +598,9 @@ impl Render for ReplaceRemoteSecretDialog {
         let body = match (&self.phase, &self.impact) {
             (Phase::Pick, Some(impact)) => self.pick_body(&target, impact, cx),
             (Phase::InProgress { masked }, _) => self.in_progress(&target, *masked, cx),
-            (Phase::Refused(refusal), _) => self.refused_body(&target, &refusal.clone(), cx),
+            (Phase::Refused(refusal), _) => {
+                self.refused_body(&target, &refusal.clone(), window, cx)
+            }
             _ => div().child(modal_lead(dbflux_i18n::t!("machines.admin.loading"), cx)),
         };
 

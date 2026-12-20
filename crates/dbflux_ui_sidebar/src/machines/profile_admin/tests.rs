@@ -1201,3 +1201,67 @@ fn the_eye_shows_the_typed_value_and_picking_another_kind_hides_it_again(cx: &mu
     });
     assert!(!opened.dialog.read_with(window, |dialog, _| dialog.revealed));
 }
+
+#[gpui::test]
+fn the_approvals_follow_up_points_with_an_arrow(cx: &mut TestAppContext) {
+    let (opened, window) = open_remove(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![OperatorReply::RemovalRefused {
+            code: error_code::APPROVALS_PENDING.to_string(),
+            message: "two calls".to_string(),
+            pending: vec![pending("update_records")],
+        }],
+    );
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.confirm(cx));
+    wait_until(window, |window| {
+        matches!(
+            remove_phase(&opened, window),
+            RemovePhase::Refused(AdminRefusal::ApprovalsPending { .. })
+        )
+    });
+
+    let (label, icon) = opened
+        .dialog
+        .read_with(window, |dialog, _| dialog.follow_up(&opened.target));
+    assert_eq!(label, "Open approvals from vps-agents");
+    assert_eq!(icon, dbflux_components::icons::AppIcon::ArrowRight);
+}
+
+#[test]
+fn an_error_code_in_a_sentence_is_marked_for_monospace() {
+    use super::shared::code_segments;
+
+    let segments = code_segments(
+        "refused until the store is unlocked (secrets_locked). Nothing was removed.",
+        "secrets_locked",
+    );
+    assert_eq!(
+        segments,
+        vec![
+            ("refused until the store is unlocked (".to_string(), false),
+            ("secrets_locked".to_string(), true),
+            (("). Nothing was removed.").to_string(), false),
+        ]
+    );
+    assert_eq!(
+        code_segments("no code here", "secrets_locked"),
+        vec![("no code here".to_string(), false)]
+    );
+}
+
+#[test]
+fn the_pending_approvals_row_of_the_replacement_agrees_in_number() {
+    use super::shared::replace_pending_title;
+
+    assert_eq!(
+        replace_pending_title(1),
+        "1 pending approval runs with the new value"
+    );
+    assert_eq!(
+        replace_pending_title(3),
+        "3 pending approvals run with the new value"
+    );
+}

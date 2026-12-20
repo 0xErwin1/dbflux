@@ -15,8 +15,8 @@ use gpui_component::ActiveTheme;
 
 use super::remove::{Phase, RemoveRemoteProfileDialog};
 use super::shared::{
-    AdminTarget, bound_agents_text, effect_line, list_line, names_sentence, now_epoch_ms,
-    section_label, section_text, waiting_text,
+    AdminTarget, Callout, bound_agents_text, code_callout, effect_line, list_line, names_sentence,
+    now_epoch_ms, section_label, section_text, waiting_text,
 };
 use crate::machines::{escape_hint, execute_hint};
 
@@ -333,12 +333,13 @@ impl RemoveRemoteProfileDialog {
         &self,
         target: &AdminTarget,
         refusal: &AdminRefusal,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let machine = target.machine_name.clone();
         let name = target.name.clone();
         let theme = cx.theme();
-        let (danger, warning) = (theme.danger, theme.warning);
+        let danger = theme.danger;
         let (lead, banner): (String, Option<AnyElement>) = match refusal {
             AdminRefusal::ApprovalsPending { pending } => (
                 dbflux_i18n::t!(
@@ -355,23 +356,21 @@ impl RemoveRemoteProfileDialog {
                     name = name.clone(),
                     machine = machine.clone()
                 ),
-                Some(
-                    BannerBlock::new(
-                        BannerVariant::Warning,
-                        dbflux_i18n::t!(
+                Some(code_callout(
+                    Callout {
+                        id: "remove-remote-profile-locked",
+                        variant: BannerVariant::Warning,
+                        title: dbflux_i18n::t!(
                             "machines.admin.refused.store_locked_title",
                             machine = machine.clone()
                         ),
-                    )
-                    .id("remove-remote-profile-locked")
-                    .with_icon(
-                        Icon::new(AppIcon::Lock)
-                            .size(Heights::ICON_SM)
-                            .color(warning),
-                    )
-                    .with_body(dbflux_i18n::t!("machines.admin.remove.store_locked_body"))
-                    .into_any_element(),
-                ),
+                        body: dbflux_i18n::t!("machines.admin.remove.store_locked_body"),
+                        code: "secrets_locked",
+                        detail: None,
+                    },
+                    window,
+                    cx,
+                )),
             ),
             AdminRefusal::AuditUnavailable { message } => (
                 dbflux_i18n::t!(
@@ -379,24 +378,21 @@ impl RemoveRemoteProfileDialog {
                     name = name.clone(),
                     machine = machine.clone()
                 ),
-                Some(
-                    BannerBlock::new(
-                        BannerVariant::Danger,
-                        dbflux_i18n::t!("machines.admin.remove.audit_title"),
-                    )
-                    .id("remove-remote-profile-audit")
-                    .with_icon(
-                        Icon::new(AppIcon::TriangleAlert)
-                            .size(Heights::ICON_SM)
-                            .color(danger),
-                    )
-                    .with_body(dbflux_i18n::t!(
-                        "machines.admin.remove.audit_body",
-                        machine = machine.clone()
-                    ))
-                    .with_pre(message.clone())
-                    .into_any_element(),
-                ),
+                Some(code_callout(
+                    Callout {
+                        id: "remove-remote-profile-audit",
+                        variant: BannerVariant::Danger,
+                        title: dbflux_i18n::t!("machines.admin.remove.audit_title"),
+                        body: dbflux_i18n::t!(
+                            "machines.admin.remove.audit_body",
+                            machine = machine.clone()
+                        ),
+                        code: "audit_unavailable",
+                        detail: Some(message.clone()),
+                    },
+                    window,
+                    cx,
+                )),
             ),
             AdminRefusal::Unreachable { detail } => (
                 dbflux_i18n::t!(
@@ -480,14 +476,14 @@ impl RemoveRemoteProfileDialog {
     }
 
     /// The label and icon of the refused dialog's main button.
-    fn follow_up(&self, target: &AdminTarget) -> (String, AppIcon) {
+    pub(super) fn follow_up(&self, target: &AdminTarget) -> (String, AppIcon) {
         match &self.phase {
             Phase::Refused(AdminRefusal::ApprovalsPending { .. }) => (
                 dbflux_i18n::t!(
                     "machines.admin.remove.open_approvals",
                     machine = target.machine_name.clone()
                 ),
-                AppIcon::Shield,
+                AppIcon::ArrowRight,
             ),
             Phase::Refused(AdminRefusal::StoreLocked) => (
                 dbflux_i18n::t!(
@@ -529,7 +525,9 @@ impl Render for RemoveRemoteProfileDialog {
         let body = match (&self.phase, &self.impact) {
             (Phase::Confirm, Some(impact)) => self.confirmation(&target, impact, cx),
             (Phase::InProgress, _) => self.in_progress(&target, cx),
-            (Phase::Refused(refusal), _) => self.refused_body(&target, &refusal.clone(), cx),
+            (Phase::Refused(refusal), _) => {
+                self.refused_body(&target, &refusal.clone(), window, cx)
+            }
             _ => div().child(modal_lead(dbflux_i18n::t!("machines.admin.loading"), cx)),
         };
 
