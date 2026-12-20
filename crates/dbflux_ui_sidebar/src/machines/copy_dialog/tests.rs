@@ -611,10 +611,15 @@ fn the_password_row_is_listed_and_the_password_travels_with_the_copy(cx: &mut Te
 }
 
 fn body(password: bool, tunnel: bool, proxy: bool) -> String {
+    body_with_files(password, tunnel, proxy, false)
+}
+
+fn body_with_files(password: bool, tunnel: bool, proxy: bool, files: bool) -> String {
     Travelled {
         password,
         tunnel,
         proxy,
+        files,
     }
     .body("vps-eu")
 }
@@ -642,6 +647,14 @@ fn the_success_toast_names_only_the_secrets_that_travelled() {
         "Stored in the secret store of vps-eu: the password, the proxy credentials. Hooks and Lua stayed here."
     );
     assert_eq!(body(false, false, false), "Hooks and Lua stayed here.");
+    assert_eq!(
+        body_with_files(true, false, false, true),
+        "Stored in the secret store of vps-eu: the password, the key and certificate files. Hooks and Lua stayed here."
+    );
+    assert_eq!(
+        body_with_files(false, false, false, true),
+        "Stored in the secret store of vps-eu: the key and certificate files. Hooks and Lua stayed here."
+    );
 }
 
 #[test]
@@ -665,4 +678,82 @@ fn the_profile_row_reads_name_driver_version_environment() {
         profile_text(&line(Some("16.2"), None)),
         "shop-pg · PostgreSQL 16.2"
     );
+}
+
+fn naming_root_ca(host: &str, path: &std::path::Path) -> ConnectionProfile {
+    let mut profile = postgres(host);
+    assert!(profile.config.set_carried_file_path(
+        dbflux_core::CarriedFileKind::TlsRootCa,
+        Some(path.to_str().expect("utf-8").to_string())
+    ));
+    profile
+}
+
+#[gpui::test]
+fn a_file_the_connection_names_is_listed_and_travels_as_content_not_as_a_path(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().expect("scratch");
+    let root = directory.path().join("root-ca");
+    std::fs::write(
+        &root,
+        "-----BEGIN CERTIFICATE-----\nMIIBplanted\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write the CA");
+    let (opened, window) = open_dialog(
+        cx,
+        naming_root_ca("db.example.com", &root),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert_eq!(loaded.preview.files.len(), 1, "the file has its row");
+        assert!(dialog.can_copy(cx));
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |_| sent_copy(&opened.machine).is_some());
+
+    let sent = sent_copy(&opened.machine).expect("a copy was sent");
+    assert_eq!(
+        sent["secrets"],
+        serde_json::json!(["password", "tls_root_ca"])
+    );
+    assert!(
+        !sent["profile"].to_string().contains("root-ca"),
+        "the path of this computer is not sent: {}",
+        sent["profile"]
+    );
+}
+
+#[gpui::test]
+fn a_file_that_cannot_be_read_blocks_the_copy_and_sends_nothing(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("scratch");
+    let absent = directory.path().join("absent");
+    let (opened, window) = open_dialog(
+        cx,
+        naming_root_ca("db.example.com", &absent),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert!(
+            loaded
+                .preview
+                .refusals
+                .iter()
+                .any(|refusal| refusal.kind == dbflux_machine_link::ReferenceKind::UnreadableFile)
+        );
+        assert!(!dialog.can_copy(cx));
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    window.run_until_parked();
+    assert!(sent_copy(&opened.machine).is_none());
 }

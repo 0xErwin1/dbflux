@@ -185,6 +185,36 @@ pub(super) fn refusal_text(refusal: &ReferenceRefusal) -> (String, String) {
             dbflux_i18n::t!("machines.copy.refusal.loopback.title", host = subject),
             dbflux_i18n::t!("machines.copy.refusal.loopback.body"),
         ),
+        ReferenceKind::UnreadableFile => (
+            dbflux_i18n::t!("machines.copy.refusal.file_unreadable.title", field = field),
+            dbflux_i18n::t!(
+                "machines.copy.refusal.file_unreadable.body",
+                path = subject,
+                reason = detail
+            ),
+        ),
+        ReferenceKind::FileTooLarge => (
+            dbflux_i18n::t!("machines.copy.refusal.file_too_large.title", field = field),
+            dbflux_i18n::t!(
+                "machines.copy.refusal.file_too_large.body",
+                path = subject,
+                limit = dbflux_core::MAX_CARRIED_FILE_BYTES / 1024
+            ),
+        ),
+        ReferenceKind::FileNotPem => (
+            dbflux_i18n::t!("machines.copy.refusal.file_not_pem.title", field = field),
+            dbflux_i18n::t!("machines.copy.refusal.file_not_pem.body", path = subject),
+        ),
+    }
+}
+
+/// The row title of a file that travels, by what it is.
+fn file_title_key(kind: dbflux_core::CarriedFileKind) -> &'static str {
+    match kind {
+        dbflux_core::CarriedFileKind::SshPrivateKey => "machines.copy.file.ssh_private_key",
+        dbflux_core::CarriedFileKind::TlsClientKey => "machines.copy.file.tls_client_key",
+        dbflux_core::CarriedFileKind::TlsClientCert => "machines.copy.file.tls_client_cert",
+        dbflux_core::CarriedFileKind::TlsRootCa => "machines.copy.file.tls_root_ca",
     }
 }
 
@@ -404,6 +434,17 @@ impl CopyConnectionDialog {
                 dbflux_i18n::t!("machines.copy.password_line"),
                 cx,
             ));
+        }
+        if !would {
+            for file in &preview.files {
+                lines.push(info_line(
+                    AppIcon::Check,
+                    success,
+                    dbflux_i18n::t!(file_title_key(file.kind)),
+                    dbflux_i18n::t!("machines.copy.file_line", path = file.path.clone()),
+                    cx,
+                ));
+            }
         }
         if !would && let Some(tunnel) = &preview.tunnel {
             let text = if tunnel.has_secret {

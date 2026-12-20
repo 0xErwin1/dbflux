@@ -8,6 +8,7 @@ pub(crate) struct Travelled {
     pub(crate) password: bool,
     pub(crate) tunnel: bool,
     pub(crate) proxy: bool,
+    pub(crate) files: bool,
 }
 
 impl Travelled {
@@ -22,6 +23,7 @@ impl Travelled {
                 .proxy
                 .as_ref()
                 .is_some_and(|proxy| proxy.has_credentials),
+            files: !preview.files.is_empty(),
         }
     }
 
@@ -32,6 +34,7 @@ impl Travelled {
             (self.password, "machines.copy.result.item_password"),
             (self.tunnel, "machines.copy.result.item_tunnel"),
             (self.proxy, "machines.copy.result.item_proxy"),
+            (self.files, "machines.copy.result.item_files"),
         ]
         .into_iter()
         .filter(|(travelled, _)| *travelled)

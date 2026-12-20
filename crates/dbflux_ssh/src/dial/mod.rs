@@ -34,8 +34,8 @@ use dbflux_tunnel_core::adaptive_sleep;
 use ssh2::Session;
 
 use crate::{
-    establish_session_for_pin, establish_session_verified, flatten_establish_error, host_key,
-    resolve_for_dial,
+    SshCredentials, establish_session_verified, establish_session_with_expected_key,
+    flatten_establish_error, host_key, resolve_for_dial,
 };
 use bridge::Bridge;
 
@@ -88,14 +88,29 @@ impl SshStreamDialer {
         secret: Option<&str>,
         pinned_fingerprint: Option<&str>,
     ) -> Result<Self, DbError> {
-        let resolved = resolve_for_dial(config)?;
-        let session = establish_session_for_pin(
-            &resolved,
-            secret,
+        Self::connect_with_credentials(
+            config,
+            SshCredentials {
+                secret,
+                private_key: None,
+            },
             pinned_fingerprint,
-            crate::establish_session,
-            crate::establish_session_pinned,
-        )?;
+        )
+    }
+
+    /// Like [`connect`](Self::connect), authenticating with `credentials`: a
+    /// private key held as content is offered from memory.
+    pub fn connect_with_credentials(
+        config: &SshTunnelConfig,
+        credentials: SshCredentials<'_>,
+        pinned_fingerprint: Option<&str>,
+    ) -> Result<Self, DbError> {
+        let resolved = resolve_for_dial(config)?;
+        let session = flatten_establish_error(establish_session_with_expected_key(
+            &resolved,
+            credentials,
+            pinned_fingerprint,
+        ))?;
         Self::from_session(session, &resolved)
     }
 
@@ -107,10 +122,29 @@ impl SshStreamDialer {
         pinned_fingerprint: Option<&str>,
         known_hosts: &Path,
     ) -> Result<Self, DbError> {
+        Self::connect_with_known_hosts_and_credentials(
+            config,
+            SshCredentials {
+                secret,
+                private_key: None,
+            },
+            pinned_fingerprint,
+            known_hosts,
+        )
+    }
+
+    /// [`connect_with_known_hosts`](Self::connect_with_known_hosts) with
+    /// `credentials`.
+    pub fn connect_with_known_hosts_and_credentials(
+        config: &SshTunnelConfig,
+        credentials: SshCredentials<'_>,
+        pinned_fingerprint: Option<&str>,
+        known_hosts: &Path,
+    ) -> Result<Self, DbError> {
         let resolved = resolve_for_dial(config)?;
         let session = flatten_establish_error(establish_session_verified(
             &resolved,
-            secret,
+            credentials,
             |session, host, port| {
                 let (key, _) = session.host_key().ok_or_else(|| {
                     DbError::connection_failed("SSH server did not present a host key".to_string())

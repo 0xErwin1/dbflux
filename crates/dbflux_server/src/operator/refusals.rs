@@ -56,6 +56,41 @@ impl OperatorServer {
         .await;
     }
 
+    /// Writes the row for one frame that broke the protocol, within the
+    /// uid's allowance for that rule. The row lands before the refusal is sent,
+    /// so a peer that was told it broke the protocol has a row.
+    pub(super) async fn record_violation(
+        &self,
+        identity: super::ConnectionIdentity,
+        reason: &'static str,
+        detail: &str,
+    ) {
+        let decision = lock_or_recover(&self.violations).decide(
+            identity.uid,
+            reason,
+            std::time::Instant::now(),
+        );
+        const FAILURE: &str = "unable to record the operator protocol violation";
+        match decision {
+            RefusalRecord::Suppressed => return,
+            RefusalRecord::Row => {}
+            RefusalRecord::RowAndSuppressed(closed) => {
+                audit::write(
+                    &self.state,
+                    audit::suppressed_violation_event(identity.uid, reason, &closed),
+                    FAILURE,
+                )
+                .await;
+            }
+        }
+        audit::write(
+            &self.state,
+            audit::protocol_violation_event(identity.uid, identity.connection_id, reason, detail),
+            FAILURE,
+        )
+        .await;
+    }
+
     /// Writes the suppressed refusal counts the allowance is still holding,
     /// for the flush the daemon runs when it stops.
     pub async fn flush_refusals(&self, socket_path: &std::path::Path) {
@@ -70,6 +105,19 @@ impl OperatorServer {
                     &suppressed.closed,
                 ),
                 "unable to record the suppressed operator refusals",
+            )
+            .await;
+        }
+        let pending = lock_or_recover(&self.violations).flush();
+        for suppressed in pending {
+            audit::write(
+                &self.state,
+                audit::suppressed_violation_event(
+                    suppressed.uid,
+                    suppressed.reason,
+                    &suppressed.closed,
+                ),
+                "unable to record the suppressed operator protocol violations",
             )
             .await;
         }

@@ -7384,6 +7384,12 @@ machines:
     tls_unverified: "机器使用已验证的 TLS 连接；此连接在这里使用 sslmode=%{mode}，因此在机器上连接时会被拒绝并指明该模式。请设置 sslmode=verify-full 以复制可用的连接。"
     password_title: "密码"
     password_line: "写入机器的机密存储，并绑定到此配置"
+    file:
+      ssh_private_key: "SSH 私钥"
+      tls_client_key: "TLS 客户端密钥"
+      tls_client_cert: "TLS 客户端证书"
+      tls_root_ca: "TLS 根 CA"
+    file_line: "%{path} · 文件内容绑定到此配置并存入机器的密钥存储，路径留在本机"
     tunnel_title: "已保存的 SSH 隧道"
     tunnel_line: "%{name} · %{endpoint} · 内嵌"
     tunnel_line_secret: "%{name} · %{endpoint} · 内嵌，密码写入存储"
@@ -7458,12 +7464,22 @@ machines:
       loopback:
         title: "主机 %{host}。"
         body: "该地址是此电脑，而不是机器。请复制通过网络访问数据库的连接。"
+      file_unreadable:
+        title: "%{field} 的文件。"
+        body: "无法在此电脑上读取 %{path}（%{reason}）。路径在机器上没有意义，所以内容必须随复制一起传送。"
+      file_too_large:
+        title: "%{field} 的文件。"
+        body: "%{path} 超过了机器存储为单个文件保留的 %{limit} KiB。"
+      file_not_pem:
+        title: "%{field} 的文件。"
+        body: "%{path} 不是 PEM 文本：证书或密钥文件以 -----BEGIN 行开头。"
     result:
       copied_title: "已将 %{profile} 复制到 %{machine}，名称为 %{name}"
       copied_with_secrets: "已存入 %{machine} 的机密存储：%{items}。钩子和 Lua 留在此处。"
       item_password: "密码"
       item_tunnel: "SSH 隧道凭据"
       item_proxy: "代理凭据"
+      item_files: "密钥和证书文件"
       copied_plain: "钩子和 Lua 留在此处。"
       durability_title: "已复制，但可能无法在崩溃后保留"
       durability_body: "%{machine} 已应用并保留该副本，但无法将其存储目录同步到磁盘。请检查机器的磁盘。"

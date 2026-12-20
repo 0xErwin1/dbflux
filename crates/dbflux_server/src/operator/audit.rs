@@ -85,6 +85,28 @@ pub(crate) async fn write_required(
     })
 }
 
+/// Writes the row of an action that has already run (a statement or a driver
+/// request), whose reply carries its result. `Some` is the notice that goes
+/// into the reply next to that result (`audit_unavailable`): the action stood,
+/// and the operator is told it is not in the audit trail. The failure is also
+/// logged, as every row the channel cannot write is.
+pub(crate) async fn write_after_effect(
+    state: &ServerState,
+    event: EventRecord,
+    action: &str,
+) -> Option<String> {
+    match write_bounded(state, event).await {
+        Ok(()) => None,
+        Err(reason) => {
+            log::warn!("unable to record {action}: {reason}");
+            Some(format!(
+                "{action} ran, but its audit row could not be written: {reason}; it is not in \
+                 the audit trail"
+            ))
+        }
+    }
+}
+
 /// One bounded write through the daemon's audit sink, off the async task.
 async fn write_bounded(state: &ServerState, event: EventRecord) -> Result<(), String> {
     let written = tokio::time::timeout(AUDIT_WRITE_BOUND, async {
@@ -444,6 +466,81 @@ pub(crate) fn unlock_refused_event(
     .with_error(
         "wrong_passphrase",
         "the passphrase did not unlock the store",
+    )
+}
+
+/// One frame that broke the operator protocol and ended its connection: a
+/// replayed or skipped sequence, another session's nonce or none, a second
+/// hello, a frame that is not a request. The row names the uid, the connection
+/// and the rule, never the frame: a forged nonce is an attacker's data.
+pub(crate) fn protocol_violation_event(
+    uid: u32,
+    connection_id: u64,
+    reason: &'static str,
+    detail: &str,
+) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Warn,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_action("operator_protocol_violation")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("operator_connection", connection_id.to_string())
+    .with_summary(format!(
+        "Operator uid {uid} broke the operator protocol on connection {connection_id} \
+         ({reason}); the daemon refused the frame and closed the connection"
+    ))
+    .with_details_json(
+        serde_json::json!({
+            "reason": reason,
+            "connection_id": connection_id,
+            "detail": detail,
+        })
+        .to_string(),
+    )
+    .with_error(
+        error_code::PROTOCOL_VIOLATION,
+        "the frame broke the protocol",
+    )
+}
+
+/// The aggregated row that reports protocol violations an earlier window did
+/// not write a row for.
+pub(crate) fn suppressed_violation_event(
+    uid: u32,
+    reason: &'static str,
+    closed: &RefusalWindowClosed,
+) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Warn,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_action("operator_protocol_violation")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("operator_connection", "suppressed")
+    .with_summary(format!(
+        "Suppressed {} further operator protocol violations ({reason}) from uid {uid} between \
+         {} and {}",
+        closed.suppressed,
+        window_timestamp(closed.opened_at),
+        window_timestamp(closed.closed_at)
+    ))
+    .with_details_json(
+        serde_json::json!({
+            "reason": reason,
+            "suppressed": closed.suppressed,
+        })
+        .to_string(),
+    )
+    .with_error(
+        error_code::PROTOCOL_VIOLATION,
+        "the frames broke the protocol",
     )
 }
 

@@ -112,6 +112,9 @@ pub enum TransportKind {
     /// An HTTP CONNECT or SOCKS5 proxy: the network hop after it is not
     /// ours, so TLS to the real target is always verified.
     Proxy,
+    /// No hop: the daemon dials the target itself. TLS to the real target is
+    /// always verified, as behind a proxy.
+    Direct,
 }
 
 /// What a dialer goes through, for the audit record and the logs. It never

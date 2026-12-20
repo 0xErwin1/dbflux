@@ -428,15 +428,15 @@ fn every_buffer_that_holds_plaintext_or_key_material_is_zeroizing_by_type() {
     use super::format::{NONCE_LEN, TAG_LEN};
 
     // Function-pointer coercions: these stop compiling the moment `open` or
-    // `seal` hands back a plain `Vec`, which is what would let a decrypted
-    // secret outlive its use.
+    // `seal` hands back a plain `Vec` (or `open` anything but locked memory),
+    // which is what would let a decrypted secret outlive its use or reach swap.
     type Open = fn(
         &[u8; 32],
         &[u8; NONCE_LEN],
         &[u8],
         &[u8],
         &[u8; TAG_LEN],
-    ) -> Result<Zeroizing<Vec<u8>>, StoreError>;
+    ) -> Result<crate::hardening::LockedBytes, StoreError>;
     type Seal = fn(
         &[u8; 32],
         &[u8; NONCE_LEN],
@@ -444,8 +444,8 @@ fn every_buffer_that_holds_plaintext_or_key_material_is_zeroizing_by_type() {
         &[u8],
     ) -> Result<(Zeroizing<Vec<u8>>, [u8; TAG_LEN]), StoreError>;
     fn derives_zeroizing_keys(keys: &super::crypto::DerivedKeys) {
-        let _: &Zeroizing<[u8; 32]> = &keys.verifier_key;
-        let _: &Zeroizing<[u8; 32]> = &keys.entry_key;
+        let _: &crate::hardening::LockedKey = &keys.verifier_key;
+        let _: &crate::hardening::LockedKey = &keys.entry_key;
     }
     fn cleared_on_drop<T: ZeroizeOnDrop>() {}
 
@@ -453,6 +453,8 @@ fn every_buffer_that_holds_plaintext_or_key_material_is_zeroizing_by_type() {
     let _seal: Seal = super::crypto::seal;
     let _keys_check: fn(&super::crypto::DerivedKeys) = derives_zeroizing_keys;
     cleared_on_drop::<Passphrase>();
+    cleared_on_drop::<crate::hardening::LockedBytes>();
+    cleared_on_drop::<crate::hardening::LockedKey>();
     cleared_on_drop::<secrecy::SecretString>();
 }
 
@@ -2664,4 +2666,43 @@ fn a_batch_publishes_one_generation() {
         .expect("publish the batch");
     assert_eq!(read_u64(&path, super::format::GENERATION_OFFSET), 2);
     drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// Locked memory (C9')
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_passphrase_and_the_derived_keys_are_locked_whenever_the_system_allows_it() {
+    // The probe is the system's own answer: a sandbox with no memlock budget
+    // locks nothing, and the store must then say so instead of claiming it.
+    let lockable = crate::hardening::probe_memory_locking();
+    let (_directory, path) = store_with_entry();
+
+    let passphrase = Passphrase::new(PASSPHRASE.to_vec());
+    let unlocked = Store::unlock(&path, &passphrase).expect("unlock the store");
+
+    assert_eq!(passphrase.is_locked(), lockable, "the passphrase buffer");
+    assert_eq!(unlocked.keys_locked(), lockable, "the derived keys");
+    assert_eq!(passphrase.as_bytes(), PASSPHRASE);
+}
+
+#[test]
+fn locked_keys_still_open_and_seal_entries() {
+    let (_directory, path) = store_with_entry();
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+
+    let value = unlocked.get("p-1", "alpha").expect("resolve the entry");
+
+    assert_eq!(value.expose_secret(), "the-entry-secret");
+}
+
+#[test]
+fn a_cloned_passphrase_is_its_own_locked_copy() {
+    let first = Passphrase::new(PASSPHRASE.to_vec());
+    let second = first.clone();
+
+    assert_eq!(first.as_bytes(), second.as_bytes());
+    assert_ne!(first.as_bytes().as_ptr(), second.as_bytes().as_ptr());
+    assert_eq!(first.is_locked(), second.is_locked());
 }

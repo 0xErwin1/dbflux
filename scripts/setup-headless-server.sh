@@ -6,10 +6,10 @@
 # It creates the OS users and groups, installs the two binaries behind a
 # digest check (or a signature check, see below), installs the hardened systemd units, writes the daemon
 # configuration, registers each agent and the operator key, initialises the
-# encrypted store and enables the sockets. It is safe to run again: every step
-# checks what already exists and leaves it alone. It never overwrites the
-# configuration file except to replace the uid of a recreated agent, a key file
-# or a store.
+# encrypted store and enables the sockets once a store exists. It is safe to run
+# again: every step checks what already exists and leaves it alone. It never
+# overwrites the configuration file except to replace the uid of a recreated
+# agent, a key file or a store.
 #
 # Usage (as root), from a published release. The release signs SHA256SUMS with
 # a dedicated GPG signing subkey; the script verifies that signature with gpgv
@@ -57,6 +57,7 @@ readonly STATE_DIR="${STATE_ROOT}/dbflux"
 readonly STORE_FILE="${STATE_DIR}/store.db"
 readonly SSH_HOME_ROOT="${DBFLUX_SSH_HOME_ROOT:-/var/lib/dbflux-ssh}"
 readonly UNIT_DIR="/etc/systemd/system"
+readonly TMPFILES_DIR="/etc/tmpfiles.d"
 # The release signing public key, armored, committed by the maintainer. The
 # script never fetches it: a key downloaded next to the artifacts would vouch
 # for itself.
@@ -90,6 +91,8 @@ scratch_directory=""
 # reads them once, at start.
 registration_changed=false
 enable_sockets=true
+# Set when the sockets were left disabled because no store exists yet.
+sockets_deferred=false
 agent_specs=()
 # Public-key blob -> the account it is for, across --operator-key and --agent.
 declare -A claimed_keys=()
@@ -128,7 +131,10 @@ Operator and agents (each needs a source address, never "anywhere"):
   --agent-from PATTERN     sshd from= pattern for every --agent key
 
 Other:
-  --skip-store-init        do not create the encrypted store
+  --skip-store-init        do not create the encrypted store. The sockets are then
+                           not enabled either, because the daemon they start has
+                           no store to unlock: run the printed commands, or run
+                           the script again once a store exists
   --no-enable              install everything but do not enable the sockets
   -h, --help               show this help
 
@@ -505,6 +511,13 @@ install_units() {
         install -m 0644 -o root -g root "${PACKAGING_DIRECTORY}/systemd/${unit}" "${UNIT_DIR}/${unit}"
     done
     note "installed systemd units in $UNIT_DIR"
+    # The tmpfs directory for carried TLS files (C5): systemd recreates it at
+    # every boot from this file, and it is created now for the running system.
+    install -d -m 0755 -o root -g root "$TMPFILES_DIR"
+    install -m 0644 -o root -g root "${PACKAGING_DIRECTORY}/systemd/dbflux-server.tmpfiles.conf" \
+        "${TMPFILES_DIR}/dbflux-server.conf"
+    systemd-tmpfiles --create "${TMPFILES_DIR}/dbflux-server.conf"
+    note "created /run/dbflux-carried for the TLS files a connection carries"
 }
 
 operator_uid() {
@@ -521,6 +534,7 @@ write_daemon_config() {
     cat >"$temporary" <<CONFIG
 # Written by setup-headless-server.sh. See docs/HEADLESS_SERVER.md.
 socket_directory = "/run/dbflux"
+carried_directory = "/run/dbflux-carried"
 store_path = "${STORE_FILE}"
 agents_group = "${AGENTS_GROUP}"
 operator_group = "${OPERATOR_GROUP}"
@@ -663,9 +677,20 @@ init_store() {
     runuser -u "$DAEMON_USER" -- "${INSTALL_DIR}/dbflux-server" store init --store "$STORE_FILE"
 }
 
+# Socket activation starts the daemon at the first connection, so enabling the
+# sockets before a store exists would start a daemon with nothing to unlock and
+# take agents' connections. The sockets wait for the store instead.
 enable_units() {
     [[ "$enable_sockets" == true ]] || return 0
     systemctl daemon-reload
+    if [[ ! -e "$STORE_FILE" ]]; then
+        sockets_deferred=true
+        note "warning: the sockets were NOT enabled: no store exists at $STORE_FILE"
+        note "create it, then enable the sockets (or run this script again):"
+        note "  runuser -u $DAEMON_USER -- ${INSTALL_DIR}/dbflux-server store init --store $STORE_FILE"
+        note "  systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket"
+        return 0
+    fi
     systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket
     note "enabled dbflux-server-agent.socket and dbflux-server-operator.socket"
 }
@@ -681,6 +706,10 @@ report_done() {
         note "a registration changed: a running daemon reads its agents once, so restart it"
         note "  systemctl restart dbflux-server.service"
         note "then unlock the store again."
+    fi
+    if [[ "$sockets_deferred" == true ]]; then
+        note "done, but the daemon is not reachable yet: create the store and enable the sockets as printed above"
+        return 0
     fi
     note "done. Next: unlock the store from the desktop, then see docs/HEADLESS_SERVER.md § Deployment"
 }

@@ -18,6 +18,23 @@ arguments and run the same code.
 cargo build -p dbflux_server --release
 ```
 
+A source build needs a C toolchain, CMake, `pkg-config`, the OpenSSL, zlib,
+libssh2, zstd and D-Bus development files, and the `mold` linker:
+`.cargo/config.toml` links the `x86_64-unknown-linux-gnu` target with
+`-fuse-ld=mold`, so without `mold` on `PATH` the link fails. On Debian and Ubuntu
+these are the packages behind the inputs of `nix/server.nix`:
+
+```bash
+sudo apt-get install -y build-essential cmake pkg-config mold \
+    libssl-dev zlib1g-dev libssh2-1-dev libzstd-dev libdbus-1-dev
+```
+
+The release link needs a lot of memory: a machine with 3 GiB of RAM and no swap
+is killed by the out-of-memory killer while linking. Build with one job at a
+time (`CARGO_BUILD_JOBS=1 cargo build -p dbflux_server --release`), add a swap
+file for the length of the build and remove it afterwards, or build on a larger
+machine and copy the binary over.
+
 or the Nix package, which takes no display, font or Vulkan input:
 
 ```bash
@@ -82,6 +99,43 @@ survive a crash; run it again once the directory is reachable.
 The file is tamper-evident: a modified, spliced, reordered or truncated record
 and, while the daemon runs, an older copy of the file are refused. Reading an
 unreachable store reports its I/O error, not a missing entry.
+
+### Swap and locked memory
+
+Marking the process non-dumpable keeps its memory out of core files and away from
+`ptrace`; it does nothing about swap. A page the kernel writes to a swap device
+keeps whatever it held, and the daemon cannot clear a disk. So the daemon holds
+the Argon2id-derived store keys, the passphrase (from an unlock, a credential file
+or the `store` commands) and the plaintext of every entry it decrypts in memory
+that is locked with `mlock`, excluded from core dumps with `MADV_DONTDUMP`, and
+cleared when it is released. Each such buffer owns whole pages, so unlocking one
+never unlocks another.
+
+Locking needs room in `RLIMIT_MEMLOCK`. The unit sets `LimitMEMLOCK=16M`, which
+covers thousands of locked pages; running the daemon or the `store` commands by
+hand, check `ulimit -l`. A lock that fails is **not fatal**: the daemon logs
+`cannot lock key material in memory`, once per process, naming the error and the
+remedy, and the buffer is still cleared on release. It also tries one lock at
+startup, so the warning appears when the daemon starts and not at the first unlock.
+
+Three things are not locked, for the reasons given, so swap guidance still
+applies:
+
+- the Argon2 workspace (64 MiB with the default cost), which exists for the
+  length of one derivation and is cleared at its end; locking it would need a
+  `LimitMEMLOCK` as large as the cost you chose;
+- the buffers a passphrase passes through before it is copied into locked memory:
+  the operator protocol's JSON frame, the credential file read and the terminal
+  line;
+- a secret value handed to a database driver so that it can connect.
+
+Therefore either **disable swap** on the host (`swapoff -a`, and remove the swap
+entries from `/etc/fstab` or the swap units), or use **encrypted swap** with a key
+that does not persist across boots (`cryptsetup` with a random key from
+`/dev/urandom` in `/etc/crypttab`, `swap,cipher=aes-xts-plain64,size=256`).
+Hibernation writes all of memory to disk regardless of `mlock`; do not hibernate a
+host that runs the daemon. A VPS whose provider swaps the host's memory out from
+under the guest is outside what a guest can lock.
 
 ### Recreating a store from an earlier format
 
@@ -165,12 +219,25 @@ Every profile the daemon loads at startup or receives through a copy reaches its
 database over verified TLS, or is not served, except a profile admitted by the
 loopback exception below.
 
-- PostgreSQL, MySQL and MariaDB profiles get `egress_tls = "true"` in their
-  connection settings, whatever the profile said, so the driver refuses every mode
-  that does not verify the server (`verify-full` for PostgreSQL), naming the mode.
-  A profile that never set an SSL mode is refused as `prefer`. The daemon also
-  removes `egress_tunnel_loopback` from these profiles: the exception below is not
-  a way around verification for a driver that has the gate.
+- PostgreSQL, MySQL, MariaDB, Redshift and SQL Server profiles get `egress_tls = "true"`
+  in their connection settings, whatever the profile said, so the driver refuses every
+  mode that does not verify the server, naming the mode. A profile that never set an SSL
+  mode is refused as `prefer` (PostgreSQL, Redshift). The daemon also removes
+  `egress_tunnel_loopback` from these profiles: the exception below is not a way around
+  verification for a driver that has the gate.
+  - **PostgreSQL and Redshift** accept `verify-full` only. For Redshift that is every
+    form of the connection: `disable`, `allow`, `prefer`, `require`, `verify-ca`, a
+    misspelled or unset mode (read as `prefer`) and a `redshift://` or `postgresql://` URI
+    without `sslmode=verify-full` are refused before anything is dialled. A custom root CA
+    is still accepted.
+  - **SQL Server** accepts encryption required with the certificate and its host name
+    verified: `ssl_mode = required` with `trust_server_certificate` off, and a custom root
+    CA is allowed. `off`, `disabled`, `on`, any other spelling, a profile that trusts the
+    certificate, a `sqlserver://` or `mssql://` URL whose `encrypt` is not `required` (or
+    `strict`) or that sets `trust=true`, and an ADO.NET or JDBC connection string (whose
+    `Encrypt` and `TrustServerCertificate` cannot be read back from the parsed
+    configuration) are refused before anything is dialled. A profile that uses a URI stores
+    `on` and trust in its own fields; the gate reads the URL, not those fields.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is admitted by this TLS rule only
@@ -188,8 +255,8 @@ loopback exception below.
   itself uses whatever the profile asks for. The exception relaxes TLS only. It
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
-  stream is served through one. Those are PostgreSQL, MySQL and MariaDB, and they
-  have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift and SQL
+  Server, and they have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
   the waiver never applies to them and they connect only over verified TLS. No driver
   takes the exception through a tunnel today.
 
@@ -206,7 +273,7 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL and MariaDB. Every other driver is refused with
+  PostgreSQL, MySQL, MariaDB, Redshift and SQL Server. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -250,8 +317,9 @@ the hop only relays bytes.
   never trusted on first use. The channel is bridged onto one end of a socket pair
   inside the daemon, so there is no port and no forwarding thread bound to one. A
   password or key passphrase comes from the store (`ssh_secret`).
-- **Cancel.** A cancel request (PostgreSQL's cancel packet, MySQL's `KILL QUERY`)
-  opens its own stream through the same hop and is verified the same way.
+- **Cancel.** A cancel request (the PostgreSQL and Redshift cancel packet, MySQL's
+  `KILL QUERY`, SQL Server's `KILL <spid>` connection) opens its own stream through the
+  same hop and is verified the same way; so does a SQL Server reconnect.
 - **Audit.** Every hop writes a `connection` row, `egress_hop`, naming who asked (the
   operator's uid or the agent's client id), the profile, the target and the hop's
   address. It never carries a proxy login, a password or a key. The row gates the
@@ -263,10 +331,16 @@ the hop only relays bytes.
 - **The desktop is unchanged.** Its connections keep opening the loopback tunnel
   and proxy listener they always did; this applies to the daemon only.
 
-PostgreSQL and MySQL/MariaDB run over a provided stream through patched copies of
-the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and 130
-added lines; see each `VENDOR.md`), because the published crates only dial their
-own socket. The patches are meant to be replaced by an upstream entry point.
+PostgreSQL, Redshift and MySQL/MariaDB run over a provided stream through patched
+copies of the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and
+130 added lines; see each `VENDOR.md`), because the published crates only dial their own
+socket; Redshift uses the same `postgres` copy. The patches are meant to be replaced by
+an upstream entry point. SQL Server needs no patch: the `tiberius` client takes any
+stream, so the driver hands it the provided one with the real host name for the
+certificate check. Through a stream, a SQL Server named instance (found with the SQL
+Browser over UDP) and an ADO.NET or JDBC connection string are refused, because neither
+names the one host and port the stream leads to; give the TCP port, a `sqlserver://`
+URL or the host and port fields.
 
 ### Copying a profile with an SSH tunnel
 
@@ -279,9 +353,9 @@ as the same setting; the frame did not change. The copy validates the pin with
 the parser the drivers use when they connect: a malformed pin, two different pins
 (one in the setting, one beside the profile), or a pin on a profile with no tunnel
 refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
-that does not enforce it (every driver but PostgreSQL, MySQL and MariaDB) is
-refused too, because it would be reported as verified while nothing checks it.
-This holds for the setting under every driver, not only the three that enforce it.
+that does not enforce it (every driver but PostgreSQL, MySQL, MariaDB, Redshift and SQL
+Server) is refused too, because it would be reported as verified while nothing checks it.
+This holds for the setting under every driver, not only the five that enforce it.
 Strict egress leaves the pin as it is.
 
 A pinned copy whose pin matches a bastion key different from the one the daemon
@@ -338,6 +412,94 @@ A client that did not declare the capability and sends either field gets
 `not_supported`; its copy of a profile that references a saved profile gets the
 refusal it always got. The copy is audited, undone when its audit row cannot be
 written (the proxy row included), and its values are zeroized like any other.
+
+### Copying the files a connection names by path
+
+A connection can name files by path: the private key of an SSH tunnel, and the root
+CA, client certificate and client key of a PostgreSQL or MySQL/MariaDB connection.
+On the desktop those are paths on the desktop, which mean nothing on the machine,
+so the copy carries the **content** and the machine never keeps a path of the
+desktop.
+
+`copy_profile` has no new field. Each file arrives as a secret in `secrets`, named
+after its kind:
+
+| Secret name | Profile field it replaces |
+|---|---|
+| `ssh_private_key` | the inline SSH tunnel's `key_path` (a tunnel that authenticates with a key) |
+| `tls_root_ca` | `ssl_root_cert_path` |
+| `tls_client_cert` | `ssl_client_cert_path` |
+| `tls_client_key` | `ssl_client_key_path` |
+
+```json
+{"op": "copy_profile", "profile": {…},
+ "secrets": [{"field": "tls_root_ca", "value": "-----BEGIN CERTIFICATE-----\n…"}]}
+```
+
+- **The content.** It must be PEM text (it starts with a `-----BEGIN` line), not
+  empty and at most 64 KiB, the store's limit for one entry; anything else refuses
+  the copy, naming the secret and never quoting it. A secret for a file the profile
+  has no place for (a key for a password tunnel, a CA for a driver without TLS
+  files) is refused too.
+- **The stored profile.** The path is removed and the profile keeps a store
+  reference under the secret's name, like every other secret of the copy, bound to
+  the new profile id. `store_status` counts such a profile in `unavailable_profiles`
+  while the store is locked, and unlocking changes nothing else.
+- **The desktop.** The copy dialog reads each file when it opens: bounded to 64 KiB,
+  as text, off the foreground. A file that cannot be read, is too large or is not PEM
+  text blocks the copy and the refusal names the field, the path and the reason;
+  nothing is sent. **What travels** has one row per file. Paths of the desktop are
+  not sent.
+- **A file on the machine.** An operator can point a profile at a file that already
+  lives on the machine by sending the path in the profile and **no** secret of that
+  kind. The daemon keeps the path only when the file is a regular file owned by root
+  or by the daemon's user, not writable by its group or by others, in a directory
+  with the same ownership and no group or other write, and (for a private key, which
+  is `ssh_private_key` and `tls_client_key`) not accessible to its group or to others;
+  the path must be absolute. Otherwise the copy is refused with the reason, naming the
+  field. The same check runs again at every connect, because the file can change. A
+  VM's own `/etc/dbflux/pg-tls/ca.crt` passes when root owns it and it is mode 0644.
+  The desktop dialog has no control for this choice yet (a new control needs an
+  approved artboard); the protocol and `dbflux_machine_link` support it.
+- **A URI profile.** A connection URI that names a file parameter (`sslrootcert`,
+  `sslcert`, `sslkey`, `ssl-ca`, `ssl-cert`, `ssl-key`, `tlsCAFile`,
+  `tlsCertificateKeyFile`) hides a path inside a string, so the copy is refused;
+  copy the connection in host and port mode.
+
+**At connect.** The daemon reads the content from the store only for a profile that
+references it, so a locked store refuses only the profiles that need it
+(`secrets_locked`). How each consumer receives it:
+
+| Content | Consumer | Delivered |
+|---|---|---|
+| `ssh_private_key` | the SSH layer, `userauth_pubkey_memory` | in memory; no file is ever written, and nothing else is offered (no agent, no default key files) |
+| `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL and MySQL drivers | as a path: both drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
+
+The files are written to a directory on tmpfs, so a private key never reaches the
+disk: `/run/dbflux-carried`, or the `carried_directory` of `daemon.toml`. The unit has
+no `RuntimeDirectory=` (the socket directory `/run/dbflux` stays root-owned, mode
+0711) and its `PrivateTmp=yes` puts `/tmp` on the disk on Debian, so
+`packaging/systemd/dbflux-server.tmpfiles.conf` declares the directory
+(`d /run/dbflux-carried 0700 dbflux dbflux -`). `systemd-tmpfiles` creates it at every
+boot; `scripts/setup-headless-server.sh` and the Nix package install the file, and the
+script creates the directory at once. The unit lists it in `ReadWritePaths=` because
+`ProtectSystem=strict` makes `/run` read-only.
+
+The daemon never creates the directory, changes its mode or falls back to another
+place. It checks the directory at start and before every write: if it is missing,
+is not a directory (a link is refused) owned by the daemon's user, or is accessible
+to group or others, a connection that needs carried files is refused with the reason
+and nothing is written; connections that need none are unaffected. Each connection
+has its own 0700 directory inside it and each file is 0600. The connection holds a
+dialer that owns them: the files are overwritten and removed when the connection
+closes or a connect fails, and the daemon removes everything under the directory
+when it starts, before it serves anything, never following a link. Such a connection
+dials its database itself and hands the driver the stream (`direct` in the hop's
+route) so that the dialer lives as long as the connection; the driver still verifies
+TLS against the real host.
+
+The content is a `SecretString`/`SecretValue`: it is zeroized, never in a log record,
+an audit row, an error or a `Debug` rendering.
 
 ### The store's status
 
@@ -582,6 +744,40 @@ key-value store, which grid actions exist) reads it from there instead of guessi
 from the driver id. The field is absent when the daemon does not have the profile's
 driver, and from daemons that predate it.
 
+### The hello
+
+The first frame of a connection is a `hello`. It carries no `sequence` and no
+`session_nonce`, and every field of it is read strictly:
+
+```json
+{"id":1,"op":"hello","protocol_version":2,"client_name":"my-tool","capabilities":["sessions","approvals"]}
+```
+
+- `protocol_version` must be 2; another version is answered `version_mismatch` and
+  the connection closes.
+- **`client_name` is required.** A hello without it is not a valid request: the
+  daemon answers `protocol_violation` (the message names the missing field
+  `client_name`) and closes the connection. It is a label for the daemon's log; at
+  most 64 printable characters of it are kept.
+- `capabilities` is optional and defaults to none.
+
+The reply carries the `session_nonce`. Every later frame must carry it as
+`session_nonce`, with a `sequence` that starts at 1 and rises by exactly 1.
+
+A frame that breaks these rules — a repeated or skipped `sequence`, a
+`session_nonce` that is missing, empty or another session's, a second `hello`, an
+operation before the hello, a frame that is not a request — is answered
+`protocol_violation` and the connection closes. Each refusal also writes an audit
+row, `operator_protocol_violation` (category System, outcome failure, actor
+`operator-uid-<uid>`), whose details name the rule (`sequence_replayed`,
+`sequence_skipped`, `wrong_session_nonce`, `missing_session_nonce`,
+`missing_sequence`, `hello_again`, `before_hello`, `invalid_frame`) and the
+connection; the frame itself is never recorded. The row is written before the
+refusal is sent. A peer that reconnects in a loop cannot flood the trail: each uid
+writes at most 5 rows per rule per 60 seconds, the rest are counted, and the count
+is written as one aggregated row (`suppressed` in its details) when the window
+closes or the daemon stops.
+
 ### Operator protocol capabilities
 
 The operator protocol is version 2 and stays so: new features are added as new
@@ -795,13 +991,14 @@ that produced the rows was audited, and it draws on the same request rate limit.
 |---|---|
 | `confirmation_required` | The statement needs a typed confirmation (the error carries a challenge for a client that declared `typed_confirmation`), or needs an approval, which no confirmation replaces. |
 | `confirmation_refused` | The confirmation sent was refused and the statement did not run; its token is spent. |
-| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. |
+| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. The message names only the routes that serve that driver: the bastion-loopback SSH tunnel only for a driver that can run over a provided stream, and otherwise that no route serves it in this build. |
+| `protocol_violation` | The frame broke the protocol (see [The hello](#the-hello)); the connection closes and the refusal is audited. |
 | `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
 | `too_many_statements` | 32 statements already in flight on the connection. |
 | `too_many_sessions` | 8 open sessions on the connection, or 16 for the uid. |
 | `rate_limited` | The uid's request bucket is empty; the connection stays open. |
 | `unlock_throttled` | The uid is waiting out an unlock backoff. |
-| `audit_unavailable` | The action's audit row could not be written within 6 s. |
+| `audit_unavailable` | The action's audit row could not be written within 6 s: a copy, unlock, approval or rejection is reported failed (an approval or rejection stays applied). A statement or driver request is different, see [A statement that ran without its audit row](#a-statement-that-ran-without-its-audit-row). |
 | `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
@@ -848,10 +1045,26 @@ audited; the decision stays applied. When the decision does not finish within th
 A copy refused because the store is locked or missing is audited like any
 other refusal. A statement that
 started is audited even if its connection ends while it runs: the connection's end
-sends the driver's own cancel, but never drops the row. Statement audit rows are
-best effort: a row that cannot be written or times out is logged and the statement's
-result is still returned, so the row is not guaranteed to exist. A copy interrupted between the
+sends the driver's own cancel, but never drops the row. A copy interrupted between the
 store batch and the profile save removes the batch.
+
+#### A statement that ran without its audit row
+
+A statement or driver request has already run when its audit row is written, so
+the reply cannot say it did not run. When the row cannot be written within the 6 s
+bound, the reply is the statement's own — its result, or its own error — with one
+more top-level key, `audit_unavailable`, holding a message that says the action
+ran and is not in the audit trail:
+
+```json
+{"id":7,"type":"statement_executed","results":{...},"classification":"Read","environment":"allow","audit_unavailable":"the statement ran, but its audit row could not be written: ...; it is not in the audit trail"}
+```
+
+The key is absent when the row was written, so a frame without it is audited. An
+older client that reads only the fields it knows ignores the key and still gets the
+result; a client should show the message to its operator, because the action is
+not in the trail. It is also logged as a warning. A reply that is replaced because
+it exceeds the frame cap (`response_too_large`) carries the key too.
 
 ## The agent socket
 
@@ -1038,7 +1251,11 @@ root-owned home, so the account cannot rewrite its own forced command, and an
 unlocked account with no usable password (`*`), because sshd rejects a locked one
 even for a key. The script asks for the store passphrase on a terminal. Without
 one (`--skip-store-init`, or no terminal) and no store exists yet, it prints the
-exact command to run.
+exact command to run, and it does **not** enable the sockets: socket activation
+would start a daemon with no store to unlock at the first connection. It prints
+the `store init` command and the `systemctl enable --now` command to run after it,
+and running the script again once the store exists enables them. `--no-enable`
+leaves the sockets alone in every case.
 
 Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
 `daemon.toml`; the daemon refuses a configuration with no agent. When the user was
@@ -1046,8 +1263,24 @@ deleted and created again, the entry keeps its client id and takes the new uid.
 The same id must also be a trusted client in the daemon's governance settings, or
 governance denies every call of the agent: the script registers it with
 `dbflux-server trust-client add` as the `dbflux` user (see [Trusted
-clients](#trusted-clients)). Once the sockets are enabled the first connection starts the daemon, which starts with the store
+clients](#trusted-clients)). Once the sockets are enabled (which needs a store) the first connection starts the daemon, which starts with the store
 locked: unlock it from the desktop (see [Unlocking the store](#unlocking-the-store)).
+
+#### What the digest protects
+
+The digest file `/etc/dbflux/dbflux.sha256` is root-owned and the unit checks it
+before every start (`ExecStartPre=`), so a binary in `/usr/lib/dbflux` that was
+replaced or truncated after the install keeps the daemon from starting. That is
+all it protects:
+
+- It protects against **tampering after install**: a process or user that can
+  write the binary but not the root-owned digest file.
+- It does **not** vouch for where the binary came from. For a release, the GPG
+  signature on `SHA256SUMS` does that before the digest is written (see
+  [Install](#install)); for a binary you built, the digest is only the one you
+  computed, so compute it on the machine that built it.
+- It does **not** protect against root, who can replace the binary and the digest
+  file together, or against a compromised build.
 
 ### Trusted clients
 
@@ -1102,6 +1335,9 @@ the descriptor names `agent` and `operator` the daemon tells them apart by.
   stages of up to 10 s and an audit drain of up to 15 s, 55 s in all, plus a
   refusal-row write of up to 6 s), and systemd must not kill it halfway through
   writing its audit trail;
+- `LimitMEMLOCK=16M`: the daemon locks the pages that hold the store's key in
+  memory (see [Swap and locked memory](#swap-and-locked-memory)), and with no
+  capability the limit is its whole budget;
 - `LimitCORE=0`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`,
   `ProtectSystem=strict` with `StateDirectory=` as the only writable place,
   `PrivateTmp=`, `ProtectHome=`, `PrivateDevices=`, `MemoryDenyWriteExecute=yes`,
@@ -1331,8 +1567,10 @@ The preview is computed on this computer from the connection and what it referen
 **What travels** lists the connection, its TLS mode (a mode that does not verify the
 server warns, because the machine refuses it when it connects), the password, a saved
 SSH tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords
-as the `ssh_secret` and `proxy_secret` entries of the store) and the bastion's host
-key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
+as the `ssh_secret` and `proxy_secret` entries of the store), one row per SSH key or
+TLS file the connection names by path (its content goes into the store; see
+[Copying the files a connection names by path](#copying-the-files-a-connection-names-by-path))
+and the bastion's host key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
 never carries them. A connection that reads an environment variable, a dotenv file,
 a file, a secret or parameter provider, an auth profile, managed access or an SSH
 config alias, or whose host is this computer's loopback without a tunnel, is blocked,

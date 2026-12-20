@@ -16,6 +16,47 @@ const PASSWORD_VALUE: &str = "planted-password-5d1c";
 const SSH_VALUE: &str = "planted-ssh-secret-5d1c";
 const PROXY_VALUE: &str = "planted-proxy-secret-5d1c";
 const REFUSED_VALUE: &str = "planted-refused-value-5d1c";
+const CA_BODY: &str = "planted-ca-body-5d1c";
+const CLIENT_KEY_BODY: &str = "planted-client-key-body-5d1c";
+const SSH_KEY_BODY: &str = "planted-ssh-key-body-5d1c";
+const BAD_PEM: &str = "planted-not-pem-5d1c";
+
+fn pem(label: &str, body: &str) -> String {
+    format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+}
+
+fn with_desktop_files() -> ConnectionProfile {
+    let mut profile = postgres();
+    for (kind, path) in [
+        (dbflux_core::CarriedFileKind::TlsRootCa, "/desktop/pki/root"),
+        (
+            dbflux_core::CarriedFileKind::TlsClientKey,
+            "/desktop/pki/client-secret",
+        ),
+    ] {
+        profile
+            .config
+            .set_carried_file_path(kind, Some(path.to_string()));
+    }
+    profile
+}
+
+fn with_inline_key_tunnel() -> ConnectionProfile {
+    let mut profile = postgres();
+    profile.config.assign_ssh_tunnel(
+        Some(dbflux_core::SshTunnelConfig {
+            host: "bastion.invalid".to_string(),
+            port: 22,
+            user: "op".to_string(),
+            auth_method: dbflux_core::SshAuthMethod::PrivateKey {
+                key_path: Some(std::path::PathBuf::from("/desktop/ssh/identity")),
+            },
+            ssh_config_host: None,
+        }),
+        None,
+    );
+    profile
+}
 
 static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -133,6 +174,23 @@ async fn a_copied_secret_appears_in_no_log_audit_row_error_frame_or_debug_output
             "bastion_host_key": null,
             "proxy_profile": serde_json::to_value(&proxy).expect("serialize"),
         }),
+        json!({
+            "op": "copy_profile",
+            "profile": serde_json::to_value(with_desktop_files()).expect("serialize"),
+            "secrets": [
+                {"field": "tls_root_ca", "value": pem("CERTIFICATE", CA_BODY)},
+                {"field": "tls_client_key", "value": pem("PRIVATE KEY", CLIENT_KEY_BODY)},
+            ],
+            "bastion_host_key": null,
+        }),
+        json!({
+            "op": "copy_profile",
+            "profile": serde_json::to_value(with_inline_key_tunnel()).expect("serialize"),
+            "secrets": [
+                {"field": "ssh_private_key", "value": pem("OPENSSH PRIVATE KEY", SSH_KEY_BODY)},
+            ],
+            "bastion_host_key": null,
+        }),
     ];
     let mut frames: Vec<Value> = Vec::new();
     for copy in copies {
@@ -146,6 +204,8 @@ async fn a_copied_secret_appears_in_no_log_audit_row_error_frame_or_debug_output
         json!({"field": "", "value": REFUSED_VALUE}),
         json!({"field": "nested/field", "value": REFUSED_VALUE}),
         json!({"field": "proxy_secret", "value": REFUSED_VALUE}),
+        json!({"field": "tls_root_ca", "value": BAD_PEM}),
+        json!({"field": "ssh_private_key", "value": pem("OPENSSH PRIVATE KEY", REFUSED_VALUE)}),
     ] {
         let answer = peer
             .call(json!({
@@ -159,7 +219,16 @@ async fn a_copied_secret_appears_in_no_log_audit_row_error_frame_or_debug_output
         frames.push(answer);
     }
 
-    let carried = [PASSWORD_VALUE, SSH_VALUE, PROXY_VALUE, REFUSED_VALUE];
+    let carried = [
+        PASSWORD_VALUE,
+        SSH_VALUE,
+        PROXY_VALUE,
+        REFUSED_VALUE,
+        CA_BODY,
+        CLIENT_KEY_BODY,
+        SSH_KEY_BODY,
+        BAD_PEM,
+    ];
     let secrets: Vec<OperatorSecret> = carried
         .iter()
         .map(|value| {
@@ -195,4 +264,71 @@ async fn a_copied_secret_appears_in_no_log_audit_row_error_frame_or_debug_output
             "{value} reached a Debug rendering: {debug_output}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_copied_file_ends_up_encrypted_in_the_store_and_the_saved_profile_keeps_no_desktop_path()
+{
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            with_profile_store: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    harness.initialize_store();
+    let mut peer = harness.full_peer().await;
+    let unlocked = peer
+        .call(json!({
+            "op": "unlock_store",
+            "passphrase": String::from_utf8_lossy(STORE_PASSPHRASE),
+        }))
+        .await;
+    assert_eq!(unlocked["type"], "store_unlocked", "{unlocked}");
+
+    let answer = peer
+        .call(json!({
+            "op": "copy_profile",
+            "profile": serde_json::to_value(with_desktop_files()).expect("serialize"),
+            "secrets": [
+                {"field": "tls_root_ca", "value": pem("CERTIFICATE", CA_BODY)},
+                {"field": "tls_client_key", "value": pem("PRIVATE KEY", CLIENT_KEY_BODY)},
+            ],
+            "bastion_host_key": null,
+        }))
+        .await;
+    assert_eq!(answer["type"], "profile_copied", "{answer}");
+    let copied = answer["profile_id"]
+        .as_str()
+        .expect("the new id")
+        .to_string();
+
+    let manager = harness.server.state.profile_manager.read().await;
+    let saved = manager
+        .profiles
+        .iter()
+        .find(|profile| profile.id.to_string() == copied)
+        .expect("the copied profile is served");
+    for kind in [
+        dbflux_core::CarriedFileKind::TlsRootCa,
+        dbflux_core::CarriedFileKind::TlsClientKey,
+    ] {
+        assert_eq!(saved.config.carried_file_path(kind), None, "{kind:?}");
+        assert!(
+            saved.value_refs.contains_key(kind.secret_name()),
+            "{kind:?}"
+        );
+    }
+    let serialized = serde_json::to_string(saved).expect("serialize");
+    assert!(!serialized.contains("/desktop/"), "{serialized}");
+    assert!(!serialized.contains(CA_BODY), "{serialized}");
+
+    use secrecy::ExposeSecret as _;
+    let stored = harness
+        .server
+        .store
+        .get(&copied, "tls_root_ca")
+        .expect("the CA is in the store");
+    assert!(stored.expose_secret().contains(CA_BODY));
 }

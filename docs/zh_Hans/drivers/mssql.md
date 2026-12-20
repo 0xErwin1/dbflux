@@ -30,6 +30,8 @@ Microsoft SQL Server 关系型数据库。
 - 在任何执行之前、且不清除待处理的取消信号，拒绝无法安全限定的请求：请求的语句超时，以及针对驱动程序实例指标或检查器的带行数上限的请求。
 - 数据传输引擎：原生的多行 `INSERT` 批量装载（`BULK_INSERT`，按 T-SQL `VALUES` 的行数限制，每条语句最多 1000 行，通过 `DriverLimits::max_bulk_insert_rows` 暴露），以及依据源表列生成的驱动程序原生 `CREATE TABLE` DDL（同时也支持 `TRUNCATE_TABLE`）。
 - 写入权限探测：连接后，检查 `DATABASEPROPERTYEX(DB_NAME(), 'Updateability')` 判断是否为只读数据库（例如 Always On 的可读次要副本）；否则通过 `HAS_PERMS_BY_NAME` 判断该登录是否在任何可见的非系统基表上持有 `INSERT`/`UPDATE`/`DELETE` 权限；当服务器本来就会拒绝写入时，会把解析出的变更策略收紧为只读（无副作用；空数据库属于无结论，策略保持不变）。
+- 无头守护进程，严格出口（C1'）：连接设置带有 `egress_tls = "true"` 的配置（守护进程会为其提供服务的每个 SQL Server 配置设置它）只有在要求加密并验证服务器证书及其主机名时才会连接：`ssl_mode = required` 且没有 `trust_server_certificate`，允许自定义根 CA。其他情况都会在拨号之前被拒绝，并在消息中指明该设置：`off`、`disabled`、`on` 以及该模式的任何其他拼写、仍然信任证书的配置、`encrypt` 不是 `required`/`strict`（缺少 `encrypt` 即 `on`）或设置了 `trust=true` 的 `sqlserver://`/`mssql://` URL，以及驱动无法从已解析配置中读回 `Encrypt` 和 `TrustServerCertificate` 的 ADO.NET 或 JDBC 字符串。URI 配置在自己的字段中保存 `on` 和信任，所以闸门直接读取 URL。SQL Server 没有堡垒机回环例外。
+- 无头守护进程，提供的流（C6）：驱动声明 `PROVIDED_STREAM` 并实现 `DbDriver::connect_with_transport`。通过代理或 SSH 隧道时，守护进程交给它一个已连接的流，会话用按真实主机名配置的 tiberius 在其上运行，因此证书按数据库验证，ClientHello 将其作为服务器名称携带，不会在本地端口上监听。重连以及取消语句的 `KILL <spid>` 连接会向同一个 dialer 请求各自的流。`ssh_host_key_pin`（`SHA256:<base64>`）为驱动自己打开的隧道固定堡垒机的主机密钥。
 
 ### 实例指标
 
@@ -187,3 +189,4 @@ Microsoft SQL Server 关系型数据库。
 - 数据传输引擎的迁移路径没有参照完整性开关（未设置 `DriverCapabilities::DISABLE_FK_CHECKS`；`Connection::set_referential_integrity` 返回 `NotSupported`）。SQL Server 是通过 `ALTER TABLE ... NOCHECK CONSTRAINT` 按表禁用外键检查的，这与引擎的单一全局开关不匹配；按表的变体可作为未来的扩展方向。
 - 没有由数据库强制的只读模式：需要该模式的请求会被拒绝，因此 MCP `execute_script` 会把分类为 `Read` 或 `Metadata` 的脚本按写入处理，SQL Server 连接上也无法使用编辑器自动刷新。
 - 暂不支持分析查询计划（实际行数与耗时）；只提供来自 `SHOWPLAN_XML` 的预估计划。
+- 通过提供的流时，命名实例（通过 UDP 上的 SQL Browser 服务查找）和 ADO.NET 或 JDBC 连接字符串会被拒绝：请给出实例的 TCP 端口、`sqlserver://`/`mssql://` URL，或主机和端口字段。流路径由使用假 TDS 服务器（pre-login 和 TLS 握手）的单元测试，以及针对带 TLS 证书的 SQL Server 的 `#[ignore]` 实时测试（`tests/provided_stream_live.rs`）覆盖。

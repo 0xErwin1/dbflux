@@ -238,7 +238,11 @@ impl OperatorServer {
 
     /// The reasons the daemon will not run any read for this profile at all.
     fn refuse_preview(&self, profile: &ConnectionProfile) -> Result<(), String> {
-        crate::daemon::egress::check_available(profile).map_err(|refusal| refusal.to_string())?;
+        crate::daemon::egress::check_available(profile).map_err(|refusal| {
+            refusal
+                .routed_through(&self.state.driver_registry)
+                .to_string()
+        })?;
         crate::daemon::egress::check_hop_egress(&self.state.driver_registry, profile)
             .map_err(|refusal| format!("{}: {refusal}", error_code::EGRESS_UNVERIFIABLE))?;
         let driver = self

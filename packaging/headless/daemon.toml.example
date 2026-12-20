@@ -8,6 +8,12 @@
 # C10': the directory systemd creates for the sockets (root:root, 0711).
 socket_directory = "/run/dbflux"
 
+# C5: the tmpfs directory for the TLS files a connection carries from the
+# desktop (systemd-tmpfiles creates it, owner dbflux, mode 0700). The daemon
+# refuses a connection that needs those files when it is missing, not owned by
+# its user or open to group or others; it never falls back to /tmp.
+carried_directory = "/run/dbflux-carried"
+
 # The encrypted store (S4). The unit's StateDirectory=dbflux holds it.
 store_path = "/var/lib/dbflux/store.db"
 

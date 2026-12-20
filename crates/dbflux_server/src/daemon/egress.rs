@@ -4,8 +4,8 @@
 //! Two rules, both applied where a profile enters the daemon — loaded from
 //! its database at startup, or received through an operator copy:
 //!
-//! - A profile whose driver has a strict gate (PostgreSQL, MySQL and MariaDB
-//!   today) gets the gate's connection setting turned on, so the driver
+//! - A profile whose driver has a strict gate (PostgreSQL, MySQL, MariaDB,
+//!   Redshift and SQL Server today) gets the gate's connection setting turned on, so the driver
 //!   refuses every mode that does not verify the server, naming the mode.
 //!   The setting's key is the driver's own constant, re-exported for this
 //!   purpose; the daemon never repeats the string.
@@ -34,6 +34,10 @@ const GATED_DRIVERS: &[&str] = &[
     "mysql",
     #[cfg(feature = "mysql")]
     "mariadb",
+    #[cfg(feature = "redshift")]
+    "redshift",
+    #[cfg(feature = "mssql")]
+    "mssql",
 ];
 
 /// The connection setting that turns on a driver's strict egress gate, or
@@ -44,6 +48,10 @@ fn strict_setting_of(driver_id: &str) -> Option<&'static str> {
         "postgres" => Some(dbflux_driver_postgres::driver::STRICT_EGRESS_TLS_SETTING),
         #[cfg(feature = "mysql")]
         "mysql" | "mariadb" => Some(dbflux_driver_mysql::driver::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "redshift")]
+        "redshift" => Some(dbflux_driver_redshift::driver::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "mssql")]
+        "mssql" => Some(dbflux_driver_mssql::driver::STRICT_EGRESS_TLS_SETTING),
         _ => None,
     }
 }
@@ -58,6 +66,10 @@ pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
         "postgres" => Some(dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING),
         #[cfg(feature = "mysql")]
         "mysql" | "mariadb" => Some(dbflux_driver_mysql::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "redshift")]
+        "redshift" => Some(dbflux_driver_redshift::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "mssql")]
+        "mssql" => Some(dbflux_driver_mssql::driver::SSH_HOST_KEY_PIN_SETTING),
         _ => None,
     }
 }
@@ -88,6 +100,28 @@ fn loopback_exception_setting() -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EgressRefusal {
     pub(crate) driver_id: String,
+    /// Whether the bastion-loopback exception can serve a profile of this
+    /// driver: the exception only lifts the TLS requirement, so the profile
+    /// still needs the driver to run over a provided stream (C6). `None` until
+    /// [`Self::routed_through`] has looked at the driver registry; the message
+    /// then names no route, rather than one that might not exist.
+    pub(crate) tunnel_route: Option<bool>,
+}
+
+impl EgressRefusal {
+    /// Settles which routes the message may name, from what `drivers` can do.
+    pub(crate) fn routed_through(mut self, drivers: &HashMap<String, Arc<dyn DbDriver>>) -> Self {
+        self.tunnel_route = Some(
+            loopback_exception_setting().is_some()
+                && drivers.get(&self.driver_id).is_some_and(|driver| {
+                    driver
+                        .metadata()
+                        .capabilities
+                        .contains(DriverCapabilities::PROVIDED_STREAM)
+                }),
+        );
+        self
+    }
 }
 
 impl fmt::Display for EgressRefusal {
@@ -95,13 +129,22 @@ impl fmt::Display for EgressRefusal {
         write!(
             formatter,
             "the driver '{}' cannot verify TLS to its database, so it is unavailable in daemon \
-             mode (drivers with a strict verified-TLS gate: {}); a profile of any other driver \
-             is served only through an SSH tunnel to the bastion's own loopback that sets \
-             '{}' to 'true'",
+             mode (drivers with a strict verified-TLS gate: {})",
             self.driver_id,
             GATED_DRIVERS.join(", "),
-            loopback_exception_setting().unwrap_or("no exception is available in this build"),
-        )
+        )?;
+        match (self.tunnel_route, loopback_exception_setting()) {
+            (Some(true), Some(setting)) => write!(
+                formatter,
+                "; a profile of this driver is served only through an SSH tunnel to the \
+                 bastion's own loopback that sets '{setting}' to 'true'"
+            ),
+            (Some(false), _) => formatter.write_str(
+                "; this driver cannot run over a provided stream, so no route serves it in \
+                 this build (the bastion-loopback exception does not apply to it)",
+            ),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -114,6 +157,7 @@ pub(crate) fn check_available(profile: &ConnectionProfile) -> Result<(), EgressR
     }
     Err(EgressRefusal {
         driver_id: profile.driver_id(),
+        tunnel_route: None,
     })
 }
 
@@ -279,6 +323,7 @@ pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
                 load_errors.insert(profile.id, error);
             }
             (Err(refusal), None) => {
+                let refusal = refusal.routed_through(&state.driver_registry);
                 log::warn!(
                     "profile '{}' ({}) is unavailable in daemon mode: {refusal}",
                     profile.name,

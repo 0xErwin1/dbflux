@@ -901,15 +901,26 @@ impl Harness {
                 .unlock(&crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()))
                 .expect("unlock the store");
         }
+        let carried_directory = scratch.path().join("carried");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir(&carried_directory).expect("carried directory");
+            std::fs::set_permissions(&carried_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("make it private");
+        }
         let transports = Arc::new(
-            crate::daemon::transport::DaemonTransports::new(&state, store.clone())
-                .with_proxy_ca_pem(
-                    setup
-                        .proxy_row
-                        .as_ref()
-                        .and_then(|row| row.ca_pem.clone())
-                        .map(String::into_bytes),
-                ),
+            crate::daemon::transport::DaemonTransports::new(
+                &state,
+                store.clone(),
+                carried_directory,
+            )
+            .with_proxy_ca_pem(
+                setup
+                    .proxy_row
+                    .as_ref()
+                    .and_then(|row| row.ca_pem.clone())
+                    .map(String::into_bytes),
+            ),
         );
         if !setup.without_egress_transport {
             state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
@@ -1114,6 +1125,38 @@ impl Peer {
         op["session_nonce"] = json!(self.nonce);
         self.write_line(&op).await;
         id
+    }
+
+    /// The sequence number the next [`Self::send`] would carry.
+    pub(super) fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    /// Sends one operation exactly as given, with the sequence and nonce the
+    /// caller chose, and no bookkeeping: for the frames that break the
+    /// protocol. `None` leaves the key out.
+    pub(super) async fn send_forged(
+        &mut self,
+        mut op: Value,
+        sequence: Option<u64>,
+        nonce: Option<&str>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        op["id"] = json!(id);
+        if let Some(sequence) = sequence {
+            op["sequence"] = json!(sequence);
+        }
+        if let Some(nonce) = nonce {
+            op["session_nonce"] = json!(nonce);
+        }
+        self.write_line(&op).await;
+        id
+    }
+
+    /// This connection's own session nonce.
+    pub(super) fn nonce(&self) -> String {
+        self.nonce.clone()
     }
 
     /// Reads frames until the answer to `id` arrives.
