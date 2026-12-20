@@ -51,7 +51,7 @@ Download the `.deb` package from [Releases](https://github.com/0xErwin1/dbflux/r
 ```bash
 # Replace amd64 with arm64 for ARM
 wget https://github.com/0xErwin1/dbflux/releases/latest/download/dbflux-linux-amd64.deb
-sudo dpkg -i dbflux-linux-amd64.deb
+sudo apt install ./dbflux-linux-amd64.deb
 ```
 
 ### Fedora / RHEL / CentOS

@@ -49,7 +49,7 @@ yay -S dbflux
 ```bash
 # ARM 架构请将 amd64 替换为 arm64
 wget https://github.com/0xErwin1/dbflux/releases/latest/download/dbflux-linux-amd64.deb
-sudo dpkg -i dbflux-linux-amd64.deb
+sudo apt install ./dbflux-linux-amd64.deb
 ```
 
 ### Fedora / RHEL / CentOS
