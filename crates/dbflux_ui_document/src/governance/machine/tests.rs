@@ -130,6 +130,10 @@ fn open_view(
     use crate::keyboard_test_support::{host_document, init_keyboard_runtime};
 
     init_keyboard_runtime(cx);
+    // The host's runtime answers from its own threads, starting with the
+    // requests the view sends as it is built, so waiting must be allowed
+    // before any of that exists.
+    cx.executor().allow_parking();
     cx.update(|cx| {
         let host = cx.new(|_| dbflux_ui_base::toast::ToastHost::new());
         cx.set_global(dbflux_ui_base::toast::ToastGlobal { host });

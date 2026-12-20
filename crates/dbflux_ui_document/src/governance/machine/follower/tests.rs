@@ -45,6 +45,9 @@ struct Followed {
 }
 
 fn follow(cx: &mut TestAppContext, lists: Vec<Vec<PendingApprovalSummary>>) -> Followed {
+    // The host's runtime answers from its own threads as soon as a link
+    // starts, so waiting must be allowed before any link exists.
+    cx.executor().allow_parking();
     let app_state = cx.update(|cx| {
         cx.new(|_| {
             let storage_runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
