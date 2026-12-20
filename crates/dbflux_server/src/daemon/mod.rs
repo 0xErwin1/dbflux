@@ -136,6 +136,12 @@ async fn serve(
     // resolves, so its memory must not be dumpable before any of that exists.
     crate::hardening::make_process_non_dumpable()
         .map_err(|source| DaemonError::Hardening { source })?;
+    // Not fatal, but the operator learns now, not at the first unlock, that the
+    // key it will derive can reach swap (the probe's own failure logs the
+    // warning that names the remedy).
+    if crate::hardening::probe_memory_locking() {
+        log::info!("key material is held in locked memory");
+    }
 
     // Installed before anything is bound or opened: a daemon that could not be
     // stopped gracefully must not start, and a failure here must leave nothing

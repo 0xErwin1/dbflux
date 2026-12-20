@@ -57,7 +57,8 @@ use super::sessions::{OperatorSession, SessionInFlight};
 use super::statement::{GateSubject, Rating, page_size_of, run_query_with_handle};
 use super::tasks::run_after_cancellable_stage;
 use super::{
-    ChannelError, ClientFeatures, ConnectionIdentity, OperatorServer, audit, lock_or_recover,
+    Answered, ChannelError, ClientFeatures, ConnectionIdentity, OperatorServer, audit,
+    lock_or_recover,
 };
 
 /// The classes of change an environment can gate.
@@ -193,7 +194,7 @@ impl OperatorServer {
         body: DriverRequestBody,
         features: ClientFeatures,
         confirmation: Option<StatementConfirmation>,
-    ) -> OperatorResponse {
+    ) -> Answered {
         let prepare = async {
             let session = self.session_of(identity.connection_id, session_id)?;
             let profile = self.profile_of_session(&session).await?;
@@ -230,13 +231,13 @@ impl OperatorServer {
             move |prepared: Result<Prepared, ChannelError>| async move {
                 match prepared {
                     Ok(prepared) => server.dispatch_driver_request(identity, id, prepared).await,
-                    Err(failure) => failure.into_response(id),
+                    Err(failure) => failure.into_response(id).into(),
                 }
             },
         )
         .await;
         dispatched.unwrap_or_else(|error| {
-            OperatorResponse::error(id, error_code::INTERNAL, error.to_string())
+            OperatorResponse::error(id, error_code::INTERNAL, error.to_string()).into()
         })
     }
 
@@ -499,7 +500,7 @@ impl OperatorServer {
         identity: ConnectionIdentity,
         id: u64,
         prepared: Prepared,
-    ) -> OperatorResponse {
+    ) -> Answered {
         let Prepared {
             _in_flight,
             session,
@@ -525,7 +526,7 @@ impl OperatorServer {
             Ok(_) => (None, None),
             Err(failure) => (Some(failure.code), Some(failure.message.clone())),
         };
-        if audit.audited {
+        let audit_unavailable = if audit.audited {
             self.record_statement(
                 identity.uid,
                 &profile,
@@ -543,10 +544,12 @@ impl OperatorServer {
                     driver_request: (!audit.statement).then_some(audit.kind),
                 },
             )
-            .await;
-        }
+            .await
+        } else {
+            None
+        };
 
-        match outcome {
+        let response = match outcome {
             Ok(Answer { body, page }) => OperatorResponse {
                 id,
                 reply: OperatorReply::DriverResponse {
@@ -557,6 +560,10 @@ impl OperatorServer {
                 },
             },
             Err(failure) => failure.into_response(id),
+        };
+        Answered {
+            response,
+            audit_unavailable,
         }
     }
 

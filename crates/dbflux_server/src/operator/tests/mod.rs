@@ -7,6 +7,8 @@
 mod approval_detail;
 mod audit;
 #[cfg(feature = "postgres")]
+mod audit_trail_gaps;
+#[cfg(feature = "postgres")]
 mod confirmation;
 mod copy;
 #[cfg(feature = "postgres")]

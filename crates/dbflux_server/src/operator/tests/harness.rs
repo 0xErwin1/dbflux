@@ -1106,6 +1106,38 @@ impl Peer {
         id
     }
 
+    /// The sequence number the next [`Self::send`] would carry.
+    pub(super) fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    /// Sends one operation exactly as given, with the sequence and nonce the
+    /// caller chose, and no bookkeeping: for the frames that break the
+    /// protocol. `None` leaves the key out.
+    pub(super) async fn send_forged(
+        &mut self,
+        mut op: Value,
+        sequence: Option<u64>,
+        nonce: Option<&str>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        op["id"] = json!(id);
+        if let Some(sequence) = sequence {
+            op["sequence"] = json!(sequence);
+        }
+        if let Some(nonce) = nonce {
+            op["session_nonce"] = json!(nonce);
+        }
+        self.write_line(&op).await;
+        id
+    }
+
+    /// This connection's own session nonce.
+    pub(super) fn nonce(&self) -> String {
+        self.nonce.clone()
+    }
+
     /// Reads frames until the answer to `id` arrives.
     pub(super) async fn answer(&mut self, id: u64) -> Value {
         if let Some(position) = self

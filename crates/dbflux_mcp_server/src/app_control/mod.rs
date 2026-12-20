@@ -23,17 +23,55 @@ use uuid::Uuid;
 /// Upper bound for one request, from the token read to the reply.
 pub(crate) const TRANSACTION_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Whether a client can reach a GUI at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Link {
+    /// The GUI's app-control socket.
+    Gui,
+    /// No GUI exists for this process: the client has no transport and no
+    /// code path that reads the token or opens a socket.
+    Absent,
+}
+
 /// A client of the GUI's app-control socket.
-#[derive(Default)]
+///
+/// There is no `Default`: a client is built for a state with
+/// [`Self::for_state`], which gives a daemon state a client that cannot connect
+/// (C6). The daemon has no GUI, and the socket is in the abstract namespace of
+/// the host, so a daemon that could reach it would trust whatever listens there
+/// with a token that lives on its own disk.
 pub(crate) struct AppControlClient {
+    link: Link,
     #[cfg(test)]
     fixture: Option<std::sync::Mutex<std::collections::VecDeque<tokio::io::DuplexStream>>>,
 }
 
 impl AppControlClient {
+    /// The client a process serving `state` may have: a daemon state gets one
+    /// that never reads the token and never opens a socket.
+    pub(crate) fn for_state(state: &crate::state::ServerState) -> Self {
+        let link = if state.egress.is_daemon() {
+            Link::Absent
+        } else {
+            Link::Gui
+        };
+        Self {
+            link,
+            #[cfg(test)]
+            fixture: None,
+        }
+    }
+
+    /// Whether this client has any way to reach a GUI.
+    #[cfg(test)]
+    pub(crate) fn can_reach_gui(&self) -> bool {
+        self.link == Link::Gui
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(streams: Vec<tokio::io::DuplexStream>) -> Self {
         Self {
+            link: Link::Gui,
             fixture: Some(std::sync::Mutex::new(streams.into())),
         }
     }
@@ -60,6 +98,9 @@ impl AppControlClient {
         body: IpcMessage,
         minimum_minor: u16,
     ) -> Option<IpcResponse> {
+        if self.link == Link::Absent {
+            return None;
+        }
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
             let stream = fixture.lock().ok()?.pop_front()?;

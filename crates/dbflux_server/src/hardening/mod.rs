@@ -11,6 +11,14 @@
 //! flag, so [`make_process_non_dumpable`] succeeds without doing anything there
 //! and the unit's `LimitCORE=0` is the half that remains. The signature is the
 //! same on every platform, so callers do not branch on which one they run on.
+//!
+//! The other half is swap: [`LockedBytes`] holds key material in pages the
+//! kernel is told never to write out (`mlock`) or dump, and clears them on
+//! drop. See the module's own documentation for what is and is not covered.
+
+mod locked;
+
+pub use locked::{LockedBytes, LockedKey, lock_failures, probe_memory_locking};
 
 use std::io;
 

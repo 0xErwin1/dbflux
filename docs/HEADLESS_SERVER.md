@@ -18,6 +18,23 @@ arguments and run the same code.
 cargo build -p dbflux_server --release
 ```
 
+A source build needs a C toolchain, CMake, `pkg-config`, the OpenSSL, zlib,
+libssh2, zstd and D-Bus development files, and the `mold` linker:
+`.cargo/config.toml` links the `x86_64-unknown-linux-gnu` target with
+`-fuse-ld=mold`, so without `mold` on `PATH` the link fails. On Debian and Ubuntu
+these are the packages behind the inputs of `nix/server.nix`:
+
+```bash
+sudo apt-get install -y build-essential cmake pkg-config mold \
+    libssl-dev zlib1g-dev libssh2-1-dev libzstd-dev libdbus-1-dev
+```
+
+The release link needs a lot of memory: a machine with 3 GiB of RAM and no swap
+is killed by the out-of-memory killer while linking. Build with one job at a
+time (`CARGO_BUILD_JOBS=1 cargo build -p dbflux_server --release`), add a swap
+file for the length of the build and remove it afterwards, or build on a larger
+machine and copy the binary over.
+
 or the Nix package, which takes no display, font or Vulkan input:
 
 ```bash
@@ -82,6 +99,43 @@ survive a crash; run it again once the directory is reachable.
 The file is tamper-evident: a modified, spliced, reordered or truncated record
 and, while the daemon runs, an older copy of the file are refused. Reading an
 unreachable store reports its I/O error, not a missing entry.
+
+### Swap and locked memory
+
+Marking the process non-dumpable keeps its memory out of core files and away from
+`ptrace`; it does nothing about swap. A page the kernel writes to a swap device
+keeps whatever it held, and the daemon cannot clear a disk. So the daemon holds
+the Argon2id-derived store keys, the passphrase (from an unlock, a credential file
+or the `store` commands) and the plaintext of every entry it decrypts in memory
+that is locked with `mlock`, excluded from core dumps with `MADV_DONTDUMP`, and
+cleared when it is released. Each such buffer owns whole pages, so unlocking one
+never unlocks another.
+
+Locking needs room in `RLIMIT_MEMLOCK`. The unit sets `LimitMEMLOCK=16M`, which
+covers thousands of locked pages; running the daemon or the `store` commands by
+hand, check `ulimit -l`. A lock that fails is **not fatal**: the daemon logs
+`cannot lock key material in memory`, once per process, naming the error and the
+remedy, and the buffer is still cleared on release. It also tries one lock at
+startup, so the warning appears when the daemon starts and not at the first unlock.
+
+Three things are not locked, for the reasons given, so swap guidance still
+applies:
+
+- the Argon2 workspace (64 MiB with the default cost), which exists for the
+  length of one derivation and is cleared at its end; locking it would need a
+  `LimitMEMLOCK` as large as the cost you chose;
+- the buffers a passphrase passes through before it is copied into locked memory:
+  the operator protocol's JSON frame, the credential file read and the terminal
+  line;
+- a secret value handed to a database driver so that it can connect.
+
+Therefore either **disable swap** on the host (`swapoff -a`, and remove the swap
+entries from `/etc/fstab` or the swap units), or use **encrypted swap** with a key
+that does not persist across boots (`cryptsetup` with a random key from
+`/dev/urandom` in `/etc/crypttab`, `swap,cipher=aes-xts-plain64,size=256`).
+Hibernation writes all of memory to disk regardless of `mlock`; do not hibernate a
+host that runs the daemon. A VPS whose provider swaps the host's memory out from
+under the guest is outside what a guest can lock.
 
 ### Recreating a store from an earlier format
 
@@ -560,6 +614,40 @@ key-value store, which grid actions exist) reads it from there instead of guessi
 from the driver id. The field is absent when the daemon does not have the profile's
 driver, and from daemons that predate it.
 
+### The hello
+
+The first frame of a connection is a `hello`. It carries no `sequence` and no
+`session_nonce`, and every field of it is read strictly:
+
+```json
+{"id":1,"op":"hello","protocol_version":2,"client_name":"my-tool","capabilities":["sessions","approvals"]}
+```
+
+- `protocol_version` must be 2; another version is answered `version_mismatch` and
+  the connection closes.
+- **`client_name` is required.** A hello without it is not a valid request: the
+  daemon answers `protocol_violation` (the message names the missing field
+  `client_name`) and closes the connection. It is a label for the daemon's log; at
+  most 64 printable characters of it are kept.
+- `capabilities` is optional and defaults to none.
+
+The reply carries the `session_nonce`. Every later frame must carry it as
+`session_nonce`, with a `sequence` that starts at 1 and rises by exactly 1.
+
+A frame that breaks these rules — a repeated or skipped `sequence`, a
+`session_nonce` that is missing, empty or another session's, a second `hello`, an
+operation before the hello, a frame that is not a request — is answered
+`protocol_violation` and the connection closes. Each refusal also writes an audit
+row, `operator_protocol_violation` (category System, outcome failure, actor
+`operator-uid-<uid>`), whose details name the rule (`sequence_replayed`,
+`sequence_skipped`, `wrong_session_nonce`, `missing_session_nonce`,
+`missing_sequence`, `hello_again`, `before_hello`, `invalid_frame`) and the
+connection; the frame itself is never recorded. The row is written before the
+refusal is sent. A peer that reconnects in a loop cannot flood the trail: each uid
+writes at most 5 rows per rule per 60 seconds, the rest are counted, and the count
+is written as one aggregated row (`suppressed` in its details) when the window
+closes or the daemon stops.
+
 ### Operator protocol capabilities
 
 The operator protocol is version 2 and stays so: new features are added as new
@@ -773,13 +861,14 @@ that produced the rows was audited, and it draws on the same request rate limit.
 |---|---|
 | `confirmation_required` | The statement needs a typed confirmation (the error carries a challenge for a client that declared `typed_confirmation`), or needs an approval, which no confirmation replaces. |
 | `confirmation_refused` | The confirmation sent was refused and the statement did not run; its token is spent. |
-| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. |
+| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. The message names only the routes that serve that driver: the bastion-loopback SSH tunnel only for a driver that can run over a provided stream, and otherwise that no route serves it in this build. |
+| `protocol_violation` | The frame broke the protocol (see [The hello](#the-hello)); the connection closes and the refusal is audited. |
 | `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
 | `too_many_statements` | 32 statements already in flight on the connection. |
 | `too_many_sessions` | 8 open sessions on the connection, or 16 for the uid. |
 | `rate_limited` | The uid's request bucket is empty; the connection stays open. |
 | `unlock_throttled` | The uid is waiting out an unlock backoff. |
-| `audit_unavailable` | The action's audit row could not be written within 6 s. |
+| `audit_unavailable` | The action's audit row could not be written within 6 s: a copy, unlock, approval or rejection is reported failed (an approval or rejection stays applied). A statement or driver request is different, see [A statement that ran without its audit row](#a-statement-that-ran-without-its-audit-row). |
 | `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
 | `not_supported` | The driver does not implement the granular schema call. |
 | `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
@@ -826,10 +915,26 @@ audited; the decision stays applied. When the decision does not finish within th
 A copy refused because the store is locked or missing is audited like any
 other refusal. A statement that
 started is audited even if its connection ends while it runs: the connection's end
-sends the driver's own cancel, but never drops the row. Statement audit rows are
-best effort: a row that cannot be written or times out is logged and the statement's
-result is still returned, so the row is not guaranteed to exist. A copy interrupted between the
+sends the driver's own cancel, but never drops the row. A copy interrupted between the
 store batch and the profile save removes the batch.
+
+#### A statement that ran without its audit row
+
+A statement or driver request has already run when its audit row is written, so
+the reply cannot say it did not run. When the row cannot be written within the 6 s
+bound, the reply is the statement's own — its result, or its own error — with one
+more top-level key, `audit_unavailable`, holding a message that says the action
+ran and is not in the audit trail:
+
+```json
+{"id":7,"type":"statement_executed","results":{...},"classification":"Read","environment":"allow","audit_unavailable":"the statement ran, but its audit row could not be written: ...; it is not in the audit trail"}
+```
+
+The key is absent when the row was written, so a frame without it is audited. An
+older client that reads only the fields it knows ignores the key and still gets the
+result; a client should show the message to its operator, because the action is
+not in the trail. It is also logged as a warning. A reply that is replaced because
+it exceeds the frame cap (`response_too_large`) carries the key too.
 
 ## The agent socket
 
@@ -1016,7 +1121,11 @@ root-owned home, so the account cannot rewrite its own forced command, and an
 unlocked account with no usable password (`*`), because sshd rejects a locked one
 even for a key. The script asks for the store passphrase on a terminal. Without
 one (`--skip-store-init`, or no terminal) and no store exists yet, it prints the
-exact command to run.
+exact command to run, and it does **not** enable the sockets: socket activation
+would start a daemon with no store to unlock at the first connection. It prints
+the `store init` command and the `systemctl enable --now` command to run after it,
+and running the script again once the store exists enables them. `--no-enable`
+leaves the sockets alone in every case.
 
 Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
 `daemon.toml`; the daemon refuses a configuration with no agent. When the user was
@@ -1024,8 +1133,24 @@ deleted and created again, the entry keeps its client id and takes the new uid.
 The same id must also be a trusted client in the daemon's governance settings, or
 governance denies every call of the agent: the script registers it with
 `dbflux-server trust-client add` as the `dbflux` user (see [Trusted
-clients](#trusted-clients)). Once the sockets are enabled the first connection starts the daemon, which starts with the store
+clients](#trusted-clients)). Once the sockets are enabled (which needs a store) the first connection starts the daemon, which starts with the store
 locked: unlock it from the desktop (see [Unlocking the store](#unlocking-the-store)).
+
+#### What the digest protects
+
+The digest file `/etc/dbflux/dbflux.sha256` is root-owned and the unit checks it
+before every start (`ExecStartPre=`), so a binary in `/usr/lib/dbflux` that was
+replaced or truncated after the install keeps the daemon from starting. That is
+all it protects:
+
+- It protects against **tampering after install**: a process or user that can
+  write the binary but not the root-owned digest file.
+- It does **not** vouch for where the binary came from. For a release, the GPG
+  signature on `SHA256SUMS` does that before the digest is written (see
+  [Install](#install)); for a binary you built, the digest is only the one you
+  computed, so compute it on the machine that built it.
+- It does **not** protect against root, who can replace the binary and the digest
+  file together, or against a compromised build.
 
 ### Trusted clients
 
@@ -1080,6 +1205,9 @@ the descriptor names `agent` and `operator` the daemon tells them apart by.
   stages of up to 10 s and an audit drain of up to 15 s, 55 s in all, plus a
   refusal-row write of up to 6 s), and systemd must not kill it halfway through
   writing its audit trail;
+- `LimitMEMLOCK=16M`: the daemon locks the pages that hold the store's key in
+  memory (see [Swap and locked memory](#swap-and-locked-memory)), and with no
+  capability the limit is its whole budget;
 - `LimitCORE=0`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`,
   `ProtectSystem=strict` with `StateDirectory=` as the only writable place,
   `PrivateTmp=`, `ProtectHome=`, `PrivateDevices=`, `MemoryDenyWriteExecute=yes`,

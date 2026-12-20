@@ -139,13 +139,19 @@ impl McpExecutionReporter {
     /// In a test build nothing leaves the process unless a test installs a
     /// fixture, so the crate's own tests stay hermetic and fast.
     #[cfg(test)]
-    pub(crate) fn for_build() -> Self {
+    pub(crate) fn for_build(_state: &ServerState) -> Self {
         Self::with_client(Arc::new(AppControlClient::unavailable()))
     }
 
     #[cfg(not(test))]
-    pub(crate) fn for_build() -> Self {
-        Self::with_client(Arc::new(AppControlClient::default()))
+    pub(crate) fn for_build(state: &ServerState) -> Self {
+        Self::with_client(Arc::new(AppControlClient::for_state(state)))
+    }
+
+    /// Whether this reporter can reach a GUI.
+    #[cfg(test)]
+    pub(crate) fn can_reach_gui(&self) -> bool {
+        self.client.can_reach_gui()
     }
 
     /// Starts showing `execution` in the GUI. Nothing is awaited here: the

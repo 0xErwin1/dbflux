@@ -24,10 +24,14 @@ pub(crate) struct McpToolUsageCapability {
 }
 
 impl McpToolUsageClient {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(state: &crate::state::ServerState) -> Self {
+        Self::with_client(AppControlClient::for_state(state))
+    }
+
+    fn with_client(client: AppControlClient) -> Self {
         Self {
             session_nonce: Uuid::new_v4(),
-            client: AppControlClient::default(),
+            client,
             #[cfg(test)]
             acknowledged_begins: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -35,9 +39,12 @@ impl McpToolUsageClient {
 
     #[cfg(test)]
     pub(crate) fn fixture(streams: Vec<tokio::io::DuplexStream>) -> Self {
-        let mut client = Self::new();
-        client.client = AppControlClient::fixture(streams);
-        client
+        Self::with_client(AppControlClient::fixture(streams))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_reach_gui(&self) -> bool {
+        self.client.can_reach_gui()
     }
 
     #[cfg(test)]

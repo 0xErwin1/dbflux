@@ -219,10 +219,12 @@ pub struct GovernanceMiddleware {
 impl GovernanceMiddleware {
     pub fn new(state: ServerState) -> Self {
         Self {
-            state,
             #[cfg(feature = "telemetry")]
-            usage_client: std::sync::Arc::new(crate::telemetry_usage::McpToolUsageClient::new()),
-            execution_reporter: std::sync::Arc::new(McpExecutionReporter::for_build()),
+            usage_client: std::sync::Arc::new(crate::telemetry_usage::McpToolUsageClient::new(
+                &state,
+            )),
+            execution_reporter: std::sync::Arc::new(McpExecutionReporter::for_build(&state)),
+            state,
         }
     }
 
