@@ -2667,13 +2667,15 @@ impl Connection for MssqlConnection {
             guard.client = None;
 
             let session = guard.runtime.block_on(async move {
-                let mut client = establish_tiberius_via(config, route.as_ref()).await.map_err(|e| {
-                    log::error!("[CLEANUP] Reconnect failed: {}", e);
-                    // Address fields aren't worth reconstructing here — the
-                    // message from tiberius is already host-aware via
-                    // Config::get_addr().
-                    format_mssql_connect_error(&e, "?", 0)
-                })?;
+                let mut client = establish_tiberius_via(config, route.as_ref())
+                    .await
+                    .map_err(|e| {
+                        log::error!("[CLEANUP] Reconnect failed: {}", e);
+                        // Address fields aren't worth reconstructing here — the
+                        // message from tiberius is already host-aware via
+                        // Config::get_addr().
+                        format_mssql_connect_error(&e, "?", 0)
+                    })?;
                 let (spid, database) = capture_session_info(&mut client)
                     .await
                     .map_err(|e| format_mssql_connect_error(&e, "?", 0))?;
