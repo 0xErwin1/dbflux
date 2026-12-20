@@ -39,8 +39,10 @@ const WHATS_NEW_COLUMN_GAP: Pixels = Spacing::XS;
 const UPDATES_COLUMN_GAP: Pixels = Spacing::MD;
 /// Extra space that separates the usage-statistics section from the update
 /// preferences above it.
+#[cfg(feature = "telemetry")]
 const TELEMETRY_SECTION_GAP: Pixels = Spacing::SM;
 /// Space between the usage-statistics heading, its helper line and the cards.
+#[cfg(feature = "telemetry")]
 const TELEMETRY_BLOCK_GAP: Pixels = Spacing::SM;
 const FULL_CHANGELOG_PADDING_TOP: Pixels = px(10.0);
 const FOOTER_GAP: Pixels = px(10.0);
