@@ -13,11 +13,17 @@
 //! stated over generic profile data. Nothing here knows a driver by name.
 
 use dbflux_core::{
-    AccessKind, ConnectionProfile, HookKind, ProxyAuth, ProxyProfile, SshTunnelProfile, ValueRef,
-    ssl_mode_id_verifies_server_identity,
+    AccessKind, CarriedFileKind, ConnectionProfile, HookKind, ProxyAuth, ProxyProfile,
+    SshTunnelProfile, ValueRef, ssl_mode_id_verifies_server_identity,
 };
 use dbflux_ipc::daemon_socket::{
     OperatorOp, OperatorReply, OperatorSecret, SecretValue, error_code,
+};
+
+mod files;
+
+pub use files::{
+    CarriedFileRef, FileProblem, FileProblemEntry, read_carried_file, read_carried_files,
 };
 
 /// The store entry names the daemon reads a copy's secrets under.
@@ -109,6 +115,13 @@ pub struct CopySource {
     pub has_proxy_secret: bool,
     /// The fingerprint this computer has recorded for the tunnel's bastion.
     pub recorded_bastion_key: Option<String>,
+    /// Files the connection names that could not be read; each blocks the
+    /// copy, because a path of this computer means nothing on the machine.
+    pub file_problems: Vec<FileProblemEntry>,
+    /// Kinds whose path names a file on the machine itself: the path travels
+    /// as it is and nothing is read here. The machine accepts such a path
+    /// only when it can trust the file.
+    pub server_local_files: Vec<CarriedFileKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +148,14 @@ pub struct TunnelLine {
     pub endpoint: String,
     /// Whether a password or passphrase goes into the machine's store.
     pub has_secret: bool,
+}
+
+/// One file whose content goes into the machine's store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLine {
+    pub kind: CarriedFileKind,
+    /// Where it is on this computer.
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +187,12 @@ pub enum ReferenceKind {
     SshConfigAlias,
     /// The host is this computer, which is not the machine.
     LoopbackHost,
+    /// A file the connection names cannot be read here.
+    UnreadableFile,
+    /// A file the connection names is larger than the machine keeps.
+    FileTooLarge,
+    /// A file the connection names is not PEM text.
+    FileNotPem,
 }
 
 /// One value that cannot cross the link, with where it reads from.
@@ -193,6 +220,9 @@ pub struct DriverGap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyPreview {
     pub profile: ProfileLine,
+    /// The files whose content goes into the machine's store, in the order
+    /// the preview lists them.
+    pub files: Vec<FileLine>,
     pub tls: Option<TlsLine>,
     pub password: bool,
     pub tunnel: Option<TunnelLine>,
@@ -243,6 +273,14 @@ impl CopySource {
             });
 
         CopyPreview {
+            files: self
+                .carried_files()
+                .into_iter()
+                .map(|file| FileLine {
+                    kind: file.kind,
+                    path: file.path,
+                })
+                .collect(),
             profile: ProfileLine {
                 name: profile.name.clone(),
                 driver_label: self.driver_label.clone(),
@@ -323,6 +361,24 @@ impl CopySource {
             });
         }
 
+        for entry in &self.file_problems {
+            let (kind, detail) = match &entry.problem {
+                FileProblem::Unreadable { reason } => {
+                    (ReferenceKind::UnreadableFile, Some(reason.clone()))
+                }
+                FileProblem::TooLarge { bytes } => {
+                    (ReferenceKind::FileTooLarge, Some(bytes.to_string()))
+                }
+                FileProblem::NotPem => (ReferenceKind::FileNotPem, None),
+            };
+            found.push(Refusal {
+                kind,
+                field: field_of(entry.kind).to_string(),
+                subject: entry.path.clone(),
+                detail,
+            });
+        }
+
         let reaches_through_tunnel =
             self.ssh_tunnel.is_some() || profile.config.ssh_tunnel().is_some();
         if !reaches_through_tunnel
@@ -337,6 +393,16 @@ impl CopySource {
             });
         }
         found
+    }
+}
+
+/// The profile field a file kind is named in, as a refusal shows it.
+pub(crate) fn field_of(kind: CarriedFileKind) -> &'static str {
+    match kind {
+        CarriedFileKind::SshPrivateKey => "key_path",
+        CarriedFileKind::TlsClientKey => "ssl_client_key_path",
+        CarriedFileKind::TlsClientCert => "ssl_client_cert_path",
+        CarriedFileKind::TlsRootCa => "ssl_root_cert_path",
     }
 }
 
@@ -379,6 +445,9 @@ pub struct CopySecrets {
     pub password: Option<SecretValue>,
     pub ssh_secret: Option<SecretValue>,
     pub proxy_secret: Option<SecretValue>,
+    /// The content of each file the connection names, read when the copy is
+    /// prepared.
+    pub files: Vec<(CarriedFileKind, SecretValue)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +455,9 @@ pub enum CopyBuildError {
     /// The preview has refusals; nothing is sent.
     Blocked,
     EmptyName,
+    /// A file the connection names has no content to send: the copy was
+    /// prepared without reading it.
+    FileNotRead(String),
     /// The profile could not be written as JSON.
     Unserializable(String),
 }
@@ -395,6 +467,10 @@ impl std::fmt::Display for CopyBuildError {
         match self {
             Self::Blocked => write!(formatter, "the connection has values that cannot be copied"),
             Self::EmptyName => write!(formatter, "the name on the machine is empty"),
+            Self::FileNotRead(field) => write!(
+                formatter,
+                "the file named by {field} was not read, so its content cannot be sent"
+            ),
             Self::Unserializable(reason) => write!(formatter, "{reason}"),
         }
     }
@@ -422,10 +498,25 @@ pub fn build_copy_op(
     profile.name = name.to_string();
     profile.hooks = None;
     profile.hook_bindings = None;
+    let mut saved_tunnel = source.ssh_tunnel.clone();
+    // A file's content travels instead of its path: the path means nothing on
+    // the machine, and it is a path of this computer that does not leave it.
+    for file in source.carried_files() {
+        if !secrets.files.iter().any(|(kind, _)| *kind == file.kind) {
+            return Err(CopyBuildError::FileNotRead(field_of(file.kind).to_string()));
+        }
+        match (&mut saved_tunnel, file.kind) {
+            (Some(saved), CarriedFileKind::SshPrivateKey) => {
+                saved.config.clear_private_key_path();
+            }
+            _ => {
+                profile.config.set_carried_file_path(file.kind, None);
+            }
+        }
+    }
     let profile = serde_json::to_value(&profile)
         .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
-    let ssh_tunnel_profile = source
-        .ssh_tunnel
+    let ssh_tunnel_profile = saved_tunnel
         .as_ref()
         .map(serde_json::to_value)
         .transpose()
@@ -457,6 +548,13 @@ pub fn build_copy_op(
         PROXY_SECRET_FIELD,
         secrets.proxy_secret,
     );
+
+    for (kind, content) in secrets.files {
+        entries.push(OperatorSecret {
+            field: kind.secret_name().to_string(),
+            value: content,
+        });
+    }
 
     let has_tunnel = source.ssh_tunnel.is_some() || source.profile.config.ssh_tunnel().is_some();
     Ok(OperatorOp::CopyProfile {

@@ -45,6 +45,8 @@ fn source(profile: ConnectionProfile) -> CopySource {
         has_tunnel_secret: true,
         has_proxy_secret: true,
         recorded_bastion_key: None,
+        file_problems: Vec::new(),
+        server_local_files: Vec::new(),
     }
 }
 
@@ -461,6 +463,7 @@ fn secrets() -> CopySecrets {
         password: Some(SecretValue::new("pw".to_string())),
         ssh_secret: Some(SecretValue::new("tunnel-pw".to_string())),
         proxy_secret: Some(SecretValue::new("proxy-pw".to_string())),
+        files: Vec::new(),
     }
 }
 
@@ -726,4 +729,347 @@ fn a_saved_password_is_listed_and_travels_as_the_password_secret() {
     };
     assert_eq!(secrets.len(), 1);
     assert_eq!(secrets[0].field, "password");
+}
+
+// --- files a profile names by path (C5) ---------------------------------------
+
+mod files {
+    use std::io::Write as _;
+
+    use dbflux_core::{CarriedFileKind, MAX_CARRIED_FILE_BYTES};
+
+    use super::*;
+    use crate::copy::files::{FileProblem, read_carried_file, read_carried_files};
+
+    const CERTIFICATE: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBplanted\n-----END CERTIFICATE-----\n";
+
+    fn named(path: &str, kind: CarriedFileKind) -> CopySource {
+        let mut copy = source(postgres("db.example.com", Some("verify-full")));
+        assert!(
+            copy.profile
+                .config
+                .set_carried_file_path(kind, Some(path.to_string()))
+        );
+        copy
+    }
+
+    fn file_in(directory: &tempfile::TempDir, name: &str, content: &[u8]) -> String {
+        let path = directory.path().join(name);
+        let mut file = std::fs::File::create(&path).expect("create");
+        file.write_all(content).expect("write");
+        path.to_str().expect("utf-8").to_string()
+    }
+
+    #[test]
+    fn the_preview_lists_every_file_the_connection_names_with_its_path() {
+        let mut copy = source(postgres("db.example.com", Some("verify-full")));
+        for (kind, path) in [
+            (CarriedFileKind::TlsRootCa, "/home/dev/ca-root"),
+            (CarriedFileKind::TlsClientCert, "/home/dev/client-cert"),
+            (CarriedFileKind::TlsClientKey, "/home/dev/client-secret"),
+        ] {
+            copy.profile
+                .config
+                .set_carried_file_path(kind, Some(path.to_string()));
+        }
+        let mut inline = tunnel_profile(
+            SshAuthMethod::PrivateKey {
+                key_path: Some("/home/dev/identity".into()),
+            },
+            None,
+        )
+        .config;
+        inline.host = "198.51.100.7".to_string();
+        copy.profile.config.assign_ssh_tunnel(Some(inline), None);
+
+        let preview = copy.preview();
+
+        let listed: Vec<(CarriedFileKind, &str)> = preview
+            .files
+            .iter()
+            .map(|line| (line.kind, line.path.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (CarriedFileKind::SshPrivateKey, "/home/dev/identity"),
+                (CarriedFileKind::TlsClientKey, "/home/dev/client-secret"),
+                (CarriedFileKind::TlsClientCert, "/home/dev/client-cert"),
+                (CarriedFileKind::TlsRootCa, "/home/dev/ca-root"),
+            ]
+        );
+        assert!(preview.can_copy());
+    }
+
+    #[test]
+    fn a_saved_tunnels_key_is_listed_too() {
+        let tunnel = tunnel_profile(
+            SshAuthMethod::PrivateKey {
+                key_path: Some("/home/dev/identity".into()),
+            },
+            None,
+        );
+        let copy = with_saved_tunnel(
+            source(postgres("db.example.com", Some("verify-full"))),
+            tunnel,
+        );
+
+        let preview = copy.preview();
+
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.files[0].kind, CarriedFileKind::SshPrivateKey);
+    }
+
+    #[test]
+    fn a_connection_that_names_no_file_lists_none() {
+        let preview = source(postgres("db.example.com", Some("verify-full"))).preview();
+        assert!(preview.files.is_empty());
+    }
+
+    #[test]
+    fn a_file_is_read_as_the_text_that_travels() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = file_in(&directory, "root", CERTIFICATE.as_bytes());
+
+        let content = read_carried_file(&path).expect("readable");
+
+        assert_eq!(content.expose(), CERTIFICATE);
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_without_being_read_whole() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = file_in(
+            &directory,
+            "huge",
+            "-----BEGIN CERTIFICATE-----\n"
+                .repeat(MAX_CARRIED_FILE_BYTES)
+                .as_bytes(),
+        );
+
+        let problem = read_carried_file(&path).expect_err("too large");
+
+        assert!(
+            matches!(problem, FileProblem::TooLarge { .. }),
+            "{problem:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_pem_text_is_refused() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let plain = file_in(&directory, "plain", b"not a certificate");
+        let binary = file_in(&directory, "binary", &[0xff, 0xfe, 0x00, 0x30]);
+
+        assert!(matches!(
+            read_carried_file(&plain),
+            Err(FileProblem::NotPem)
+        ));
+        assert!(matches!(
+            read_carried_file(&binary),
+            Err(FileProblem::NotPem)
+        ));
+    }
+
+    #[test]
+    fn a_missing_file_and_a_directory_are_unreadable_with_a_reason() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let missing = directory.path().join("absent");
+
+        let absent = read_carried_file(missing.to_str().expect("utf-8")).expect_err("missing");
+        let folder =
+            read_carried_file(directory.path().to_str().expect("utf-8")).expect_err("a directory");
+
+        assert!(
+            matches!(absent, FileProblem::Unreadable { .. }),
+            "{absent:?}"
+        );
+        assert!(
+            matches!(folder, FileProblem::Unreadable { .. }),
+            "{folder:?}"
+        );
+    }
+
+    #[test]
+    fn reading_every_file_of_a_connection_collects_content_and_problems_apart() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let good = file_in(&directory, "root", CERTIFICATE.as_bytes());
+        let mut copy = named(&good, CarriedFileKind::TlsRootCa);
+        copy.profile.config.set_carried_file_path(
+            CarriedFileKind::TlsClientKey,
+            Some(
+                directory
+                    .path()
+                    .join("absent")
+                    .to_str()
+                    .expect("utf-8")
+                    .to_string(),
+            ),
+        );
+
+        let (read, problems) = read_carried_files(&copy);
+
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].0, CarriedFileKind::TlsRootCa);
+        assert_eq!(read[0].1.expose(), CERTIFICATE);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].kind, CarriedFileKind::TlsClientKey);
+        assert!(matches!(
+            problems[0].problem,
+            FileProblem::Unreadable { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_file_blocks_the_copy_naming_the_field_and_the_path() {
+        let mut copy = named("/home/dev/ca-root", CarriedFileKind::TlsRootCa);
+        copy.file_problems
+            .push(crate::copy::files::FileProblemEntry {
+                kind: CarriedFileKind::TlsRootCa,
+                path: "/home/dev/ca-root".to_string(),
+                problem: FileProblem::Unreadable {
+                    reason: "permission denied".to_string(),
+                },
+            });
+
+        let preview = copy.preview();
+
+        assert!(!preview.can_copy());
+        let refusal = preview
+            .refusals
+            .iter()
+            .find(|refusal| refusal.kind == ReferenceKind::UnreadableFile)
+            .expect("the unreadable file is a refusal");
+        assert_eq!(refusal.subject, "/home/dev/ca-root");
+        assert_eq!(refusal.field, "ssl_root_cert_path");
+        assert_eq!(refusal.detail.as_deref(), Some("permission denied"));
+        assert_eq!(
+            build_copy_op(&copy, "shop-eu", CopySecrets::default()).unwrap_err(),
+            CopyBuildError::Blocked
+        );
+    }
+
+    #[test]
+    fn a_too_large_and_a_not_pem_file_each_have_their_own_refusal() {
+        let mut copy = named("/home/dev/ca-root", CarriedFileKind::TlsRootCa);
+        for problem in [FileProblem::TooLarge { bytes: 70_000 }, FileProblem::NotPem] {
+            copy.file_problems.clear();
+            copy.file_problems
+                .push(crate::copy::files::FileProblemEntry {
+                    kind: CarriedFileKind::TlsRootCa,
+                    path: "/home/dev/ca-root".to_string(),
+                    problem,
+                });
+            let kinds: Vec<_> = copy
+                .preview()
+                .refusals
+                .iter()
+                .map(|refusal| refusal.kind)
+                .collect();
+            assert!(
+                kinds.contains(&ReferenceKind::FileTooLarge)
+                    || kinds.contains(&ReferenceKind::FileNotPem),
+                "{kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_file_travels_as_a_secret_named_after_its_kind_and_the_desktop_path_stays_home() {
+        let copy = named("/home/dev/ca-root", CarriedFileKind::TlsRootCa);
+        let secrets = CopySecrets {
+            files: vec![(CarriedFileKind::TlsRootCa, SecretValue::new(CERTIFICATE))],
+            ..CopySecrets::default()
+        };
+
+        let OperatorOp::CopyProfile {
+            profile, secrets, ..
+        } = build_copy_op(&copy, "shop-eu", secrets).expect("builds")
+        else {
+            panic!("a copy request");
+        };
+
+        let fields: Vec<&str> = secrets.iter().map(|secret| secret.field.as_str()).collect();
+        assert_eq!(fields, ["tls_root_ca"]);
+        assert_eq!(secrets[0].value.expose(), CERTIFICATE);
+        assert!(
+            !profile.to_string().contains("/home/dev"),
+            "a path of this computer is not sent: {profile}"
+        );
+    }
+
+    #[test]
+    fn a_saved_tunnels_key_travels_and_its_path_is_not_sent() {
+        let tunnel = tunnel_profile(
+            SshAuthMethod::PrivateKey {
+                key_path: Some("/home/dev/identity".into()),
+            },
+            None,
+        );
+        let copy = with_saved_tunnel(
+            source(postgres("db.example.com", Some("verify-full"))),
+            tunnel,
+        );
+        let secrets = CopySecrets {
+            files: vec![(
+                CarriedFileKind::SshPrivateKey,
+                SecretValue::new(CERTIFICATE),
+            )],
+            ..CopySecrets::default()
+        };
+
+        let OperatorOp::CopyProfile {
+            secrets,
+            ssh_tunnel_profile,
+            ..
+        } = build_copy_op(&copy, "shop-eu", secrets).expect("builds")
+        else {
+            panic!("a copy request");
+        };
+
+        assert!(
+            secrets
+                .iter()
+                .any(|secret| secret.field == "ssh_private_key")
+        );
+        let tunnel = ssh_tunnel_profile
+            .expect("the saved tunnel travels")
+            .to_string();
+        assert!(!tunnel.contains("/home/dev"), "{tunnel}");
+    }
+
+    #[test]
+    fn a_path_declared_as_a_file_on_the_machine_travels_as_a_path_with_no_content() {
+        let mut copy = named("/etc/dbflux/pg-tls/ca.crt", CarriedFileKind::TlsRootCa);
+        copy.server_local_files.push(CarriedFileKind::TlsRootCa);
+
+        let preview = copy.preview();
+        assert!(
+            preview.files.is_empty(),
+            "nothing is read from this computer"
+        );
+        assert!(preview.can_copy());
+
+        let OperatorOp::CopyProfile {
+            profile, secrets, ..
+        } = build_copy_op(&copy, "shop-eu", CopySecrets::default()).expect("builds")
+        else {
+            panic!("a copy request");
+        };
+        assert!(secrets.is_empty());
+        assert!(profile.to_string().contains("/etc/dbflux/pg-tls/ca.crt"));
+    }
+
+    #[test]
+    fn the_copy_secrets_never_print_a_file() {
+        let secrets = CopySecrets {
+            files: vec![(
+                CarriedFileKind::TlsClientKey,
+                SecretValue::new("PLANTED-KEY-BODY"),
+            )],
+            ..CopySecrets::default()
+        };
+        assert!(!format!("{secrets:?}").contains("PLANTED-KEY-BODY"));
+    }
 }

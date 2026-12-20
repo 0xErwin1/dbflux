@@ -15,7 +15,9 @@ use dbflux_core::{
     HookKind, QueryRequest, SecretStore, ValueRef,
 };
 use dbflux_ipc::daemon_socket::SecretValue;
-use dbflux_machine_link::{CopySecrets, CopySource, DriverSupport, HookCounts, count_hooks};
+use dbflux_machine_link::{
+    CopySecrets, CopySource, DriverSupport, HookCounts, count_hooks, read_carried_files,
+};
 use uuid::Uuid;
 
 /// The password field's name, as a value reference and as a store entry.
@@ -160,6 +162,8 @@ pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
             has_tunnel_secret: false,
             has_proxy_secret: false,
             recorded_bastion_key: None,
+            file_problems: Vec::new(),
+            server_local_files: Vec::new(),
         },
     })
 }
@@ -206,10 +210,21 @@ impl Gathered {
         let value = |secret: Option<SecretString>| {
             secret.map(|secret| SecretValue::new(secret.expose_secret().to_string()))
         };
+        // Each file the connection names is read here, off the foreground. A
+        // file that cannot be read stays a refusal of the copy; its content
+        // is never kept beside a refusal.
+        let (files, problems) = read_carried_files(&source);
+        source.file_problems = problems;
+        let files = if source.file_problems.is_empty() {
+            files
+        } else {
+            Vec::new()
+        };
         let secrets = CopySecrets {
             password: value(password),
             ssh_secret: value(tunnel_secret),
             proxy_secret: value(proxy_secret),
+            files,
         };
         (source, secrets)
     }

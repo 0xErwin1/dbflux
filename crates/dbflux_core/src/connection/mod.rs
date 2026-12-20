@@ -1,3 +1,4 @@
+pub(crate) mod carried_files;
 pub(crate) mod context;
 pub(crate) mod dashboard_import;
 pub(crate) mod dashboard_source;
