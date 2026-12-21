@@ -19,6 +19,7 @@
 mod connection;
 mod dialect;
 mod driver;
+pub mod hrana;
 mod plan;
 mod session;
 

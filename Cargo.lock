@@ -3896,10 +3896,15 @@ dependencies = [
 name = "dbflux_driver_turso"
 version = "0.13.0-dev.0"
 dependencies = [
+ "base64 0.22.1",
  "dbflux_core",
+ "dbflux_egress_http",
  "dbflux_test_support",
  "hex",
  "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "turso_serverless",
 ]
