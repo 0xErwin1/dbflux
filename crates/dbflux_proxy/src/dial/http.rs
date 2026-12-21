@@ -1,6 +1,5 @@
 //! HTTP CONNECT (RFC 9110 §9.3.6) with Basic proxy authentication.
 
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Instant;
 
@@ -8,7 +7,7 @@ use dbflux_core::DbError;
 use dbflux_core::secrecy::ExposeSecret;
 use zeroize::Zeroizing;
 
-use super::{ProxyLogin, remaining_time};
+use super::{HandshakeStream, ProxyLogin, remaining_time};
 
 /// A header line longer than this is not a proxy answer.
 const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -16,8 +15,8 @@ const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 
-pub(super) fn connect(
-    mut stream: &TcpStream,
+pub(super) fn connect<S: HandshakeStream>(
+    stream: &mut S,
     host: &str,
     port: u16,
     login: Option<&ProxyLogin>,
@@ -25,7 +24,7 @@ pub(super) fn connect(
     proxy: (&str, u16),
 ) -> Result<(), DbError> {
     let request = request_for(host, port, login);
-    set_timeouts(stream, deadline, proxy)?;
+    set_timeouts(stream.socket(), deadline, proxy)?;
     stream
         .write_all(request.as_bytes())
         .map_err(|error| io_failure("send the CONNECT request to", proxy, &error, deadline))?;
@@ -63,7 +62,11 @@ fn request_for(host: &str, port: u16, login: Option<&ProxyLogin>) -> Zeroizing<S
 }
 
 /// Re-arms the socket timeouts to what is left of the deadline.
-fn set_timeouts(stream: &TcpStream, deadline: Instant, proxy: (&str, u16)) -> Result<(), DbError> {
+pub(super) fn set_timeouts(
+    stream: &TcpStream,
+    deadline: Instant,
+    proxy: (&str, u16),
+) -> Result<(), DbError> {
     let remaining = remaining_time(deadline, proxy.0, proxy.1)?;
     stream
         .set_read_timeout(Some(remaining))
@@ -100,8 +103,8 @@ fn io_failure(
 
 /// Reads the answer one byte at a time up to the blank line, so no byte of
 /// the tunnelled protocol that follows is consumed.
-fn read_head(
-    mut stream: &TcpStream,
+fn read_head<S: HandshakeStream>(
+    stream: &mut S,
     deadline: Instant,
     proxy: (&str, u16),
 ) -> Result<Vec<String>, DbError> {
@@ -110,7 +113,7 @@ fn read_head(
     let mut total = 0_usize;
     let mut byte = [0_u8; 1];
     loop {
-        set_timeouts(stream, deadline, proxy)?;
+        set_timeouts(stream.socket(), deadline, proxy)?;
         match stream.read(&mut byte) {
             Ok(0) => {
                 return Err(DbError::connection_failed(format!(

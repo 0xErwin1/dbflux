@@ -373,6 +373,14 @@ jobs:
         if: matrix.group == 'postgres'
         run: cargo test -p dbflux_driver_postgres --locked --test provided_stream_live -- --ignored
 
+      # A real squid with `https_port` in front of a TLS PostgreSQL: verified
+      # TLS to the proxy and to the database inside the tunnel, and a cancel.
+      # The squid image is pulled by the test itself: the pre-pull list only
+      # holds images that dbflux_test_support starts.
+      - name: Run HTTPS proxy live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_proxy --locked --test https_proxy_live -- --ignored
+
       # Redshift has no emulator, so this suite runs the same wire protocol
       # against the PostgreSQL 16 image started with TLS.
       - name: Run Redshift provided-stream live integration tests

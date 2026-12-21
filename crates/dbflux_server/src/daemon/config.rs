@@ -119,6 +119,9 @@ pub struct DaemonSettings {
     operator_gid: Option<u32>,
     /// Whether the unit's credential may unlock the store (C9').
     auto_unlock: Option<AutoUnlock>,
+    /// Extra CA certificates (PEM) trusted for HTTPS proxies, beside the
+    /// public web roots. Never a way to switch verification off.
+    proxy_ca_file: Option<PathBuf>,
 }
 
 impl DaemonSettings {
@@ -200,7 +203,8 @@ impl DaemonSettings {
             .with_operator_gid(operator_gid)
             .with_store_path(raw.store_path)
             .with_carried_directory(raw.carried_directory)
-            .with_auto_unlock(auto_unlock))
+            .with_auto_unlock(auto_unlock)
+            .with_proxy_ca_file(raw.proxy_ca_file))
     }
 
     /// The part of [`Self::load`] that has no filesystem in it: every uid-collapse
@@ -266,6 +270,7 @@ impl DaemonSettings {
             operator_uid,
             operator_gid: None,
             auto_unlock: None,
+            proxy_ca_file: None,
         })
     }
 
@@ -282,6 +287,17 @@ impl DaemonSettings {
     fn with_store_path(mut self, store_path: PathBuf) -> Self {
         self.store_path = store_path;
         self
+    }
+
+    fn with_proxy_ca_file(mut self, proxy_ca_file: Option<PathBuf>) -> Self {
+        self.proxy_ca_file = proxy_ca_file;
+        self
+    }
+
+    /// The CA bundle HTTPS proxies are verified against besides the public
+    /// roots, when the configuration names one.
+    pub fn proxy_ca_file(&self) -> Option<&Path> {
+        self.proxy_ca_file.as_deref()
     }
 
     fn with_carried_directory(mut self, carried_directory: PathBuf) -> Self {
@@ -444,6 +460,13 @@ pub enum DaemonStartupError {
     StoreProviderConflict {
         message: String,
     },
+    /// `proxy_ca_file` cannot be read or holds no certificate: an HTTPS
+    /// proxy would be verified against a trust anchor the operator did not
+    /// mean.
+    ProxyCaFile {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl fmt::Display for DaemonStartupError {
@@ -474,7 +497,8 @@ impl fmt::Display for DaemonStartupError {
             | Self::ForbiddenValueSource { .. }
             | Self::UnknownAutoUnlock { .. }
             | Self::UndeclaredStoreCredential { .. }
-            | Self::StoreProviderConflict { .. } => self.fmt_store(formatter),
+            | Self::StoreProviderConflict { .. }
+            | Self::ProxyCaFile { .. } => self.fmt_store(formatter),
         }
     }
 }
@@ -622,6 +646,11 @@ impl DaemonStartupError {
                 AutoUnlock::PHYSICAL_TPM
             ),
             Self::StoreProviderConflict { message } => write!(formatter, "{message}"),
+            Self::ProxyCaFile { path, message } => write!(
+                formatter,
+                "proxy_ca_file {} is refused: {message}",
+                path.display()
+            ),
             other => write!(formatter, "{other:?}"),
         }
     }
@@ -668,6 +697,10 @@ struct RawDaemonConfig {
     /// Without this key a credential that is present is refused at startup,
     /// never silently ignored.
     auto_unlock: Option<String>,
+    /// A PEM bundle of CA certificates trusted for HTTPS proxies, in
+    /// addition to the public web roots.
+    #[serde(default)]
+    proxy_ca_file: Option<PathBuf>,
     operator_uid: u32,
     /// The group the unit gave the agent socket, by name (`SocketGroup=`).
     agents_group: Option<String>,

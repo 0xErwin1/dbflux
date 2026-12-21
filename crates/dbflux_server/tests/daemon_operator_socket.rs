@@ -2602,7 +2602,7 @@ fn saved_password_tunnel() -> dbflux_core::SshTunnelProfile {
 }
 
 fn saved_basic_proxy() -> dbflux_core::ProxyProfile {
-    let mut proxy = dbflux_core::ProxyProfile::new("corp proxy", dbflux_core::ProxyKind::Socks5);
+    let mut proxy = dbflux_core::ProxyProfile::new("corp proxy", dbflux_core::ProxyKind::Https);
     proxy.host = "proxy.corp.invalid".to_string();
     proxy.auth = dbflux_core::ProxyAuth::Basic {
         username: "svc".to_string(),

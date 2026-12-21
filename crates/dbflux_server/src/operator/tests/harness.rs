@@ -680,6 +680,9 @@ pub(super) struct ProxyRow {
     pub(super) enabled: bool,
     /// Leaves the store locked, so the proxy's password cannot be read.
     pub(super) store_locked: bool,
+    /// The CA the daemon trusts for an HTTPS proxy, as its configuration's
+    /// `proxy_ca_file` would.
+    pub(super) ca_pem: Option<String>,
 }
 
 impl Default for ProxyRow {
@@ -692,6 +695,7 @@ impl Default for ProxyRow {
             no_proxy: None,
             enabled: true,
             store_locked: false,
+            ca_pem: None,
         }
     }
 }
@@ -905,11 +909,20 @@ impl Harness {
             std::fs::set_permissions(&carried_directory, std::fs::Permissions::from_mode(0o700))
                 .expect("make it private");
         }
-        let transports = Arc::new(crate::daemon::transport::DaemonTransports::new(
-            &state,
-            store.clone(),
-            carried_directory,
-        ));
+        let transports = Arc::new(
+            crate::daemon::transport::DaemonTransports::new(
+                &state,
+                store.clone(),
+                carried_directory,
+            )
+            .with_proxy_ca_pem(
+                setup
+                    .proxy_row
+                    .as_ref()
+                    .and_then(|row| row.ca_pem.clone())
+                    .map(String::into_bytes),
+            ),
+        );
         if !setup.without_egress_transport {
             state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
         }

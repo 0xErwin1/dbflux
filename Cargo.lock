@@ -4076,14 +4076,21 @@ name = "dbflux_proxy"
 version = "0.13.0-dev.0"
 dependencies = [
  "dbflux_core",
+ "dbflux_driver_postgres",
+ "dbflux_test_support",
  "dbflux_tunnel_core",
  "env_logger",
  "log",
  "native-tls",
  "postgres",
+ "rcgen",
+ "rustix 1.1.6",
+ "rustls",
  "socks",
+ "tempfile",
  "testcontainers",
  "uuid",
+ "webpki-roots",
  "zeroize",
 ]
 
@@ -4127,6 +4134,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "log",
+ "rcgen",
  "rmcp 2.2.0",
  "rustls",
  "secrecy",

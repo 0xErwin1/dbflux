@@ -291,6 +291,9 @@ fn validate_proxy(saved: &ProxyProfile, has_password: bool) -> Result<(), CopyRe
         )
         .into());
     }
+    if let Some(reason) = saved.clear_login_refusal() {
+        return Err(reason.into());
+    }
     if let Some(no_proxy) = &saved.no_proxy
         && (no_proxy.chars().count() > 1024 || no_proxy.chars().any(char::is_control))
     {
