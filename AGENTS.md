@@ -38,6 +38,9 @@ cargo build -p dbflux --no-default-features --features sqlite,postgres,mysql,mss
 
 python3 scripts/lint.py fmt          # Format
 python3 scripts/lint.py clippy       # Lint
+python3 scripts/lint.py repo-contracts     # Manifest, CI and documentation contracts
+python3 scripts/lint.py source-layout      # Sibling test files and file size (shrink-only baseline)
+python3 scripts/lint.py docs-translations  # Translation structure; --base REF adds the same-change rule
 cargo test --workspace               # All tests
 cargo test --workspace test_name     # Single test
 cargo test -p dbflux_core            # Tests in specific crate
@@ -414,12 +417,13 @@ cx.subscribe(other_entity, |this, other_entity, event, cx| ...)
 
 Returns `Subscription`; store in `_subscriptions: Vec<Subscription>` field.
 
-### Deprecated Types (NEVER use)
+### Old GPUI Names
 
-- `Model<T>`, `View<T>` → use `Entity<T>`
-- `AppContext` → use `App`
-- `ModelContext<T>` → use `Context<T>`
-- `WindowContext`, `ViewContext<T>` → use `Window` + `Context<T>`
+The vendored gpui no longer has `Model<T>`, `View<T>`, `ModelContext<T>`,
+`WindowContext` or `ViewContext<T>`, so the compiler rejects them. Code from older
+examples maps to `Entity<T>`, `Context<T>`, and `Window` + `Context<T>`.
+`AppContext` is not one of them: it is the gpui trait behind `cx.new(...)` and
+entity reads (`vendor/gpui/src/gpui.rs`), and importing it is correct.
 
 ## Architecture Rules
 
