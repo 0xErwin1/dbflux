@@ -15,17 +15,21 @@
 
 use std::sync::Arc;
 
-use dbflux_core::{ConnectionEnvironment, DbError, FormattedError};
+use dbflux_core::{
+    AUDIT_GAP_METADATA_KEY, AuditGap, ConnectionEnvironment, DbError, FormattedError,
+};
 use dbflux_driver_ipc::{DriverWire, ResultNotes, RpcError, WireAnswer};
 use dbflux_ipc::daemon_socket::{
     OperatorOp, OperatorReply, PageInfo, StatementConfirmation, TruncatedBy,
 };
 use dbflux_ipc::driver_protocol::{
-    DriverRequestBody, DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope,
+    DriverRequestBody, DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope, JsonText,
     ResultSetDto,
 };
 
-use crate::confirm::{ConfirmationPrompter, ConfirmationRequest};
+use crate::confirm::{
+    AuditNoticeSink, AuditUnavailable, ConfirmationPrompter, ConfirmationRequest,
+};
 use crate::errors::{sanitize, server_error, transport_error};
 use crate::transport::RemoteTransport;
 
@@ -57,6 +61,7 @@ pub(crate) struct Tunnel {
     environment: Option<ConnectionEnvironment>,
     session_id: String,
     prompter: Option<Arc<dyn ConfirmationPrompter>>,
+    audit_notices: Option<Arc<dyn AuditNoticeSink>>,
 }
 
 impl Tunnel {
@@ -67,6 +72,7 @@ impl Tunnel {
         environment: Option<ConnectionEnvironment>,
         session_id: String,
         prompter: Option<Arc<dyn ConfirmationPrompter>>,
+        audit_notices: Option<Arc<dyn AuditNoticeSink>>,
     ) -> Self {
         Self {
             transport,
@@ -75,13 +81,36 @@ impl Tunnel {
             environment,
             session_id,
             prompter,
+            audit_notices,
         }
     }
 
-    fn ask(&self, op: OperatorOp) -> Result<OperatorReply, RpcError> {
-        self.transport
-            .request(op)
-            .map_err(|error| RpcError::Remote(Box::new(transport_error(&self.machine, error))))
+    /// Sends one operation. What the machine says about its audit row is added
+    /// to `notices`, once per distinct text, and is placed or reported by the
+    /// request that owns the operation.
+    fn ask(&self, op: OperatorOp, notices: &mut Vec<String>) -> Result<OperatorReply, RpcError> {
+        let (reply, notice) = self
+            .transport
+            .request_noticed(op)
+            .map_err(|error| RpcError::Remote(Box::new(transport_error(&self.machine, error))))?;
+        if let Some(notice) = notice.map(|notice| sanitize(&notice))
+            && !notices.contains(&notice)
+        {
+            notices.push(notice);
+        }
+
+        Ok(reply)
+    }
+
+    /// Tells the operator what the machine could not audit, for an answer that
+    /// holds no result to carry it.
+    fn report(&self, notices: Vec<String>) {
+        tell_unaudited(
+            self.audit_notices.as_deref(),
+            &self.machine,
+            &self.profile_name,
+            notices,
+        );
     }
 
     fn refusal(&self, code: &str, message: &str) -> RpcError {
@@ -96,35 +125,63 @@ impl Tunnel {
     }
 
     fn close(&self) -> Result<DriverResponseBody, RpcError> {
-        match self.ask(OperatorOp::CloseSession {
-            session_id: self.session_id.clone(),
-        })? {
+        let mut notices = Vec::new();
+        let closed = self.ask(
+            OperatorOp::CloseSession {
+                session_id: self.session_id.clone(),
+            },
+            &mut notices,
+        );
+        self.report(notices);
+
+        match closed? {
             OperatorReply::SessionClosed { .. } => Ok(DriverResponseBody::SessionClosed),
             OperatorReply::Error { code, message, .. } => Err(self.refusal(&code, &message)),
             _ => Err(self.unexpected("a close")),
         }
     }
 
+    /// Runs one request and puts what the machine said about its audit row
+    /// where the operator sees it: on the result when the answer holds one,
+    /// and in front of the operator when it does not.
     fn tunnel(
         &self,
         body: DriverRequestBody,
+    ) -> Result<(DriverResponseBody, ResultNotes), RpcError> {
+        let mut notices = Vec::new();
+        match self.run(body, &mut notices) {
+            Ok((answered, notes)) => Ok(self.place(answered, notes, notices)),
+            Err(error) => {
+                self.report(notices);
+                Err(error)
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        body: DriverRequestBody,
+        notices: &mut Vec<String>,
     ) -> Result<(DriverResponseBody, ResultNotes), RpcError> {
         let wanted = row_limit(&body);
         let mut confirmation = None;
 
         for _ in 0..MAX_CHALLENGES {
-            let reply = self.ask(OperatorOp::DriverRequest {
-                session_id: self.session_id.clone(),
-                body: Box::new(body.clone()),
-                confirmation: confirmation.take(),
-            })?;
+            let reply = self.ask(
+                OperatorOp::DriverRequest {
+                    session_id: self.session_id.clone(),
+                    body: Box::new(body.clone()),
+                    confirmation: confirmation.take(),
+                },
+                notices,
+            )?;
 
             match reply {
                 OperatorReply::DriverResponse {
                     body: answered,
                     page,
                     ..
-                } => return self.collect(*answered, page, wanted),
+                } => return self.collect(*answered, page, wanted, notices),
                 OperatorReply::Error {
                     code,
                     message,
@@ -196,6 +253,53 @@ impl Tunnel {
         notes
     }
 
+    /// Puts the notices where the answer can carry them. A result takes them
+    /// in its `server_notices`, so its footer or body shows them with the rest;
+    /// a row edit takes them the same way and the grid reports them; every
+    /// other answer has no such place, so they go to the operator.
+    fn place(
+        &self,
+        mut body: DriverResponseBody,
+        mut notes: ResultNotes,
+        notices: Vec<String>,
+    ) -> (DriverResponseBody, ResultNotes) {
+        if notices.is_empty() {
+            return (body, notes);
+        }
+
+        let marks = self.audit_marks(&notices);
+        if holds_result(&body) {
+            notes.extend(marks);
+        } else if let DriverResponseBody::CrudResult { result } = &mut body {
+            let extra = result.metadata_extra.get_or_insert_with(Default::default);
+            extra.extend(
+                marks
+                    .into_iter()
+                    .map(|(key, value)| (key, JsonText::new(value))),
+            );
+        } else {
+            self.report(notices);
+        }
+
+        (body, notes)
+    }
+
+    /// The notes a result carries when its action is not in the audit log: the
+    /// machine, and a typed gap the UI words in the operator's language.
+    fn audit_marks(&self, notices: &[String]) -> ResultNotes {
+        let gap = AuditGap {
+            machine: self.machine.clone(),
+            detail: notices.join("; "),
+        };
+        let mut marks = ResultNotes::new();
+        marks.insert(MACHINE_KEY.to_string(), self.machine.clone().into());
+        marks.insert(
+            AUDIT_GAP_METADATA_KEY.to_string(),
+            serde_json::to_value(gap).unwrap_or_default(),
+        );
+        marks
+    }
+
     /// Fetches the pages after the first until the caller's row limit, the end
     /// of the result or the machine's hard cap, and notes what the machine cut.
     fn collect(
@@ -203,6 +307,7 @@ impl Tunnel {
         mut body: DriverResponseBody,
         first_page: Option<PageInfo>,
         wanted: Option<usize>,
+        notices: &mut Vec<String>,
     ) -> Result<(DriverResponseBody, ResultNotes), RpcError> {
         let Some(mut page) = first_page else {
             let notes = self.origin_notes(&mut body);
@@ -225,10 +330,13 @@ impl Tunnel {
                 break;
             };
 
-            match self.ask(OperatorOp::FetchPage {
-                session_id: self.session_id.clone(),
-                cursor,
-            })? {
+            match self.ask(
+                OperatorOp::FetchPage {
+                    session_id: self.session_id.clone(),
+                    cursor,
+                },
+                notices,
+            )? {
                 OperatorReply::PageFetched { rows, page: next } => {
                     primary.result.rows.extend(rows);
                     page = next;
@@ -298,6 +406,46 @@ fn row_limit(body: &DriverRequestBody) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// Tells the operator, through `sink`, what a machine could not audit; without
+/// a sink the trace stays in the log.
+pub(crate) fn tell_unaudited(
+    sink: Option<&dyn AuditNoticeSink>,
+    machine: &str,
+    profile_name: &str,
+    notices: Vec<String>,
+) {
+    for detail in notices {
+        let notice = AuditUnavailable {
+            machine: machine.to_string(),
+            profile_name: profile_name.to_string(),
+            detail,
+        };
+        match sink {
+            Some(sink) => sink.audit_unavailable(notice),
+            None => log::warn!(
+                "{} ran an action that is not in its audit log: {}",
+                notice.machine,
+                notice.detail
+            ),
+        }
+    }
+}
+
+/// Whether the connection puts the wire's notes on the answer's result.
+fn holds_result(body: &DriverResponseBody) -> bool {
+    matches!(
+        body,
+        DriverResponseBody::ExecuteResult { .. }
+            | DriverResponseBody::ExecuteWithHandleResult { .. }
+            | DriverResponseBody::ExecuteResultWithTruncation { .. }
+            | DriverResponseBody::ExecuteWithHandleResultWithTruncation { .. }
+            | DriverResponseBody::ExecuteResultSets { .. }
+            | DriverResponseBody::ExecuteWithHandleResultSets { .. }
+            | DriverResponseBody::BrowseResult { .. }
+            | DriverResponseBody::BrowseResultSets { .. }
+    )
 }
 
 /// The first result set of a body that carries rows: the one the machine pages.

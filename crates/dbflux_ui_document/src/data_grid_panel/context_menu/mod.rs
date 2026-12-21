@@ -2735,7 +2735,7 @@ impl DataGridPanel {
                             Ok(mut crud_result) => {
                                 crate::result_warnings::handoff_crud_returning_result(
                                     &mut crud_result,
-                                    |warning| dbflux_ui_base::user_error::report_error(warning, cx),
+                                    |warning| warning.report(cx),
                                 );
                                 panel.pending.toast = Some(PendingToast {
                                     message: dbflux_i18n::t!(
@@ -2883,7 +2883,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| dbflux_ui_base::user_error::report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.pending.toast = Some(PendingToast {
                                 message: dbflux_i18n::t!(

@@ -55,6 +55,7 @@ fn deps(database: &Database) -> DdlApplyDeps {
         driver_id: "sqlite".to_string(),
         policy: MutationPolicy::Allowed,
         read_only_reason: None,
+        notices: Default::default(),
     }
 }
 

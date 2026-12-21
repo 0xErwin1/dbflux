@@ -10,10 +10,10 @@ use dbflux_core::{
 use dbflux_driver_ipc::RpcClient;
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
 
-use crate::confirm::ConfirmationPrompter;
+use crate::confirm::{AuditNoticeSink, ConfirmationPrompter};
 use crate::connection;
-use crate::errors::{server_error, transport_error};
-use crate::session::Tunnel;
+use crate::errors::{sanitize, server_error, transport_error};
+use crate::session::{Tunnel, tell_unaudited};
 use crate::transport::RemoteTransport;
 
 /// What the tunnel cannot carry, whatever the remote profile's driver
@@ -54,6 +54,7 @@ pub struct RemoteDriver {
     metadata: DriverMetadata,
     form: DriverFormDef,
     prompter: Option<Arc<dyn ConfirmationPrompter>>,
+    audit_notices: Option<Arc<dyn AuditNoticeSink>>,
 }
 
 impl RemoteDriver {
@@ -63,6 +64,7 @@ impl RemoteDriver {
         kind: DbKind,
         reported_metadata: &DriverMetadata,
         prompter: Option<Arc<dyn ConfirmationPrompter>>,
+        audit_notices: Option<Arc<dyn AuditNoticeSink>>,
     ) -> Self {
         Self {
             transport,
@@ -71,7 +73,29 @@ impl RemoteDriver {
             metadata: remote_metadata(reported_metadata),
             form: DriverFormDef { tabs: Vec::new() },
             prompter,
+            audit_notices,
         }
+    }
+
+    /// Sends one operation the driver itself owns (opening and closing the
+    /// machine's session), and tells the operator when the machine says it
+    /// could not audit it: those answers hold no result to carry the notice.
+    fn request(
+        &self,
+        op: OperatorOp,
+        profile_name: &str,
+    ) -> Result<OperatorReply, crate::transport::TransportError> {
+        let (reply, notice) = self.transport.request_noticed(op)?;
+        if let Some(notice) = notice {
+            tell_unaudited(
+                self.audit_notices.as_deref(),
+                &self.machine_name,
+                profile_name,
+                vec![sanitize(&notice)],
+            );
+        }
+
+        Ok(reply)
     }
 
     /// Opens the machine's session for `profile` and the driver protocol's
@@ -84,7 +108,7 @@ impl RemoteDriver {
         let origin = profile.runtime.origin.as_ref().ok_or_else(|| {
             DbError::InvalidProfile("a remote profile carries no machine origin".to_string())
         })?;
-        let session_id = self.open_session(&origin.profile_id)?;
+        let session_id = self.open_session(&origin.profile_id, &profile.name)?;
 
         let tunnel = Tunnel::new(
             self.transport.clone(),
@@ -93,6 +117,7 @@ impl RemoteDriver {
             profile.environment,
             session_id.clone(),
             self.prompter.clone(),
+            self.audit_notices.clone(),
         );
         let opened = RpcClient::over_wire(Arc::new(tunnel))
             .map_err(DbError::from)
@@ -104,19 +129,21 @@ impl RemoteDriver {
         match opened {
             Ok(connection) => Ok((session_id, connection)),
             Err(error) => {
-                self.close_session(session_id);
+                self.close_session(session_id, &profile.name);
                 Err(error)
             }
         }
     }
 
     #[allow(clippy::result_large_err)]
-    fn open_session(&self, remote_profile_id: &str) -> Result<String, DbError> {
+    fn open_session(&self, remote_profile_id: &str, profile_name: &str) -> Result<String, DbError> {
         let reply = self
-            .transport
-            .request(OperatorOp::OpenSession {
-                profile_id: remote_profile_id.to_string(),
-            })
+            .request(
+                OperatorOp::OpenSession {
+                    profile_id: remote_profile_id.to_string(),
+                },
+                profile_name,
+            )
             .map_err(|error| transport_error(&self.machine_name, error))?;
 
         match reply {
@@ -134,11 +161,8 @@ impl RemoteDriver {
         }
     }
 
-    fn close_session(&self, session_id: String) {
-        if let Err(error) = self
-            .transport
-            .request(OperatorOp::CloseSession { session_id })
-        {
+    fn close_session(&self, session_id: String, profile_name: &str) {
+        if let Err(error) = self.request(OperatorOp::CloseSession { session_id }, profile_name) {
             log::debug!(
                 "could not close a test session on {}: {error}",
                 self.machine_name
@@ -194,7 +218,7 @@ impl DbDriver for RemoteDriver {
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let (session_id, connection) = self.open_connection(profile)?;
         let reached = connection.ping();
-        self.close_session(session_id);
+        self.close_session(session_id, &profile.name);
 
         reached
     }
