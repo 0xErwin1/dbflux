@@ -143,9 +143,21 @@ struct Fake {
     calls: Calls,
     planner: Option<Planner>,
     fail_on: Option<&'static str>,
+    /// The machine that ran every statement without an audit row, when the
+    /// test says so.
+    unaudited_on: Mutex<Option<String>>,
 }
 
 impl Fake {
+    /// From now on every statement answers as run by `machine` without an
+    /// audit row.
+    fn stop_auditing_on(&self, machine: &str) {
+        *self
+            .unaudited_on
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(machine.to_string());
+    }
+
     fn new(transactional: bool, with_planner: bool, fail_on: Option<&'static str>) -> Arc<Self> {
         Self::build(transactional, with_planner, fail_on, false)
     }
@@ -180,6 +192,7 @@ impl Fake {
             }),
             calls,
             fail_on,
+            unaudited_on: Mutex::new(None),
         })
     }
 
@@ -213,7 +226,19 @@ impl Connection for Fake {
                 "simulated failure",
             )));
         }
-        Ok(QueryResult::empty())
+        let mut result = QueryResult::empty();
+        if let Some(machine) = self
+            .unaudited_on
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            result.set_audit_gap(Some(dbflux_core::AuditGap {
+                machine,
+                detail: "not written".to_string(),
+            }));
+        }
+        Ok(result)
     }
 
     fn cancel(&self, _handle: &QueryHandle) -> Result<(), DbError> {
@@ -278,6 +303,7 @@ fn deps(connection: &Arc<Fake>) -> DdlApplyDeps {
         driver_id: "test".to_string(),
         policy: MutationPolicy::Allowed,
         read_only_reason: None,
+        notices: Default::default(),
     }
 }
 
@@ -358,6 +384,70 @@ fn cross_table_before_and_changes() -> (Vec<TableInfo>, Vec<TableChange>) {
     ];
     let changes = diff_schema(&before, &after);
     (before, changes)
+}
+
+#[test]
+fn an_apply_a_machine_could_not_audit_hands_each_gap_to_the_run_once() {
+    let (before, changes) = cross_table_before_and_changes();
+    let connection = Fake::new(true, false, None);
+    connection.stop_auditing_on("vps-agents");
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let outcome = execute_prepared(prepared).unwrap();
+
+    assert_eq!(
+        outcome.audit_gaps,
+        vec![dbflux_core::AuditGap {
+            machine: "vps-agents".to_string(),
+            detail: "not written".to_string(),
+        }],
+        "BEGIN, every statement and COMMIT said it, and it is told once"
+    );
+}
+
+#[test]
+fn a_failed_apply_still_hands_over_the_gaps_of_what_ran() {
+    let (before, changes) = cross_table_before_and_changes();
+    let connection = Fake::new(true, false, Some("CREATE TABLE new_child"));
+    connection.stop_auditing_on("vps-agents");
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(failure.audit_gaps.len(), 1, "{failure:?}");
+    assert_eq!(failure.audit_gaps[0].machine, "vps-agents");
+}
+
+#[test]
+fn an_audited_apply_hands_no_gap_to_the_run() {
+    let (before, changes) = cross_table_before_and_changes();
+    let connection = Fake::new(true, false, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let outcome = execute_prepared(prepared).unwrap();
+
+    assert!(outcome.audit_gaps.is_empty());
 }
 
 #[test]

@@ -1826,7 +1826,7 @@ impl CodeDocument {
             Ok(mut qr) => {
                 if !is_script {
                     crate::result_warnings::handoff_sql_editor_result(&mut qr, |warning| {
-                        dbflux_ui_base::user_error::report_error(warning, cx)
+                        warning.report(cx)
                     });
                 }
 
@@ -2220,7 +2220,9 @@ impl CodeDocument {
     /// A statement the server warned about keeps whatever surface the grid
     /// gives it, so the warning is never dropped.
     pub(super) fn statement_has_no_surface(result: &QueryResult) -> bool {
-        result.is_statement_without_result_set() && result.server_notices().is_empty()
+        result.is_statement_without_result_set()
+            && result.server_notices().is_empty()
+            && result.audit_gap().is_none()
     }
 
     /// Whether a finished execution shows anything at all: a script, or any one
@@ -3942,6 +3944,17 @@ mod rail_tests {
         }]);
 
         assert!(crate::code::CodeDocument::shows_a_result(&warning, false));
+    }
+
+    #[test]
+    fn a_statement_a_machine_did_not_audit_keeps_a_surface() {
+        let mut unaudited = columnless_result(Some(1));
+        unaudited.set_audit_gap(Some(dbflux_core::AuditGap {
+            machine: "vps-agents".to_string(),
+            detail: "not written".to_string(),
+        }));
+
+        assert!(crate::code::CodeDocument::shows_a_result(&unaudited, false));
     }
 
     #[test]

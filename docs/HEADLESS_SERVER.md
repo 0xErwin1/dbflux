@@ -1293,6 +1293,27 @@ result; a client should show the message to its operator, because the action is
 not in the trail. It is also logged as a warning. A reply that is replaced because
 it exceeds the frame cap (`response_too_large`) carries the key too.
 
+**What the desktop does with it.** The desktop reads the key on every reply and
+tells the operator, by the place the action's answer is shown, that the action ran
+on the machine and is not in its audit log:
+
+| The answer holds | The desktop shows the notice |
+|---|---|
+| A result set a grid shows (a statement, a browse, nearest neighbors, an instance inspector) | As a `WARNING` line of the result: in the footer of a result with columns, in the body of a statement without a result set, which keeps its result tab for it. |
+| A result no view draws (the samples of a chart, the statements of a schema change, a visual mutation, an import script, a count, the version read of a profile copy) | As a warning toast naming the machine, once for every distinct notice of the run. |
+| A row edit (insert, update, delete, in a table or a collection) | As a warning toast naming the machine, once for every distinct notice of a bulk edit. |
+| Anything else (a key-value write, a root section action, opening or closing a session, a refusal) | As the same warning toast. |
+
+The result footer says it in the language of the desktop, and the toast names the machine
+and carries what the machine said as its cause; the toast is also an entry of the
+desktop's own audit log and its notification center. The desktop never hides the
+result because its audit row is missing: the action ran, and the notice only says
+where it is not recorded.
+
+The desktop's driver for a machine carries the notice as data, never as text: a
+result holds the machine's name and what it said, and the desktop words it in its own
+language where it shows it.
+
 ## The agent socket
 
 Agents reach the daemon through `dbflux-agent`, the forced command of their SSH key,

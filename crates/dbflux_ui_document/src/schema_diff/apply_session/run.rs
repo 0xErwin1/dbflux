@@ -4,7 +4,7 @@ use dbflux_ui_base::toast::PendingToast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::AsyncApp;
 
-use dbflux_core::TableRef;
+use dbflux_core::{AuditGap, TableRef};
 
 use super::prepare::{LegacyUnit, PreparedApply};
 use crate::schema_diff::apply::{ExecutorError, FrozenDdlApply};
@@ -15,6 +15,9 @@ use crate::schema_diff::changeset::qualified;
 pub struct ApplyRunOutcome {
     pub statements_applied: usize,
     pub tables_applied: usize,
+    /// What the machine ran the apply's statements without an audit row for:
+    /// each distinct gap once.
+    pub audit_gaps: Vec<AuditGap>,
 }
 
 /// Apply failure carrying the running progress, so the user learns which
@@ -42,6 +45,9 @@ pub struct ApplyRunFailure {
     pub unfinished: Vec<TableRef>,
     /// Tables no statement of which ran.
     pub not_attempted: Vec<TableRef>,
+    /// What the machine ran the statements that did run without an audit row
+    /// for: each distinct gap once.
+    pub audit_gaps: Vec<AuditGap>,
 }
 
 /// Runs the units in order. Synchronous: call it on a background executor.
@@ -50,6 +56,7 @@ pub fn execute_prepared(prepared: PreparedApply) -> Result<ApplyRunOutcome, Box<
         units,
         unit_tables,
         legacy,
+        notices,
         ..
     } = prepared;
     let total_tables: usize = unit_tables.iter().map(Vec::len).sum();
@@ -58,6 +65,7 @@ pub fn execute_prepared(prepared: PreparedApply) -> Result<ApplyRunOutcome, Box<
         .map(|outcome| ApplyRunOutcome {
             statements_applied: outcome.statements_applied,
             tables_applied: total_tables,
+            audit_gaps: notices.take_gaps(),
         })
         .map_err(|failure| {
             let message = failure.error.to_string();
@@ -78,14 +86,16 @@ pub fn execute_prepared(prepared: PreparedApply) -> Result<ApplyRunOutcome, Box<
                 .filter(|unit| legacy_failed && !unit.transactional)
                 .filter(|_| matches!(*failure.error, ExecutorError::Execution(_)));
             if let (Some(unit), Some(tables)) = (partial, unit_tables.first()) {
-                return Box::new(partial_failure(
+                let mut failed = partial_failure(
                     unit,
                     tables,
                     later,
                     total_tables,
                     failure.statements_applied,
                     message,
-                ));
+                );
+                failed.audit_gaps = notices.take_gaps();
+                return Box::new(failed);
             }
 
             let applied: Vec<TableRef> = unit_tables
@@ -116,6 +126,7 @@ pub fn execute_prepared(prepared: PreparedApply) -> Result<ApplyRunOutcome, Box<
                 failed,
                 unfinished,
                 not_attempted: later,
+                audit_gaps: notices.take_gaps(),
             })
         })
 }
@@ -164,6 +175,7 @@ fn partial_failure(
         failed,
         unfinished,
         not_attempted,
+        audit_gaps: Vec::new(),
     }
 }
 
@@ -186,6 +198,19 @@ pub fn report_apply_failure(failure: &ApplyRunFailure, cx: &AsyncApp) {
         UserFacingError::new(ErrorKind::Driver, apply_failure_message(failure)),
         cx,
     );
+}
+
+/// Tells the operator about each statement of the run that a machine ran
+/// without an audit row, whether or not the run succeeded.
+pub fn report_apply_audit_gaps(
+    result: &Result<ApplyRunOutcome, Box<ApplyRunFailure>>,
+    cx: &AsyncApp,
+) {
+    let gaps = match result {
+        Ok(outcome) => &outcome.audit_gaps,
+        Err(failure) => &failure.audit_gaps,
+    };
+    crate::result_warnings::report_audit_gaps_async(gaps, cx);
 }
 
 pub fn applied_toast(outcome: &ApplyRunOutcome) -> PendingToast {

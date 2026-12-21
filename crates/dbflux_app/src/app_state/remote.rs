@@ -6,13 +6,13 @@ use std::sync::Arc;
 use dbflux_core::{
     ConnectProfileParams, ConnectionProfile, DbKind, DriverMetadata, PrepareConnectError,
 };
-use dbflux_driver_remote::{ConfirmationPrompter, RemoteDriver};
+use dbflux_driver_remote::{AuditNoticeSink, ConfirmationPrompter, RemoteDriver};
 use dbflux_ipc::daemon_socket::ProfileSummary;
 use uuid::Uuid;
 
 use super::AppState;
 use crate::machine_links::{
-    MachineTransport, RemoteConfirmations, RemoteProfileEntry, RemoteProfiles,
+    AuditNotices, MachineTransport, RemoteConfirmations, RemoteProfileEntry, RemoteProfiles,
 };
 
 impl AppState {
@@ -67,6 +67,12 @@ impl AppState {
         &self.remote_confirmations
     }
 
+    /// Where the linked machines report an action that ran without an audit
+    /// row. The foreground that warns the operator takes them from here.
+    pub fn remote_audit_notices(&self) -> &Arc<AuditNotices> {
+        &self.remote_audit_notices
+    }
+
     /// What a remote profile's driver is and can do: what the machine reported
     /// for it, and only when it did not, what this desktop's own driver of that
     /// id declares.
@@ -118,12 +124,14 @@ impl AppState {
             .map_err(|_| PrepareConnectError::ProfileNotFound)?;
 
         let prompter: Arc<dyn ConfirmationPrompter> = self.remote_confirmations.clone();
+        let audit_notices: Arc<dyn AuditNoticeSink> = self.remote_audit_notices.clone();
         let driver = RemoteDriver::new(
             Arc::new(MachineTransport::new(host, entry.machine_id.clone())),
             entry.machine_name.clone(),
             kind,
             &metadata,
             Some(prompter),
+            Some(audit_notices),
         );
 
         Ok(ConnectProfileParams {

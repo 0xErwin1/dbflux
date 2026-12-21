@@ -206,11 +206,11 @@ pub use facade::{DangerousQuerySuppressions, SessionFacade};
 pub use query::types::ReadOnlyEnforcement;
 
 pub use query::{
-    ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin,
-    Assignment, AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
-    CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest, CollectionRef,
-    CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef, Comparator,
-    CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,
+    AUDIT_GAP_METADATA_KEY, ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec,
+    AliasOrigin, Assignment, AssignmentValue, AuditGap, BoolOp, ClassifiedMutation, CodeAction,
+    CodeActionEdit, CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest,
+    CollectionRef, CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef,
+    Comparator, CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,
     DiagnosticSeverity, EditableBinding, EditorDiagnostic, ExplainRequest, FilterNode,
     GeneratedMutation, GeneratedQuery, GeneratorError, GroupByEntry, JoinFilterNode, JoinKind,
     JoinOn, JoinPredicate, JoinStep, LanguageService, LiteralValue, MutationCategory, MutationKind,

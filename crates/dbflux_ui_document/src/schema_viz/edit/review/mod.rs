@@ -40,7 +40,7 @@ use crate::schema_diff::apply::DdlApplyDeps;
 use crate::schema_diff::apply_session::{
     ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
     environment_allows_apply, error_toast, execute_prepared, highest_classification, policy_gate,
-    prepare_changeset, report_apply_failure, route_to_approval,
+    prepare_changeset, report_apply_audit_gaps, report_apply_failure, route_to_approval,
 };
 use crate::schema_diff::changeset::analyze_changeset;
 use crate::schema_viz::SchemaVizDocument;
@@ -411,6 +411,7 @@ impl SchemaVizDocument {
             driver_id: connection.metadata().id.clone(),
             policy: MutationPolicy::Allowed,
             read_only_reason: None,
+            notices: Default::default(),
         }
     }
 
@@ -804,6 +805,7 @@ impl SchemaVizDocument {
             if let Err(failure) = &result {
                 report_apply_failure(failure, cx);
             }
+            report_apply_audit_gaps(&result, cx);
             cx.update(|cx| {
                 let Some(entity) = entity.upgrade() else {
                     return;

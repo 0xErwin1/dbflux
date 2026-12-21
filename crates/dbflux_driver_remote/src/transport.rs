@@ -32,4 +32,15 @@ impl std::error::Error for TransportError {}
 /// belongs on a background thread, never the UI's.
 pub trait RemoteTransport: Send + Sync {
     fn request(&self, op: OperatorOp) -> Result<OperatorReply, TransportError>;
+
+    /// Like [`Self::request`], and also the machine's `audit_unavailable`
+    /// notice when its reply carried one: the action ran and its audit row
+    /// could not be written. A transport that cannot read the notice says
+    /// there is none.
+    fn request_noticed(
+        &self,
+        op: OperatorOp,
+    ) -> Result<(OperatorReply, Option<String>), TransportError> {
+        self.request(op).map(|reply| (reply, None))
+    }
 }

@@ -88,6 +88,7 @@ fn a_session_that_cannot_be_released_is_reported_with_the_result() {
         SessionRun::Ran {
             result,
             cleanup_error,
+            ..
         } => {
             assert!(result.is_ok(), "the run itself succeeded");
             assert!(
@@ -132,4 +133,35 @@ fn cancel_run_reaches_only_the_scripts_session() {
         super::super::interrupt::current(&slot).is_none(),
         "nothing can be interrupted once the run is over"
     );
+}
+
+#[test]
+fn a_script_a_machine_could_not_audit_hands_each_gap_to_the_run_once() {
+    let session = ScriptFake::new(FakeKind::SQL);
+    session.stop_auditing_on("vps-agents");
+    let (root, _probe) = ScriptFake::with_sessions(FakeKind::SQL, session);
+
+    let SessionRun::Ran { gaps, .. } = run(root) else {
+        panic!("the script runs");
+    };
+
+    assert_eq!(
+        gaps,
+        vec![dbflux_core::AuditGap {
+            machine: "vps-agents".to_string(),
+            detail: "not written".to_string(),
+        }],
+        "both statements said it, and it is told once"
+    );
+}
+
+#[test]
+fn an_audited_script_hands_no_gap_to_the_run() {
+    let root = ScriptFake::new(FakeKind::SQL);
+
+    let SessionRun::Ran { gaps, .. } = run(root) else {
+        panic!("the script runs");
+    };
+
+    assert!(gaps.is_empty());
 }

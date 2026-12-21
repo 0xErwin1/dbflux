@@ -76,6 +76,7 @@ mod tests {
             failed: Some(table("c")),
             unfinished: Vec::new(),
             not_attempted: vec![table("d")],
+            audit_gaps: Vec::new(),
         }
     }
 

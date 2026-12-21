@@ -334,6 +334,9 @@ pub struct DdlApplyDeps {
     /// `ConnectedProfile::read_only_reason` — drives the reason-aware refusal
     /// message in `apply()`.
     pub read_only_reason: Option<ReadOnlyReason>,
+    /// What a machine said about the statements the apply sent: the ones it ran
+    /// without an audit row. The run reports it once it is over.
+    pub notices: crate::result_warnings::NoticeLog,
 }
 
 /// A prepared, consumable table operation whose SQL or driver plan is frozen.
@@ -780,7 +783,11 @@ impl DdlApplyExecutor {
         })?;
 
         let begin_req = QueryRequest::new(vocab.begin);
-        if let Err(e) = self.deps.connection.execute(&begin_req) {
+        if let Err(e) = self
+            .deps
+            .notices
+            .execute(self.deps.connection.as_ref(), &begin_req)
+        {
             let err_msg = e.to_string();
             self.emit_failure_event(run_id, &err_msg);
             return Err(ExecutorError::Transaction(err_msg));
@@ -788,7 +795,11 @@ impl DdlApplyExecutor {
 
         for (index, statement) in statements.iter().enumerate() {
             let request = QueryRequest::new(statement.clone());
-            if let Err(e) = self.deps.connection.execute(&request) {
+            if let Err(e) = self
+                .deps
+                .notices
+                .execute(self.deps.connection.as_ref(), &request)
+            {
                 let err_msg = e.to_string();
                 return Err(self.rollback_and_classify(
                     &vocab,
@@ -800,7 +811,11 @@ impl DdlApplyExecutor {
         }
 
         let commit_req = QueryRequest::new(vocab.commit);
-        if let Err(e) = self.deps.connection.execute(&commit_req) {
+        if let Err(e) = self
+            .deps
+            .notices
+            .execute(self.deps.connection.as_ref(), &commit_req)
+        {
             let err_msg = e.to_string();
             return Err(self.rollback_and_classify(&vocab, run_id, "during COMMIT", &err_msg));
         }
@@ -827,7 +842,11 @@ impl DdlApplyExecutor {
 
         for statement in statements {
             let request = QueryRequest::new(statement.clone());
-            if let Err(e) = self.deps.connection.execute(&request) {
+            if let Err(e) = self
+                .deps
+                .notices
+                .execute(self.deps.connection.as_ref(), &request)
+            {
                 let err_msg = e.to_string();
                 self.emit_partial_failure_event(run_id, executed, &err_msg);
                 return Ok(DdlApplyOutcome::PartialFailure {
@@ -853,8 +872,8 @@ impl DdlApplyExecutor {
     fn attempt_rollback(&self, vocab: &TransactionVocab) -> Result<(), String> {
         let rollback_req = QueryRequest::new(vocab.rollback);
         self.deps
-            .connection
-            .execute(&rollback_req)
+            .notices
+            .execute(self.deps.connection.as_ref(), &rollback_req)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -1872,6 +1891,7 @@ mod tests {
             driver_id,
             policy: MutationPolicy::Allowed,
             read_only_reason: None,
+            notices: Default::default(),
         }
     }
 

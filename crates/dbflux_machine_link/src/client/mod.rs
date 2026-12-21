@@ -155,7 +155,15 @@ impl Default for ClientConfig {
 /// Requests still waiting. A `None` slot is a request that timed out: its
 /// late reply is expected and dropped, where a reply for an id not in the
 /// table at all is a protocol violation.
-type Pending = HashMap<u64, Option<oneshot::Sender<OperatorReply>>>;
+type Pending = HashMap<u64, Option<oneshot::Sender<Noticed>>>;
+
+/// A reply and the daemon's `audit_unavailable` notice that came with it, cut
+/// to printable text: the action the reply reports ran, and its audit row
+/// could not be written.
+pub type Noticed = (OperatorReply, Option<String>);
+
+/// The longest notice kept, as printable characters.
+const MAX_NOTICE_CHARS: usize = 300;
 
 struct Writer {
     sink: Box<dyn AsyncWrite + Send + Unpin>,
@@ -349,6 +357,13 @@ impl OperatorClient {
     /// An operation that needs a capability the server did not advertise is
     /// refused here, before anything is written.
     pub async fn request(&self, op: OperatorOp) -> Result<OperatorReply, ClientError> {
+        self.request_noticed(op).await.map(|(reply, _)| reply)
+    }
+
+    /// Like [`Self::request`], and also the daemon's `audit_unavailable`
+    /// notice when the reply carried one: the action ran and its audit row
+    /// could not be written, so the caller must tell the operator.
+    pub async fn request_noticed(&self, op: OperatorOp) -> Result<Noticed, ClientError> {
         if let Some(reason) = self.shared.closed_reason() {
             return Err(ClientError::Closed(reason));
         }
@@ -412,7 +427,7 @@ impl OperatorClient {
     async fn send(
         &self,
         op: OperatorOp,
-        sender: oneshot::Sender<OperatorReply>,
+        sender: oneshot::Sender<Noticed>,
     ) -> Result<u64, ClientError> {
         let mut writer = self.shared.writer.lock().await;
         let id = writer.next_id;
@@ -620,6 +635,21 @@ pub(crate) fn printable(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
+/// The daemon's `audit_unavailable` notice in a reply frame, as text safe to
+/// show. A frame that does not carry one, or carries something else than text,
+/// has none.
+fn audit_notice(frame: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Marked {
+        audit_unavailable: Option<String>,
+    }
+
+    let marked: Marked = serde_json::from_slice(frame).ok()?;
+    marked
+        .audit_unavailable
+        .map(|notice| printable(&notice, MAX_NOTICE_CHARS))
+}
+
 async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: Arc<Shared>) {
     let mut last_event_sequence = 0u64;
     let reason = loop {
@@ -659,10 +689,11 @@ async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: 
                 break "the server sent a frame that is not a valid reply".to_string();
             }
         };
+        let notice = audit_notice(&frame);
         let waiting = shared.pending().remove(&response.id);
         match waiting {
             Some(Some(sender)) => {
-                if sender.send(response.reply).is_err() {
+                if sender.send((response.reply, notice)).is_err() {
                     log::debug!("a reply arrived for a request nobody waits for any more");
                 }
             }

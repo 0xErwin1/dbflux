@@ -28,7 +28,7 @@ pub use prepare::{
 };
 pub use run::{
     ApplyRunFailure, ApplyRunOutcome, applied_toast, apply_failure_message, execute_prepared,
-    report_apply_failure,
+    report_apply_audit_gaps, report_apply_failure,
 };
 
 #[cfg(test)]
