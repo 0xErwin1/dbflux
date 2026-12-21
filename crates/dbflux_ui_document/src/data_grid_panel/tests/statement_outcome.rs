@@ -152,18 +152,14 @@ fn a_result_without_notices_lists_none(cx: &mut TestAppContext) {
 }
 
 fn unaudited_on(machine: &str, mut result: QueryResult) -> QueryResult {
-    result.set_server_notices([dbflux_core::ServerNotice {
-        severity: "WARNING".to_string(),
-        message: dbflux_driver_remote::audit_unavailable_message(machine),
-    }]);
+    result.set_audit_gap(Some(dbflux_core::AuditGap {
+        machine: machine.to_string(),
+        detail: "the audit row was not written".to_string(),
+    }));
     let extra = result.metadata_extra.get_or_insert_with(Default::default);
     extra.insert(
         dbflux_driver_remote::MACHINE_KEY.to_string(),
         machine.into(),
-    );
-    extra.insert(
-        dbflux_driver_remote::AUDIT_UNAVAILABLE_KEY.to_string(),
-        "the audit row was not written".into(),
     );
     result
 }

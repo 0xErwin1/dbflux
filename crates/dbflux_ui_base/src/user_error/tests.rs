@@ -414,15 +414,15 @@ struct Host;
 
 #[gpui::test]
 fn an_action_a_machine_did_not_audit_becomes_a_warning_toast(cx: &mut gpui::TestAppContext) {
-    use dbflux_app::machine_links::AuditUnavailable;
+    use dbflux_app::machine_links::{AuditNoticeSink as _, AuditUnavailable};
 
     let _keymap_state = crate::keymap::keymap_state_test_guard();
     let (app_state, host) = reporting_app(cx);
-    let confirmations = dbflux_app::machine_links::RemoteConfirmations::new();
+    let notices = dbflux_app::machine_links::AuditNotices::new();
     let entity = cx.new(|_| Host);
-    entity.update(cx, |_, cx| show_unaudited_actions(&confirmations, cx));
+    entity.update(cx, |_, cx| show_unaudited_actions(&notices, cx));
 
-    confirmations.tell_unaudited(AuditUnavailable {
+    notices.audit_unavailable(AuditUnavailable {
         machine: "vps-agents".to_string(),
         profile_name: "shop-eu".to_string(),
         detail: "the audit row was not written".to_string(),
@@ -438,25 +438,25 @@ fn an_action_a_machine_did_not_audit_becomes_a_warning_toast(cx: &mut gpui::Test
 
 #[gpui::test]
 fn nothing_is_shown_before_anyone_listens_and_nothing_twice(cx: &mut gpui::TestAppContext) {
-    use dbflux_app::machine_links::AuditUnavailable;
+    use dbflux_app::machine_links::{AuditNoticeSink as _, AuditUnavailable};
 
     let _keymap_state = crate::keymap::keymap_state_test_guard();
     let (_app_state, host) = reporting_app(cx);
-    let confirmations = dbflux_app::machine_links::RemoteConfirmations::new();
+    let notices = dbflux_app::machine_links::AuditNotices::new();
     let notice = AuditUnavailable {
         machine: "vps-agents".to_string(),
         profile_name: "shop-eu".to_string(),
         detail: "not written".to_string(),
     };
 
-    confirmations.tell_unaudited(notice.clone());
+    notices.audit_unavailable(notice.clone());
     cx.run_until_parked();
     assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 0);
 
     let entity = cx.new(|_| Host);
-    entity.update(cx, |_, cx| show_unaudited_actions(&confirmations, cx));
-    entity.update(cx, |_, cx| show_unaudited_actions(&confirmations, cx));
-    confirmations.tell_unaudited(notice);
+    entity.update(cx, |_, cx| show_unaudited_actions(&notices, cx));
+    entity.update(cx, |_, cx| show_unaudited_actions(&notices, cx));
+    notices.audit_unavailable(notice);
     cx.run_until_parked();
 
     assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);

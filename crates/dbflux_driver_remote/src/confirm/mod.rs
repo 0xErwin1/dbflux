@@ -89,9 +89,7 @@ pub struct AuditUnavailable {
     pub detail: String,
 }
 
-/// Asks the operator, and blocks until they answer. It is also where the
-/// tunnel tells the operator what a machine could not audit, because both are
-/// the machine speaking to the person at this desktop.
+/// Asks the operator, and blocks until they answer.
 ///
 /// It runs on the thread that made the request, which is a background thread:
 /// a driver call never runs on the UI's.
@@ -99,18 +97,15 @@ pub trait ConfirmationPrompter: Send + Sync {
     /// What the operator typed, or `None` when they declined or the question
     /// could not be asked.
     fn confirm(&self, request: ConfirmationRequest) -> Option<String>;
+}
 
-    /// Tells the operator an action ran without an audit row. It must not
-    /// block: the request that carried it is waiting. An implementation that
-    /// cannot reach the operator keeps the trace in the log.
-    fn audit_unavailable(&self, notice: AuditUnavailable) {
-        log::warn!(
-            "{} ran an action on {} that is not in its audit log: {}",
-            notice.machine,
-            notice.profile_name,
-            notice.detail
-        );
-    }
+/// Where the driver tells the operator about an action that ran on a machine
+/// without its audit row, when the answer holds no result to carry the notice.
+///
+/// It must not block: the request that carried the notice is waiting. A sink
+/// that cannot reach the operator keeps the trace in the log.
+pub trait AuditNoticeSink: Send + Sync {
+    fn audit_unavailable(&self, notice: AuditUnavailable);
 }
 
 const DANGEROUS_KINDS: [DangerousQueryKind; 17] = [

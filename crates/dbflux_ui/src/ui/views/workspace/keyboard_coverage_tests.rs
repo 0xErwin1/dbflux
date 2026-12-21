@@ -641,18 +641,18 @@ fn the_remote_confirmation_dialog_is_covered(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_workspace_tells_the_operator_of_an_action_a_machine_did_not_audit(cx: &mut TestAppContext) {
     let harness = open_workspace(cx);
-    let confirmations = harness.window.update(|_, cx| {
+    let audit_notices = harness.window.update(|_, cx| {
         harness
             .workspace
             .read(cx)
             .app_state
             .read(cx)
-            .remote_confirmations()
+            .remote_audit_notices()
             .clone()
     });
 
     assert!(
-        confirmations.take_notices().is_none(),
+        audit_notices.take().is_none(),
         "the workspace already shows the notices a machine sends"
     );
 }

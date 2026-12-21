@@ -323,9 +323,25 @@ fn linux_listening_sockets() -> std::collections::BTreeSet<(u16, u64)> {
 mod tests {
     use super::*;
 
+    /// The listener check reads every listening socket of this process, and
+    /// `cargo test` runs tests in parallel threads of one process, so a
+    /// sibling test's listener would show up as a change. Every test that
+    /// binds a socket or reads the listening ones holds this lock for its
+    /// whole run.
+    #[cfg(target_os = "linux")]
+    static SOCKET_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    fn hold_the_socket_lock() -> std::sync::MutexGuard<'static, ()> {
+        SOCKET_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_listener_this_process_binds_is_seen_and_a_dropped_one_is_not() {
+        let _sockets = hold_the_socket_lock();
         let before = own_listening_tcp_sockets();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("address").port();
@@ -344,6 +360,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_outgoing_connection_is_not_a_listener() {
+        let _sockets = hold_the_socket_lock();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let before = own_listening_tcp_sockets();
 

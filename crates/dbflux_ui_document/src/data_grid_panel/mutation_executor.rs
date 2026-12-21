@@ -125,21 +125,24 @@ pub enum CountState {
 /// not bind `QueryRequest.params`.
 ///
 /// The query is run on a detached thread so the deadline is enforced via
-/// `std::sync::mpsc::Receiver::recv_timeout`.
+/// `std::sync::mpsc::Receiver::recv_timeout`. What a machine said about the
+/// count (that it ran without an audit row) is kept in `notices` for the
+/// caller to tell the operator: a count has no result to carry it.
 #[allow(dead_code)]
 pub(crate) fn count_with_deadline(
     connection: Arc<dyn Connection>,
     sql: String,
     params: Vec<Value>,
     deadline: Duration,
+    notices: crate::result_warnings::NoticeLog,
 ) -> CountState {
     let (tx, rx) = std::sync::mpsc::channel::<Result<u64, String>>();
 
     std::thread::spawn(move || {
         let request = QueryRequest::new(inline_params(&sql, &params, connection.dialect()));
 
-        let result = connection
-            .execute(&request)
+        let result = notices
+            .execute(connection.as_ref(), &request)
             .map(|qr| {
                 qr.rows
                     .first()
@@ -357,7 +360,7 @@ pub(crate) struct MutationExecutor {
     deps: MutationDeps,
     /// The answers a machine gave with a notice on them: statements the run
     /// sent that the machine could not write an audit row for.
-    noticed: std::sync::Mutex<Vec<dbflux_core::QueryResult>>,
+    noticed: crate::result_warnings::NoticeLog,
 }
 
 impl MutationExecutor {
@@ -370,7 +373,7 @@ impl MutationExecutor {
             spec,
             opts,
             deps,
-            noticed: std::sync::Mutex::new(Vec::new()),
+            noticed: crate::result_warnings::NoticeLog::default(),
         }
     }
 
@@ -385,30 +388,12 @@ impl MutationExecutor {
         connection: &Arc<dyn Connection>,
         request: &QueryRequest,
     ) -> Result<dbflux_core::QueryResult, dbflux_core::DbError> {
-        let result = connection.execute(request)?;
-        if !result.server_notices().is_empty() {
-            let mut kept = dbflux_core::QueryResult::empty();
-            kept.set_server_notices(result.server_notices());
-            kept.metadata_extra
-                .get_or_insert_with(Default::default)
-                .extend(result.metadata_extra.clone().unwrap_or_default());
-            self.noticed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(kept);
-        }
-
-        Ok(result)
+        self.noticed.execute(connection.as_ref(), request)
     }
 
     /// The answers that carried a notice, taken once the run is over.
     pub(crate) fn take_noticed(&self) -> Vec<dbflux_core::QueryResult> {
-        std::mem::take(
-            &mut *self
-                .noticed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.noticed.take()
     }
 
     /// Execute the mutation as a single BEGIN / DML / COMMIT sequence.
@@ -1392,13 +1377,10 @@ mod tests {
                     result.affected_rows = Some(self.dml_affected_rows);
                 }
                 if let Some(machine) = self.unaudited_on.lock().unwrap().as_ref() {
-                    result.set_server_notices([dbflux_core::ServerNotice {
-                        severity: "WARNING".to_string(),
-                        message: format!("{machine} ran this without an audit row"),
-                    }]);
-                    let extra = result.metadata_extra.get_or_insert_with(Default::default);
-                    extra.insert("remote_machine".to_string(), machine.clone().into());
-                    extra.insert("remote_audit_unavailable".to_string(), "not written".into());
+                    result.set_audit_gap(Some(dbflux_core::AuditGap {
+                        machine: machine.clone(),
+                        detail: "not written".to_string(),
+                    }));
                 }
                 Ok(result)
             }
@@ -3499,6 +3481,7 @@ mod tests {
         struct CountReturningConnection {
             sleep_ms: u64,
             result: Result<u64, String>,
+            unaudited_on: Option<&'static str>,
         }
 
         impl CountReturningConnection {
@@ -3506,6 +3489,7 @@ mod tests {
                 Arc::new(Self {
                     sleep_ms: 0,
                     result: Ok(count),
+                    unaudited_on: None,
                 })
             }
 
@@ -3513,6 +3497,15 @@ mod tests {
                 Arc::new(Self {
                     sleep_ms,
                     result: Ok(count),
+                    unaudited_on: None,
+                })
+            }
+
+            fn without_an_audit_row(count: u64, machine: &'static str) -> Arc<Self> {
+                Arc::new(Self {
+                    sleep_ms: 0,
+                    result: Ok(count),
+                    unaudited_on: Some(machine),
                 })
             }
 
@@ -3520,6 +3513,7 @@ mod tests {
                 Arc::new(Self {
                     sleep_ms: 0,
                     result: Err(msg.into()),
+                    unaudited_on: None,
                 })
             }
         }
@@ -3565,6 +3559,12 @@ mod tests {
                         let row: Vec<Value> = vec![Value::Int(*count as i64)];
                         let mut result = QueryResult::empty();
                         result.rows = vec![row];
+                        if let Some(machine) = self.unaudited_on {
+                            result.set_audit_gap(Some(dbflux_core::AuditGap {
+                                machine: machine.to_string(),
+                                detail: "not written".to_string(),
+                            }));
+                        }
                         Ok(result)
                     }
                     Err(msg) => Err(dbflux_core::DbError::query_failed(msg.clone())),
@@ -3601,8 +3601,31 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(42));
+        }
+
+        #[test]
+        fn a_count_a_machine_could_not_audit_is_kept_for_the_operator() {
+            let notices = crate::result_warnings::NoticeLog::default();
+
+            let result = count_with_deadline(
+                CountReturningConnection::without_an_audit_row(5, "vps-agents"),
+                "SELECT COUNT(*) FROM t".to_string(),
+                vec![],
+                Duration::from_millis(1_000),
+                notices.clone(),
+            );
+
+            assert_eq!(result, CountState::Done(5));
+            assert_eq!(
+                notices.take_gaps(),
+                vec![dbflux_core::AuditGap {
+                    machine: "vps-agents".to_string(),
+                    detail: "not written".to_string(),
+                }]
+            );
         }
 
         // DR-6.2: Returns Unknown { TimedOut } when connection exceeds the deadline.
@@ -3615,6 +3638,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(50),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(
                 result,
@@ -3633,6 +3657,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert!(
                 matches!(
@@ -3655,6 +3680,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(0));
         }
@@ -3668,6 +3694,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(500),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(7));
         }
@@ -3769,6 +3796,7 @@ mod tests {
                 sql.to_string(),
                 vec![dbflux_core::Value::Text("it's".to_string())],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(3));
 
@@ -4139,11 +4167,7 @@ mod tests {
                     "{mode:?}: BEGIN, the write and COMMIT each said it: {:?}",
                     conn.recorded_calls()
                 );
-                assert!(
-                    noticed
-                        .iter()
-                        .all(|result| result.server_notices().len() == 1)
-                );
+                assert!(noticed.iter().all(|result| result.audit_gap().is_some()));
                 assert!(executor.take_noticed().is_empty(), "taken once");
             }
         }

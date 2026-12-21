@@ -1,8 +1,11 @@
 use dbflux_core::observability::EventSeverity;
-use dbflux_core::{CrudResult, QueryResult};
-use dbflux_driver_remote::{AUDIT_UNAVAILABLE_KEY, MACHINE_KEY};
-use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, audit_unavailable_error};
+use dbflux_core::{AuditGap, Connection, CrudResult, DbError, QueryRequest, QueryResult};
+use dbflux_ui_base::user_error::{
+    ErrorKind, UserFacingError, audit_unavailable_error, report_error_async,
+};
+use gpui::AsyncApp;
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Clone, Copy)]
 pub(crate) enum ResultWarningContext {
@@ -128,15 +131,13 @@ fn consume_bulk_crud_result_warnings(
 /// What the server, or the machine that ran a statement, said about it.
 struct Said {
     notices: Vec<dbflux_core::ServerNotice>,
-    machine: Option<String>,
-    detail: Option<String>,
+    gap: Option<AuditGap>,
 }
 
 fn take_crud_result_notices(results: &mut [CrudResult]) -> Vec<UserFacingError> {
     warnings_for(results.iter_mut().map(|result| Said {
         notices: result.take_server_notices(),
-        machine: take_note(result, MACHINE_KEY),
-        detail: take_note(result, AUDIT_UNAVAILABLE_KEY),
+        gap: result.take_audit_gap(),
     }))
 }
 
@@ -149,12 +150,15 @@ fn warnings_for(said: impl IntoIterator<Item = Said>) -> Vec<UserFacingError> {
     let mut warnings = Vec::new();
 
     for said in said {
-        for notice in said.notices {
-            let warning = match (&said.machine, &said.detail) {
-                (Some(machine), Some(detail)) => audit_unavailable_error(machine, detail),
-                _ => UserFacingError::new(ErrorKind::Driver, notice.message)
-                    .with_severity(EventSeverity::Warn),
-            };
+        let notices = said.notices.into_iter().map(|notice| {
+            UserFacingError::new(ErrorKind::Driver, notice.message)
+                .with_severity(EventSeverity::Warn)
+        });
+        let gap = said
+            .gap
+            .map(|gap| audit_unavailable_error(&gap.machine, &gap.detail));
+
+        for warning in notices.chain(gap) {
             let key = (warning.summary.clone(), warning.cause.clone());
             if !seen.contains(&key) {
                 seen.push(key);
@@ -175,35 +179,97 @@ pub(crate) fn handoff_mutation_statement_results(
     warnings_for(results.iter_mut().map(|result| {
         let notices = result.server_notices();
         result.set_server_notices(Vec::new());
-        let note = |key: &str| {
-            result
-                .metadata_extra
-                .as_ref()
-                .and_then(|extra| extra.get(key))
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        };
-        Said {
-            notices,
-            machine: note(MACHINE_KEY),
-            detail: note(AUDIT_UNAVAILABLE_KEY),
-        }
+        let gap = result.audit_gap();
+        result.set_audit_gap(None);
+        Said { notices, gap }
     }))
     .into_iter()
     .for_each(report);
 }
 
-/// Removes a text note a connection put on the result, once it has been read.
-fn take_note(result: &mut CrudResult, key: &str) -> Option<String> {
-    let note = result.metadata_extra.as_mut()?.remove(key)?;
-    if result
-        .metadata_extra
-        .as_ref()
-        .is_some_and(|extra| extra.is_empty())
-    {
-        result.metadata_extra = None;
+/// Reports what a machine said about a result no view of its own draws: a
+/// chart's samples, a count or a lookup the user never sees as a result. A
+/// result a grid shows carries the notice in its footer instead.
+pub(crate) fn handoff_unviewed_result(
+    result: &mut QueryResult,
+    report: impl FnMut(UserFacingError),
+) {
+    handoff_mutation_statement_results(std::slice::from_mut(result), report);
+}
+
+/// The audit gaps of a run, as the warnings that tell the operator.
+pub(crate) fn audit_gap_warnings(gaps: &[AuditGap]) -> Vec<UserFacingError> {
+    warnings_for(gaps.iter().map(|gap| Said {
+        notices: Vec::new(),
+        gap: Some(gap.clone()),
+    }))
+}
+
+/// Tells the operator about each action of a run that a machine ran without
+/// an audit row, from a background task.
+pub(crate) fn report_audit_gaps_async(gaps: &[AuditGap], cx: &AsyncApp) {
+    for warning in audit_gap_warnings(gaps) {
+        report_error_async(warning, cx);
     }
-    note.as_str().map(str::to_string)
+}
+
+/// The answers to a run of statements that carried something a machine or a
+/// server said, kept rows aside, so the run can tell the operator once it is
+/// over. Clones share the log, so a run that hands its connection to other
+/// threads still reads one list.
+#[derive(Clone, Default)]
+pub struct NoticeLog {
+    noticed: Arc<Mutex<Vec<QueryResult>>>,
+}
+
+impl NoticeLog {
+    /// Keeps what `result` says, when it says anything.
+    pub fn note(&self, result: &QueryResult) {
+        let notices = result.server_notices();
+        let gap = result.audit_gap();
+        if notices.is_empty() && gap.is_none() {
+            return;
+        }
+
+        let mut kept = QueryResult::empty();
+        kept.set_server_notices(notices);
+        kept.set_audit_gap(gap);
+        self.noticed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(kept);
+    }
+
+    /// Sends one statement of the run. Every statement goes through here,
+    /// including the ones whose answer the run otherwise ignores.
+    #[allow(clippy::result_large_err)]
+    pub fn execute(
+        &self,
+        connection: &dyn Connection,
+        request: &QueryRequest,
+    ) -> Result<QueryResult, DbError> {
+        let result = connection.execute(request)?;
+        self.note(&result);
+
+        Ok(result)
+    }
+
+    /// The answers that said something, taken once the run is over.
+    pub fn take(&self) -> Vec<QueryResult> {
+        std::mem::take(&mut *self.noticed.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The audit gaps of the run, each distinct one once, taken with the rest.
+    pub fn take_gaps(&self) -> Vec<AuditGap> {
+        let mut gaps: Vec<AuditGap> = Vec::new();
+        for gap in self.take().iter().filter_map(QueryResult::audit_gap) {
+            if !gaps.contains(&gap) {
+                gaps.push(gap);
+            }
+        }
+
+        gaps
+    }
 }
 
 fn take_query_result_warning_types(result: &mut QueryResult) -> Vec<String> {
@@ -261,13 +327,13 @@ fn unsupported_type_warnings(
 #[cfg(test)]
 mod tests {
     use super::{
-        ResultWarningContext, handoff_bulk_crud_returning_results,
+        NoticeLog, ResultWarningContext, audit_gap_warnings, handoff_bulk_crud_returning_results,
         handoff_collection_browse_result, handoff_crud_returning_result, handoff_sql_editor_result,
-        handoff_table_browse_result, handoff_visual_query_result, take_crud_result_warning_types,
-        take_query_result_warning_types, unsupported_type_warnings,
+        handoff_table_browse_result, handoff_unviewed_result, handoff_visual_query_result,
+        take_crud_result_warning_types, take_query_result_warning_types, unsupported_type_warnings,
     };
     use dbflux_core::observability::EventSeverity;
-    use dbflux_core::{CrudResult, QueryResult};
+    use dbflux_core::{AuditGap, CrudResult, QueryResult};
     use dbflux_ui_base::user_error::UserFacingError;
 
     #[test]
@@ -456,13 +522,10 @@ mod tests {
 
     fn unaudited_crud_result(machine: &str, detail: &str) -> CrudResult {
         let mut result = CrudResult::empty();
-        result.set_server_notices([dbflux_core::ServerNotice {
-            severity: "WARNING".to_string(),
-            message: format!("{machine} ran this, but its audit row could not be written."),
-        }]);
-        let extra = result.metadata_extra.get_or_insert_with(Default::default);
-        extra.insert("remote_machine".to_string(), machine.into());
-        extra.insert("remote_audit_unavailable".to_string(), detail.into());
+        result.set_audit_gap(Some(AuditGap {
+            machine: machine.to_string(),
+            detail: detail.to_string(),
+        }));
         result
     }
 
@@ -553,19 +616,92 @@ mod tests {
         assert_eq!(reported, 0);
     }
 
+    fn unaudited_query_result(machine: &str) -> QueryResult {
+        let mut result = QueryResult::empty();
+        result.set_audit_gap(Some(AuditGap {
+            machine: machine.to_string(),
+            detail: "not written".to_string(),
+        }));
+        result
+    }
+
+    #[test]
+    fn a_result_no_view_draws_says_what_its_machine_could_not_audit_once() {
+        let mut result = unaudited_query_result("vps-agents");
+
+        let mut summaries = Vec::new();
+        handoff_unviewed_result(&mut result, |warning| summaries.push(warning.summary));
+        handoff_unviewed_result(&mut result, |warning| summaries.push(warning.summary));
+
+        assert_eq!(
+            summaries,
+            ["vps-agents: the action ran, but it is not in its audit log"]
+        );
+        assert!(result.audit_gap().is_none());
+    }
+
+    #[test]
+    fn an_audited_result_no_view_draws_says_nothing() {
+        let mut result = QueryResult::empty();
+
+        let mut reported = 0;
+        handoff_unviewed_result(&mut result, |_| reported += 1);
+
+        assert_eq!(reported, 0);
+    }
+
+    #[test]
+    fn the_notice_log_keeps_what_each_answer_said_rows_aside() {
+        let log = NoticeLog::default();
+        let mut with_rows = unaudited_query_result("vps-agents");
+        with_rows.rows = vec![vec![dbflux_core::Value::Int(1)]];
+
+        log.note(&with_rows);
+        log.note(&QueryResult::empty());
+        log.note(&unaudited_query_result("vps-agents"));
+        log.note(&unaudited_query_result("other-box"));
+
+        let kept = log.take();
+        assert_eq!(kept.len(), 3, "an answer that says nothing is not kept");
+        assert!(kept.iter().all(|result| result.rows.is_empty()));
+        assert!(log.take().is_empty(), "taken once");
+    }
+
+    #[test]
+    fn the_notice_log_reports_each_distinct_gap_once() {
+        let log = NoticeLog::default();
+        log.note(&unaudited_query_result("vps-agents"));
+        log.note(&unaudited_query_result("vps-agents"));
+        log.note(&unaudited_query_result("other-box"));
+
+        let gaps = log.take_gaps();
+
+        assert_eq!(
+            gaps.iter()
+                .map(|gap| gap.machine.as_str())
+                .collect::<Vec<_>>(),
+            ["vps-agents", "other-box"]
+        );
+        let summaries: Vec<String> = audit_gap_warnings(&gaps)
+            .into_iter()
+            .map(|warning| warning.summary)
+            .collect();
+        assert_eq!(summaries.len(), 2);
+    }
+
+    #[test]
+    fn clones_of_the_notice_log_share_it() {
+        let log = NoticeLog::default();
+        let shared = log.clone();
+
+        shared.note(&unaudited_query_result("vps-agents"));
+
+        assert_eq!(log.take().len(), 1);
+    }
+
     #[test]
     fn the_statements_of_a_mutation_run_say_what_their_machine_could_not_audit() {
-        let unaudited = |machine: &str| {
-            let mut result = QueryResult::empty();
-            result.set_server_notices([dbflux_core::ServerNotice {
-                severity: "WARNING".to_string(),
-                message: "not in the log".to_string(),
-            }]);
-            let extra = result.metadata_extra.get_or_insert_with(Default::default);
-            extra.insert("remote_machine".to_string(), machine.into());
-            extra.insert("remote_audit_unavailable".to_string(), "not written".into());
-            result
-        };
+        let unaudited = |machine: &str| unaudited_query_result(machine);
         let mut results = vec![
             unaudited("vps-agents"),
             unaudited("vps-agents"),
@@ -585,23 +721,12 @@ mod tests {
             warnings[0].summary,
             "vps-agents: the action ran, but it is not in its audit log"
         );
-        assert!(
-            results
-                .iter()
-                .all(|result| result.server_notices().is_empty())
-        );
+        assert!(results.iter().all(|result| result.audit_gap().is_none()));
     }
 
     #[test]
     fn the_mutation_preview_says_what_its_machine_could_not_audit() {
-        let mut result = QueryResult::empty();
-        result.set_server_notices([dbflux_core::ServerNotice {
-            severity: "WARNING".to_string(),
-            message: "not in the log".to_string(),
-        }]);
-        let extra = result.metadata_extra.get_or_insert_with(Default::default);
-        extra.insert("remote_machine".to_string(), "vps-agents".into());
-        extra.insert("remote_audit_unavailable".to_string(), "not written".into());
+        let mut result = unaudited_query_result("vps-agents");
 
         let mut summaries = Vec::new();
         super::handoff_mutation_preview_result(&mut result, |warning| {

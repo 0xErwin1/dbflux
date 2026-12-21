@@ -27,6 +27,56 @@ pub struct ServerNotice {
     pub message: String,
 }
 
+/// `metadata_extra` key holding an [`AuditGap`]: the machine that ran the
+/// action said it could not write its audit row. It is a typed note, not a
+/// server notice, so the driver carries no wording and the UI localizes it.
+pub const AUDIT_GAP_METADATA_KEY: &str = "audit_gap";
+
+/// A machine ran an action and could not write its audit row, so the action is
+/// not in that machine's audit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditGap {
+    /// The machine that ran the action.
+    pub machine: String,
+    /// What the machine said, as printable text.
+    pub detail: String,
+}
+
+/// Replaces the gap in `metadata`; `None` removes the entry and an emptied map.
+pub(crate) fn encode_audit_gap(
+    metadata: &mut Option<HashMap<String, serde_json::Value>>,
+    gap: Option<AuditGap>,
+) {
+    let Some(gap) = gap else {
+        if let Some(entries) = metadata.as_mut() {
+            entries.remove(AUDIT_GAP_METADATA_KEY);
+            if entries.is_empty() {
+                *metadata = None;
+            }
+        }
+        return;
+    };
+
+    match serde_json::to_value(gap) {
+        Ok(value) => {
+            metadata
+                .get_or_insert_with(HashMap::new)
+                .insert(AUDIT_GAP_METADATA_KEY.to_string(), value);
+        }
+        Err(error) => log::warn!("Failed to encode an audit gap: {error}"),
+    }
+}
+
+/// Reads the gap in `metadata`; a malformed entry reads as none.
+pub(crate) fn read_audit_gap(
+    metadata: &Option<HashMap<String, serde_json::Value>>,
+) -> Option<AuditGap> {
+    metadata
+        .as_ref()
+        .and_then(|entries| entries.get(AUDIT_GAP_METADATA_KEY))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
 pub(crate) fn encode_unsupported_types(
     metadata: &mut Option<HashMap<String, serde_json::Value>>,
     type_names: impl IntoIterator<Item = String>,
@@ -601,6 +651,17 @@ impl QueryResult {
         encode_server_notices(&mut self.metadata_extra, notices);
     }
 
+    /// Replaces the audit gap of this result: the machine that ran the
+    /// statement could not write its audit row. `None` removes it.
+    pub fn set_audit_gap(&mut self, gap: Option<AuditGap>) {
+        encode_audit_gap(&mut self.metadata_extra, gap);
+    }
+
+    /// The audit gap, without consuming it. A malformed entry reads as none.
+    pub fn audit_gap(&self) -> Option<AuditGap> {
+        read_audit_gap(&self.metadata_extra)
+    }
+
     /// Reads the server notices without consuming them. A missing or
     /// malformed entry reads as no notices.
     pub fn server_notices(&self) -> Vec<ServerNotice> {
@@ -860,6 +921,40 @@ mod tests {
             .map(|r| r.columns[0].name.clone())
             .collect();
         assert_eq!(labels, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn an_audit_gap_round_trips_without_touching_the_server_notices() {
+        let mut result = QueryResult::empty();
+        result.set_server_notices([ServerNotice {
+            severity: "NOTICE".to_string(),
+            message: "hello".to_string(),
+        }]);
+        let gap = AuditGap {
+            machine: "vps".to_string(),
+            detail: "not written".to_string(),
+        };
+
+        result.set_audit_gap(Some(gap.clone()));
+
+        assert_eq!(result.audit_gap(), Some(gap.clone()));
+        assert_eq!(result.audit_gap(), Some(gap));
+        assert_eq!(result.server_notices().len(), 1);
+
+        result.set_audit_gap(None);
+        assert_eq!(result.audit_gap(), None);
+        assert_eq!(result.server_notices().len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_audit_gap_reads_as_none() {
+        let mut result = QueryResult::empty();
+        result.metadata_extra = Some(HashMap::from([(
+            AUDIT_GAP_METADATA_KEY.to_string(),
+            serde_json::json!("nope"),
+        )]));
+
+        assert_eq!(result.audit_gap(), None);
     }
 
     #[test]

@@ -14,7 +14,9 @@ use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, StatementConfirmation
 use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
 
 use crate::RemoteDriver;
-use crate::confirm::{AuditUnavailable, ConfirmationPrompter, ConfirmationRequest};
+use crate::confirm::{
+    AuditNoticeSink, AuditUnavailable, ConfirmationPrompter, ConfirmationRequest,
+};
 use crate::transport::{RemoteTransport, TransportError};
 
 type Script = dyn FnMut(&DriverRequestBody, Option<&StatementConfirmation>) -> OperatorReply + Send;
@@ -224,36 +226,31 @@ pub(crate) fn driver(
         DbKind::Postgres,
         &machine.metadata,
         prompter,
+        None,
     )
 }
 
-/// Answers every question with the same text, or declines, and keeps what it
-/// was asked.
-pub(crate) struct FakePrompter {
-    answer: Option<String>,
-    asked: Mutex<Vec<ConfirmationRequest>>,
+/// A driver that reports what its machine could not audit to `sink`.
+pub(crate) fn driver_noticing(machine: &Arc<FakeMachine>, sink: &Arc<FakeSink>) -> RemoteDriver {
+    RemoteDriver::new(
+        machine.clone(),
+        "vps-agents".to_string(),
+        DbKind::Postgres,
+        &machine.metadata,
+        None,
+        Some(sink.clone() as Arc<dyn AuditNoticeSink>),
+    )
+}
+
+/// Keeps what the driver told the operator about actions without an audit row.
+#[derive(Default)]
+pub(crate) struct FakeSink {
     unaudited: Mutex<Vec<AuditUnavailable>>,
 }
 
-impl FakePrompter {
-    pub(crate) fn typing(text: &str) -> Arc<Self> {
-        Arc::new(Self {
-            answer: Some(text.to_string()),
-            asked: Mutex::new(Vec::new()),
-            unaudited: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub(crate) fn declining() -> Arc<Self> {
-        Arc::new(Self {
-            answer: None,
-            asked: Mutex::new(Vec::new()),
-            unaudited: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub(crate) fn asked(&self) -> Vec<ConfirmationRequest> {
-        lock(&self.asked).clone()
+impl FakeSink {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 
     /// The actions that ran without an audit row, as the operator was told.
@@ -262,14 +259,43 @@ impl FakePrompter {
     }
 }
 
+impl AuditNoticeSink for FakeSink {
+    fn audit_unavailable(&self, notice: AuditUnavailable) {
+        lock(&self.unaudited).push(notice);
+    }
+}
+
+/// Answers every question with the same text, or declines, and keeps what it
+/// was asked.
+pub(crate) struct FakePrompter {
+    answer: Option<String>,
+    asked: Mutex<Vec<ConfirmationRequest>>,
+}
+
+impl FakePrompter {
+    pub(crate) fn typing(text: &str) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Some(text.to_string()),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn declining() -> Arc<Self> {
+        Arc::new(Self {
+            answer: None,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn asked(&self) -> Vec<ConfirmationRequest> {
+        lock(&self.asked).clone()
+    }
+}
+
 impl ConfirmationPrompter for FakePrompter {
     fn confirm(&self, request: ConfirmationRequest) -> Option<String> {
         lock(&self.asked).push(request);
         self.answer.clone()
-    }
-
-    fn audit_unavailable(&self, notice: AuditUnavailable) {
-        lock(&self.unaudited).push(notice);
     }
 }
 

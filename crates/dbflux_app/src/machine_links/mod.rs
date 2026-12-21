@@ -23,13 +23,15 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
+mod audit_notices;
 mod confirmations;
 mod health;
 mod remote;
 mod transport;
 
+pub use audit_notices::AuditNotices;
 pub use confirmations::{PendingConfirmation, RemoteConfirmations};
-pub use dbflux_driver_remote::AuditUnavailable;
+pub use dbflux_driver_remote::{AuditNoticeSink, AuditUnavailable};
 pub use dbflux_machine_link::{LinkEvent, PinProblem, StoreView, UnreachableReason};
 pub use health::{MachineHealth, MachineHealthWatch};
 pub use remote::{RemoteProfileEntry, RemoteProfiles};

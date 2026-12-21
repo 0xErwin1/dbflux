@@ -275,4 +275,21 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn the_neighbors_keep_what_their_machine_said_about_the_search() {
+        let mut result = neighbors(&[0.1, 0.2]);
+        result.set_audit_gap(Some(dbflux_core::AuditGap {
+            machine: "vps-agents".to_string(),
+            detail: "not written".to_string(),
+        }));
+
+        let shown = present_neighbors(result, &[], VectorDistance::L2);
+
+        assert_eq!(
+            shown.audit_gap().map(|gap| gap.machine),
+            Some("vps-agents".to_string()),
+            "the grid footer reads it"
+        );
+    }
 }

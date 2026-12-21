@@ -983,6 +983,19 @@ impl CrudResult {
     pub fn take_server_notices(&mut self) -> Vec<crate::ServerNotice> {
         crate::query::types::take_server_notices(&mut self.metadata_extra)
     }
+
+    /// Replaces the audit gap of this result: the machine that ran the
+    /// mutation could not write its audit row. `None` removes it.
+    pub fn set_audit_gap(&mut self, gap: Option<crate::AuditGap>) {
+        crate::query::types::encode_audit_gap(&mut self.metadata_extra, gap);
+    }
+
+    /// Takes the audit gap out of the result, so it is reported once.
+    pub fn take_audit_gap(&mut self) -> Option<crate::AuditGap> {
+        let gap = crate::query::types::read_audit_gap(&self.metadata_extra);
+        crate::query::types::encode_audit_gap(&mut self.metadata_extra, None);
+        gap
+    }
 }
 
 #[cfg(test)]
@@ -1034,6 +1047,23 @@ mod tests {
         result.set_server_notices(Vec::new());
 
         assert!(result.metadata_extra.is_none());
+    }
+
+    #[test]
+    fn a_crud_audit_gap_is_taken_once_and_leaves_the_rest() {
+        let mut result = CrudResult::empty();
+        result.set_unsupported_types(["bit".to_string()]);
+        result.set_audit_gap(Some(crate::AuditGap {
+            machine: "vps".to_string(),
+            detail: "not written".to_string(),
+        }));
+
+        let gap = result.take_audit_gap().expect("the gap");
+
+        assert_eq!(gap.machine, "vps");
+        assert_eq!(gap.detail, "not written");
+        assert!(result.take_audit_gap().is_none());
+        assert_eq!(result.take_unsupported_types(), vec!["bit"]);
     }
 
     #[test]

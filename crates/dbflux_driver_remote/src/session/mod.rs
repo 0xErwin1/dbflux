@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use dbflux_core::{
-    ConnectionEnvironment, DbError, FormattedError, SERVER_NOTICES_METADATA_KEY, ServerNotice,
+    AUDIT_GAP_METADATA_KEY, AuditGap, ConnectionEnvironment, DbError, FormattedError,
 };
 use dbflux_driver_ipc::{DriverWire, ResultNotes, RpcError, WireAnswer};
 use dbflux_ipc::daemon_socket::{
@@ -27,7 +27,9 @@ use dbflux_ipc::driver_protocol::{
     ResultSetDto,
 };
 
-use crate::confirm::{AuditUnavailable, ConfirmationPrompter, ConfirmationRequest};
+use crate::confirm::{
+    AuditNoticeSink, AuditUnavailable, ConfirmationPrompter, ConfirmationRequest,
+};
 use crate::errors::{sanitize, server_error, transport_error};
 use crate::transport::RemoteTransport;
 
@@ -48,18 +50,6 @@ pub const CURSOR_UNAVAILABLE_KEY: &str = "remote_cursor_unavailable";
 /// machine's name: where the rows came from, for the result's own footer.
 pub const MACHINE_KEY: &str = "remote_machine";
 
-/// `metadata_extra` key on a result whose action the machine ran without being
-/// able to write its audit row, with what the machine said. The result also
-/// carries the notice itself in its `server_notices`.
-pub const AUDIT_UNAVAILABLE_KEY: &str = "remote_audit_unavailable";
-
-/// What a result says when its action is not in the machine's audit log.
-pub fn audit_unavailable_message(machine: &str) -> String {
-    format!(
-        "{machine} ran this, but its audit row could not be written, so it is not in the machine's audit log."
-    )
-}
-
 /// How many times one request is put to the operator: the first challenge and
 /// the fresh ones a refused confirmation brings.
 const MAX_CHALLENGES: usize = 3;
@@ -71,6 +61,7 @@ pub(crate) struct Tunnel {
     environment: Option<ConnectionEnvironment>,
     session_id: String,
     prompter: Option<Arc<dyn ConfirmationPrompter>>,
+    audit_notices: Option<Arc<dyn AuditNoticeSink>>,
 }
 
 impl Tunnel {
@@ -81,6 +72,7 @@ impl Tunnel {
         environment: Option<ConnectionEnvironment>,
         session_id: String,
         prompter: Option<Arc<dyn ConfirmationPrompter>>,
+        audit_notices: Option<Arc<dyn AuditNoticeSink>>,
     ) -> Self {
         Self {
             transport,
@@ -89,6 +81,7 @@ impl Tunnel {
             environment,
             session_id,
             prompter,
+            audit_notices,
         }
     }
 
@@ -112,21 +105,12 @@ impl Tunnel {
     /// Tells the operator what the machine could not audit, for an answer that
     /// holds no result to carry it.
     fn report(&self, notices: Vec<String>) {
-        for detail in notices {
-            let notice = AuditUnavailable {
-                machine: self.machine.clone(),
-                profile_name: self.profile_name.clone(),
-                detail,
-            };
-            match &self.prompter {
-                Some(prompter) => prompter.audit_unavailable(notice),
-                None => log::warn!(
-                    "{} ran an action that is not in its audit log: {}",
-                    notice.machine,
-                    notice.detail
-                ),
-            }
-        }
+        tell_unaudited(
+            self.audit_notices.as_deref(),
+            &self.machine,
+            &self.profile_name,
+            notices,
+        );
     }
 
     fn refusal(&self, code: &str, message: &str) -> RpcError {
@@ -300,19 +284,19 @@ impl Tunnel {
         (body, notes)
     }
 
-    /// The notes a result carries when its action is not in the audit log.
+    /// The notes a result carries when its action is not in the audit log: the
+    /// machine, and a typed gap the UI words in the operator's language.
     fn audit_marks(&self, notices: &[String]) -> ResultNotes {
-        let notice = ServerNotice {
-            severity: "WARNING".to_string(),
-            message: audit_unavailable_message(&self.machine),
+        let gap = AuditGap {
+            machine: self.machine.clone(),
+            detail: notices.join("; "),
         };
         let mut marks = ResultNotes::new();
         marks.insert(MACHINE_KEY.to_string(), self.machine.clone().into());
         marks.insert(
-            SERVER_NOTICES_METADATA_KEY.to_string(),
-            serde_json::to_value([notice]).unwrap_or_default(),
+            AUDIT_GAP_METADATA_KEY.to_string(),
+            serde_json::to_value(gap).unwrap_or_default(),
         );
-        marks.insert(AUDIT_UNAVAILABLE_KEY.to_string(), notices.join("; ").into());
         marks
     }
 
@@ -421,6 +405,31 @@ fn row_limit(body: &DriverRequestBody) -> Option<usize> {
             request.limit.map(|limit| limit as usize)
         }
         _ => None,
+    }
+}
+
+/// Tells the operator, through `sink`, what a machine could not audit; without
+/// a sink the trace stays in the log.
+pub(crate) fn tell_unaudited(
+    sink: Option<&dyn AuditNoticeSink>,
+    machine: &str,
+    profile_name: &str,
+    notices: Vec<String>,
+) {
+    for detail in notices {
+        let notice = AuditUnavailable {
+            machine: machine.to_string(),
+            profile_name: profile_name.to_string(),
+            detail,
+        };
+        match sink {
+            Some(sink) => sink.audit_unavailable(notice),
+            None => log::warn!(
+                "{} ran an action that is not in its audit log: {}",
+                notice.machine,
+                notice.detail
+            ),
+        }
     }
 }
 

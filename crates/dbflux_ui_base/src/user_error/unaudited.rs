@@ -1,7 +1,7 @@
 //! What the operator is told when a linked machine ran an action and could not
 //! write its audit row.
 
-use dbflux_app::machine_links::RemoteConfirmations;
+use dbflux_app::machine_links::AuditNotices;
 use dbflux_core::observability::EventSeverity;
 use futures::StreamExt as _;
 use gpui::Context;
@@ -27,11 +27,8 @@ pub fn audit_unavailable_error(machine: &str, detail: &str) -> UserFacingError {
 /// Starts telling the operator, as a warning toast, about each action that ran
 /// on a machine without an audit row and whose answer holds no result to say it
 /// on. It stops with `host`. Until it runs, such a notice is only logged.
-pub fn show_unaudited_actions<T: 'static>(
-    confirmations: &RemoteConfirmations,
-    cx: &mut Context<T>,
-) {
-    let Some(mut notices) = confirmations.take_notices() else {
+pub fn show_unaudited_actions<T: 'static>(audit_notices: &AuditNotices, cx: &mut Context<T>) {
+    let Some(mut notices) = audit_notices.take() else {
         return;
     };
 

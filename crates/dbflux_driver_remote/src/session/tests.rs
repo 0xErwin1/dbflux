@@ -10,12 +10,11 @@ use dbflux_ipc::daemon_socket::{
 };
 use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
 
-use super::{
-    AUDIT_UNAVAILABLE_KEY, CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY,
-    MACHINE_KEY, Tunnel, audit_unavailable_message,
-};
+use super::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY, Tunnel};
 use crate::test_support::replies::{challenge, driver_response, error, executed, page, rows};
-use crate::test_support::{FakeMachine, FakePrompter, driver, remote_profile};
+use crate::test_support::{
+    FakeMachine, FakePrompter, FakeSink, driver, driver_noticing, remote_profile,
+};
 
 fn connect(
     machine: &Arc<FakeMachine>,
@@ -25,6 +24,17 @@ fn connect(
     driver(machine, prompter)
         .connect_with_secrets(&remote_profile(), None, None)
         .expect("the connection opens")
+}
+
+fn connect_noticing(
+    machine: &Arc<FakeMachine>,
+) -> (Box<dyn dbflux_core::Connection>, Arc<FakeSink>) {
+    let sink = FakeSink::new();
+    let connection = driver_noticing(machine, &sink)
+        .connect_with_secrets(&remote_profile(), None, None)
+        .expect("the connection opens");
+
+    (connection, sink)
 }
 
 fn select(sql: &str, limit: Option<u32>) -> QueryRequest {
@@ -423,26 +433,17 @@ fn a_profile_that_is_not_remote_is_not_opened() {
 
 const NOT_WRITTEN: &str = "the audit row was not written";
 
-fn the_notice() -> dbflux_core::ServerNotice {
-    dbflux_core::ServerNotice {
-        severity: "WARNING".to_string(),
-        message: audit_unavailable_message("vps-agents"),
+fn the_gap() -> dbflux_core::AuditGap {
+    dbflux_core::AuditGap {
+        machine: "vps-agents".to_string(),
+        detail: NOT_WRITTEN.to_string(),
     }
-}
-
-#[test]
-fn the_notice_names_the_machine_and_says_the_action_is_not_in_its_audit_log() {
-    let message = audit_unavailable_message("vps-agents");
-
-    assert!(message.contains("vps-agents"), "{message}");
-    assert!(message.contains("audit log"), "{message}");
 }
 
 #[test]
 fn a_statement_whose_audit_row_was_not_written_says_so_on_its_result() {
     let machine = FakeMachine::new(|_, _| executed(rows(1, 3), Some(page(3, 0, None))));
-    let prompter = FakePrompter::declining();
-    let connection = connect(&machine, Some(prompter.clone()));
+    let (connection, sink) = connect_noticing(&machine);
     machine.stop_auditing(NOT_WRITTEN);
 
     let result = connection
@@ -450,12 +451,16 @@ fn a_statement_whose_audit_row_was_not_written_says_so_on_its_result() {
         .expect("the statement runs");
 
     assert_eq!(result.rows.len(), 3);
-    assert_eq!(result.server_notices(), vec![the_notice()]);
+    assert_eq!(result.audit_gap(), Some(the_gap()));
+    assert!(
+        result.server_notices().is_empty(),
+        "the driver carries no English notice: {:?}",
+        result.server_notices()
+    );
     let extra = result.metadata_extra.expect("the machine is noted");
     assert_eq!(extra[MACHINE_KEY], serde_json::json!("vps-agents"));
-    assert_eq!(extra[AUDIT_UNAVAILABLE_KEY], serde_json::json!(NOT_WRITTEN));
     assert_eq!(
-        prompter.unaudited(),
+        sink.unaudited(),
         Vec::new(),
         "a result says it itself; nothing is told twice"
     );
@@ -464,17 +469,15 @@ fn a_statement_whose_audit_row_was_not_written_says_so_on_its_result() {
 #[test]
 fn a_statement_that_was_audited_carries_no_notice() {
     let machine = FakeMachine::new(|_, _| executed(rows(1, 3), Some(page(3, 0, None))));
-    let prompter = FakePrompter::declining();
-    let connection = connect(&machine, Some(prompter.clone()));
+    let (connection, sink) = connect_noticing(&machine);
 
     let result = connection
         .execute(&select("SELECT n FROM t", None))
         .expect("the statement runs");
 
     assert!(result.server_notices().is_empty());
-    assert!(prompter.unaudited().is_empty());
-    let extra = result.metadata_extra.expect("the machine is noted");
-    assert!(!extra.contains_key(AUDIT_UNAVAILABLE_KEY));
+    assert!(sink.unaudited().is_empty());
+    assert_eq!(result.audit_gap(), None);
 }
 
 #[test]
@@ -492,7 +495,7 @@ fn a_notice_on_every_page_of_a_result_is_said_once() {
         .expect("the statement runs");
 
     assert_eq!(result.rows.len(), 520);
-    assert_eq!(result.server_notices(), vec![the_notice()]);
+    assert_eq!(result.audit_gap(), Some(the_gap()));
 }
 
 #[test]
@@ -505,8 +508,7 @@ fn a_row_edit_whose_audit_row_was_not_written_says_so_on_its_crud_result() {
             None,
         )
     });
-    let prompter = FakePrompter::declining();
-    let connection = connect(&machine, Some(prompter.clone()));
+    let (connection, sink) = connect_noticing(&machine);
     machine.stop_auditing(NOT_WRITTEN);
     let patch = RowPatch::new(
         RowIdentity::composite(vec!["id".to_string()], vec![Value::Int(7)]),
@@ -518,22 +520,24 @@ fn a_row_edit_whose_audit_row_was_not_written_says_so_on_its_crud_result() {
     let mut done = connection.update_row(&patch).expect("the edit is applied");
 
     assert_eq!(done.affected_rows, 1);
-    assert_eq!(done.take_server_notices(), vec![the_notice()]);
+    assert_eq!(done.take_audit_gap(), Some(the_gap()));
+    assert!(done.take_server_notices().is_empty());
     assert_eq!(
         done.metadata_extra.expect("the machine is noted")[MACHINE_KEY],
         serde_json::json!("vps-agents")
     );
-    assert_eq!(prompter.unaudited(), Vec::new());
+    assert_eq!(sink.unaudited(), Vec::new());
 }
 
-fn tunnel(machine: &Arc<FakeMachine>, prompter: Option<Arc<FakePrompter>>) -> Tunnel {
+fn tunnel(machine: &Arc<FakeMachine>, sink: Option<Arc<FakeSink>>) -> Tunnel {
     Tunnel::new(
         machine.clone(),
         "vps-agents".to_string(),
         "shop-eu".to_string(),
         None,
         "s-1".to_string(),
-        prompter.map(|prompter| prompter as Arc<dyn crate::ConfirmationPrompter>),
+        None,
+        sink.map(|sink| sink as Arc<dyn crate::AuditNoticeSink>),
     )
 }
 
@@ -594,22 +598,28 @@ fn every_answer_that_holds_a_result_carries_the_notice_on_it() {
         let label = format!("{answer:?}");
         let answered = answer.clone();
         let machine = FakeMachine::new(move |_, _| driver_response(answered.clone(), None));
-        let prompter = FakePrompter::declining();
+        let sink = FakeSink::new();
         machine.stop_auditing(NOT_WRITTEN);
 
-        let wire = exchange(&tunnel(&machine, Some(prompter.clone()))).expect("answered");
+        let wire = exchange(&tunnel(&machine, Some(sink.clone()))).expect("answered");
 
         let carried = wire
             .notes
-            .get(dbflux_core::SERVER_NOTICES_METADATA_KEY)
+            .get(dbflux_core::AUDIT_GAP_METADATA_KEY)
             .unwrap_or_else(|| panic!("{label} lost the notice: {:?}", wire.notes));
         assert_eq!(
             carried,
-            &serde_json::json!([{"severity": "WARNING", "message": audit_unavailable_message("vps-agents")}]),
+            &serde_json::json!({"machine": "vps-agents", "detail": NOT_WRITTEN}),
             "{label}"
         );
+        assert!(
+            !wire
+                .notes
+                .contains_key(dbflux_core::SERVER_NOTICES_METADATA_KEY),
+            "{label} carries English text"
+        );
         assert_eq!(wire.notes[MACHINE_KEY], serde_json::json!("vps-agents"));
-        assert!(prompter.unaudited().is_empty(), "{label} told it twice");
+        assert!(sink.unaudited().is_empty(), "{label} told it twice");
     }
 }
 
@@ -639,19 +649,17 @@ fn every_answer_without_a_result_reaches_the_operator_instead() {
         let label = format!("{answer:?}");
         let answered = answer.clone();
         let machine = FakeMachine::new(move |_, _| driver_response(answered.clone(), None));
-        let prompter = FakePrompter::declining();
+        let sink = FakeSink::new();
         machine.stop_auditing(NOT_WRITTEN);
 
-        let wire = exchange(&tunnel(&machine, Some(prompter.clone()))).expect("answered");
+        let wire = exchange(&tunnel(&machine, Some(sink.clone()))).expect("answered");
 
         assert!(
-            !wire
-                .notes
-                .contains_key(dbflux_core::SERVER_NOTICES_METADATA_KEY),
+            !wire.notes.contains_key(dbflux_core::AUDIT_GAP_METADATA_KEY),
             "{label}"
         );
         assert_eq!(
-            prompter.unaudited(),
+            sink.unaudited(),
             vec![crate::confirm::AuditUnavailable {
                 machine: "vps-agents".to_string(),
                 profile_name: "shop-eu".to_string(),
@@ -667,8 +675,7 @@ fn a_count_that_was_not_audited_reaches_the_operator() {
     let machine = FakeMachine::new(|_, _| {
         driver_response(DriverResponseBody::CountResult { count: 9 }, None)
     });
-    let prompter = FakePrompter::declining();
-    let connection = connect(&machine, Some(prompter.clone()));
+    let (connection, sink) = connect_noticing(&machine);
     machine.stop_auditing(NOT_WRITTEN);
 
     let counted = connection
@@ -678,19 +685,19 @@ fn a_count_that_was_not_audited_reaches_the_operator() {
         .expect("the count runs");
 
     assert_eq!(counted, 9);
-    assert_eq!(prompter.unaudited().len(), 1);
+    assert_eq!(sink.unaudited().len(), 1);
 }
 
 #[test]
 fn a_refusal_that_carries_the_notice_still_reaches_the_operator() {
     let machine = FakeMachine::new(|_, _| error(error_code::READ_ONLY, "the profile is read-only"));
-    let prompter = FakePrompter::declining();
+    let sink = FakeSink::new();
     machine.stop_auditing(NOT_WRITTEN);
 
-    let failure = exchange(&tunnel(&machine, Some(prompter.clone())));
+    let failure = exchange(&tunnel(&machine, Some(sink.clone())));
 
     assert!(failure.is_err());
-    assert_eq!(prompter.unaudited().len(), 1);
+    assert_eq!(sink.unaudited().len(), 1);
 }
 
 #[test]
@@ -698,10 +705,10 @@ fn closing_a_session_that_was_not_audited_reaches_the_operator() {
     use dbflux_driver_ipc::DriverWire as _;
 
     let machine = FakeMachine::new(|_, _| panic!("no request"));
-    let prompter = FakePrompter::declining();
+    let sink = FakeSink::new();
     machine.stop_auditing(NOT_WRITTEN);
 
-    tunnel(&machine, Some(prompter.clone()))
+    tunnel(&machine, Some(sink.clone()))
         .exchange(dbflux_ipc::driver_protocol::DriverRequestEnvelope::new(
             dbflux_ipc::DRIVER_RPC_VERSION,
             1,
@@ -709,7 +716,7 @@ fn closing_a_session_that_was_not_audited_reaches_the_operator() {
         ))
         .expect("the session closes");
 
-    assert_eq!(prompter.unaudited().len(), 1);
+    assert_eq!(sink.unaudited().len(), 1);
 }
 
 #[test]
@@ -727,10 +734,10 @@ fn a_notice_the_machine_wrote_is_cut_to_printable_text_before_it_is_shown() {
     let machine = FakeMachine::new(|_, _| {
         driver_response(DriverResponseBody::CountResult { count: 1 }, None)
     });
-    let prompter = FakePrompter::declining();
+    let sink = FakeSink::new();
     machine.stop_auditing("gone\u{1b}[31m red");
 
-    exchange(&tunnel(&machine, Some(prompter.clone()))).expect("answered");
+    exchange(&tunnel(&machine, Some(sink.clone()))).expect("answered");
 
-    assert_eq!(prompter.unaudited()[0].detail, "gone [31m red");
+    assert_eq!(sink.unaudited()[0].detail, "gone [31m red");
 }

@@ -50,6 +50,9 @@ pub(super) struct ScriptFake {
     pub(super) interrupts: AtomicUsize,
     fail_interrupt: std::sync::atomic::AtomicBool,
     factory: Option<FakeFactory>,
+    /// The machine that ran every statement without an audit row, when the
+    /// test says so.
+    unaudited_on: Mutex<Option<String>>,
 }
 
 impl ScriptFake {
@@ -69,6 +72,7 @@ impl ScriptFake {
             interrupts: AtomicUsize::new(0),
             fail_interrupt: std::sync::atomic::AtomicBool::new(false),
             factory: None,
+            unaudited_on: Mutex::new(None),
         })
     }
 
@@ -93,6 +97,7 @@ impl ScriptFake {
                 during_run: Mutex::new(None),
                 interrupts: AtomicUsize::new(0),
                 fail_interrupt: std::sync::atomic::AtomicBool::new(false),
+                unaudited_on: Mutex::new(None),
                 factory: Some(FakeFactory {
                     session,
                     probe: Arc::clone(&probe),
@@ -120,6 +125,14 @@ impl ScriptFake {
             .lock()
             .map(|log| log.clone())
             .unwrap_or_default()
+    }
+
+    /// From now on every statement answers as run by `machine` without an
+    /// audit row.
+    pub(super) fn stop_auditing_on(&self, machine: &str) {
+        if let Ok(mut unaudited) = self.unaudited_on.lock() {
+            *unaudited = Some(machine.to_string());
+        }
     }
 
     pub(super) fn fail_interrupts(&self) {
@@ -195,7 +208,16 @@ impl Connection for ScriptFake {
 
         match message {
             Some(message) => Err(DbError::QueryFailed(FormattedError::new(message))),
-            None => Ok(QueryResult::empty()),
+            None => {
+                let mut result = QueryResult::empty();
+                if let Some(machine) = self.unaudited_on.lock().ok().and_then(|on| on.clone()) {
+                    result.set_audit_gap(Some(dbflux_core::AuditGap {
+                        machine,
+                        detail: "not written".to_string(),
+                    }));
+                }
+                Ok(result)
+            }
         }
     }
 
