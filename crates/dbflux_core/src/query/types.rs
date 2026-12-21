@@ -51,6 +51,52 @@ pub(crate) fn encode_unsupported_types(
     );
 }
 
+/// Replaces the notices in `metadata`; an empty input removes the entry and
+/// an emptied map, and other entries stay.
+pub(crate) fn encode_server_notices(
+    metadata: &mut Option<HashMap<String, serde_json::Value>>,
+    notices: impl IntoIterator<Item = ServerNotice>,
+) {
+    let notices: Vec<ServerNotice> = notices.into_iter().collect();
+
+    if notices.is_empty() {
+        if let Some(entries) = metadata.as_mut() {
+            entries.remove(SERVER_NOTICES_METADATA_KEY);
+            if entries.is_empty() {
+                *metadata = None;
+            }
+        }
+        return;
+    }
+
+    match serde_json::to_value(notices) {
+        Ok(value) => {
+            metadata
+                .get_or_insert_with(HashMap::new)
+                .insert(SERVER_NOTICES_METADATA_KEY.to_string(), value);
+        }
+        Err(error) => log::warn!("Failed to encode server notices: {error}"),
+    }
+}
+
+/// Removes the notices from `metadata` and returns them. A malformed entry is
+/// removed and reads as none.
+pub(crate) fn take_server_notices(
+    metadata: &mut Option<HashMap<String, serde_json::Value>>,
+) -> Vec<ServerNotice> {
+    let value = metadata
+        .as_mut()
+        .and_then(|entries| entries.remove(SERVER_NOTICES_METADATA_KEY));
+
+    if metadata.as_ref().is_some_and(HashMap::is_empty) {
+        *metadata = None;
+    }
+
+    value
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
 pub(crate) fn take_unsupported_types(
     metadata: &mut Option<HashMap<String, serde_json::Value>>,
 ) -> Vec<String> {
@@ -552,26 +598,7 @@ impl QueryResult {
     /// Replaces the server notices attached to this result. An empty input
     /// removes the entry; unrelated `metadata_extra` entries are preserved.
     pub fn set_server_notices(&mut self, notices: impl IntoIterator<Item = ServerNotice>) {
-        let notices: Vec<ServerNotice> = notices.into_iter().collect();
-
-        if notices.is_empty() {
-            if let Some(metadata) = self.metadata_extra.as_mut() {
-                metadata.remove(SERVER_NOTICES_METADATA_KEY);
-                if metadata.is_empty() {
-                    self.metadata_extra = None;
-                }
-            }
-            return;
-        }
-
-        match serde_json::to_value(notices) {
-            Ok(value) => {
-                self.metadata_extra
-                    .get_or_insert_with(HashMap::new)
-                    .insert(SERVER_NOTICES_METADATA_KEY.to_string(), value);
-            }
-            Err(error) => log::warn!("Failed to encode server notices: {error}"),
-        }
+        encode_server_notices(&mut self.metadata_extra, notices);
     }
 
     /// Reads the server notices without consuming them. A missing or

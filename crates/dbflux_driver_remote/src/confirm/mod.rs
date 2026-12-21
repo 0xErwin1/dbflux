@@ -75,7 +75,23 @@ impl ConfirmationRequest {
     }
 }
 
-/// Asks the operator, and blocks until they answer.
+/// An action that ran on a machine and whose audit row the machine could not
+/// write: it is not in the machine's audit log. The machine says so next to its
+/// answer, and the operator must hear of it even when the answer holds no
+/// result to put a notice on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditUnavailable {
+    /// The machine that ran the action.
+    pub machine: String,
+    /// The profile the action ran on.
+    pub profile_name: String,
+    /// What the machine said, as printable text.
+    pub detail: String,
+}
+
+/// Asks the operator, and blocks until they answer. It is also where the
+/// tunnel tells the operator what a machine could not audit, because both are
+/// the machine speaking to the person at this desktop.
 ///
 /// It runs on the thread that made the request, which is a background thread:
 /// a driver call never runs on the UI's.
@@ -83,6 +99,18 @@ pub trait ConfirmationPrompter: Send + Sync {
     /// What the operator typed, or `None` when they declined or the question
     /// could not be asked.
     fn confirm(&self, request: ConfirmationRequest) -> Option<String>;
+
+    /// Tells the operator an action ran without an audit row. It must not
+    /// block: the request that carried it is waiting. An implementation that
+    /// cannot reach the operator keeps the trace in the log.
+    fn audit_unavailable(&self, notice: AuditUnavailable) {
+        log::warn!(
+            "{} ran an action on {} that is not in its audit log: {}",
+            notice.machine,
+            notice.profile_name,
+            notice.detail
+        );
+    }
 }
 
 const DANGEROUS_KINDS: [DangerousQueryKind; 17] = [

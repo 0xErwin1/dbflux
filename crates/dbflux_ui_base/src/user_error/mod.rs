@@ -4,6 +4,9 @@ use gpui::{App, AsyncApp};
 use uuid::Uuid;
 
 pub mod throttle;
+mod unaudited;
+
+pub use unaudited::{audit_unavailable_error, show_unaudited_actions};
 
 /// Coarse-grained taxonomy of user-visible failures.
 ///

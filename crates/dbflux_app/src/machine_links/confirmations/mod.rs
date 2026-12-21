@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use dbflux_driver_remote::{ConfirmationPrompter, ConfirmationRequest};
+use dbflux_driver_remote::{AuditUnavailable, ConfirmationPrompter, ConfirmationRequest};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 /// One question waiting for the operator.
@@ -70,16 +70,55 @@ pub struct RemoteConfirmations {
     sender: UnboundedSender<PendingConfirmation>,
     receiver: Mutex<Option<UnboundedReceiver<PendingConfirmation>>>,
     listening: AtomicBool,
+    notice_sender: UnboundedSender<AuditUnavailable>,
+    notice_receiver: Mutex<Option<UnboundedReceiver<AuditUnavailable>>>,
+    showing_notices: AtomicBool,
 }
 
 impl RemoteConfirmations {
     pub fn new() -> Arc<Self> {
         let (sender, receiver) = unbounded();
+        let (notice_sender, notice_receiver) = unbounded();
         Arc::new(Self {
             sender,
             receiver: Mutex::new(Some(receiver)),
             listening: AtomicBool::new(false),
+            notice_sender,
+            notice_receiver: Mutex::new(Some(notice_receiver)),
+            showing_notices: AtomicBool::new(false),
         })
+    }
+
+    /// The actions that ran on a machine without an audit row, for the one
+    /// place that tells the operator. Until it is taken a notice is only
+    /// logged, so nothing piles up for a window that does not exist.
+    pub fn take_notices(&self) -> Option<UnboundedReceiver<AuditUnavailable>> {
+        let notices = self
+            .notice_receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if notices.is_some() {
+            self.showing_notices.store(true, Ordering::SeqCst);
+        }
+        notices
+    }
+
+    /// Tells the place that shows the notices about an action that ran without
+    /// an audit row, or logs it when none shows them yet.
+    pub fn tell_unaudited(&self, notice: AuditUnavailable) {
+        if self.showing_notices.load(Ordering::SeqCst)
+            && self.notice_sender.unbounded_send(notice.clone()).is_ok()
+        {
+            return;
+        }
+
+        log::warn!(
+            "{} ran an action on {} that is not in its audit log: {}",
+            notice.machine,
+            notice.profile_name,
+            notice.detail
+        );
     }
 
     /// The questions, for the one place that shows them. Taking it is what
@@ -112,6 +151,10 @@ impl ConfirmationPrompter for RemoteConfirmations {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .ok()
             .flatten()
+    }
+
+    fn audit_unavailable(&self, notice: AuditUnavailable) {
+        self.tell_unaudited(notice);
     }
 }
 

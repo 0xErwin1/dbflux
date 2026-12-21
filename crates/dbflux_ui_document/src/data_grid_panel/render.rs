@@ -145,11 +145,34 @@ impl DataGridPanel {
     /// The server notices the result carries, one line each, as
     /// "WARNING: there is no transaction in progress".
     pub(super) fn server_notice_lines(&self) -> Vec<String> {
+        let unaudited_on = self.unaudited_machine();
+
         self.result
             .server_notices()
             .into_iter()
-            .map(|notice| format!("{}: {}", notice.severity, notice.message))
+            .map(|notice| {
+                let message = match &unaudited_on {
+                    Some(machine)
+                        if notice.message
+                            == dbflux_driver_remote::audit_unavailable_message(machine) =>
+                    {
+                        dbflux_i18n::t!("machines.audit_unavailable.footer", machine = machine)
+                    }
+                    _ => notice.message,
+                };
+                format!("{}: {}", notice.severity, message)
+            })
             .collect()
+    }
+
+    /// The machine that ran this result's statement without being able to
+    /// write its audit row, when it said so.
+    fn unaudited_machine(&self) -> Option<String> {
+        self.result
+            .metadata_extra
+            .as_ref()?
+            .get(dbflux_driver_remote::AUDIT_UNAVAILABLE_KEY)?;
+        self.result_machine()
     }
 
     /// The notices drawn in the body, under the statement line. Every other

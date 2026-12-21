@@ -731,6 +731,7 @@ impl Workspace {
         });
         let confirmations = app_state.read(cx).remote_confirmations().clone();
         remote_confirmation.update(cx, |modal, cx| modal.listen(&confirmations, window, cx));
+        dbflux_ui_base::user_error::show_unaudited_actions(&confirmations, cx);
         let modal_active_query = cx.new(crate::ui::overlays::modals::ModalActiveQuery::new);
         let modal_unsaved_changes = cx.new(crate::ui::overlays::modals::ModalUnsavedChanges::new);
         let modal_drop_table =

@@ -367,3 +367,97 @@ fn traced_event_without_an_environment_adds_no_environment_fields() {
 
     assert!(fields.keys().all(|key| !key.starts_with("environment")));
 }
+
+#[test]
+fn an_action_without_an_audit_row_is_a_warning_that_names_the_machine() {
+    let warning = audit_unavailable_error("vps-agents", "the audit row was not written");
+
+    assert_eq!(warning.kind, ErrorKind::Driver);
+    assert_eq!(warning.severity, EventSeverity::Warn);
+    assert_eq!(
+        warning.summary,
+        "vps-agents: the action ran, but it is not in its audit log"
+    );
+    let cause = warning.cause.expect("the machine's own words are kept");
+    assert!(cause.contains("vps-agents"), "{cause}");
+    assert!(cause.contains("not in that machine's audit log"), "{cause}");
+    assert!(cause.ends_with("the audit row was not written"), "{cause}");
+}
+
+#[test]
+fn the_audit_notice_strings_exist_in_every_shipped_language() {
+    for locale in ["en", "es", "ko", "zh_Hans"] {
+        for key in [
+            "machines.audit_unavailable.summary",
+            "machines.audit_unavailable.cause",
+            "machines.audit_unavailable.footer",
+        ] {
+            let text = dbflux_i18n::t!(key, locale = locale);
+
+            assert_ne!(text, format!("{locale}.{key}"), "{locale} lacks {key}");
+            assert!(
+                text.contains("%{machine}"),
+                "{locale} {key} names no machine"
+            );
+        }
+        let cause = dbflux_i18n::t!("machines.audit_unavailable.cause", locale = locale);
+        assert!(
+            cause.contains("%{detail}"),
+            "{locale} cause keeps no detail"
+        );
+    }
+}
+
+use gpui::AppContext as _;
+
+struct Host;
+
+#[gpui::test]
+fn an_action_a_machine_did_not_audit_becomes_a_warning_toast(cx: &mut gpui::TestAppContext) {
+    use dbflux_app::machine_links::AuditUnavailable;
+
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (app_state, host) = reporting_app(cx);
+    let confirmations = dbflux_app::machine_links::RemoteConfirmations::new();
+    let entity = cx.new(|_| Host);
+    entity.update(cx, |_, cx| show_unaudited_actions(&confirmations, cx));
+
+    confirmations.tell_unaudited(AuditUnavailable {
+        machine: "vps-agents".to_string(),
+        profile_name: "shop-eu".to_string(),
+        detail: "the audit row was not written".to_string(),
+    });
+    cx.run_until_parked();
+
+    assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
+    assert_eq!(
+        recorded_summaries(&app_state, cx),
+        ["vps-agents: the action ran, but it is not in its audit log"]
+    );
+}
+
+#[gpui::test]
+fn nothing_is_shown_before_anyone_listens_and_nothing_twice(cx: &mut gpui::TestAppContext) {
+    use dbflux_app::machine_links::AuditUnavailable;
+
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (_app_state, host) = reporting_app(cx);
+    let confirmations = dbflux_app::machine_links::RemoteConfirmations::new();
+    let notice = AuditUnavailable {
+        machine: "vps-agents".to_string(),
+        profile_name: "shop-eu".to_string(),
+        detail: "not written".to_string(),
+    };
+
+    confirmations.tell_unaudited(notice.clone());
+    cx.run_until_parked();
+    assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 0);
+
+    let entity = cx.new(|_| Host);
+    entity.update(cx, |_, cx| show_unaudited_actions(&confirmations, cx));
+    entity.update(cx, |_, cx| show_unaudited_actions(&confirmations, cx));
+    confirmations.tell_unaudited(notice);
+    cx.run_until_parked();
+
+    assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
+}

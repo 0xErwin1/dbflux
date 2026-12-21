@@ -355,6 +355,9 @@ pub(crate) struct MutationExecutor {
     spec: VisualMutationSpec,
     opts: MutationExecOptions,
     deps: MutationDeps,
+    /// The answers a machine gave with a notice on them: statements the run
+    /// sent that the machine could not write an audit row for.
+    noticed: std::sync::Mutex<Vec<dbflux_core::QueryResult>>,
 }
 
 impl MutationExecutor {
@@ -363,7 +366,49 @@ impl MutationExecutor {
         opts: MutationExecOptions,
         deps: MutationDeps,
     ) -> Self {
-        Self { spec, opts, deps }
+        Self {
+            spec,
+            opts,
+            deps,
+            noticed: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Sends one statement of the run. An answer that carries a server notice
+    /// is kept, rows aside, so the run can tell the operator what a machine
+    /// said about it: the statement ran, and it is not in the machine's audit
+    /// log. Every statement goes through here, including the ones whose answer
+    /// the run otherwise ignores.
+    #[allow(clippy::result_large_err)]
+    fn execute(
+        &self,
+        connection: &Arc<dyn Connection>,
+        request: &QueryRequest,
+    ) -> Result<dbflux_core::QueryResult, dbflux_core::DbError> {
+        let result = connection.execute(request)?;
+        if !result.server_notices().is_empty() {
+            let mut kept = dbflux_core::QueryResult::empty();
+            kept.set_server_notices(result.server_notices());
+            kept.metadata_extra
+                .get_or_insert_with(Default::default)
+                .extend(result.metadata_extra.clone().unwrap_or_default());
+            self.noticed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(kept);
+        }
+
+        Ok(result)
+    }
+
+    /// The answers that carried a notice, taken once the run is over.
+    pub(crate) fn take_noticed(&self) -> Vec<dbflux_core::QueryResult> {
+        std::mem::take(
+            &mut *self
+                .noticed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Execute the mutation as a single BEGIN / DML / COMMIT sequence.
@@ -437,7 +482,7 @@ impl MutationExecutor {
             && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
         {
             let lock_req = QueryRequest::new(lock_sql);
-            if let Err(e) = connection.execute(&lock_req) {
+            if let Err(e) = self.execute(&connection, &lock_req) {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                 self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -454,7 +499,7 @@ impl MutationExecutor {
         }
 
         let begin_req = QueryRequest::new(vocab.begin);
-        if let Err(e) = connection.execute(&begin_req) {
+        if let Err(e) = self.execute(&connection, &begin_req) {
             let err_msg = e.to_string();
             self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
             self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -464,7 +509,7 @@ impl MutationExecutor {
         // Site (c): cancel check after BEGIN, before DML (existing).
         if cancel.is_cancelled() {
             let rollback_req = QueryRequest::new(vocab.rollback);
-            if let Err(rb_err) = connection.execute(&rollback_req) {
+            if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                 let error = format!("ROLLBACK failed during cancellation after BEGIN: {rb_err}");
                 self.emit_failure_event(&run_id, op_kind, &table_name, &error);
                 self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -480,10 +525,10 @@ impl MutationExecutor {
             && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
         {
             let lock_req = QueryRequest::new(lock_sql);
-            if let Err(e) = connection.execute(&lock_req) {
+            if let Err(e) = self.execute(&connection, &lock_req) {
                 let err_msg = e.to_string();
                 let rollback_req = QueryRequest::new(vocab.rollback);
-                if let Err(rb_err) = connection.execute(&rollback_req) {
+                if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                     log::warn!("ROLLBACK failed after lock_timeout error: {}", rb_err);
                 }
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -494,13 +539,13 @@ impl MutationExecutor {
 
         let dml_sql = inline_params(&generated.sql, &generated.params, connection.dialect());
         let dml_req = QueryRequest::new(dml_sql);
-        let dml_result = connection.execute(&dml_req);
+        let dml_result = self.execute(&connection, &dml_req);
 
         match dml_result {
             Err(e) => {
                 let err_msg = e.to_string();
                 let rollback_req = QueryRequest::new(vocab.rollback);
-                if let Err(rb_err) = connection.execute(&rollback_req) {
+                if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                     log::warn!("ROLLBACK failed during error recovery: {}", rb_err);
                 }
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -514,7 +559,7 @@ impl MutationExecutor {
                 // DML has mutated rows but we haven't committed. ROLLBACK discards the changes.
                 if cancel.is_cancelled() {
                     let rollback_req = QueryRequest::new(vocab.rollback);
-                    if let Err(rb_err) = connection.execute(&rollback_req) {
+                    if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                         let error =
                             format!("ROLLBACK failed during cancellation after DML: {rb_err}");
                         self.emit_failure_event(&run_id, op_kind, &table_name, &error);
@@ -527,7 +572,7 @@ impl MutationExecutor {
                 }
 
                 let commit_req = QueryRequest::new(vocab.commit);
-                if let Err(e) = connection.execute(&commit_req) {
+                if let Err(e) = self.execute(&connection, &commit_req) {
                     let err_msg = e.to_string();
                     self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                     self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -628,7 +673,7 @@ impl MutationExecutor {
             && let Some(lock_sql) = v.autocommit_lock_timeout_sql(ms)
         {
             let lock_req = QueryRequest::new(lock_sql);
-            if let Err(e) = connection.execute(&lock_req) {
+            if let Err(e) = self.execute(&connection, &lock_req) {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                 self.reset_autocommit_lock_timeout_if_needed(v, &connection);
@@ -642,7 +687,7 @@ impl MutationExecutor {
         let dml_sql = inline_params(&generated.sql, &generated.params, connection.dialect());
         let dml_req = QueryRequest::new(dml_sql);
 
-        match connection.execute(&dml_req) {
+        match self.execute(&connection, &dml_req) {
             Err(e) => {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -876,7 +921,7 @@ impl MutationExecutor {
 
             let select_req = QueryRequest::new(inline_params(&select_sql, &select_params, dialect));
 
-            let pk_rows = match connection.execute(&select_req) {
+            let pk_rows = match self.execute(&connection, &select_req) {
                 Ok(r) => r.rows,
                 Err(e) => {
                     let err_msg = e.to_string();
@@ -913,7 +958,7 @@ impl MutationExecutor {
                 && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
             {
                 let lock_req = QueryRequest::new(lock_sql);
-                if let Err(e) = connection.execute(&lock_req) {
+                if let Err(e) = self.execute(&connection, &lock_req) {
                     let err_msg = e.to_string();
                     self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                     self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -945,7 +990,7 @@ impl MutationExecutor {
             }
 
             let begin_req = QueryRequest::new(vocab.begin);
-            if let Err(e) = connection.execute(&begin_req) {
+            if let Err(e) = self.execute(&connection, &begin_req) {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                 self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -957,10 +1002,10 @@ impl MutationExecutor {
                 && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
             {
                 let lock_req = QueryRequest::new(lock_sql);
-                if let Err(e) = connection.execute(&lock_req) {
+                if let Err(e) = self.execute(&connection, &lock_req) {
                     let err_msg = e.to_string();
                     let rollback_req = QueryRequest::new(vocab.rollback);
-                    if let Err(rb_err) = connection.execute(&rollback_req) {
+                    if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                         log::warn!("ROLLBACK failed after lock_timeout error: {}", rb_err);
                     }
                     self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -971,13 +1016,13 @@ impl MutationExecutor {
 
             let dml_req =
                 QueryRequest::new(inline_params(&generated.sql, &generated.params, dialect));
-            let dml_result = connection.execute(&dml_req);
+            let dml_result = self.execute(&connection, &dml_req);
 
             match dml_result {
                 Err(e) => {
                     let err_msg = e.to_string();
                     let rollback_req = QueryRequest::new(vocab.rollback);
-                    if let Err(rb_err) = connection.execute(&rollback_req) {
+                    if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                         log::warn!("ROLLBACK failed during chunk error recovery: {}", rb_err);
                     }
 
@@ -1007,7 +1052,7 @@ impl MutationExecutor {
                     // DML mutated rows but they're uncommitted — ROLLBACK discards them.
                     if cancel.is_cancelled() {
                         let rollback_req = QueryRequest::new(vocab.rollback);
-                        if let Err(rb_err) = connection.execute(&rollback_req) {
+                        if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                             let error = format!(
                                 "ROLLBACK failed during cancellation after chunk DML: {rb_err}"
                             );
@@ -1036,7 +1081,7 @@ impl MutationExecutor {
                     }
 
                     let commit_req = QueryRequest::new(vocab.commit);
-                    if let Err(e) = connection.execute(&commit_req) {
+                    if let Err(e) = self.execute(&connection, &commit_req) {
                         let err_msg = e.to_string();
                         self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                         self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -1117,7 +1162,7 @@ impl MutationExecutor {
             && let Some(reset_sql) = vocab.lock_timeout_reset_sql
         {
             let reset_req = dbflux_core::QueryRequest::new(reset_sql);
-            if let Err(e) = connection.execute(&reset_req) {
+            if let Err(e) = self.execute(connection, &reset_req) {
                 log::warn!(
                     "lock_timeout reset failed (connection may retain previous timeout): {}",
                     e
@@ -1140,7 +1185,7 @@ impl MutationExecutor {
             && let Some(reset_sql) = vocab.autocommit_lock_timeout_reset_sql
         {
             let reset_req = dbflux_core::QueryRequest::new(reset_sql);
-            if let Err(e) = connection.execute(&reset_req) {
+            if let Err(e) = self.execute(connection, &reset_req) {
                 log::warn!(
                     "autocommit lock_timeout reset failed (connection may retain previous timeout): {}",
                     e
@@ -1240,6 +1285,7 @@ mod tests {
             cancel_outcomes: Mutex<Vec<dbflux_core::CancelOutcome>>,
             pk_batches: Mutex<Vec<Vec<Vec<Value>>>>,
             dml_affected_rows: u64,
+            unaudited_on: Mutex<Option<String>>,
         }
 
         impl RecordingConnection {
@@ -1261,7 +1307,14 @@ mod tests {
                     cancel_outcomes: Mutex::new(Vec::new()),
                     pk_batches: Mutex::new(Vec::new()),
                     dml_affected_rows,
+                    unaudited_on: Mutex::new(None),
                 })
+            }
+
+            /// From now on every answer says the named machine ran the
+            /// statement without being able to write its audit row.
+            pub(super) fn stop_auditing_on(&self, machine: &str) {
+                *self.unaudited_on.lock().unwrap() = Some(machine.to_string());
             }
 
             pub(super) fn recorded_calls(&self) -> Vec<String> {
@@ -1337,6 +1390,15 @@ mod tests {
                     || sql_upper.starts_with("INSERT")
                 {
                     result.affected_rows = Some(self.dml_affected_rows);
+                }
+                if let Some(machine) = self.unaudited_on.lock().unwrap().as_ref() {
+                    result.set_server_notices([dbflux_core::ServerNotice {
+                        severity: "WARNING".to_string(),
+                        message: format!("{machine} ran this without an audit row"),
+                    }]);
+                    let extra = result.metadata_extra.get_or_insert_with(Default::default);
+                    extra.insert("remote_machine".to_string(), machine.clone().into());
+                    extra.insert("remote_audit_unavailable".to_string(), "not written".into());
                 }
                 Ok(result)
             }
@@ -4044,6 +4106,59 @@ mod tests {
                 "expected Success(13); got: {:?}",
                 result
             );
+        }
+
+        #[test]
+        fn every_statement_a_machine_could_not_audit_is_kept_for_the_operator() {
+            for mode in [
+                ExecutionMode::DirectAutocommit,
+                ExecutionMode::SingleTransaction,
+            ] {
+                let conn = RecordingConnection::new(DbKind::Postgres, 4);
+                conn.stop_auditing_on("vps-agents");
+                let opts = MutationExecOptions::new(mode, 5_000, None, 3_000);
+                let executor = MutationExecutor::new(
+                    make_delete_spec("logs"),
+                    opts,
+                    make_deps_no_sink(conn.clone()),
+                );
+
+                let outcome = match mode {
+                    ExecutionMode::DirectAutocommit => executor.run_direct(&no_cancel()),
+                    _ => executor.run_single_tx(&no_cancel()),
+                };
+
+                assert!(matches!(
+                    outcome,
+                    Ok(MutationOutcome::Success { rows_affected: 4 })
+                ));
+                let noticed = executor.take_noticed();
+                assert_eq!(
+                    noticed.len(),
+                    conn.recorded_calls().len(),
+                    "{mode:?}: BEGIN, the write and COMMIT each said it: {:?}",
+                    conn.recorded_calls()
+                );
+                assert!(
+                    noticed
+                        .iter()
+                        .all(|result| result.server_notices().len() == 1)
+                );
+                assert!(executor.take_noticed().is_empty(), "taken once");
+            }
+        }
+
+        #[test]
+        fn an_audited_run_keeps_nothing_for_the_operator() {
+            let conn = RecordingConnection::new(DbKind::Postgres, 4);
+            let opts =
+                MutationExecOptions::new(ExecutionMode::DirectAutocommit, 5_000, None, 3_000);
+            let executor =
+                MutationExecutor::new(make_delete_spec("logs"), opts, make_deps_no_sink(conn));
+
+            executor.run_direct(&no_cancel()).expect("the run succeeds");
+
+            assert!(executor.take_noticed().is_empty());
         }
 
         // F-R2-5: MySQL lock_timeout must be emitted BEFORE START TRANSACTION.

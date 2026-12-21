@@ -57,7 +57,7 @@ pub use approvals::{
 };
 pub use argv::{UnsafeSshPath, ssh_argv};
 pub use backoff::{Backoff, BackoffPolicy, Clock, TokioClock};
-pub use client::{ClientConfig, ClientError, OperatorClient, ServerHello};
+pub use client::{ClientConfig, ClientError, Noticed, OperatorClient, ServerHello};
 pub use connector::{Connector, ExitReport, SshConnector, Transport, TransportProcess};
 pub use copy::{
     BastionLine, CarriedFileRef, CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource,

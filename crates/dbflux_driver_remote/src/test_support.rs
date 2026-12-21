@@ -14,7 +14,7 @@ use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, StatementConfirmation
 use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
 
 use crate::RemoteDriver;
-use crate::confirm::{ConfirmationPrompter, ConfirmationRequest};
+use crate::confirm::{AuditUnavailable, ConfirmationPrompter, ConfirmationRequest};
 use crate::transport::{RemoteTransport, TransportError};
 
 type Script = dyn FnMut(&DriverRequestBody, Option<&StatementConfirmation>) -> OperatorReply + Send;
@@ -29,6 +29,9 @@ pub(crate) struct FakeMachine {
     tunnelled: Mutex<Vec<Seen>>,
     operations: Mutex<Vec<OperatorOp>>,
     pages: Mutex<std::collections::VecDeque<OperatorReply>>,
+    /// What the machine says next to every answer from now on: its audit row
+    /// could not be written.
+    unaudited: Mutex<Option<String>>,
 }
 
 impl FakeMachine {
@@ -54,7 +57,14 @@ impl FakeMachine {
             tunnelled: Mutex::new(Vec::new()),
             operations: Mutex::new(Vec::new()),
             pages: Mutex::new(std::collections::VecDeque::new()),
+            unaudited: Mutex::new(None),
         })
+    }
+
+    /// From now on the machine answers every request with its
+    /// `audit_unavailable` notice.
+    pub(crate) fn stop_auditing(&self, notice: &str) {
+        *lock(&self.unaudited) = Some(notice.to_string());
     }
 
     /// The answers `fetch_page` gives, in order.
@@ -120,6 +130,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl RemoteTransport for FakeMachine {
+    fn request_noticed(
+        &self,
+        op: OperatorOp,
+    ) -> Result<(OperatorReply, Option<String>), TransportError> {
+        let notice = lock(&self.unaudited).clone();
+        self.request(op).map(|reply| (reply, notice))
+    }
+
     fn request(&self, op: OperatorOp) -> Result<OperatorReply, TransportError> {
         lock(&self.operations).push(op.clone());
 
@@ -214,6 +232,7 @@ pub(crate) fn driver(
 pub(crate) struct FakePrompter {
     answer: Option<String>,
     asked: Mutex<Vec<ConfirmationRequest>>,
+    unaudited: Mutex<Vec<AuditUnavailable>>,
 }
 
 impl FakePrompter {
@@ -221,6 +240,7 @@ impl FakePrompter {
         Arc::new(Self {
             answer: Some(text.to_string()),
             asked: Mutex::new(Vec::new()),
+            unaudited: Mutex::new(Vec::new()),
         })
     }
 
@@ -228,11 +248,17 @@ impl FakePrompter {
         Arc::new(Self {
             answer: None,
             asked: Mutex::new(Vec::new()),
+            unaudited: Mutex::new(Vec::new()),
         })
     }
 
     pub(crate) fn asked(&self) -> Vec<ConfirmationRequest> {
         lock(&self.asked).clone()
+    }
+
+    /// The actions that ran without an audit row, as the operator was told.
+    pub(crate) fn unaudited(&self) -> Vec<AuditUnavailable> {
+        lock(&self.unaudited).clone()
     }
 }
 
@@ -240,6 +266,10 @@ impl ConfirmationPrompter for FakePrompter {
     fn confirm(&self, request: ConfirmationRequest) -> Option<String> {
         lock(&self.asked).push(request);
         self.answer.clone()
+    }
+
+    fn audit_unavailable(&self, notice: AuditUnavailable) {
+        lock(&self.unaudited).push(notice);
     }
 }
 

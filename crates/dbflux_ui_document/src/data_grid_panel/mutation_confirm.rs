@@ -978,7 +978,7 @@ impl DataGridPanel {
                 .spawn(async move {
                     let execute = move || {
                         let executor = MutationExecutor::new(spec, opts, deps);
-                        match mode {
+                        let outcome = match mode {
                             crate::labels::VisualMutationTaskMode::Chunked => {
                                 let pk_refs: Vec<&str> =
                                     pk_columns.iter().map(String::as_str).collect();
@@ -990,7 +990,8 @@ impl DataGridPanel {
                             crate::labels::VisualMutationTaskMode::SingleTransaction => {
                                 executor.run_single_tx(&cancel_handle)
                             }
-                        }
+                        };
+                        (outcome, executor.take_noticed())
                     };
                     #[cfg(all(test, feature = "telemetry"))]
                     return super::tests::run_builder_fixture_worker(execute).await;
@@ -998,6 +999,11 @@ impl DataGridPanel {
                     execute()
                 })
                 .await;
+
+            let (result, mut noticed) = result;
+            crate::result_warnings::handoff_mutation_statement_results(&mut noticed, |warning| {
+                report_error_async(warning, cx)
+            });
 
             #[cfg(feature = "telemetry")]
             let run = {

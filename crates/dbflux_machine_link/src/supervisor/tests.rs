@@ -259,6 +259,24 @@ async fn a_machine_connects_and_serves_requests() {
 }
 
 #[tokio::test]
+async fn a_request_noticed_on_the_link_carries_the_audit_notice() {
+    let fixture = start(vec![Step::Serve(Script::AuditUnavailable(
+        "not written".to_string(),
+    ))]);
+    reaches(&fixture.link, LinkState::is_connected).await;
+
+    let (reply, notice) = fixture
+        .link
+        .request_noticed(OperatorOp::ListProfiles)
+        .await
+        .expect("reply");
+
+    assert!(matches!(reply, OperatorReply::Profiles { .. }));
+    assert_eq!(notice.as_deref(), Some("not written"));
+    fixture.link.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_first_published_state_is_connecting() {
     let fixture = start(vec![Step::Serve(Script::Normal)]);
 

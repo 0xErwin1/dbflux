@@ -17,12 +17,15 @@ mod language;
 mod session;
 mod transport;
 
-pub use confirm::{ConfirmationPrompter, ConfirmationRequest};
+pub use confirm::{AuditUnavailable, ConfirmationPrompter, ConfirmationRequest};
 pub use dbflux_ipc::daemon_socket::{MAX_RETAINED_BYTES, MAX_RETAINED_ROWS};
 pub use dialect::MetadataSqlDialect;
 pub use driver::{RemoteDriver, remote_metadata};
 pub use errors::sanitize as sanitize_machine_text;
-pub use session::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY};
+pub use session::{
+    AUDIT_UNAVAILABLE_KEY, CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY,
+    MACHINE_KEY, audit_unavailable_message,
+};
 pub use transport::{RemoteTransport, TransportError};
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
 pub use dbflux_machine_link::LinkState;
 use dbflux_machine_link::{
     EnrollmentError, LinkError, LinksError, MachineLink, MachineLinks, MachineRecord, NewMachine,
-    PendingEnrollment,
+    Noticed, PendingEnrollment,
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{broadcast, watch};
@@ -29,6 +29,7 @@ mod remote;
 mod transport;
 
 pub use confirmations::{PendingConfirmation, RemoteConfirmations};
+pub use dbflux_driver_remote::AuditUnavailable;
 pub use dbflux_machine_link::{LinkEvent, PinProblem, StoreView, UnreachableReason};
 pub use health::{MachineHealth, MachineHealthWatch};
 pub use remote::{RemoteProfileEntry, RemoteProfiles};
@@ -301,6 +302,26 @@ impl MachinesHost {
         self.runtime().spawn(async move {
             match link {
                 Some(link) => link.request(op).await,
+                None => Err(LinkError::NotConnected),
+            }
+        })
+    }
+
+    /// Like [`Self::request`], and the answer also carries the machine's
+    /// `audit_unavailable` notice when its reply had one: the action ran and
+    /// its audit row could not be written.
+    pub fn request_noticed(
+        &self,
+        machine_id: &str,
+        op: OperatorOp,
+    ) -> JoinHandle<Result<Noticed, LinkError>> {
+        let link = self
+            .live()
+            .get(machine_id)
+            .and_then(|live| live.link.clone());
+        self.runtime().spawn(async move {
+            match link {
+                Some(link) => link.request_noticed(op).await,
                 None => Err(LinkError::NotConnected),
             }
         })
