@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use reqwest::header::HeaderMap;
+use dbflux_egress_http::client::HeaderMap;
 
 use super::ProtocolFlavor;
 

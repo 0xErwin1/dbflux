@@ -100,7 +100,8 @@ fn write_v2_line_protocol(
     bucket: &str,
     lines: &str,
 ) -> Result<(), DbError> {
-    let client = reqwest::blocking::Client::builder()
+    let client = dbflux_egress_http::client::Client::builder()
+        .allow_plain_http()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| DbError::connection_failed(e.to_string()))?;
@@ -133,7 +134,8 @@ fn write_v2_line_protocol(
 
 /// Write line-protocol data to InfluxDB v1 via the `/write` endpoint.
 fn write_v1_line_protocol(endpoint: &str, database: &str, lines: &str) -> Result<(), DbError> {
-    let client = reqwest::blocking::Client::builder()
+    let client = dbflux_egress_http::client::Client::builder()
+        .allow_plain_http()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| DbError::connection_failed(e.to_string()))?;
@@ -166,7 +168,8 @@ fn write_v1_line_protocol(endpoint: &str, database: &str, lines: &str) -> Result
 /// the JSON body, so the status alone does not prove the database exists. A
 /// write sent before the server lists it fails with "database not found".
 fn setup_v1_database(endpoint: &str, database: &str) -> Result<(), DbError> {
-    let client = reqwest::blocking::Client::builder()
+    let client = dbflux_egress_http::client::Client::builder()
+        .allow_plain_http()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|error| DbError::connection_failed(error.to_string()))?;
@@ -189,7 +192,7 @@ fn setup_v1_database(endpoint: &str, database: &str) -> Result<(), DbError> {
 }
 
 fn v1_statement(
-    client: &reqwest::blocking::Client,
+    client: &dbflux_egress_http::client::Client,
     endpoint: &str,
     statement: &str,
 ) -> Result<serde_json::Value, DbError> {

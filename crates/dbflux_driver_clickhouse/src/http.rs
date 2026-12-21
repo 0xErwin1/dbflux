@@ -2,9 +2,9 @@ use std::io::{BufRead, Read};
 use std::time::Duration;
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
-use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{CONTENT_LENGTH, HeaderMap};
-use reqwest::{Url, redirect::Policy};
+use dbflux_egress_http::EgressPolicy;
+use dbflux_egress_http::client::header::CONTENT_LENGTH;
+use dbflux_egress_http::client::{Client, HeaderMap, RequestBuilder, Response, Url};
 use thiserror::Error;
 
 const MAX_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
@@ -64,8 +64,12 @@ impl ClickHouseHttpClient {
         password: Option<SecretString>,
         default_database: String,
         timeout: Duration,
+        egress: &EgressPolicy,
     ) -> Result<Self, ClickHouseHttpError> {
         let mut endpoint = parse_endpoint(endpoint)?;
+        egress
+            .check_endpoint(&endpoint)
+            .map_err(|refusal| ClickHouseHttpError::InvalidEndpoint(refusal.to_string()))?;
         let has_password = password
             .as_ref()
             .is_some_and(|password| !password.expose_secret().is_empty());
@@ -76,12 +80,12 @@ impl ClickHouseHttpClient {
         }
         endpoint.set_query(None);
 
-        let client = Client::builder()
+        // Redirects are never followed: the shared client returns a 3xx as
+        // the response, so credentials cannot leave the configured server.
+        let client = egress
+            .client_builder()
             .timeout(timeout)
             .gzip(true)
-            .tcp_nodelay(true)
-            .use_rustls_tls()
-            .redirect(Policy::none())
             .user_agent(dbflux_core::client_identity())
             .build()
             .map_err(|error| ClickHouseHttpError::Transport(error.to_string()))?;
@@ -525,7 +529,8 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 mod tests {
     use super::{ClickHouseHttpClient, ClickHouseHttpError, read_limited_rows, success_exception};
     use dbflux_core::secrecy::SecretString;
-    use reqwest::header::{HeaderMap, HeaderValue};
+    use dbflux_egress_http::EgressPolicy;
+    use dbflux_egress_http::client::{HeaderMap, HeaderValue};
     use std::time::Duration;
 
     fn client(url: &str) -> Result<ClickHouseHttpClient, ClickHouseHttpError> {
@@ -535,6 +540,7 @@ mod tests {
             Some(SecretString::from("secret".to_string())),
             "default".to_string(),
             Duration::from_secs(1),
+            &EgressPolicy::desktop(),
         )
     }
 
@@ -583,6 +589,7 @@ mod tests {
             Some(SecretString::from(String::new())),
             "default".to_string(),
             Duration::from_secs(1),
+            &EgressPolicy::desktop(),
         );
         assert!(result.is_ok());
     }

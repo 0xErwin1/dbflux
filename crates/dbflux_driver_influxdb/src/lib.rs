@@ -23,4 +23,5 @@ pub mod metadata;
 pub mod parser;
 pub mod query_generator;
 
+pub use dbflux_egress_http::STRICT_EGRESS_TLS_SETTING;
 pub use driver::{INFLUXDB_FORM, INFLUXDB_METADATA, InfluxDriver};

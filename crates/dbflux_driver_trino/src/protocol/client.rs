@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbflux_core::QueryHandle;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
-use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::{Url, redirect::Policy};
+use dbflux_egress_http::EgressPolicy;
+use dbflux_egress_http::client::header::RETRY_AFTER;
+use dbflux_egress_http::client::{Client, RequestBuilder, Response, Url};
 
 use super::retry::{MAX_ATTEMPTS, RequestKind, retry_delay};
 use super::session::SessionState;
@@ -25,6 +26,9 @@ pub struct ProtocolSettings {
     pub catalog: Option<String>,
     pub schema: Option<String>,
     pub timeout: Duration,
+    /// How the client reaches the coordinator: the desktop's, or the strict
+    /// egress of a daemon, through the hop the profile names.
+    pub egress: EgressPolicy,
 }
 
 /// Per-statement inputs that do not belong to the session.
@@ -287,12 +291,14 @@ impl ProtocolClient {
             .pop_if_empty()
             .extend(["v1", "statement"]);
 
-        let http = Client::builder()
+        // Redirects are never followed: the client is the facade's, which
+        // returns a 3xx as the response, so credentials cannot leave the
+        // coordinator the profile names.
+        let http = settings
+            .egress
+            .client_builder()
             .timeout(settings.timeout)
             .gzip(true)
-            .tcp_nodelay(true)
-            .use_rustls_tls()
-            .redirect(Policy::none())
             .user_agent(dbflux_core::client_identity())
             .build()
             .map_err(|error| ProtocolError::Transport(error.to_string()))?;
@@ -407,7 +413,11 @@ impl ProtocolClient {
             if let Some(error) = page.error {
                 return Err(ProtocolError::Query(error.into()));
             }
-            let next_uri = page.next_uri.as_deref().map(parse_next_uri).transpose()?;
+            let next_uri = page
+                .next_uri
+                .as_deref()
+                .map(|uri| parse_next_uri(uri, &self.transport.statement_url))
+                .transpose()?;
             let rows_dropped = collector.absorb(page.columns, page.data, page.update_count);
 
             let Some(next_uri) = next_uri else {
@@ -510,7 +520,7 @@ impl Transport {
                 .map_err(|error| ProtocolError::Transport(error.to_string()))?;
             let retry_after = response
                 .headers()
-                .get(reqwest::header::RETRY_AFTER)
+                .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok());
             let delay = retry_delay(
                 kind,
@@ -648,9 +658,27 @@ fn read_error_body(response: Response) -> String {
         .collect()
 }
 
-fn parse_next_uri(uri: &str) -> Result<Url, ProtocolError> {
-    Url::parse(uri)
-        .map_err(|_| ProtocolError::Protocol("the server sent an invalid nextUri".to_string()))
+/// Reads a `nextUri`. A coordinator behind a TLS-terminating front that does
+/// not forward the original scheme builds its `nextUri` from the request it
+/// saw, so it says `http://` for the host and port the client reached over
+/// `https://`. That one case is read as the `https://` URI: it is the same
+/// origin the client already talks to, and upgrading a scheme can only protect
+/// the exchange. A different host or port is left alone, and so stays
+/// `http://`, which strict egress refuses and which carries no credentials.
+fn parse_next_uri(uri: &str, statement_url: &Url) -> Result<Url, ProtocolError> {
+    let mut next = Url::parse(uri)
+        .map_err(|_| ProtocolError::Protocol("the server sent an invalid nextUri".to_string()))?;
+    let names_the_same_server = next.scheme() == "http"
+        && statement_url.scheme() == "https"
+        && next.host_str() == statement_url.host_str()
+        && next.port().is_some()
+        && next.port() == statement_url.port_or_known_default();
+    if names_the_same_server && next.set_scheme("https").is_err() {
+        return Err(ProtocolError::Protocol(
+            "the server sent an invalid nextUri".to_string(),
+        ));
+    }
+    Ok(next)
 }
 
 fn same_origin(left: &Url, right: &Url) -> bool {

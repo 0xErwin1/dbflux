@@ -266,6 +266,10 @@ loopback exception below.
   TLS verified against the service's host name, with the refusals listed under
   [AWS drivers](#aws-drivers) below. The daemon removes `egress_tunnel_loopback`
   from these profiles too.
+- Trino, Presto, InfluxDB and ClickHouse profiles get the same `egress_tls = "true"`,
+  which makes the driver accept an `https://` URL only, with TLS verified against the
+  URL's host name, as described under [HTTP drivers](#http-drivers) below. The daemon
+  removes `egress_tunnel_loopback` from these profiles too.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is admitted by this TLS rule only
@@ -281,7 +285,7 @@ loopback exception below.
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
   stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift, SQL
-  Server, Redis and the AWS SDK drivers, and they all have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  Server, Redis, the AWS SDK drivers and the HTTP drivers, and they all have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
   the waiver never applies to them and they connect only over verified TLS. No driver
   takes the exception through a tunnel today.
 
@@ -298,8 +302,8 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3 and AWS
-  Secrets Manager. Every other driver is refused with
+  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3, AWS Secrets
+  Manager, Trino, Presto, InfluxDB and ClickHouse. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -336,7 +340,7 @@ the hop only relays bytes.
     answers with this reason too). `copy_profile` refuses such a proxy the same way and
     stores nothing, and the desktop's copy preview lists it as a blocking reason. There is no
     exception and no option: put the login on an HTTPS proxy, drop it, or use an SSH
-    tunnel. A proxy without a login is dialled as before, and the audit row's `via`
+    tunnel. This is the daemon's rule: the desktop's own HTTP drivers send a login that an environment or system proxy carries (`http://user:pass@…`, `socks5://user:pass@…`), as they always did. A proxy without a login is dialled as before, and the audit row's `via`
     (`HTTPS CONNECT proxy host:port`) never carries a credential.
 - **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
   host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is
@@ -453,6 +457,44 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   certificate) each stop the daemon with the key named; put the authority that signed
   the endpoint's certificate in the file, not the endpoint's own certificate.
   Leave it out to trust the bundled roots only.
+
+### HTTP drivers
+
+Trino, Presto, InfluxDB and ClickHouse speak HTTP. They share one blocking HTTP client
+(`dbflux_egress_http::client`, built on hyper and the same connector as the AWS drivers)
+on every path, the desktop's included, and in daemon mode it runs under strict egress:
+
+- **Connection.** The client asks the profile's hop for a stream to the URL's real
+  `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS over it with
+  that host name as the server name, so the hop only relays bytes and no local port is
+  bound. A profile with no hop connects directly with the same client. Certificates are
+  verified against the bundled web PKI roots and the daemon's
+  [`egress_ca_file`](#aws-drivers), which applies to these drivers too; there is no
+  setting that skips verification. The proxy environment variables (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) and the macOS and Windows system proxy settings
+  are never read: a hop is the profile's, not the environment's. (The desktop reads them:
+  a variable wins over the system setting of its own kind, the system fills what the
+  variables leave unset, and `ALL_PROXY` serves a scheme without a proxy of its own;
+  HTTP, SOCKS5 and `https://` proxies are supported, an `https://` proxy on a Unix host
+  only, and refused with its reason elsewhere.)
+- **`https://` only.** Under `egress_tls = "true"` a URL that is not `https://` is refused
+  before anything is dialled, naming the host. The desktop's exceptions do not exist here:
+  Trino, Presto and ClickHouse accept `http://` on the desktop for a loopback address or
+  without a password, and InfluxDB accepts it unconditionally; a daemon refuses all of them.
+  A flag that is neither `true` nor `false` refuses the connection instead of leaving it
+  open. Handing a driver a hop always means strict, whatever the profile says.
+- **Redirects.** None are followed on any path: a 3xx is returned as the response, so a
+  token or a password cannot be replayed to another host. (InfluxDB used to follow up to
+  ten redirects on the desktop.)
+- **Trino and Presto `nextUri`.** A coordinator behind a TLS terminator that does not
+  forward the original scheme names itself as `http://` in `nextUri`. A `nextUri` that
+  names the same host and explicit port as the URL the client reached over `https://` is
+  read as `https://`, and the credentials follow it, as they do for any `nextUri` of the
+  configured origin. A `nextUri` for another host or port stays as it is: it is polled
+  without credentials, and strict egress refuses it when it is not `https://`.
+- **Cancel.** A cancel (Trino and Presto send `DELETE` to the latest `nextUri`) opens its
+  own stream through the same hop. ClickHouse stops a read-only query when the client closes
+  the connection, which dropping the response does; InfluxDB has no cancel request.
 
 ### Copying a profile with an SSH tunnel
 

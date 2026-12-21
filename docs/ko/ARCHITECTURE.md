@@ -115,7 +115,7 @@ flowchart TB
 
 - 언어: Rust 2024 에디션 (crates/dbflux/Cargo.toml).
 - UI: `gpui`, `gpui-component` (Cargo.toml).
-- 데이터베이스: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql` (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb` (DynamoDB), 그리고 `reqwest`를 통한 HTTP (ClickHouse) (Cargo.toml).
+- 데이터베이스: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql` (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb` (DynamoDB), 그리고 공유 `dbflux_egress_http` 클라이언트를 통한 HTTP (ClickHouse, Trino, Presto, InfluxDB) (Cargo.toml).
 - AWS 인증/통합: `aws-config`, `aws-sdk-sso`, `aws-sdk-ssooidc`, `aws-sdk-sts`, `aws-sdk-secretsmanager`, `aws-sdk-ssm` (`dbflux_aws`).
 - IPC/RPC: `interprocess` 로컬 소켓 + `postcard` 메시지 프레이밍 (`dbflux_ipc`, `dbflux_driver_ipc`, `dbflux_driver_host`).
 - SSH: `dbflux_ssh`를 통한 `ssh2` (crates/dbflux_ssh/src/lib.rs).
@@ -518,7 +518,7 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT 프록시 터널
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP 핸드셰이크, 터널 루프
-  dbflux_egress_http/       # 제공된 스트림 위의 검증된 TLS hyper 커넥터 (GPUI 없음)
+  dbflux_egress_http/       # 제공된 스트림 위의 검증된 TLS hyper 커넥터와 HTTP 드라이버가 공유하는 블로킹 HTTP 클라이언트 (GPUI 없음)
     src/connector.rs        # ProvidedStreamConnector: StreamDialer로 연결, 실제 호스트를 SNI로 하는 rustls
     src/tls.rs              # TlsSettings (웹 PKI 루트 + 선택적 인증 기관), install_process_authorities
   dbflux_ssh/               # SSH 터널 지원
@@ -766,7 +766,7 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - `adaptive_sleep()`: 유휴 시 50ms, 연결이 있을 때 1ms, 데이터가 전송된 경우 건너뜁니다.
 - `crates/dbflux_proxy/`: `TunnelConnector` 구현을 통한 SOCKS5 및 HTTP CONNECT 프록시 터널입니다.
 - `crates/dbflux_ssh/`: `TunnelConnector` 구현을 통한 SSH 터널입니다. libssh2 안전성을 위해 모든 SSH 작업은 단일 스레드로 직렬화됩니다.
-- `crates/dbflux_egress_http/`: 데몬의 HTTP 송신 경로입니다. `ProvidedStreamConnector`는 `StreamDialer`(프록시 또는 SSH 홉이며 로컬 리스너는 아님)에 실제 `host:port`로의 스트림을 요청하고, 그 호스트를 서버 이름으로 하여 그 위에서 rustls를 실행하는 hyper `Service<Uri>`입니다. 번들된 웹 PKI 루트와 데몬의 `egress_ca_file`에 대해 검증하며 검증을 생략할 방법은 없습니다. `dbflux_aws::egress`가 이를 바탕으로 AWS SDK의 HTTP 클라이언트(`AwsEgress`)를 만들고, DynamoDB, CloudWatch Logs, S3, AWS Secrets 드라이버가 데몬 모드에서 사용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요.
+- `crates/dbflux_egress_http/`: 데몬의 HTTP 송신 경로입니다. `ProvidedStreamConnector`는 `StreamDialer`(프록시 또는 SSH 홉이며 로컬 리스너는 아님)에 실제 `host:port`로의 스트림을 요청하고, 그 호스트를 서버 이름으로 하여 그 위에서 rustls를 실행하는 hyper `Service<Uri>`입니다. 번들된 웹 PKI 루트와 데몬의 `egress_ca_file`에 대해 검증하며 검증을 생략할 방법은 없습니다. `dbflux_aws::egress`가 이를 바탕으로 AWS SDK의 HTTP 클라이언트(`AwsEgress`)를 만들고, DynamoDB, CloudWatch Logs, S3, AWS Secrets 드라이버가 데몬 모드에서 사용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요. `client`는 Trino, Presto, InfluxDB, ClickHouse가 모든 경로에서 사용하는 작은 블로킹 HTTP 클라이언트입니다(이 커넥터 위의 hyper-util 레거시 클라이언트: 쿼리 쌍, 헤더, basic·bearer 인증, 바이트·JSON 본문, 타임아웃, gzip, keep-alive, 스트리밍 응답 본문, 리다이렉트 없음). 데몬에서는 엄격하게(`https://`만, 프로필의 홉을 통해, 환경 프록시 없음) 동작하고, 데스크톱에서는 `http://`를 허용하며 프록시 환경 변수와, macOS와 Windows에서는 시스템 프록시 설정을 따릅니다(HTTP, SOCKS5, `https://` 프록시. 마지막 것은 `dbflux_proxy`의 HTTPS CONNECT 다이얼을 통하며 Unix에서만 가능합니다). `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
 - 연결당 프록시와 SSH는 상호 배타적입니다(`ConnectProfileParams::execute()`에서 강제됩니다).
 - `dbflux_core`의 `CreateTunnelFn` 콜백은 순환 종속성을 피합니다: 실제 프록시 구현은 앱 크레이트가 제공합니다.
 
@@ -925,7 +925,7 @@ stateDiagram-v2
   - 데이터베이스를 스키마로 표현하지 않고 데이터베이스, 테이블, 뷰, 열, 엔진 메타데이터를 탐색합니다
   - 읽기 중심 SQL과 시각적 SELECT 생성을 지원하며, 구조화된 변경, DDL, 트랜잭션, SSH 터널링, 일반 쿼리 매개변수는 노출되지 않습니다
 - **Trino**: `crates/dbflux_driver_trino/` — Trino 코디네이터를 위한 `DatabaseCategory::Relational`, `QueryLanguage::Sql` 드라이버입니다:
-  - `reqwest`로 REST 클라이언트 프로토콜을 사용합니다: 문을 전송하고, 결과가 완료될 때까지 `nextUri`를 따라가며, 429/502/503/504를 제한된 횟수만큼 재시도하고, 마지막 `nextUri`에 `DELETE`를 보내 취소합니다
+  - 공유 HTTP 클라이언트(`dbflux_egress_http::client`)로 REST 클라이언트 프로토콜을 사용합니다: 문을 전송하고, 결과가 완료될 때까지 `nextUri`를 따라가며, 429/502/503/504를 제한된 횟수만큼 재시도하고, 마지막 `nextUri`에 `DELETE`를 보내 취소합니다
   - 카탈로그는 데이터베이스이고 스키마는 `SchemaLoadingStrategy::LazyPerDatabase` 아래에서 테이블과 뷰를 묶으며, 각 카탈로그의 `information_schema`에서 탐색합니다; `USE`와 `SET SESSION`은 이후 요청의 세션을 바꿉니다
   - 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 변경, DDL, 트랜잭션 계약을 선언하지 않으며, 읽기 전용 실행을 요구하는 요청은 읽기로 분류된 문만 전송합니다
 - **Presto**: `crates/dbflux_driver_presto/` — `dbflux_driver_trino`의 프로토콜 클라이언트, 연결, 인트로스펙션, 타입 매핑, 방언을 `Product` 디스크립터로 재사용하는 Presto 코디네이터용 `DatabaseCategory::Relational`, `QueryLanguage::Sql` 드라이버입니다:
@@ -1055,8 +1055,8 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 - MongoDB: `mongodb` 비동기 드라이버로, BSON 처리, `db.collection.method()` 구문용 쿼리 파서, 컬렉션/인덱스 탐색, 문서 CRUD, 셸 쿼리 생성, MCP/UI 메타데이터 워크플로를 위한 컬렉션 설명 지원을 제공합니다 (crates/dbflux_driver_mongodb/src/driver.rs).
 - Redis: `redis` 드라이버로, 모든 Redis 타입에 대한 키-값 API, 가변 인자 명령, 키스페이스 지원, 키 스캔, 명령 생성을 제공합니다 (crates/dbflux_driver_redis/src/driver.rs).
 - DynamoDB: `aws-sdk-dynamodb` 드라이버로, 원격 DynamoDB를 위한 AWS 프로필/리전 지원과 로컬 에뮬레이터 및 테스트를 위한 선택적 엔드포인트 재정의를 제공합니다 (crates/dbflux_driver_dynamodb/src/driver.rs).
-- ClickHouse: `reqwest`를 사용하는 HTTP(S) 드라이버로, 동적 JSON 디코딩, 데이터베이스/테이블 탐색, 셀프호스티드 ClickHouse와 ClickHouse Cloud를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_clickhouse/src/driver.rs).
-- Trino: `reqwest`를 사용하는 REST 클라이언트 프로토콜 드라이버로, `nextUri` 폴링, 취소, `information_schema` 기반 카탈로그/스키마 탐색, Trino 코디네이터를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_trino/src/driver.rs).
+- ClickHouse: 공유 HTTP 클라이언트(`dbflux_egress_http::client`)를 사용하는 HTTP(S) 드라이버로, 동적 JSON 디코딩, 데이터베이스/테이블 탐색, 셀프호스티드 ClickHouse와 ClickHouse Cloud를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_clickhouse/src/driver.rs).
+- Trino: 공유 HTTP 클라이언트(`dbflux_egress_http::client`)를 사용하는 REST 클라이언트 프로토콜 드라이버로, `nextUri` 폴링, 취소, `information_schema` 기반 카탈로그/스키마 탐색, Trino 코디네이터를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_trino/src/driver.rs).
 - Presto: Trino 드라이버의 클라이언트를 Presto의 헤더, `OFFSET` 처리, 오류 분류와 함께 재사용하는 REST 클라이언트 프로토콜 드라이버로, Presto 코디네이터를 지원합니다 (crates/dbflux_driver_presto/src/driver/mod.rs).
 - TursoDB: Hrana HTTP 위의 `turso_serverless` 드라이버로, 프로필별 Tokio 브리징, PRAGMA 기반 스키마 탐색, 타입이 지정된 CRUD, 대화형 트랜잭션을 위한 스트림별 실행 세션을 제공합니다 (crates/dbflux_driver_turso/src/connection.rs).
 - Amazon S3: `aws-sdk-s3` 드라이버로, AWS 프로필/SSO 또는 정적 자격 증명, S3 호환 엔드포인트(Cloudflare R2, MinIO)를 위한 엔드포인트 재정의와 경로 스타일 주소 지정, 버킷/개체 CRUD, presigned URL, 복사/버전 지원을 제공합니다 (crates/dbflux_driver_s3/src/driver.rs).

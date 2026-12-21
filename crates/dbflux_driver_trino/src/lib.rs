@@ -20,6 +20,7 @@ pub mod protocol;
 pub mod types;
 
 pub use connection::{CoordinatorConnection, TrinoConnection};
+pub use dbflux_egress_http::STRICT_EGRESS_TLS_SETTING;
 pub use dialect::TrinoDialect;
 pub use driver::{ConnectionSettings, METADATA, TRINO_FORM, TrinoDriver, coordinator_metadata};
 pub use error_formatter::{CoordinatorErrors, TrinoErrorFormatter};

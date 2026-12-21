@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use dbflux_core::secrecy::SecretString;
@@ -11,6 +11,8 @@ use dbflux_core::{
     SqlMutationGenerator, SyntaxInfo, TransferFamily, VisualQuerySpec, WhereOperator, field,
     field_password, field_required, with_default, with_help,
 };
+
+use dbflux_egress_http::EgressPolicy;
 
 use crate::connection::CoordinatorConnection;
 use crate::dialect::TRINO_DIALECT;
@@ -64,7 +66,8 @@ pub fn coordinator_metadata(
                 | DriverCapabilities::EXPORT_CSV.bits()
                 | DriverCapabilities::EXPORT_JSON.bits()
                 | DriverCapabilities::QUERY_CANCELLATION.bits()
-                | DriverCapabilities::REQUEST_ROW_LIMIT.bits(),
+                | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
+                | DriverCapabilities::PROVIDED_STREAM.bits(),
         ),
         default_port: Some(8080),
         uri_scheme: "http".to_string(),
@@ -248,10 +251,28 @@ impl ConnectionSettings {
         values
     }
 
+    /// Connects as `profile` asks. A hop from the daemon means strict egress
+    /// through it; without one, the profile's own `egress_tls` setting
+    /// decides between the desktop's behaviour and strict egress.
+    pub fn connect_profile(
+        &self,
+        product: &'static Product,
+        profile: &dbflux_core::ConnectionProfile,
+        password: Option<&SecretString>,
+        hop: Option<Arc<dyn dbflux_core::StreamDialer>>,
+    ) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
+        let egress = match hop {
+            Some(dialer) => EgressPolicy::through(dialer),
+            None => EgressPolicy::from_settings(profile.connection_settings.as_ref())?,
+        };
+        self.connect(product, password, egress)
+    }
+
     pub fn connect(
         &self,
         product: &'static Product,
         password: Option<&SecretString>,
+        egress: EgressPolicy,
     ) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
         let errors = CoordinatorErrors::new(product);
         let timeout = self
@@ -262,6 +283,9 @@ impl ConnectionSettings {
                 "Request timeout must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS} seconds"
             )));
         }
+        let endpoint =
+            validate_endpoint(&self.url).map_err(|error| errors.into_connection_error(&error))?;
+        egress.check_endpoint(&endpoint)?;
         let client = ProtocolClient::new(ProtocolSettings {
             flavor: product.flavor,
             endpoint: self.url.clone(),
@@ -270,6 +294,7 @@ impl ConnectionSettings {
             catalog: self.catalog.clone(),
             schema: self.schema.clone(),
             timeout: Duration::from_secs(timeout),
+            egress,
         })
         .map_err(|error| errors.into_connection_error(&error))?;
         let connection = CoordinatorConnection::new(client, product);
@@ -367,7 +392,36 @@ impl DbDriver for TrinoDriver {
             schema: schema.clone(),
             request_timeout_seconds: *request_timeout_seconds,
         }
-        .connect(&TRINO, password)
+        .connect_profile(&TRINO, profile, password, None)
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
+        let DbConfig::Trino {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
+        } = &profile.config
+        else {
+            return Err(DbError::InvalidProfile(
+                "Expected Trino configuration".to_string(),
+            ));
+        };
+        ConnectionSettings {
+            url: url.clone(),
+            user: user.clone(),
+            catalog: catalog.clone(),
+            schema: schema.clone(),
+            request_timeout_seconds: *request_timeout_seconds,
+        }
+        .connect_profile(&TRINO, profile, password, Some(transport))
     }
 
     fn test_connection(&self, profile: &dbflux_core::ConnectionProfile) -> Result<(), DbError> {
@@ -690,5 +744,159 @@ mod tests {
     #[test]
     fn generator_offers_no_mutations() {
         assert!(READ_ONLY_GENERATOR.supported_categories().is_empty());
+    }
+
+    mod egress {
+        use std::sync::Arc;
+
+        use dbflux_core::{ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities};
+        use dbflux_egress_http::testing::{TlsHop, reply};
+        use serde_json::json;
+
+        use crate::driver::{METADATA, TrinoDriver};
+        use crate::protocol::tests::stub::{Reply, StubServer};
+
+        fn profile(url: &str, egress_tls: Option<&str>) -> ConnectionProfile {
+            let mut profile = ConnectionProfile::new(
+                "trino",
+                DbConfig::Trino {
+                    url: url.to_string(),
+                    user: "alice".to_string(),
+                    catalog: None,
+                    schema: None,
+                    request_timeout_seconds: Some(10),
+                },
+            );
+            if let Some(value) = egress_tls {
+                profile.connection_settings = Some(
+                    [(
+                        crate::STRICT_EGRESS_TLS_SETTING.to_string(),
+                        value.to_string(),
+                    )]
+                    .into(),
+                );
+            }
+            profile
+        }
+
+        fn one_row() -> serde_json::Value {
+            json!({ "columns": [{ "name": "_col0", "type": "integer" }], "data": [[1]] })
+        }
+
+        #[test]
+        fn the_driver_takes_a_provided_stream_and_names_its_gate() {
+            assert!(
+                METADATA
+                    .capabilities
+                    .contains(DriverCapabilities::PROVIDED_STREAM)
+            );
+            assert_eq!(crate::STRICT_EGRESS_TLS_SETTING, "egress_tls");
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_http_even_on_loopback_and_without_a_password() {
+            let server = StubServer::start(|_, _| Reply::json(one_row()));
+
+            let error = TrinoDriver::new()
+                .connect_with_secrets(&profile(server.base(), Some("true")), None, None)
+                .err()
+                .unwrap();
+
+            assert!(error.to_string().contains("https://"), "{error}");
+            assert!(server.requests().is_empty(), "nothing was sent");
+        }
+
+        #[test]
+        fn a_flag_that_is_not_a_boolean_refuses_the_connection() {
+            let server = StubServer::start(|_, _| Reply::json(one_row()));
+
+            let error = TrinoDriver::new()
+                .connect_with_secrets(&profile(server.base(), Some("yes")), None, None)
+                .err()
+                .unwrap();
+
+            assert!(matches!(error, DbError::InvalidProfile(_)), "{error:?}");
+            assert!(server.requests().is_empty());
+        }
+
+        #[test]
+        fn a_desktop_profile_keeps_connecting_over_http() {
+            let server = StubServer::start(|_, _| Reply::json(one_row()));
+
+            for setting in [None, Some("false")] {
+                TrinoDriver::new()
+                    .connect_with_secrets(&profile(server.base(), setting), None, None)
+                    .unwrap_or_else(|error| panic!("{setting:?}: {error}"));
+            }
+            assert_eq!(server.requests().len(), 2);
+        }
+
+        #[test]
+        fn a_hop_connects_over_verified_tls_to_the_real_host() {
+            let hop = TlsHop::trusted(
+                &["trino.example.test"],
+                Arc::new(|_| reply(200, &[], one_row().to_string().as_bytes())),
+            );
+
+            TrinoDriver::new()
+                .connect_with_transport(
+                    &profile("https://trino.example.test:8443", None),
+                    None,
+                    None,
+                    hop.dialer.clone(),
+                )
+                .unwrap();
+
+            assert_eq!(hop.dialed(), vec![("trino.example.test".to_string(), 8443)]);
+            assert_eq!(
+                hop.server_names(),
+                vec![Some("trino.example.test".to_string())]
+            );
+        }
+
+        #[test]
+        fn a_hop_makes_the_connection_strict_whatever_the_profile_says() {
+            let hop = TlsHop::trusted(
+                &["trino.example.test"],
+                Arc::new(|_| reply(200, &[], b"{}")),
+            );
+
+            let error = TrinoDriver::new()
+                .connect_with_transport(
+                    &profile("http://trino.example.test:8080", Some("false")),
+                    None,
+                    None,
+                    hop.dialer.clone(),
+                )
+                .err()
+                .unwrap();
+
+            assert!(error.to_string().contains("https://"), "{error}");
+            assert!(hop.dialed().is_empty());
+        }
+
+        #[test]
+        fn a_certificate_nobody_trusts_is_refused_on_connect() {
+            let hop = TlsHop::untrusted(
+                &["trino.example.test"],
+                Arc::new(|_| reply(200, &[], one_row().to_string().as_bytes())),
+            );
+
+            let error = TrinoDriver::new()
+                .connect_with_transport(
+                    &profile("https://trino.example.test:8443", None),
+                    None,
+                    None,
+                    hop.dialer.clone(),
+                )
+                .err()
+                .unwrap();
+
+            assert!(
+                error.to_string().to_lowercase().contains("certificate"),
+                "{error}"
+            );
+            assert!(hop.requests().is_empty());
+        }
     }
 }
