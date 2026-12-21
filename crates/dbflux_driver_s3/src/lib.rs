@@ -18,4 +18,6 @@ mod driver;
 mod error_formatter;
 mod root_sections;
 
+/// The connection setting that turns on strict egress; the daemon sets it.
+pub use dbflux_aws::egress::STRICT_EGRESS_TLS_SETTING;
 pub use driver::{S3_FORM, S3_METADATA, S3Driver};

@@ -550,6 +550,9 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT proxy tunnel
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP handshake, tunnel loop
+  dbflux_egress_http/       # Conector hyper con TLS verificado sobre streams provistos (sin GPUI)
+    src/connector.rs        # ProvidedStreamConnector: marca a través de un StreamDialer, rustls con el host real como SNI
+    src/tls.rs              # TlsSettings (raíces web PKI + autoridades opcionales), install_process_authorities
   dbflux_ssh/               # SSH tunnel support
   dbflux_byte_source/       # Fuentes de bytes de acceso aleatorio para lectores de archivos (memoria, archivo local)
   dbflux_parquet/           # Lectura del footer y el índice de páginas de Parquet sobre un byte source (sin GPUI)
@@ -1314,6 +1317,7 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
 - `crates/dbflux_ssh/`: tunnel SSH vía implementación de `TunnelConnector`.
   Todas las operaciones SSH se serializan a un único thread por seguridad de
   libssh2.
+- `crates/dbflux_egress_http/`: el egress HTTP del daemon. `ProvidedStreamConnector` es un `Service<Uri>` de hyper que pide a un `StreamDialer` (un salto de proxy o SSH, nunca un listener local) un stream hacia el `host:port` real y ejecuta rustls sobre él con ese host como nombre de servidor, contra las raíces web PKI incluidas más el `egress_ca_file` del daemon; no hay forma de omitir la verificación. `dbflux_aws::egress` construye sobre él el cliente HTTP del SDK de AWS (`AwsEgress`), y los drivers de DynamoDB, CloudWatch Logs, S3 y AWS Secrets lo usan en modo daemon. Ver `docs/HEADLESS_SERVER.md` § AWS drivers.
 - Proxy+SSH son mutuamente excluyentes por conexión (impuesto en
   `ConnectProfileParams::execute()`).
 - El callback `CreateTunnelFn` en `dbflux_core` evita una dependencia circular:

@@ -42,7 +42,9 @@ async fn load_and_sign(endpoint: &TokenRequest<'_>) -> Result<SecretString, DbEr
     if let Some(region) = endpoint.region {
         loader = loader.region(aws_config::Region::new(region.to_owned()));
     }
-    let config = loader.load().await;
+    let config = crate::egress::process_egress()
+        .load_configured(loader, endpoint.profile_name)
+        .await?;
     if config.region().is_none() {
         return Err(DbError::InvalidProfile(
             "Set the RDS region in the selected AWS profile or SDK environment.".into(),
@@ -50,7 +52,8 @@ async fn load_and_sign(endpoint: &TokenRequest<'_>) -> Result<SecretString, DbEr
     }
     // A named profile must not be shadowed by credentials exported for another account.
     let config = if let Some(name) = endpoint.profile_name {
-        let provider_config = aws_config::provider_config::ProviderConfig::default()
+        let provider_config = crate::egress::process_egress()
+            .provider_config()?
             .with_region(config.region().cloned());
         let provider = aws_config::profile::ProfileFileCredentialsProvider::builder()
             .configure(&provider_config)

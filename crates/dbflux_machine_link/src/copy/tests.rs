@@ -81,7 +81,7 @@ fn proxy_profile(auth: ProxyAuth) -> ProxyProfile {
     ProxyProfile {
         id: Uuid::new_v4(),
         name: "corp-http".to_string(),
-        kind: ProxyKind::Http,
+        kind: ProxyKind::Https,
         host: "proxy.corp".to_string(),
         port: 3128,
         auth,
@@ -348,6 +348,52 @@ fn a_loopback_host_without_a_tunnel_is_this_computer_not_the_machine() {
 }
 
 #[test]
+fn a_standalone_redis_loopback_host_without_a_tunnel_is_this_computer_not_the_machine() {
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+        if let DbConfig::Redis { host: slot, .. } = &mut profile.config {
+            *slot = host.to_string();
+        }
+
+        let preview = source(profile).preview();
+
+        assert_eq!(
+            reasons(&preview),
+            vec![(ReferenceKind::LoopbackHost, "host".to_string())],
+            "{host}"
+        );
+        assert_eq!(preview.refusals[0].subject, host);
+    }
+}
+
+#[test]
+fn a_cluster_or_sentinel_redis_profile_names_no_single_host_so_the_loopback_rule_skips_it() {
+    for topology in ["cluster", "sentinel"] {
+        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+        if let DbConfig::Redis {
+            host,
+            topology: slot,
+            sentinel_master_name,
+            ..
+        } = &mut profile.config
+        {
+            *host = "127.0.0.1".to_string();
+            *slot = Some(topology.to_string());
+            *sentinel_master_name = Some("mymaster".to_string());
+        }
+
+        let preview = source(profile).preview();
+
+        assert!(
+            !reasons(&preview)
+                .iter()
+                .any(|(kind, _)| *kind == ReferenceKind::LoopbackHost),
+            "{topology}: the rule reads a single host, and this profile names several"
+        );
+    }
+}
+
+#[test]
 fn a_loopback_host_behind_a_tunnel_is_the_bastions_own_loopback() {
     let copy = with_saved_tunnel(
         source(postgres("127.0.0.1", Some("verify-full"))),
@@ -423,6 +469,44 @@ fn a_tunnel_that_is_an_ssh_config_alias_is_refused_naming_the_alias() {
         vec![(ReferenceKind::SshConfigAlias, "ssh tunnel".to_string())]
     );
     assert_eq!(preview.refusals[0].subject, "bastion");
+}
+
+#[test]
+fn a_login_over_http_or_socks5_blocks_the_copy_and_names_the_proxy() {
+    for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+        let mut copy = source(postgres("db.internal", Some("verify-full")));
+        let mut proxy = proxy_profile(ProxyAuth::Basic {
+            username: "jon".to_string(),
+        });
+        proxy.kind = kind;
+        copy.profile.proxy_profile_id = Some(proxy.id);
+        copy.proxy = Some(proxy);
+
+        let preview = copy.preview();
+
+        assert_eq!(
+            reasons(&preview),
+            vec![(ReferenceKind::ClearProxyLogin, "proxy".to_string())]
+        );
+        assert_eq!(preview.refusals[0].subject, "corp-http");
+        assert_eq!(preview.refusals[0].detail.as_deref(), Some(kind.label()));
+        assert!(!preview.can_copy());
+        assert!(matches!(
+            build_copy_op(&copy, "shop-eu", secrets()),
+            Err(CopyBuildError::Blocked)
+        ));
+    }
+}
+
+#[test]
+fn a_proxy_without_a_login_over_http_does_not_block_the_copy() {
+    let mut copy = source(postgres("db.internal", Some("verify-full")));
+    let mut proxy = proxy_profile(ProxyAuth::None);
+    proxy.kind = ProxyKind::Http;
+    copy.profile.proxy_profile_id = Some(proxy.id);
+    copy.proxy = Some(proxy);
+
+    assert!(copy.preview().can_copy());
 }
 
 #[test]

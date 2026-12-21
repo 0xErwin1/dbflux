@@ -9,6 +9,10 @@
 #[cfg(feature = "postgres")]
 mod egress;
 
+// The AWS SDK drivers carry the same gate; each is compiled in on its own feature.
+mod egress_aws;
+mod process_egress;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +22,7 @@ use super::config::{
     AutoUnlock, DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_CONNECTIONS_PER_UID, DaemonMode,
     DaemonSettings, DaemonStartupError,
 };
-use super::{DaemonError, run};
+use super::{DaemonError, read_proxy_ca, run};
 use crate::args::DaemonArgs;
 
 /// A configuration file the test owns.
@@ -650,6 +654,63 @@ fn an_auto_unlock_value_the_daemon_does_not_know_is_refused() {
 }
 
 #[test]
+fn no_proxy_ca_file_means_the_public_roots_only() {
+    let fixture = ConfigFixture::new();
+
+    let settings = fixture
+        .load(&valid_body_with(""))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.proxy_ca_file(), None);
+    assert_eq!(read_proxy_ca(&settings).expect("nothing to read"), None);
+}
+
+#[test]
+fn a_proxy_ca_file_with_a_certificate_is_read() {
+    let fixture = ConfigFixture::new();
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().expect("key");
+    let pem = params.self_signed(&key).expect("certificate").pem();
+    let path = fixture.directory().join("proxy-ca.pem");
+    fs::write(&path, &pem).expect("write the bundle");
+    let settings = fixture
+        .load(&valid_body_with(&format!(
+            "proxy_ca_file = \"{}\"",
+            path.display()
+        )))
+        .expect("a valid configuration");
+
+    let read = read_proxy_ca(&settings).expect("the bundle is accepted");
+
+    assert_eq!(read, Some(pem.into_bytes()));
+}
+
+#[test]
+fn a_proxy_ca_file_that_cannot_be_read_or_holds_no_certificate_stops_the_daemon() {
+    let fixture = ConfigFixture::new();
+    let missing = fixture.directory().join("missing-ca.pem");
+    let empty = fixture.directory().join("empty-ca.pem");
+    fs::write(&empty, "not a certificate\n").expect("write the file");
+
+    for path in [missing, empty] {
+        let settings = fixture
+            .load(&valid_body_with(&format!(
+                "proxy_ca_file = \"{}\"",
+                path.display()
+            )))
+            .expect("the path is accepted by the parser");
+        assert_eq!(settings.proxy_ca_file(), Some(path.as_path()));
+
+        let error = read_proxy_ca(&settings).expect_err("the bundle is refused");
+
+        let message = error.to_string();
+        assert!(message.contains("proxy_ca_file"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+    }
+}
+
+#[test]
 fn a_daemon_that_is_root_is_refused() {
     let fixture = ConfigFixture::new();
     let body = valid_config_with_agents(
@@ -834,5 +895,94 @@ fn an_unknown_operator_group_is_refused() {
             assert!(source.to_string().contains("no-such-group-xyz"), "{source}")
         }
         other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The private certificate authority of the AWS drivers (egress_ca_file)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_egress_ca_file_means_no_extra_authority() {
+    let fixture = ConfigFixture::new();
+
+    let settings = fixture
+        .load(&valid_body_with(""))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.egress_authority_pem(), None);
+}
+
+#[test]
+fn a_valid_egress_ca_file_is_read_at_start() {
+    let fixture = ConfigFixture::new();
+    let pem = dbflux_egress_http::testing::Authority::new().pem;
+    let ca = fixture.directory().join("corp-ca.pem");
+    fs::write(&ca, &pem).expect("write the authority");
+
+    let settings = fixture
+        .load(&valid_body_with(&format!(
+            "egress_ca_file = \"{}\"",
+            ca.display()
+        )))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.egress_authority_pem(), Some(pem.as_bytes()));
+}
+
+#[test]
+fn an_egress_ca_file_that_cannot_be_trusted_stops_the_daemon() {
+    let fixture = ConfigFixture::new();
+
+    let missing = fixture.directory().join("absent-ca.pem");
+    let error = fixture
+        .load(&valid_body_with(&format!(
+            "egress_ca_file = \"{}\"",
+            missing.display()
+        )))
+        .expect_err("an unreadable file");
+    assert!(
+        matches!(error, DaemonStartupError::ConfigUnreadable { .. }),
+        "{error:?}"
+    );
+
+    for (name, content) in [
+        ("empty.pem", ""),
+        ("text.pem", "this is not a certificate"),
+        (
+            "broken.pem",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        ),
+    ] {
+        let file = fixture.directory().join(name);
+        fs::write(&file, content).expect("write");
+        let error = fixture
+            .load(&valid_body_with(&format!(
+                "egress_ca_file = \"{}\"",
+                file.display()
+            )))
+            .expect_err(name);
+        match error {
+            DaemonStartupError::ConfigInvalid { message, .. } => {
+                assert!(message.contains("egress_ca_file"), "{name}: {message}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_relative_egress_ca_file_is_refused() {
+    let fixture = ConfigFixture::new();
+
+    let error = fixture
+        .load(&valid_body_with("egress_ca_file = \"corp-ca.pem\""))
+        .expect_err("a relative path depends on the working directory");
+
+    match error {
+        DaemonStartupError::ConfigInvalid { message, .. } => {
+            assert!(message.contains("absolute"), "{message}");
+        }
+        other => panic!("{other:?}"),
     }
 }

@@ -518,6 +518,9 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT 프록시 터널
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP 핸드셰이크, 터널 루프
+  dbflux_egress_http/       # 제공된 스트림 위의 검증된 TLS hyper 커넥터 (GPUI 없음)
+    src/connector.rs        # ProvidedStreamConnector: StreamDialer로 연결, 실제 호스트를 SNI로 하는 rustls
+    src/tls.rs              # TlsSettings (웹 PKI 루트 + 선택적 인증 기관), install_process_authorities
   dbflux_ssh/               # SSH 터널 지원
   dbflux_export/            # 내보내기 (CSV, JSON, Text, Binary)
     src/lib.rs              # 형태 기반 내보내기 API 및 형식 디스패치
@@ -763,6 +766,7 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - `adaptive_sleep()`: 유휴 시 50ms, 연결이 있을 때 1ms, 데이터가 전송된 경우 건너뜁니다.
 - `crates/dbflux_proxy/`: `TunnelConnector` 구현을 통한 SOCKS5 및 HTTP CONNECT 프록시 터널입니다.
 - `crates/dbflux_ssh/`: `TunnelConnector` 구현을 통한 SSH 터널입니다. libssh2 안전성을 위해 모든 SSH 작업은 단일 스레드로 직렬화됩니다.
+- `crates/dbflux_egress_http/`: 데몬의 HTTP 송신 경로입니다. `ProvidedStreamConnector`는 `StreamDialer`(프록시 또는 SSH 홉이며 로컬 리스너는 아님)에 실제 `host:port`로의 스트림을 요청하고, 그 호스트를 서버 이름으로 하여 그 위에서 rustls를 실행하는 hyper `Service<Uri>`입니다. 번들된 웹 PKI 루트와 데몬의 `egress_ca_file`에 대해 검증하며 검증을 생략할 방법은 없습니다. `dbflux_aws::egress`가 이를 바탕으로 AWS SDK의 HTTP 클라이언트(`AwsEgress`)를 만들고, DynamoDB, CloudWatch Logs, S3, AWS Secrets 드라이버가 데몬 모드에서 사용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요.
 - 연결당 프록시와 SSH는 상호 배타적입니다(`ConnectProfileParams::execute()`에서 강제됩니다).
 - `dbflux_core`의 `CreateTunnelFn` 콜백은 순환 종속성을 피합니다: 실제 프록시 구현은 앱 크레이트가 제공합니다.
 

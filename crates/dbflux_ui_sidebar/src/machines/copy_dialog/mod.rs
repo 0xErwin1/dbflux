@@ -156,10 +156,7 @@ impl CopyConnectionDialog {
                 .spawn(async move { gathered.resolve() })
                 .await;
             for gap in &gaps {
-                dbflux_ui_base::user_error::report_error_async(
-                    dbflux_ui_base::user_error::audit_unavailable_error(&gap.machine, &gap.detail),
-                    cx,
-                );
+                dbflux_ui_base::user_error::report_audit_gap_async(&gap.machine, &gap.detail, cx);
             }
             this.update(cx, |this, cx| this.finish_load(source, secrets, cx))
                 .ok();

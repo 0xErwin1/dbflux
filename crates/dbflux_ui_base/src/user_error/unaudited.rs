@@ -18,13 +18,18 @@ pub(super) const WINDOW: Duration = Duration::from_secs(30);
 /// The warning for an action that ran on a linked machine and is not in that
 /// machine's audit log: the machine could not write its audit row. It names
 /// the machine and keeps the machine's own words as the cause.
-pub fn audit_unavailable_error(machine: &str, detail: &str) -> UserFacingError {
+#[cfg(test)]
+pub(super) fn audit_unavailable_error(machine: &str, detail: &str) -> UserFacingError {
     audit_unavailable_error_counted(machine, detail, 1)
 }
 
 /// The same warning for `count` actions of one machine; `detail` is the
 /// machine's latest words.
-pub fn audit_unavailable_error_counted(machine: &str, detail: &str, count: u32) -> UserFacingError {
+pub(super) fn audit_unavailable_error_counted(
+    machine: &str,
+    detail: &str,
+    count: u32,
+) -> UserFacingError {
     let (summary, cause) = if count <= 1 {
         (
             dbflux_i18n::t!("machines.audit_unavailable.summary", machine = machine),

@@ -1826,7 +1826,7 @@ impl CodeDocument {
             Ok(mut qr) => {
                 if !is_script {
                     crate::result_warnings::handoff_sql_editor_result(&mut qr, |warning| {
-                        dbflux_ui_base::user_error::report_error(warning, cx)
+                        warning.report(cx)
                     });
                 }
 

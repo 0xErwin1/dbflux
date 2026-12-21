@@ -6,10 +6,9 @@ use uuid::Uuid;
 pub mod throttle;
 mod unaudited;
 
-pub use unaudited::{
-    audit_unavailable_error, audit_unavailable_error_counted, report_audit_gap,
-    report_audit_gap_async, show_unaudited_actions,
-};
+#[cfg(test)]
+use unaudited::{audit_unavailable_error, audit_unavailable_error_counted};
+pub use unaudited::{report_audit_gap, report_audit_gap_async, show_unaudited_actions};
 
 /// Coarse-grained taxonomy of user-visible failures.
 ///

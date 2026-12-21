@@ -373,6 +373,14 @@ jobs:
         if: matrix.group == 'postgres'
         run: cargo test -p dbflux_driver_postgres --locked --test provided_stream_live -- --ignored
 
+      # A real squid with `https_port` in front of a TLS PostgreSQL: verified
+      # TLS to the proxy and to the database inside the tunnel, and a cancel.
+      # The squid image is pulled by the test itself: the pre-pull list only
+      # holds images that dbflux_test_support starts.
+      - name: Run HTTPS proxy live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_proxy --locked --test https_proxy_live -- --ignored
+
       # Redshift has no emulator, so this suite runs the same wire protocol
       # against the PostgreSQL 16 image started with TLS.
       - name: Run Redshift provided-stream live integration tests
@@ -408,6 +416,12 @@ jobs:
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_redis --locked --test live_integration -- --ignored
 
+      # The server is the redis:7 image already in this group's list, started
+      # with a TLS port only; the suite also needs the openssl command.
+      - name: Run Redis provided-stream live integration tests
+        if: matrix.group == 'mysql-mongodb-redis'
+        run: cargo test -p dbflux_driver_redis --locked --test provided_stream_live -- --ignored
+
       # The all-in-one cluster image publishes fixed host ports (7000-7005),
       # so this suite runs single-threaded to avoid two test binaries racing
       # to bind the same ports.
@@ -423,13 +437,25 @@ jobs:
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_dynamodb --locked --test live_integration -- --ignored
 
+      - name: DynamoDB provided-stream live integration
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_dynamodb --locked --test provided_stream_live -- --ignored --test-threads=1
+
       - name: Run S3 live integration tests
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_s3 --locked --test live_integration -- --ignored
 
+      - name: Run S3 provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_s3 --locked --test provided_stream_live -- --ignored --test-threads=1
+
       - name: Run AWS Secrets Manager and Parameter Store live integration tests
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_aws_secrets --locked --test live_integration -- --ignored
+
+      - name: Run AWS Secrets provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_aws_secrets --locked --test provided_stream_live -- --ignored --test-threads=1
 
       - name: Run SQLite live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
@@ -444,7 +470,7 @@ jobs:
 
       - name: Run MSSQL provided-stream live integration tests
         if: matrix.group == 'mssql'
-        run: cargo test -p dbflux_driver_mssql --locked --test provided_stream_live -- --ignored --test-threads=1
+        run: cargo test -p dbflux_driver_mssql --locked --test provided_stream_live -- --ignored
 
       - name: Run MSSQL query safety collector regression
         if: matrix.group == 'mssql'
@@ -484,6 +510,10 @@ jobs:
       - name: Run CloudWatch live integration tests
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_cloudwatch --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run CloudWatch provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_cloudwatch --locked --test provided_stream_live -- --ignored --test-threads=1
 
       # Redshift has no Docker-based emulator; these tests hit a real Amazon
       # Redshift cluster and only run when the DBFLUX_TEST_REDSHIFT_* secrets

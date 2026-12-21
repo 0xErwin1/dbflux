@@ -7611,6 +7611,9 @@ machines:
       alias:
         title: "SSH config alias."
         body: "Alias %{alias} lives in this computer's ~/.ssh/config; copy its host, port and user into the connection."
+      proxy_login:
+        title: "Proxy %{name}."
+        body: "This proxy has a login and its scheme is %{scheme}, which would send the password in clear. A machine only sends a login over an HTTPS proxy: change the proxy to HTTPS, remove its login, or copy a connection without it."
       loopback:
         title: "Host %{host}."
         body: "That address is this computer, not the machine. Copy a connection that reaches the database over the network."

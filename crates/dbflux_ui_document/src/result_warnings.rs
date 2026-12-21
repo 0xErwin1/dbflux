@@ -2,11 +2,46 @@ use dbflux_core::observability::EventSeverity;
 use dbflux_core::{AuditGap, Connection, CrudResult, DbError, QueryRequest, QueryResult};
 use dbflux_driver_remote::{AuditNoticeSink, AuditUnavailable};
 use dbflux_ui_base::user_error::{
-    ErrorKind, UserFacingError, audit_unavailable_error, report_audit_gap_async,
+    ErrorKind, UserFacingError, report_audit_gap, report_audit_gap_async, report_error,
+    report_error_async,
 };
-use gpui::AsyncApp;
+use gpui::{App, AsyncApp};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// What a handoff tells the operator. A machine's audit gap is kept apart from
+/// the other warnings so it reaches the toast its machine shares, instead of
+/// stacking one toast for each action.
+pub(crate) enum HandoffWarning {
+    Notice(UserFacingError),
+    AuditGap(AuditGap),
+}
+
+impl HandoffWarning {
+    pub(crate) fn report(self, cx: &mut App) {
+        match self {
+            Self::Notice(error) => report_error(error, cx),
+            Self::AuditGap(gap) => report_audit_gap(&gap.machine, &gap.detail, cx),
+        }
+    }
+
+    /// The summary of a notice, or the machine of an audit gap, for tests
+    /// that only need to tell warnings apart.
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Notice(error) => error.summary.clone(),
+            Self::AuditGap(gap) => format!("audit gap of {}", gap.machine),
+        }
+    }
+
+    pub(crate) fn report_async(self, cx: &AsyncApp) {
+        match self {
+            Self::Notice(error) => report_error_async(error, cx),
+            Self::AuditGap(gap) => report_audit_gap_async(&gap.machine, &gap.detail, cx),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum ResultWarningContext {
@@ -43,21 +78,21 @@ impl ResultWarningContext {
 
 pub(crate) fn handoff_crud_returning_result(
     result: &mut CrudResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     consume_crud_result_warnings(result, ResultWarningContext::CrudReturning, report);
 }
 
 pub(crate) fn handoff_bulk_crud_returning_results(
     results: &mut [CrudResult],
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     consume_bulk_crud_result_warnings(results, report);
 }
 
 pub(crate) fn handoff_sql_editor_result(
     result: &mut QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     // Rows the editor row limit dropped are reported in the result footer,
     // not as a warning.
@@ -66,28 +101,28 @@ pub(crate) fn handoff_sql_editor_result(
 
 pub(crate) fn handoff_table_browse_result(
     result: &mut QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     consume_query_result_warnings(result, ResultWarningContext::TableBrowse, report);
 }
 
 pub(crate) fn handoff_visual_query_result(
     result: &mut QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     consume_query_result_warnings(result, ResultWarningContext::VisualQuery, report);
 }
 
 pub(crate) fn handoff_collection_browse_result(
     result: &mut QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     consume_query_result_warnings(result, ResultWarningContext::CollectionBrowse, report);
 }
 
 pub(crate) fn handoff_mutation_preview_result(
     result: &mut QueryResult,
-    mut report: impl FnMut(UserFacingError),
+    mut report: impl FnMut(HandoffWarning),
 ) {
     consume_query_result_warnings(result, ResultWarningContext::MutationPreview, &mut report);
     // The preview's rows are drawn in a dialog that has no footer, so what the
@@ -98,7 +133,7 @@ pub(crate) fn handoff_mutation_preview_result(
 fn consume_query_result_warnings(
     result: &mut QueryResult,
     context: ResultWarningContext,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     consume_warning_types_with(take_query_result_warning_types(result), context, report);
 }
@@ -106,7 +141,7 @@ fn consume_query_result_warnings(
 fn consume_crud_result_warnings(
     result: &mut CrudResult,
     context: ResultWarningContext,
-    mut report: impl FnMut(UserFacingError),
+    mut report: impl FnMut(HandoffWarning),
 ) {
     consume_warning_types_with(take_crud_result_warning_types(result), context, &mut report);
     take_crud_result_notices(std::slice::from_mut(result))
@@ -116,7 +151,7 @@ fn consume_crud_result_warnings(
 
 fn consume_bulk_crud_result_warnings(
     results: &mut [CrudResult],
-    mut report: impl FnMut(UserFacingError),
+    mut report: impl FnMut(HandoffWarning),
 ) {
     let type_names = results
         .iter_mut()
@@ -135,7 +170,7 @@ struct Said {
     gap: Option<AuditGap>,
 }
 
-fn take_crud_result_notices(results: &mut [CrudResult]) -> Vec<UserFacingError> {
+fn take_crud_result_notices(results: &mut [CrudResult]) -> Vec<HandoffWarning> {
     warnings_for(results.iter_mut().map(|result| Said {
         notices: result.take_server_notices(),
         gap: result.take_audit_gap(),
@@ -146,25 +181,27 @@ fn take_crud_result_notices(results: &mut [CrudResult]) -> Vec<UserFacingError> 
 /// it was said about. A machine that could not write the audit row of what it
 /// ran says so by name: the action stands, and it is not in that machine's
 /// audit log.
-fn warnings_for(said: impl IntoIterator<Item = Said>) -> Vec<UserFacingError> {
-    let mut seen: Vec<(String, Option<String>)> = Vec::new();
+fn warnings_for(said: impl IntoIterator<Item = Said>) -> Vec<HandoffWarning> {
+    let mut seen_notices: Vec<String> = Vec::new();
+    let mut seen_gaps: Vec<AuditGap> = Vec::new();
     let mut warnings = Vec::new();
 
     for said in said {
-        let notices = said.notices.into_iter().map(|notice| {
-            UserFacingError::new(ErrorKind::Driver, notice.message)
-                .with_severity(EventSeverity::Warn)
-        });
-        let gap = said
-            .gap
-            .map(|gap| audit_unavailable_error(&gap.machine, &gap.detail));
-
-        for warning in notices.chain(gap) {
-            let key = (warning.summary.clone(), warning.cause.clone());
-            if !seen.contains(&key) {
-                seen.push(key);
-                warnings.push(warning);
+        for notice in said.notices {
+            if !seen_notices.contains(&notice.message) {
+                seen_notices.push(notice.message.clone());
+                warnings.push(HandoffWarning::Notice(
+                    UserFacingError::new(ErrorKind::Driver, notice.message)
+                        .with_severity(EventSeverity::Warn),
+                ));
             }
+        }
+
+        if let Some(gap) = said.gap
+            && !seen_gaps.contains(&gap)
+        {
+            seen_gaps.push(gap.clone());
+            warnings.push(HandoffWarning::AuditGap(gap));
         }
     }
 
@@ -175,7 +212,7 @@ fn warnings_for(said: impl IntoIterator<Item = Said>) -> Vec<UserFacingError> {
 /// each ran, and the notice says which are not in its audit log.
 pub(crate) fn handoff_mutation_statement_results(
     results: &mut [QueryResult],
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     warnings_for(results.iter_mut().map(|result| {
         let notices = result.server_notices();
@@ -193,7 +230,7 @@ pub(crate) fn handoff_mutation_statement_results(
 /// result a grid shows carries the notice in its footer instead.
 pub(crate) fn handoff_unviewed_result(
     result: &mut QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     handoff_mutation_statement_results(std::slice::from_mut(result), report);
 }
@@ -201,7 +238,7 @@ pub(crate) fn handoff_unviewed_result(
 /// The audit gaps of a run, as the warnings that tell the operator, one for
 /// each distinct gap. The run itself reports through `report_audit_gaps_async`.
 #[cfg(test)]
-pub(crate) fn audit_gap_warnings(gaps: &[AuditGap]) -> Vec<UserFacingError> {
+pub(crate) fn audit_gap_warnings(gaps: &[AuditGap]) -> Vec<HandoffWarning> {
     warnings_for(gaps.iter().map(|gap| Said {
         notices: Vec::new(),
         gap: Some(gap.clone()),
@@ -322,10 +359,11 @@ fn take_crud_result_warning_types(result: &mut CrudResult) -> Vec<String> {
 fn consume_warning_types_with(
     type_names: Vec<String>,
     context: ResultWarningContext,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(HandoffWarning),
 ) {
     unsupported_type_warnings(type_names, context)
         .into_iter()
+        .map(HandoffWarning::Notice)
         .for_each(report);
 }
 
@@ -360,14 +398,14 @@ fn unsupported_type_warnings(
 #[cfg(test)]
 mod tests {
     use super::{
-        NoticeLog, ResultWarningContext, audit_gap_warnings, handoff_bulk_crud_returning_results,
-        handoff_collection_browse_result, handoff_crud_returning_result, handoff_sql_editor_result,
-        handoff_table_browse_result, handoff_unviewed_result, handoff_visual_query_result,
-        take_crud_result_warning_types, take_query_result_warning_types, unsupported_type_warnings,
+        HandoffWarning, NoticeLog, ResultWarningContext, audit_gap_warnings,
+        handoff_bulk_crud_returning_results, handoff_collection_browse_result,
+        handoff_crud_returning_result, handoff_sql_editor_result, handoff_table_browse_result,
+        handoff_unviewed_result, handoff_visual_query_result, take_crud_result_warning_types,
+        take_query_result_warning_types, unsupported_type_warnings,
     };
     use dbflux_core::observability::EventSeverity;
     use dbflux_core::{AuditGap, CrudResult, QueryResult};
-    use dbflux_ui_base::user_error::UserFacingError;
 
     #[test]
     fn builds_one_warning_per_distinct_type() {
@@ -450,10 +488,10 @@ mod tests {
 
         let mut summaries = Vec::new();
         handoff_sql_editor_result(&mut result, |warning| {
-            summaries.push(warning.summary);
+            summaries.push(warning.label());
         });
         handoff_sql_editor_result(&mut result, |warning| {
-            summaries.push(warning.summary);
+            summaries.push(warning.label());
         });
 
         assert_eq!(
@@ -514,8 +552,8 @@ mod tests {
         result.set_unsupported_types(["bit".to_string(), "varbit".to_string()]);
 
         let mut summaries = Vec::new();
-        handoff_crud_returning_result(&mut result, |warning| summaries.push(warning.summary));
-        handoff_crud_returning_result(&mut result, |warning| summaries.push(warning.summary));
+        handoff_crud_returning_result(&mut result, |warning| summaries.push(warning.label()));
+        handoff_crud_returning_result(&mut result, |warning| summaries.push(warning.label()));
 
         assert_eq!(
             summaries,
@@ -536,7 +574,7 @@ mod tests {
 
         let mut summaries = Vec::new();
         handoff_bulk_crud_returning_results(&mut results, |warning| {
-            summaries.push(warning.summary);
+            summaries.push(warning.label());
         });
 
         assert_eq!(
@@ -563,25 +601,23 @@ mod tests {
     }
 
     #[test]
-    fn crud_returning_handoff_reports_a_machine_without_an_audit_row_as_a_warning() {
+    fn crud_returning_handoff_hands_a_machine_without_an_audit_row_over_as_its_gap() {
         let mut result = unaudited_crud_result("vps-agents", "the audit row was not written");
 
         let mut warnings = Vec::new();
         handoff_crud_returning_result(&mut result, |warning| warnings.push(warning));
 
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].severity, EventSeverity::Warn);
-        assert_eq!(
-            warnings[0].summary,
-            "vps-agents: the action ran, but it is not in its audit log"
-        );
         assert!(
-            warnings[0]
-                .cause
-                .as_deref()
-                .is_some_and(|cause| cause.ends_with("the audit row was not written")),
+            matches!(
+                warnings.as_slice(),
+                [HandoffWarning::AuditGap(gap)]
+                    if gap.machine == "vps-agents" && gap.detail == "the audit row was not written"
+            ),
             "{:?}",
-            warnings[0].cause
+            warnings
+                .iter()
+                .map(HandoffWarning::label)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -611,15 +647,12 @@ mod tests {
 
         let mut summaries = Vec::new();
         handoff_bulk_crud_returning_results(&mut results, |warning| {
-            summaries.push(warning.summary);
+            summaries.push(warning.label());
         });
 
         assert_eq!(
             summaries,
-            [
-                "vps-agents: the action ran, but it is not in its audit log",
-                "other-box: the action ran, but it is not in its audit log",
-            ]
+            ["audit gap of vps-agents", "audit gap of other-box",]
         );
     }
 
@@ -635,8 +668,11 @@ mod tests {
         handoff_crud_returning_result(&mut result, |warning| warnings.push(warning));
 
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].summary, "something the server said");
-        assert_eq!(warnings[0].severity, EventSeverity::Warn);
+        assert_eq!(warnings[0].label(), "something the server said");
+        assert!(matches!(
+            &warnings[0],
+            HandoffWarning::Notice(error) if error.severity == EventSeverity::Warn
+        ));
     }
 
     #[test]
@@ -663,13 +699,10 @@ mod tests {
         let mut result = unaudited_query_result("vps-agents");
 
         let mut summaries = Vec::new();
-        handoff_unviewed_result(&mut result, |warning| summaries.push(warning.summary));
-        handoff_unviewed_result(&mut result, |warning| summaries.push(warning.summary));
+        handoff_unviewed_result(&mut result, |warning| summaries.push(warning.label()));
+        handoff_unviewed_result(&mut result, |warning| summaries.push(warning.label()));
 
-        assert_eq!(
-            summaries,
-            ["vps-agents: the action ran, but it is not in its audit log"]
-        );
+        assert_eq!(summaries, ["audit gap of vps-agents"]);
         assert!(result.audit_gap().is_none());
     }
 
@@ -717,7 +750,7 @@ mod tests {
         );
         let summaries: Vec<String> = audit_gap_warnings(&gaps)
             .into_iter()
-            .map(|warning| warning.summary)
+            .map(|warning| warning.label())
             .collect();
         assert_eq!(summaries.len(), 2);
     }
@@ -749,11 +782,7 @@ mod tests {
             1,
             "BEGIN, the chunks and COMMIT say it once"
         );
-        assert_eq!(warnings[0].severity, EventSeverity::Warn);
-        assert_eq!(
-            warnings[0].summary,
-            "vps-agents: the action ran, but it is not in its audit log"
-        );
+        assert_eq!(warnings[0].label(), "audit gap of vps-agents");
         assert!(results.iter().all(|result| result.audit_gap().is_none()));
     }
 
@@ -763,13 +792,10 @@ mod tests {
 
         let mut summaries = Vec::new();
         super::handoff_mutation_preview_result(&mut result, |warning| {
-            summaries.push(warning.summary);
+            summaries.push(warning.label());
         });
 
-        assert_eq!(
-            summaries,
-            ["vps-agents: the action ran, but it is not in its audit log"]
-        );
+        assert_eq!(summaries, ["audit gap of vps-agents"]);
     }
 
     #[test]
@@ -785,6 +811,31 @@ mod tests {
 
         assert_eq!(reported, 0);
         assert_eq!(result.server_notices().len(), 1);
+    }
+
+    fn toast_host(cx: &mut gpui::TestAppContext) -> gpui::Entity<dbflux_ui_base::toast::ToastHost> {
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            let host = cx.new(|_| dbflux_ui_base::toast::ToastHost::new());
+            cx.set_global(dbflux_ui_base::toast::ToastGlobal { host: host.clone() });
+            host
+        })
+    }
+
+    #[gpui::test]
+    fn a_crud_run_and_a_copy_hitting_one_machines_gap_share_one_toast(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let host = toast_host(cx);
+        let mut result = unaudited_crud_result("vps-agents", "not written");
+
+        cx.update(|cx| {
+            handoff_crud_returning_result(&mut result, |warning| warning.report(cx));
+            dbflux_ui_base::user_error::report_audit_gap("vps-agents", "disk full", cx);
+        });
+
+        assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
     }
 
     #[test]
@@ -804,13 +855,13 @@ mod tests {
 
     fn assert_query_handoff_reports_once(
         label: &str,
-        consume: impl Fn(&mut QueryResult, &mut dyn FnMut(UserFacingError)),
+        consume: impl Fn(&mut QueryResult, &mut dyn FnMut(HandoffWarning)),
     ) {
         let mut result = QueryResult::empty();
         result.set_unsupported_types(["bit".to_string(), "varbit".to_string()]);
 
         let mut summaries = Vec::new();
-        let mut report = |warning: UserFacingError| summaries.push(warning.summary);
+        let mut report = |warning: HandoffWarning| summaries.push(warning.label());
         consume(&mut result, &mut report);
         consume(&mut result, &mut report);
 

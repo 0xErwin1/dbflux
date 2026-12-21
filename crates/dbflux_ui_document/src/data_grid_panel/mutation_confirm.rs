@@ -86,7 +86,7 @@ fn mutation_subject(spec: &VisualMutationSpec) -> String {
 pub(crate) fn fetch_sample_rows(
     connection: Arc<dyn Connection>,
     spec: &VisualMutationSpec,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(crate::result_warnings::HandoffWarning),
 ) -> (Vec<String>, Vec<Vec<String>>) {
     let dialect = connection.dialect();
     let qualified_table = dialect.qualified_table(spec.from.schema.as_deref(), &spec.from.name);
@@ -124,7 +124,7 @@ pub(crate) fn fetch_sample_rows(
 
 fn sample_rows_from_result(
     result: &mut dbflux_core::QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(crate::result_warnings::HandoffWarning),
 ) -> (Vec<String>, Vec<Vec<String>>) {
     crate::result_warnings::handoff_mutation_preview_result(result, report);
 
@@ -503,7 +503,7 @@ impl DataGridPanel {
             crate::data_grid_panel::mutation_confirm::fetch_sample_rows(
                 connection,
                 &spec,
-                |warning| dbflux_ui_base::user_error::report_error(warning, cx),
+                |warning| warning.report(cx),
             );
 
         let sample_rows_opt = if sample_rows.is_empty() {
@@ -1002,7 +1002,7 @@ impl DataGridPanel {
 
             let (result, mut noticed) = result;
             crate::result_warnings::handoff_mutation_statement_results(&mut noticed, |warning| {
-                report_error_async(warning, cx)
+                warning.report_async(cx)
             });
 
             #[cfg(feature = "telemetry")]
@@ -1218,7 +1218,7 @@ mod tests {
         result.set_unsupported_types(["bit".to_string(), "bit".to_string()]);
 
         let mut summaries = Vec::new();
-        let _ = sample_rows_from_result(&mut result, |warning| summaries.push(warning.summary));
+        let _ = sample_rows_from_result(&mut result, |warning| summaries.push(warning.label()));
 
         assert_eq!(
             summaries,

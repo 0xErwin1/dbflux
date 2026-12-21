@@ -77,6 +77,34 @@ pub fn run_and_report(args: DaemonArgs) -> i32 {
 
 /// Runs the daemon. Returns only when the accept loop fails or the runtime cannot
 /// be built.
+/// Puts every outbound call of this process on the strict route: the private
+/// authority of `egress_ca_file` is trusted by the drivers that verify TLS
+/// themselves, and the AWS layer is told it runs in a daemon, so its auth
+/// providers, value sources and RDS IAM signer take the verified-TLS client and
+/// what cannot work here (interactive SSO login) is refused.
+fn apply_process_egress(
+    settings: &DaemonSettings,
+    config_path: &std::path::Path,
+) -> Result<(), DaemonStartupError> {
+    if let Some(pem) = settings.egress_authority_pem() {
+        dbflux_egress_http::install_process_authorities(pem).map_err(|error| {
+            DaemonStartupError::ConfigInvalid {
+                path: config_path.to_path_buf(),
+                message: format!("egress_ca_file: {error}"),
+            }
+        })?;
+    }
+    #[cfg(any(
+        feature = "aws",
+        feature = "dynamodb",
+        feature = "cloudwatch",
+        feature = "s3",
+        feature = "aws_secrets"
+    ))]
+    dbflux_aws::egress::enter_daemon_mode();
+    Ok(())
+}
+
 pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
     let mode = match &args.dev_bind {
         Some(directory) => DaemonMode::Development {
@@ -86,6 +114,8 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
     };
 
     let settings = DaemonSettings::load(&args.config, &mode)?;
+
+    apply_process_egress(&settings, &args.config)?;
 
     // The inherited descriptors are taken, marked close-on-exec, the unserved ones
     // closed and the activation variables cleared *now*, while this is the only
@@ -250,11 +280,15 @@ async fn start_serving(
     // C6: a proxy or an SSH tunnel is never a listener on this host. Every
     // connect path, the agents' and the operator's, asks this transport how a
     // profile reaches its database and hands the driver a stream.
-    let transports = std::sync::Arc::new(transport::DaemonTransports::new(
-        &state,
-        store.clone(),
-        settings.carried_directory().to_path_buf(),
-    ));
+    let proxy_ca = read_proxy_ca(settings)?;
+    let transports = std::sync::Arc::new(
+        transport::DaemonTransports::new(
+            &state,
+            store.clone(),
+            settings.carried_directory().to_path_buf(),
+        )
+        .with_proxy_ca_pem(proxy_ca),
+    );
     // Files an earlier run materialized for its connections are gone with
     // those connections; whatever is left is stale and holds key material. A
     // directory the daemon cannot trust does not stop it: a connection that
@@ -425,6 +459,24 @@ async fn bind_operator_listener(
             .await?)
         }
     }
+}
+
+/// The CA bundle the configuration names for HTTPS proxies. A file that
+/// cannot be read or holds no certificate stops the daemon: a proxy would
+/// otherwise be verified against less than the operator meant.
+fn read_proxy_ca(settings: &DaemonSettings) -> Result<Option<Vec<u8>>, DaemonError> {
+    let Some(path) = settings.proxy_ca_file() else {
+        return Ok(None);
+    };
+    let refuse = |message: String| {
+        DaemonError::Startup(DaemonStartupError::ProxyCaFile {
+            path: path.to_path_buf(),
+            message,
+        })
+    };
+    let pem = std::fs::read(path).map_err(|error| refuse(error.to_string()))?;
+    transport::check_proxy_ca_pem(&pem).map_err(refuse)?;
+    Ok(Some(pem))
 }
 
 /// The daemon's storage, opened only after the sockets are verified.

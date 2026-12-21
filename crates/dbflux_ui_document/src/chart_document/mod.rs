@@ -1213,7 +1213,7 @@ impl ChartDocument {
                 // The samples go to a chart, which has no footer to say what
                 // the machine reported about the read.
                 crate::result_warnings::handoff_unviewed_result(&mut result, |warning| {
-                    report_error(warning, cx)
+                    warning.report(cx)
                 });
                 self.exec_state = ExecState::Idle;
                 self.state = DocumentState::Clean;

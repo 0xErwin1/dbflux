@@ -17,13 +17,23 @@ async-trait = { workspace = true }
 dbflux_core.workspace = true
 dbflux_ssh.workspace = true
 log.workspace = true
-redis = { version = "0.27", features = ["tls-rustls", "cluster", "sentinel"] }
+# `tls-rustls-insecure` builds the desktop's `ssl_mode = on` and `#insecure` URIs;
+# strict egress and the provided-stream path refuse them before it matters.
+redis = { version = "0.27", features = ["tls-rustls", "tls-rustls-insecure", "cluster", "sentinel"] }
+# The provided-stream session does its own TLS (C6) with the provider named
+# explicitly, as the other drivers do.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-native-certs = "0.8"
 serde_json.workspace = true
 urlencoding = "2"
 uuid.workspace = true
 
 [dev-dependencies]
 dbflux_test_support.workspace = true
+dbflux_proxy.workspace = true
+# A root and a leaf certificate for the fake server, generated per run: a CA
+# certificate cannot serve as the end entity the client verifies.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tempfile = "3"
 testcontainers = { version = "0.27", features = ["blocking"] }
 

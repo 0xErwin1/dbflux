@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 dbflux_core.workspace = true
+dbflux_aws.workspace = true
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a", "http-1x"] }
 aws-smithy-types = "1"
@@ -23,7 +24,11 @@ tokio = { workspace = true }
 urlencoding = { workspace = true }
 
 [dev-dependencies]
+dbflux_egress_http = { workspace = true, features = ["test-support"] }
+dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
+tempfile = "3"
+dbflux_aws = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

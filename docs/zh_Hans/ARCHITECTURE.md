@@ -523,6 +523,9 @@ crates/
     src/lib.rs              # Tunnel、TunnelConnector、ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT 代理隧道
     src/lib.rs              # ProxyTunnelConfig、SOCKS5/HTTP 握手、隧道循环
+  dbflux_egress_http/       # 基于所提供流的已验证 TLS hyper 连接器（无 GPUI）
+    src/connector.rs        # ProvidedStreamConnector：经 StreamDialer 拨号，以真实主机作为 SNI 运行 rustls
+    src/tls.rs              # TlsSettings（Web PKI 根 + 可选证书颁发机构）、install_process_authorities
   dbflux_ssh/               # SSH 隧道支持
   dbflux_byte_source/       # 供文件读取器使用的随机访问字节源（内存、本地文件）
   dbflux_parquet/           # 基于字节源读取 Parquet 页脚与页索引（不依赖 GPUI）
@@ -774,6 +777,7 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - `adaptive_sleep()`：空闲时 50ms，存在连接时 1ms，已传输数据时跳过。
 - `crates/dbflux_proxy/`：经由 `TunnelConnector` 实现 SOCKS5 与 HTTP CONNECT 代理隧道。
 - `crates/dbflux_ssh/`：经由 `TunnelConnector` 实现 SSH 隧道。为保障 libssh2 的安全，所有 SSH 操作都串行到单个线程上。
+- `crates/dbflux_egress_http/`：守护进程的 HTTP 出口。`ProvidedStreamConnector` 是一个 hyper `Service<Uri>`，向 `StreamDialer`（代理或 SSH 跳转，绝不是本地监听端口）索取通往真实 `host:port` 的流，并在其上以该主机作为服务器名运行 rustls，按内置的 Web PKI 根加上守护进程的 `egress_ca_file` 校验；无法跳过校验。`dbflux_aws::egress` 在其上构建 AWS SDK 的 HTTP 客户端（`AwsEgress`），DynamoDB、CloudWatch Logs、S3 与 AWS Secrets 驱动在守护进程模式下使用它。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
 - 每个连接的代理与 SSH 互斥（在 `ConnectProfileParams::execute()` 中强制）。
 - `dbflux_core` 中的 `CreateTunnelFn` 回调避免了循环依赖：由 app crate 提供真实的代理实现。
 

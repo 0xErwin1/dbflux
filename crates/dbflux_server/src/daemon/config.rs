@@ -119,6 +119,13 @@ pub struct DaemonSettings {
     operator_gid: Option<u32>,
     /// Whether the unit's credential may unlock the store (C9').
     auto_unlock: Option<AutoUnlock>,
+    /// The PEM certificate authority(ies) of `egress_ca_file`, read and checked
+    /// at start: trusted besides the web PKI roots by the drivers that verify
+    /// their service's certificate themselves (the AWS SDK drivers).
+    egress_authority_pem: Option<Vec<u8>>,
+    /// Extra CA certificates (PEM) trusted for HTTPS proxies, beside the
+    /// public web roots. Never a way to switch verification off.
+    proxy_ca_file: Option<PathBuf>,
 }
 
 impl DaemonSettings {
@@ -195,12 +202,20 @@ impl DaemonSettings {
             .map(AutoUnlock::parse)
             .transpose()?;
 
+        let egress_authority_pem = raw
+            .egress_ca_file
+            .as_deref()
+            .map(read_egress_authority)
+            .transpose()?;
+
         Ok(settings
+            .with_egress_authority_pem(egress_authority_pem)
             .with_agents_gid(agents_gid)
             .with_operator_gid(operator_gid)
             .with_store_path(raw.store_path)
             .with_carried_directory(raw.carried_directory)
-            .with_auto_unlock(auto_unlock))
+            .with_auto_unlock(auto_unlock)
+            .with_proxy_ca_file(raw.proxy_ca_file))
     }
 
     /// The part of [`Self::load`] that has no filesystem in it: every uid-collapse
@@ -266,6 +281,8 @@ impl DaemonSettings {
             operator_uid,
             operator_gid: None,
             auto_unlock: None,
+            egress_authority_pem: None,
+            proxy_ca_file: None,
         })
     }
 
@@ -284,9 +301,30 @@ impl DaemonSettings {
         self
     }
 
+    fn with_proxy_ca_file(mut self, proxy_ca_file: Option<PathBuf>) -> Self {
+        self.proxy_ca_file = proxy_ca_file;
+        self
+    }
+
+    /// The CA bundle HTTPS proxies are verified against besides the public
+    /// roots, when the configuration names one.
+    pub fn proxy_ca_file(&self) -> Option<&Path> {
+        self.proxy_ca_file.as_deref()
+    }
+
     fn with_carried_directory(mut self, carried_directory: PathBuf) -> Self {
         self.carried_directory = carried_directory;
         self
+    }
+
+    fn with_egress_authority_pem(mut self, egress_authority_pem: Option<Vec<u8>>) -> Self {
+        self.egress_authority_pem = egress_authority_pem;
+        self
+    }
+
+    /// The certificate authority(ies) `egress_ca_file` names, as PEM.
+    pub fn egress_authority_pem(&self) -> Option<&[u8]> {
+        self.egress_authority_pem.as_deref()
     }
 
     fn with_auto_unlock(mut self, auto_unlock: Option<AutoUnlock>) -> Self {
@@ -444,6 +482,13 @@ pub enum DaemonStartupError {
     StoreProviderConflict {
         message: String,
     },
+    /// `proxy_ca_file` cannot be read or holds no certificate: an HTTPS
+    /// proxy would be verified against a trust anchor the operator did not
+    /// mean.
+    ProxyCaFile {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl fmt::Display for DaemonStartupError {
@@ -474,7 +519,8 @@ impl fmt::Display for DaemonStartupError {
             | Self::ForbiddenValueSource { .. }
             | Self::UnknownAutoUnlock { .. }
             | Self::UndeclaredStoreCredential { .. }
-            | Self::StoreProviderConflict { .. } => self.fmt_store(formatter),
+            | Self::StoreProviderConflict { .. }
+            | Self::ProxyCaFile { .. } => self.fmt_store(formatter),
         }
     }
 }
@@ -622,6 +668,11 @@ impl DaemonStartupError {
                 AutoUnlock::PHYSICAL_TPM
             ),
             Self::StoreProviderConflict { message } => write!(formatter, "{message}"),
+            Self::ProxyCaFile { path, message } => write!(
+                formatter,
+                "proxy_ca_file {} is refused: {message}",
+                path.display()
+            ),
             other => write!(formatter, "{other:?}"),
         }
     }
@@ -668,6 +719,18 @@ struct RawDaemonConfig {
     /// Without this key a credential that is present is refused at startup,
     /// never silently ignored.
     auto_unlock: Option<String>,
+    /// A PEM file with the certificate authority(ies) the AWS SDK drivers
+    /// trust besides the bundled web PKI roots, for an AWS-compatible endpoint
+    /// whose certificate a private authority signs (an on-prem S3, MinIO, a
+    /// TLS front for an emulator). Absolute path; an unreadable file, an empty
+    /// one or one with no valid certificate stops the daemon. It applies to
+    /// the whole daemon, never to one profile, so no profile can name a
+    /// trust anchor.
+    egress_ca_file: Option<PathBuf>,
+    /// A PEM bundle of CA certificates trusted for HTTPS proxies, in
+    /// addition to the public web roots.
+    #[serde(default)]
+    proxy_ca_file: Option<PathBuf>,
     operator_uid: u32,
     /// The group the unit gave the agent socket, by name (`SocketGroup=`).
     agents_group: Option<String>,
@@ -682,6 +745,27 @@ struct RawDaemonConfig {
     limits: RawDaemonLimits,
     #[serde(default)]
     agents: Vec<RawAgent>,
+}
+
+/// Reads the configured certificate authority file and checks every
+/// certificate in it the way the drivers will use it.
+fn read_egress_authority(path: &Path) -> Result<Vec<u8>, DaemonStartupError> {
+    let invalid = |message: String| DaemonStartupError::ConfigInvalid {
+        path: path.to_path_buf(),
+        message: format!("egress_ca_file: {message}"),
+    };
+    if !path.is_absolute() {
+        return Err(invalid(format!(
+            "must be an absolute path, got {}",
+            path.display()
+        )));
+    }
+    let pem = std::fs::read(path).map_err(|source| DaemonStartupError::ConfigUnreadable {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    dbflux_egress_http::check_authorities(&pem).map_err(|error| invalid(error.to_string()))?;
+    Ok(pem)
 }
 
 fn default_socket_directory() -> PathBuf {

@@ -1141,29 +1141,9 @@ fn a_copied_postgres_profile_that_verifies_the_server_reaches_the_dial() {
     drop(daemon);
 }
 
-/// A Redis profile: a driver the daemon has no strict TLS gate for.
-fn desktop_redis() -> dbflux_core::ConnectionProfile {
-    dbflux_core::ConnectionProfile::new(
-        "cache",
-        dbflux_core::DbConfig::Redis {
-            use_uri: false,
-            uri: None,
-            host: "cache.example.com".to_string(),
-            port: 6379,
-            user: None,
-            database: None,
-            tls: false,
-            ssl_mode: None,
-            ssl_root_cert_path: None,
-            ssl_client_cert_path: None,
-            ssl_client_key_path: None,
-            ssh_tunnel: None,
-            ssh_tunnel_profile_id: None,
-            topology: None,
-            sentinel_master_name: None,
-            additional_nodes: None,
-        },
-    )
+/// A MongoDB profile: a driver the daemon has no strict TLS gate for.
+fn desktop_mongodb() -> dbflux_core::ConnectionProfile {
+    dbflux_core::ConnectionProfile::new("docs", dbflux_core::DbConfig::default_mongodb())
 }
 
 #[test]
@@ -1171,14 +1151,14 @@ fn a_copied_profile_of_a_driver_without_a_strict_gate_is_refused_naming_the_driv
     let scratch = tempfile::tempdir().expect("the store's directory");
     let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
 
-    let (answer, raw) = copy(&mut client, &desktop_redis());
+    let (answer, raw) = copy(&mut client, &desktop_mongodb());
     assert_eq!(answer["type"], "error", "{raw}");
     assert_eq!(answer["code"], "driver_unavailable", "{raw}");
     assert!(
         answer["message"]
             .as_str()
             .expect("the message")
-            .contains("'redis'"),
+            .contains("'mongodb'"),
         "the refusal names the driver: {raw}"
     );
 
@@ -1242,13 +1222,13 @@ fn a_loaded_profile_of_a_driver_without_a_strict_gate_refuses_its_session() {
             let uuid = uuid::Uuid::new_v4();
             profile_id = uuid.to_string();
             let mut record = ConnectionProfileDto::new(uuid, "cache".to_string());
-            record.driver_id = Some("redis".to_string());
+            record.driver_id = Some("mongodb".to_string());
             let repository = runtime.connection_profiles();
             repository.upsert(&record).expect("insert the profile");
             let mut config =
-                ConnectionDriverConfigDto::new(profile_id.clone(), "Redis".to_string());
-            config.host = Some("cache.example.com".to_string());
-            config.port = Some(6379);
+                ConnectionDriverConfigDto::new(profile_id.clone(), "MongoDB".to_string());
+            config.host = Some("docs.example.com".to_string());
+            config.port = Some(27017);
             repository
                 .driver_configs()
                 .upsert(&config)
@@ -1268,7 +1248,7 @@ fn a_loaded_profile_of_a_driver_without_a_strict_gate_refuses_its_session() {
         answer["message"]
             .as_str()
             .expect("the message")
-            .contains("'redis'"),
+            .contains("'mongodb'"),
         "the refusal names the driver: {raw}"
     );
 }
@@ -2602,7 +2582,7 @@ fn saved_password_tunnel() -> dbflux_core::SshTunnelProfile {
 }
 
 fn saved_basic_proxy() -> dbflux_core::ProxyProfile {
-    let mut proxy = dbflux_core::ProxyProfile::new("corp proxy", dbflux_core::ProxyKind::Socks5);
+    let mut proxy = dbflux_core::ProxyProfile::new("corp proxy", dbflux_core::ProxyKind::Https);
     proxy.host = "proxy.corp.invalid".to_string();
     proxy.auth = dbflux_core::ProxyAuth::Basic {
         username: "svc".to_string(),

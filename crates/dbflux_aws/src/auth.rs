@@ -92,6 +92,13 @@ pub fn start_sso_login_blocking(
 ) -> Result<SsoLoginHandle, DbError> {
     use std::process::{Command, Stdio};
 
+    crate::egress::refuse_in_daemon_mode(
+        "AWS SSO login",
+        "it runs the `aws` command line tool and waits for a person at a browser, outside \
+         the verified HTTP client; log in on a machine with a browser and give the daemon \
+         the resulting credentials, or use static keys, a role or a web identity",
+    )?;
+
     log::debug!(
         "Spawning 'aws sso login --no-browser --use-device-code --profile {}'",
         profile_name
@@ -1021,6 +1028,22 @@ fn sdk_region_provider(
     configured: Option<&str>,
     profile_name: Option<&str>,
 ) -> RegionProviderChain {
+    // The default chain can ask the instance metadata service for a region,
+    // over plain http and with the SDK's own client. A daemon's chain is the
+    // configured region, the environment, the selected profile and then the
+    // fallback, with no network step.
+    if crate::egress::is_daemon_mode() {
+        let mut profile_regions = aws_config::profile::ProfileFileRegionProvider::builder();
+        if let Some(name) = profile_name {
+            profile_regions = profile_regions.profile_name(name);
+        }
+        return RegionProviderChain::first_try(
+            configured.map(|region| Region::new(region.to_owned())),
+        )
+        .or_else(aws_config::environment::region::EnvironmentVariableRegionProvider::new())
+        .or_else(profile_regions.build())
+        .or_else(Region::from_static(FALLBACK_REGION));
+    }
     let mut default_chain = DefaultRegionChain::builder();
 
     if let Some(name) = profile_name {
@@ -1046,9 +1069,32 @@ pub fn named_profile_credentials(
         let regions = sdk_region_provider(region.as_deref(), Some(&name));
         let name = name.clone();
         async move {
+            let egress = crate::egress::process_egress();
+            // A profile that runs a command, or names an endpoint, is refused
+            // in a daemon before the provider reads it.
+            egress
+                .check_shared_config_files(
+                    &aws_types::os_shim_internal::Env::real(),
+                    &aws_types::os_shim_internal::Fs::real(),
+                    Some(&name),
+                    crate::egress::CredentialSource::Chain,
+                )
+                .await
+                .map_err(aws_credential_types::provider::error::CredentialsError::provider_error)?;
+            let provider_config = match egress.http_client() {
+                Ok(Some(client)) => ProviderConfig::without_region().with_http_client(client),
+                Ok(None) => ProviderConfig::without_region(),
+                Err(error) => {
+                    return Err(
+                        aws_credential_types::provider::error::CredentialsError::provider_error(
+                            error,
+                        ),
+                    );
+                }
+            };
             // A named profile must not be shadowed by credentials exported for another account.
             ProfileFileCredentialsProvider::builder()
-                .configure(&ProviderConfig::without_region().with_region(regions.region().await))
+                .configure(&provider_config.with_region(regions.region().await))
                 .profile_name(name)
                 .build()
                 .provide_credentials()
@@ -1075,7 +1121,7 @@ fn build_aws_value_providers_blocking(
             ))
         })?;
 
-    let sdk_config = runtime.block_on(load_value_source_sdk_config(profile_name, region, None));
+    let sdk_config = runtime.block_on(load_value_source_sdk_config(profile_name, region, None))?;
 
     Ok((
         AwsSecretsManagerProvider::new(sdk_config.clone()),
@@ -1093,10 +1139,10 @@ async fn load_value_source_sdk_config(
     profile_name: Option<String>,
     region: RegionProviderChain,
     profile_files: Option<aws_runtime::env_config::file::EnvConfigFiles>,
-) -> aws_config::SdkConfig {
+) -> Result<aws_config::SdkConfig, DbError> {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest()).region(region);
 
-    if let Some(name) = profile_name {
+    if let Some(name) = &profile_name {
         loader = loader.profile_name(name);
     }
 
@@ -1104,7 +1150,9 @@ async fn load_value_source_sdk_config(
         loader = loader.profile_files(files);
     }
 
-    loader.load().await
+    crate::egress::process_egress()
+        .load_configured(loader, profile_name.as_deref())
+        .await
 }
 
 const ENDPOINT_URL_FIELD: &str = "endpoint_url";
@@ -1191,6 +1239,11 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         url_callback: UrlCallback,
     ) -> Result<AuthSession, DbError> {
+        crate::egress::refuse_in_daemon_mode(
+            "AWS SSO login",
+            "it needs a person at a browser and runs the `aws` command line tool; an SSO \
+             session already in the token cache is used, an expired one is not renewed",
+        )?;
         let profile_name = aws_profile_name(profile)
             .map(ToOwned::to_owned)
             .unwrap_or_default();
@@ -2236,11 +2289,13 @@ fn resolve_aws_credentials_blocking(
         let mut config_loader =
             aws_config::defaults(aws_config::BehaviorVersion::latest()).region(region_provider);
 
-        if let Some(name) = profile_name {
+        if let Some(name) = &profile_name {
             config_loader = config_loader.profile_name(name);
         }
 
-        let sdk_config = config_loader.load().await;
+        let sdk_config = crate::egress::process_egress()
+            .load_configured(config_loader, profile_name.as_deref())
+            .await?;
         let region = sdk_config
             .region()
             .map(ToString::to_string)
@@ -4629,6 +4684,7 @@ sso_region = us-east-1
     fn value_source_sdk_config_scopes_services_endpoint_to_value_source_clients() {
         use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 
+        let _sockets = crate::SOCKET_TESTS.blocking_lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4660,7 +4716,8 @@ sso_region = us-east-1
                 sdk_region_provider(Some("us-east-1"), Some("local")),
                 Some(profile_files),
             )
-            .await;
+            .await
+            .unwrap();
 
             // Services without a `[services]` entry, such as DynamoDB, fall
             // back to this profile-wide endpoint, which must stay unset.

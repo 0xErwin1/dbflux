@@ -4,7 +4,7 @@ DBFlux 采用**基于主干的开发模式，配合短生命周期的发布分�
 
 本文档是供人工查阅的参考。自动化的 `dbflux-release` 技能（`skills/dbflux-release/SKILL.md`）遵循相同规则。
 
-> 制品发布后，**Sync release channels** 会为 Nix 和网站元数据创建 PR，并仅为稳定版更新 AUR。请按正常流程合并 PR，不要手动推送下文切分或晋升示例中的网站修改。手动打包步骤仅用于恢复。如需重试而不重新构建，请从 `main` 运行 `sync-release-channels.yml`，指定 `tag` 和 `channel`（`metadata`、`aur` 或 `all`）。配置 `CHANNEL_PR_TOKEN`（内容和 PR 写入权限）、`AUR_SSH_PRIVATE_KEY`（专用维护者）及 `AUR_KNOWN_HOSTS` 变量（独立核验的主机密钥）。Homebrew 继续使用单独的任务。
+> 制品发布后，**Sync release channels** 会为 Nix 和网站元数据创建 PR，并仅为稳定版更新 AUR。请按正常流程合并 PR，不要手动推送下文切分或晋升示例中的网站修改。手动打包步骤仅用于恢复。如需重试而不重新构建，请从 `main` 运行 `sync-release-channels.yml`，指定 `tag` 和 `channel`（`metadata`、`aur` 或 `all`）。配置 `CHANNEL_PR_TOKEN`（内容、PR 和工作流写入权限；nightly 工作流也用它推送 `nightly` 标签）、`AUR_SSH_PRIVATE_KEY`（专用维护者）及 `AUR_KNOWN_HOSTS` 变量（独立核验的主机密钥）。Homebrew 继续使用单独的任务。
 
 ## 渠道
 
@@ -386,7 +386,7 @@ Homebrew cask 位于外部 tap `0xErwin1/homebrew-dbflux`。对于已发布的�
 2. 以 `channel: nightly` 调用 `build.yml`。
 3. 计算每个 Linux tarball 的 SHA256 SRI 哈希，并使用真实哈希与滚动发布 URL 重新生成 `nix/nightly-info.nix`。
 4. 将更新后的 `nix/nightly-info.nix` 提交到当前 `main` HEAD 之上。该提交**不会被推送到 `main`**——它将成为 `nightly` 标签唯一指向的目标。
-5. 将 `nightly` 标签强制移动到被固定的提交，并推送该标签。仅推送标签就足以让该提交在远程可达；无需推送分支。
+5. 将 `nightly` 标签强制移动到被固定的提交，并使用 `CHANNEL_PR_TOKEN` 推送该标签。构建期间合并了工作流变更时，工作流文件会与 `main` HEAD 不同，而 `GITHUB_TOKEN` 无法推送这样的 ref。仅推送标签就足以让该提交在远程可达；无需推送分支。
 6. 发布或更新滚动 `nightly` 的 GitHub 预发布，附带新制品以及由 git-cliff 生成的、涵盖自上一个稳定版起所有提交的正文。该发布的标签指向被固定的提交，因此 `nightly` 引用上的 `nix/nightly-info.nix` 始终与已发布的制品一致。
 
 `nightly` 标签会被强制推送，发布内容在每次运行时被替换。只有官方仓库（`0xErwin1/dbflux`）会执行该定时任务。
