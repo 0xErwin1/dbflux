@@ -200,6 +200,7 @@ pub(crate) fn row_fingerprint(
         connect_failures,
         failure_details,
         connecting,
+        remote_busy,
         code_gen_capabilities,
         active_id,
         profile_icons,
@@ -267,6 +268,7 @@ pub(crate) fn row_fingerprint(
             .map(|failure| (&failure.summary, &failure.detail))
             .hash(&mut hasher);
         connecting.contains(&profile_id).hash(&mut hasher);
+        remote_busy.get(&profile_id).hash(&mut hasher);
         connection_latencies.get(&profile_id).hash(&mut hasher);
         profile_icons
             .get(&profile_id)

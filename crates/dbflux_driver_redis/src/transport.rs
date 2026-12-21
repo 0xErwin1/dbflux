@@ -3,9 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use dbflux_core::DbError;
 
+use crate::link::StandaloneLink;
+
 /// The live connection backing a `RedisConnection`.
 ///
-/// `Standalone` and `SentinelMaster` both wrap a single `redis::Connection` in
+/// `Standalone` and `SentinelMaster` both wrap a single `StandaloneLink` in
 /// its own `Arc<Mutex<..>>` so the instance-catalog and instance-metric/
 /// inspector bypasses (`Connection::instance_catalog`, `Connection::execute`)
 /// can share that connection directly without going through `ConnectionLike`
@@ -18,10 +20,10 @@ use dbflux_core::DbError;
 /// instance-catalog/metric bypasses go through `standalone()` directly and do
 /// NOT get failover retry — see the batch 3 report for that known gap.
 pub(crate) enum RedisTransport {
-    Standalone(Arc<Mutex<redis::Connection>>),
+    Standalone(Arc<Mutex<StandaloneLink>>),
     Cluster(Box<redis::cluster::ClusterConnection>),
     SentinelMaster {
-        connection: Arc<Mutex<redis::Connection>>,
+        connection: Arc<Mutex<StandaloneLink>>,
         resolver: Mutex<redis::sentinel::SentinelClient>,
     },
 }
@@ -56,9 +58,9 @@ impl RedisTransport {
     /// Returns the plain connection backing this transport, when one exists.
     ///
     /// Used by the instance-catalog and instance-metric/inspector bypasses,
-    /// which are hard-typed to `Arc<Mutex<redis::Connection>>` and have no
+    /// which are hard-typed to `Arc<Mutex<StandaloneLink>>` and have no
     /// meaningful behavior against a cluster (`None` in that case).
-    pub(crate) fn standalone(&self) -> Option<Arc<Mutex<redis::Connection>>> {
+    pub(crate) fn standalone(&self) -> Option<Arc<Mutex<StandaloneLink>>> {
         match self {
             RedisTransport::Standalone(conn) => Some(Arc::clone(conn)),
             RedisTransport::SentinelMaster { connection, .. } => Some(Arc::clone(connection)),
@@ -75,7 +77,7 @@ impl RedisTransport {
 /// itself) propagates without a further attempt — this is one re-resolve and
 /// one retry, not a generic retry loop.
 fn run_sentinel_master_command<T>(
-    connection: &Arc<Mutex<redis::Connection>>,
+    connection: &Arc<Mutex<StandaloneLink>>,
     resolver: &Mutex<redis::sentinel::SentinelClient>,
     f: impl Fn(&mut dyn redis::ConnectionLike) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
@@ -109,7 +111,7 @@ fn run_sentinel_master_command<T>(
     let mut guard = connection
         .lock()
         .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
-    *guard = fresh_connection;
+    *guard = StandaloneLink::from(fresh_connection);
     f(&mut *guard)
 }
 

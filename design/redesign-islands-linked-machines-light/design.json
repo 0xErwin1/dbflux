@@ -1,6 +1,6 @@
 {
   "title": "DBFlux redesign: Linked machines · light",
-  "brief": "Headless VPS server, T8: a group per linked machine in the sidebar with connected/unreachable/locked states, the enrollment and host-key flow, copying a connection to a machine, the unlock prompt and the approvals a machine's agents raise. Every state is shown after the security design (C7, C9', C10, C11). Aligned with the dbflux_machine_link states (T7): connecting, connected, unreachable with backoff, pin problems, not enrolled and disconnected; enrollment confirms by typing the fingerprint back.",
+  "brief": "Headless VPS server, T8: a group per linked machine in the sidebar with connected/unreachable/locked states, the enrollment and host-key flow, copying a connection to a machine, the unlock prompt and the approvals a machine's agents raise. Every state is shown after the security design (C7, C9', C10, C11). Aligned with the dbflux_machine_link states (T7): connecting, connected, unreachable with backoff, pin problems, not enrolled and disconnected; enrollment confirms by typing the fingerprint back. Machine profile admin (item g): removing a connection from a linked machine and replacing one of its stored secrets from the connection's row menu, with the pending approvals and policy-bound agents each one affects and every way the machine can refuse.",
   "feature": "odd/tasks/headless-server.md",
   "artboards": [
     {
@@ -72,6 +72,20 @@
       "tradeoff": "No informational bars above the code: the 'Runs on <machine>' and 'Production connection' banners go, the machine becomes a muted segment inside the connection chip (A, recommended) or sits beside the document state (B), and production is carried by the PROD badge, a red ring and a tooltip, with the typed confirmation as the real guard. A remote production editor gets 70 px (about 3 code lines) back. Cost: the explanation is no longer visible without hovering, and A's connection chip is about 100 px wider on a remote connection.",
       "width": 2160,
       "height": 3202
+    },
+    {
+      "file": "11-isl-remove-remote-profile.html",
+      "title": "Remove a connection from a machine",
+      "tradeoff": "Reuses the unlink confirmation (what goes, what stays, one red button) and adds an impact list: pending approvals block the removal and agents bound by policy are named. The machine re-checks at the moment of removal, so the list can be stale and the refusal states are shown. No typed confirmation: the machine's refusal on pending approvals and the audit row are the guard, at the cost of one click less than a PROD query. The dialog is tall because it lists the impact before the button.",
+      "width": 1360,
+      "height": 2401
+    },
+    {
+      "file": "12-isl-rotate-remote-secret.html",
+      "title": "Replace a stored secret of a machine connection",
+      "tradeoff": "One dialog for every secret kind a connection can carry (password, tunnel password, tunnel key, proxy password, TLS certificate and key), listing only what the connection can have, marking what is stored and never showing a value. The value is typed once, with the eye toggle and no repeat field, so a typo is caught by the database, not by the dialog; pending approvals and bound agents are shown but do not block, because a rotation does not remove anything. A refusal drops the typed value instead of keeping it in memory for a retry.",
+      "width": 1360,
+      "height": 3448
     }
   ]
 }

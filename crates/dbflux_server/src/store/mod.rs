@@ -436,6 +436,34 @@ impl SecretStoreHandle {
         unlocked.remove_profile(profile_id)
     }
 
+    /// [`UnlockedStore::set_batch_removing`] through the handle.
+    pub fn set_batch_removing(
+        &self,
+        profile_id: &str,
+        batch: &[(&str, &SecretString)],
+        removals: &[&str],
+    ) -> Result<(), StoreError> {
+        let slot = self
+            .inner
+            .unlocked
+            .write()
+            .map_err(|_| StoreError::Poisoned)?;
+        let Some(unlocked) = slot.as_ref() else {
+            return Err(self.locked_or_missing());
+        };
+        unlocked.set_batch_removing(profile_id, batch, removals)
+    }
+
+    /// Whether one entry is stored for `profile_id`, without reading its
+    /// value out of the handle.
+    pub fn has_entry(&self, profile_id: &str, name: &str) -> Result<bool, StoreError> {
+        match self.get(profile_id, name) {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn locked_or_missing(&self) -> StoreError {
         match file::path_exists(&self.inner.path) {
             Ok(true) => StoreError::Locked,

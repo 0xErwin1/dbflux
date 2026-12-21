@@ -187,14 +187,14 @@ fn an_aws_driver_takes_a_saved_ssh_hop_as_a_provided_stream() {
 
 #[test]
 fn the_refusal_for_a_driver_without_a_gate_lists_the_aws_drivers() {
-    let redis = ConnectionProfile::new(
-        "cache",
+    let mongodb = ConnectionProfile::new(
+        "documents",
         DbConfig::External {
-            kind: dbflux_core::DbKind::Redis,
+            kind: dbflux_core::DbKind::MongoDB,
             values: FormValues::new(),
         },
     );
-    let message = check_available(&redis).expect_err("no gate").to_string();
+    let message = check_available(&mongodb).expect_err("no gate").to_string();
     for (driver, _, _) in aws_profiles() {
         assert!(message.contains(driver), "{driver}: {message}");
     }

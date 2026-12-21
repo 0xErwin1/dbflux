@@ -29,7 +29,7 @@
 //!   path with no content beside it is a file on the server itself, kept only
 //!   when the server can trust it.
 //! - A pinned bastion host key is carried as the connection setting
-//!   `ssh_host_key_pin`, which the PostgreSQL, MySQL/MariaDB, Redshift and SQL Server drivers hand
+//!   `ssh_host_key_pin`, which the PostgreSQL, MySQL/MariaDB, Redshift, SQL Server and Redis drivers hand
 //!   to the SSH layer: the tunnel connects only to a bastion presenting that
 //!   key (C1). The pin may arrive in that setting of the profile or beside it
 //!   in the copy frame; both are validated with the SSH layer's own parser and
@@ -39,7 +39,7 @@
 //!   accepted: the SSH layer refuses an unknown host, so the copy connects
 //!   only when the daemon's own known-hosts already holds the bastion's key.
 
-use dbflux_core::{ConnectionProfile, ValueRef};
+use dbflux_core::{ConnectionProfile, DbConfig, ValueRef};
 use uuid::Uuid;
 
 use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
@@ -244,12 +244,18 @@ fn validate_tunnel(
         && profile.config.single_dial_host().is_none()
         && (bastion_host_key.is_some() || setting_pin(profile).is_some())
     {
-        return Err(
-            "the profile connects through its URI, which bypasses the SSH tunnel, so the \
-             pinned bastion host key would never be checked; copy the profile in host and \
-             port mode, or without the pin"
+        return Err(match non_standalone_redis(&profile.config) {
+            Some(shape) => format!(
+                "the profile uses {shape}, and the daemon serves standalone Redis only: the \
+                 other nodes are found at run time and cannot be reached through the one stream \
+                 a tunnel provides, so the pinned bastion host key would never be checked; copy \
+                 a standalone profile in host and port mode, or without the pin"
+            ),
+            None => "the profile connects through its URI, which bypasses the SSH tunnel, so the \
+                     pinned bastion host key would never be checked; copy the profile in host and \
+                     port mode, or without the pin"
                 .to_string(),
-        );
+        });
     }
 
     // An alias is refused with or without a pin: the daemon resolves SSH
@@ -359,5 +365,30 @@ fn move_literal_password_into_the_store(
             name: "password".to_string(),
             value: SecretValue::new(value.clone()),
         });
+    }
+}
+
+/// What makes a Redis profile more than the one host a tunnel leads to, named
+/// the way strict egress names it, or `None` for any other profile.
+fn non_standalone_redis(config: &DbConfig) -> Option<&'static str> {
+    let DbConfig::Redis {
+        use_uri: false,
+        topology,
+        additional_nodes,
+        ..
+    } = config
+    else {
+        return None;
+    };
+    match topology.as_deref().map(str::trim) {
+        Some("cluster") => Some("the Cluster topology"),
+        Some("sentinel") => Some("the Sentinel topology"),
+        _ if additional_nodes
+            .as_deref()
+            .is_some_and(|nodes| !nodes.trim().is_empty()) =>
+        {
+            Some("additional Redis nodes")
+        }
+        _ => None,
     }
 }

@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::unwrap_in_result
+)]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,7 +15,10 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::{DbError, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, TransportKind};
 use uuid::Uuid;
 
-use super::ProxyDialer;
+use super::{ProxyDialer, https_unavailable};
+
+#[cfg(unix)]
+mod https;
 
 /// A one-connection fake proxy: `behaviour` runs on the accepted socket and
 /// returns whatever the test wants to inspect afterwards.
@@ -144,7 +152,7 @@ fn http_connect_sends_basic_authorization_when_the_proxy_has_a_login() {
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         head
     });
-    let dialer = ProxyDialer::from_profile(
+    let dialer = ProxyDialer::from_profile_allowing_clear_login(
         &profile(ProxyKind::Http, proxy.port, basic("user")),
         Some(&secret("pass")),
     )
@@ -171,7 +179,7 @@ fn bad_proxy_credentials_are_refused_without_echoing_them() {
             )
             .unwrap();
     });
-    let dialer = ProxyDialer::from_profile(
+    let dialer = ProxyDialer::from_profile_allowing_clear_login(
         &profile(ProxyKind::Http, proxy.port, basic("user")),
         Some(&secret("hunter2-secret")),
     )
@@ -197,7 +205,7 @@ fn an_ntlm_proxy_is_refused_explicitly() {
             )
             .unwrap();
     });
-    let dialer = ProxyDialer::from_profile(
+    let dialer = ProxyDialer::from_profile_allowing_clear_login(
         &profile(ProxyKind::Http, proxy.port, basic("user")),
         Some(&secret("pass")),
     )
@@ -433,7 +441,7 @@ fn socks5_authenticates_with_the_login() {
         socks_success(&mut stream);
         (methods, version[0], user, pass)
     });
-    let dialer = ProxyDialer::from_profile(
+    let dialer = ProxyDialer::from_profile_allowing_clear_login(
         &profile(ProxyKind::Socks5, proxy.port, basic("user")),
         Some(&secret("pass")),
     )
@@ -456,7 +464,7 @@ fn socks5_bad_credentials_are_refused_without_echoing_them() {
         let _ = stream.read(&mut buffer).unwrap();
         stream.write_all(&[1, 1]).unwrap();
     });
-    let dialer = ProxyDialer::from_profile(
+    let dialer = ProxyDialer::from_profile_allowing_clear_login(
         &profile(ProxyKind::Socks5, proxy.port, basic("user")),
         Some(&secret("hunter2-secret")),
     )
@@ -532,7 +540,7 @@ fn a_socks5_password_longer_than_the_protocol_allows_is_refused_before_it_is_sen
         sink
     });
     let long = "p".repeat(300);
-    let dialer = ProxyDialer::from_profile(
+    let dialer = ProxyDialer::from_profile_allowing_clear_login(
         &profile(ProxyKind::Socks5, proxy.port, basic("user")),
         Some(&secret(&long)),
     )
@@ -550,19 +558,9 @@ fn a_socks5_password_longer_than_the_protocol_allows_is_refused_before_it_is_sen
 // --- the dialer itself --------------------------------------------------------
 
 #[test]
-fn an_https_proxy_is_refused_with_the_reason() {
-    let error = ProxyDialer::from_profile(&profile(ProxyKind::Https, 8443, ProxyAuth::None), None)
-        .unwrap_err();
-
-    let message = error_text(error);
-    assert!(message.contains("HTTPS proxy"), "{message}");
-    assert!(message.contains("SSH tunnel"), "{message}");
-}
-
-#[test]
 fn a_login_without_its_password_is_refused() {
     let error =
-        ProxyDialer::from_profile(&profile(ProxyKind::Http, 3128, basic("alice-login")), None)
+        ProxyDialer::from_profile(&profile(ProxyKind::Https, 3128, basic("alice-login")), None)
             .unwrap_err();
 
     let message = error_text(error);
@@ -576,7 +574,7 @@ fn a_login_without_its_password_is_refused() {
 
 #[test]
 fn the_route_names_the_hop_and_never_the_login() {
-    let dialer = ProxyDialer::from_profile(
+    let dialer = ProxyDialer::from_profile_allowing_clear_login(
         &profile(ProxyKind::Socks5, 1080, basic("alice")),
         Some(&secret("hunter2-secret")),
     )
@@ -665,7 +663,7 @@ fn a_proxy_password_reaches_no_log_record_whether_the_proxy_refuses_or_accepts()
             .unwrap();
     });
     for port in [refusing.port, accepting.port] {
-        let dialer = ProxyDialer::from_profile(
+        let dialer = ProxyDialer::from_profile_allowing_clear_login(
             &profile(ProxyKind::Http, port, basic("user")),
             Some(&secret("hunter2-secret")),
         )
@@ -689,4 +687,34 @@ fn a_proxy_password_reaches_no_log_record_whether_the_proxy_refuses_or_accepts()
         assert!(!record.contains("dXNlcjpo"), "{record}");
         assert!(!record.contains(&encoded), "{record}");
     }
+}
+
+// --- HTTPS proxies where there is no socket pair ------------------------------
+
+#[test]
+fn the_refusal_for_an_https_proxy_names_the_proxy_and_promises_no_clear_text() {
+    let message = error_text(https_unavailable("proxy.corp", 3128));
+
+    assert!(message.contains("proxy.corp:3128"), "{message}");
+    assert!(message.contains("Unix"), "{message}");
+    assert!(message.contains("Nothing was sent"), "{message}");
+}
+
+#[cfg(not(unix))]
+#[test]
+fn an_https_proxy_is_refused_before_the_proxy_is_contacted() {
+    let proxy = FakeProxy::<Vec<u8>>::spawn_unreached(|_| Vec::new());
+    let dialer = ProxyDialer::from_profile(
+        &profile(ProxyKind::Https, proxy.port, ProxyAuth::None),
+        None,
+    )
+    .unwrap();
+
+    let message = error_text(dialer.dial("db.internal", 5432).unwrap_err());
+
+    assert!(
+        message.contains("cannot be used on this platform"),
+        "{message}"
+    );
+    assert!(proxy.handle.join().unwrap().is_empty());
 }

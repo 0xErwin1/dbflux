@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+
+use crate::link::StandaloneLink;
 use dbflux_core::{
     ColumnKind, ColumnMeta, DbError, DefaultDashboardPanel, DefaultInstanceDashboard,
     DriverCapabilities, InstanceCatalog, InstanceInspectorDef, InstanceMetricDef,
@@ -114,25 +116,18 @@ pub const INFO_FIELDS: &[(&str, &str, &str, &str, InstanceMetricUnit)] = &[
 pub const SENSITIVE_CLIENT_FIELDS: &[&str] = &["addr", "laddr", "name"];
 
 pub struct RedisInstanceCatalog {
-    connection: Arc<Mutex<redis::Connection>>,
+    connection: Arc<Mutex<StandaloneLink>>,
     kill_allowed: bool,
 }
 
 impl RedisInstanceCatalog {
-    pub fn new(connection: Arc<Mutex<redis::Connection>>) -> Self {
-        Self {
-            connection,
-            kill_allowed: false,
-        }
-    }
-
     /// Constructs a catalog with a probed `kill_allowed` flag.
     ///
     /// Issues a `CLIENT KILL ID 99999999999` probe: `NOPERM` means no
     /// permission; `ERR No such client` means the command is allowed but the
     /// target was absent (expected). Defaults to `false` on mutex failure or
     /// unexpected errors.
-    pub fn new_probed(connection: Arc<Mutex<redis::Connection>>) -> Self {
+    pub(crate) fn new_probed(connection: Arc<Mutex<StandaloneLink>>) -> Self {
         let kill_allowed = Self::probe_client_kill(&connection);
         Self {
             connection,
@@ -140,7 +135,7 @@ impl RedisInstanceCatalog {
         }
     }
 
-    fn probe_client_kill(connection: &Arc<Mutex<redis::Connection>>) -> bool {
+    fn probe_client_kill(connection: &Arc<Mutex<StandaloneLink>>) -> bool {
         let Ok(mut conn) = connection.lock() else {
             return false;
         };
@@ -405,7 +400,7 @@ impl InstanceCatalog for RedisInstanceCatalog {
 }
 
 pub(crate) fn dispatch_metric_series(
-    conn: &mut redis::Connection,
+    conn: &mut dyn redis::ConnectionLike,
     metric_id: &str,
 ) -> Result<QueryResult, DbError> {
     let entry = INFO_FIELDS.iter().find(|(_, id, _, _, _)| *id == metric_id);
@@ -443,7 +438,7 @@ pub(crate) fn dispatch_metric_series(
 }
 
 pub(crate) fn dispatch_inspector_snapshot(
-    conn: &mut redis::Connection,
+    conn: &mut dyn redis::ConnectionLike,
     metric_id: &str,
 ) -> Result<QueryResult, DbError> {
     match metric_id {
@@ -452,7 +447,7 @@ pub(crate) fn dispatch_inspector_snapshot(
     }
 }
 
-fn fetch_client_list(conn: &mut redis::Connection) -> Result<QueryResult, DbError> {
+fn fetch_client_list(conn: &mut dyn redis::ConnectionLike) -> Result<QueryResult, DbError> {
     let raw: String = redis::cmd("CLIENT")
         .arg("LIST")
         .query(conn)

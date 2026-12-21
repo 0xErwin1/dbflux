@@ -81,6 +81,8 @@ argument, and `--store <PATH>` names the file.
 ```bash
 dbflux-server store init --store /var/lib/dbflux/store.dbf
 dbflux-server store set db-password --profile <PROFILE-ID> --store /var/lib/dbflux/store.dbf
+dbflux-server store list --store /var/lib/dbflux/store.dbf
+dbflux-server store remove db-password --profile <PROFILE-ID> --store /var/lib/dbflux/store.dbf
 ```
 
 `store init` creates an empty store and refuses to touch a path that is already
@@ -95,6 +97,16 @@ publishes the next generation of the file atomically and syncs the directory
 that holds it. When that sync fails after the file was replaced, the command
 exits non-zero with an error saying the new content is in place but may not
 survive a crash; run it again once the directory is reachable.
+
+`store list` prints `<profile-id><TAB><entry-name>` for each entry (add `--profile <ID>`
+to show one profile's), never a value, and `store remove` deletes one entry; a name
+the store does not hold is refused with exit code 2 and the file is not rewritten.
+Both ask for the passphrase on a terminal and are the offline way to revoke a
+credential, for a daemon that is down or an operator without the desktop. Neither
+refuses while the daemon runs: the store's file lock orders their write against the
+daemon's, exactly as it orders `store set`, and the daemon reads the new generation
+on its next resolution. Removing a whole connection with what is stored for it is
+`remove_profile` (see Administering a connection).
 
 The file is tamper-evident: a modified, spliced, reordered or truncated record
 and, while the daemon runs, an older copy of the file are refused. Reading an
@@ -219,10 +231,10 @@ Every profile the daemon loads at startup or receives through a copy reaches its
 database over verified TLS, or is not served, except a profile admitted by the
 loopback exception below.
 
-- PostgreSQL, MySQL, MariaDB, Redshift and SQL Server profiles get `egress_tls = "true"`
-  in their connection settings, whatever the profile said, so the driver refuses every
-  mode that does not verify the server, naming the mode. A profile that never set an SSL
-  mode is refused as `prefer` (PostgreSQL, Redshift). The daemon also removes
+- PostgreSQL, MySQL, MariaDB, Redshift, SQL Server and Redis profiles get
+  `egress_tls = "true"` in their connection settings, whatever the profile said, so the
+  driver refuses every mode that does not verify the server, naming the mode. A profile
+  that never set an SSL mode is refused as `prefer` (PostgreSQL, Redshift). The daemon also removes
   `egress_tunnel_loopback` from these profiles: the exception below is not a way around
   verification for a driver that has the gate.
   - **PostgreSQL and Redshift** accept `verify-full` only. For Redshift that is every
@@ -238,6 +250,17 @@ loopback exception below.
     `Encrypt` and `TrustServerCertificate` cannot be read back from the parsed
     configuration) are refused before anything is dialled. A profile that uses a URI stores
     `on` and trust in its own fields; the gate reads the URL, not those fields.
+  - **Redis** accepts TLS with the server certificate and host name verified, on the
+    standalone topology only: `ssl_mode = verify` (a custom root CA and a client
+    certificate for mutual TLS are allowed) or a `rediss://` URI without the `#insecure`
+    fragment. `off`, `on` (TLS that trusts any certificate), any other spelling, the legacy
+    `tls` flag when no `ssl_mode` is set (it never verifies) and a `redis://` URI or a
+    `rediss://` URI with `#insecure` are refused before anything is dialled. **Cluster and
+    Sentinel are refused** with a reason naming strict egress and the topology: a Cluster's
+    other nodes and a Sentinel's master are found at run time, and a hop leads to the one
+    host and port it was asked for, so neither can be verified node by node. A standalone
+    profile whose server turns out to be a cluster or a Sentinel is refused the same way.
+    The desktop is unchanged: it keeps every mode and topology.
 - DynamoDB, CloudWatch Logs, S3 and AWS Secrets Manager profiles get the same
   `egress_tls = "true"`, which makes the driver talk to its AWS service only over
   TLS verified against the service's host name, with the refusals listed under
@@ -252,16 +275,13 @@ loopback exception below.
   or `localhost`), with no value ref on `host` that could replace it before the
   driver dials. A URI (`use_uri`), a MongoDB host list or `mongodb+srv`, and
   every driver that does not reach a host through a tunnel are refused, because
-  they can dial addresses outside the tunnel. **Redis is never eligible**: a
-  tunnelled connect probes the server's topology and, on a cluster, dials the node
-  addresses the server advertises, outside the tunnel, and the profile cannot prove
-  what the server will advertise. The exception does not verify TLS: the SSH
+  they can dial addresses outside the tunnel. The exception does not verify TLS: the SSH
   tunnel protects the hop to the bastion's loopback, but the database connection
   itself uses whatever the profile asks for. The exception relaxes TLS only. It
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
   stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift, SQL
-  Server and the AWS SDK drivers, and they all have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  Server, Redis and the AWS SDK drivers, and they all have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
   the waiver never applies to them and they connect only over verified TLS. No driver
   takes the exception through a tunnel today.
 
@@ -278,24 +298,46 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, DynamoDB, CloudWatch Logs, S3 and AWS Secrets
-  Manager. Every other driver is refused with
+  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3 and AWS
+  Secrets Manager. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
   something the daemon guesses.
-- **Proxies.** HTTP CONNECT and SOCKS5, with no authentication or Basic /
-  username-and-password authentication. The proxy row is read from the daemon's own
-  database and its password from the encrypted store (`proxy_secret`); a locked
-  store refuses with `secrets_locked` before the proxy is dialled. The whole
-  handshake is bounded (15 s), header lines and counts are capped, SOCKS5 sends host
-  names for the proxy to resolve, and the answer is trusted for nothing but "the
-  tunnel is open": a non-2xx answer, a redirect, bad credentials (without echoing
-  them) and an NTLM or Negotiate challenge are refused with their reason. `no_proxy`
-  is honoured: a target it matches connects directly, with the proxy taken out of
-  the profile. A disabled proxy is refused, never connected around. **HTTPS proxies
-  are refused**: the stream a driver gets is a connected socket, and TLS to the proxy
-  itself cannot be part of one.
+- **Proxies.** HTTP CONNECT, HTTPS CONNECT and SOCKS5. The proxy row is read from
+  the daemon's own database and its password from the encrypted store
+  (`proxy_secret`); a locked store refuses with `secrets_locked` before the proxy is
+  dialled. The whole handshake is bounded (15 s, TLS handshake included), header
+  lines and counts are capped, SOCKS5 sends host names for the proxy to resolve, and
+  the answer is trusted for nothing but "the tunnel is open": a non-2xx answer, a
+  redirect, bad credentials (without echoing them) and an NTLM or Negotiate
+  challenge are refused with their reason. `no_proxy` is honoured: a target it
+  matches connects directly, with the proxy taken out of the profile. A disabled
+  proxy is refused, never connected around.
+  - **HTTPS proxies.** The hop to the proxy is TLS verified like any other: the
+    public web roots plus the CA bundle named by `proxy_ca_file` in the daemon's
+    configuration (a PEM file, read at start; a file that is unreadable or holds no
+    certificate stops the daemon), the proxy's host name as the server name, and no
+    way to switch verification off. The CONNECT request, with its Basic login, is
+    sent only after that handshake, and the database's own TLS (verified against the
+    database host name, as for every proxy) runs inside the tunnel, so the proxy
+    sees neither the login of the database nor its traffic. The daemon bridges the
+    TLS session to the proxy onto one end of a socket pair and gives the driver the
+    other end, exactly as for an SSH channel; no port is bound, and a cancel opens
+    its own TLS session to the proxy.
+    ```toml
+    proxy_ca_file = "/etc/dbflux/proxy-ca.pem"
+    ```
+
+  - **Credentials need HTTPS.** HTTP Basic and the SOCKS5 username/password method
+    send the password in clear on the hop to the proxy, so a proxy profile that has a
+    login and whose scheme is `http` or `socks5` is refused with
+    `egress_unverifiable` and the reason, before anything is dialled and before the encrypted store is read (a locked store
+    answers with this reason too). `copy_profile` refuses such a proxy the same way and
+    stores nothing, and the desktop's copy preview lists it as a blocking reason. There is no
+    exception and no option: put the login on an HTTPS proxy, drop it, or use an SSH
+    tunnel. A proxy without a login is dialled as before, and the audit row's `via`
+    (`HTTPS CONNECT proxy host:port`) never carries a credential.
 - **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
   host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is
   never trusted on first use. The channel is bridged onto one end of a socket pair
@@ -324,8 +366,13 @@ stream, so the driver hands it the provided one with the real host name for the
 certificate check. Through a stream, a SQL Server named instance (found with the SQL
 Browser over UDP) and an ADO.NET or JDBC connection string are refused, because neither
 names the one host and port the stream leads to; give the TCP port, a `sqlserver://`
-URL or the host and port fields.
-The AWS
+URL or the host and port fields. Redis needs no patch either: the redis crate cannot run
+over a given stream, so the driver does the TLS handshake itself with rustls (the real host
+name as the server name) and speaks RESP through a small synchronous connection that
+commands, pipelines, `SCAN` and `AUTH` use like any other. Only the standalone topology goes
+through a stream: a profile with the Cluster or Sentinel topology, or a URI (whose host the
+daemon does not read), is refused for a proxy or a tunnel with the reason that it dials more
+than one host. The AWS
 drivers need no patch: they run over a provided stream through
 `dbflux_egress_http`, a hyper connector that asks the daemon's dialer for a stream to
 the real `host:port` and runs rustls over it (see the next section).
@@ -418,9 +465,9 @@ as the same setting; the frame did not change. The copy validates the pin with
 the parser the drivers use when they connect: a malformed pin, two different pins
 (one in the setting, one beside the profile), or a pin on a profile with no tunnel
 refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
-that does not enforce it (every driver but PostgreSQL, MySQL, MariaDB, Redshift and SQL
-Server) is refused too, because it would be reported as verified while nothing checks it.
-This holds for the setting under every driver, not only the five that enforce it.
+that does not enforce it (every driver but PostgreSQL, MySQL, MariaDB, Redshift, SQL Server
+and Redis) is refused too, because it would be reported as verified while nothing checks it.
+This holds for the setting under every driver, not only the six that enforce it.
 Strict egress leaves the pin as it is.
 
 A pinned copy whose pin matches a bastion key different from the one the daemon
@@ -869,6 +916,77 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `approval_detail` | `get_pending_approval`: the redacted plan of a pending execution, its rule, what it runs as, and a read-only estimate and sample of the rows it touches. |
 | `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
+| `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
+
+### Administering a connection
+
+A client that declares `profile_admin` can remove a connection from the machine and
+replace one of its stored credentials. The desktop sends one request and the machine
+decides; every refusal says why and applies nothing.
+
+`profile_impact {profile_id}` reads what a removal or a replacement would touch and
+changes nothing: the connection's name, driver and environment, the executions
+waiting for a person on it, the agents a policy assignment binds to it (with their
+roles, policies and whether one asks for approval), the credentials it carries
+(`stored` is `null` while the store is locked, and `detail` names the database user
+and host or the tunnel user and host, never a value), the inline tunnel's host, how
+many operator sessions are open on it, and, for a production connection, the
+challenge to type its name against.
+
+`remove_profile {profile_id, confirmation?}` deletes the connection and what is
+stored for it. In this order:
+
+1. A **production** connection needs its name typed. The daemon issues the challenge
+   (a single-use token bound to the protocol connection and the connection, the
+   connection's name as the phrase, `production_removal` as the reason, 120 s) in
+   `profile_impact` or in the refusal that asks for it (`confirmation_required`), and
+   checks the answer itself: a wrong phrase, another connection's token, a replay or
+   an expired token answers `confirmation_refused` with a fresh challenge, and the
+   token is spent. A client that did not declare `typed_confirmation` can never remove
+   a production connection. Other environments need no phrase.
+2. Pending approvals refuse the removal: the reply is `removal_refused` with code
+   `approvals_pending` and the pending calls. The check is made again under the
+   profile registry's write lock, at the moment of removal.
+3. A locked store refuses it with `secrets_locked` (`store_not_initialized` when
+   there is no store) when the connection holds stored credentials; a connection that
+   holds none is removed whatever the store's state.
+4. The audit row (`operator_remove_profile`, with the uid, the connection and the ids
+   of the agents bound to it, never a value) is written **before anything is
+   deleted**; a row that cannot be written answers `audit_unavailable` and applies
+   nothing.
+5. The profile row and the saved proxy row only this connection used are deleted,
+   then every store entry of the connection. A store that cannot sync its directory
+   leaves the removal in place with a `warning`; a store that cannot be written after
+   the row is gone says which credentials remain (and writes a second audit row)
+   so they can be removed with `dbflux-server store remove`.
+6. The connection's operator sessions and every agent's sessions on it are closed,
+   and `profile_removed` is pushed.
+
+Policy assignments are **reported, never edited**: an assignment to the removed
+connection stays and matches nothing, so the agents bound to it are refused on their
+next call because the connection no longer exists. The reply carries how many there
+were (`agents_bound`).
+
+`replace_secret {profile_id, kind, value, second_value?}` overwrites one credential.
+The kinds are `database_password`, `tunnel_password`, `tunnel_private_key` (key text;
+`second_value` is its passphrase, and a key sent without one removes the old key's),
+`proxy_password` and `tls_client_certificate` (`value` is the certificate and
+`second_value` its key, written together in one publication). Only kinds the
+connection carries are accepted (`secret_not_carried`): a database password the
+connection reads from the store, a tunnel with that authentication method, a saved
+proxy with authentication, and key and certificate content the connection reads from
+the store. A value of the wrong shape (empty, a key that is not PEM, an OpenSSH key
+for TLS, a certificate without its key) answers `invalid_request` naming the rule and
+never quoting the value. A locked store answers `secrets_locked`. The audit row
+(`operator_replace_secret`) is written before the store, names the kind and carries no
+value, length or text of one; the value is held in zeroizing strings from the frame to
+the store and appears in no log, audit row, error or event. After the store is written,
+the connection's operator sessions and every agent's sessions on it are closed, so the
+next connection resolves the new value; calls waiting for approval resolve it when they
+run. `secret_replaced` is pushed with the kind only.
+
+`profile_removed {profile_id}` and `secret_replaced {profile_id, kind}` are push
+events for the other desktops linked to the machine; they carry no name and no value.
 
 ### The driver tunnel
 
@@ -1066,9 +1184,11 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `audit_unavailable` | The action's audit row could not be written within 6 s: a copy, unlock, approval or rejection is reported failed (an approval or rejection stays applied). A statement or driver request is different, see [A statement that ran without its audit row](#a-statement-that-ran-without-its-audit-row). |
 | `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
 | `not_supported` | The driver does not implement the granular schema call. |
-| `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
+| `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes, or a replacement's value has the wrong shape. |
+| `approvals_pending` | Executions are waiting for a person on the connection; answered as `removal_refused` with the list. |
+| `secret_not_carried` | The connection does not carry the kind of credential `replace_secret` named. |
 | `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
-| `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, an HTTPS proxy, or not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
+| `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, has a login over `http` or `socks5`, or is not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 
@@ -1662,6 +1782,33 @@ The prompt follows the store's pushed status: a store unlocked elsewhere closes 
 and a machine with no store says how to create one (`dbflux-server store init`) and
 turns into the unlock prompt when the store appears. The passphrase field is a secret
 input, hidden from UI automation.
+
+### Removing a connection and replacing its secrets
+
+A connection of a machine has **Replace secret…** and **Remove from machine…** in its
+row menu, connected or not, when the machine advertises `profile_admin`. Both open a
+dialog that first asks the machine what the operation touches (`profile_impact`).
+
+**Remove from machine…** lists what is removed on the machine (the connection, its
+stored secrets, the inline tunnel only it uses), what is not touched (the database,
+other connections, any copy on this computer, audit rows already written) and what it
+affects: pending approvals (they refuse the removal, and the refusal lists them with
+**Open approvals**), the agents bound by policy (their next call is refused; the policy
+is not edited), the audit row, and that it cannot be undone from here. A production
+connection also asks for its name: the button stays off until what is typed is exactly
+the name, and the machine checks it again. The request keeps running if the dialog is
+closed; the row is dimmed with "removing" until the machine answers, the result is a
+notification, and the row leaves the tree when the machine confirms. Every other
+connection of the machine's list reloads when any desktop removes one.
+
+**Replace secret…** lists the five kinds with what each belongs to and whether the
+machine stores it, never a value, and offers the ones the connection carries. The value
+is typed once in a secret input (key and certificate content in multi-line ones). Its
+shape is checked on this computer with the machine's own rules before anything is sent.
+The inputs are cleared the moment the request is sent, so a refused replacement
+(`secrets_locked`, `audit_unavailable`, an unreachable machine) keeps nothing of the
+value and the operator enters it again. Open sessions on the connection are closed,
+agents' included, and the next connection uses the new value.
 
 ### Approvals from a machine
 
