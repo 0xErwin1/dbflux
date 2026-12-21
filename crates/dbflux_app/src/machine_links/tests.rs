@@ -9,7 +9,7 @@ use dbflux_storage::bootstrap::StorageRuntime;
 use super::MachinesHost;
 
 #[derive(Default)]
-struct MemoryKeyring(Mutex<HashMap<String, String>>);
+pub(super) struct MemoryKeyring(Mutex<HashMap<String, String>>);
 
 impl MemoryKeyring {
     fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {

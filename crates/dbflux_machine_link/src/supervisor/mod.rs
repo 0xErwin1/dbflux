@@ -27,7 +27,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::backoff::{BackoffPolicy, Clock};
-use crate::client::{ClientConfig, ClientError, OperatorClient};
+use crate::client::{ClientConfig, ClientError, Noticed, OperatorClient};
 use crate::connector::Connector;
 use crate::events::LinkEvent;
 use crate::pin::PinStore;
@@ -196,13 +196,19 @@ impl MachineLink {
 
     /// Sends one request on the current connection.
     pub async fn request(&self, op: OperatorOp) -> Result<OperatorReply, LinkError> {
+        self.request_noticed(op).await.map(|(reply, _)| reply)
+    }
+
+    /// Like [`Self::request`], with the machine's `audit_unavailable` notice
+    /// when the reply carried one.
+    pub async fn request_noticed(&self, op: OperatorOp) -> Result<Noticed, LinkError> {
         let client = self
             .client
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or(LinkError::NotConnected)?;
-        client.request(op).await.map_err(LinkError::Client)
+        client.request_noticed(op).await.map_err(LinkError::Client)
     }
 
     /// Stops the link and waits for it to finish.

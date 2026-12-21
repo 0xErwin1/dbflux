@@ -173,8 +173,10 @@ impl Gathered {
         &self.source.profile.name
     }
 
-    /// Reads the keyring and the recorded host keys. Blocks.
-    pub(super) fn resolve(self) -> (CopySource, CopySecrets) {
+    /// Reads the keyring and the recorded host keys. Blocks. The third value is
+    /// what a linked machine said about the version read: that it ran without
+    /// an audit row. The dialog shows no result of it, so it tells the operator.
+    pub(super) fn resolve(self) -> (CopySource, CopySecrets, Vec<dbflux_core::AuditGap>) {
         let mut source = self.source;
         let read = |secret_ref: &Option<String>| -> Option<SecretString> {
             let secret_ref = secret_ref.as_ref()?;
@@ -198,7 +200,11 @@ impl Gathered {
         let tunnel_secret = read(&self.tunnel_ref);
         let proxy_secret = read(&self.proxy_ref);
 
-        source.server_version = self.connection.as_deref().and_then(read_server_version);
+        let (server_version, gap) = self
+            .connection
+            .as_deref()
+            .map_or((None, None), read_server_version);
+        source.server_version = server_version;
         source.has_password = password.is_some();
         source.has_tunnel_secret = tunnel_secret.is_some();
         source.has_proxy_secret = proxy_secret.is_some();
@@ -226,7 +232,7 @@ impl Gathered {
             proxy_secret: value(proxy_secret),
             files,
         };
-        (source, secrets)
+        (source, secrets, gap.into_iter().collect())
     }
 }
 
@@ -236,18 +242,27 @@ mod tests;
 /// The server's version through the driver's own version query, as a
 /// metadata read. A driver without one, or a query that fails, leaves it
 /// unknown. Blocks.
-fn read_server_version(connection: &dyn Connection) -> Option<String> {
-    let query = connection.version_query().ok()?;
+fn read_server_version(
+    connection: &dyn Connection,
+) -> (Option<String>, Option<dbflux_core::AuditGap>) {
+    let Ok(query) = connection.version_query() else {
+        return (None, None);
+    };
     let request =
         QueryRequest::new(query).with_confirmed_ceiling(ExecutionClassification::Metadata);
-    let result = connection
-        .execute(&QueryRequest {
-            limit: Some(1),
-            ..request
-        })
-        .ok()?;
-    let answer = result.rows.first()?.first()?.as_display_string();
-    extract_version(&answer)
+    let Ok(result) = connection.execute(&QueryRequest {
+        limit: Some(1),
+        ..request
+    }) else {
+        return (None, None);
+    };
+    let version = result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| extract_version(&value.as_display_string()));
+
+    (version, result.audit_gap())
 }
 
 /// The first dotted number of a version banner (`PostgreSQL 16.2 (Debian…)`,

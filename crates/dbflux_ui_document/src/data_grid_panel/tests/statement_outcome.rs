@@ -150,3 +150,73 @@ fn a_result_without_notices_lists_none(cx: &mut TestAppContext) {
         assert!(panel.read(cx).server_notice_lines().is_empty());
     });
 }
+
+fn unaudited_on(machine: &str, mut result: QueryResult) -> QueryResult {
+    result.set_audit_gap(Some(dbflux_core::AuditGap {
+        machine: machine.to_string(),
+        detail: "the audit row was not written".to_string(),
+    }));
+    let extra = result.metadata_extra.get_or_insert_with(Default::default);
+    extra.insert(
+        dbflux_driver_remote::MACHINE_KEY.to_string(),
+        machine.into(),
+    );
+    result
+}
+
+#[gpui::test]
+fn a_statement_a_machine_could_not_audit_says_so_in_the_body(cx: &mut TestAppContext) {
+    let (panel, window) = result_grid(cx, unaudited_on("vps-agents", no_column_result(Some(2))));
+
+    window.update(|_, cx| {
+        let panel = panel.read(cx);
+        let expected = vec![
+            "WARNING: vps-agents ran this, but its audit row could not be written, so it is not in the machine's audit log."
+                .to_string(),
+        ];
+        assert_eq!(panel.server_notice_lines(), expected);
+        assert_eq!(panel.body_notice_lines(), expected);
+        assert_eq!(panel.statement_outcome().as_deref(), Some("Statement executed · 2 rows affected"));
+    });
+}
+
+#[gpui::test]
+fn a_row_result_a_machine_could_not_audit_says_so_in_the_footer_only(cx: &mut TestAppContext) {
+    let (panel, window) = result_grid(
+        cx,
+        unaudited_on(
+            "vps-agents",
+            QueryResult::table(super::zero_row_columns(), Vec::new(), None, Duration::ZERO),
+        ),
+    );
+
+    window.update(|_, cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.server_notice_lines().len(), 1);
+        assert!(panel.server_notice_lines()[0].contains("vps-agents"));
+        assert!(panel.body_notice_lines().is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_notice_that_is_not_the_audit_one_is_shown_as_the_machine_worded_it(cx: &mut TestAppContext) {
+    let mut result = with_notices(
+        no_column_result(Some(1)),
+        &[("WARNING", "vps-agents ran this, but something else")],
+    );
+    result
+        .metadata_extra
+        .get_or_insert_with(Default::default)
+        .insert(
+            dbflux_driver_remote::MACHINE_KEY.to_string(),
+            "vps-agents".into(),
+        );
+    let (panel, window) = result_grid(cx, result);
+
+    window.update(|_, cx| {
+        assert_eq!(
+            panel.read(cx).server_notice_lines(),
+            vec!["WARNING: vps-agents ran this, but something else".to_string()]
+        );
+    });
+}

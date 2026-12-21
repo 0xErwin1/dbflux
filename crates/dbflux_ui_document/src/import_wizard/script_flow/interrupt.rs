@@ -48,6 +48,8 @@ pub(super) enum Interrupted {
 pub(super) struct ScopedConnection {
     inner: Arc<dyn Connection>,
     phase: Mutex<Phase>,
+    /// What the machine said about the statements it ran without an audit row.
+    notices: crate::result_warnings::NoticeLog,
 }
 
 impl ScopedConnection {
@@ -55,7 +57,13 @@ impl ScopedConnection {
         Self {
             inner,
             phase: Mutex::new(Phase::Idle),
+            notices: crate::result_warnings::NoticeLog::default(),
         }
+    }
+
+    /// The audit gaps of the statements run so far, each distinct one once.
+    pub(super) fn take_gaps(&self) -> Vec<dbflux_core::AuditGap> {
+        self.notices.take_gaps()
     }
 
     fn set_phase(&self, phase: Phase) {
@@ -112,7 +120,7 @@ impl Connection for ScopedConnection {
 
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         self.set_phase(self.classify(&req.sql));
-        let result = self.inner.execute(req);
+        let result = self.notices.execute(self.inner.as_ref(), req);
         self.set_phase(Phase::Idle);
 
         result

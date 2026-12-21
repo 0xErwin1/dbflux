@@ -119,6 +119,18 @@ fn the_questions_of_the_machines_have_one_place_to_be_taken_from() {
 }
 
 #[test]
+fn the_audit_notices_of_the_machines_have_one_place_to_be_taken_from() {
+    let state = state();
+
+    assert!(state.remote_audit_notices().take().is_some());
+    assert!(state.remote_audit_notices().take().is_none());
+    assert!(
+        state.remote_confirmations().take_questions().is_some(),
+        "the questions are a separate channel"
+    );
+}
+
+#[test]
 fn an_unknown_profile_is_not_found() {
     let state = state();
 

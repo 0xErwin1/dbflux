@@ -47,6 +47,8 @@ pub struct PreparedApply {
     /// Whether a failure leaves nothing applied: a single unit that is
     /// transactional.
     pub atomic: bool,
+    /// Where the units' statements leave what a machine said about them.
+    pub(super) notices: crate::result_warnings::NoticeLog,
 }
 
 /// The statements of the legacy unit and the tables they belong to, so a
@@ -154,6 +156,7 @@ pub fn prepare_changeset(
         &selection.creation_metadata,
     )?;
 
+    let notices = deps.notices.clone();
     let mut units = Vec::new();
     let mut unit_tables = Vec::new();
     let mut atomic = true;
@@ -226,6 +229,7 @@ pub fn prepare_changeset(
         warnings,
         unit_warnings,
         atomic,
+        notices,
     })
 }
 

@@ -165,14 +165,14 @@ fn read_platform() -> SystemProxy {
     // The keys are the documented names of the `kSCPropNetProxies*` constants.
     fn proxy(map: &CFDictionary<CFString, CFType>, prefix: &str) -> StoreProxy {
         let number = |suffix: &str| {
-            map.find(&CFString::new(&format!("{prefix}{suffix}")))
+            map.find(CFString::new(&format!("{prefix}{suffix}")))
                 .and_then(|value| value.downcast::<CFNumber>())
                 .and_then(|value| value.to_i32())
         };
         StoreProxy {
             enabled: number("Enable"),
             host: map
-                .find(&CFString::new(&format!("{prefix}Proxy")))
+                .find(CFString::new(&format!("{prefix}Proxy")))
                 .and_then(|value| value.downcast::<CFString>())
                 .map(|value| value.to_string()),
             port: number("Port"),

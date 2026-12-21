@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dbflux_ipc::daemon_socket::{
     ALL_CAPABILITIES, Handshake, HandshakeViolation, OPERATOR_PROTOCOL_VERSION, OperatorCapability,
-    OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, error_code,
+    OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, WithAuditNotice, error_code,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
@@ -53,6 +53,10 @@ pub(crate) enum Script {
     EventsAroundReplies,
     /// Pushes an event with sequence 5 and then another with sequence 5.
     EventsOutOfOrder,
+    /// Answers every request after the hello with the daemon's
+    /// `audit_unavailable` notice next to the reply, as a daemon whose audit
+    /// store cannot be written does.
+    AuditUnavailable(String),
 }
 
 #[derive(Default)]
@@ -157,6 +161,20 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
 
         if script == Script::CapturedProfiles && matches!(request.op, OperatorOp::ListProfiles) {
             write_raw(&mut writer, &captured_profiles_frame(request.id)).await;
+            continue;
+        }
+
+        if let Script::AuditUnavailable(notice) = &script
+            && !matches!(request.op, OperatorOp::Hello { .. })
+        {
+            let marked = WithAuditNotice {
+                response,
+                audit_unavailable: Some(notice.clone()),
+            };
+            if let Ok(mut bytes) = serde_json::to_vec(&marked) {
+                bytes.push(b'\n');
+                write_raw(&mut writer, &bytes).await;
+            }
             continue;
         }
 
