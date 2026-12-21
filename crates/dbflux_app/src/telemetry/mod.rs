@@ -2,7 +2,9 @@
 //! job to a background executor. No SQLite connection crosses that boundary.
 
 use chrono::{DateTime, Utc};
-use dbflux_core::observability::usage::{UsageController, UsageSource};
+use dbflux_core::observability::usage::{
+    FEATURE_COUNT, UsageController, UsageFeature, UsageSource,
+};
 use dbflux_core::observability::{
     EventCategory, EventOutcome, EventRecord, EventSeverity, EventSink,
 };
@@ -21,6 +23,21 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 use uuid::Uuid;
+
+fn wire_feature(usage: UsageFeature) -> Feature {
+    match usage {
+        UsageFeature::QueryRun => Feature::QueryRun,
+        UsageFeature::VisualQueryBuilder => Feature::VisualQueryBuilder,
+        UsageFeature::DashboardOpen => Feature::DashboardOpen,
+        UsageFeature::ScriptRun => Feature::ScriptRun,
+        UsageFeature::McpTool => Feature::McpTool,
+        UsageFeature::SchemaInspect => Feature::SchemaInspect,
+        UsageFeature::LinkedMachine => Feature::LinkedMachine,
+        UsageFeature::RemoteQuery => Feature::RemoteQuery,
+        UsageFeature::MachineApproval => Feature::MachineApproval,
+        UsageFeature::CopyToMachine => Feature::CopyToMachine,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetryError {
@@ -738,7 +755,7 @@ impl TelemetryScheduler {
         let result = self
             .usage
             .commit(|counts| {
-                if counts == [0; 6] {
+                if counts == [0; FEATURE_COUNT] {
                     return Ok(());
                 }
                 let state = repository
@@ -746,22 +763,10 @@ impl TelemetryScheduler {
                         if state.install_id() != expected_id {
                             return Err(TelemetryRepositoryError::Update);
                         }
-                        let [
-                            query_run,
-                            visual_query_builder,
-                            dashboard_open,
-                            script_run,
-                            mcp_tool,
-                            schema_inspect,
-                        ] = counts;
-                        state.increment_batch([
-                            (Feature::QueryRun, query_run),
-                            (Feature::VisualQueryBuilder, visual_query_builder),
-                            (Feature::DashboardOpen, dashboard_open),
-                            (Feature::ScriptRun, script_run),
-                            (Feature::McpTool, mcp_tool),
-                            (Feature::SchemaInspect, schema_inspect),
-                        ]);
+                        state.increment_batch(UsageFeature::ALL.map(|usage| {
+                            let count = counts.get(usage as usize).copied().unwrap_or(0);
+                            (wire_feature(usage), count)
+                        }));
                         Ok(())
                     })
                     .map_err(|_| TelemetryError::Storage)?;

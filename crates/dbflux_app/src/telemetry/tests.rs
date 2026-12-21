@@ -128,7 +128,7 @@ fn telemetry_bridge_requires_basic_disclosure_and_live_audit() {
     assert_eq!(pending_pings(&scheduler), 0);
 }
 #[test]
-fn telemetry_bridge_batches_six_once_and_ack_preserves_newer_credits() {
+fn telemetry_bridge_batches_every_feature_once_and_ack_preserves_newer_credits() {
     let (mut scheduler, _, storage) = configured();
     scheduler.set_basic(true, now()).expect("basic");
     scheduler.disclosure_dismissed(now()).expect("dismiss");
@@ -158,11 +158,11 @@ fn telemetry_bridge_batches_six_once_and_ack_preserves_newer_credits() {
         .expect("ping");
     let basic = job(&mut scheduler, now());
     let frozen: serde_json::Value = serde_json::from_str(basic.payload()).expect("json");
-    assert_eq!(frozen["features"].as_object().expect("six").len(), 6);
+    assert_eq!(frozen["features"].as_object().expect("features").len(), 10);
     assert!(
         frozen["features"]
             .as_object()
-            .expect("six")
+            .expect("features")
             .values()
             .all(|value| *value == 2)
     );
