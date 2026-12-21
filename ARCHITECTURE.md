@@ -523,6 +523,9 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT proxy tunnel
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP handshake, tunnel loop
+  dbflux_egress_http/       # Verified-TLS hyper connector over provided streams (no GPUI)
+    src/connector.rs        # ProvidedStreamConnector: dial through a StreamDialer, rustls with the real host as SNI
+    src/tls.rs              # TlsSettings (web PKI roots + optional authorities), install_process_authorities
   dbflux_ssh/               # SSH tunnel support
   dbflux_byte_source/       # Random-access byte sources for file readers (memory, local file)
   dbflux_parquet/           # Parquet footer and page-index reads over a byte source (no GPUI)
@@ -783,6 +786,7 @@ See `docs/DASHBOARDS.md` for the full reference (including instance metrics and 
 - `adaptive_sleep()`: 50ms when idle, 1ms when connections exist, skip when data was transferred.
 - `crates/dbflux_proxy/`: SOCKS5 and HTTP CONNECT proxy tunnel via `TunnelConnector` impl.
 - `crates/dbflux_ssh/`: SSH tunnel via `TunnelConnector` impl. All SSH operations serialized to a single thread for libssh2 safety.
+- `crates/dbflux_egress_http/`: the daemon's HTTP egress. `ProvidedStreamConnector` is a hyper `Service<Uri>` that asks a `StreamDialer` (a proxy or SSH hop, never a local listener) for a stream to the real `host:port` and runs rustls over it with that host as the server name, against the bundled web PKI roots plus the daemon's `egress_ca_file`; there is no way to skip verification. `dbflux_aws::egress` builds the AWS SDK's HTTP client on it (`AwsEgress`), and the DynamoDB, CloudWatch Logs, S3 and AWS Secrets drivers use it in daemon mode. See `docs/HEADLESS_SERVER.md` § AWS drivers.
 - Proxy+SSH are mutually exclusive per connection (enforced in `ConnectProfileParams::execute()`).
 - `CreateTunnelFn` callback in `dbflux_core` avoids circular dependency: the app crate supplies the real proxy implementation.
 

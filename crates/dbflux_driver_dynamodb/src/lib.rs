@@ -13,4 +13,6 @@ pub mod driver;
 pub mod query_generator;
 pub mod query_parser;
 
+/// The connection setting that turns on strict egress; the daemon sets it.
+pub use dbflux_aws::egress::STRICT_EGRESS_TLS_SETTING;
 pub use driver::{DYNAMODB_FORM, DYNAMODB_METADATA, DynamoDriver};

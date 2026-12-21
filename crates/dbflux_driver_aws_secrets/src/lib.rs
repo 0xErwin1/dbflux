@@ -19,6 +19,8 @@ mod error_formatter;
 mod parameter_store;
 mod secrets_manager;
 
+/// The connection setting that turns on strict egress; the daemon sets it.
+pub use dbflux_aws::egress::STRICT_EGRESS_TLS_SETTING;
 pub use driver::{AWS_SECRETS_FORM, AWS_SECRETS_METADATA, AwsSecretsDriver};
 pub use parameter_store::PARAMETER_STORE_ID;
 pub use secrets_manager::SECRETS_MANAGER_ID;

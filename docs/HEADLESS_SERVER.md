@@ -261,6 +261,11 @@ loopback exception below.
     host and port it was asked for, so neither can be verified node by node. A standalone
     profile whose server turns out to be a cluster or a Sentinel is refused the same way.
     The desktop is unchanged: it keeps every mode and topology.
+- DynamoDB, CloudWatch Logs, S3 and AWS Secrets Manager profiles get the same
+  `egress_tls = "true"`, which makes the driver talk to its AWS service only over
+  TLS verified against the service's host name, with the refusals listed under
+  [AWS drivers](#aws-drivers) below. The daemon removes `egress_tunnel_loopback`
+  from these profiles too.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is admitted by this TLS rule only
@@ -276,7 +281,7 @@ loopback exception below.
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
   stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift, SQL
-  Server and Redis, and they have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  Server, Redis and the AWS SDK drivers, and they all have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
   the waiver never applies to them and they connect only over verified TLS. No driver
   takes the exception through a tunnel today.
 
@@ -293,7 +298,8 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server and Redis. Every other driver is refused with
+  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3 and AWS
+  Secrets Manager. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -366,7 +372,87 @@ name as the server name) and speaks RESP through a small synchronous connection 
 commands, pipelines, `SCAN` and `AUTH` use like any other. Only the standalone topology goes
 through a stream: a profile with the Cluster or Sentinel topology, or a URI (whose host the
 daemon does not read), is refused for a proxy or a tunnel with the reason that it dials more
-than one host.
+than one host. The AWS
+drivers need no patch: they run over a provided stream through
+`dbflux_egress_http`, a hyper connector that asks the daemon's dialer for a stream to
+the real `host:port` and runs rustls over it (see the next section).
+
+### AWS drivers
+
+DynamoDB, CloudWatch Logs, S3 and AWS Secrets Manager (with its Systems Manager and
+EC2 clients) reach AWS through the AWS SDK, which opens its own sockets, honours
+proxy environment variables and accepts `http://` endpoints. In daemon mode the SDK
+is given a different HTTP client instead, the same one for the service calls and for
+the credential, SSO and STS calls the SDK makes while it resolves credentials:
+
+- **Connection.** The client asks the profile's hop for a stream to the service's
+  real `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS
+  over it with the service's host name as the server name, so the hop only relays
+  bytes and no local port is bound. A profile with no hop connects directly with the
+  same client. Certificates are verified against the bundled web PKI roots; there is
+  no setting that skips verification, and `http://` is refused with no connection
+  attempt.
+- **Endpoint override.** In daemon mode a profile's endpoint must be an `https://`
+  URL whose host is a DNS name. An IP address in any notation (`127.0.0.1`,
+  `169.254.169.254`, `[::1]`, `2130706433`, `0x7f.1`), `localhost` and `*.localhost`,
+  and user information in the URL are refused, naming the endpoint. To reach an
+  emulator (LocalStack, MinIO, DynamoDB Local) or an on-prem S3 from a daemon, front it
+  with TLS under a DNS name. A certificate that a private authority signs is accepted
+  when that authority is the daemon's `egress_ca_file` (below); nothing a profile says
+  can add a trust anchor.
+- **Endpoints from outside the profile.** An `AWS_ENDPOINT_URL` or
+  `AWS_ENDPOINT_URL_<SERVICE>` environment variable, and an `endpoint_url` or a
+  `services` setting in the `~/.aws` profile in use (or one it reaches through
+  `source_profile`), are refused: an endpoint comes from the DBFlux profile, where it
+  is reviewed.
+- **Hosts are not resolved by the check.** The endpoint check looks at the spelling of
+  the host, never at what it resolves to. A DNS name that resolves to this machine (an
+  entry in `/etc/hosts`, a wildcard record) passes it, and the connection still needs a
+  certificate that the bundled roots or the `egress_ca_file` authority vouch for under
+  that name, so the name resolving to a local service gains nothing without one.
+- **Credential sources.** A `credential_process` in the credential chain the connection
+  actually uses is refused, because it runs a command outside the verified client: the
+  shared-config profile in use, and the profiles it reaches through `role_arn` and
+  `source_profile` until one has static keys. A `credential_process` in a profile that
+  chain never reaches (the `default` profile of a connection that names another, or
+  one that environment keys answer before any profile) does not stop the connection.
+  An S3 or AWS Secrets connection whose profile carries its own static access key and
+  secret never reads a shared-config profile for credentials, so it skips this check
+  (a `credential_process` in `~/.aws` does not stop it); the endpoint checks above
+  still apply to it.
+  The EC2 instance metadata service and the ECS container endpoint are plain http on a
+  link-local address; the client refuses plain http, so they are unavailable and the
+  daemon does not send the request through a proxy or a bastion. If the operator sets
+  `AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_EC2_METADATA_SERVICE_ENDPOINT` to an
+  `https://` URL, the SDK follows it over the same verified TLS (and the hop, when
+  there is one); the endpoint checks above do not apply to these two variables, which
+  only the operator's environment can set. Static access keys, environment keys, SSO
+  (`sso_session` and legacy), roles through `source_profile`, and a web identity token
+  file work.
+- **Cancel and other work.** These drivers have no cancel request; every call is its
+  own request over the same route.
+- **The daemon's other AWS calls.** The AWS auth providers, the Secrets Manager and
+  Parameter Store value sources, the SSO account listing and the RDS IAM token signer
+  build their SDK clients through the same loader, so in a daemon they use the
+  verified-TLS client too (direct: no hop applies to them), refuse an endpoint from the
+  environment or `~/.aws`, and refuse a `credential_process`, exactly as above. The
+  daemon declares itself to the AWS layer at start, so this covers profiles already in
+  its database as well as copies. **Interactive SSO login is refused** (`AWS SSO login is
+  not available in daemon mode`): it runs the `aws` command line tool and waits for a
+  person at a browser, so an SSO session must already be in the token cache; an expired
+  one is not renewed. Secrets Manager and Parameter Store value refs, parameter refs and
+  auth-profile value refs are refused when the daemon loads a profile, as for every
+  driver.
+- **`egress_ca_file`.** A top-level key of `daemon.toml`: the absolute path of a PEM
+  file with one or more certificate authorities the AWS drivers trust besides the
+  bundled web PKI roots (an on-prem S3, MinIO, a TLS front for LocalStack). It applies to
+  the whole daemon and never to one profile. The daemon reads and checks it before it
+  binds anything: a relative path, an unreadable file, an empty file, a file with no PEM
+  certificate, a certificate that cannot anchor trust and a certificate that is not a
+  certificate authority (no `basicConstraints` `CA:TRUE`, such as a self-signed server
+  certificate) each stop the daemon with the key named; put the authority that signed
+  the endpoint's certificate in the file, not the endpoint's own certificate.
+  Leave it out to trust the bundled roots only.
 
 ### Copying a profile with an SSH tunnel
 

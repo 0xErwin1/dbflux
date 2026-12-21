@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use aws_config::{AppName, BehaviorVersion, Region};
+#[cfg(test)]
+use aws_config::{BehaviorVersion, Region};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{Builder as S3ConfigBuilder, Credentials};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
@@ -14,6 +15,7 @@ use aws_sdk_s3::types::{
     VersioningConfiguration,
 };
 use chrono::{DateTime, TimeZone, Utc};
+use dbflux_aws::egress::{AwsEgress, CredentialSource};
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
     BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketEncryption, BucketInfo,
@@ -42,7 +44,8 @@ pub static S3_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetada
         DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::OBJECT_STORAGE.bits()
             | DriverCapabilities::OBJECT_PREFIX_DELETE.bits()
-            | DriverCapabilities::ROOT_SECTIONS.bits(),
+            | DriverCapabilities::ROOT_SECTIONS.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits(),
     ),
     default_port: None,
     uri_scheme: "s3".into(),
@@ -233,12 +236,30 @@ impl DbDriver for S3Driver {
         password: Option<&SecretString>,
         _ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        Ok(Box::new(connect_internal(profile, password)?))
+        Ok(Box::new(connect_internal(
+            profile,
+            password,
+            &AwsEgress::from_profile(profile)?,
+        )?))
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(connect_internal(
+            profile,
+            password,
+            &AwsEgress::through(transport),
+        )?))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let config = profile_config(&profile.config)?;
-        let client = build_client(&config, None)?;
+        let client = build_client(&config, None, &AwsEgress::from_profile(profile)?)?;
 
         probe_connection(&client, &config)
     }
@@ -259,16 +280,21 @@ impl S3Driver {
         profile: &ConnectionProfile,
         password: Option<&SecretString>,
     ) -> Result<Box<dyn ObjectStoreConnection>, DbError> {
-        Ok(Box::new(connect_internal(profile, password)?))
+        Ok(Box::new(connect_internal(
+            profile,
+            password,
+            &AwsEgress::from_profile(profile)?,
+        )?))
     }
 }
 
 fn connect_internal(
     profile: &ConnectionProfile,
     password: Option<&SecretString>,
+    egress: &AwsEgress,
 ) -> Result<S3Connection, DbError> {
     let config = profile_config(&profile.config)?;
-    let client = build_client(&config, password)?;
+    let client = build_client(&config, password, egress)?;
 
     probe_connection(&client, &config)?;
 
@@ -352,21 +378,19 @@ fn profile_config(config: &DbConfig) -> Result<S3ProfileConfig, DbError> {
 fn build_client(
     config: &S3ProfileConfig,
     secret_access_key: Option<&SecretString>,
+    egress: &AwsEgress,
 ) -> Result<Client, DbError> {
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(config.region.clone()));
+    egress.check_endpoint(config.endpoint.as_deref())?;
 
-    match AppName::new(dbflux_core::client_identity_token()) {
-        Ok(app_name) => loader = loader.app_name(app_name),
-        Err(error) => log::warn!("failed to set AWS SDK app name: {error}"),
-    }
-
-    if let Some(profile) = &config.profile {
-        loader = loader.profile_name(profile);
-    }
-
-    let runtime = runtime();
-    let sdk_config = runtime.block_on(loader.load());
+    let credentials = match (&config.access_key_id, secret_access_key) {
+        (Some(_), Some(_)) => CredentialSource::Supplied,
+        _ => CredentialSource::Chain,
+    };
+    let sdk_config = runtime().block_on(egress.load_sdk_config_with(
+        &config.region,
+        config.profile.as_deref(),
+        credentials,
+    ))?;
 
     let mut builder = S3ConfigBuilder::from(&sdk_config);
 
@@ -2057,5 +2081,207 @@ mod tests {
 
         assert!(warning.starts_with("Object lock is not supported by this endpoint"));
         assert!(warning.contains("Object lock is not supported"));
+    }
+
+    mod strict_egress {
+        use std::sync::Arc;
+
+        use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING, SharedConfigHome};
+        use dbflux_core::secrecy::SecretString;
+        use dbflux_core::{
+            ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
+            ProvidedStream, StreamDialer, TransportKind, TransportRoute,
+        };
+
+        use super::super::{S3_METADATA, S3Driver, build_client, profile_config};
+
+        struct NeverDialer;
+
+        impl StreamDialer for NeverDialer {
+            fn dial(&self, _host: &str, _port: u16) -> Result<ProvidedStream, DbError> {
+                panic!("a profile that is refused must not use the hop");
+            }
+
+            fn route(&self) -> TransportRoute {
+                TransportRoute {
+                    kind: TransportKind::Proxy,
+                    via: "test".to_string(),
+                }
+            }
+        }
+
+        fn profile(endpoint: Option<&str>, setting: Option<&str>) -> ConnectionProfile {
+            let mut profile = ConnectionProfile::new(
+                "aws",
+                DbConfig::S3 {
+                    region: "us-east-1".to_string(),
+                    profile: None,
+                    access_key_id: None,
+                    endpoint: endpoint.map(str::to_string),
+                    path_style: true,
+                },
+            );
+            if let Some(value) = setting {
+                profile.connection_settings = Some(FormValues::from([(
+                    STRICT_EGRESS_TLS_SETTING.to_string(),
+                    value.to_string(),
+                )]));
+            }
+            profile
+        }
+
+        fn message(error: DbError) -> String {
+            assert!(matches!(error, DbError::InvalidProfile(_)), "{error:?}");
+            error.to_string()
+        }
+
+        #[test]
+        fn the_driver_advertises_the_provided_stream_transport_and_the_shared_gate() {
+            assert!(
+                S3_METADATA
+                    .capabilities
+                    .contains(DriverCapabilities::PROVIDED_STREAM)
+            );
+            assert_eq!(crate::STRICT_EGRESS_TLS_SETTING, "egress_tls");
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_a_plain_http_endpoint_on_every_connect_path() {
+            let strict = profile(Some("http://localhost:4566"), Some("true"));
+            let driver = S3Driver::new();
+
+            let direct = driver.connect_with_secrets(&strict, None, None).err();
+            assert!(message(direct.expect("refused")).contains("https"));
+            let tested = driver.test_connection(&strict).err();
+            assert!(message(tested.expect("refused")).contains("https"));
+            let routed = driver
+                .connect_with_transport(&strict, None, None, Arc::new(NeverDialer))
+                .err();
+            assert!(message(routed.expect("refused")).contains("https"));
+        }
+
+        #[test]
+        fn a_hop_makes_the_profile_strict_without_the_setting() {
+            let routed =
+                driver_connect_with_transport_on(&profile(Some("http://example.com"), None));
+            assert!(message(routed).contains("https"));
+        }
+
+        fn driver_connect_with_transport_on(profile: &ConnectionProfile) -> DbError {
+            S3Driver::new()
+                .connect_with_transport(profile, None, None, Arc::new(NeverDialer))
+                .err()
+                .expect("refused")
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_an_address_or_localhost_endpoint() {
+            for endpoint in [
+                "https://127.0.0.1:8000",
+                "https://10.0.0.5",
+                "https://169.254.169.254",
+                "https://[::1]:8000",
+                "https://localhost:4566",
+            ] {
+                let strict = profile(Some(endpoint), Some("true"));
+                let error = S3Driver::new()
+                    .connect_with_secrets(&strict, None, None)
+                    .err()
+                    .expect("refused");
+                assert!(message(error).contains("DNS name"), "{endpoint}");
+            }
+        }
+
+        #[test]
+        fn a_malformed_gate_value_refuses_the_connection() {
+            let error = S3Driver::new()
+                .connect_with_secrets(&profile(None, Some("yes")), None, None)
+                .err()
+                .expect("refused");
+            let text = message(error);
+            assert!(text.contains(STRICT_EGRESS_TLS_SETTING), "{text}");
+        }
+
+        /// A strict egress that reads a shared config file of its own, so no test
+        /// touches the process environment.
+        struct SharedConfig {
+            _directory: tempfile::TempDir,
+            egress: AwsEgress,
+        }
+
+        impl SharedConfig {
+            fn new(config: &str) -> Self {
+                let directory = tempfile::tempdir().expect("temp dir");
+                let config_path = directory.path().join("config");
+                std::fs::write(&config_path, config).expect("config");
+                let egress =
+                    AwsEgress::strict().with_shared_config(SharedConfigHome::new(&config_path));
+                Self {
+                    _directory: directory,
+                    egress,
+                }
+            }
+        }
+
+        const RISKY_DEFAULT: &str = "[profile default]\ncredential_process = /bin/true\n";
+
+        #[test]
+        fn static_keys_skip_the_credential_process_check_under_strict_egress() {
+            let config_home = SharedConfig::new(RISKY_DEFAULT);
+            let config = static_config();
+            let secret = SecretString::from("secret".to_string());
+            build_client(&config, Some(&secret), &config_home.egress)
+                .expect("static keys never read the default profile");
+        }
+
+        #[test]
+        fn without_static_keys_a_credential_process_is_refused_under_strict_egress() {
+            let config_home = SharedConfig::new(RISKY_DEFAULT);
+            let mut config = static_config();
+            config.access_key_id = None;
+            let error = build_client(&config, None, &config_home.egress).expect_err("refused");
+            assert!(message(error).contains("credential_process"));
+
+            let mut keyless = static_config();
+            keyless.access_key_id = Some("AKIATEST".to_string());
+            let error = build_client(&keyless, None, &config_home.egress).expect_err("refused");
+            assert!(message(error).contains("credential_process"));
+        }
+
+        #[test]
+        fn an_endpoint_in_the_shared_config_is_refused_even_with_static_keys() {
+            let config_home = SharedConfig::new(
+                "[profile default]\ncredential_process = /bin/true\nendpoint_url = https://example.com\n",
+            );
+            let secret = SecretString::from("secret".to_string());
+            let error = build_client(&static_config(), Some(&secret), &config_home.egress)
+                .expect_err("refused");
+            assert!(message(error).contains("endpoint_url"));
+        }
+
+        fn static_config() -> super::super::S3ProfileConfig {
+            super::super::S3ProfileConfig {
+                region: "us-east-1".to_string(),
+                profile: None,
+                access_key_id: Some("AKIATEST".to_string()),
+                endpoint: None,
+                path_style: false,
+            }
+        }
+
+        #[test]
+        fn without_the_gate_the_desktop_keeps_its_endpoints() {
+            for setting in [None, Some("false")] {
+                let desktop = profile(Some("http://localhost:4566"), setting);
+                let egress = AwsEgress::from_profile(&desktop).expect("policy");
+                assert!(!egress.is_strict());
+                egress
+                    .check_endpoint(Some("http://localhost:4566"))
+                    .expect("the desktop accepts a local endpoint");
+                let config = profile_config(&desktop.config).expect("config");
+                build_client(&config, None, &egress)
+                    .expect("a desktop client builds against a local endpoint");
+            }
+        }
     }
 }

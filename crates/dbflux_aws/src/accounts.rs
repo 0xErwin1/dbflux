@@ -22,11 +22,14 @@ pub async fn list_sso_accounts(
     validate_list_inputs(profile_name, region, sso_start_url)?;
 
     let access_token = load_valid_access_token(profile_name, sso_start_url)?;
-    let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.to_string()))
-        .profile_name(profile_name)
-        .load()
-        .await;
+    let sdk_config = crate::egress::process_egress()
+        .load_configured(
+            aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .region(aws_config::Region::new(region.to_string()))
+                .profile_name(profile_name),
+            Some(profile_name),
+        )
+        .await?;
 
     let client = aws_sdk_sso::Client::new(&sdk_config);
     let mut accounts = Vec::new();
@@ -93,11 +96,14 @@ pub async fn list_sso_account_roles(
     }
 
     let access_token = load_valid_access_token(profile_name, sso_start_url)?;
-    let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.to_string()))
-        .profile_name(profile_name)
-        .load()
-        .await;
+    let sdk_config = crate::egress::process_egress()
+        .load_configured(
+            aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .region(aws_config::Region::new(region.to_string()))
+                .profile_name(profile_name),
+            Some(profile_name),
+        )
+        .await?;
 
     let client = aws_sdk_sso::Client::new(&sdk_config);
     let mut roles = Vec::new();
