@@ -944,7 +944,7 @@ stateDiagram-v2
   - 把 Presto 以语法错误形式报告的缺失目录、Schema、表或列当作对象不存在处理；array、map 与 row 值以 JSON 文本到达，并按 JSON 显示
   - 声明与 Trino 相同的以读取为主的契约：不声明变更、DDL 或事务契约，要求只读执行的请求会被拒绝
 - **TursoDB**：`crates/dbflux_driver_turso/` —— 面向 Turso Cloud 与自托管 `sqld` 的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序：
-  - 把异步的 `turso_serverless` SDK 封装在同步的 `Connection` 契约之后，每个配置一个 Tokio 运行时；当调用方已处于 Tokio 上下文时，future 会在作用域线程中驱动
+  - 通过 `src/hrana/` 中自有的阻塞客户端（构建在共享的 `dbflux_egress_http` 客户端之上）以 HTTP 讲 Hrana（`/v3/pipeline`），因此桌面端与无头守护进程使用同一条经过验证的 TLS 路径
   - 在根连接上实现 `ExecutionSessionFactory`：每个隔离会话都是一条新的 Hrana 流，因此编辑器事务、网格 CRUD 与 MCP 操作绝不共享服务端事务状态
   - 复用 SQLite 方言、基于 PRAGMA 的发现与共享 SQL 构建器；不支持查询取消、SSH 隧道或副本
 - **DuckDB**：`crates/dbflux_driver_duckdb/` —— 面向嵌入式 DuckDB 文件、内存数据库与 DuckLake 目录的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序：
@@ -1075,7 +1075,7 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 - ClickHouse：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
 - Trino：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 REST 客户端协议驱动程序，带 `nextUri` 轮询、取消、基于 `information_schema` 的目录/Schema 发现，以及面向 Trino 协调器的以读取为主的 SQL 支持（crates/dbflux_driver_trino/src/driver.rs）。
 - Presto：复用 Trino 驱动程序客户端的 REST 客户端协议驱动程序，带 Presto 的请求头、`OFFSET` 处理与错误分类，面向 Presto 协调器（crates/dbflux_driver_presto/src/driver/mod.rs）。
-- TursoDB：基于 Hrana HTTP 的 `turso_serverless` 驱动程序，带按配置的 Tokio 桥接、基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
+- TursoDB：构建在共享出站 HTTP 客户端之上的自有阻塞 Hrana-over-HTTP 客户端，基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
 - DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection.rs）。
 - Amazon S3：`aws-sdk-s3` 驱动程序，支持 AWS 配置/SSO 或静态凭据，对兼容 S3 的端点（Cloudflare R2、MinIO）支持端点覆盖与路径风格寻址，并支持存储桶/对象 CRUD、预签名 URL 与复制/版本（crates/dbflux_driver_s3/src/driver.rs）。
 - AWS Secrets：`aws-sdk-secretsmanager` 与 `aws-sdk-ssm` 驱动程序，支持 AWS 配置/SSO 或静态凭据与端点覆盖、分页的密钥与参数列表、详情以及显式读取值（crates/dbflux_driver_aws_secrets/src/driver/mod.rs）。

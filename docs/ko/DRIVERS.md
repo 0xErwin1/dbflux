@@ -94,7 +94,7 @@ Trino와 같은 REST 클라이언트 프로토콜로 Presto 코디네이터를 �
 
 ### TursoDB
 
-`turso_serverless` SDK 기반으로, HTTP를 통해 Turso Cloud와 자체 호스팅 `sqld`를 다루는 관계형 SQL 드라이버입니다. SQLite 방언을 사용하며 `sqlite_master`와 PRAGMA를 통해 테이블, 뷰, 열, 인덱스, 외래 키, 제약 조건을 탐색하고, 타입화된 CRUD, 바인딩된 매개변수, 일괄 처리된 스크립트, 에디터 실행당 하나의 제어 문을 갖는 문서별 서버 스트림 위의 대화형 트랜잭션을 지원합니다. 쿼리 취소, 저장점, SSH 터널링, 임베디드 복제본, 데이터베이스 전환은 지원하지 않습니다. 자세한 내용은 [`crates/dbflux_driver_turso/README.md`](../crates/dbflux_driver_turso/README.md)를 참조하세요.
+자체 Hrana-over-HTTP 클라이언트 기반으로, HTTP를 통해 Turso Cloud와 자체 호스팅 `sqld`를 다루는 관계형 SQL 드라이버입니다. SQLite 방언을 사용하며 `sqlite_master`와 PRAGMA를 통해 테이블, 뷰, 열, 인덱스, 외래 키, 제약 조건을 탐색하고, 타입화된 CRUD, 바인딩된 매개변수, 일괄 처리된 스크립트, 에디터 실행당 하나의 제어 문을 갖는 문서별 서버 스트림 위의 대화형 트랜잭션을 지원합니다. 쿼리 취소, 저장점, SSH 터널링, 임베디드 복제본, 데이터베이스 전환은 지원하지 않습니다. 자세한 내용은 [`crates/dbflux_driver_turso/README.md`](../crates/dbflux_driver_turso/README.md)를 참조하세요.
 
 ### Amazon S3
 
