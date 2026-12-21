@@ -80,6 +80,13 @@ pub(crate) fn done(affected: u64) -> Json {
         "last_insert_rowid": null}})
 }
 
+/// A step that returned one row with the integer 1, as `SELECT 1` does.
+pub(crate) fn select_one_row() -> Json {
+    json!({"ok": {"cols": [{"name": "1", "decltype": null}],
+        "rows": [[{"type": "integer", "value": "1"}]],
+        "affected_row_count": 0, "last_insert_rowid": null}})
+}
+
 /// A step the server could not run.
 pub(crate) fn failed(code: &str, message: &str) -> Json {
     json!({"error": {"message": message, "code": code}})
