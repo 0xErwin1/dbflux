@@ -7219,6 +7219,8 @@ machines:
     summary: "%{machine}: the action ran, but it is not in its audit log"
     cause: "%{machine} could not write the audit row for this action. It ran, but it is not in that machine's audit log. The machine said: %{detail}"
     footer: "%{machine} ran this, but its audit row could not be written, so it is not in the machine's audit log."
+    summary_many: "%{machine}: %{count} actions ran, but they are not in its audit log"
+    cause_many: "%{machine} could not write the audit rows for these actions. They ran, but they are not in that machine's audit log. The machine's latest words: %{detail}"
   profiles:
     listing_failed: "Could not list the profiles on %{machine}"
     list_failed_detail: "list_profiles failed: %{cause}"

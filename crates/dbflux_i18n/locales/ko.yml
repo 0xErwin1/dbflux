@@ -7218,6 +7218,8 @@ machines:
     summary: "%{machine}: 작업은 실행되었지만 감사 로그에 없습니다"
     cause: "%{machine}이(가) 이 작업의 감사 행을 기록하지 못했습니다. 작업은 실행되었지만 해당 머신의 감사 로그에는 없습니다. 머신의 응답: %{detail}"
     footer: "%{machine}에서 실행되었지만 감사 행을 기록하지 못해 머신의 감사 로그에 없습니다."
+    summary_many: "%{machine}: 작업 %{count}건이 실행되었지만 감사 로그에 없습니다"
+    cause_many: "%{machine}이(가) 이 작업들의 감사 행을 기록하지 못했습니다. 작업은 실행되었지만 해당 머신의 감사 로그에는 없습니다. 머신의 최근 응답: %{detail}"
   profiles:
     listing_failed: "%{machine}의 프로필을 나열하지 못했습니다"
     list_failed_detail: "list_profiles 실패: %{cause}"

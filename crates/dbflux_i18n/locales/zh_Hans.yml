@@ -7217,6 +7217,8 @@ machines:
     summary: "%{machine}：该操作已执行，但不在其审计日志中"
     cause: "%{machine} 无法写入此操作的审计记录。操作已执行，但不在该机器的审计日志中。机器返回：%{detail}"
     footer: "%{machine} 已执行此操作，但无法写入其审计记录，因此不在该机器的审计日志中。"
+    summary_many: "%{machine}：%{count} 个操作已执行，但不在其审计日志中"
+    cause_many: "%{machine} 无法写入这些操作的审计记录。操作已执行，但不在该机器的审计日志中。机器最近返回：%{detail}"
   profiles:
     listing_failed: "无法列出 %{machine} 上的配置文件"
     list_failed_detail: "list_profiles 失败：%{cause}"

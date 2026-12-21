@@ -137,27 +137,44 @@ pub(crate) fn count_with_deadline(
     notices: crate::result_warnings::NoticeLog,
 ) -> CountState {
     let (tx, rx) = std::sync::mpsc::channel::<Result<u64, String>>();
+    // Whether the caller gave up waiting; decided under the lock, so an answer
+    // is kept for the run or sent late, never both and never neither.
+    let gave_up = Arc::new(std::sync::Mutex::new(false));
 
-    std::thread::spawn(move || {
-        let request = QueryRequest::new(inline_params(&sql, &params, connection.dialect()));
+    std::thread::spawn({
+        let gave_up = gave_up.clone();
+        let notices = notices.clone();
+        move || {
+            let request = QueryRequest::new(inline_params(&sql, &params, connection.dialect()));
 
-        let result = notices
-            .execute(connection.as_ref(), &request)
-            .map(|qr| {
-                qr.rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .and_then(|val| match val {
-                        Value::Int(n) => Some(*n as u64),
-                        Value::Float(f) => Some(*f as u64),
-                        _ => None,
-                    })
-                    .unwrap_or(0)
-            })
-            .map_err(|e| e.to_string());
+            let result = connection
+                .execute(&request)
+                .inspect(|answer| {
+                    let gave_up = gave_up
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *gave_up {
+                        notices.note_late(answer);
+                    } else {
+                        notices.note(answer);
+                    }
+                })
+                .map(|qr| {
+                    qr.rows
+                        .first()
+                        .and_then(|row| row.first())
+                        .and_then(|val| match val {
+                            Value::Int(n) => Some(*n as u64),
+                            Value::Float(f) => Some(*f as u64),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                })
+                .map_err(|e| e.to_string());
 
-        // The receiver may have already timed out and been dropped; drop the send error.
-        let _drop_send = tx.send(result);
+            // The receiver may have already timed out and been dropped; drop the send error.
+            let _drop_send = tx.send(result);
+        }
     });
 
     match rx.recv_timeout(deadline) {
@@ -165,9 +182,15 @@ pub(crate) fn count_with_deadline(
         Ok(Err(msg)) => CountState::Unknown {
             reason: CountUnknownReason::Failed(msg),
         },
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => CountState::Unknown {
-            reason: CountUnknownReason::TimedOut,
-        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            *gave_up
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+
+            CountState::Unknown {
+                reason: CountUnknownReason::TimedOut,
+            }
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => CountState::Unknown {
             reason: CountUnknownReason::Failed("Count thread disconnected".to_string()),
         },
@@ -3501,6 +3524,18 @@ mod tests {
                 })
             }
 
+            fn slow_without_an_audit_row(
+                sleep_ms: u64,
+                count: u64,
+                machine: &'static str,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    sleep_ms,
+                    result: Ok(count),
+                    unaudited_on: Some(machine),
+                })
+            }
+
             fn without_an_audit_row(count: u64, machine: &'static str) -> Arc<Self> {
                 Arc::new(Self {
                     sleep_ms: 0,
@@ -3626,6 +3661,87 @@ mod tests {
                     detail: "not written".to_string(),
                 }]
             );
+        }
+
+        #[derive(Default)]
+        struct RecordingSink {
+            told: std::sync::Mutex<Vec<dbflux_driver_remote::AuditUnavailable>>,
+        }
+
+        impl dbflux_driver_remote::AuditNoticeSink for RecordingSink {
+            fn audit_unavailable(&self, notice: dbflux_driver_remote::AuditUnavailable) {
+                self.told
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice);
+            }
+        }
+
+        impl RecordingSink {
+            fn wait_for(&self, count: usize) -> Vec<dbflux_driver_remote::AuditUnavailable> {
+                for _ in 0..200 {
+                    let told = self
+                        .told
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if told.len() >= count {
+                        return told;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Vec::new()
+            }
+        }
+
+        #[test]
+        fn a_count_that_answers_after_the_deadline_still_tells_the_sink() {
+            let sink = Arc::new(RecordingSink::default());
+            let notices = crate::result_warnings::NoticeLog::default()
+                .with_late_sink(sink.clone(), "shop-eu".to_string());
+
+            let result = count_with_deadline(
+                CountReturningConnection::slow_without_an_audit_row(150, 5, "vps-agents"),
+                "SELECT COUNT(*) FROM t".to_string(),
+                vec![],
+                Duration::from_millis(30),
+                notices.clone(),
+            );
+
+            assert_eq!(
+                result,
+                CountState::Unknown {
+                    reason: CountUnknownReason::TimedOut
+                }
+            );
+            assert!(notices.take_gaps().is_empty(), "the run was already over");
+            assert_eq!(
+                sink.wait_for(1),
+                vec![dbflux_driver_remote::AuditUnavailable {
+                    machine: "vps-agents".to_string(),
+                    profile_name: "shop-eu".to_string(),
+                    detail: "not written".to_string(),
+                }]
+            );
+        }
+
+        #[test]
+        fn a_count_that_answers_in_time_is_kept_for_the_run_and_not_sent_twice() {
+            let sink = Arc::new(RecordingSink::default());
+            let notices = crate::result_warnings::NoticeLog::default()
+                .with_late_sink(sink.clone(), "shop-eu".to_string());
+
+            count_with_deadline(
+                CountReturningConnection::without_an_audit_row(5, "vps-agents"),
+                "SELECT COUNT(*) FROM t".to_string(),
+                vec![],
+                Duration::from_millis(1_000),
+                notices.clone(),
+            );
+            std::thread::sleep(Duration::from_millis(50));
+
+            assert_eq!(notices.take_gaps().len(), 1);
+            assert!(sink.wait_for(1).is_empty());
         }
 
         // DR-6.2: Returns Unknown { TimedOut } when connection exceeds the deadline.

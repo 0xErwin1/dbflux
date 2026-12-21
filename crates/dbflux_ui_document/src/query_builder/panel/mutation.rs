@@ -330,7 +330,16 @@ impl QueryBuilderPanel {
 
         let count_sql = build_mutation_count_sql(&count_spec, connection.dialect());
 
-        let notices = crate::result_warnings::NoticeLog::default();
+        let profile_name = app
+            .read(cx)
+            .connections()
+            .get(&self.schema_profile_id)
+            .map(|c| c.profile.name.clone())
+            .unwrap_or_default();
+        let late_sink: std::sync::Arc<dyn dbflux_driver_remote::AuditNoticeSink> =
+            app.read(cx).remote_audit_notices().clone();
+        let notices =
+            crate::result_warnings::NoticeLog::default().with_late_sink(late_sink, profile_name);
 
         self._count_debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()

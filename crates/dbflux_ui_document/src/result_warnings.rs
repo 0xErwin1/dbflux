@@ -1,7 +1,8 @@
 use dbflux_core::observability::EventSeverity;
 use dbflux_core::{AuditGap, Connection, CrudResult, DbError, QueryRequest, QueryResult};
+use dbflux_driver_remote::{AuditNoticeSink, AuditUnavailable};
 use dbflux_ui_base::user_error::{
-    ErrorKind, UserFacingError, audit_unavailable_error, report_error_async,
+    ErrorKind, UserFacingError, audit_unavailable_error, report_audit_gap_async,
 };
 use gpui::AsyncApp;
 use std::collections::BTreeSet;
@@ -197,7 +198,9 @@ pub(crate) fn handoff_unviewed_result(
     handoff_mutation_statement_results(std::slice::from_mut(result), report);
 }
 
-/// The audit gaps of a run, as the warnings that tell the operator.
+/// The audit gaps of a run, as the warnings that tell the operator, one for
+/// each distinct gap. The run itself reports through `report_audit_gaps_async`.
+#[cfg(test)]
 pub(crate) fn audit_gap_warnings(gaps: &[AuditGap]) -> Vec<UserFacingError> {
     warnings_for(gaps.iter().map(|gap| Said {
         notices: Vec::new(),
@@ -206,10 +209,10 @@ pub(crate) fn audit_gap_warnings(gaps: &[AuditGap]) -> Vec<UserFacingError> {
 }
 
 /// Tells the operator about each action of a run that a machine ran without
-/// an audit row, from a background task.
+/// an audit row, from a background task. A machine's gaps share one toast.
 pub(crate) fn report_audit_gaps_async(gaps: &[AuditGap], cx: &AsyncApp) {
-    for warning in audit_gap_warnings(gaps) {
-        report_error_async(warning, cx);
+    for gap in gaps {
+        report_audit_gap_async(&gap.machine, &gap.detail, cx);
     }
 }
 
@@ -220,9 +223,39 @@ pub(crate) fn report_audit_gaps_async(gaps: &[AuditGap], cx: &AsyncApp) {
 #[derive(Clone, Default)]
 pub struct NoticeLog {
     noticed: Arc<Mutex<Vec<QueryResult>>>,
+    late: Option<LateSink>,
+}
+
+/// Where an answer that arrives after its run was reported goes.
+#[derive(Clone)]
+struct LateSink {
+    sink: Arc<dyn AuditNoticeSink>,
+    profile_name: String,
 }
 
 impl NoticeLog {
+    /// Sends the audit gap of an answer that arrives after the run was
+    /// reported, such as a count that outlived its deadline, to `sink`.
+    pub fn with_late_sink(mut self, sink: Arc<dyn AuditNoticeSink>, profile_name: String) -> Self {
+        self.late = Some(LateSink { sink, profile_name });
+        self
+    }
+
+    /// Says what `result` says once the run was already reported: the gap goes
+    /// to the late sink when there is one, since nobody takes the log again.
+    pub(crate) fn note_late(&self, result: &QueryResult) {
+        let (Some(late), Some(gap)) = (&self.late, result.audit_gap()) else {
+            self.note(result);
+            return;
+        };
+
+        late.sink.audit_unavailable(AuditUnavailable {
+            machine: gap.machine,
+            profile_name: late.profile_name.clone(),
+            detail: gap.detail,
+        });
+    }
+
     /// Keeps what `result` says, when it says anything.
     pub fn note(&self, result: &QueryResult) {
         let notices = result.server_notices();

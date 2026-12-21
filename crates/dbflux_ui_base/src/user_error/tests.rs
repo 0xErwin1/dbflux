@@ -461,3 +461,174 @@ fn nothing_is_shown_before_anyone_listens_and_nothing_twice(cx: &mut gpui::TestA
 
     assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
 }
+
+fn gap(machine: &str, detail: &str) -> dbflux_app::machine_links::AuditUnavailable {
+    dbflux_app::machine_links::AuditUnavailable {
+        machine: machine.to_string(),
+        profile_name: "shop-eu".to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+#[test]
+fn several_actions_without_an_audit_row_say_how_many_and_keep_the_latest_words() {
+    let warning = audit_unavailable_error_counted("vps-agents", "disk full", 3);
+
+    assert_eq!(warning.severity, EventSeverity::Warn);
+    assert_eq!(
+        warning.summary,
+        "vps-agents: 3 actions ran, but they are not in its audit log"
+    );
+    let cause = warning.cause.expect("the machine's own words are kept");
+    assert!(cause.contains("vps-agents"), "{cause}");
+    assert!(cause.ends_with("disk full"), "{cause}");
+}
+
+#[test]
+fn one_action_without_an_audit_row_reads_as_before() {
+    let one = audit_unavailable_error_counted("vps-agents", "disk full", 1);
+    let plain = audit_unavailable_error("vps-agents", "disk full");
+
+    assert_eq!(one.summary, plain.summary);
+    assert_eq!(one.cause, plain.cause);
+}
+
+#[test]
+fn the_counted_audit_notice_strings_exist_in_every_shipped_language() {
+    for locale in ["en", "es", "ko", "zh_Hans"] {
+        for key in [
+            "machines.audit_unavailable.summary_many",
+            "machines.audit_unavailable.cause_many",
+        ] {
+            let text = dbflux_i18n::t!(key, locale = locale);
+
+            assert_ne!(text, format!("{locale}.{key}"), "{locale} lacks {key}");
+            assert!(
+                text.contains("%{machine}"),
+                "{locale} {key} names no machine"
+            );
+        }
+        let summary = dbflux_i18n::t!("machines.audit_unavailable.summary_many", locale = locale);
+        assert!(
+            summary.contains("%{count}"),
+            "{locale} summary has no count"
+        );
+        let cause = dbflux_i18n::t!("machines.audit_unavailable.cause_many", locale = locale);
+        assert!(
+            cause.contains("%{detail}"),
+            "{locale} cause keeps no detail"
+        );
+    }
+}
+
+#[gpui::test]
+fn repeated_gaps_from_one_machine_update_one_toast_instead_of_stacking(
+    cx: &mut gpui::TestAppContext,
+) {
+    use dbflux_app::machine_links::AuditNoticeSink as _;
+
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (_app_state, host) = reporting_app(cx);
+    let notices = dbflux_app::machine_links::AuditNotices::new();
+    let entity = cx.new(|_| Host);
+    entity.update(cx, |_, cx| show_unaudited_actions(&notices, cx));
+
+    for _ in 0..3 {
+        notices.audit_unavailable(gap("vps-agents", "not written"));
+    }
+    cx.run_until_parked();
+
+    assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
+    assert_eq!(
+        host.read_with(cx, |host, _| host.last_toast_title()),
+        Some("vps-agents: 3 actions ran, but they are not in its audit log".to_string())
+    );
+}
+
+#[gpui::test]
+fn different_words_from_one_machine_still_make_one_toast(cx: &mut gpui::TestAppContext) {
+    use dbflux_app::machine_links::AuditNoticeSink as _;
+
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (_app_state, host) = reporting_app(cx);
+    let notices = dbflux_app::machine_links::AuditNotices::new();
+    let entity = cx.new(|_| Host);
+    entity.update(cx, |_, cx| show_unaudited_actions(&notices, cx));
+
+    notices.audit_unavailable(gap("vps-agents", "disk full"));
+    notices.audit_unavailable(gap("vps-agents", "database locked"));
+    cx.run_until_parked();
+
+    assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
+}
+
+#[gpui::test]
+fn each_machine_keeps_its_own_toast(cx: &mut gpui::TestAppContext) {
+    use dbflux_app::machine_links::AuditNoticeSink as _;
+
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (_app_state, host) = reporting_app(cx);
+    let notices = dbflux_app::machine_links::AuditNotices::new();
+    let entity = cx.new(|_| Host);
+    entity.update(cx, |_, cx| show_unaudited_actions(&notices, cx));
+
+    notices.audit_unavailable(gap("vps-agents", "not written"));
+    notices.audit_unavailable(gap("other-box", "not written"));
+    cx.run_until_parked();
+
+    assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 2);
+}
+
+#[gpui::test]
+fn a_toast_the_operator_closed_is_not_brought_back_by_the_next_gap(cx: &mut gpui::TestAppContext) {
+    use dbflux_app::machine_links::AuditNoticeSink as _;
+
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (_app_state, host) = reporting_app(cx);
+    let notices = dbflux_app::machine_links::AuditNotices::new();
+    let entity = cx.new(|_| Host);
+    entity.update(cx, |_, cx| show_unaudited_actions(&notices, cx));
+
+    notices.audit_unavailable(gap("vps-agents", "not written"));
+    cx.run_until_parked();
+    let toast_id = host.read_with(cx, |host, _| host.latest_toast_id().expect("toast"));
+    host.update(cx, |host, cx| host.dismiss(toast_id, cx));
+
+    notices.audit_unavailable(gap("vps-agents", "not written"));
+    cx.run_until_parked();
+
+    assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 0);
+}
+
+#[test]
+fn a_gap_after_the_window_starts_a_new_count() {
+    use super::unaudited::{GapToasts, WINDOW};
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let mut toasts = GapToasts::default();
+
+    let first = toasts.note("vps-agents", start, |_| false);
+    toasts.shown("vps-agents", Some(7));
+    let within = toasts.note("vps-agents", start + WINDOW / 2, |_| false);
+    let after = toasts.note("vps-agents", start + WINDOW * 4, |_| false);
+
+    assert_eq!((first.count, first.show), (1, true));
+    assert_eq!((within.count, within.show), (2, false));
+    assert_eq!((after.count, after.show), (1, true));
+}
+
+#[test]
+fn a_gap_while_the_toast_is_on_screen_replaces_it_even_after_the_window() {
+    use super::unaudited::{GapToasts, WINDOW};
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let mut toasts = GapToasts::default();
+
+    toasts.note("vps-agents", start, |_| false);
+    toasts.shown("vps-agents", Some(7));
+    let later = toasts.note("vps-agents", start + WINDOW * 4, |id| id == 7);
+
+    assert_eq!((later.count, later.show, later.dismiss), (2, true, Some(7)));
+}
