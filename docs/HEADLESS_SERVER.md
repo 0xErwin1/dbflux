@@ -340,7 +340,7 @@ the hop only relays bytes.
     answers with this reason too). `copy_profile` refuses such a proxy the same way and
     stores nothing, and the desktop's copy preview lists it as a blocking reason. There is no
     exception and no option: put the login on an HTTPS proxy, drop it, or use an SSH
-    tunnel. A proxy without a login is dialled as before, and the audit row's `via`
+    tunnel. This is the daemon's rule: the desktop's own HTTP drivers send a login that an environment or system proxy carries (`http://user:pass@…`, `socks5://user:pass@…`), as they always did. A proxy without a login is dialled as before, and the audit row's `via`
     (`HTTPS CONNECT proxy host:port`) never carries a credential.
 - **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
   host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is

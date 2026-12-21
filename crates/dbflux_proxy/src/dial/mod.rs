@@ -20,9 +20,13 @@
 //! one end of a Unix socket pair (see `bridge`), so a driver still receives a
 //! [`ProvidedStream`] and nothing binds a port.
 //!
-//! A proxy login is only accepted over HTTPS: HTTP Basic and the SOCKS5
-//! username/password method both send the password in clear on the hop to the
-//! proxy, so a profile that pairs a login with either is refused.
+//! Whether a login may cross a clear-text hop to the proxy is the caller's
+//! decision ([`ClearLoginPolicy`]). HTTP Basic and the SOCKS5 username/password
+//! method both send the password in clear on the hop to the proxy. A daemon
+//! refuses that (strict egress: logins only over HTTPS), which is what
+//! [`ProxyDialer::from_profile`] does; the desktop, where the proxy comes from
+//! the user's own environment and `reqwest` always sent the login, builds its
+//! dialer with [`ClearLoginPolicy::Allow`].
 
 #[cfg(unix)]
 mod bridge;
@@ -52,6 +56,16 @@ use rustls::{ClientConnection, StreamOwned};
 /// How long the whole dial may take: connecting to the proxy plus its
 /// handshake.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Whether a proxy login may be sent on a hop that carries it in clear (HTTP
+/// Basic to an `http` proxy, the SOCKS5 username/password method).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearLoginPolicy {
+    /// Refuse the profile: logins only over an HTTPS proxy. The daemon's rule.
+    Refuse,
+    /// Send the login as the user configured it. The desktop's choice.
+    Allow,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialProtocol {
@@ -124,6 +138,62 @@ fn public_roots() -> RootCertStore {
     }
 }
 
+/// Certificate authorities of the platform trust store, for an HTTPS proxy the
+/// desktop reaches: `reqwest` trusted that store, so a corporate proxy with a
+/// private CA installed in the system verifies. The daemon never uses them: it
+/// trusts the web roots and the operator's `proxy_ca_file` only.
+#[derive(Debug, Clone)]
+pub struct PlatformRoots {
+    source: RootsSource,
+}
+
+#[derive(Clone)]
+enum RootsSource {
+    System,
+    Fixed(std::sync::Arc<Vec<CertificateDer<'static>>>),
+}
+
+impl fmt::Debug for RootsSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::System => formatter.write_str("System"),
+            Self::Fixed(certificates) => write!(formatter, "Fixed({})", certificates.len()),
+        }
+    }
+}
+
+impl PlatformRoots {
+    /// The store of this machine, read once on first use.
+    pub fn system() -> Self {
+        Self {
+            source: RootsSource::System,
+        }
+    }
+
+    /// A fixed set of authorities in place of the machine's store: the seam
+    /// that lets a test install a private CA without touching the system.
+    pub fn from_certificates(certificates: Vec<CertificateDer<'static>>) -> Self {
+        Self {
+            source: RootsSource::Fixed(std::sync::Arc::new(certificates)),
+        }
+    }
+
+    fn certificates(&self) -> &[CertificateDer<'static>] {
+        static SYSTEM: std::sync::OnceLock<Vec<CertificateDer<'static>>> =
+            std::sync::OnceLock::new();
+        match &self.source {
+            RootsSource::Fixed(certificates) => certificates,
+            RootsSource::System => SYSTEM.get_or_init(|| {
+                let loaded = rustls_native_certs::load_native_certs();
+                for error in &loaded.errors {
+                    log::warn!("a platform trust store entry could not be read: {error}");
+                }
+                loaded.certs
+            }),
+        }
+    }
+}
+
 /// The proxy's user name and password. Held as secrets so they are zeroized
 /// when the dialer goes away and never reach a `Debug` line.
 struct ProxyLogin {
@@ -139,6 +209,8 @@ pub struct ProxyDialer {
     login: Option<ProxyLogin>,
     handshake_timeout: Duration,
     roots: RootCertStore,
+    // Only the HTTPS dial reads it, and that is Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     tls: Option<std::sync::Arc<ClientConfig>>,
 }
 
@@ -160,27 +232,21 @@ impl ProxyDialer {
     /// Refuses a proxy with no host or port 0, a Basic proxy without a
     /// password (sending the user name alone would only fail at the proxy with
     /// a less useful message), and a login over a hop that sends it in clear:
-    /// plain HTTP and SOCKS5. Credentials travel only over HTTPS.
+    /// plain HTTP and SOCKS5. Credentials travel only over HTTPS. This is
+    /// [`ClearLoginPolicy::Refuse`]; see [`Self::from_profile_with_policy`].
     pub fn from_profile(
         profile: &ProxyProfile,
         password: Option<&SecretString>,
     ) -> Result<Self, DbError> {
-        Self::build(profile, password, false)
+        Self::from_profile_with_policy(profile, password, ClearLoginPolicy::Refuse)
     }
 
-    /// The test seam for the clear-text login paths the daemon refuses.
-    #[cfg(test)]
-    pub(crate) fn from_profile_allowing_clear_login(
+    /// [`Self::from_profile`] with the caller's choice for a login on a
+    /// clear-text hop.
+    pub fn from_profile_with_policy(
         profile: &ProxyProfile,
         password: Option<&SecretString>,
-    ) -> Result<Self, DbError> {
-        Self::build(profile, password, true)
-    }
-
-    fn build(
-        profile: &ProxyProfile,
-        password: Option<&SecretString>,
-        allow_clear_login: bool,
+        policy: ClearLoginPolicy,
     ) -> Result<Self, DbError> {
         let protocol = match profile.kind {
             ProxyKind::Http => DialProtocol::HttpConnect,
@@ -193,7 +259,9 @@ impl ProxyDialer {
                 profile.name
             )));
         }
-        if !allow_clear_login && let Some(reason) = profile.clear_login_refusal() {
+        if policy == ClearLoginPolicy::Refuse
+            && let Some(reason) = profile.clear_login_refusal()
+        {
             return Err(DbError::NotSupported(reason));
         }
         let login = match &profile.auth {
@@ -249,6 +317,22 @@ impl ProxyDialer {
                 "the proxy CA certificate holds no certificate".to_string(),
             ));
         }
+        self.with_tls_config()
+    }
+
+    /// Also trusts `roots` when verifying an HTTPS proxy, besides the web
+    /// roots.
+    ///
+    /// An entry the trust store holds that rustls cannot parse is skipped, as
+    /// a platform store routinely holds a few.
+    pub fn with_platform_roots(mut self, roots: &PlatformRoots) -> Result<Self, DbError> {
+        let (added, ignored) = self
+            .roots
+            .add_parsable_certificates(roots.certificates().iter().cloned());
+        if ignored > 0 {
+            log::debug!("{ignored} platform trust store entries were not usable and are skipped");
+        }
+        log::debug!("{added} platform trust anchors added for the HTTPS proxy");
         self.with_tls_config()
     }
 

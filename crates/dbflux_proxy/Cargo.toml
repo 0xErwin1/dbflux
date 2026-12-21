@@ -23,6 +23,8 @@ zeroize = "1.8"
 # both `ring` and `aws-lc-rs`, so rustls cannot pick one by itself.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 webpki-roots = "1"
+# The platform trust store, for the desktop's HTTPS proxies.
+rustls-native-certs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 # `poll(2)` for the bridge between the proxy's TLS session and a socket pair.

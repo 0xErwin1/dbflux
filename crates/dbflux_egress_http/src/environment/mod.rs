@@ -33,7 +33,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, host_matches_no_proxy};
-use dbflux_proxy::dial::ProxyDialer;
+use dbflux_proxy::dial::{ClearLoginPolicy, PlatformRoots, ProxyDialer};
 use http::HeaderValue;
 
 /// A proxy named by a variable.
@@ -84,7 +84,11 @@ impl ProxyEndpoint {
         })
     }
 
-    fn dialer(&self, authorities: Option<&[u8]>) -> Result<Arc<dyn StreamDialer>, String> {
+    fn dialer(
+        &self,
+        authorities: Option<&[u8]>,
+        platform_roots: Option<&PlatformRoots>,
+    ) -> Result<Arc<dyn StreamDialer>, String> {
         let mut profile = ProxyProfile::new("environment", self.kind);
         profile.host = self.host.clone();
         profile.port = self.port;
@@ -97,14 +101,25 @@ impl ProxyEndpoint {
             }
             None => None,
         };
-        let mut dialer = ProxyDialer::from_profile(&profile, password.as_ref())
-            .map_err(|error| error.to_string())?;
-        if let Some(pem) = authorities
-            && self.kind == ProxyKind::Https
-        {
-            dialer = dialer
-                .with_extra_root_certificates_pem(pem)
-                .map_err(|error| error.to_string())?;
+        // The strict refusal of a login over a clear hop is the daemon's rule;
+        // this proxy is the user's own, and `reqwest` sent the login to it.
+        let mut dialer = ProxyDialer::from_profile_with_policy(
+            &profile,
+            password.as_ref(),
+            ClearLoginPolicy::Allow,
+        )
+        .map_err(|error| error.to_string())?;
+        if self.kind == ProxyKind::Https {
+            if let Some(roots) = platform_roots {
+                dialer = dialer
+                    .with_platform_roots(roots)
+                    .map_err(|error| error.to_string())?;
+            }
+            if let Some(pem) = authorities {
+                dialer = dialer
+                    .with_extra_root_certificates_pem(pem)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         Ok(Arc::new(dialer))
     }
@@ -169,6 +184,8 @@ pub struct EnvironmentProxy {
     bypass_local: bool,
     /// Extra certificate authorities for an `https://` proxy, as PEM.
     proxy_authorities: Option<Arc<Vec<u8>>>,
+    /// The platform trust store, for an `https://` proxy: the desktop's.
+    platform_roots: Option<PlatformRoots>,
 }
 
 impl std::fmt::Debug for EnvironmentProxy {
@@ -183,13 +200,18 @@ impl std::fmt::Debug for EnvironmentProxy {
 
 impl EnvironmentProxy {
     /// Reads the variables of this process and, on macOS and Windows, the
-    /// system proxy settings. Only the desktop calls this.
+    /// system proxy settings, and verifies an `https://` proxy against the
+    /// platform trust store as well as the bundled roots. Only the desktop
+    /// calls this.
     pub fn from_process() -> Self {
         Self::from_lookup_and_system(|name| std::env::var(name).ok(), SystemProxy::read())
+            .with_platform_roots(PlatformRoots::system())
     }
 
     /// Reads the variables through `lookup`, which is asked for the lowercase
-    /// and then the uppercase spelling of each, and nothing from the system.
+    /// and then the uppercase spelling of each, and nothing from the system. An
+    /// `https://` proxy is verified against the bundled roots only, unless
+    /// [`with_platform_roots`](Self::with_platform_roots) adds more.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         Self::from_lookup_and_system(lookup, SystemProxy::default())
     }
@@ -222,6 +244,7 @@ impl EnvironmentProxy {
             no_proxy: no_proxy.or(system.no_proxy),
             bypass_local: system_decides_bypass && system.bypass_local,
             proxy_authorities: None,
+            platform_roots: None,
         }
     }
 
@@ -229,6 +252,13 @@ impl EnvironmentProxy {
     /// connection to an `https://` proxy is verified.
     pub fn with_proxy_authorities_pem(mut self, pem: &[u8]) -> Self {
         self.proxy_authorities = Some(Arc::new(pem.to_vec()));
+        self
+    }
+
+    /// Verifies an `https://` proxy against `roots` as well as the bundled
+    /// roots (and the authorities of [`with_proxy_authorities_pem`](Self::with_proxy_authorities_pem)).
+    pub fn with_platform_roots(mut self, roots: PlatformRoots) -> Self {
+        self.platform_roots = Some(roots);
         self
     }
 
@@ -246,9 +276,10 @@ impl EnvironmentProxy {
             return Ok(Hop::Direct);
         };
         let authorities = self.proxy_authorities.as_deref().map(Vec::as_slice);
+        let roots = self.platform_roots.as_ref();
         match proxy.kind {
-            ProxyKind::Https | ProxyKind::Socks5 => proxy.dialer(authorities).map(Hop::Dial),
-            ProxyKind::Http if https => proxy.dialer(authorities).map(Hop::Dial),
+            ProxyKind::Https | ProxyKind::Socks5 => proxy.dialer(authorities, roots).map(Hop::Dial),
+            ProxyKind::Http if https => proxy.dialer(authorities, roots).map(Hop::Dial),
             ProxyKind::Http => Ok(Hop::Forward {
                 host: proxy.host.clone(),
                 port: proxy.port,

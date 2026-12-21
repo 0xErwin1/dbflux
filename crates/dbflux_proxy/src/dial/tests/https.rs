@@ -14,7 +14,7 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 
-use super::super::ProxyDialer;
+use super::super::{PlatformRoots, ProxyDialer};
 use super::{basic, error_text, profile, secret};
 
 /// A test CA and what it signs.
@@ -496,6 +496,62 @@ fn a_certificate_the_public_roots_do_not_vouch_for_is_refused_without_a_custom_c
     let message = error_text(dialer.dial("db.internal", 5432).unwrap_err());
 
     assert!(message.contains("certificate"), "{message}");
+    assert!(proxy.finish().request_head.is_empty());
+}
+
+#[test]
+fn an_https_proxy_is_verified_against_the_platform_roots_too() {
+    let rig = rig();
+    let target = FakeTarget::spawn(server_config(identity(
+        &rig.target_authority,
+        "db.internal",
+    )));
+    let proxy = FakeHttpsProxy::spawn(identity(&rig.proxy_authority, "localhost"), target.port, 1);
+    let platform = PlatformRoots::from_certificates(vec![rig.proxy_authority.certificate.clone()]);
+    let dialer = ProxyDialer::from_profile(&https_profile(proxy.port, ProxyAuth::None), None)
+        .unwrap()
+        .with_platform_roots(&platform)
+        .unwrap();
+
+    let stream = dialer.dial("db.internal", 5432).unwrap();
+    let answer = run_database_session(
+        stream,
+        database_client_config(&rig.target_authority),
+        "db.internal",
+    )
+    .unwrap();
+
+    assert_eq!(answer, b"pong");
+    proxy.finish();
+    target.finish();
+}
+
+#[test]
+fn platform_roots_do_not_vouch_for_a_certificate_they_did_not_issue() {
+    let rig = rig();
+    let stranger = authority("not the proxy CA");
+    let proxy = FakeHttpsProxy::spawn(identity(&rig.proxy_authority, "localhost"), 9, 1);
+    let platform = PlatformRoots::from_certificates(vec![stranger.certificate.clone()]);
+    let dialer = ProxyDialer::from_profile(&https_profile(proxy.port, ProxyAuth::None), None)
+        .unwrap()
+        .with_platform_roots(&platform)
+        .unwrap();
+
+    let message = error_text(dialer.dial("db.internal", 5432).unwrap_err());
+
+    assert!(message.contains("certificate"), "{message}");
+    assert!(proxy.finish().request_head.is_empty());
+}
+
+#[test]
+fn a_dialer_without_platform_roots_does_not_trust_the_platform_store() {
+    // The daemon's dialer: the private authority is in no list it consults.
+    let rig = rig();
+    let proxy = FakeHttpsProxy::spawn(identity(&rig.proxy_authority, "localhost"), 9, 1);
+    let dialer =
+        ProxyDialer::from_profile(&https_profile(proxy.port, ProxyAuth::None), None).unwrap();
+
+    assert!(dialer.dial("db.internal", 5432).is_err());
     assert!(proxy.finish().request_head.is_empty());
 }
 

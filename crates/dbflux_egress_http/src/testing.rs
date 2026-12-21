@@ -325,6 +325,7 @@ pub async fn listen(server: Arc<FakeServer>) -> (SocketAddr, tokio::task::JoinHa
 pub struct TlsTerminatingProxy {
     port: u16,
     targets: Arc<Mutex<Vec<String>>>,
+    authorizations: Arc<Mutex<Vec<Option<String>>>>,
     ca_pem: String,
     _runtime: tokio::runtime::Runtime,
 }
@@ -359,23 +360,34 @@ impl TlsTerminatingProxy {
         let runtime = tokio::runtime::Runtime::new().expect("proxy runtime");
         let ca_pem = authority.pem.clone();
         let targets: Arc<Mutex<Vec<String>>> = Arc::default();
+        let authorizations: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .expect("bind the proxy");
         let port = listener.local_addr().expect("address").port();
         let seen = Arc::clone(&targets);
+        let logins = Arc::clone(&authorizations);
         runtime.spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let authority = Arc::clone(&authority);
                 let seen = Arc::clone(&seen);
+                let logins = Arc::clone(&logins);
                 tokio::spawn(async move {
-                    let _outcome = relay(client, authority, seen, upstream_port, https_proxy).await;
+                    let _outcome = relay(
+                        client,
+                        authority,
+                        (seen, logins),
+                        upstream_port,
+                        https_proxy,
+                    )
+                    .await;
                 });
             }
         });
         Self {
             port,
             targets,
+            authorizations,
             ca_pem,
             _runtime: runtime,
         }
@@ -395,12 +407,21 @@ impl TlsTerminatingProxy {
     pub fn targets(&self) -> Vec<String> {
         self.targets.lock().expect("targets").clone()
     }
+
+    /// The `Proxy-Authorization` value of each CONNECT request, in order
+    /// (`None` when the request carried none).
+    pub fn authorizations(&self) -> Vec<Option<String>> {
+        self.authorizations.lock().expect("authorizations").clone()
+    }
 }
+
+/// What the proxy records about each CONNECT: its target and its login.
+type ConnectLog = (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<Option<String>>>>);
 
 async fn relay(
     client: tokio::net::TcpStream,
     authority: Arc<Authority>,
-    seen: Arc<Mutex<Vec<String>>>,
+    seen: ConnectLog,
     upstream_port: u16,
     https_proxy: bool,
 ) -> io::Result<()> {
@@ -416,7 +437,7 @@ async fn relay(
 async fn connect_and_relay<S>(
     mut client: S,
     authority: Arc<Authority>,
-    seen: Arc<Mutex<Vec<String>>>,
+    (seen, logins): ConnectLog,
     upstream_port: u16,
 ) -> io::Result<()>
 where
@@ -437,6 +458,11 @@ where
         .unwrap_or_default()
         .to_string();
     seen.lock().expect("targets").push(target.clone());
+    let login = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Proxy-Authorization: "))
+        .map(str::to_string);
+    logins.lock().expect("authorizations").push(login);
     let host = target
         .rsplit_once(':')
         .map_or(target.as_str(), |(host, _)| host);
