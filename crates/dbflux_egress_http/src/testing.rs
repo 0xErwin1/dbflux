@@ -318,6 +318,10 @@ pub async fn listen(server: Arc<FakeServer>) -> (SocketAddr, tokio::task::JoinHa
 /// by terminating TLS with a certificate for `host` signed by [`Self::ca_pem`]
 /// and forwarding the decrypted bytes to a fixed plain-text upstream (a
 /// container that speaks only http). It records the targets it was asked for.
+///
+/// [`Self::start_https`] makes it an HTTPS proxy: the client first runs TLS to
+/// the proxy itself (a certificate for `localhost` from the same authority),
+/// and the CONNECT request and the tunnel travel inside that session.
 pub struct TlsTerminatingProxy {
     port: u16,
     targets: Arc<Mutex<Vec<String>>>,
@@ -342,7 +346,16 @@ impl TlsTerminatingProxy {
         Self::start_with(Arc::new(Authority::new()), upstream_port)
     }
 
+    /// An HTTPS proxy with an authority of its own, named `localhost`.
+    pub fn start_https_untrusted(upstream_port: u16) -> Self {
+        Self::start_inner(Arc::new(Authority::new()), upstream_port, true)
+    }
+
     fn start_with(authority: Arc<Authority>, upstream_port: u16) -> Self {
+        Self::start_inner(authority, upstream_port, false)
+    }
+
+    fn start_inner(authority: Arc<Authority>, upstream_port: u16, https_proxy: bool) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("proxy runtime");
         let ca_pem = authority.pem.clone();
         let targets: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -356,7 +369,7 @@ impl TlsTerminatingProxy {
                 let authority = Arc::clone(&authority);
                 let seen = Arc::clone(&seen);
                 tokio::spawn(async move {
-                    let _outcome = relay(client, authority, seen, upstream_port).await;
+                    let _outcome = relay(client, authority, seen, upstream_port, https_proxy).await;
                 });
             }
         });
@@ -385,11 +398,30 @@ impl TlsTerminatingProxy {
 }
 
 async fn relay(
-    mut client: tokio::net::TcpStream,
+    client: tokio::net::TcpStream,
     authority: Arc<Authority>,
     seen: Arc<Mutex<Vec<String>>>,
     upstream_port: u16,
+    https_proxy: bool,
 ) -> io::Result<()> {
+    if https_proxy {
+        let own = FakeServer::new(authority.issue(&["localhost"]));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&own.config));
+        let session = acceptor.accept(client).await?;
+        return connect_and_relay(session, authority, seen, upstream_port).await;
+    }
+    connect_and_relay(client, authority, seen, upstream_port).await
+}
+
+async fn connect_and_relay<S>(
+    mut client: S,
+    authority: Arc<Authority>,
+    seen: Arc<Mutex<Vec<String>>>,
+    upstream_port: u16,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut head = Vec::new();

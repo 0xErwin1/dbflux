@@ -10,7 +10,8 @@
 //!   certificate check.
 //! - **Desktop**: [`ClientBuilder::allow_plain_http`] lets a request go to an
 //!   `http://` endpoint, and [`ClientBuilder::environment_proxy`] keeps the
-//!   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` variables working.
+//!   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` variables working,
+//!   with the macOS and Windows system proxy settings behind them.
 //!
 //! What it implements is what the drivers used from `reqwest`: a request with
 //! a method, URL, query pairs, headers, basic and bearer auth, a bytes, text or
@@ -166,7 +167,8 @@ impl ClientBuilder {
     }
 
     /// The desktop's choice: route through the proxy the process variables
-    /// name. It excludes an explicit [`Route::Through`], because a hop is
+    /// name, or on macOS and Windows the system settings name where no
+    /// variable does. It excludes an explicit [`Route::Through`], because a hop is
     /// never chosen by the environment.
     pub fn environment_proxy(self) -> Self {
         self.environment_proxy_from(EnvironmentProxy::from_process())

@@ -3922,11 +3922,13 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "system-configuration",
  "tokio",
  "tokio-rustls",
  "tower-service",
  "url",
  "webpki-roots",
+ "windows-registry",
  "x509-parser",
 ]
 

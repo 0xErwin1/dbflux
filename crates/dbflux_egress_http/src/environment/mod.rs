@@ -1,14 +1,31 @@
-//! The proxy variables of the process, for the desktop's direct requests.
+//! The proxy variables and the system proxy settings of the process, for the
+//! desktop's direct requests.
 //!
 //! The drivers that used to build their own HTTP client got `HTTP_PROXY`,
-//! `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` for free. The shared client keeps
-//! that behaviour for the desktop and never applies it to a daemon, whose hop
-//! is the profile's and is chosen by the operator, not by the environment.
+//! `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` for free, and on macOS and Windows
+//! the system's proxy settings as well. The shared client keeps that behaviour
+//! for the desktop and never applies it to a daemon, whose hop is the
+//! profile's and is chosen by the operator, not by the environment.
 //!
-//! An `https://` target goes through an HTTP CONNECT or SOCKS5 proxy with the
-//! tunnel opened by [`dbflux_proxy::ProxyDialer`], so TLS to the target is
-//! end to end. An `http://` target goes to an HTTP proxy as a forward request
-//! in absolute form, and through a SOCKS5 proxy as a tunnel.
+//! Precedence is the one `reqwest` had: a variable wins over the system
+//! setting of the same kind (`HTTP_PROXY` over the system HTTP proxy,
+//! `HTTPS_PROXY` over the system HTTPS proxy, `NO_PROXY` over the system
+//! bypass list), the system setting fills what the variables leave unset, and
+//! `ALL_PROXY` serves a scheme that has no proxy of its own from either source.
+//!
+//! An `https://` target goes through an HTTP CONNECT, HTTPS CONNECT or SOCKS5
+//! proxy with the tunnel opened by [`dbflux_proxy::ProxyDialer`], so TLS to the
+//! target is end to end. An `http://` target goes to an HTTP proxy as a forward
+//! request in absolute form, and through a SOCKS5 or HTTPS proxy as a tunnel.
+//! An HTTPS proxy needs the Unix socket pair the dialer bridges its TLS session
+//! onto: elsewhere the dial is refused with the dialer's reason and nothing is
+//! sent in clear.
+
+mod system;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use system::SystemProxy;
 
 use std::sync::Arc;
 
@@ -67,7 +84,7 @@ impl ProxyEndpoint {
         })
     }
 
-    fn dialer(&self) -> Result<Arc<dyn StreamDialer>, String> {
+    fn dialer(&self, authorities: Option<&[u8]>) -> Result<Arc<dyn StreamDialer>, String> {
         let mut profile = ProxyProfile::new("environment", self.kind);
         profile.host = self.host.clone();
         profile.port = self.port;
@@ -80,8 +97,15 @@ impl ProxyEndpoint {
             }
             None => None,
         };
-        let dialer = ProxyDialer::from_profile(&profile, password.as_ref())
+        let mut dialer = ProxyDialer::from_profile(&profile, password.as_ref())
             .map_err(|error| error.to_string())?;
+        if let Some(pem) = authorities
+            && self.kind == ProxyKind::Https
+        {
+            dialer = dialer
+                .with_extra_root_certificates_pem(pem)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(Arc::new(dialer))
     }
 
@@ -134,13 +158,17 @@ pub(crate) enum Hop {
     },
 }
 
-/// The proxy variables, read once.
+/// The proxy variables and system settings, read once.
 #[derive(Clone, Default)]
 pub struct EnvironmentProxy {
     http: Option<ProxyEndpoint>,
     https: Option<ProxyEndpoint>,
     all: Option<ProxyEndpoint>,
     no_proxy: Option<String>,
+    /// The system's "skip hosts without a dot" rule (`<local>` on Windows).
+    bypass_local: bool,
+    /// Extra certificate authorities for an `https://` proxy, as PEM.
+    proxy_authorities: Option<Arc<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for EnvironmentProxy {
@@ -154,28 +182,54 @@ impl std::fmt::Debug for EnvironmentProxy {
 }
 
 impl EnvironmentProxy {
-    /// Reads the variables of this process.
+    /// Reads the variables of this process and, on macOS and Windows, the
+    /// system proxy settings. Only the desktop calls this.
     pub fn from_process() -> Self {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        Self::from_lookup_and_system(|name| std::env::var(name).ok(), SystemProxy::read())
     }
 
     /// Reads the variables through `lookup`, which is asked for the lowercase
-    /// and then the uppercase spelling of each.
+    /// and then the uppercase spelling of each, and nothing from the system.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let read = |lower: &str| -> Option<ProxyEndpoint> {
-            let value = lookup(lower).or_else(|| lookup(&lower.to_ascii_uppercase()))?;
+        Self::from_lookup_and_system(lookup, SystemProxy::default())
+    }
+
+    /// The variables of `lookup`, completed by `system` where they leave a
+    /// kind unset.
+    pub(crate) fn from_lookup_and_system(
+        lookup: impl Fn(&str) -> Option<String>,
+        system: SystemProxy,
+    ) -> Self {
+        let raw = |lower: &str| -> Option<String> {
+            lookup(lower)
+                .or_else(|| lookup(&lower.to_ascii_uppercase()))
+                .filter(|value| !value.trim().is_empty())
+        };
+        let read = |lower: &str, value: Option<String>| -> Option<ProxyEndpoint> {
+            let value = value?;
             let endpoint = ProxyEndpoint::parse(&value);
-            if endpoint.is_none() && !value.trim().is_empty() {
-                log::warn!("the proxy variable {lower} is not a proxy URL and is ignored");
+            if endpoint.is_none() {
+                log::warn!("the proxy setting {lower} is not a proxy URL and is ignored");
             }
             endpoint
         };
+        let no_proxy = raw("no_proxy");
+        let system_decides_bypass = no_proxy.is_none();
         Self {
-            http: read("http_proxy"),
-            https: read("https_proxy"),
-            all: read("all_proxy"),
-            no_proxy: lookup("no_proxy").or_else(|| lookup("NO_PROXY")),
+            http: read("http_proxy", raw("http_proxy").or(system.http)),
+            https: read("https_proxy", raw("https_proxy").or(system.https)),
+            all: read("all_proxy", raw("all_proxy")),
+            no_proxy: no_proxy.or(system.no_proxy),
+            bypass_local: system_decides_bypass && system.bypass_local,
+            proxy_authorities: None,
         }
+    }
+
+    /// Trusts the authorities in `pem` besides the bundled roots when the
+    /// connection to an `https://` proxy is verified.
+    pub fn with_proxy_authorities_pem(mut self, pem: &[u8]) -> Self {
+        self.proxy_authorities = Some(Arc::new(pem.to_vec()));
+        self
     }
 
     /// Whether no variable names a proxy.
@@ -184,31 +238,32 @@ impl EnvironmentProxy {
     }
 
     pub(crate) fn resolve(&self, https: bool, host: &str) -> Result<Hop, String> {
-        if self
-            .no_proxy
-            .as_deref()
-            .is_some_and(|patterns| host_matches_no_proxy(host, patterns))
-        {
+        if self.bypasses(host) {
             return Ok(Hop::Direct);
         }
         let specific = if https { &self.https } else { &self.http };
         let Some(proxy) = specific.as_ref().or(self.all.as_ref()) else {
             return Ok(Hop::Direct);
         };
+        let authorities = self.proxy_authorities.as_deref().map(Vec::as_slice);
         match proxy.kind {
-            ProxyKind::Https => Err(
-                "the proxy variables name an https:// proxy, which is not supported: use an \
-                 http:// or socks5:// proxy"
-                    .to_string(),
-            ),
-            ProxyKind::Socks5 => proxy.dialer().map(Hop::Dial),
-            ProxyKind::Http if https => proxy.dialer().map(Hop::Dial),
+            ProxyKind::Https | ProxyKind::Socks5 => proxy.dialer(authorities).map(Hop::Dial),
+            ProxyKind::Http if https => proxy.dialer(authorities).map(Hop::Dial),
             ProxyKind::Http => Ok(Hop::Forward {
                 host: proxy.host.clone(),
                 port: proxy.port,
                 authorization: proxy.authorization(),
             }),
         }
+    }
+
+    fn bypasses(&self, host: &str) -> bool {
+        let host = host.trim_matches(['[', ']']);
+        (self.bypass_local && !host.contains('.') && !host.contains(':'))
+            || self
+                .no_proxy
+                .as_deref()
+                .is_some_and(|patterns| host_matches_no_proxy(host, patterns))
     }
 
     /// The `Proxy-Authorization` value a plain request needs, when it goes to

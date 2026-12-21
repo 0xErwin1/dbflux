@@ -174,7 +174,7 @@ Driver de InfluxDB para DBFlux.
   fallida o prohibida (el token típicamente no tiene `read:authorizations`)
   deja la política de mutación resuelta sin cambios. v1 no tiene una API
   equivalente con alcance por token y nunca se sondea.
-- Cliente HTTP compartido: las peticiones pasan por el cliente bloqueante de `dbflux_egress_http` en todas las rutas. En el escritorio habla `http://` y `https://` (TLS verificado, raíces web PKI incluidas) y respeta las variables de entorno `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` y `NO_PROXY`; nunca sigue una redirección y decodifica gzip.
+- Cliente HTTP compartido: las peticiones pasan por el cliente bloqueante de `dbflux_egress_http` en todas las rutas. En el escritorio habla `http://` y `https://` (TLS verificado, raíces web PKI incluidas) y respeta las variables de entorno `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` y `NO_PROXY` y, en macOS y Windows, la configuración de proxy del sistema (proxies HTTP, SOCKS5 y `https://`); nunca sigue una redirección y decodifica gzip.
 - Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy o un salto SSH le entrega un stream hacia el host real del servidor y no se abre ningún listener local; el TLS se verifica contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § HTTP drivers.
 
 ## Limitaciones
@@ -233,4 +233,4 @@ Driver de InfluxDB para DBFlux.
 - **Tags y fields no se distinguen en un resultado** — ambos llegan como columnas
   comunes. El chart agrupa por la primera columna de texto, que suele ser un tag
   pero puede ser un field de tipo string.
-- En modo daemon (`egress_tls = "true"`) solo se acepta una URL `https://`, sin excepción para loopback ni para conexiones sin contraseña, y no se leen las variables de entorno de proxy. El escritorio lee solo las variables de entorno de proxy (no la configuración de proxy del sistema de macOS o Windows), admite proxies HTTP y SOCKS5 pero no un proxy `https://`, y nunca sigue una redirección.
+- En modo daemon (`egress_tls = "true"`) solo se acepta una URL `https://`, sin excepción para loopback ni para conexiones sin contraseña, y no se leen las variables de entorno de proxy. El escritorio lee las variables de entorno de proxy y la configuración de proxy del sistema de macOS y Windows, admite proxies HTTP, SOCKS5 y `https://` (un proxy `https://` necesita un host Unix y se rechaza en los demás, sin contactarlo nunca en claro), y nunca sigue una redirección.

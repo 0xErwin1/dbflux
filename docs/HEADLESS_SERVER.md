@@ -471,8 +471,12 @@ on every path, the desktop's included, and in daemon mode it runs under strict e
   verified against the bundled web PKI roots and the daemon's
   [`egress_ca_file`](#aws-drivers), which applies to these drivers too; there is no
   setting that skips verification. The proxy environment variables (`HTTP_PROXY`,
-  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) are never read: a hop is the profile's, not the
-  environment's.
+  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) and the macOS and Windows system proxy settings
+  are never read: a hop is the profile's, not the environment's. (The desktop reads them:
+  a variable wins over the system setting of its own kind, the system fills what the
+  variables leave unset, and `ALL_PROXY` serves a scheme without a proxy of its own;
+  HTTP, SOCKS5 and `https://` proxies are supported, an `https://` proxy on a Unix host
+  only, and refused with its reason elsewhere.)
 - **`https://` only.** Under `egress_tls = "true"` a URL that is not `https://` is refused
   before anything is dialled, naming the host. The desktop's exceptions do not exist here:
   Trino, Presto and ClickHouse accept `http://` on the desktop for a loopback address or

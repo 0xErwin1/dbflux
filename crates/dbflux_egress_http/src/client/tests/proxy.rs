@@ -116,14 +116,9 @@ fn no_proxy_bypasses_the_proxy() {
 }
 
 #[test]
-fn an_https_proxy_is_refused_with_its_reason_and_a_malformed_value_is_ignored() {
-    let https_proxy = variables(&[("https_proxy", "https://proxy.test:3128".to_string())]);
+fn a_malformed_variable_is_ignored() {
     let malformed = variables(&[("http_proxy", "ftp://nope".to_string())]);
 
-    match https_proxy.resolve(true, "db.test") {
-        Err(reason) => assert!(reason.contains("https:// proxy"), "{reason}"),
-        Ok(_) => panic!("an https proxy cannot be used"),
-    }
     assert!(malformed.is_empty());
 }
 
@@ -236,5 +231,61 @@ fn a_certificate_nobody_trusts_is_refused_through_the_proxy_too() {
         .expect_err("the proxy's certificate is not trusted");
 
     assert!(error.is_connect(), "{error}");
+    assert!(upstream.seen().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_https_request_is_tunnelled_through_an_https_proxy_and_verified_end_to_end() {
+    let upstream = Server::ok();
+    let proxy = TlsTerminatingProxy::start_https_untrusted(upstream.port);
+    let environment = variables(&[("https_proxy", format!("https://localhost:{}", proxy.port()))])
+        .with_proxy_authorities_pem(proxy.ca_pem().as_bytes());
+    let client = Client::builder()
+        .tls(
+            TlsSettings::new()
+                .with_ca_pem(proxy.ca_pem().as_bytes())
+                .expect("authority"),
+        )
+        .environment_proxy_from(environment)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client");
+
+    let body = client
+        .get("https://db.example.test:8443/ping")
+        .send()
+        .expect("send")
+        .text()
+        .expect("body");
+
+    assert_eq!(body, "ok");
+    assert_eq!(proxy.targets(), vec!["db.example.test:8443".to_string()]);
+    assert_eq!(upstream.seen()[0].request_line, "GET /ping HTTP/1.1");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_https_proxy_whose_certificate_nobody_trusts_is_refused_before_anything_is_sent() {
+    let upstream = Server::ok();
+    let proxy = TlsTerminatingProxy::start_https_untrusted(upstream.port);
+    let environment = variables(&[("https_proxy", format!("https://localhost:{}", proxy.port()))]);
+    let client = Client::builder()
+        .tls(
+            TlsSettings::new()
+                .with_ca_pem(proxy.ca_pem().as_bytes())
+                .expect("authority"),
+        )
+        .environment_proxy_from(environment)
+        .build()
+        .expect("client");
+
+    let error = client
+        .get("https://db.example.test:8443/")
+        .send()
+        .expect_err("the proxy's certificate is not trusted for the proxy hop");
+
+    assert!(error.is_connect(), "{error}");
+    assert!(proxy.targets().is_empty());
     assert!(upstream.seen().is_empty());
 }

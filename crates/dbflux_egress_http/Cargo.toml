@@ -50,6 +50,14 @@ webpki-roots = "1"
 x509-parser = { version = "0.18", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 
+# The system proxy settings, read on the desktop only (a daemon never reads
+# them). Both crates are the ones `reqwest` reached through `hyper-util`.
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+
 [dev-dependencies]
 hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

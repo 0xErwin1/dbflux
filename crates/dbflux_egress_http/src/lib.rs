@@ -9,7 +9,7 @@
 //! [`client`] is the blocking HTTP client the HTTP drivers (Trino, Presto,
 //! InfluxDB, ClickHouse) share on every path: built on this connector, it runs
 //! verified TLS over a hop in a daemon and, on the desktop only, may also talk
-//! plain `http://` and honour the proxy variables of the process.
+//! plain `http://` and honour the proxy variables and system proxy settings of the process.
 
 // `DbError` is the error type of `StreamDialer::dial`; its size is the core's.
 #![allow(clippy::result_large_err)]
