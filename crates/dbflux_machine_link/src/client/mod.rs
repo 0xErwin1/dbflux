@@ -123,6 +123,9 @@ impl std::error::Error for ClientError {}
 pub struct ServerHello {
     pub server_version: String,
     pub capabilities: Vec<OperatorCapability>,
+    /// The server's own id, when it sent a valid random UUID. A server that
+    /// sends none, or something that is not one, reads as `None`.
+    pub server_id: Option<uuid::Uuid>,
 }
 
 /// How the client introduces itself.
@@ -571,6 +574,7 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
             server_version,
             session_nonce,
             capabilities,
+            server_id,
         } => {
             if protocol_version != OPERATOR_PROTOCOL_VERSION {
                 return Err(ClientError::VersionMismatch {
@@ -592,6 +596,7 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
                 ServerHello {
                     server_version: printable(&server_version, MAX_SERVER_VERSION_CHARS),
                     capabilities,
+                    server_id: server_id.as_deref().and_then(parse_server_id),
                 },
             ))
         }
@@ -603,6 +608,12 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
             "the first reply is not a hello".to_string(),
         )),
     }
+}
+
+fn parse_server_id(raw: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(raw)
+        .ok()
+        .filter(|id| id.get_version() == Some(uuid::Version::Random))
 }
 
 /// Text from the server, safe to put in a state the UI shows: printable ASCII

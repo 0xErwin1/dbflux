@@ -787,7 +787,17 @@ The first frame of a connection is a `hello`. It carries no `sequence` and no
   most 64 printable characters of it are kept.
 - `capabilities` is optional and defaults to none.
 
-The reply carries the `session_nonce`. Every later frame must carry it as
+The reply carries the `session_nonce`, the `server_version`, the `capabilities` and
+`server_id`: the daemon's own random UUIDv4. The daemon creates it the first time it
+opens its `dbflux.db` and keeps it in a single-row table there
+(`cfg_server_identity`, migration 059), not in the encrypted store, because the
+hello is answered before the store is unlocked. It never changes and says nothing
+about the host. `server_id` is optional on the wire and does not change the
+protocol version: a daemon that predates it sends none and a client that predates
+it ignores the field, and a daemon whose database cannot give an id omits it and
+logs why. The desktop keeps the id only when it is a valid random UUID.
+
+Every later frame must carry the session nonce as
 `session_nonce`, with a `sequence` that starts at 1 and rises by exactly 1.
 
 A frame that breaks these rules — a repeated or skipped `sequence`, a
