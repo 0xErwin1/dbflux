@@ -8,7 +8,7 @@ después de su EOL.
 Este documento es la referencia orientada a humanos. El skill automatizado
 `dbflux-release` (`skills/dbflux-release/SKILL.md`) sigue estas mismas reglas.
 
-> Tras publicar los artefactos, **Sync release channels** abre PR para Nix y la web y actualiza AUR solo para versiones estables. Integra los PR normalmente; no apliques manualmente los cambios de la web de los ejemplos de corte y promoción. Las recetas manuales sirven para recuperación. Para reintentar sin recompilar, ejecuta `sync-release-channels.yml` desde `main` con `tag` y `channel` (`metadata`, `aur` o `all`). Configura `CHANNEL_PR_TOKEN` (escritura de contenido y PR), `AUR_SSH_PRIVATE_KEY` (mantenedor dedicado) y la variable `AUR_KNOWN_HOSTS` (clave del servidor verificada por separado). Homebrew conserva su propio job.
+> Tras publicar los artefactos, **Sync release channels** abre PR para Nix y la web y actualiza AUR solo para versiones estables. Integra los PR normalmente; no apliques manualmente los cambios de la web de los ejemplos de corte y promoción. Las recetas manuales sirven para recuperación. Para reintentar sin recompilar, ejecuta `sync-release-channels.yml` desde `main` con `tag` y `channel` (`metadata`, `aur` o `all`). Configura `CHANNEL_PR_TOKEN` (escritura de contenido, PR y workflows; el workflow nightly también lo usa para hacer push del tag `nightly`), `AUR_SSH_PRIVATE_KEY` (mantenedor dedicado) y la variable `AUR_KNOWN_HOSTS` (clave del servidor verificada por separado). Homebrew conserva su propio job.
 
 ## Canales
 
@@ -556,7 +556,7 @@ comprueba que el job haya terminado bien (ver [Tap de Homebrew](#tap-de-homebrew
 4. Commitea el `nix/nightly-info.nix` actualizado encima del `main` HEAD actual.
    Este commit **no se hace push a `main`** — se convierte en el único destino
    del tag `nightly`.
-5. Fuerza el movimiento del tag `nightly` al commit de pin y hace push del tag.
+5. Fuerza el movimiento del tag `nightly` al commit de pin y hace push del tag con `CHANNEL_PR_TOKEN`, porque `GITHUB_TOKEN` no puede hacer push de una ref cuyos archivos de workflow difieren del HEAD de `main`, como ocurre cuando se integra un cambio de workflow durante la compilación.
    Hacer push del tag es suficiente para que el commit sea alcanzable en el
    remoto; no se requiere push de branch.
 6. Publica o actualiza el GitHub prerelease rolling `nightly` con los nuevos
