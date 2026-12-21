@@ -103,6 +103,9 @@ dbflux_proxy.workspace = true
 # reqwest and the TLS drivers pull `aws-lc-rs`), so this binary installs a
 # process-wide default in `lib::run` for the same reason `crates/dbflux` does.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# The daemon's own telemetry (the `telemetry` feature): the transport and state
+# machine the desktop uses, so the egress policy is one implementation.
+dbflux_telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The agent-socket acceptance test drives the daemon binary with a real MCP
@@ -168,7 +171,7 @@ s3 = ["dbflux_app/s3"]
 aws_secrets = ["dbflux_app/aws_secrets"]
 aws = ["dbflux_app/aws"]
 mcp = ["dbflux_app/mcp", "dbflux_cli/mcp"]
-telemetry = ["dbflux_app/telemetry"]
+telemetry = ["dbflux_app/telemetry", "dep:dbflux_telemetry", "dbflux_storage/telemetry"]
 
 [lints]
 workspace = true

@@ -693,6 +693,61 @@ class SetupScript(unittest.TestCase):
         env = {**os.environ, "DBFLUX_CONFIG_DIR": str(scratch), **(environment or {})}
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env=env)
 
+    def written_config(self, scratch, snippet):
+        result = self.source_and_run(
+            'operator_uid() { echo 990; }\nchown() { :; }\n' + snippet + '\nwrite_daemon_config', scratch
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result, tomllib.loads(Path(scratch, "daemon.toml").read_text())
+
+    def test_the_default_configuration_names_telemetry_basic_and_prints_the_notice(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, config = self.written_config(scratch, "")
+        self.assertEqual(config["telemetry"], "basic")
+        self.assertIn('level "basic"', result.stdout)
+        self.assertIn('telemetry = "off"', result.stdout)
+        self.assertIn("DBFLUX_TELEMETRY=off", result.stdout)
+        self.assertIn("PRIVACY.md", result.stdout)
+
+    def test_the_telemetry_flag_is_written_for_each_level(self):
+        for level in ("basic", "minimal", "off"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as scratch:
+                result, config = self.written_config(
+                    scratch, f'parse_arguments --telemetry {level}'
+                )
+            self.assertEqual(config["telemetry"], level)
+            self.assertIn(f'level "{level}"', result.stdout)
+
+    def test_an_unknown_telemetry_level_is_refused_before_anything_changes(self):
+        for value in ("full", "Basic", "on", ""):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as scratch:
+                result = self.run_script(
+                    *self.fixtures(scratch), "--telemetry", value, as_root=True,
+                    environment={"DBFLUX_CONFIG_DIR": str(Path(scratch, "etc"))},
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("--telemetry", result.stderr)
+                self.assertFalse(Path(scratch, "etc").exists())
+
+    def test_help_documents_the_telemetry_flag(self):
+        result = subprocess.run(
+            ["bash", str(SETUP_SCRIPT), "--help"], capture_output=True, text=True, timeout=30
+        )
+        self.assertIn("--telemetry LEVEL", result.stdout)
+
+    def test_an_existing_configuration_keeps_its_telemetry_level(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            Path(scratch, "daemon.toml").write_text('telemetry = "off"\noperator_uid = 900\n')
+            result = self.source_and_run('parse_arguments --telemetry basic\nwrite_daemon_config', scratch)
+            kept = tomllib.loads(Path(scratch, "daemon.toml").read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kept["telemetry"], "off")
+        self.assertIn("leaving it as it is", result.stdout)
+
+    def test_the_example_configuration_documents_telemetry(self):
+        text = (HEADLESS / "daemon.toml.example").read_text()
+        self.assertEqual(tomllib.loads(text)["telemetry"], "basic")
+
     def test_a_recreated_agent_user_replaces_its_stale_uid_entry(self):
         with tempfile.TemporaryDirectory() as scratch:
             config = Path(scratch, "daemon.toml")

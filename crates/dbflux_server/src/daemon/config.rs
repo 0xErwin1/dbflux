@@ -122,6 +122,8 @@ pub struct DaemonSettings {
     /// Extra CA certificates (PEM) trusted for HTTPS proxies, beside the
     /// public web roots. Never a way to switch verification off.
     proxy_ca_file: Option<PathBuf>,
+    /// How much the daemon reports about itself to the project's collector.
+    telemetry: crate::telemetry::TelemetryLevel,
 }
 
 impl DaemonSettings {
@@ -192,6 +194,13 @@ impl DaemonSettings {
             });
         }
 
+        let telemetry =
+            crate::telemetry::TelemetryLevel::parse(&raw.telemetry).ok_or_else(|| {
+                DaemonStartupError::UnknownTelemetryLevel {
+                    value: raw.telemetry.clone(),
+                }
+            })?;
+
         let auto_unlock = raw
             .auto_unlock
             .as_deref()
@@ -204,7 +213,8 @@ impl DaemonSettings {
             .with_store_path(raw.store_path)
             .with_carried_directory(raw.carried_directory)
             .with_auto_unlock(auto_unlock)
-            .with_proxy_ca_file(raw.proxy_ca_file))
+            .with_proxy_ca_file(raw.proxy_ca_file)
+            .with_telemetry(telemetry))
     }
 
     /// The part of [`Self::load`] that has no filesystem in it: every uid-collapse
@@ -271,7 +281,19 @@ impl DaemonSettings {
             operator_gid: None,
             auto_unlock: None,
             proxy_ca_file: None,
+            telemetry: crate::telemetry::TelemetryLevel::Basic,
         })
+    }
+
+    fn with_telemetry(mut self, telemetry: crate::telemetry::TelemetryLevel) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// The configured telemetry level; `DBFLUX_TELEMETRY=off` is applied on top
+    /// of it where the daemon starts.
+    pub fn telemetry(&self) -> crate::telemetry::TelemetryLevel {
+        self.telemetry
     }
 
     fn with_agents_gid(mut self, agents_gid: Option<u32>) -> Self {
@@ -445,6 +467,10 @@ pub enum DaemonStartupError {
     },
     /// `auto_unlock` names a value the daemon does not know (C9'): the only
     /// declaration is a physical TPM.
+    /// `telemetry` names a level the daemon does not have.
+    UnknownTelemetryLevel {
+        value: String,
+    },
     UnknownAutoUnlock {
         value: String,
     },
@@ -496,6 +522,7 @@ impl fmt::Display for DaemonStartupError {
             | Self::StoreUnlock { .. }
             | Self::ForbiddenValueSource { .. }
             | Self::UnknownAutoUnlock { .. }
+            | Self::UnknownTelemetryLevel { .. }
             | Self::UndeclaredStoreCredential { .. }
             | Self::StoreProviderConflict { .. }
             | Self::ProxyCaFile { .. } => self.fmt_store(formatter),
@@ -629,6 +656,10 @@ impl DaemonStartupError {
             Self::ForbiddenValueSource { source } => {
                 write!(formatter, "a profile is refused in daemon mode: {source}")
             }
+            Self::UnknownTelemetryLevel { value } => write!(
+                formatter,
+                "telemetry = \"{value}\" is not a level the daemon knows; use \"basic\", \"minimal\" or \"off\""
+            ),
             Self::UnknownAutoUnlock { value } => write!(
                 formatter,
                 "auto_unlock = \"{value}\" is not a declaration the daemon knows; the only one \
@@ -701,6 +732,9 @@ struct RawDaemonConfig {
     /// addition to the public web roots.
     #[serde(default)]
     proxy_ca_file: Option<PathBuf>,
+    /// `"basic"` (default), `"minimal"` or `"off"`.
+    #[serde(default = "default_telemetry")]
+    telemetry: String,
     operator_uid: u32,
     /// The group the unit gave the agent socket, by name (`SocketGroup=`).
     agents_group: Option<String>,
@@ -715,6 +749,10 @@ struct RawDaemonConfig {
     limits: RawDaemonLimits,
     #[serde(default)]
     agents: Vec<RawAgent>,
+}
+
+fn default_telemetry() -> String {
+    crate::telemetry::TelemetryLevel::Basic.as_str().to_string()
 }
 
 fn default_socket_directory() -> PathBuf {

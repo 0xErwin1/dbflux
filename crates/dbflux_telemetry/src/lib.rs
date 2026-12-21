@@ -715,8 +715,13 @@ pub struct TelemetryState {
 }
 impl TelemetryState {
     pub fn new(_now: DateTime<Utc>) -> Self {
+        Self::with_install_id(Uuid::new_v4())
+    }
+    /// A fresh state for an identity that exists elsewhere: the headless
+    /// server's install id is its server id.
+    pub fn with_install_id(install_id: Uuid) -> Self {
         Self {
-            install_id: Uuid::new_v4(),
+            install_id,
             rotated_at: None,
             disclosure_dismissed: false,
             level: Level::Basic,
