@@ -4,7 +4,7 @@ DBFlux uses **trunk-based development with short-lived release branches**. One l
 
 This document is the human-facing reference. The automated `dbflux-release` skill (`skills/dbflux-release/SKILL.md`) follows these same rules.
 
-> After artifacts publish, **Sync release channels** opens Nix and website metadata PRs and updates AUR for stable releases. Merge the metadata PRs normally; do not push the website edits in the cut or promotion examples below yourself. The manual package recipes are for recovery only. To replay without rebuilding, dispatch `sync-release-channels.yml` from `main` with `tag` and `channel` (`metadata`, `aur`, or `all`). Configure `CHANNEL_PR_TOKEN` (repository contents and pull requests: write), `AUR_SSH_PRIVATE_KEY` (dedicated package maintainer) and the `AUR_KNOWN_HOSTS` variable (independently verified host key). Homebrew keeps its separate job.
+> After artifacts publish, **Sync release channels** opens Nix and website metadata PRs and updates AUR for stable releases. Merge the metadata PRs normally; do not push the website edits in the cut or promotion examples below yourself. The manual package recipes are for recovery only. To replay without rebuilding, dispatch `sync-release-channels.yml` from `main` with `tag` and `channel` (`metadata`, `aur`, or `all`). Configure `CHANNEL_PR_TOKEN` (repository contents, pull requests and workflows: write; the nightly workflow also pushes the `nightly` tag with it), `AUR_SSH_PRIVATE_KEY` (dedicated package maintainer) and the `AUR_KNOWN_HOSTS` variable (independently verified host key). Homebrew keeps its separate job.
 
 ## Channels
 
@@ -422,7 +422,7 @@ The Homebrew cask lives in the external tap `0xErwin1/homebrew-dbflux`. The `hom
 2. Calls `build.yml` with `channel: nightly`.
 3. Computes the SHA256 SRI hash of each Linux tarball and regenerates `nix/nightly-info.nix` with the real hashes and the rolling release URLs.
 4. Commits the updated `nix/nightly-info.nix` on top of the current `main` HEAD. This commit is **not pushed to `main`** — it becomes the sole target of the `nightly` tag.
-5. Force-moves the `nightly` tag to the pin commit and pushes the tag. Pushing the tag is sufficient to make the commit reachable on the remote; no branch push is required.
+5. Force-moves the `nightly` tag to the pin commit and pushes the tag with `CHANNEL_PR_TOKEN`, because `GITHUB_TOKEN` cannot push a ref whose workflow files differ from `main` HEAD, as happens when a workflow change merges during the build. Pushing the tag is sufficient to make the commit reachable on the remote; no branch push is required.
 6. Publishes or updates the rolling `nightly` GitHub prerelease with the new artifacts and a git-cliff-generated body covering commits since the last stable tag. The release's tag points at the pin commit, so `nix/nightly-info.nix` at `nightly` ref always matches the published artifacts.
 
 The nightly tag is force-pushed and the release is replaced on every run. Only the canonical repository (`0xErwin1/dbflux`) runs the schedule.

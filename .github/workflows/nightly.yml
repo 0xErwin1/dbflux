@@ -436,8 +436,18 @@ jobs:
           NIGHTLY_VERSION: ${{ needs.compute-version.outputs.version }}
           SHORT_SHA: ${{ needs.compute-version.outputs.short_sha }}
           BUILD_ID: ${{ needs.compute-version.outputs.date }}-${{ needs.compute-version.outputs.short_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # The pin commit's tree is a `main` snapshot whose workflow files can
+          # differ from the remote `main` HEAD (a workflow change merged during
+          # the build). GitHub then rejects the tag push from GITHUB_TOKEN,
+          # which can never hold the `workflows` permission, so the tag is
+          # pushed with a token that has Contents and Workflows write.
+          TAG_PUSH_TOKEN: ${{ secrets.CHANNEL_PR_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "${TAG_PUSH_TOKEN}" ]; then
+            echo "::error::CHANNEL_PR_TOKEN is not set; it needs Contents and Workflows write on this repository to move the nightly tag."
+            exit 1
+          fi
           BUILD_AMD64="dbflux-linux-amd64-${BUILD_ID}"
           BUILD_ARM64="dbflux-linux-arm64-${BUILD_ID}"
 
@@ -489,7 +499,11 @@ jobs:
 
           # Force-move the nightly tag to the pin commit and push.
           git tag -f nightly HEAD
-          git push origin refs/tags/nightly --force
+          # Clear the GITHUB_TOKEN header that actions/checkout persists, so the
+          # push authenticates with TAG_PUSH_TOKEN alone.
+          git -c http.https://github.com/.extraheader= \
+            push "https://x-access-token:${TAG_PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            refs/tags/nightly --force
 
       # After the new pin is on the remote: keep the most recent KEEP_BUILDS
       # builds per Linux platform (by tarball upload time) and drop the older

@@ -1,7 +1,8 @@
 name: Sync release metadata
 
 # Called only after the parent validates publication, channel, canonical repo,
-# and release-branch ancestry. CHANNEL_PR_TOKEN needs contents and PR write.
+# and release-branch ancestry. CHANNEL_PR_TOKEN needs contents and PR write
+# (plus workflows write, because nightly.yml pushes the nightly tag with it).
 # Keep the implementation checkout separate: older release branches need not
 # contain this helper. No command pushes either target branch.
 on:
