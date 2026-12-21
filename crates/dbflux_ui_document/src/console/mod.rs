@@ -641,7 +641,7 @@ impl NativeConsole {
         let output = match &mut result {
             Ok(result) => {
                 crate::result_warnings::handoff_sql_editor_result(result, |warning| {
-                    report_error(warning, cx)
+                    warning.report(cx)
                 });
 
                 let entry = HistoryEntry::new(

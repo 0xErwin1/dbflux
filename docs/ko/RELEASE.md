@@ -3,7 +3,7 @@
 DBFlux는 **수명이 짧은 릴리스 브랜치를 곁들인 트렁크 기반 개발**을 사용합니다. 하나의 장기 브랜치(`main`)가 통합 대상이며, `release/vX.Y` 브랜치는 마이너 시리즈마다 안정화 기간에 생성되고 EOL 이후 폐기됩니다.
 
 이 문서는 사람이 읽는 참조 문서입니다. 자동화된 `dbflux-release` 스킬(`skills/dbflux-release/SKILL.md`)도 동일한 규칙을 따릅니다.
-> 아티팩트 게시 후 **Sync release channels**가 Nix와 웹사이트 메타데이터 PR을 열고 안정 릴리스에 한해 AUR을 갱신합니다. PR을 정상 절차로 병합하고 아래 예시의 웹 변경을 직접 푸시하지 마세요. 수동 패키지 절차는 복구용입니다. 재빌드 없이 재시도하려면 `main`에서 `sync-release-channels.yml`을 실행하고 `tag`와 `channel`(`metadata`, `aur`, `all`)을 지정하세요. `CHANNEL_PR_TOKEN`(콘텐츠 및 PR 쓰기), `AUR_SSH_PRIVATE_KEY`(전용 관리자), `AUR_KNOWN_HOSTS` 변수(별도로 검증한 호스트 키)를 설정하세요. Homebrew는 별도 작업을 사용합니다.
+> 아티팩트 게시 후 **Sync release channels**가 Nix와 웹사이트 메타데이터 PR을 열고 안정 릴리스에 한해 AUR을 갱신합니다. PR을 정상 절차로 병합하고 아래 예시의 웹 변경을 직접 푸시하지 마세요. 수동 패키지 절차는 복구용입니다. 재빌드 없이 재시도하려면 `main`에서 `sync-release-channels.yml`을 실행하고 `tag`와 `channel`(`metadata`, `aur`, `all`)을 지정하세요. `CHANNEL_PR_TOKEN`(콘텐츠, PR 및 워크플로 쓰기. nightly 워크플로도 이 토큰으로 `nightly` 태그를 푸시합니다), `AUR_SSH_PRIVATE_KEY`(전용 관리자), `AUR_KNOWN_HOSTS` 변수(별도로 검증한 호스트 키)를 설정하세요. Homebrew는 별도 작업을 사용합니다.
 
 ## 채널
 
@@ -386,7 +386,7 @@ Homebrew cask는 외부 tap `0xErwin1/homebrew-dbflux`에 있습니다. 게시�
 2. `channel: nightly`로 `build.yml`을 호출합니다.
 3. 각 Linux tarball의 SHA256 SRI 해시를 계산하고, 실제 해시와 롤링 릴리스 URL로 `nix/nightly-info.nix`를 다시 생성합니다.
 4. 갱신된 `nix/nightly-info.nix`를 현재 `main` HEAD 위에 커밋합니다. 이 커밋은 **`main`으로 푸시되지 않으며** `nightly` 태그의 유일한 대상이 됩니다.
-5. `nightly` 태그를 고정 커밋으로 강제 이동하고 태그를 푸시합니다. 태그를 푸시하는 것만으로 커밋이 원격에서 도달 가능해지며, 별도의 브랜치 푸시는 필요하지 않습니다.
+5. `nightly` 태그를 고정 커밋으로 강제 이동하고 `CHANNEL_PR_TOKEN`으로 태그를 푸시합니다. 빌드 중에 워크플로 변경이 병합되면 워크플로 파일이 `main` HEAD와 달라지며, `GITHUB_TOKEN`은 그런 ref를 푸시할 수 없습니다. 태그를 푸시하는 것만으로 커밋이 원격에서 도달 가능해지며, 별도의 브랜치 푸시는 필요하지 않습니다.
 6. 새 아티팩트와, 마지막 안정 태그 이후의 커밋을 다루는 git-cliff 생성 본문으로 롤링 `nightly` GitHub 프리릴리스를 게시하거나 갱신합니다. 릴리스의 태그는 고정 커밋을 가리키므로, `nightly` ref의 `nix/nightly-info.nix`는 항상 게시된 아티팩트와 일치합니다.
 
 나이틀리 태그는 강제 푸시되고 릴리스는 매 실행마다 교체됩니다. 이 일정은 공식 리포지토리(`0xErwin1/dbflux`)에서만 실행됩니다.

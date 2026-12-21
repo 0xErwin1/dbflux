@@ -77,6 +77,34 @@ pub fn run_and_report(args: DaemonArgs) -> i32 {
 
 /// Runs the daemon. Returns only when the accept loop fails or the runtime cannot
 /// be built.
+/// Puts every outbound call of this process on the strict route: the private
+/// authority of `egress_ca_file` is trusted by the drivers that verify TLS
+/// themselves, and the AWS layer is told it runs in a daemon, so its auth
+/// providers, value sources and RDS IAM signer take the verified-TLS client and
+/// what cannot work here (interactive SSO login) is refused.
+fn apply_process_egress(
+    settings: &DaemonSettings,
+    config_path: &std::path::Path,
+) -> Result<(), DaemonStartupError> {
+    if let Some(pem) = settings.egress_authority_pem() {
+        dbflux_egress_http::install_process_authorities(pem).map_err(|error| {
+            DaemonStartupError::ConfigInvalid {
+                path: config_path.to_path_buf(),
+                message: format!("egress_ca_file: {error}"),
+            }
+        })?;
+    }
+    #[cfg(any(
+        feature = "aws",
+        feature = "dynamodb",
+        feature = "cloudwatch",
+        feature = "s3",
+        feature = "aws_secrets"
+    ))]
+    dbflux_aws::egress::enter_daemon_mode();
+    Ok(())
+}
+
 pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
     let mode = match &args.dev_bind {
         Some(directory) => DaemonMode::Development {
@@ -86,6 +114,8 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
     };
 
     let settings = DaemonSettings::load(&args.config, &mode)?;
+
+    apply_process_egress(&settings, &args.config)?;
 
     // The inherited descriptors are taken, marked close-on-exec, the unserved ones
     // closed and the activation variables cleared *now*, while this is the only

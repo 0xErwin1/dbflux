@@ -1247,6 +1247,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_inspector_read_a_machine_could_not_audit_reaches_its_grid_footer_not_a_toast(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbflux_storage::bootstrap::StorageRuntime;
+
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+                AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+            })
+        });
+        let panel: Entity<super::InspectorPanel> = cx.update(|cx| {
+            cx.new(|cx| {
+                super::InspectorPanel::new(
+                    uuid::Uuid::new_v4(),
+                    "pg.activity".to_string(),
+                    app_state,
+                    cx,
+                )
+            })
+        });
+        let mut result = QueryResult::empty();
+        result.set_audit_gap(Some(dbflux_core::AuditGap {
+            machine: "vps-agents".to_string(),
+            detail: "not written".to_string(),
+        }));
+
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            cx.update(|cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.apply_result(
+                        super::PendingResult {
+                            task_id: uuid::Uuid::nil(),
+                            result: Ok(result),
+                        },
+                        cx,
+                    );
+                });
+            });
+        });
+
+        assert!(events.is_empty(), "the footer says it: {events:?}");
+        cx.update(|cx| {
+            let shown = panel
+                .read(cx)
+                .pending_grid_result
+                .clone()
+                .expect("the grid gets the result");
+            assert_eq!(
+                shown.audit_gap().map(|gap| gap.machine),
+                Some("vps-agents".to_string())
+            );
+        });
+    }
+
+    #[gpui::test]
     fn inspector_auto_refresh_honors_visibility_and_pause_on_error(cx: &mut gpui::TestAppContext) {
         let app_state = cx.update(|cx| {
             cx.new(|_| {

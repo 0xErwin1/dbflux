@@ -17,7 +17,7 @@ mod language;
 mod session;
 mod transport;
 
-pub use confirm::{ConfirmationPrompter, ConfirmationRequest};
+pub use confirm::{AuditNoticeSink, AuditUnavailable, ConfirmationPrompter, ConfirmationRequest};
 pub use dbflux_ipc::daemon_socket::{MAX_RETAINED_BYTES, MAX_RETAINED_ROWS};
 pub use dialect::MetadataSqlDialect;
 pub use driver::{RemoteDriver, remote_metadata};

@@ -10,7 +10,7 @@ use dbflux_core::{
     SchemaSnapshot, SqlDialect, TableBrowseRequest, TableInfo, TablePartitions, TableProfile,
     TableRef, TableViewFeatures, Value, WritePrivilege,
 };
-use reqwest::header::HeaderMap;
+use dbflux_egress_http::client::HeaderMap;
 use serde::Deserialize;
 
 use crate::dialect::CLICKHOUSE_DIALECT;
@@ -648,7 +648,7 @@ mod tests {
     };
     use crate::http::{ClickHouseHttpClient, HttpResponse, LimitedResponse};
     use dbflux_core::{ColumnKind, Connection, QueryRequest, Value, WritePrivilege};
-    use reqwest::header::HeaderMap;
+    use dbflux_egress_http::client::HeaderMap;
     use std::time::Duration;
 
     fn grant(access_type: &str) -> ClickHouseGrantRow {
@@ -836,6 +836,7 @@ mod tests {
             None,
             "default".to_string(),
             Duration::from_secs(5),
+            &dbflux_egress_http::EgressPolicy::desktop(),
         )
         .expect("loopback endpoint");
         ClickHouseConnection::new(client, "default".to_string())
@@ -930,7 +931,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-ClickHouse-Summary",
-            reqwest::header::HeaderValue::from_static(r#"{"written_rows":"4"}"#),
+            dbflux_egress_http::client::HeaderValue::from_static(r#"{"written_rows":"4"}"#),
         );
         let response = LimitedResponse {
             headers,

@@ -154,10 +154,13 @@ impl CopyConnectionDialog {
         cx.notify();
 
         self.task = Some(cx.spawn(async move |this, cx| {
-            let (source, secrets) = cx
+            let (source, secrets, gaps) = cx
                 .background_executor()
                 .spawn(async move { gathered.resolve() })
                 .await;
+            for gap in &gaps {
+                dbflux_ui_base::user_error::report_audit_gap_async(&gap.machine, &gap.detail, cx);
+            }
             this.update(cx, |this, cx| this.finish_load(source, secrets, cx))
                 .ok();
         }));

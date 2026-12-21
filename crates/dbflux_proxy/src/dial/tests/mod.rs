@@ -15,7 +15,7 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::{DbError, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, TransportKind};
 use uuid::Uuid;
 
-use super::{ProxyDialer, https_unavailable};
+use super::{ClearLoginPolicy, ProxyDialer, https_unavailable};
 
 #[cfg(unix)]
 mod https;
@@ -85,6 +85,14 @@ fn basic(username: &str) -> ProxyAuth {
     }
 }
 
+/// A dialer that sends its login on a clear-text hop, the desktop's policy.
+fn allowing_clear_login(
+    profile: &ProxyProfile,
+    password: Option<&SecretString>,
+) -> Result<ProxyDialer, DbError> {
+    ProxyDialer::from_profile_with_policy(profile, password, ClearLoginPolicy::Allow)
+}
+
 fn secret(value: &str) -> SecretString {
     SecretString::from(value.to_string())
 }
@@ -102,6 +110,38 @@ fn read_request_head(stream: &mut TcpStream) -> String {
 
 fn error_text(error: DbError) -> String {
     error.to_string()
+}
+
+// --- the clear-login policy ---------------------------------------------------
+
+#[test]
+fn the_strict_policy_refuses_a_login_over_a_clear_hop_before_any_dial() {
+    for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+        let proxy = FakeProxy::<Vec<u8>>::spawn_unreached(|_| Vec::new());
+        let profile = profile(kind, proxy.port, basic("user"));
+
+        for result in [
+            ProxyDialer::from_profile(&profile, Some(&secret("hunter2-secret"))),
+            ProxyDialer::from_profile_with_policy(
+                &profile,
+                Some(&secret("hunter2-secret")),
+                ClearLoginPolicy::Refuse,
+            ),
+        ] {
+            let message = error_text(result.unwrap_err());
+            assert!(message.contains("credentials are only sent over an HTTPS proxy"));
+            assert!(!message.contains("hunter2-secret"), "{message}");
+        }
+        assert!(proxy.handle.join().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn the_allowing_policy_still_requires_the_password_of_a_login() {
+    let error =
+        allowing_clear_login(&profile(ProxyKind::Http, 3128, basic("user")), None).unwrap_err();
+
+    assert!(error_text(error).contains("needs a password"));
 }
 
 // --- HTTP CONNECT -----------------------------------------------------------
@@ -152,7 +192,7 @@ fn http_connect_sends_basic_authorization_when_the_proxy_has_a_login() {
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         head
     });
-    let dialer = ProxyDialer::from_profile_allowing_clear_login(
+    let dialer = allowing_clear_login(
         &profile(ProxyKind::Http, proxy.port, basic("user")),
         Some(&secret("pass")),
     )
@@ -179,7 +219,7 @@ fn bad_proxy_credentials_are_refused_without_echoing_them() {
             )
             .unwrap();
     });
-    let dialer = ProxyDialer::from_profile_allowing_clear_login(
+    let dialer = allowing_clear_login(
         &profile(ProxyKind::Http, proxy.port, basic("user")),
         Some(&secret("hunter2-secret")),
     )
@@ -205,7 +245,7 @@ fn an_ntlm_proxy_is_refused_explicitly() {
             )
             .unwrap();
     });
-    let dialer = ProxyDialer::from_profile_allowing_clear_login(
+    let dialer = allowing_clear_login(
         &profile(ProxyKind::Http, proxy.port, basic("user")),
         Some(&secret("pass")),
     )
@@ -441,7 +481,7 @@ fn socks5_authenticates_with_the_login() {
         socks_success(&mut stream);
         (methods, version[0], user, pass)
     });
-    let dialer = ProxyDialer::from_profile_allowing_clear_login(
+    let dialer = allowing_clear_login(
         &profile(ProxyKind::Socks5, proxy.port, basic("user")),
         Some(&secret("pass")),
     )
@@ -464,7 +504,7 @@ fn socks5_bad_credentials_are_refused_without_echoing_them() {
         let _ = stream.read(&mut buffer).unwrap();
         stream.write_all(&[1, 1]).unwrap();
     });
-    let dialer = ProxyDialer::from_profile_allowing_clear_login(
+    let dialer = allowing_clear_login(
         &profile(ProxyKind::Socks5, proxy.port, basic("user")),
         Some(&secret("hunter2-secret")),
     )
@@ -540,7 +580,7 @@ fn a_socks5_password_longer_than_the_protocol_allows_is_refused_before_it_is_sen
         sink
     });
     let long = "p".repeat(300);
-    let dialer = ProxyDialer::from_profile_allowing_clear_login(
+    let dialer = allowing_clear_login(
         &profile(ProxyKind::Socks5, proxy.port, basic("user")),
         Some(&secret(&long)),
     )
@@ -574,7 +614,7 @@ fn a_login_without_its_password_is_refused() {
 
 #[test]
 fn the_route_names_the_hop_and_never_the_login() {
-    let dialer = ProxyDialer::from_profile_allowing_clear_login(
+    let dialer = allowing_clear_login(
         &profile(ProxyKind::Socks5, 1080, basic("alice")),
         Some(&secret("hunter2-secret")),
     )
@@ -663,7 +703,7 @@ fn a_proxy_password_reaches_no_log_record_whether_the_proxy_refuses_or_accepts()
             .unwrap();
     });
     for port in [refusing.port, accepting.port] {
-        let dialer = ProxyDialer::from_profile_allowing_clear_login(
+        let dialer = allowing_clear_login(
             &profile(ProxyKind::Http, port, basic("user")),
             Some(&secret("hunter2-secret")),
         )

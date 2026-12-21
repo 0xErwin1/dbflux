@@ -7214,6 +7214,12 @@ machines:
       stopped_at_bytes: "%{machine}에서 %{size}에서 멈췄습니다 — 나머지를 보려면 쿼리를 좁히세요"
       first_page_only: "처음 %{rows}행만 사용할 수 있습니다 — %{machine}이(가) 더 많은 페이지를 보관하지 못했습니다(%{reason}). 더 보려면 쿼리를 다시 실행하거나 LIMIT / OFFSET을 추가하세요."
       loading_rows: "%{machine}에서 %{from}–%{to}행을 불러오는 중…"
+  audit_unavailable:
+    summary: "%{machine}: 작업은 실행되었지만 감사 로그에 없습니다"
+    cause: "%{machine}이(가) 이 작업의 감사 행을 기록하지 못했습니다. 작업은 실행되었지만 해당 머신의 감사 로그에는 없습니다. 머신의 응답: %{detail}"
+    footer: "%{machine}에서 실행되었지만 감사 행을 기록하지 못해 머신의 감사 로그에 없습니다."
+    summary_many: "%{machine}: 작업 %{count}건이 실행되었지만 감사 로그에 없습니다"
+    cause_many: "%{machine}이(가) 이 작업들의 감사 행을 기록하지 못했습니다. 작업은 실행되었지만 해당 머신의 감사 로그에는 없습니다. 머신의 최근 응답: %{detail}"
   profiles:
     listing_failed: "%{machine}의 프로필을 나열하지 못했습니다"
     list_failed_detail: "list_profiles 실패: %{cause}"

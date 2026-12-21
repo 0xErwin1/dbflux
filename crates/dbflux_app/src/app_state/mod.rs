@@ -166,6 +166,9 @@ pub struct AppState {
     /// The questions linked machines ask the operator before they run a
     /// request, on their way to the dialog that shows them.
     remote_confirmations: Arc<crate::machine_links::RemoteConfirmations>,
+    /// Where linked machines report an action that ran without an audit row,
+    /// on its way to the warning the operator sees.
+    remote_audit_notices: Arc<crate::machine_links::AuditNotices>,
     /// Tracks whether the audit service was initialized from a degraded (in-memory)
     /// store because the real SQLite database could not be opened. When true,
     /// bootstrap_audit_settings will not enable the service even if persisted

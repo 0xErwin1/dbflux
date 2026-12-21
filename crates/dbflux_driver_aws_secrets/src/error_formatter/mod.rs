@@ -36,14 +36,17 @@ pub(crate) fn format_service_error<E>(
     target: &ErrorTarget,
 ) -> FormattedError
 where
-    E: ProvideErrorMetadata,
+    E: ProvideErrorMetadata + std::error::Error + 'static,
 {
     if let Some(service_error) = error.as_service_error() {
         let message = service_error.message().unwrap_or("AWS service error");
         return format_from_code(service_error.code(), message, config, target);
     }
 
-    format_sdk_message(&error.to_string(), config, target)
+    match dbflux_aws::egress::egress_failure(error) {
+        Some(failure) => failure,
+        None => format_sdk_message(&error.to_string(), config, target),
+    }
 }
 
 const AUTH_CODES: &[&str] = &[

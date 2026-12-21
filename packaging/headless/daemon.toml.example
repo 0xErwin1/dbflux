@@ -14,6 +14,12 @@ socket_directory = "/run/dbflux"
 # its user or open to group or others; it never falls back to /tmp.
 carried_directory = "/run/dbflux-carried"
 
+# A PEM file with the certificate authorities the AWS drivers trust besides the
+# bundled web PKI roots, for an AWS-compatible endpoint behind a private CA (an
+# on-prem S3, MinIO). Absolute path. An unreadable or empty file, or one with no
+# certificate, stops the daemon. Applies to the whole daemon, never to a profile.
+# egress_ca_file = "/etc/dbflux/egress-ca.pem"
+
 # The encrypted store (S4). The unit's StateDirectory=dbflux holds it.
 store_path = "/var/lib/dbflux/store.db"
 

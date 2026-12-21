@@ -811,3 +811,86 @@ fn a_hello_reply_with_or_without_a_server_id_parses() {
     let (_, hello) = parse_hello_reply(forged).expect("a hello with a junk id still parses");
     assert_eq!(hello.server_id, None);
 }
+
+#[tokio::test]
+async fn a_reply_that_carries_the_audit_notice_hands_it_to_the_caller_that_asks() {
+    let (result, log) = connect(Script::AuditUnavailable(
+        "the audit row was not written".to_string(),
+    ))
+    .await;
+    let (client, _) = connected(result);
+
+    let (reply, notice) = client
+        .request_noticed(OperatorOp::ListProfiles)
+        .await
+        .expect("a reply");
+
+    assert!(matches!(reply, OperatorReply::Profiles { .. }), "{reply:?}");
+    assert_eq!(notice.as_deref(), Some("the audit row was not written"));
+    assert_eq!(log.violations(), Vec::new());
+}
+
+#[tokio::test]
+async fn the_plain_request_still_answers_with_the_reply_alone_when_the_notice_is_there() {
+    let (result, _log) = connect(Script::AuditUnavailable("not written".to_string())).await;
+    let (client, _) = connected(result);
+
+    let reply = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("a reply");
+
+    assert!(matches!(reply, OperatorReply::Profiles { .. }), "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_reply_without_the_notice_has_none() {
+    let (result, _log) = connect(Script::Normal).await;
+    let (client, _) = connected(result);
+
+    let (reply, notice) = client
+        .request_noticed(OperatorOp::ListProfiles)
+        .await
+        .expect("a reply");
+
+    assert!(matches!(reply, OperatorReply::Profiles { .. }), "{reply:?}");
+    assert_eq!(notice, None);
+}
+
+#[tokio::test]
+async fn a_notice_the_server_wrote_is_cut_to_printable_text() {
+    let (result, _log) = connect(Script::AuditUnavailable("gone\u{1b}[31m red".to_string())).await;
+    let (client, _) = connected(result);
+
+    let (_, notice) = client
+        .request_noticed(OperatorOp::ListProfiles)
+        .await
+        .expect("a reply");
+
+    assert_eq!(notice.as_deref(), Some("gone?[31m red"));
+}
+
+#[tokio::test]
+async fn a_driver_request_noticed_reaches_the_tunnel_with_its_notice() {
+    use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
+
+    let (result, _log) = connect(Script::AuditUnavailable("not written".to_string())).await;
+    let (client, _) = connected(result);
+
+    let (reply, notice) = client
+        .request_noticed(OperatorOp::DriverRequest {
+            session_id: "session".to_string(),
+            body: Box::new(DriverRequestBody::Ping),
+            confirmation: None,
+        })
+        .await
+        .expect("a reply");
+
+    match reply {
+        OperatorReply::DriverResponse { body, .. } => {
+            assert!(matches!(*body, DriverResponseBody::Pong), "{body:?}");
+        }
+        other => panic!("not a driver response: {other:?}"),
+    }
+    assert_eq!(notice.as_deref(), Some("not written"));
+}

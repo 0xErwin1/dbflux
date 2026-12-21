@@ -15,7 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 dbflux_core.workspace = true
 async-trait = { workspace = true }
-reqwest = { workspace = true, default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
+dbflux_egress_http.workspace = true
 csv = { workspace = true }
 serde_json.workspace = true
 chrono = { workspace = true }
@@ -26,8 +26,9 @@ log.workspace = true
 base64 = { workspace = true }
 
 [dev-dependencies]
+dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
-reqwest = { workspace = true, default-features = false, features = ["blocking", "rustls-tls"] }
+dbflux_egress_http = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 
 [lints]

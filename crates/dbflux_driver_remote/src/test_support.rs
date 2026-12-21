@@ -14,7 +14,9 @@ use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, StatementConfirmation
 use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
 
 use crate::RemoteDriver;
-use crate::confirm::{ConfirmationPrompter, ConfirmationRequest};
+use crate::confirm::{
+    AuditNoticeSink, AuditUnavailable, ConfirmationPrompter, ConfirmationRequest,
+};
 use crate::transport::{RemoteTransport, TransportError};
 
 type Script = dyn FnMut(&DriverRequestBody, Option<&StatementConfirmation>) -> OperatorReply + Send;
@@ -29,6 +31,9 @@ pub(crate) struct FakeMachine {
     tunnelled: Mutex<Vec<Seen>>,
     operations: Mutex<Vec<OperatorOp>>,
     pages: Mutex<std::collections::VecDeque<OperatorReply>>,
+    /// What the machine says next to every answer from now on: its audit row
+    /// could not be written.
+    unaudited: Mutex<Option<String>>,
 }
 
 impl FakeMachine {
@@ -54,7 +59,14 @@ impl FakeMachine {
             tunnelled: Mutex::new(Vec::new()),
             operations: Mutex::new(Vec::new()),
             pages: Mutex::new(std::collections::VecDeque::new()),
+            unaudited: Mutex::new(None),
         })
+    }
+
+    /// From now on the machine answers every request with its
+    /// `audit_unavailable` notice.
+    pub(crate) fn stop_auditing(&self, notice: &str) {
+        *lock(&self.unaudited) = Some(notice.to_string());
     }
 
     /// The answers `fetch_page` gives, in order.
@@ -120,6 +132,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl RemoteTransport for FakeMachine {
+    fn request_noticed(
+        &self,
+        op: OperatorOp,
+    ) -> Result<(OperatorReply, Option<String>), TransportError> {
+        let notice = lock(&self.unaudited).clone();
+        self.request(op).map(|reply| (reply, notice))
+    }
+
     fn request(&self, op: OperatorOp) -> Result<OperatorReply, TransportError> {
         lock(&self.operations).push(op.clone());
 
@@ -206,7 +226,43 @@ pub(crate) fn driver(
         DbKind::Postgres,
         &machine.metadata,
         prompter,
+        None,
     )
+}
+
+/// A driver that reports what its machine could not audit to `sink`.
+pub(crate) fn driver_noticing(machine: &Arc<FakeMachine>, sink: &Arc<FakeSink>) -> RemoteDriver {
+    RemoteDriver::new(
+        machine.clone(),
+        "vps-agents".to_string(),
+        DbKind::Postgres,
+        &machine.metadata,
+        None,
+        Some(sink.clone() as Arc<dyn AuditNoticeSink>),
+    )
+}
+
+/// Keeps what the driver told the operator about actions without an audit row.
+#[derive(Default)]
+pub(crate) struct FakeSink {
+    unaudited: Mutex<Vec<AuditUnavailable>>,
+}
+
+impl FakeSink {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// The actions that ran without an audit row, as the operator was told.
+    pub(crate) fn unaudited(&self) -> Vec<AuditUnavailable> {
+        lock(&self.unaudited).clone()
+    }
+}
+
+impl AuditNoticeSink for FakeSink {
+    fn audit_unavailable(&self, notice: AuditUnavailable) {
+        lock(&self.unaudited).push(notice);
+    }
 }
 
 /// Answers every question with the same text, or declines, and keeps what it

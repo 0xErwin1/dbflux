@@ -81,6 +81,7 @@ fn a_locked_store_and_a_vanished_profile_say_what_to_do() {
             dbflux_core::DbKind::Postgres,
             &metadata(),
             None,
+            None,
         );
 
         let failure = driver
@@ -118,7 +119,47 @@ fn every_category_connects_over_the_tunnel() {
 }
 
 #[test]
-fn a_test_connection_reaches_the_database_and_closes_the_session() {
+fn every_request_of_a_test_connection_that_was_not_audited_reaches_the_operator() {
+    let machine = FakeMachine::new(|body, _| match body {
+        dbflux_ipc::driver_protocol::DriverRequestBody::Ping => {
+            crate::test_support::replies::driver_response(
+                dbflux_ipc::driver_protocol::DriverResponseBody::Pong,
+                None,
+            )
+        }
+        other => panic!("unexpected {other:?}"),
+    });
+    machine.stop_auditing("the audit row was not written");
+    let sink = crate::test_support::FakeSink::new();
+
+    crate::test_support::driver_noticing(&machine, &sink)
+        .test_connection(&remote_profile())
+        .expect("the database answers");
+
+    let operations = machine.operations();
+    assert!(
+        operations
+            .iter()
+            .any(|operation| matches!(operation, OperatorOp::OpenSession { .. }))
+    );
+    assert!(
+        operations
+            .iter()
+            .any(|operation| matches!(operation, OperatorOp::CloseSession { .. }))
+    );
+    let told = sink.unaudited();
+    assert_eq!(
+        told.len(),
+        operations.len(),
+        "each request the machine did not audit is told once: {told:?}"
+    );
+    assert!(told.iter().all(|notice| notice.machine == "vps-agents"
+        && notice.profile_name == "shop-eu"
+        && notice.detail == "the audit row was not written"));
+}
+
+#[test]
+fn a_test_connection_the_database_and_closes_the_session() {
     let machine = FakeMachine::new(|body, _| match body {
         dbflux_ipc::driver_protocol::DriverRequestBody::Ping => {
             crate::test_support::replies::driver_response(

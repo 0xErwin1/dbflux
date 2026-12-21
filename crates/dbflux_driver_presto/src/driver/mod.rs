@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
@@ -127,7 +127,36 @@ impl DbDriver for PrestoDriver {
             schema: schema.clone(),
             request_timeout_seconds: *request_timeout_seconds,
         }
-        .connect(&PRESTO, password)
+        .connect_profile(&PRESTO, profile, password, None)
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
+        let DbConfig::Presto {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
+        } = &profile.config
+        else {
+            return Err(DbError::InvalidProfile(
+                "Expected Presto configuration".to_string(),
+            ));
+        };
+        ConnectionSettings {
+            url: url.clone(),
+            user: user.clone(),
+            catalog: catalog.clone(),
+            schema: schema.clone(),
+            request_timeout_seconds: *request_timeout_seconds,
+        }
+        .connect_profile(&PRESTO, profile, password, Some(transport))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {

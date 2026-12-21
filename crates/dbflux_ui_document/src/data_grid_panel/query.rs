@@ -449,7 +449,7 @@ impl DataGridPanel {
 
             if let Ok(query_result) = result.as_mut() {
                 crate::result_warnings::handoff_table_browse_result(query_result, |warning| {
-                    dbflux_ui_base::user_error::report_error_async(warning, cx)
+                    warning.report_async(cx)
                 });
             }
 
@@ -624,7 +624,7 @@ impl DataGridPanel {
 
             if let Ok(query_result) = result.as_mut() {
                 crate::result_warnings::handoff_visual_query_result(query_result, |warning| {
-                    dbflux_ui_base::user_error::report_error_async(warning, cx)
+                    warning.report_async(cx)
                 });
             }
 
@@ -933,7 +933,7 @@ impl DataGridPanel {
 
             if let Ok(query_result) = result.as_mut() {
                 crate::result_warnings::handoff_collection_browse_result(query_result, |warning| {
-                    dbflux_ui_base::user_error::report_error_async(warning, cx)
+                    warning.report_async(cx)
                 });
             }
 

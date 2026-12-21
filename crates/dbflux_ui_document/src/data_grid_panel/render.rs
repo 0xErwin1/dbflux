@@ -143,12 +143,22 @@ impl DataGridPanel {
     }
 
     /// The server notices the result carries, one line each, as
-    /// "WARNING: there is no transaction in progress".
+    /// "WARNING: there is no transaction in progress". A machine that could not
+    /// write the audit row of the statement says so in the operator's language:
+    /// the result carries the gap as data, never as text.
     pub(super) fn server_notice_lines(&self) -> Vec<String> {
+        let gap = self.result.audit_gap().map(|gap| {
+            format!(
+                "WARNING: {}",
+                dbflux_i18n::t!("machines.audit_unavailable.footer", machine = gap.machine)
+            )
+        });
+
         self.result
             .server_notices()
             .into_iter()
             .map(|notice| format!("{}: {}", notice.severity, notice.message))
+            .chain(gap)
             .collect()
     }
 

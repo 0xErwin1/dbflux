@@ -227,11 +227,12 @@ impl ImportWizard {
                 })
                 .await;
 
-            let (result, cleanup_error) = match session_run {
+            let (result, cleanup_error, gaps) = match session_run {
                 SessionRun::Ran {
                     result,
                     cleanup_error,
-                } => (result, cleanup_error),
+                    gaps,
+                } => (result, cleanup_error, gaps),
                 SessionRun::OpenFailed(error) => {
                     let resolution = resolve_session_open_failure(&error);
                     let events = session_open_failure_events(&audit, &facts, &error, now_millis());
@@ -246,6 +247,7 @@ impl ImportWizard {
             if let Some(error) = cleanup_error {
                 cx.update(|cx| report_session_cleanup_failure(&error, cx));
             }
+            crate::result_warnings::report_audit_gaps_async(&gaps, cx);
 
             let events = run_events(&audit, &facts, &result, now_millis());
             let implicit_commit_line = result
@@ -335,6 +337,9 @@ pub(in crate::import_wizard) enum SessionRun {
         result: Result<ScriptReport, ScriptError>,
         /// The session could not be released cleanly after the run.
         cleanup_error: Option<Box<DbError>>,
+        /// What the machine ran the script's statements without an audit row
+        /// for: each distinct gap once.
+        gaps: Vec<dbflux_core::AuditGap>,
     },
     /// No session could be opened, so nothing ran.
     OpenFailed(Box<DbError>),
@@ -366,11 +371,13 @@ pub(in crate::import_wizard) fn run_in_session(
     let result = run_script(scoped.as_ref(), script, options, on_progress, cancel);
 
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let gaps = scoped.take_gaps();
     let cleanup_error = scope.finish(Ok(())).err().map(Box::new);
 
     SessionRun::Ran {
         result,
         cleanup_error,
+        gaps,
     }
 }
 
