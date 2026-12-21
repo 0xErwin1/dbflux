@@ -76,6 +76,10 @@ impl ExecutionSessionBinding {
     /// released as soon as its task is cancelled, so the token is checked
     /// after each wait and right before the driver call. A session opened
     /// during the wait stays installed for the next statement.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn execute_unless_cancelled(
         &self,
         root: Arc<dyn Connection>,
@@ -983,6 +987,10 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn real_run_query_reuses_session_after_result_processing(cx: &mut gpui::TestAppContext) {
         let app_state = initialized_app_state(cx);
         #[cfg(feature = "telemetry")]
@@ -1112,6 +1120,10 @@ mod tests {
         ChangeDatabaseContext,
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn assert_real_isolated_query_completion(
         interruption: CompletionInterruption,
         cx: &mut gpui::TestAppContext,
@@ -2054,6 +2066,10 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn two_mounted_documents_keep_sessions_independent_after_tab_close(
         cx: &mut gpui::TestAppContext,
     ) {

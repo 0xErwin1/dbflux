@@ -568,6 +568,10 @@ impl QueryBuilderPanel {
     /// `generate_mutation_preview` is a closure that calls `generate_update_from_spec`
     /// or `generate_delete_from_spec` based on `spec.kind` and returns the SQL text.
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         source: SourceTable,
         initial_spec: Option<VisualQuerySpec>,

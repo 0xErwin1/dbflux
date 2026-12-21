@@ -97,6 +97,10 @@ impl SettingsSection for AboutSection {
 }
 
 impl Render for AboutSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
 

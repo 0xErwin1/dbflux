@@ -1,7 +1,7 @@
 //! Guards that no server-provided name reaches SQL text unquoted.
 
 const DRIVER_SOURCES: [(&str, &str); 2] = [
-    ("src/driver.rs", include_str!("../driver.rs")),
+    ("src/driver.rs", include_str!("mod.rs")),
     (
         "src/instance_catalog.rs",
         include_str!("../instance_catalog.rs"),

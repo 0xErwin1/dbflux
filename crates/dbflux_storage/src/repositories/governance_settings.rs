@@ -753,8 +753,20 @@ mod tests {
             name,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         path
     }
@@ -796,6 +808,10 @@ mod tests {
         assert_eq!(fetched_clients.len(), 1);
         assert_eq!(fetched_clients[0].client_id, "client-1");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -856,6 +872,10 @@ mod tests {
             vec!["admin"]
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -940,6 +960,10 @@ mod tests {
         );
         assert_eq!(fetched[0].allowed_tools, vec!["drop_table"]);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 }

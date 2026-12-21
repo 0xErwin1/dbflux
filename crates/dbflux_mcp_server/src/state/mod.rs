@@ -752,6 +752,10 @@ fn load_auth_profiles(runtime: &StorageRuntime) -> Result<Vec<dbflux_core::AuthP
         .collect()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn load_profiles(
     runtime: &StorageRuntime,
 ) -> Result<(Vec<ConnectionProfile>, HashMap<uuid::Uuid, String>), String> {

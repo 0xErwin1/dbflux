@@ -1153,6 +1153,10 @@ impl ImportConnectionsPanel {
         col.into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_bundle_fields(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let entity = cx.entity().clone();
@@ -1920,6 +1924,10 @@ impl ImportConnectionsPanel {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_outcome(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
 

@@ -248,6 +248,10 @@ impl RemoteConfirmationModal {
 }
 
 impl Render for RemoteConfirmationModal {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(shown) = self.shown.as_ref() else {
             return div().into_any_element();

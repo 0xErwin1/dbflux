@@ -717,7 +717,7 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - 사이드바: `crates/dbflux_ui_sidebar/src/`는 두 개의 탭을 표시합니다. 연결(폴더 구성, 드래그 앤 드롭, 다중 선택이 있는 스키마 트리)과 스크립트(저장된 쿼리 파일, 스크립트 훅, 기타 사용자 파일을 위한 파일/폴더 관리)입니다. `q` 또는 `e` 키로 탭을 전환합니다. 데이터베이스 카테고리별로 테이블/컬렉션, 열, 인덱스를 지연 로딩으로 표시합니다. `crates/dbflux_ui/src/ui/views/sidebar/mod.rs`의 셰임(shim)을 통해 재노출됩니다.
 - 컬렉션/컨테이너 아래의 드라이버 소유 하위 리소스는 일반 `CollectionChildInfo` 메타데이터를 통해 게시됩니다. 사이드바는 이름, 필드 타입, 드라이버 ID로부터 드라이버별 하위 항목을 추론해서는 안 됩니다.
 - 루틴(함수, 프로시저, 집계, 창 함수)은 드라이버가 `ROUTINES` 기능을 설정하고 `schema_routines` 접점을 채울 때 스키마별 "Routines" 폴더로 나타납니다. UI는 이 폴더를 일반적으로 렌더링하며 어떤 드라이버도 특별 취급하지 않습니다.
-- 사이드바 독: `crates/dbflux_ui/src/ui/dock/sidebar_dock.rs`는 ToggleSidebar 명령(Ctrl+B)이 있는 접을 수 있고 크기 조절 가능한 사이드바를 제공합니다.
+- 사이드바 독: `crates/dbflux_ui/src/ui/dock/sidebar_dock/mod.rs`는 ToggleSidebar 명령(Ctrl+B)이 있는 접을 수 있고 크기 조절 가능한 사이드바를 제공합니다.
 - 연결 트리는 하나의 투영만 순회합니다. `SchemaSnapshot::database_layout`(`crates/dbflux_core/src/schema/listing.rs`)은 각 데이터베이스가 테이블과 뷰를 스키마 아래에 묶는지, 객체를 하나의 `ObjectFolder`(컬렉션 또는 측정값)에 나열하는지, 키스페이스인지를 알려 줍니다. 사이드바(`tree_builder/object_folder.rs`)는 이 설명으로 각 데이터베이스의 내용을 만들고, 컨텍스트 메뉴는 객체의 패싯과 같은 레이아웃을 읽습니다. S3 버킷처럼 드라이버가 연결 루트에 보여 주는 객체 종류는 스냅샷에 없으며, 드라이버의 루트 섹션에서 옵니다(드라이버 시스템 참조).
 - 연결 트리: `crates/dbflux_core/src/connection/tree.rs`는 폴더와 연결을 트리 구조로 모델링하고, `tree_manager.rs`가 인메모리 관리를 담당합니다.
 
@@ -1048,12 +1048,12 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 
 ## 외부 통합
 
-- PostgreSQL: `tokio-postgres` 클라이언트로, 선택적 TLS, 취소 지원, 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_postgres/src/driver.rs).
-- MySQL/MariaDB: `mysql` 크레이트로, 이중 연결 아키텍처(스키마는 동기, 쿼리는 비동기), 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_mysql/src/driver.rs).
-- SQLite: `rusqlite` 파일 기반 연결로, 지연 스키마 로딩을 제공합니다 (crates/dbflux_driver_sqlite/src/driver.rs).
-- Microsoft SQL Server: `tiberius` TDS 클라이언트로, TLS 모드(`off`/`on`/`required`), SSH 터널링, SQL Browser 명명된 인스턴스 조회, 한정된 `sys.*` 카탈로그 쿼리를 통한 다중 데이터베이스/다중 스키마 인트로스펙션, `OUTPUT INSERTED.*` / `OUTPUT DELETED.*`를 사용하는 CRUD, 자동 세션 복원이 있는 사이드 채널 `KILL <spid>`를 통한 협력적 취소를 제공합니다 (crates/dbflux_driver_mssql/src/driver.rs).
+- PostgreSQL: `tokio-postgres` 클라이언트로, 선택적 TLS, 취소 지원, 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_postgres/src/driver/mod.rs).
+- MySQL/MariaDB: `mysql` 크레이트로, 이중 연결 아키텍처(스키마는 동기, 쿼리는 비동기), 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_mysql/src/driver/mod.rs).
+- SQLite: `rusqlite` 파일 기반 연결로, 지연 스키마 로딩을 제공합니다 (crates/dbflux_driver_sqlite/src/driver/mod.rs).
+- Microsoft SQL Server: `tiberius` TDS 클라이언트로, TLS 모드(`off`/`on`/`required`), SSH 터널링, SQL Browser 명명된 인스턴스 조회, 한정된 `sys.*` 카탈로그 쿼리를 통한 다중 데이터베이스/다중 스키마 인트로스펙션, `OUTPUT INSERTED.*` / `OUTPUT DELETED.*`를 사용하는 CRUD, 자동 세션 복원이 있는 사이드 채널 `KILL <spid>`를 통한 협력적 취소를 제공합니다 (crates/dbflux_driver_mssql/src/driver/mod.rs).
 - MongoDB: `mongodb` 비동기 드라이버로, BSON 처리, `db.collection.method()` 구문용 쿼리 파서, 컬렉션/인덱스 탐색, 문서 CRUD, 셸 쿼리 생성, MCP/UI 메타데이터 워크플로를 위한 컬렉션 설명 지원을 제공합니다 (crates/dbflux_driver_mongodb/src/driver.rs).
-- Redis: `redis` 드라이버로, 모든 Redis 타입에 대한 키-값 API, 가변 인자 명령, 키스페이스 지원, 키 스캔, 명령 생성을 제공합니다 (crates/dbflux_driver_redis/src/driver.rs).
+- Redis: `redis` 드라이버로, 모든 Redis 타입에 대한 키-값 API, 가변 인자 명령, 키스페이스 지원, 키 스캔, 명령 생성을 제공합니다 (crates/dbflux_driver_redis/src/driver/mod.rs).
 - DynamoDB: `aws-sdk-dynamodb` 드라이버로, 원격 DynamoDB를 위한 AWS 프로필/리전 지원과 로컬 에뮬레이터 및 테스트를 위한 선택적 엔드포인트 재정의를 제공합니다 (crates/dbflux_driver_dynamodb/src/driver.rs).
 - ClickHouse: `reqwest`를 사용하는 HTTP(S) 드라이버로, 동적 JSON 디코딩, 데이터베이스/테이블 탐색, 셀프호스티드 ClickHouse와 ClickHouse Cloud를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_clickhouse/src/driver.rs).
 - Trino: `reqwest`를 사용하는 REST 클라이언트 프로토콜 드라이버로, `nextUri` 폴링, 취소, `information_schema` 기반 카탈로그/스키마 탐색, Trino 코디네이터를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_trino/src/driver.rs).

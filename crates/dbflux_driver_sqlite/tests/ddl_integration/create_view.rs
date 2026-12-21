@@ -27,6 +27,10 @@ fn sqlite_ddl_create_view() -> Result<(), DbError> {
 
     cleanup_test_tables(&*connection);
     drop(connection);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(db_path);
     Ok(())
 }

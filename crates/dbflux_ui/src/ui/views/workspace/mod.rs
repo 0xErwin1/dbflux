@@ -542,6 +542,10 @@ impl Workspace {
         &self.app_state
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -2248,6 +2252,10 @@ impl Workspace {
         workspace
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn default_commands() -> Vec<PaletteCommand> {
         // Keycaps come from the effective keymap for every command it binds
         // (see `palette_command_keycaps`). An explicit shortcut is only

@@ -322,6 +322,10 @@ impl Render for TabBar {
 
 impl TabBar {
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_tab(
         &self,
         meta: DocumentMetaSnapshot,
@@ -840,6 +844,10 @@ mod tests {
     /// A tab shows the tag of its connection's environment, in the tone the
     /// catalog gives it; a tab without a connection environment shows none.
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn a_tab_shows_the_environment_tag_of_its_connection(cx: &mut TestAppContext) {
         use dbflux_core::{ConnectionEnvironment, EnvironmentRule, EnvironmentTone};
         use dbflux_ui_base::AppStateGlobal;

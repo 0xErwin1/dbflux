@@ -1014,6 +1014,10 @@ impl MigrateWizard {
     /// `Source & Target` → `Tables Mapping`: resolves the chosen connections,
     /// then (re)builds the mapping grid off-thread from the checked tables'
     /// schemas and the target container's existing tables.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn advance_from_source_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(source_target) = self.source_target.as_ref() else {
             return;
@@ -1237,6 +1241,10 @@ impl MigrateWizard {
     /// the shared seam and computes the load order off-thread, surfacing a
     /// reorder interrupt on a cycle (via [`decide_order`]) before mounting the
     /// Confirm/Run phase.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn advance_from_options(&mut self, cx: &mut Context<Self>) {
         if self.confirm_run.is_some() {
             self.phase = WizardPhase::Confirm;
@@ -1888,6 +1896,10 @@ mod lifecycle_tests {
     use uuid::Uuid;
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn close_suspends_the_picker_without_cancelling_shared_work_and_reopen_restores_it(
         cx: &mut TestAppContext,
     ) {

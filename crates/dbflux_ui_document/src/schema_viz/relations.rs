@@ -355,6 +355,10 @@ impl SchemaVizDocument {
     /// schema's unfiltered bulk result so the caller can seed the connection
     /// manager's per-schema caches.
     #[allow(clippy::collapsible_if)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn load_focused_schema_blocking(
         database: Option<String>,
         mode: SchemaVizMode,

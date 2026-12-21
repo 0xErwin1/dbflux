@@ -12,3 +12,6 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
+
+# AGENTS.md: keep functions under ~100 lines; `clippy::too_many_lines` enforces it.
+too-many-lines-threshold = 100

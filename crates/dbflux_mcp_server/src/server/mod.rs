@@ -260,6 +260,10 @@ fn start_detached_hook_process(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn supervise_detached_hook_process(
     shared: Arc<SharedDetachedProcess>,
     ready_sender: Option<mpsc::Sender<Result<(), String>>>,

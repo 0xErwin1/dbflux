@@ -354,6 +354,10 @@ fn the_roving_choice_starts_at_the_saved_level(cx: &mut TestAppContext) {
 /// the welcome dialog at y=2046, height 0, over a 1908x1023 window.
 #[cfg(feature = "telemetry")]
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn the_welcome_modal_covers_the_workspace_viewport(cx: &mut TestAppContext) {
     use gpui::{
         AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,

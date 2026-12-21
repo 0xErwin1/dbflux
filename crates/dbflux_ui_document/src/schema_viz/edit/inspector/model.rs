@@ -279,6 +279,10 @@ fn primary_key_name(info: &TableInfo) -> String {
     format!("{}_pkey", info.name)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn constraint_rows(
     desired: &TableInfo,
     before: Option<&TableInfo>,

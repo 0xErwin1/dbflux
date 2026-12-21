@@ -724,6 +724,10 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -742,6 +746,10 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -760,6 +768,10 @@ mod tests {
         let result = sqlite::open_database(&dir);
         assert!(result.is_err(), "should fail when path is a directory");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

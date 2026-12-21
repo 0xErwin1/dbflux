@@ -630,6 +630,10 @@ impl Popover {
     }
 
     /// The frame itself, without the layer that places it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn into_frame(self, cx: &mut App) -> Stateful<Div> {
         let focus = self.state.read(cx).focus_handle();
 

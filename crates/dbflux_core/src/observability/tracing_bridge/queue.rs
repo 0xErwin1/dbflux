@@ -167,6 +167,10 @@ mod tests {
         );
 
         drop(queue.sender);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = handle.join();
         let _ = sent;
     }
@@ -234,6 +238,10 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         drop(queue.sender);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = handle.join();
 
         assert_eq!(

@@ -510,6 +510,10 @@ impl SchemaVizDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_review_row(
         &self,
         index: usize,

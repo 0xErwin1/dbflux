@@ -300,6 +300,10 @@ impl Sidebar {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_drop_operation(&self, item_id: &str, cx: &App) -> Option<SidebarDropOperation> {
         let node_id = parse_node_id(item_id)?;
         let profile_id = node_id.profile_id()?;

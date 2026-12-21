@@ -241,6 +241,10 @@ fn rebuild_table_grouped_spec_stays_read_only(cx: &mut TestAppContext) {
 /// that the binding upgrades from None (cold) to Some (warm) and that
 /// `pending_rebuild` would then be set — confirming the cold→warm path.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn cold_cache_upgrades_to_editable_on_table_details_arrival(cx: &mut TestAppContext) {
     use dbflux_core::{ColumnInfo, TableInfo};
 
@@ -406,6 +410,10 @@ fn cold_cache_upgrades_to_editable_on_table_details_arrival(cx: &mut TestAppCont
 /// Leading with `active_database` left the second open of a table read-only
 /// even though its primary key was cached.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn reopened_table_finds_cached_primary_key_without_an_active_database(cx: &mut TestAppContext) {
     use dbflux_core::{ColumnInfo, TableInfo};
 
@@ -643,6 +651,10 @@ fn reopened_table_finds_cached_primary_key_without_an_active_database(cx: &mut T
 /// order just learned, the page must be re-issued with it, and the grid must
 /// come out editable.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn first_open_requeries_with_the_primary_key_order_it_learned(cx: &mut TestAppContext) {
     use dbflux_core::{ColumnInfo, TableInfo};
 

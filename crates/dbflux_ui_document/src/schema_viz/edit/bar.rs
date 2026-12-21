@@ -182,6 +182,10 @@ impl SchemaVizDocument {
 
     /// The second toolbar row of Edit mode: what can be added, how much is
     /// pending, and Discard.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::schema_viz) fn render_edit_bar(
         &self,
         cx: &mut Context<Self>,

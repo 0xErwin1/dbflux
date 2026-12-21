@@ -815,6 +815,10 @@ fn push_identifier_char(tokens: &mut [Token], character: char) {
 
 /// Splits `sql` into words and symbols outside comments, string literals and
 /// quoted identifiers, following one dialect's lexical rules.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
     let chars: Vec<(usize, char)> = sql.char_indices().collect();
     let char_at = |index: usize| chars.get(index).map(|&(_, character)| character);

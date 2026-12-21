@@ -476,6 +476,10 @@ mod tests {
     }
 
     #[cfg(feature = "telemetry")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn telemetry_discarded_destructive_results_body() {
         use crate::{
             connection_cache::CachedConnection,

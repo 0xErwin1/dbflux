@@ -185,6 +185,10 @@ mod tests {
     /// Compile-time construction test: every variant can be built without
     /// panicking. The assertion checks that `Clone` and `Debug` are derived.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn document_key_variants_construct_and_clone() {
         let id = Uuid::new_v4();
 
@@ -240,19 +244,67 @@ mod tests {
         };
 
         // Verify Clone is derived.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = table.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = collection.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = file.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = kv.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = chart.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = audit.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = event_stream.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = metric_chart.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = dashboard.clone();
 
         // Verify Debug is derived (format! would panic if not).
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", table);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", audit);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", metric_chart);
     }
 
@@ -271,9 +323,25 @@ mod tests {
             metric_id: "pg.activity".to_string(),
         };
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = inst_metric.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = inspector.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", inst_metric);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", inspector);
     }
 
@@ -299,7 +367,15 @@ mod tests {
         };
 
         // Both must clone without panic.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = with_db.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = without_db.clone();
     }
 
@@ -310,6 +386,10 @@ mod tests {
         let profile_id = Uuid::new_v4();
         let key = DocumentKey::InstanceOverview { profile_id };
         let cloned = key.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", cloned);
         assert!(matches!(
             key,
@@ -324,6 +404,10 @@ mod tests {
         let profile_id = Uuid::new_v4();
         let key = DocumentKey::ObjectStoreBucketsRoot { profile_id };
         let cloned = key.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", cloned);
         assert!(matches!(
             key,
@@ -342,6 +426,10 @@ mod tests {
             key: "logs/app.log".to_string(),
         };
         let cloned = key.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", cloned);
         assert!(matches!(
             key,
@@ -357,6 +445,10 @@ mod tests {
         let path = PathBuf::from("/tmp/dump.rdb");
         let key = DocumentKey::DumpAnalysis { path: path.clone() };
         let cloned = key.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", cloned);
         assert!(matches!(
             key,
@@ -382,6 +474,10 @@ mod tests {
 
         let key = DocumentKey::FileDocument(local.clone());
         let cloned = key.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", cloned);
         assert!(matches!(key, DocumentKey::FileDocument(file) if file == local));
 
@@ -431,6 +527,10 @@ mod tests {
             bucket: "my-bucket".to_string(),
         };
         let cloned = key.clone();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = format!("{:?}", cloned);
         assert!(matches!(
             key,

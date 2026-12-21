@@ -330,6 +330,10 @@ fn prepare_rebuild_plan(
     )?)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn prepare_rebuild_plan_typed(
     connection: &RusqliteConnection,
     state: Arc<Mutex<SqliteConnectionState>>,
@@ -1023,6 +1027,10 @@ struct IndexCapture {
     sql: Option<String>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn capture_index_metadata(
     connection: &RusqliteConnection,
     table: &str,
@@ -3683,6 +3691,10 @@ struct ResolvedForeignKeyRelationship {
     match_name: String,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn resolve_foreign_key_relationships(
     rebuild_table: &str,
     table_metadata: &[TableMetadataCapture],
@@ -4771,6 +4783,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn rebuild_plan_integrates_commit_rollback_and_foreign_key_restore_faults() {
         let _hook_lock = super::REBUILD_TEST_HOOK_LOCK
             .lock()
@@ -7412,6 +7428,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn public_rebuild_preserves_raw_values_for_integer_primary_key_and_hidden_rowid() {
         for (label, create_target, insert_target, identity) in [
             (
@@ -8062,6 +8082,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn final_observation_validator_rejects_each_cloned_integrity_mutation() {
         enum Mutation {
             RetainedOrder,

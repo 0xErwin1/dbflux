@@ -105,6 +105,10 @@ fn proxy_profile(port: u16) -> ProxyProfile {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn postgres_runs_and_cancels_through_a_verified_https_proxy() -> Result<(), DbError> {
     let database_pki = pki("db.internal");
     let proxy_pki = pki("localhost");

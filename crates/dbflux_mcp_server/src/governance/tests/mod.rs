@@ -18,14 +18,26 @@ pub(crate) fn create_test_state() -> ServerState {
 
     // Register built-in roles and policies
     for role in builtin_roles() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = runtime.upsert_role_mut(role);
     }
 
     for policy in builtin_policies() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = runtime.upsert_policy_mut(policy);
     }
 
     // Register a test trusted client
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = runtime.upsert_trusted_client_mut(dbflux_mcp::TrustedClientDto {
         id: "test-client".to_string(),
         name: "Test Client".to_string(),
@@ -35,6 +47,10 @@ pub(crate) fn create_test_state() -> ServerState {
 
     // Create a default connection-scoped assignment for the test client
     // This assigns the "admin" role to the test client for "test-connection"
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ =
         runtime.save_connection_policy_assignment_mut(dbflux_mcp::ConnectionPolicyAssignmentDto {
             connection_id: "test-connection".to_string(),
@@ -50,6 +66,10 @@ pub(crate) fn create_test_state() -> ServerState {
 
     // Create an assignment for global/metadata operations (empty connection_id)
     // This allows tools like list_connections, list_scripts, query_audit_logs
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ =
         runtime.save_connection_policy_assignment_mut(dbflux_mcp::ConnectionPolicyAssignmentDto {
             connection_id: "".to_string(),
@@ -261,6 +281,10 @@ where
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
     use dbflux_core::observability::usage::{UsageController, UsageFeature};
     use dbflux_ipc::{
@@ -446,6 +470,10 @@ async fn dispatch_fixture(
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn telemetry_normal_document_and_typed_mutation_contracts() {
     use crate::connection_cache::CachedConnection;
     use dbflux_core::{
@@ -580,6 +608,10 @@ async fn telemetry_normal_document_and_typed_mutation_contracts() {
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn telemetry_normal_insert_and_script_listing_are_ineligible() {
     use crate::connection_cache::CachedConnection;
     use dbflux_core::{ConnectionProfile, DbConfig, DbKind};
@@ -826,6 +858,10 @@ async fn telemetry_mutation_primary_role_rejects_probe_and_opaque_results() {
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn telemetry_normal_count_dispatch_is_ineligible_even_when_successful() {
     use crate::connection_cache::CachedConnection;
     use dbflux_core::{ConnectionProfile, DbConfig, DbKind, QueryResult};

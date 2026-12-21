@@ -335,6 +335,10 @@ fn recording_keys_for_an_unbound_row_binds_them_and_reset_unbinds(cx: &mut TestA
 /// the live and stored general settings without arming the unsaved-changes
 /// guard, and the group's rows disable with the hints.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn key_hints_changes_apply_at_once_and_disable_the_other_rows(cx: &mut TestAppContext) {
     use dbflux_core::{KeyHintScopeSetting, KeyHintStyleSetting};
     use dbflux_ui_base::keyboard_coverage::FrameCapture;

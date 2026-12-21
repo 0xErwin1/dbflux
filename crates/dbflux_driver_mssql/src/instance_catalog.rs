@@ -653,6 +653,10 @@ fn fetch_ratio_counter(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fetch_active_sessions(inner: &mut MssqlConnectionInner) -> Result<QueryResult, DbError> {
     let sql = "SELECT s.session_id, s.login_name, s.host_name, s.program_name, \
                       s.status, s.cpu_time, s.memory_usage, \

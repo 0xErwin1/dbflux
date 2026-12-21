@@ -477,6 +477,10 @@ impl StatusBar {
 }
 
 impl Render for StatusBar {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app_state = self.app_state.read(cx);
 

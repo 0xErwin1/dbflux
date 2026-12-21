@@ -91,6 +91,10 @@ pub struct PointInspectorText {
 /// * `colors` — semantic chart colors for the active theme.
 /// * `on_show_in_tree` — runs when the quick action is clicked.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn point_inspector_element(
     source: SourceRowRef,
     row_values: &[(String, String)],

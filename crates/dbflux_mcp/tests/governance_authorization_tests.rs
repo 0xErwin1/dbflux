@@ -10,6 +10,10 @@ use dbflux_policy::{
 
 fn audit_service_for_test(file_name: &str) -> AuditService {
     let path = dbflux_audit::temp_sqlite_path(file_name);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
     #[expect(
         clippy::expect_used,

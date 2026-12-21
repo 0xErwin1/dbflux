@@ -237,6 +237,10 @@ impl DataGridPanel {
     ///
     /// Constructs the panel entity on first open, or re-hydrates it from
     /// `builder_draft_spec` when the inspector is opened again after being closed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn open_query_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Relational tables map their schema/name into the spec source; document
         // collections map their database/name. Both feed the same builder; the
@@ -508,6 +512,10 @@ impl DataGridPanel {
     /// If the filter text contains a `<col>.` qualifier whose left side is an
     /// FK column on the source table, kick off a background fetch of the
     /// referenced table's columns so dotted-path completion has data to show.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn ensure_filter_fk_columns_loaded(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(cache_rc) = self.filter_bar.filter_completion_cache.clone() else {
             return;
@@ -631,6 +639,10 @@ impl DataGridPanel {
     /// fetch of `table_details` for the source table. The result is written
     /// into the cache so subsequent completion calls have data, and is also
     /// pushed into `AppState` so other panels benefit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn ensure_filter_source_columns_loaded(&mut self, cx: &mut Context<Self>) {
         let Some(cache_rc) = self.filter_bar.filter_completion_cache.clone() else {
             return;

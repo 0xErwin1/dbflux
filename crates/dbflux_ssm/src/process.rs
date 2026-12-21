@@ -98,7 +98,15 @@ impl SsmTunnel {
 
         // Wait for the tunnel to become ready.
         if let Err(err) = wait_for_port(local_port, READINESS_TIMEOUT) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = child.kill();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = child.wait();
 
             let stderr_context = read_collected_stderr(stderr_lines);
@@ -133,7 +141,15 @@ impl SsmTunnel {
 impl Drop for SsmTunnel {
     fn drop(&mut self) {
         log::info!("[SSM] Shutting down tunnel on port {}", self.local_port);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = self.child.kill();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = self.child.wait();
     }
 }

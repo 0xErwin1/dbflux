@@ -543,6 +543,10 @@ fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn apply_palette(palette: &Palette, density: Density, cx: &mut App) {
     let fonts = crate::fonts::current(cx);
     let theme = Theme::global_mut(cx);

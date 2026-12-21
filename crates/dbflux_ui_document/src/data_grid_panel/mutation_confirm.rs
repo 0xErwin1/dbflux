@@ -338,6 +338,10 @@ impl DataGridPanel {
     /// 2. Generates the SQL preview via the driver's `QueryGenerator`.
     /// 3. Fetches sample rows from the connection (2s deadline, synchronous on background thread).
     /// 4. Builds `PendingMutationModal` and stores it; the render cycle will open the modal.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn on_mutation_run_requested(
         &mut self,
         spec: dbflux_core::VisualMutationSpec,
@@ -549,6 +553,10 @@ impl DataGridPanel {
     /// On `Confirmed`: takes `pending_mutation_exec`, dispatches `MutationExecutor`
     /// to a background thread, and emits audit events via `EventSink`.
     /// On `Cancelled`: clears `pending_mutation_exec` with no side effects.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_mutation_confirm_outcome(
         &mut self,
         outcome: MutationConfirmOutcome,

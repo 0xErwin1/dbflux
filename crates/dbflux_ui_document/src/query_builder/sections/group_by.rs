@@ -9,6 +9,10 @@ use crate::query_builder::panel::{AggregateRow, GroupByRow, QueryBuilderPanel};
 /// Two sub-sections:
 /// 1. Group-by rows: column text input + remove button, "+" button at bottom.
 /// 2. Aggregate rows: function dropdown + column input + alias input + remove button.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn render_group_by(
     panel: &mut QueryBuilderPanel,
     cx: &mut Context<QueryBuilderPanel>,

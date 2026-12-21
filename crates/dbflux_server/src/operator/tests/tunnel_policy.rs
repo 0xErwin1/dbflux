@@ -30,6 +30,10 @@ fn root_action(action: &str) -> DriverRequestBody {
 /// connection once it runs. Every kind of the driver protocol that writes is
 /// here, so a kind the classifier forgot to rate as a write is a failing case
 /// of every test below.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn mutations() -> Vec<(&'static str, DriverRequestBody, &'static str)> {
     vec![
         (

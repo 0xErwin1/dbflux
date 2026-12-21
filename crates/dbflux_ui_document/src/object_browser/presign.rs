@@ -359,6 +359,10 @@ impl ObjectBrowserDocument {
             })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_presign_modal(
         &self,
         presign: &PresignState,

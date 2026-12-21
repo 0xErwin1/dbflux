@@ -204,7 +204,7 @@ cargo run -p dbflux --features ui-automation
 - Do not write comments that summarize code; only explain non-obvious "why"
 - Keep code organized by module: extend the module that owns the behavior, and once a file passes ~1000 lines of production code, split it into a module directory (`foo/mod.rs` plus submodules) by responsibility. New files belong inside the module directory they serve, not loose next to unrelated files.
 - Keep tests in the module's `tests` submodule (`foo/tests.rs` or `foo/tests/`), not inline in large files and not as sibling `*_tests.rs` files.
-- Keep functions under ~100 lines; split new or substantially rewritten functions that exceed it into private helpers. Existing functions and files over these limits are exempt until they are refactored.
+- Keep functions under ~100 lines; split new or substantially rewritten functions that exceed it into private helpers. Existing functions and files over these limits are exempt until they are refactored. `clippy::too_many_lines` (threshold 100) and `python3 scripts/lint.py source-layout` enforce both limits; legacy functions carry `#[expect(clippy::too_many_lines)]` and legacy files sit in `scripts/source_layout_baseline.txt`. Remove the expectation or the baseline line when you split one, since a stale one fails.
 - Avoid creative additions unless explicitly requested
 - Use full words for variable names (no abbreviations like "q" for "queue")
 
@@ -212,7 +212,7 @@ cargo run -p dbflux --features ui-automation
 
 - Avoid `unwrap()` and functions that panic; use `?` to propagate errors
 - Be careful with indexing operations that may panic on out-of-bounds
-- **Never use `let _ =` on a fallible expression.** Silently discarding `Result` / `Option` errors hides real failures from users, logs, and the audit trail. This rule has no exceptions for "fire and forget" — pick one of the alternatives below instead:
+- **Never use `let _ =` on a fallible expression.** Silently discarding `Result` / `Option` errors hides real failures from users, logs, and the audit trail. This rule has no exceptions for "fire and forget" — pick one of the alternatives below instead. `clippy::let_underscore_must_use` enforces it; legacy sites carry `#[expect(clippy::let_underscore_must_use)]` and must lose it when fixed:
   - **Propagate** with `?` when the caller should handle it.
   - **Log** with `.log_err()` (from `dbflux_core`) when ignoring but wanting at least one stderr/audit trace.
   - **Branch explicitly** with `match` / `if let Err(e) = ...` when you need custom logic.
@@ -232,7 +232,7 @@ When a user-triggered operation fails (storage, network, driver, config, hook, a
 
 ### File Organization
 
-- Use `mod.rs` for module directories (e.g., `views/mod.rs`, not a sibling `views.rs`)
+- Use `mod.rs` for module directories (e.g., `views/mod.rs`, not a sibling `views.rs`); `clippy::self_named_module_files` enforces it
 - When creating crates, specify library root in `Cargo.toml` with `[lib] path = "..."`
 
 ### Async Patterns

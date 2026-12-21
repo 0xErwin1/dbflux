@@ -1,6 +1,6 @@
 // The adopted verification probes run under the tests submodule, beside the
 // module's own tests.
-#[path = "write_probes.rs"]
+#[path = "../write_probes.rs"]
 mod write_probes;
 // The write actions of the details pane, driven through the rendered UI.
 mod write_ui;

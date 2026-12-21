@@ -158,6 +158,10 @@ impl ObjectBrowserDocument {
         !state.submitting && rename_name_error(&current_leaf, &self.rename_new_name(cx)).is_none()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn submit_rename_object(&mut self, cx: &mut Context<Self>) {
         if !self.can_rename_object(cx) {
             return;

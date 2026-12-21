@@ -66,6 +66,10 @@ impl SchemaVizDocument {
     }
 
     /// Spawns the background loading task for schema data.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn spawn_loading(
         &mut self,
         profile_id: Uuid,

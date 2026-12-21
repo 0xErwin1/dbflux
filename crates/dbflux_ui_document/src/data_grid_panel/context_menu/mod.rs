@@ -1213,6 +1213,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn export_with_format(
         &mut self,
         format: ExportFormat,
@@ -1563,6 +1567,10 @@ impl DataGridPanel {
         self.render_context_menu_overlay(cascade, cx)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_context_menu_action(
         &mut self,
         action: ContextMenuAction,
@@ -2640,6 +2648,10 @@ impl DataGridPanel {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_document_preview_save(
         &mut self,
         doc_index: usize,
@@ -3026,6 +3038,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_duplicate_row(
         &mut self,
         visual_row: usize,
@@ -3764,6 +3780,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_sql_mutation(
         &self,
         visual_row: usize,

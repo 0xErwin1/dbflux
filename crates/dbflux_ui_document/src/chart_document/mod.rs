@@ -1036,6 +1036,10 @@ impl ChartDocument {
     /// Gets the connection from `app_state`, fires the query on a background
     /// thread, and delivers the result back to the entity via `pending_result`.
     /// The render loop picks up `pending_result` and applies it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn request_reexecute(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // Build the execution request through the data source seam.
         // EmptyQuery → silent early return (preserves the old inline empty-query guard).

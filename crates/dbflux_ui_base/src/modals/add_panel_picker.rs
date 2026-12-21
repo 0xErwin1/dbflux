@@ -1221,6 +1221,10 @@ impl ModalAddPanelPicker {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_metric_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(namespace) = self.metric_namespace_selected.clone() else {
             return Text::body(dbflux_i18n::t!(
@@ -1361,6 +1365,10 @@ impl ModalAddPanelPicker {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_metric_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let name_row = div()
             .flex()
