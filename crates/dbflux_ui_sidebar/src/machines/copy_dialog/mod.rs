@@ -80,6 +80,8 @@ pub struct CopyConnectionDialog {
     row_focus: HashMap<String, FocusHandle>,
     name: Entity<InputState>,
     sending: bool,
+    /// Captured when the copy is sent; credited only if the machine confirms it.
+    usage: dbflux_app::machine_links::MachineUsage,
     refusal: Option<(String, Refusal)>,
     task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -118,6 +120,7 @@ impl CopyConnectionDialog {
             row_focus: HashMap::new(),
             name,
             sending: false,
+            usage: dbflux_app::machine_links::MachineUsage::none(),
             refusal: None,
             task: None,
             _subscriptions: subscriptions,
@@ -281,6 +284,9 @@ impl CopyConnectionDialog {
         let source_name = loaded.source.profile.name.clone();
         let travelled = Travelled::of(&loaded.preview);
         let request = host.request(&destination.id, operation);
+        self.usage = self.app_state.update(cx, |state, _| {
+            state.machine_usage(dbflux_core::chrono::Utc::now())
+        });
         self.sending = true;
         cx.notify();
 
@@ -326,8 +332,13 @@ impl CopyConnectionDialog {
         cx: &mut Context<Self>,
     ) {
         self.sending = false;
+        let usage = std::mem::replace(
+            &mut self.usage,
+            dbflux_app::machine_links::MachineUsage::none(),
+        );
         match outcome {
             CopyOutcome::Copied { warning, .. } => {
+                usage.record(dbflux_app::machine_links::MachineFeature::CopyToMachine);
                 self.announce_copied(destination, source_name, name, travelled, warning, cx);
                 self.panel
                     .update(cx, |panel, cx| panel.reload_listing(&destination.id, cx));

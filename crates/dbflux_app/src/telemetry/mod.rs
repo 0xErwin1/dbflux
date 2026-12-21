@@ -1,6 +1,7 @@
 //! Split-phase telemetry: persist on the storage owner, then move only an owned
 //! job to a background executor. No SQLite connection crosses that boundary.
 
+use crate::machine_links::SeenServers;
 use chrono::{DateTime, Utc};
 use dbflux_core::observability::usage::{
     FEATURE_COUNT, UsageController, UsageFeature, UsageSource,
@@ -14,7 +15,7 @@ use dbflux_storage::repositories::telemetry::{TelemetryRepository, TelemetryRepo
 pub use dbflux_telemetry::Level as TelemetryLevel;
 use dbflux_telemetry::transport::{Endpoint, Transport, TransportError};
 use dbflux_telemetry::{
-    Acknowledgement, Architecture, Build, Channel, Decision, Feature, Level, Platform,
+    Acknowledgement, Architecture, Build, Channel, Decision, Feature, Level, Origin, Platform,
     TelemetryState,
 };
 use std::collections::HashSet;
@@ -62,6 +63,10 @@ pub struct TelemetryConfig {
     endpoint: Option<Endpoint>,
 }
 impl TelemetryConfig {
+    /// The collector endpoint, `None` when delivery is disabled.
+    pub fn endpoint(&self) -> Option<&Endpoint> {
+        self.endpoint.as_ref()
+    }
     /// HTTP requires all three: a debug build, the exact opt-in flag and an
     /// explicitly isolated configuration supplied by the caller.
     pub fn from_values(
@@ -151,6 +156,15 @@ pub struct BuildIdentity {
     architecture: Architecture,
 }
 impl BuildIdentity {
+    pub fn build(&self) -> &Build {
+        &self.build
+    }
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+    pub fn architecture(&self) -> Architecture {
+        self.architecture
+    }
     pub fn published(
         version: &str,
         channel: ReleaseChannel,
@@ -215,6 +229,9 @@ pub enum SkipReason {
     UnsupportedBuild,
     Busy,
     NotDue,
+    /// A linked machine is still dialing, so the weekly Basic report would
+    /// freeze before its server id is known.
+    LinksConnecting,
 }
 pub enum Preparation {
     Job(DeliveryJob),
@@ -702,6 +719,12 @@ impl TelemetryScheduler {
             .map_err(|_| TelemetryError::Storage)?
             .map(|_| source))
     }
+    /// The credit gate, whatever the consent is right now: it grants a ticket
+    /// only while Basic, disclosure and the audit allow it, so a holder that
+    /// outlives a level change never counts what it should not.
+    pub fn usage_gate(&self) -> UsageSource {
+        self.usage.source()
+    }
     fn fence(&mut self, basic_only: bool) -> Result<(), TelemetryError> {
         self.runtime_failure = true;
         if let Some(lease) = &self.lease
@@ -866,6 +889,19 @@ impl TelemetryScheduler {
         now: DateTime<Utc>,
         system_locale: &str,
     ) -> Result<Preparation, TelemetryError> {
+        self.prepare_with_servers(now, system_locale, Some(&SeenServers::default()))
+    }
+
+    /// [`Self::prepare`] for a desktop with linked machines. `servers` is what
+    /// their hellos said this session, sent in the weekly Basic report only;
+    /// `None` means a link is still dialing, and Basic waits for the next tick
+    /// instead of freezing a report that would miss them.
+    pub fn prepare_with_servers(
+        &mut self,
+        now: DateTime<Utc>,
+        system_locale: &str,
+        servers: Option<&SeenServers>,
+    ) -> Result<Preparation, TelemetryError> {
         self.ensure_current_epoch(now)?;
         if !(self.audit_available)() {
             self.usage
@@ -888,16 +924,27 @@ impl TelemetryScheduler {
         {
             return Ok(Preparation::Skipped(SkipReason::Busy));
         }
+        if servers.is_none()
+            && self.state.level() == Level::Basic
+            && self.state.disclosure_dismissed()
+        {
+            return Ok(Preparation::Skipped(SkipReason::LinksConnecting));
+        }
         self.lease = None;
+        let origin = match servers.filter(|seen| seen.total != 0) {
+            Some(seen) => Origin::default().with_servers(seen.listed.clone(), seen.total),
+            None => Origin::default(),
+        };
         let schedule = |state: &mut TelemetryState| {
             state
-                .schedule(
+                .schedule_with(
                     now,
                     &identity.build,
                     identity.platform,
                     identity.architecture,
                     system_locale,
                     None,
+                    &origin,
                 )
                 .map_err(|_| TelemetryRepositoryError::Update)
         };

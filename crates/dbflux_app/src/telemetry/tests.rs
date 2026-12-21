@@ -1505,3 +1505,114 @@ fn telemetry_switching_to_basic_cancels_an_unstarted_active_lease() {
             .any(|delivery| delivery.is_active())
     );
 }
+
+fn server(byte: u8) -> Uuid {
+    uuid::Builder::from_random_bytes([byte; 16]).into_uuid()
+}
+fn pending_event(scheduler: &TelemetryScheduler, event: &str) -> Option<serde_json::Value> {
+    scheduler.state().pending().iter().find_map(|delivery| {
+        let value: serde_json::Value = serde_json::from_str(delivery.json()).expect("json");
+        (value["event"] == event).then_some(value)
+    })
+}
+fn dismissed_basic() -> (
+    TelemetryScheduler,
+    dbflux_audit::AuditService,
+    StorageRuntime,
+) {
+    let (mut scheduler, audit, storage) = configured();
+    scheduler.set_basic(true, now()).expect("basic");
+    scheduler.disclosure_dismissed(now()).expect("dismiss");
+    (scheduler, audit, storage)
+}
+#[test]
+fn the_basic_report_carries_the_servers_the_desktop_has_seen() {
+    let (mut scheduler, _audit, _storage) = dismissed_basic();
+    let seen = crate::machine_links::SeenServers {
+        listed: vec![server(1), server(2)],
+        total: 3,
+    };
+
+    scheduler
+        .prepare_with_servers(now(), "en", Some(&seen))
+        .expect("prepare");
+
+    let basic = pending_event(&scheduler, "basic").expect("a basic report");
+    assert_eq!(
+        basic["servers"],
+        serde_json::json!([server(1).to_string(), server(2).to_string()])
+    );
+    assert_eq!(basic["servers_total"], 3);
+    assert!(basic.get("account_id").is_none(), "no sync, no account id");
+    assert!(basic.get("client").is_none(), "a desktop stays a desktop");
+}
+#[test]
+fn a_desktop_that_has_seen_no_server_sends_the_original_basic_report() {
+    let (mut scheduler, _audit, _storage) = dismissed_basic();
+
+    scheduler
+        .prepare_with_servers(
+            now(),
+            "en",
+            Some(&crate::machine_links::SeenServers::default()),
+        )
+        .expect("prepare");
+
+    let basic = pending_event(&scheduler, "basic").expect("a basic report");
+    assert!(basic.get("servers").is_none());
+    assert!(basic.get("servers_total").is_none());
+}
+#[test]
+fn minimal_never_reports_servers() {
+    let (mut scheduler, _audit, _storage) = configured();
+    scheduler.set_level(Level::Minimal, now()).expect("minimal");
+    scheduler.disclosure_dismissed(now()).expect("dismiss");
+    let seen = crate::machine_links::SeenServers {
+        listed: vec![server(1)],
+        total: 1,
+    };
+
+    scheduler
+        .prepare_with_servers(now(), "en", Some(&seen))
+        .expect("prepare");
+
+    assert!(pending_event(&scheduler, "active").is_some());
+    for delivery in scheduler.state().pending() {
+        assert!(!delivery.json().contains("servers"), "{}", delivery.json());
+    }
+}
+#[test]
+fn basic_waits_while_links_are_still_connecting_and_pings_do_not() {
+    let (mut scheduler, _audit, _storage) = dismissed_basic();
+
+    let waiting = scheduler
+        .prepare_with_servers(now(), "en", None)
+        .expect("prepare");
+
+    assert!(matches!(
+        waiting,
+        Preparation::Skipped(SkipReason::LinksConnecting)
+    ));
+    assert!(
+        pending_event(&scheduler, "basic").is_none(),
+        "no report is frozen before the servers are known"
+    );
+    assert!(matches!(
+        scheduler
+            .prepare_with_servers(
+                now(),
+                "en",
+                Some(&crate::machine_links::SeenServers::default())
+            )
+            .expect("prepare"),
+        Preparation::Job(_)
+    ));
+}
+#[test]
+fn a_usage_gate_is_available_before_the_level_allows_credits() {
+    let (scheduler, _audit, _storage) = configured();
+
+    let source = scheduler.usage_gate();
+
+    assert!(source.ticket().expect("gate").is_none());
+}
