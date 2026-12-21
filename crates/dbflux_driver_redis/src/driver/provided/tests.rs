@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use dbflux_core::secrecy::SecretString;
@@ -15,6 +16,7 @@ use dbflux_core::{
     own_listening_tcp_sockets,
 };
 
+#[cfg(unix)]
 use super::connect_within;
 use crate::RedisDriver;
 use crate::egress::STRICT_EGRESS_TLS_SETTING;
