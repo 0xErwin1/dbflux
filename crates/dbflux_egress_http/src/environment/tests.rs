@@ -256,8 +256,6 @@ fn an_https_proxy_is_refused_with_the_platform_reason_and_never_contacted() {
         (name == "https_proxy").then(|| proxy_url.clone())
     });
 
-    use dbflux_core::StreamDialer;
-
     let Ok(Hop::Dial(dialer)) = environment.resolve(true, "db.test") else {
         panic!("an https proxy is a dialled hop");
     };
