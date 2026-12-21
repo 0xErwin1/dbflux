@@ -181,6 +181,44 @@ another profile are refused.
 `dbflux.db`, serves agents over the agent socket and the desktop over the
 operator socket, and refuses to start on a configuration it cannot make safe.
 
+### Telemetry
+
+The daemon reports itself to the project's collector, as a count of installations
+and nothing else. This is the same collector and contract as the desktop's
+telemetry; [PRIVACY.md](../PRIVACY.md#linked-machines-servers-and-the-headless-server)
+is the policy, this section is how it behaves.
+
+- **Level.** `telemetry = "basic"|"minimal"|"off"` in `daemon.toml`. The default is
+  `basic`; an unknown value (or a value that is not a string) refuses to start, like
+  every other key. `DBFLUX_TELEMETRY=off` in the daemon's environment wins over the
+  file. `scripts/setup-headless-server.sh --telemetry LEVEL` writes the key when it
+  creates the file; an existing `daemon.toml` is left as it is.
+- **What is sent.** The server's identity is its `server_id` (the same random id the
+  hello hands out; the telemetry install id *is* the server id, so a server counts
+  once). Minimal sends a ping per build and one weekly `active` event; Basic sends the
+  ping and a weekly `basic` report. Every event says `client: server` and carries the
+  version, channel, OS and architecture. Basic carries **no feature counts**: the
+  daemon keeps no usage counters whose numbers say more than the ping and the weekly
+  event already do, and no profile, query, host, user, agent or path ever enters an
+  event. A server never sends `account_id` or a server list.
+- **Where it is announced.** The setup script and `dbflux-server store init` print a
+  notice naming the level and how to turn it off, and the daemon logs one line at every
+  start (`telemetry level is basic: … To turn it off set telemetry = "off" in
+  daemon.toml, or start the daemon with DBFLUX_TELEMETRY=off`, or `telemetry is off`
+  when it is). A build without the `telemetry` feature logs that it is not compiled in.
+- **State.** The scheduler's state (pending events and what was acknowledged) is kept
+  in the daemon's `dbflux.db` through `dbflux_storage`, apart from the encrypted store,
+  so it needs no unlock. Lowering the level discards what was queued. A failed delivery
+  is retried with backoff and logged as `telemetry delivery failed: <code>`; the code
+  never carries the endpoint or a diagnostic. The sent payload is logged at debug level.
+- **Egress.** Delivery uses `dbflux_telemetry`'s transport, one implementation shared
+  with the desktop: HTTPS only, to `https://telemetry.dbflux.dev/v1/events` (or the HTTPS URL of
+  `DBFLUX_TELEMETRY_ENDPOINT` in the daemon's environment; a debug build reports only
+  to that variable), verified TLS against
+  the public roots, no proxy (the environment's proxy variables are ignored), no
+  redirects, a 10-second deadline. The daemon only dials out for it: it binds no
+  socket and listens on nothing for telemetry.
+
 ### Startup refusals
 
 The daemon refuses to start, and exits with the reason, at these points:
@@ -226,6 +264,20 @@ one uid, the next attempt is not checked and answers `unlock_throttled`; the wai
 starts at 2 s, doubles with each further failure and is capped at 300 s.
 
 ### Strict egress
+
+> **The telemetry egress is outside these rules.** Everything below governs the
+> daemon's connections to databases, proxies and tunnels. The daemon also makes one
+> other outbound connection, the telemetry report (see [Telemetry](#telemetry)): it is
+> not a profile, so it does not pass through the egress transport, the audit `egress_hop`
+> rows, the environment rules or the agents' policies, and it is not governed by
+> `proxy_ca_file`. Its own constraints replace them: HTTPS only, to the telemetry
+> endpoint compiled into the binary (only the daemon's own environment can override it, with another HTTPS URL),
+> certificate verification with the public roots, no proxy, no redirects, no listener,
+> and a payload that holds no profile, host, user, query or path. A host that must have
+> no outbound connection other than its databases sets `telemetry = "off"` (or
+> `DBFLUX_TELEMETRY=off`) or blocks that address at its firewall; the daemon works the
+> same either way. An attacker who controls an agent or a profile can neither choose
+> that destination nor read the payload through it.
 
 Every profile the daemon loads at startup or receives through a copy reaches its
 database over verified TLS, or is not served, except a profile admitted by the

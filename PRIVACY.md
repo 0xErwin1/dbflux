@@ -62,7 +62,7 @@ telemetry starts, until you confirm the disclosure.
 |-------|---------------|
 | Off | Nothing: no ping, no activity event and no usage report. Nothing is queued, and choosing Off clears every pending delivery and the usage counters. |
 | Minimal | A ping once per published build, plus one activity event per week: random installation identifier, app version, channel, OS and architecture. No system language, country or usage counts. |
-| Basic (preselected) | Minimal's ping, plus a weekly report instead of the activity event. The report adds system language (not the UI language), country (see below) and bounded counts of supported successful operations in the six categories below. |
+| Basic (preselected) | Minimal's ping, plus a weekly report instead of the activity event. The report adds system language (not the UI language), country (see below) and bounded counts of supported successful operations in the ten categories below. |
 
 **Country.** The app sends no country; it sends the placeholder `ZZ`. For Basic
 reports only, the collector stores the coarse country that Cloudflare resolves
@@ -105,6 +105,10 @@ prevents credit.
 | `script_run` | Explicit editor script runs with canonical exit code 0, without timeout or detachment. |
 | `mcp_tool` | Only reviewed, supported successful primary tool operations through an authenticated, running GUI foreground owner; see the limits below. |
 | `schema_inspect` | Explicit focused or global inspection that newly loads complete required metadata to Ready; not focusing an existing tab. A deliberate bounded scope of up to 100 tables can count; failed required metadata cannot, but fully recovered metadata can. |
+| `linked_machine` | A linked machine's connection reaching connected, once per machine per session. |
+| `remote_query` | A statement or a table or collection browse that completes on a connection of a linked machine. |
+| `machine_approval` | An approval decision (approve or reject) sent from the desktop to a linked machine and confirmed by it. |
+| `copy_to_machine` | A connection copy to a linked machine that the machine confirmed. |
 
 **MCP coverage is limited, not a count of every tool call.** A standalone server
 without the running GUI owner does not count. Unknown tools, help/protocol calls,
@@ -157,6 +161,56 @@ the counters, and Off also clears a pending ping; a delivery already handed to
 the network may still complete. Acknowledging a sent snapshot preserves newer
 increments. A reset invalidates old in-flight usage work while preserving
 acknowledged-build history.
+
+#### Linked machines, servers and the headless server
+
+DBFlux can link headless servers (`dbflux-server`) and run work on them from
+the desktop. The server counts are counts of installations, never of content:
+
+- **`server_id`.** Each headless server creates one random UUID the first time
+  it starts and keeps it in its own `dbflux.db`. It is not derived from the
+  host, the address or any account. The server sends it in the handshake with
+  a linked desktop (the `hello`) and, as its own telemetry, to the collector.
+  It is **pseudonymous, not anonymous**, like the installation identifier.
+- **The server's own report.** The server is an installation of its own: its
+  telemetry identifier is its `server_id`. At Basic (the default for a server)
+  it sends the build ping and a weekly report; at Minimal a ping and a weekly
+  activity event; at Off nothing. The events carry the `server_id`, the
+  version, channel, operating system and architecture, and say the sender is a
+  server. They carry no feature counts, profiles, queries, hosts, users,
+  agents or paths. The level is `telemetry = "basic"|"minimal"|"off"` in
+  `daemon.toml`, set by the setup script's `--telemetry` flag; the default is
+  Basic, and the setup script, `store init` and the daemon log at every start
+  say so and say how to turn it off. `DBFLUX_TELEMETRY=off` in the daemon's
+  environment wins over the file. The server only connects out, over HTTPS to
+  the collector's address, with certificate verification, no proxy and no
+  redirects, and opens no listening port for it. It is a separate path from
+  the server's database connections.
+- **The desktop's server list.** At Basic, the weekly report of a desktop that
+  has linked machines also lists the `server_id` of up to eight distinct
+  servers those machines identified in the current session, and how many there
+  were in all. The list is kept in memory and rebuilt from the machines'
+  handshakes; it is not stored in the telemetry state, and a machine that is
+  unlinked leaves it. Minimal never sends it. A server that sends no id is
+  not counted.
+- **`account_id`.** The contract reserves a random account identifier, to
+  count distinct people across their machines once an encrypted sync between
+  devices exists. That sync does not exist yet, so no DBFlux build sends an
+  `account_id`. If it ships, it will be announced in the release notes and
+  here before it sends anything.
+- **What the collector sees.** Per event: the installation or server
+  identifier, the build, channel, operating system and architecture, the
+  sender kind (desktop or server), and, at Basic, language, country, counts
+  and the server list above. It sees the IP address of the request like any
+  host does and does not store it. It does not see database names, hosts,
+  queries, results, machine names, addresses or keys.
+- **Retention.** The same as every telemetry event: raw events, including the
+  identifiers, are kept for 90 days; the distinct servers and accounts of a
+  period are counted from identifiers that are removed at the end of that
+  period, and only identifier-free counts remain.
+- **Why.** To count how many installations, servers and people use DBFlux, and
+  to decide whether a paid sync is viable. It is only counting: no marketing
+  use, and the data is never sold.
 
 ## Your data on this machine
 
