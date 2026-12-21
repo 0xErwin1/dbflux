@@ -547,27 +547,8 @@ fn parameter_and_auth_references_are_refused() {
 
 #[test]
 fn a_pin_for_a_driver_that_does_not_enforce_it_is_refused() {
-    let mut profile = ConnectionProfile::new(
-        "cache",
-        DbConfig::Redis {
-            use_uri: false,
-            uri: None,
-            host: "cache.example.com".to_string(),
-            port: 6379,
-            user: None,
-            database: None,
-            tls: false,
-            ssl_mode: None,
-            ssl_root_cert_path: None,
-            ssl_client_cert_path: None,
-            ssl_client_key_path: None,
-            ssh_tunnel: Some(tunnel()),
-            ssh_tunnel_profile_id: None,
-            topology: None,
-            sentinel_master_name: None,
-            additional_nodes: None,
-        },
-    );
+    let mut profile = ConnectionProfile::new("docs", DbConfig::default_mongodb());
+    profile.config.assign_ssh_tunnel(Some(tunnel()), None);
     profile.connection_settings = None;
 
     let reason = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
@@ -610,12 +591,86 @@ fn with_pin_setting(mut profile: ConnectionProfile, pin: &str) -> ConnectionProf
 
 #[test]
 fn a_pin_in_the_setting_of_a_driver_that_does_not_enforce_it_is_refused() {
-    let profile = with_pin_setting(redis_profile(true), VALID_PIN);
+    let mut profile = ConnectionProfile::new("docs", DbConfig::default_mongodb());
+    profile.config.assign_ssh_tunnel(Some(tunnel()), None);
+    let profile = with_pin_setting(profile, VALID_PIN);
 
     let reason = normalize_copied_profile(profile, vec![], None)
         .expect_err("a pin nothing enforces is refused, whichever way it arrives");
 
     assert!(reason.contains("does not enforce"), "{reason}");
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_redis_profile_that_connects_through_a_uri_cannot_carry_a_pin() {
+    let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+    if let DbConfig::Redis { use_uri, uri, .. } = &mut profile.config {
+        *use_uri = true;
+        *uri = Some("rediss://cache.example.com:6380/0".to_string());
+    }
+    profile.config.assign_ssh_tunnel(Some(tunnel()), None);
+
+    let reason = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
+        .expect_err("a pin the URI path would never check is refused");
+
+    assert!(reason.contains("URI"), "{reason}");
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_cluster_or_sentinel_redis_profile_cannot_carry_a_pin_and_the_reason_is_the_topology() {
+    for (topology, name) in [("cluster", "Cluster"), ("sentinel", "Sentinel")] {
+        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+        if let DbConfig::Redis {
+            topology: slot,
+            sentinel_master_name,
+            ..
+        } = &mut profile.config
+        {
+            *slot = Some(topology.to_string());
+            *sentinel_master_name = Some("mymaster".to_string());
+        }
+        profile.config.assign_ssh_tunnel(Some(tunnel()), None);
+
+        let reason = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
+            .expect_err("a topology that dials other nodes cannot be pinned");
+
+        assert!(reason.contains(name), "{reason}");
+        assert!(reason.contains("standalone Redis only"), "{reason}");
+        assert!(!reason.contains("URI"), "{reason}");
+    }
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_standalone_redis_profile_with_extra_nodes_cannot_carry_a_pin_either() {
+    let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+    if let DbConfig::Redis {
+        additional_nodes, ..
+    } = &mut profile.config
+    {
+        *additional_nodes = Some("10.0.0.2:6379".to_string());
+    }
+    profile.config.assign_ssh_tunnel(Some(tunnel()), None);
+
+    let reason = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
+        .expect_err("extra nodes are more than the one host a tunnel leads to");
+
+    assert!(reason.contains("standalone Redis only"), "{reason}");
+    assert!(reason.contains("additional"), "{reason}");
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_standalone_host_mode_redis_profile_carries_its_pin() {
+    let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+    profile.config.assign_ssh_tunnel(Some(tunnel()), None);
+
+    let normalized = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
+        .expect("the one host a tunnel leads to can be pinned");
+
+    assert_eq!(pin_of(&normalized.profile), Some(VALID_PIN));
 }
 
 #[test]
@@ -699,21 +754,23 @@ fn a_copied_pin_survives_the_daemons_hardening() {
     assert_eq!(pin_of(&profile), Some(VALID_PIN));
 }
 
-/// Redshift and SQL Server enforce the pinned bastion key the way PostgreSQL
-/// does, so a copy carries the pin and refuses it where it would never be read.
-#[cfg(any(feature = "redshift", feature = "mssql"))]
+/// Redshift, SQL Server and Redis enforce the pinned bastion key the way
+/// PostgreSQL does, so a copy carries the pin and refuses it where it would never be read.
+#[cfg(any(feature = "redshift", feature = "mssql", feature = "redis"))]
 fn pin_enforcing_configs() -> Vec<(&'static str, DbConfig)> {
     let mut configs: Vec<(&'static str, DbConfig)> = Vec::new();
     #[cfg(feature = "redshift")]
     configs.extend([("redshift", DbConfig::default_redshift())]);
     #[cfg(feature = "mssql")]
     configs.extend([("mssql", DbConfig::default_sqlserver())]);
+    #[cfg(feature = "redis")]
+    configs.extend([("redis", DbConfig::default_redis())]);
     configs
 }
 
-#[cfg(any(feature = "redshift", feature = "mssql"))]
+#[cfg(any(feature = "redshift", feature = "mssql", feature = "redis"))]
 #[test]
-fn a_pin_for_redshift_and_sql_server_travels_with_the_copy() {
+fn a_pin_for_redshift_sql_server_and_redis_travels_with_the_copy() {
     for (driver, config) in pin_enforcing_configs() {
         let mut profile = ConnectionProfile::new("copied", config);
         profile.config.assign_ssh_tunnel(Some(tunnel()), None);
@@ -729,9 +786,9 @@ fn a_pin_for_redshift_and_sql_server_travels_with_the_copy() {
     }
 }
 
-#[cfg(any(feature = "redshift", feature = "mssql"))]
+#[cfg(any(feature = "redshift", feature = "mssql", feature = "redis"))]
 #[test]
-fn the_pin_key_of_redshift_and_sql_server_is_the_shared_one() {
+fn the_pin_key_of_redshift_sql_server_and_redis_is_the_shared_one() {
     #[cfg(feature = "redshift")]
     assert_eq!(
         dbflux_driver_redshift::driver::SSH_HOST_KEY_PIN_SETTING,
@@ -740,6 +797,11 @@ fn the_pin_key_of_redshift_and_sql_server_is_the_shared_one() {
     #[cfg(feature = "mssql")]
     assert_eq!(
         dbflux_driver_mssql::driver::SSH_HOST_KEY_PIN_SETTING,
+        PIN_KEY
+    );
+    #[cfg(feature = "redis")]
+    assert_eq!(
+        dbflux_driver_redis::driver::SSH_HOST_KEY_PIN_SETTING,
         PIN_KEY
     );
 }

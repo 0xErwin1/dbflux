@@ -5,8 +5,9 @@
 //! its database at startup, or received through an operator copy:
 //!
 //! - A profile whose driver has a strict gate (PostgreSQL, MySQL, MariaDB,
-//!   Redshift and SQL Server today) gets the gate's connection setting turned on, so the driver
-//!   refuses every mode that does not verify the server, naming the mode.
+//!   Redshift, SQL Server and Redis today) gets the gate's connection setting
+//!   turned on, so the driver refuses every mode that does not verify the
+//!   server, naming the mode.
 //!   The setting's key is the driver's own constant, re-exported for this
 //!   purpose; the daemon never repeats the string.
 //! - A profile whose driver has no strict gate is unavailable: a session on
@@ -38,6 +39,8 @@ const GATED_DRIVERS: &[&str] = &[
     "redshift",
     #[cfg(feature = "mssql")]
     "mssql",
+    #[cfg(feature = "redis")]
+    "redis",
 ];
 
 /// The connection setting that turns on a driver's strict egress gate, or
@@ -52,6 +55,8 @@ fn strict_setting_of(driver_id: &str) -> Option<&'static str> {
         "redshift" => Some(dbflux_driver_redshift::driver::STRICT_EGRESS_TLS_SETTING),
         #[cfg(feature = "mssql")]
         "mssql" => Some(dbflux_driver_mssql::driver::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "redis")]
+        "redis" => Some(dbflux_driver_redis::driver::STRICT_EGRESS_TLS_SETTING),
         _ => None,
     }
 }
@@ -70,6 +75,8 @@ pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
         "redshift" => Some(dbflux_driver_redshift::driver::SSH_HOST_KEY_PIN_SETTING),
         #[cfg(feature = "mssql")]
         "mssql" => Some(dbflux_driver_mssql::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "redis")]
+        "redis" => Some(dbflux_driver_redis::driver::SSH_HOST_KEY_PIN_SETTING),
         _ => None,
     }
 }
