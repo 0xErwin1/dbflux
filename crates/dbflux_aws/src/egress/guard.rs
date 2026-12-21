@@ -146,20 +146,42 @@ pub fn check_environment<'a>(
 /// The shared-config keys that move traffic or run a command.
 const ENDPOINT_KEYS: [&str; 2] = ["endpoint_url", "services"];
 
-/// Refuses an endpoint override or a `credential_process` in the profile the
-/// SDK will use and in every profile it chains to through `source_profile`.
-pub fn check_shared_config(sections: &ProfileSet) -> Result<(), EgressRefusal> {
-    let mut pending = vec![sections.selected_profile().to_string()];
+/// Refuses an endpoint override in the profile the SDK will use and in every
+/// profile it chains to through `source_profile`, and a `credential_process`
+/// in any profile the credential chain would actually reach.
+///
+/// The chain follows the SDK's own resolution: a profile with `role_arn` hands
+/// over to its `source_profile`, a source profile that has static keys ends the
+/// chain, and a profile that is a web identity, SSO, login or `credential_source`
+/// never runs a command. `credentials_in_environment` says that the default
+/// chain stops at `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, which it reads
+/// before any profile, so the profile's commands are never reached.
+pub fn check_shared_config(
+    sections: &ProfileSet,
+    credentials_in_environment: bool,
+) -> Result<(), EgressRefusal> {
+    let mut pending = vec![(sections.selected_profile().to_string(), true)];
     let mut seen = HashSet::new();
-    while let Some(name) = pending.pop() {
+    while let Some((name, mut live)) = pending.pop() {
         if !seen.insert(name.clone()) {
             continue;
         }
         let Some(profile) = sections.get_profile(&name) else {
             continue;
         };
-        if profile.get("credential_process").is_some() {
-            return Err(EgressRefusal::CredentialProcess { profile: name });
+        let first = seen.len() == 1;
+        if first && credentials_in_environment {
+            live = false;
+        }
+        if live && !first && has_static_keys(profile) {
+            live = false;
+        }
+        let hands_over = profile.get("role_arn").is_some();
+        if live && !hands_over {
+            if profile.get("credential_process").is_some() && !names_another_source(profile) {
+                return Err(EgressRefusal::CredentialProcess { profile: name });
+            }
+            live = false;
         }
         for key in ENDPOINT_KEYS {
             if profile.get(key).is_some() {
@@ -167,8 +189,27 @@ pub fn check_shared_config(sections: &ProfileSet) -> Result<(), EgressRefusal> {
             }
         }
         if let Some(source) = profile.get("source_profile") {
-            pending.push(source.to_string());
+            pending.push((source.to_string(), live));
         }
     }
     Ok(())
+}
+
+fn has_static_keys(profile: &aws_config::profile::Profile) -> bool {
+    profile.get("aws_access_key_id").is_some() && profile.get("aws_secret_access_key").is_some()
+}
+
+/// Whether the SDK resolves this profile from a source that is tried before
+/// `credential_process`: a named `credential_source`, a web identity token,
+/// SSO or a login session.
+fn names_another_source(profile: &aws_config::profile::Profile) -> bool {
+    [
+        "credential_source",
+        "web_identity_token_file",
+        "sso_session",
+        "sso_start_url",
+        "login_session",
+    ]
+    .into_iter()
+    .any(|key| profile.get(key).is_some())
 }

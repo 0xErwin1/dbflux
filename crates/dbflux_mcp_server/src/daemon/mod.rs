@@ -170,6 +170,31 @@ where
     )
 }
 
+/// Closes `connection_id` for each of `states` that holds a session on it.
+pub(crate) async fn close_sessions_on(
+    states: Vec<(String, ServerState)>,
+    connection_id: &str,
+) -> (usize, Vec<String>) {
+    let mut closed = 0;
+    let mut failures = Vec::new();
+    for (client_id, state) in states {
+        let held = state
+            .connection_cache
+            .read()
+            .await
+            .get(connection_id)
+            .is_some();
+        if !held {
+            continue;
+        }
+        closed += 1;
+        if let Err(error) = DbFluxServer::disconnect_impl(state, connection_id).await {
+            failures.push(format!("{client_id}: {error}"));
+        }
+    }
+    (closed, failures)
+}
+
 /// Serves the MCP server to authorized peers over the agent socket.
 ///
 /// The `state` is the daemon's shared state: it opened `dbflux.db` once and every
@@ -361,6 +386,16 @@ impl DaemonServer {
         }
 
         errors
+    }
+
+    /// Closes the sessions every agent holds on `connection_id`, so the next
+    /// call of each reconnects and reads what the connection resolves to now: a
+    /// replaced credential, or none because the connection was removed.
+    ///
+    /// Returns how many agents held a session, and the failures of the ones that
+    /// did not close cleanly. An agent without a session is untouched.
+    pub async fn close_sessions_of(&self, connection_id: &str) -> (usize, Vec<String>) {
+        close_sessions_on(self.client_states(), connection_id).await
     }
 
     /// Stops every connection the daemon is serving, and waits for them, bounded.

@@ -46,7 +46,34 @@ fn checked_authorities(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, Egres
             .add(authority.clone())
             .map_err(|error| EgressHttpError::InvalidAuthority(error.to_string()))?;
     }
+    for authority in &parsed {
+        require_certificate_authority(authority)?;
+    }
     Ok(parsed)
+}
+
+/// `RootCertStore::add` accepts any certificate, so a self-signed server
+/// certificate would become a trust anchor for every host it can be made to
+/// vouch for. Only a certificate that declares itself a CA
+/// (`basicConstraints: CA:TRUE`) may anchor trust here.
+fn require_certificate_authority(
+    authority: &CertificateDer<'static>,
+) -> Result<(), EgressHttpError> {
+    let (_, certificate) = x509_parser::parse_x509_certificate(authority.as_ref())
+        .map_err(|error| EgressHttpError::InvalidAuthority(error.to_string()))?;
+    let is_authority = certificate
+        .basic_constraints()
+        .map_err(|error| EgressHttpError::InvalidAuthority(error.to_string()))?
+        .is_some_and(|constraints| constraints.value.ca);
+    if is_authority {
+        Ok(())
+    } else {
+        Err(EgressHttpError::InvalidAuthority(format!(
+            "the certificate '{}' is not a certificate authority (it has no basicConstraints \
+             CA:TRUE), so it cannot anchor trust",
+            certificate.subject()
+        )))
+    }
 }
 
 fn parse_authorities(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, EgressHttpError> {
@@ -78,8 +105,10 @@ impl TlsSettings {
     }
 
     /// Trusts the PEM certificate(s) in `pem` in addition to the web PKI roots.
+    /// Every certificate must be a certificate authority, as for
+    /// [`check_authorities`].
     pub fn with_ca_pem(mut self, pem: &[u8]) -> Result<Self, EgressHttpError> {
-        self.extra_authorities.extend(parse_authorities(pem)?);
+        self.extra_authorities.extend(checked_authorities(pem)?);
         Ok(self)
     }
 

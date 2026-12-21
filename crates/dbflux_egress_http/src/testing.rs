@@ -224,18 +224,15 @@ impl StreamDialer for PairDialer {
             .lock()
             .expect("dialed")
             .push((host.to_string(), port));
-        let (client, server) = std::os::unix::net::UnixStream::pair()
-            .map_err(|error| DbError::connection_failed(error.to_string()))?;
-        server
-            .set_nonblocking(true)
-            .map_err(|error| DbError::connection_failed(error.to_string()))?;
+        let (client, server) =
+            connected_pair().map_err(|error| DbError::connection_failed(error.to_string()))?;
         let fake = Arc::clone(&self.server);
         self.handle.spawn(async move {
-            if let Ok(stream) = tokio::net::UnixStream::from_std(server) {
+            if let Ok(stream) = server.into_tokio() {
                 fake.serve(stream);
             }
         });
-        Ok(ProvidedStream::Unix(client))
+        Ok(client)
     }
 
     fn route(&self) -> TransportRoute {
@@ -244,6 +241,44 @@ impl StreamDialer for PairDialer {
             via: "test pair".to_string(),
         }
     }
+}
+
+#[cfg(unix)]
+type PairServerEnd = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type PairServerEnd = std::net::TcpStream;
+
+#[cfg(unix)]
+type PairTokioEnd = tokio::net::UnixStream;
+#[cfg(not(unix))]
+type PairTokioEnd = tokio::net::TcpStream;
+
+trait IntoTokio {
+    fn into_tokio(self) -> io::Result<PairTokioEnd>;
+}
+
+impl IntoTokio for PairServerEnd {
+    fn into_tokio(self) -> io::Result<PairTokioEnd> {
+        PairTokioEnd::from_std(self)
+    }
+}
+
+/// Both ends of a connected socket: a unix socket pair where the platform has
+/// one, a loopback TCP connection elsewhere. The second end is non-blocking.
+#[cfg(unix)]
+fn connected_pair() -> io::Result<(ProvidedStream, PairServerEnd)> {
+    let (client, server) = std::os::unix::net::UnixStream::pair()?;
+    server.set_nonblocking(true)?;
+    Ok((ProvidedStream::Unix(client), server))
+}
+
+#[cfg(not(unix))]
+fn connected_pair() -> io::Result<(ProvidedStream, PairServerEnd)> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (server, _) = listener.accept()?;
+    server.set_nonblocking(true)?;
+    Ok((ProvidedStream::Tcp(client), server))
 }
 
 /// A dialer that refuses, with the text the caller must see.

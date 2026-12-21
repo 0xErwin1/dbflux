@@ -374,13 +374,17 @@ fn a_blank_access_key_id_counts_as_no_static_key() {
 mod strict_egress {
     use std::sync::Arc;
 
-    use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING};
+    use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING, SharedConfigHome};
     use dbflux_core::{
         ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
         ProvidedStream, StreamDialer, TransportKind, TransportRoute,
     };
 
-    use super::super::{AWS_SECRETS_METADATA, AwsSecretsDriver, load_sdk_config, profile_config};
+    use super::super::{
+        AWS_SECRETS_METADATA, AwsSecretsDriver, AwsSecretsProfileConfig, load_sdk_config,
+        profile_config,
+    };
+    use dbflux_core::secrecy::SecretString;
 
     struct NeverDialer;
 
@@ -485,6 +489,77 @@ mod strict_egress {
             .expect("refused");
         let text = message(error);
         assert!(text.contains(STRICT_EGRESS_TLS_SETTING), "{text}");
+    }
+
+    /// A strict egress that reads a shared config file of its own, so no test
+    /// touches the process environment.
+    struct SharedConfig {
+        _directory: tempfile::TempDir,
+        egress: AwsEgress,
+    }
+
+    impl SharedConfig {
+        fn new(config: &str) -> Self {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let config_path = directory.path().join("config");
+            std::fs::write(&config_path, config).expect("config");
+            let egress =
+                AwsEgress::strict().with_shared_config(SharedConfigHome::new(&config_path));
+            Self {
+                _directory: directory,
+                egress,
+            }
+        }
+    }
+
+    const RISKY_DEFAULT: &str = "[profile default]\ncredential_process = /bin/true\n";
+
+    #[test]
+    fn static_keys_skip_the_credential_process_check_under_strict_egress() {
+        let config_home = SharedConfig::new(RISKY_DEFAULT);
+        let config = static_config();
+        let secret = SecretString::from("secret".to_string());
+        load_sdk_config(&config, Some(&secret), &config_home.egress)
+            .expect("static keys never read the default profile");
+    }
+
+    #[test]
+    fn without_static_keys_a_credential_process_is_refused_under_strict_egress() {
+        let config_home = SharedConfig::new(RISKY_DEFAULT);
+        let mut config = static_config();
+        config.access_key_id = None;
+        let error = load_sdk_config(&config, None, &config_home.egress)
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(message(error).contains("credential_process"));
+
+        let mut keyless = static_config();
+        keyless.access_key_id = Some("AKIATEST".to_string());
+        let error = load_sdk_config(&keyless, None, &config_home.egress)
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(message(error).contains("credential_process"));
+    }
+
+    #[test]
+    fn an_endpoint_in_the_shared_config_is_refused_even_with_static_keys() {
+        let config_home = SharedConfig::new(
+            "[profile default]\ncredential_process = /bin/true\nendpoint_url = https://example.com\n",
+        );
+        let secret = SecretString::from("secret".to_string());
+        let error = load_sdk_config(&static_config(), Some(&secret), &config_home.egress)
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(message(error).contains("endpoint_url"));
+    }
+
+    fn static_config() -> AwsSecretsProfileConfig {
+        AwsSecretsProfileConfig {
+            region: "us-east-1".to_string(),
+            profile: None,
+            access_key_id: Some("AKIATEST".to_string()),
+            endpoint: None,
+        }
     }
 
     #[test]

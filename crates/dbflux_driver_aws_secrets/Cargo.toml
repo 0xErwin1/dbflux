@@ -28,6 +28,8 @@ tokio = { workspace = true }
 dbflux_egress_http = { workspace = true, features = ["test-support"] }
 dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
+tempfile = "3"
+dbflux_aws = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

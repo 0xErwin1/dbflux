@@ -1077,6 +1077,7 @@ pub fn named_profile_credentials(
                     &aws_types::os_shim_internal::Env::real(),
                     &aws_types::os_shim_internal::Fs::real(),
                     Some(&name),
+                    crate::egress::CredentialSource::Chain,
                 )
                 .await
                 .map_err(aws_credential_types::provider::error::CredentialsError::provider_error)?;
@@ -4683,6 +4684,7 @@ sso_region = us-east-1
     fn value_source_sdk_config_scopes_services_endpoint_to_value_source_clients() {
         use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 
+        let _sockets = crate::SOCKET_TESTS.blocking_lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

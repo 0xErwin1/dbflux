@@ -209,3 +209,43 @@ fn a_clean_profile_still_resolves_in_a_daemon() {
         Some("AKIATEST")
     );
 }
+
+#[test]
+fn a_daemon_forces_strict_egress_whatever_the_profile_says() {
+    isolated(
+        "a_daemon_forces_strict_egress_whatever_the_profile_says",
+        CLEAN,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    let connection = |setting: Option<&str>| {
+        let mut connection = dbflux_core::ConnectionProfile::new(
+            "table",
+            dbflux_core::DbConfig::DynamoDB {
+                region: "us-east-1".to_string(),
+                profile: None,
+                endpoint: None,
+                table: None,
+            },
+        );
+        if let Some(value) = setting {
+            connection.connection_settings = Some(dbflux_core::FormValues::from([(
+                dbflux_aws::egress::STRICT_EGRESS_TLS_SETTING.to_string(),
+                value.to_string(),
+            )]));
+        }
+        connection
+    };
+    enter_daemon_mode();
+
+    for setting in [None, Some("false"), Some("FALSE"), Some("true")] {
+        let egress = dbflux_aws::egress::AwsEgress::from_profile(&connection(setting))
+            .expect("a well-formed setting");
+        assert!(egress.is_strict(), "{setting:?}");
+    }
+    dbflux_aws::egress::AwsEgress::from_profile(&connection(Some("yes")))
+        .err()
+        .expect("a malformed setting is still refused");
+}

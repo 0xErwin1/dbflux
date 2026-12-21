@@ -42,6 +42,7 @@ fn sts_client(egress: &AwsEgress, endpoint: Option<&str>) -> aws_sdk_sts::Client
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_sdk_call_runs_through_the_hop_with_the_service_host_as_sni() {
+    let _sockets = crate::SOCKET_TESTS.lock().await;
     let authority = Authority::new();
     let server = Arc::new(FakeServer::with_handler(
         authority.issue(&["sts.us-east-1.amazonaws.com"]),

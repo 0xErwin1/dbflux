@@ -29,6 +29,11 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
         "postgres".to_string(),
         Arc::new(dbflux_driver_postgres::PostgresDriver::new()),
     );
+    #[cfg(feature = "redis")]
+    drivers.insert(
+        "redis".to_string(),
+        Arc::new(dbflux_driver_redis::RedisDriver::new()),
+    );
     (
         DaemonTransports {
             store: SecretStoreHandle::open(scratch.path().join("store.bin")),
@@ -36,6 +41,7 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
             drivers: Arc::new(drivers),
             runtime: Arc::new(tokio::sync::RwLock::new(runtime)),
             known_hosts: Some(scratch.path().join("known_hosts")),
+            proxy_ca_pem: None,
             carried_root: {
                 let directory = scratch.path().join("carried");
                 std::fs::create_dir(&directory).expect("carried directory");
@@ -108,7 +114,7 @@ fn a_saved_tunnel_reference_is_refused_because_the_daemon_keeps_tunnels_inline()
 #[test]
 fn a_driver_the_daemon_does_not_have_is_refused_before_any_hop_is_opened() {
     let (planner, _scratch) = transports(None);
-    let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+    let mut profile = ConnectionProfile::new("docs", DbConfig::default_mongodb());
     profile.proxy_profile_id = Some(uuid::Uuid::new_v4());
 
     let failure = refusal(planner.plan(&profile, "operator-uid-1"));
@@ -405,5 +411,64 @@ mod carried {
         let mut answer = [0_u8; 2];
         stream.read_exact(&mut answer).expect("read");
         assert_eq!(&answer, b"ok");
+    }
+}
+
+#[cfg(feature = "redis")]
+mod redis_hops {
+    use super::*;
+
+    /// A host-mode Redis profile through an SSH tunnel to a bastion nothing
+    /// listens on, so a plan that gets as far as the hop fails there.
+    fn tunnelled_redis(topology: Option<&str>) -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+        if let DbConfig::Redis {
+            host,
+            topology: slot,
+            sentinel_master_name,
+            ..
+        } = &mut profile.config
+        {
+            *host = "cache.internal".to_string();
+            *slot = topology.map(str::to_string);
+            *sentinel_master_name = topology.map(|_| "mymaster".to_string());
+        }
+        profile.config.assign_ssh_tunnel(
+            Some(dbflux_core::SshTunnelConfig {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                user: "ops".to_string(),
+                auth_method: dbflux_core::SshAuthMethod::Password,
+                ssh_config_host: None,
+            }),
+            None,
+        );
+        profile
+    }
+
+    #[test]
+    fn a_standalone_redis_profile_gets_as_far_as_opening_the_hop() {
+        let (planner, _scratch) = transports(None);
+
+        let failure = refusal(planner.plan(&tunnelled_redis(None), "operator-uid-1"));
+
+        assert!(
+            !matches!(&failure, EgressFailure::Unverifiable(reason) if reason.contains("several hosts")),
+            "the one host is the hop's target: {failure}"
+        );
+    }
+
+    #[test]
+    fn a_cluster_or_sentinel_redis_profile_is_refused_before_the_hop_is_opened() {
+        let (planner, _scratch) = transports(None);
+
+        for topology in ["cluster", "sentinel"] {
+            let failure = refusal(planner.plan(&tunnelled_redis(Some(topology)), "operator-uid-1"));
+
+            assert!(
+                matches!(&failure, EgressFailure::Unverifiable(reason) if reason.contains("several hosts")),
+                "{topology}: {failure}"
+            );
+        }
     }
 }

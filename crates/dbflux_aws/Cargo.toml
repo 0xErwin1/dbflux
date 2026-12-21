@@ -17,6 +17,7 @@ workspace = true
 
 [features]
 rds-iam = ["dep:aws-sdk-rds", "dep:urlencoding"]
+test-support = ["aws-config/test-util"]
 
 [dependencies]
 urlencoding = { workspace = true, optional = true }

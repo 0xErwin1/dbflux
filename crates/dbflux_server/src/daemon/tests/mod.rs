@@ -23,7 +23,7 @@ use super::config::{
     AutoUnlock, DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_CONNECTIONS_PER_UID, DaemonMode,
     DaemonSettings, DaemonStartupError,
 };
-use super::{DaemonError, run};
+use super::{DaemonError, read_proxy_ca, run};
 use crate::args::DaemonArgs;
 
 /// A configuration file the test owns.
@@ -652,6 +652,63 @@ fn an_auto_unlock_value_the_daemon_does_not_know_is_refused() {
         "{error}"
     );
     assert!(error.to_string().contains("physical-tpm"), "{error}");
+}
+
+#[test]
+fn no_proxy_ca_file_means_the_public_roots_only() {
+    let fixture = ConfigFixture::new();
+
+    let settings = fixture
+        .load(&valid_body_with(""))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.proxy_ca_file(), None);
+    assert_eq!(read_proxy_ca(&settings).expect("nothing to read"), None);
+}
+
+#[test]
+fn a_proxy_ca_file_with_a_certificate_is_read() {
+    let fixture = ConfigFixture::new();
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().expect("key");
+    let pem = params.self_signed(&key).expect("certificate").pem();
+    let path = fixture.directory().join("proxy-ca.pem");
+    fs::write(&path, &pem).expect("write the bundle");
+    let settings = fixture
+        .load(&valid_body_with(&format!(
+            "proxy_ca_file = \"{}\"",
+            path.display()
+        )))
+        .expect("a valid configuration");
+
+    let read = read_proxy_ca(&settings).expect("the bundle is accepted");
+
+    assert_eq!(read, Some(pem.into_bytes()));
+}
+
+#[test]
+fn a_proxy_ca_file_that_cannot_be_read_or_holds_no_certificate_stops_the_daemon() {
+    let fixture = ConfigFixture::new();
+    let missing = fixture.directory().join("missing-ca.pem");
+    let empty = fixture.directory().join("empty-ca.pem");
+    fs::write(&empty, "not a certificate\n").expect("write the file");
+
+    for path in [missing, empty] {
+        let settings = fixture
+            .load(&valid_body_with(&format!(
+                "proxy_ca_file = \"{}\"",
+                path.display()
+            )))
+            .expect("the path is accepted by the parser");
+        assert_eq!(settings.proxy_ca_file(), Some(path.as_path()));
+
+        let error = read_proxy_ca(&settings).expect_err("the bundle is refused");
+
+        let message = error.to_string();
+        assert!(message.contains("proxy_ca_file"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+    }
 }
 
 #[test]

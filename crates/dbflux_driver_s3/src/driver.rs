@@ -15,7 +15,7 @@ use aws_sdk_s3::types::{
     VersioningConfiguration,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use dbflux_aws::egress::AwsEgress;
+use dbflux_aws::egress::{AwsEgress, CredentialSource};
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
     BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketEncryption, BucketInfo,
@@ -382,8 +382,15 @@ fn build_client(
 ) -> Result<Client, DbError> {
     egress.check_endpoint(config.endpoint.as_deref())?;
 
-    let sdk_config =
-        runtime().block_on(egress.load_sdk_config(&config.region, config.profile.as_deref()))?;
+    let credentials = match (&config.access_key_id, secret_access_key) {
+        (Some(_), Some(_)) => CredentialSource::Supplied,
+        _ => CredentialSource::Chain,
+    };
+    let sdk_config = runtime().block_on(egress.load_sdk_config_with(
+        &config.region,
+        config.profile.as_deref(),
+        credentials,
+    ))?;
 
     let mut builder = S3ConfigBuilder::from(&sdk_config);
 
@@ -2079,7 +2086,8 @@ mod tests {
     mod strict_egress {
         use std::sync::Arc;
 
-        use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING};
+        use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING, SharedConfigHome};
+        use dbflux_core::secrecy::SecretString;
         use dbflux_core::{
             ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
             ProvidedStream, StreamDialer, TransportKind, TransportRoute,
@@ -2192,6 +2200,73 @@ mod tests {
                 .expect("refused");
             let text = message(error);
             assert!(text.contains(STRICT_EGRESS_TLS_SETTING), "{text}");
+        }
+
+        /// A strict egress that reads a shared config file of its own, so no test
+        /// touches the process environment.
+        struct SharedConfig {
+            _directory: tempfile::TempDir,
+            egress: AwsEgress,
+        }
+
+        impl SharedConfig {
+            fn new(config: &str) -> Self {
+                let directory = tempfile::tempdir().expect("temp dir");
+                let config_path = directory.path().join("config");
+                std::fs::write(&config_path, config).expect("config");
+                let egress =
+                    AwsEgress::strict().with_shared_config(SharedConfigHome::new(&config_path));
+                Self {
+                    _directory: directory,
+                    egress,
+                }
+            }
+        }
+
+        const RISKY_DEFAULT: &str = "[profile default]\ncredential_process = /bin/true\n";
+
+        #[test]
+        fn static_keys_skip_the_credential_process_check_under_strict_egress() {
+            let config_home = SharedConfig::new(RISKY_DEFAULT);
+            let config = static_config();
+            let secret = SecretString::from("secret".to_string());
+            build_client(&config, Some(&secret), &config_home.egress)
+                .expect("static keys never read the default profile");
+        }
+
+        #[test]
+        fn without_static_keys_a_credential_process_is_refused_under_strict_egress() {
+            let config_home = SharedConfig::new(RISKY_DEFAULT);
+            let mut config = static_config();
+            config.access_key_id = None;
+            let error = build_client(&config, None, &config_home.egress).expect_err("refused");
+            assert!(message(error).contains("credential_process"));
+
+            let mut keyless = static_config();
+            keyless.access_key_id = Some("AKIATEST".to_string());
+            let error = build_client(&keyless, None, &config_home.egress).expect_err("refused");
+            assert!(message(error).contains("credential_process"));
+        }
+
+        #[test]
+        fn an_endpoint_in_the_shared_config_is_refused_even_with_static_keys() {
+            let config_home = SharedConfig::new(
+                "[profile default]\ncredential_process = /bin/true\nendpoint_url = https://example.com\n",
+            );
+            let secret = SecretString::from("secret".to_string());
+            let error = build_client(&static_config(), Some(&secret), &config_home.egress)
+                .expect_err("refused");
+            assert!(message(error).contains("endpoint_url"));
+        }
+
+        fn static_config() -> super::super::S3ProfileConfig {
+            super::super::S3ProfileConfig {
+                region: "us-east-1".to_string(),
+                profile: None,
+                access_key_id: Some("AKIATEST".to_string()),
+                endpoint: None,
+                path_style: false,
+            }
         }
 
         #[test]

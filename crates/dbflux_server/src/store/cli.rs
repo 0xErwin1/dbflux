@@ -13,12 +13,14 @@ use secrecy::SecretString;
 use super::file::Store;
 use super::tty;
 use super::{Passphrase, StoreError};
-use crate::args::{StoreCommand, StoreInitArgs, StoreSetArgs};
+use crate::args::{StoreCommand, StoreInitArgs, StoreListArgs, StoreRemoveArgs, StoreSetArgs};
 
 pub fn run(command: StoreCommand) -> i32 {
     let result = match command {
         StoreCommand::Init(arguments) => init(&arguments),
         StoreCommand::Set(arguments) => set(&arguments),
+        StoreCommand::Remove(arguments) => remove(&arguments),
+        StoreCommand::List(arguments) => list(&arguments),
     };
     match result {
         Ok(()) => 0,
@@ -81,6 +83,42 @@ fn set(arguments: &StoreSetArgs) -> Result<(), StoreError> {
     let secret = secret_string(secret)?;
 
     unlocked.set(&arguments.profile, &arguments.name, &secret)
+}
+
+/// Removes one named entry bound to a profile. The passphrase comes from the
+/// terminal like every other command's; the entry's value is never read.
+fn remove(arguments: &StoreRemoveArgs) -> Result<(), StoreError> {
+    mark_process_non_dumpable()?;
+
+    if !tty::stdin_is_terminal() {
+        return Err(StoreError::NotATerminal);
+    }
+
+    let passphrase = read_sensitive_line("Store passphrase: ")?;
+    let unlocked = Store::unlock(&arguments.store, &Passphrase::new(passphrase.to_vec()))?;
+    unlocked.remove_entry(&arguments.profile, &arguments.name)
+}
+
+/// Prints `profile id<TAB>name` for each entry, optionally of one profile.
+fn list(arguments: &StoreListArgs) -> Result<(), StoreError> {
+    mark_process_non_dumpable()?;
+
+    if !tty::stdin_is_terminal() {
+        return Err(StoreError::NotATerminal);
+    }
+
+    let passphrase = read_sensitive_line("Store passphrase: ")?;
+    let unlocked = Store::unlock(&arguments.store, &Passphrase::new(passphrase.to_vec()))?;
+    for (profile_id, name) in unlocked.entry_names()? {
+        if arguments
+            .profile
+            .as_deref()
+            .is_none_or(|wanted| wanted == profile_id)
+        {
+            println!("{profile_id}\t{name}");
+        }
+    }
+    Ok(())
 }
 
 /// Turns the secret the reader returned into the [`SecretString`] the store

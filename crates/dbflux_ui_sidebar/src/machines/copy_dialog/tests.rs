@@ -114,9 +114,22 @@ fn open_dialog(
     store: StoreState,
     reply: OperatorReply,
 ) -> (Opened, &mut VisualTestContext) {
+    open_dialog_through(cx, profile, None, store, reply)
+}
+
+fn open_dialog_through(
+    cx: &mut TestAppContext,
+    profile: ConnectionProfile,
+    proxy: Option<dbflux_core::ProxyProfile>,
+    store: StoreState,
+    reply: OperatorReply,
+) -> (Opened, &mut VisualTestContext) {
     let profile_id = profile.id;
     let state = test_app_state(cx);
     state.update(cx, |state, _| {
+        if let Some(proxy) = proxy {
+            state.add_proxy(proxy);
+        }
         let _save = state.add_profile_in_folder(profile, None);
     });
     let machine = ScriptedMachine::new(answers(store, reply));
@@ -369,6 +382,39 @@ fn a_connection_that_reads_this_computer_is_blocked_and_sends_nothing(cx: &mut T
             panic!("not loaded");
         };
         assert_eq!(loaded.preview.refusals.len(), 1);
+        assert!(!dialog.can_copy(cx));
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    window.run_until_parked();
+    assert!(sent_copy(&opened.machine).is_none());
+}
+
+#[gpui::test]
+fn a_proxy_login_in_clear_is_a_blocking_reason_and_sends_nothing(cx: &mut TestAppContext) {
+    let mut proxy = dbflux_core::ProxyProfile::new("corp-http", dbflux_core::ProxyKind::Http);
+    proxy.host = "proxy.corp".to_string();
+    proxy.auth = dbflux_core::ProxyAuth::Basic {
+        username: "jon".to_string(),
+    };
+    let mut profile = postgres("db.example.com");
+    profile.proxy_profile_id = Some(proxy.id);
+    let (opened, window) =
+        open_dialog_through(cx, profile, Some(proxy), StoreState::Unlocked, copied());
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        let [refusal] = loaded.preview.refusals.as_slice() else {
+            panic!("one blocking reason: {:?}", loaded.preview.refusals);
+        };
+        assert_eq!(
+            refusal.kind,
+            dbflux_machine_link::ReferenceKind::ClearProxyLogin
+        );
+        let (title, body) = super::view::refusal_text(refusal);
+        assert!(title.contains("corp-http"), "{title}");
+        assert!(body.contains("HTTP") && body.contains("HTTPS"), "{body}");
         assert!(!dialog.can_copy(cx));
     });
     opened.dialog.update(window, |dialog, cx| dialog.copy(cx));

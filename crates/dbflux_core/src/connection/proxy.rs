@@ -85,6 +85,23 @@ impl ProxyProfile {
         }
     }
 
+    /// Why this profile's login cannot be sent, when it would cross the hop
+    /// to the proxy in clear: HTTP Basic over `http` and the SOCKS5
+    /// username/password method both do. Credentials are only accepted over
+    /// an HTTPS proxy. The text names the proxy and the scheme, never the
+    /// login.
+    pub fn clear_login_refusal(&self) -> Option<String> {
+        (matches!(self.auth, ProxyAuth::Basic { .. }) && self.kind != ProxyKind::Https).then(|| {
+            format!(
+                "the proxy '{}' has a login and its scheme is {}, which sends the password in \
+                 clear to the proxy; credentials are only sent over an HTTPS proxy, so use an \
+                 HTTPS proxy, drop the login, or use an SSH tunnel",
+                self.name,
+                self.kind.label()
+            )
+        })
+    }
+
     pub fn secret_ref(&self) -> String {
         crate::storage::secrets::proxy_secret_ref(&self.id)
     }
