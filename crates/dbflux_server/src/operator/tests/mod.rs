@@ -22,6 +22,8 @@ mod limits;
 #[cfg(feature = "postgres")]
 mod paging;
 mod policy;
+#[cfg(feature = "postgres")]
+mod profile_admin;
 mod profile_copy;
 #[cfg(feature = "postgres")]
 mod proxy;

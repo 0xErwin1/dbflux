@@ -4,7 +4,10 @@
 //! Colors are sourced entirely from `BannerColors` — no hardcoded hex values.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ElementId, FontWeight, Hsla, SharedString, Window, div};
+use gpui::{
+    AnyElement, App, ElementId, Font, FontWeight, Hsla, SharedString, StyledText, TextRun, Window,
+    div,
+};
 use gpui_component::ActiveTheme;
 
 use crate::icon::IconSource;
@@ -34,6 +37,91 @@ impl BannerVariant {
     }
 }
 
+/// One run of a banner body: plain text, or a code span the banner sets in
+/// the editor (monospace) font.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodySegment {
+    text: SharedString,
+    code: bool,
+}
+
+impl BodySegment {
+    pub fn plain(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            code: false,
+        }
+    }
+
+    pub fn code(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            code: true,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_code(&self) -> bool {
+        self.code
+    }
+
+    /// Cuts `text` around every occurrence of `code`, marking each occurrence
+    /// as a code span. An empty `code` marks nothing.
+    pub fn split_code(text: &str, code: &str) -> Vec<Self> {
+        let mut segments = Vec::new();
+        let mut rest = text;
+        while !code.is_empty() {
+            let Some(at) = rest.find(code) else { break };
+            if at > 0 {
+                segments.push(Self::plain(rest[..at].to_string()));
+            }
+            segments.push(Self::code(code.to_string()));
+            rest = &rest[at + code.len()..];
+        }
+        if !rest.is_empty() {
+            segments.push(Self::plain(rest.to_string()));
+        }
+        segments
+    }
+}
+
+enum Body {
+    Plain(SharedString),
+    Segments(Vec<BodySegment>),
+}
+
+/// The body text and the style runs that set code spans in `mono_family`.
+fn segment_runs(
+    segments: &[BodySegment],
+    base: &Font,
+    mono_family: &SharedString,
+    color: Hsla,
+) -> (SharedString, Vec<TextRun>) {
+    let mut mono = base.clone();
+    mono.family = mono_family.clone();
+    let text: String = segments.iter().map(|segment| segment.text()).collect();
+    let runs = segments
+        .iter()
+        .filter(|segment| !segment.text().is_empty())
+        .map(|segment| TextRun {
+            len: segment.text().len(),
+            font: if segment.is_code() {
+                mono.clone()
+            } else {
+                base.clone()
+            },
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        })
+        .collect();
+    (text.into(), runs)
+}
+
 /// A stateless notification banner with leading icon, title, optional body,
 /// optional monospace pre-block, and optional trailing action slot.
 ///
@@ -50,7 +138,7 @@ pub struct BannerBlock {
     icon: Option<AnyElement>,
     fallback_icon: Option<IconSource>,
     title: SharedString,
-    body: Option<SharedString>,
+    body: Option<Body>,
     pre_block: Option<SharedString>,
     actions: Option<AnyElement>,
     id: Option<ElementId>,
@@ -93,7 +181,14 @@ impl BannerBlock {
 
     /// Add a secondary descriptive line below the title.
     pub fn with_body(mut self, text: impl Into<SharedString>) -> Self {
-        self.body = Some(text.into());
+        self.body = Some(Body::Plain(text.into()));
+        self
+    }
+
+    /// Like [`Self::with_body`], with code spans set in the editor font.
+    /// Replaces any body set before it.
+    pub fn with_body_segments(mut self, segments: impl IntoIterator<Item = BodySegment>) -> Self {
+        self.body = Some(Body::Segments(segments.into_iter().collect()));
         self
     }
 
@@ -111,7 +206,7 @@ impl BannerBlock {
 }
 
 impl RenderOnce for BannerBlock {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let accent = self.variant.accent(cx);
         let theme = cx.theme();
         let text_color = theme.foreground;
@@ -153,12 +248,19 @@ impl RenderOnce for BannerBlock {
                     .child(self.title),
             )
             .when_some(self.body, |el, body| {
-                el.child(
-                    div()
-                        .text_size(FontSizes::BASE)
-                        .text_color(text_color)
-                        .child(body),
-                )
+                let body = match body {
+                    Body::Plain(text) => div().child(text),
+                    Body::Segments(segments) => {
+                        let (text, runs) = segment_runs(
+                            &segments,
+                            &window.text_style().font(),
+                            &crate::fonts::editor_family(cx),
+                            text_color,
+                        );
+                        div().child(StyledText::new(text).with_runs(runs))
+                    }
+                };
+                el.child(body.text_size(FontSizes::BASE).text_color(text_color))
             })
             .when_some(self.pre_block, |el, pre| {
                 el.child(
@@ -199,3 +301,6 @@ impl RenderOnce for BannerBlock {
         crate::selector::with_optional_id(banner, self.id)
     }
 }
+
+#[cfg(test)]
+mod tests;

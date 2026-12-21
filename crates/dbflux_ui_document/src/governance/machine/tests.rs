@@ -876,6 +876,62 @@ fn a_machine_notification_selects_its_call_in_the_open_view(cx: &mut TestAppCont
     });
 }
 
+#[gpui::test]
+fn a_request_to_show_a_machine_selects_its_source_in_the_open_view(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+
+    window.update(|_, cx| McpApprovalsView::request_machine_source(opened.machine_id.clone(), cx));
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        assert_eq!(
+            opened.view.read(cx).machines.filter,
+            SourceFilter::Only(Origin::Machine {
+                id: opened.machine_id.clone()
+            })
+        );
+    });
+}
+
+#[gpui::test]
+fn a_view_opened_after_the_request_starts_on_the_machines_source(cx: &mut TestAppContext) {
+    use crate::keyboard_test_support::init_keyboard_runtime;
+
+    init_keyboard_runtime(cx);
+    cx.update(|cx| McpApprovalsView::request_machine_source("machine-7".to_string(), cx));
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+
+    window.update(|_, cx| {
+        assert_eq!(
+            opened.view.read(cx).machines.filter,
+            SourceFilter::Only(Origin::Machine {
+                id: "machine-7".to_string()
+            })
+        );
+    });
+}
+
+#[gpui::test]
+fn a_request_to_show_a_machine_is_taken_once(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    window.update(|_, cx| McpApprovalsView::request_machine_source(opened.machine_id.clone(), cx));
+    window.run_until_parked();
+    window.update(|_, cx| {
+        opened
+            .view
+            .update(cx, |view, cx| view.set_filter(SourceFilter::All, cx));
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        assert_eq!(
+            opened.view.read(cx).machines.filter,
+            SourceFilter::All,
+            "the chosen filter is not reset by a request already followed"
+        );
+    });
+}
+
 #[test]
 fn a_statement_is_laid_out_on_lines_without_changing_a_character() {
     use super::plan_layout::lay_out;

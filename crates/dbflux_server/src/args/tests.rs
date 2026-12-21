@@ -194,6 +194,51 @@ fn store_init_parses_with_its_default_path() {
 }
 
 #[cfg(unix)]
+#[test]
+fn store_remove_names_the_entry_and_the_profile_it_is_bound_to() {
+    let parsed = parse(&["store", "remove", "password", "--profile", "p-1"])
+        .expect("remove takes an entry and a profile");
+
+    let ServerCommand::Store(store) = parsed.command else {
+        panic!("the store is its own command");
+    };
+    let super::StoreCommand::Remove(remove) = store.command else {
+        panic!("remove is a store subcommand");
+    };
+    assert_eq!(remove.name, "password");
+    assert_eq!(remove.profile, "p-1");
+    assert_eq!(
+        remove.store,
+        PathBuf::from(crate::store::DEFAULT_STORE_PATH)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_remove_without_a_profile_is_refused_at_parse_time() {
+    assert!(
+        parse(&["store", "remove", "password"]).is_err(),
+        "an entry is addressed by its profile and its name"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_list_takes_a_path_and_an_optional_profile() {
+    let parsed = parse(&["store", "list", "--store", "/srv/s.db", "--profile", "p-1"])
+        .expect("list is a store subcommand");
+
+    let ServerCommand::Store(store) = parsed.command else {
+        panic!("the store is its own command");
+    };
+    let super::StoreCommand::List(list) = store.command else {
+        panic!("list is a store subcommand");
+    };
+    assert_eq!(list.store, PathBuf::from("/srv/s.db"));
+    assert_eq!(list.profile.as_deref(), Some("p-1"));
+}
+
+#[cfg(unix)]
 fn init_arguments(extra: &[&str]) -> Result<super::StoreInitArgs, clap::Error> {
     let mut arguments = vec!["store", "init"];
     arguments.extend_from_slice(extra);

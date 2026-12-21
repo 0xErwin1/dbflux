@@ -10,7 +10,7 @@ pub use badge::{
     Badge, BadgeTone, EnvTag, environment_badge_tone, environment_definition_tag_text,
     environment_label, environment_short_label, environment_tone_badge,
 };
-pub use banner::{BannerBlock, BannerVariant};
+pub use banner::{BannerBlock, BannerVariant, BodySegment};
 pub use bolt::primitives::{
     Chamfer, ChamferColors, ChamferCorners, ChamferEdge, ChamferFillKind, ChamferRing, DividerTone,
     FOCUS_MARKER_SELECTOR, FOCUS_RING_SELECTOR, FocusShape, Icon, Kbd, KbdTone, Label,

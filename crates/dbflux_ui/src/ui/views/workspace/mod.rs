@@ -8,6 +8,7 @@ mod keyboard_coverage_tests;
 mod notifications;
 mod pane_actions;
 pub mod pipeline;
+mod remote_admin;
 mod render;
 mod shell;
 use actions::TabPlacement;
@@ -61,7 +62,8 @@ use dbflux_core::{ExecutionContext, QueryLanguage};
 use dbflux_ui_base::toast::{Toast, ToastGlobal, ToastHost, copy_action, now_hms};
 use dbflux_ui_sidebar::{
     CopyConnectionDialog, CopyMachineEvent, LinkMachineDialog, MachinesPanelEvent,
-    PinProblemDialog, Sidebar, SidebarEvent, SidebarTab, UnlinkMachineDialog, UnlockMachineDialog,
+    PinProblemDialog, RemoteAdminEvent, RemoveRemoteProfileDialog, ReplaceRemoteSecretDialog,
+    Sidebar, SidebarEvent, SidebarTab, UnlinkMachineDialog, UnlockMachineDialog,
 };
 use dbflux_ui_windows::connection_manager::ConnectionManagerWindow;
 use gpui::prelude::FluentBuilder;
@@ -404,6 +406,8 @@ pub struct Workspace {
     unlink_machine_dialog: Entity<UnlinkMachineDialog>,
     copy_machine_dialog: Entity<CopyConnectionDialog>,
     unlock_machine_dialog: Entity<UnlockMachineDialog>,
+    remove_remote_profile_dialog: Entity<RemoveRemoteProfileDialog>,
+    replace_remote_secret_dialog: Entity<ReplaceRemoteSecretDialog>,
     pin_problem_dialog: Entity<PinProblemDialog>,
     /// SSH tunnel passphrase modal.
     modal_tunnel_auth: Entity<crate::ui::overlays::modals::ModalTunnelAuth>,
@@ -607,6 +611,26 @@ impl Workspace {
         let pin_problem_dialog = cx.new(|cx| PinProblemDialog::new(machines_panel.clone(), cx));
         let unlock_machine_dialog =
             cx.new(|cx| UnlockMachineDialog::new(machines_panel.clone(), window, cx));
+        let remove_remote_profile_dialog =
+            cx.new(|cx| RemoveRemoteProfileDialog::new(machines_panel.clone(), window, cx));
+        let replace_remote_secret_dialog =
+            cx.new(|cx| ReplaceRemoteSecretDialog::new(machines_panel.clone(), window, cx));
+        cx.subscribe_in(
+            &remove_remote_profile_dialog,
+            window,
+            |this, _, event: &RemoteAdminEvent, window, cx| {
+                this.follow_remote_admin(event, window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &replace_remote_secret_dialog,
+            window,
+            |this, _, event: &RemoteAdminEvent, window, cx| {
+                this.follow_remote_admin(event, window, cx)
+            },
+        )
+        .detach();
         let copy_machine_dialog = cx.new(|cx| {
             CopyConnectionDialog::new(machines_panel.clone(), app_state.clone(), window, cx)
         });
@@ -1647,6 +1671,18 @@ impl Workspace {
                     this.copy_machine_dialog
                         .update(cx, |dialog, cx| dialog.open(*profile_id, window, cx));
                 }
+                SidebarEvent::RequestRemoveRemoteProfile { profile_id } => {
+                    if let Some(target) = this.remote_admin_target(*profile_id, cx) {
+                        this.remove_remote_profile_dialog
+                            .update(cx, |dialog, cx| dialog.open(target, window, cx));
+                    }
+                }
+                SidebarEvent::RequestReplaceRemoteSecret { profile_id } => {
+                    if let Some(target) = this.remote_admin_target(*profile_id, cx) {
+                        this.replace_remote_secret_dialog
+                            .update(cx, |dialog, cx| dialog.open(target, window, cx));
+                    }
+                }
                 SidebarEvent::RequestExportConnection { profile_id } => {
                     this.open_export_connection_modal(*profile_id, window, cx);
                 }
@@ -2015,6 +2051,8 @@ impl Workspace {
             unlink_machine_dialog,
             copy_machine_dialog,
             unlock_machine_dialog,
+            remove_remote_profile_dialog,
+            replace_remote_secret_dialog,
             pin_problem_dialog,
             modal_tunnel_auth,
             modal_import_dashboard,
@@ -2659,6 +2697,8 @@ impl Workspace {
             || self.unlink_machine_dialog.read(cx).is_visible()
             || self.copy_machine_dialog.read(cx).is_visible()
             || self.unlock_machine_dialog.read(cx).is_visible()
+            || self.remove_remote_profile_dialog.read(cx).is_visible()
+            || self.replace_remote_secret_dialog.read(cx).is_visible()
             || self.pin_problem_dialog.read(cx).is_visible()
         {
             return Some(ContextId::TextInput);

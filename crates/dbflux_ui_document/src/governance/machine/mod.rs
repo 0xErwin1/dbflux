@@ -38,6 +38,14 @@ use super::McpApprovalsView;
 #[cfg(test)]
 mod tests;
 
+/// A request, from outside the view, to show the calls of one machine: the
+/// machine whose source chip should be selected. The view takes it when it
+/// opens and whenever one is made while it is open.
+#[derive(Default)]
+pub(super) struct MachineSourceRequest(Option<String>);
+
+impl gpui::Global for MachineSourceRequest {}
+
 /// Whether a machine can be asked, and what its link says when it cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Reach {
@@ -212,6 +220,25 @@ impl McpApprovalsView {
             follower::MachineApprovalFollower::new(app_state, host, cx)
         })
         .into_any()
+    }
+
+    /// Asks the approvals view, open or about to open, to show only the calls
+    /// of `machine_id`, as its source chip does.
+    pub fn request_machine_source(machine_id: String, cx: &mut gpui::App) {
+        cx.set_global(MachineSourceRequest(Some(machine_id)));
+    }
+
+    /// Selects the source of the machine a request named, once.
+    pub(super) fn take_machine_source_request(&mut self, cx: &mut Context<Self>) {
+        let Some(machine_id) = cx
+            .try_global::<MachineSourceRequest>()
+            .and_then(|request| request.0.clone())
+        else {
+            return;
+        };
+        cx.set_global(MachineSourceRequest(None));
+        self.machines.filter = SourceFilter::Only(Origin::Machine { id: machine_id });
+        cx.notify();
     }
 
     /// The label and tone of a classification a machine named. A name this

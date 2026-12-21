@@ -81,6 +81,8 @@ argument, and `--store <PATH>` names the file.
 ```bash
 dbflux-server store init --store /var/lib/dbflux/store.dbf
 dbflux-server store set db-password --profile <PROFILE-ID> --store /var/lib/dbflux/store.dbf
+dbflux-server store list --store /var/lib/dbflux/store.dbf
+dbflux-server store remove db-password --profile <PROFILE-ID> --store /var/lib/dbflux/store.dbf
 ```
 
 `store init` creates an empty store and refuses to touch a path that is already
@@ -95,6 +97,16 @@ publishes the next generation of the file atomically and syncs the directory
 that holds it. When that sync fails after the file was replaced, the command
 exits non-zero with an error saying the new content is in place but may not
 survive a crash; run it again once the directory is reachable.
+
+`store list` prints `<profile-id><TAB><entry-name>` for each entry (add `--profile <ID>`
+to show one profile's), never a value, and `store remove` deletes one entry; a name
+the store does not hold is refused with exit code 2 and the file is not rewritten.
+Both ask for the passphrase on a terminal and are the offline way to revoke a
+credential, for a daemon that is down or an operator without the desktop. Neither
+refuses while the daemon runs: the store's file lock orders their write against the
+daemon's, exactly as it orders `store set`, and the daemon reads the new generation
+on its next resolution. Removing a whole connection with what is stored for it is
+`remove_profile` (see Administering a connection).
 
 The file is tamper-evident: a modified, spliced, reordered or truncated record
 and, while the daemon runs, an older copy of the file are refused. Reading an
@@ -804,6 +816,77 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `approval_detail` | `get_pending_approval`: the redacted plan of a pending execution, its rule, what it runs as, and a read-only estimate and sample of the rows it touches. |
 | `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
+| `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
+
+### Administering a connection
+
+A client that declares `profile_admin` can remove a connection from the machine and
+replace one of its stored credentials. The desktop sends one request and the machine
+decides; every refusal says why and applies nothing.
+
+`profile_impact {profile_id}` reads what a removal or a replacement would touch and
+changes nothing: the connection's name, driver and environment, the executions
+waiting for a person on it, the agents a policy assignment binds to it (with their
+roles, policies and whether one asks for approval), the credentials it carries
+(`stored` is `null` while the store is locked, and `detail` names the database user
+and host or the tunnel user and host, never a value), the inline tunnel's host, how
+many operator sessions are open on it, and, for a production connection, the
+challenge to type its name against.
+
+`remove_profile {profile_id, confirmation?}` deletes the connection and what is
+stored for it. In this order:
+
+1. A **production** connection needs its name typed. The daemon issues the challenge
+   (a single-use token bound to the protocol connection and the connection, the
+   connection's name as the phrase, `production_removal` as the reason, 120 s) in
+   `profile_impact` or in the refusal that asks for it (`confirmation_required`), and
+   checks the answer itself: a wrong phrase, another connection's token, a replay or
+   an expired token answers `confirmation_refused` with a fresh challenge, and the
+   token is spent. A client that did not declare `typed_confirmation` can never remove
+   a production connection. Other environments need no phrase.
+2. Pending approvals refuse the removal: the reply is `removal_refused` with code
+   `approvals_pending` and the pending calls. The check is made again under the
+   profile registry's write lock, at the moment of removal.
+3. A locked store refuses it with `secrets_locked` (`store_not_initialized` when
+   there is no store) when the connection holds stored credentials; a connection that
+   holds none is removed whatever the store's state.
+4. The audit row (`operator_remove_profile`, with the uid, the connection and the ids
+   of the agents bound to it, never a value) is written **before anything is
+   deleted**; a row that cannot be written answers `audit_unavailable` and applies
+   nothing.
+5. The profile row and the saved proxy row only this connection used are deleted,
+   then every store entry of the connection. A store that cannot sync its directory
+   leaves the removal in place with a `warning`; a store that cannot be written after
+   the row is gone says which credentials remain (and writes a second audit row)
+   so they can be removed with `dbflux-server store remove`.
+6. The connection's operator sessions and every agent's sessions on it are closed,
+   and `profile_removed` is pushed.
+
+Policy assignments are **reported, never edited**: an assignment to the removed
+connection stays and matches nothing, so the agents bound to it are refused on their
+next call because the connection no longer exists. The reply carries how many there
+were (`agents_bound`).
+
+`replace_secret {profile_id, kind, value, second_value?}` overwrites one credential.
+The kinds are `database_password`, `tunnel_password`, `tunnel_private_key` (key text;
+`second_value` is its passphrase, and a key sent without one removes the old key's),
+`proxy_password` and `tls_client_certificate` (`value` is the certificate and
+`second_value` its key, written together in one publication). Only kinds the
+connection carries are accepted (`secret_not_carried`): a database password the
+connection reads from the store, a tunnel with that authentication method, a saved
+proxy with authentication, and key and certificate content the connection reads from
+the store. A value of the wrong shape (empty, a key that is not PEM, an OpenSSH key
+for TLS, a certificate without its key) answers `invalid_request` naming the rule and
+never quoting the value. A locked store answers `secrets_locked`. The audit row
+(`operator_replace_secret`) is written before the store, names the kind and carries no
+value, length or text of one; the value is held in zeroizing strings from the frame to
+the store and appears in no log, audit row, error or event. After the store is written,
+the connection's operator sessions and every agent's sessions on it are closed, so the
+next connection resolves the new value; calls waiting for approval resolve it when they
+run. `secret_replaced` is pushed with the kind only.
+
+`profile_removed {profile_id}` and `secret_replaced {profile_id, kind}` are push
+events for the other desktops linked to the machine; they carry no name and no value.
 
 ### The driver tunnel
 
@@ -1001,7 +1084,9 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `audit_unavailable` | The action's audit row could not be written within 6 s: a copy, unlock, approval or rejection is reported failed (an approval or rejection stays applied). A statement or driver request is different, see [A statement that ran without its audit row](#a-statement-that-ran-without-its-audit-row). |
 | `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
 | `not_supported` | The driver does not implement the granular schema call. |
-| `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes. |
+| `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes, or a replacement's value has the wrong shape. |
+| `approvals_pending` | Executions are waiting for a person on the connection; answered as `removal_refused` with the list. |
+| `secret_not_carried` | The connection does not carry the kind of credential `replace_secret` named. |
 | `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
 | `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, has a login over `http` or `socks5`, or is not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
@@ -1597,6 +1682,33 @@ The prompt follows the store's pushed status: a store unlocked elsewhere closes 
 and a machine with no store says how to create one (`dbflux-server store init`) and
 turns into the unlock prompt when the store appears. The passphrase field is a secret
 input, hidden from UI automation.
+
+### Removing a connection and replacing its secrets
+
+A connection of a machine has **Replace secret…** and **Remove from machine…** in its
+row menu, connected or not, when the machine advertises `profile_admin`. Both open a
+dialog that first asks the machine what the operation touches (`profile_impact`).
+
+**Remove from machine…** lists what is removed on the machine (the connection, its
+stored secrets, the inline tunnel only it uses), what is not touched (the database,
+other connections, any copy on this computer, audit rows already written) and what it
+affects: pending approvals (they refuse the removal, and the refusal lists them with
+**Open approvals**), the agents bound by policy (their next call is refused; the policy
+is not edited), the audit row, and that it cannot be undone from here. A production
+connection also asks for its name: the button stays off until what is typed is exactly
+the name, and the machine checks it again. The request keeps running if the dialog is
+closed; the row is dimmed with "removing" until the machine answers, the result is a
+notification, and the row leaves the tree when the machine confirms. Every other
+connection of the machine's list reloads when any desktop removes one.
+
+**Replace secret…** lists the five kinds with what each belongs to and whether the
+machine stores it, never a value, and offers the ones the connection carries. The value
+is typed once in a secret input (key and certificate content in multi-line ones). Its
+shape is checked on this computer with the machine's own rules before anything is sent.
+The inputs are cleared the moment the request is sent, so a refused replacement
+(`secrets_locked`, `audit_unavailable`, an unreachable machine) keeps nothing of the
+value and the operator enters it again. Open sessions on the connection are closed,
+agents' included, and the next connection uses the new value.
 
 ### Approvals from a machine
 
