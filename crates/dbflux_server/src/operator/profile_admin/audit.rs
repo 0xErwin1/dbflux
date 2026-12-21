@@ -5,26 +5,33 @@
 
 use dbflux_core::ConnectionProfile;
 use dbflux_core::observability::EventOrigin;
-use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
+use dbflux_core::observability::types::{EventOutcome, EventRecord, EventSeverity};
 use dbflux_ipc::daemon_socket::SecretKind;
 
 use crate::operator::audit::operator_actor;
 
-fn base(uid: u32, action: &str, outcome: EventOutcome, profile_id: &str) -> EventRecord {
-    EventRecord::new(
+fn base(
+    uid: u32,
+    action: &str,
+    outcome: EventOutcome,
+    profile_id: &str,
+    summary: String,
+) -> EventRecord {
+    EventRecord::config(
         chrono::Utc::now().timestamp_millis(),
         if outcome == EventOutcome::Success {
             EventSeverity::Info
         } else {
             EventSeverity::Warn
         },
-        EventCategory::Config,
         outcome,
+        summary,
+        "connection_profile",
+        profile_id,
     )
     .with_action(action)
     .with_origin(EventOrigin::local())
     .with_actor_id(operator_actor(uid))
-    .with_object_ref("connection_profile", profile_id)
 }
 
 /// A connection removed from the machine, written before anything is deleted.
@@ -40,13 +47,13 @@ pub(super) fn removal_event(
         "operator_remove_profile",
         EventOutcome::Success,
         &profile_id,
+        format!(
+            "Operator uid {uid} removed profile '{}' ({profile_id}) with the credentials stored \
+                 for it; {} agent(s) are still bound to it by policy",
+            profile.name,
+            agents_bound.len()
+        ),
     )
-    .with_summary(format!(
-        "Operator uid {uid} removed profile '{}' ({profile_id}) with the credentials stored \
-             for it; {} agent(s) are still bound to it by policy",
-        profile.name,
-        agents_bound.len()
-    ))
     .with_details_json(
         serde_json::json!({
             "profile_id": profile_id,
@@ -72,12 +79,12 @@ pub(super) fn removal_refused_event(
         "operator_remove_profile",
         EventOutcome::Failure,
         &profile_id,
+        format!(
+            "Operator uid {uid} tried to remove profile '{}' ({profile_id}) and the daemon \
+                 refused it: {detail}",
+            profile.name
+        ),
     )
-    .with_summary(format!(
-        "Operator uid {uid} tried to remove profile '{}' ({profile_id}) and the daemon \
-             refused it: {detail}",
-        profile.name
-    ))
     .with_error(code, "the removal was refused")
 }
 
@@ -94,12 +101,12 @@ pub(super) fn removal_leftover_event(
         "operator_remove_profile",
         EventOutcome::Failure,
         profile_id,
+        format!(
+            "Operator uid {uid} removed profile '{name}' ({profile_id}) but the credentials \
+                 stored for it could not all be removed ({reason}); remove them with `dbflux-server \
+                 store remove`"
+        ),
     )
-    .with_summary(format!(
-        "Operator uid {uid} removed profile '{name}' ({profile_id}) but the credentials \
-             stored for it could not all be removed ({reason}); remove them with `dbflux-server \
-             store remove`"
-    ))
     .with_error(
         "removal_incomplete",
         "stored credentials may remain for the removed profile",
@@ -118,12 +125,12 @@ pub(super) fn replacement_event(
         "operator_replace_secret",
         EventOutcome::Success,
         &profile_id,
+        format!(
+            "Operator uid {uid} replaced the {} of profile '{}' ({profile_id})",
+            kind.wire_name(),
+            profile.name
+        ),
     )
-    .with_summary(format!(
-        "Operator uid {uid} replaced the {} of profile '{}' ({profile_id})",
-        kind.wire_name(),
-        profile.name
-    ))
     .with_details_json(
         serde_json::json!({
             "profile_id": profile_id,
@@ -145,11 +152,11 @@ pub(super) fn replacement_refused_event(
         "operator_replace_secret",
         EventOutcome::Failure,
         profile_id,
+        format!(
+            "Operator uid {uid} tried to replace the {} of profile {profile_id} and the daemon \
+                 refused it ({code})",
+            kind.wire_name()
+        ),
     )
-    .with_summary(format!(
-        "Operator uid {uid} tried to replace the {} of profile {profile_id} and the daemon \
-             refused it ({code})",
-        kind.wire_name()
-    ))
     .with_error(code, "the replacement was refused")
 }

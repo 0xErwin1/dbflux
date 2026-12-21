@@ -249,21 +249,21 @@ pub(crate) fn copy_event(
     } else {
         ""
     };
-    EventRecord::new(
+    EventRecord::config(
         chrono::Utc::now().timestamp_millis(),
         severity,
-        EventCategory::Config,
         EventOutcome::Success,
+        format!(
+            "Operator uid {uid} copied profile '{name}' ({source_profile_id}) from the desktop \
+             as {new_profile_id}, with {entries} secret(s) written into the encrypted store\
+             {durability_note}"
+        ),
+        "connection_profile",
+        new_profile_id,
     )
     .with_action("operator_copy_profile")
     .with_origin(EventOrigin::local())
     .with_actor_id(operator_actor(uid))
-    .with_object_ref("connection_profile", new_profile_id)
-    .with_summary(format!(
-        "Operator uid {uid} copied profile '{name}' ({source_profile_id}) from the desktop \
-         as {new_profile_id}, with {entries} secret(s) written into the encrypted store\
-         {durability_note}"
-    ))
     .with_details_json(
         serde_json::json!({
             "source_profile_id": source_profile_id,
@@ -283,20 +283,20 @@ pub(crate) fn copy_refused_event(
     code: &str,
     reason: &str,
 ) -> EventRecord {
-    EventRecord::new(
+    EventRecord::config(
         chrono::Utc::now().timestamp_millis(),
         EventSeverity::Warn,
-        EventCategory::Config,
         EventOutcome::Failure,
+        format!(
+            "Operator uid {uid} tried to copy profile {source_profile_id} and the daemon refused \
+             it: {reason}"
+        ),
+        "connection_profile",
+        source_profile_id,
     )
     .with_action("operator_copy_profile")
     .with_origin(EventOrigin::local())
     .with_actor_id(operator_actor(uid))
-    .with_object_ref("connection_profile", source_profile_id)
-    .with_summary(format!(
-        "Operator uid {uid} tried to copy profile {source_profile_id} and the daemon refused \
-         it: {reason}"
-    ))
     .with_error(code, "the copied profile was refused")
 }
 
@@ -309,22 +309,22 @@ pub(crate) fn copy_rollback_failed_event(
     reason: &str,
     cleanup_failures: &[String],
 ) -> EventRecord {
-    EventRecord::new(
+    EventRecord::config(
         chrono::Utc::now().timestamp_millis(),
         EventSeverity::Error,
-        EventCategory::Config,
         EventOutcome::Failure,
+        format!(
+            "Operator uid {uid} tried to copy profile {source_profile_id} as {new_profile_id}; the \
+             copy failed ({reason}) and its rollback could not remove everything, so secret entries \
+             may remain under profile id {new_profile_id}: {}",
+            cleanup_failures.join("; ")
+        ),
+        "connection_profile",
+        new_profile_id,
     )
     .with_action("operator_copy_profile")
     .with_origin(EventOrigin::local())
     .with_actor_id(operator_actor(uid))
-    .with_object_ref("connection_profile", new_profile_id)
-    .with_summary(format!(
-        "Operator uid {uid} tried to copy profile {source_profile_id} as {new_profile_id}; the \
-         copy failed ({reason}) and its rollback could not remove everything, so secret entries \
-         may remain under profile id {new_profile_id}: {}",
-        cleanup_failures.join("; ")
-    ))
     .with_error(
         "copy_rollback_failed",
         "the failed copy left store entries behind",
