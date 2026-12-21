@@ -44,9 +44,13 @@ fn a_pragma_is_refused_before_anything_is_sent() {
 fn an_analyze_request_is_refused_before_anything_is_sent() {
     use dbflux_core::{Connection, DbError, QueryPlanRequest};
 
-    let builder = turso_serverless::Builder::new_remote("wss://127.0.0.1:1");
-    let connection = crate::connection::TursoConnection::open_root(builder)
-        .expect("open_root performs no I/O against a closed local URL");
+    let database = crate::hrana::Database::new(
+        "https://127.0.0.1:1",
+        None,
+        &dbflux_egress_http::EgressPolicy::desktop(),
+    )
+    .expect("a database performs no I/O");
+    let connection = crate::connection::TursoConnection::open_root(database);
 
     match connection.query_plan(&QueryPlanRequest::analyzed("SELECT 1")) {
         Err(DbError::NotSupported(message)) => {

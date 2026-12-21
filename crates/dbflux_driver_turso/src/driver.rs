@@ -1,6 +1,6 @@
 //! Driver registration surface: metadata, connection form, and connect.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
@@ -11,9 +11,10 @@ use dbflux_core::{
     QueryLanguage, SyntaxInfo, TransactionCapabilities, TransferFamily, WhereOperator, field,
     field_required,
 };
-use turso_serverless::Builder;
+use dbflux_egress_http::EgressPolicy;
 
 use crate::connection::TursoConnection;
+use crate::hrana::Database;
 
 pub static TURSO_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![FormTab {
@@ -64,7 +65,8 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
             | DriverCapabilities::TRANSACTIONAL_DDL.bits()
             | DriverCapabilities::MULTI_STATEMENT.bits()
             | DriverCapabilities::BULK_INSERT.bits()
-            | DriverCapabilities::REQUEST_ROW_LIMIT.bits(),
+            | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits(),
     ),
     default_port: None,
     uri_scheme: "libsql".into(),
@@ -190,6 +192,7 @@ impl TursoDriver {
     fn open(
         profile: &ConnectionProfile,
         token: Option<&SecretString>,
+        egress: &EgressPolicy,
     ) -> Result<TursoConnection, DbError> {
         let DbConfig::Turso { url } = &profile.config else {
             return Err(DbError::InvalidProfile(
@@ -198,15 +201,24 @@ impl TursoDriver {
         };
         let url = validate_url(url)?;
 
-        let mut builder = Builder::new_remote(url);
-        if let Some(token) = token {
-            let token = token.expose_secret().trim();
-            if !token.is_empty() {
-                builder = builder.with_auth_token(token);
-            }
-        }
+        let token = token
+            .map(|token| token.expose_secret().trim())
+            .filter(|token| !token.is_empty())
+            .map(SecretString::from);
 
-        TursoConnection::open_root(builder)
+        Ok(TursoConnection::open_root(Database::new(
+            url, token, egress,
+        )?))
+    }
+
+    fn connect_with_egress(
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        egress: &EgressPolicy,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        let connection = Self::open(profile, password, egress)?;
+        connection.ping()?;
+        Ok(Box::new(connection))
     }
 }
 
@@ -261,13 +273,23 @@ impl DbDriver for TursoDriver {
         password: Option<&SecretString>,
         _ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let connection = Self::open(profile, password)?;
-        connection.ping()?;
-        Ok(Box::new(connection))
+        let egress = EgressPolicy::from_settings(profile.connection_settings.as_ref())?;
+        Self::connect_with_egress(profile, password, &egress)
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        Self::connect_with_egress(profile, password, &EgressPolicy::through(transport))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
-        let mut connection = Self::open(profile, None)?;
+        let egress = EgressPolicy::from_settings(profile.connection_settings.as_ref())?;
+        let mut connection = Self::open(profile, None, &egress)?;
         let ping = connection.ping();
         let close = connection.close();
         ping.and(close)

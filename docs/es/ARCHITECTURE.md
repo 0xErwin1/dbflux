@@ -1658,9 +1658,9 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
 - **TursoDB**: `crates/dbflux_driver_turso/` — driver
   `DatabaseCategory::Relational` y `QueryLanguage::Sql` para Turso Cloud y
   `sqld` autoalojado:
-  - Envuelve el SDK asíncrono `turso_serverless` detrás del contrato síncrono
-    `Connection` con un runtime Tokio por perfil; los futures se ejecutan desde
-    un hilo con scope cuando el caller ya está dentro de un contexto Tokio
+  - Habla Hrana sobre HTTP (`/v3/pipeline`) con su propio cliente bloqueante en
+    `src/hrana/`, construido sobre el cliente compartido `dbflux_egress_http`,
+    así que el escritorio y el daemon headless usan el mismo camino con TLS verificado
   - Implementa `ExecutionSessionFactory` en la conexión raíz: cada sesión
     aislada es un stream Hrana nuevo, así que las transactions del editor, el
     CRUD de la grilla y las operaciones MCP nunca comparten estado
@@ -2029,8 +2029,8 @@ IA con una capa completa de gobernanza:
   driver Trino con las cabeceras, el manejo de `OFFSET` y la clasificación de
   errores de Presto, para un coordinator Presto
   (crates/dbflux_driver_presto/src/driver/mod.rs).
-- TursoDB: driver `turso_serverless` sobre Hrana HTTP con puente Tokio por
-  perfil, descubrimiento de schema basado en PRAGMA, CRUD tipado y sesiones de
+- TursoDB: cliente Hrana sobre HTTP propio y bloqueante, sobre el cliente HTTP
+  de egress compartido, descubrimiento de schema basado en PRAGMA, CRUD tipado y sesiones de
   ejecución por stream para transactions interactivas
   (crates/dbflux_driver_turso/src/connection.rs).
 - DuckDB: driver `duckdb` incluido para archivos, bases en memoria y catálogos

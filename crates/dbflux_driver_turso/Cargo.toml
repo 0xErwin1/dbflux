@@ -13,14 +13,20 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+base64.workspace = true
 dbflux_core.workspace = true
+dbflux_egress_http.workspace = true
 hex.workspace = true
 log.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
-turso_serverless.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
+dbflux_egress_http = { workspace = true, features = ["test-support"] }
+dbflux_proxy.workspace = true
 dbflux_test_support.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

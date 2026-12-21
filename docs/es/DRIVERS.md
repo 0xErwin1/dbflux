@@ -179,7 +179,7 @@ no declara un contrato de DDL ni de transactions. Ver
 ### TursoDB
 
 Driver SQL relacional para Turso Cloud y `sqld` autoalojado vía HTTP, construido
-sobre el SDK `turso_serverless`. Habla el dialecto SQLite, descubre tables,
+sobre su propio cliente Hrana sobre HTTP. Habla el dialecto SQLite, descubre tables,
 views, columns, índices, foreign keys y constraints mediante `sqlite_master` y
 PRAGMAs, y soporta CRUD tipado, parámetros vinculados, scripts en batch y
 transactions interactivas en streams del servidor por documento, con un

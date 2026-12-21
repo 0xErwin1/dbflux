@@ -1,4 +1,4 @@
-//! The HTTP drivers (Trino, Presto, InfluxDB, ClickHouse) under the daemon's
+//! The HTTP drivers (Trino, Presto, InfluxDB, ClickHouse, Turso) under the daemon's
 //! strict egress (C1', C6): each is hardened with its own gate, and each takes
 //! a proxy or an SSH hop as a provided stream.
 
@@ -6,7 +6,8 @@
     feature = "trino",
     feature = "presto",
     feature = "influxdb",
-    feature = "clickhouse"
+    feature = "clickhouse",
+    feature = "turso"
 ))]
 
 use std::collections::HashMap;
@@ -83,6 +84,17 @@ fn http_profiles() -> Vec<(&'static str, ConnectionProfile, &'static str)> {
         ),
         dbflux_driver_clickhouse::STRICT_EGRESS_TLS_SETTING,
     ));
+    #[cfg(feature = "turso")]
+    profiles.push((
+        "turso",
+        ConnectionProfile::new(
+            "edge",
+            DbConfig::Turso {
+                url: "libsql://edge-org.turso.io".to_string(),
+            },
+        ),
+        dbflux_driver_turso::STRICT_EGRESS_TLS_SETTING,
+    ));
     profiles
 }
 
@@ -107,6 +119,11 @@ fn registry() -> HashMap<String, Arc<dyn DbDriver>> {
     drivers.insert(
         "clickhouse".to_string(),
         Arc::new(dbflux_driver_clickhouse::ClickHouseDriver::new()),
+    );
+    #[cfg(feature = "turso")]
+    drivers.insert(
+        "turso".to_string(),
+        Arc::new(dbflux_driver_turso::TursoDriver::new()),
     );
     drivers
 }
@@ -178,6 +195,8 @@ fn a_hardened_http_profile_refuses_plain_http_in_the_driver_itself() {
             DbConfig::ClickHouse { url, .. } => {
                 *url = "http://clickhouse.example.com:8123".to_string()
             }
+            #[cfg(feature = "turso")]
+            DbConfig::Turso { url } => *url = "http://edge-org.turso.io".to_string(),
             _ => unreachable!("{driver}"),
         }
         harden_profile(&mut profile).expect("served");
