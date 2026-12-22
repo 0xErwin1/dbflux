@@ -406,7 +406,10 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
         return ExecutionClassification::Write;
     }
 
-    if normalized.contains(".find(") || normalized.contains(".aggregate(") {
+    if normalized.contains(".find(")
+        || normalized.contains(".findone(")
+        || normalized.contains(".aggregate(")
+    {
         return ExecutionClassification::Read;
     }
 
@@ -2686,6 +2689,24 @@ END $$;"#;
             ),
             ExecutionClassification::Read
         );
+    }
+
+    #[test]
+    fn mongo_find_one_classifies_as_read_but_its_write_variants_do_not() {
+        let classify = |query: &str| classify_query_for_language(&QueryLanguage::MongoQuery, query);
+
+        assert_eq!(
+            classify("db.users.findOne({\n  \"email\": \"a@example.com\"\n})"),
+            ExecutionClassification::Read
+        );
+
+        for query in [
+            r#"db.users.findOneAndUpdate({}, {"$set": {"a": 1}})"#,
+            r#"db.users.findOneAndReplace({}, {"a": 1})"#,
+            "db.users.findOneAndDelete({})",
+        ] {
+            assert_eq!(classify(query), ExecutionClassification::Write, "{query}");
+        }
     }
 
     #[test]
