@@ -281,9 +281,10 @@ fn a_uri_file_parameter_is_found_however_its_key_is_written() {
 }
 
 /// Compiles only while every variant and field is listed. A field that names a
-/// file on disk also needs a carried kind, or a reason not to have one.
+/// file on disk also needs a carried kind, or a reason not to have one. The
+/// fields of each variant are listed in exactly one of these three functions.
 #[allow(dead_code)]
-fn every_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
+fn every_tls_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
     match config {
         // `ssl_*_path` and the tunnel key are carried; `uri` is refused when it names a file.
         DbConfig::Postgres {
@@ -343,6 +344,27 @@ fn every_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
             ssh_tunnel: _,
             ssh_tunnel_profile_id: _,
         } => {}
+        DbConfig::Redis { .. }
+        | DbConfig::SqlServer { .. }
+        | DbConfig::SQLite { .. }
+        | DbConfig::DuckDB { .. }
+        | DbConfig::External { .. }
+        | DbConfig::DynamoDB { .. }
+        | DbConfig::CloudWatchLogs { .. }
+        | DbConfig::InfluxDB { .. }
+        | DbConfig::S3 { .. }
+        | DbConfig::AwsSecrets { .. }
+        | DbConfig::ClickHouse { .. }
+        | DbConfig::Trino { .. }
+        | DbConfig::Presto { .. }
+        | DbConfig::Turso { .. } => {}
+    }
+}
+
+/// See [`every_tls_config_field_has_been_reviewed_for_file_paths`].
+#[allow(dead_code)]
+fn every_carried_or_local_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
+    match config {
         DbConfig::Redis {
             use_uri: _,
             uri: _,
@@ -387,6 +409,26 @@ fn every_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
             init_sql: _,
         } => {}
         DbConfig::External { kind: _, values: _ } => {}
+        DbConfig::Postgres { .. }
+        | DbConfig::Redshift { .. }
+        | DbConfig::MySQL { .. }
+        | DbConfig::MongoDB { .. }
+        | DbConfig::DynamoDB { .. }
+        | DbConfig::CloudWatchLogs { .. }
+        | DbConfig::InfluxDB { .. }
+        | DbConfig::S3 { .. }
+        | DbConfig::AwsSecrets { .. }
+        | DbConfig::ClickHouse { .. }
+        | DbConfig::Trino { .. }
+        | DbConfig::Presto { .. }
+        | DbConfig::Turso { .. } => {}
+    }
+}
+
+/// See [`every_tls_config_field_has_been_reviewed_for_file_paths`].
+#[allow(dead_code)]
+fn every_remaining_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
+    match config {
         // No field names a file.
         DbConfig::DynamoDB {
             region: _,
@@ -442,5 +484,14 @@ fn every_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
             request_timeout_seconds: _,
         } => {}
         DbConfig::Turso { url: _ } => {}
+        DbConfig::Postgres { .. }
+        | DbConfig::Redshift { .. }
+        | DbConfig::MySQL { .. }
+        | DbConfig::MongoDB { .. }
+        | DbConfig::Redis { .. }
+        | DbConfig::SqlServer { .. }
+        | DbConfig::SQLite { .. }
+        | DbConfig::DuckDB { .. }
+        | DbConfig::External { .. } => {}
     }
 }
