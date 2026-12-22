@@ -288,14 +288,7 @@ fn telemetry_counts_nothing_before_the_disclosure_is_accepted() {
     assert_eq!(state.level(), Level::Basic);
 
     state.increment(Feature::QueryRun);
-    state.increment_batch([
-        (Feature::QueryRun, 2),
-        (Feature::VisualQueryBuilder, 2),
-        (Feature::DashboardOpen, 2),
-        (Feature::ScriptRun, 2),
-        (Feature::McpTool, 2),
-        (Feature::SchemaInspect, 2),
-    ]);
+    state.increment_batch(Feature::ALL.map(|feature| (feature, 2)));
     assert!(state.counters.is_empty());
 
     state.dismiss_disclosure();
@@ -566,14 +559,7 @@ fn telemetry_basic_snapshot_saturates_and_off_discards_prior_usage() {
 
 #[test]
 fn telemetry_batch_caps_all_six_and_respects_off() {
-    let features = [
-        Feature::QueryRun,
-        Feature::VisualQueryBuilder,
-        Feature::DashboardOpen,
-        Feature::ScriptRun,
-        Feature::McpTool,
-        Feature::SchemaInspect,
-    ];
+    let features = Feature::ALL;
     let batch = features.map(|feature| (feature, u16::MAX));
     let mut state = TelemetryState::new(clock());
     state.dismiss_disclosure();
@@ -582,7 +568,7 @@ fn telemetry_batch_caps_all_six_and_respects_off() {
     assert!(state.counters.is_empty());
     state.set_level(Level::Basic);
     state.increment_batch(batch);
-    assert_eq!(state.counters.len(), 6);
+    assert_eq!(state.counters.len(), 10);
     assert!(state.counters.values().all(|count| *count == 10_000));
 }
 
@@ -1067,4 +1053,299 @@ fn telemetry_switching_to_basic_drops_a_pending_active_and_keeps_the_ping() {
     );
     assert!(!state.pending.iter().any(|delivery| delivery.active));
     state.validate().expect("valid Basic state");
+}
+
+fn stable_build() -> Build {
+    Build {
+        version: "1.2.3".into(),
+        channel: Channel::Stable,
+    }
+}
+
+fn basic_state() -> TelemetryState {
+    let mut state = TelemetryState::new(clock());
+    state.dismiss_disclosure();
+    state.set_level(Level::Basic);
+    state
+}
+
+fn queue_basic(state: &mut TelemetryState, origin: &Origin) -> Result<String, ProtocolError> {
+    state.schedule_with(
+        clock(),
+        &stable_build(),
+        Platform::Linux,
+        Architecture::Amd64,
+        "en",
+        None,
+        origin,
+    )?;
+    Ok(state
+        .pending
+        .iter()
+        .find(|delivery| delivery.basic)
+        .expect("basic queued")
+        .json
+        .clone())
+}
+
+fn queued(state: &mut TelemetryState, level: Level, origin: &Origin) -> serde_json::Value {
+    state.set_level(level);
+    state
+        .schedule_with(
+            clock(),
+            &stable_build(),
+            Platform::Linux,
+            Architecture::Amd64,
+            "en",
+            None,
+            origin,
+        )
+        .expect("schedule");
+    let json = state
+        .pending
+        .iter()
+        .find(|delivery| {
+            delivery.basic == (level == Level::Basic)
+                && delivery.active == (level == Level::Minimal)
+        })
+        .expect("delivery of the kind")
+        .json
+        .clone();
+    state.validate().expect("queued state validates");
+    serde_json::from_str(&json).expect("json")
+}
+
+#[test]
+fn desktop_events_without_new_fields_keep_their_exact_bytes() {
+    let mut state = basic_state();
+    state.increment(Feature::QueryRun);
+    state.increment(Feature::SchemaInspect);
+    let json = queue_basic(&mut state, &Origin::default()).expect("queue");
+    let delivery = state.pending.iter().find(|d| d.basic).expect("basic");
+    let expected = format!(
+        "{{\"schema\":\"dbflux.telemetry-event/v1\",\"install_id\":\"{}\",\"delivery_id\":\"{}\",\"sent_at\":\"2026-01-01T00:00:00Z\",\"version\":\"1.2.3\",\"channel\":\"stable\",\"os\":\"linux\",\"arch\":\"amd64\",\"event\":\"basic\",\"system_language\":\"en\",\"country\":\"ZZ\",\"features\":{{\"query_run\":1,\"schema_inspect\":1}}}}",
+        state.install_id(),
+        delivery.id
+    );
+    assert_eq!(json, expected);
+
+    let mut ping_state = basic_state();
+    ping_state
+        .schedule(
+            clock(),
+            &stable_build(),
+            Platform::Linux,
+            Architecture::Amd64,
+            "en",
+            None,
+        )
+        .expect("schedule");
+    let ping = ping_state.pending.iter().find(|d| !d.basic).expect("ping");
+    assert_eq!(
+        ping.json,
+        format!(
+            "{{\"schema\":\"dbflux.telemetry-event/v1\",\"install_id\":\"{}\",\"delivery_id\":\"{}\",\"sent_at\":\"2026-01-01T00:00:00Z\",\"version\":\"1.2.3\",\"channel\":\"stable\",\"os\":\"linux\",\"arch\":\"amd64\",\"event\":\"ping\"}}",
+            ping_state.install_id(),
+            ping.id
+        )
+    );
+}
+
+#[test]
+fn new_feature_wire_ids_serialize_and_validate() {
+    for (feature, id) in [
+        (Feature::LinkedMachine, "linked_machine"),
+        (Feature::RemoteQuery, "remote_query"),
+        (Feature::MachineApproval, "machine_approval"),
+        (Feature::CopyToMachine, "copy_to_machine"),
+    ] {
+        let mut state = basic_state();
+        state.increment(feature);
+        let json = queue_basic(&mut state, &Origin::default()).expect("queue");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["features"][id], 1, "{id}");
+        state.validate().expect("validates");
+        validate_payload(&json).expect("payload validates");
+    }
+}
+
+#[test]
+fn increment_batch_covers_all_ten_features() {
+    let mut state = basic_state();
+    state.increment_batch(Feature::ALL.map(|feature| (feature, 3)));
+    assert_eq!(state.counters.len(), 10);
+    assert!(state.counters.values().all(|count| *count == 3));
+}
+
+#[test]
+fn server_origin_marks_every_kind_with_server_id_equal_to_install_id() {
+    for level in [Level::Basic, Level::Minimal] {
+        let mut state = basic_state();
+        let value = queued(&mut state, level, &Origin::server());
+        assert_eq!(value["client"], "server");
+        assert_eq!(value["server_id"], state.install_id().to_string());
+        assert!(value.get("account_id").is_none());
+        assert!(value.get("servers").is_none());
+    }
+    let mut state = basic_state();
+    state
+        .schedule_with(
+            clock(),
+            &stable_build(),
+            Platform::Linux,
+            Architecture::Amd64,
+            "en",
+            None,
+            &Origin::server(),
+        )
+        .expect("schedule");
+    let ping = state
+        .pending
+        .iter()
+        .find(|d| !d.basic && !d.active)
+        .expect("ping");
+    let value: serde_json::Value = serde_json::from_str(ping.json()).expect("json");
+    assert_eq!(value["client"], "server");
+    assert_eq!(value["server_id"], state.install_id().to_string());
+}
+
+#[test]
+fn desktop_origin_carries_account_and_bounded_servers_at_basic_only() {
+    let account = Uuid::new_v4();
+    let seen: Vec<Uuid> = (0..8).map(|_| Uuid::new_v4()).collect();
+    let origin = Origin::default()
+        .with_account(account)
+        .with_servers(seen.clone(), 12);
+    let mut state = basic_state();
+    let value = queued(&mut state, Level::Basic, &origin);
+    assert!(value.get("client").is_none(), "desktop omits client");
+    assert!(value.get("server_id").is_none());
+    assert_eq!(value["account_id"], account.to_string());
+    assert_eq!(value["servers_total"], 12);
+    assert_eq!(value["servers"].as_array().expect("servers").len(), 8);
+    validate_payload(&value.to_string()).expect("validates");
+
+    // Basic-only: a ping and an active signal never carry them.
+    let mut minimal = basic_state();
+    let active = queued(&mut minimal, Level::Minimal, &origin);
+    for key in [
+        "account_id",
+        "servers",
+        "servers_total",
+        "client",
+        "server_id",
+    ] {
+        assert!(active.get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn origin_rejects_inconsistent_combinations_and_leaves_state_untouched() {
+    let id = Uuid::new_v4();
+    let nine: Vec<Uuid> = (0..9).map(|_| Uuid::new_v4()).collect();
+    let cases = [
+        Origin::server().with_account(id),
+        Origin::server().with_servers(vec![id], 1),
+        Origin::default().with_servers(nine, 9),
+        Origin::default().with_servers(vec![id, id], 2),
+        Origin::default().with_servers(vec![id, Uuid::new_v4()], 1),
+        Origin::default().with_servers(vec![id], 10_001),
+    ];
+    for origin in cases {
+        let mut state = basic_state();
+        let before = state.clone();
+        assert!(queue_basic(&mut state, &origin).is_err());
+        assert_eq!(state, before);
+    }
+}
+
+#[test]
+fn payload_validation_enforces_the_collector_rules_per_kind() {
+    let mut state = basic_state();
+    let base = queue_basic(&mut state, &Origin::default()).expect("queue");
+    let id = state.install_id().to_string();
+    let other = Uuid::new_v4().to_string();
+    let with = |extra: &str| {
+        base.replacen(
+            "\"event\":\"basic\"",
+            &format!("\"event\":\"basic\",{extra}"),
+            1,
+        )
+    };
+
+    validate_payload(&with("\"client\":\"desktop\"")).expect("explicit desktop");
+    validate_payload(&with(&format!(
+        "\"client\":\"server\",\"server_id\":\"{id}\""
+    )))
+    .expect("server");
+    validate_payload(&with(&format!("\"account_id\":\"{other}\""))).expect("account");
+    for bad in [
+        with("\"client\":\"mobile\""),
+        with("\"client\":null"),
+        with(&format!("\"server_id\":\"{id}\"")),
+        with(&format!("\"client\":\"server\",\"server_id\":\"{other}\"")),
+        with(&format!("\"client\":\"server\",\"account_id\":\"{other}\"")),
+        with("\"account_id\":\"not-a-uuid\""),
+        with("\"servers\":[]"),
+        with("\"servers_total\":0"),
+        with(&format!("\"servers\":[\"{other}\"],\"servers_total\":0")),
+        with(&format!(
+            "\"servers\":[\"{other}\",\"{other}\"],\"servers_total\":2"
+        )),
+        with(&format!(
+            "\"client\":\"server\",\"servers\":[\"{other}\"],\"servers_total\":1"
+        )),
+    ] {
+        assert!(validate_payload(&bad).is_err(), "{bad}");
+    }
+
+    let mut ping_state = basic_state();
+    ping_state
+        .schedule(
+            clock(),
+            &stable_build(),
+            Platform::Linux,
+            Architecture::Amd64,
+            "en",
+            None,
+        )
+        .expect("schedule");
+    let ping = ping_state
+        .pending
+        .iter()
+        .find(|d| !d.basic)
+        .expect("ping")
+        .json
+        .clone();
+    let ping_id = ping_state.install_id().to_string();
+    let ping_with = |extra: &str| {
+        ping.replacen(
+            "\"event\":\"ping\"",
+            &format!("\"event\":\"ping\",{extra}"),
+            1,
+        )
+    };
+    validate_payload(&ping_with(&format!(
+        "\"client\":\"server\",\"server_id\":\"{ping_id}\""
+    )))
+    .expect("server ping");
+    assert!(validate_payload(&ping_with(&format!("\"account_id\":\"{other}\""))).is_err());
+    assert!(
+        validate_payload(&ping_with(&format!(
+            "\"servers\":[\"{other}\"],\"servers_total\":1"
+        )))
+        .is_err()
+    );
+}
+
+#[test]
+fn state_files_from_before_this_contract_still_load_and_validate() {
+    let install = Uuid::new_v4();
+    let legacy = format!(
+        "{{\"install_id\":\"{install}\",\"disclosure_dismissed\":true,\"level\":\"Basic\",\"last_basic_success\":null,\"sent_builds\":[],\"counters\":{{\"query_run\":4,\"schema_inspect\":1}},\"pending\":[]}}"
+    );
+    let state: TelemetryState = serde_json::from_str(&legacy).expect("legacy state loads");
+    state.validate().expect("valid");
+    assert_eq!(state.counters.get(&Feature::QueryRun), Some(&4));
+    assert_eq!(state.install_id(), install);
 }

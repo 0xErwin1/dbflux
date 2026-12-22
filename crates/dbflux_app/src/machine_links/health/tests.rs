@@ -23,6 +23,7 @@ fn a_machine_with_no_problem_is_normal() {
         MachineHealth::from_link(Some(&LinkState::Connected {
             server_version: "0.13".to_string(),
             capabilities: Vec::new(),
+            server_id: None,
         })),
         MachineHealth::Normal
     );

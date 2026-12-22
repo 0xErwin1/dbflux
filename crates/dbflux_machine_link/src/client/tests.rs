@@ -33,6 +33,10 @@ async fn the_hello_names_the_version_and_carries_no_sequence_or_nonce() {
 
     assert_eq!(hello.server_version, "9.9.9-test");
     assert_eq!(hello.capabilities, ALL_CAPABILITIES.to_vec());
+    assert_eq!(
+        hello.server_id,
+        uuid::Uuid::parse_str(crate::fake_server::FAKE_SERVER_ID).ok()
+    );
     let requests = log.requests();
     let first = requests.first().expect("the hello was sent");
     assert_eq!(first.sequence, None);
@@ -771,6 +775,41 @@ async fn the_client_declares_push_events_in_its_hello() {
         }
         other => panic!("not a hello: {other:?}"),
     }
+}
+
+#[test]
+fn a_server_id_that_is_not_a_random_uuid_reads_as_none() {
+    use super::parse_server_id;
+
+    assert!(parse_server_id("3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b").is_some());
+    for bad in [
+        "",
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000",
+        "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    ] {
+        assert_eq!(parse_server_id(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_hello_reply_with_or_without_a_server_id_parses() {
+    use super::parse_hello_reply;
+
+    let without = br#"{"id":1,"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":[]}"#;
+    let (_, hello) = parse_hello_reply(without).expect("an older server's hello");
+    assert_eq!(hello.server_id, None);
+
+    let with = br#"{"id":1,"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":[],"server_id":"3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b"}"#;
+    let (_, hello) = parse_hello_reply(with).expect("a newer server's hello");
+    assert_eq!(
+        hello.server_id,
+        uuid::Uuid::parse_str("3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b").ok()
+    );
+
+    let forged = br#"{"id":1,"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":[],"server_id":"\u001b[31m"}"#;
+    let (_, hello) = parse_hello_reply(forged).expect("a hello with a junk id still parses");
+    assert_eq!(hello.server_id, None);
 }
 
 #[tokio::test]
