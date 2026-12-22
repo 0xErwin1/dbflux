@@ -159,7 +159,7 @@ window), call `list_apps` and then `select_app`.
   `get_element_bounds`, `get_element_state`, `get_text_info`, `get_value`,
   `get_selection_count`, `wait_for_element`, `wait_for_state`, `wait_for_idle`.
 - **Tree snapshots**: `save_ui_snapshot`, `load_ui_snapshot`,
-  `diff_ui_snapshots`, `diff_current_ui`.
+  `diff_ui_snapshots`, `diff_current_ui`, `delete_snapshot`.
 - **Element input**: `click_element`, `double_click_element`, `hover_element`,
   `focus_element`, `drag_element`, `scroll`, `set_text`, `set_value`.
 - **Pointer input**: `click_coordinates`, `drag_coordinates`, `pointer_click`,
@@ -169,6 +169,8 @@ window), call `list_apps` and then `select_app`.
   `enter`), `type_text`.
 - **Screenshots**: `screenshot`, `screenshot_region`, `screenshot_element`,
   `capture_screenshot_snapshot`, `compare_screenshots`, `diff_screenshots`.
+  The server keeps at most 8 image and 32 tree snapshots; `delete_snapshot`
+  takes a `kind` (`image` or `tree`) and a `name` and frees that slot.
 - **Visual aids and video**: `highlight_elements`, `clear_highlights`,
   `annotate_elements`, `remove_annotations`, `list_annotations`,
   `start_video_recording`, `stop_video_recording` (H.264 in MP4).

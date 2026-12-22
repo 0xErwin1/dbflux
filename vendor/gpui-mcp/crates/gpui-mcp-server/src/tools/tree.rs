@@ -1,8 +1,8 @@
 use super::{
     DiffCurrentArgs, DiffSnapshotsArgs, Duration, ElementArgs, FindArgs, GpuiMcp,
-    IDLE_CHECK_INTERVAL_MS, Instant, Json, MAX_TREE_SNAPSHOTS, MIN_IDLE_TIMEOUT_MS, Parameters,
-    SnapshotArgs, ToolRouter, Value, WaitElementArgs, WaitIdleArgs, WaitStateArgs, encode_error,
-    find_nodes, get_node, json, map_wait_error, object_output, require_bounds, state_matches, tool,
+    IDLE_CHECK_INTERVAL_MS, Instant, Json, MIN_IDLE_TIMEOUT_MS, Parameters, SnapshotArgs,
+    ToolRouter, Value, WaitElementArgs, WaitIdleArgs, WaitStateArgs, encode_error, find_nodes,
+    get_node, json, map_wait_error, object_output, require_bounds, state_matches, tool,
     tool_router, tree_diff, validate_name, validate_timeout, wait_until_idle,
 };
 
@@ -160,11 +160,7 @@ impl GpuiMcp {
         let generation = tree.generation;
         let node_count = tree.nodes.len();
         let mut snapshots = self.snapshots.write().await;
-        if !snapshots.trees.contains_key(&args.name) && snapshots.trees.len() >= MAX_TREE_SNAPSHOTS
-        {
-            return Err("tree snapshot capacity (32) has been reached".to_owned());
-        }
-        snapshots.trees.insert(args.name.clone(), tree);
+        snapshots.insert_tree(args.name.clone(), tree)?;
         Ok(object_output(
             json!({ "name": args.name, "generation": generation, "node_count": node_count }),
         ))
