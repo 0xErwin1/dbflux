@@ -2,21 +2,23 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dbflux_core::own_listening_tcp_sockets as own_listening_sockets;
-use dbflux_core::{SshAuthMethod, SshTunnelConfig, StreamDialer, TransportKind};
+use dbflux_core::{SshAuthMethod, SshTunnelConfig, StreamDialer};
 
 use super::SshStreamDialer;
 use super::bridge::{Bridge, Remote};
 use crate::SshCredentials;
 use crate::host_key;
+
+#[path = "../../tests/support/sshd.rs"]
+mod sshd;
+use sshd::{Sshd, echo_target, free_port, run_keygen};
 
 // --- the bridge, against a stand-in for the channel --------------------------
 
@@ -205,198 +207,14 @@ fn shutting_a_bridge_down_releases_the_channel_at_once() {
 
 // --- the dialer, against a real sshd -------------------------------------------
 
-/// A throwaway sshd on a loopback port, run as the current user, with one
-/// authorized key and a pinned host key. The tests that use it are ignored
-/// because they need `sshd` and `ssh-keygen` on the machine; run them with
-/// `cargo nextest run -p dbflux_ssh --run-ignored all`.
-struct Sshd {
-    child: Child,
-    port: u16,
-    directory: tempfile::TempDir,
-    fingerprint: String,
-}
-
-fn locate(program: &str) -> PathBuf {
-    let candidates = [
-        "/run/current-system/sw/bin",
-        "/usr/sbin",
-        "/usr/bin",
-        "/usr/local/sbin",
-        "/usr/local/bin",
-        "/sbin",
-    ];
-    let from_path =
-        std::env::var_os("PATH").map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>());
-    from_path
-        .into_iter()
-        .flatten()
-        .chain(candidates.iter().map(PathBuf::from))
-        .map(|directory| directory.join(program))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| panic!("{program} is needed for this test and was not found"))
-}
-
-fn run_keygen(path: &Path, comment: &str) {
-    let status = Command::new(locate("ssh-keygen"))
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .status()
-        .expect("run ssh-keygen");
-    assert!(status.success(), "ssh-keygen failed");
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-impl Sshd {
-    fn start() -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        run_keygen(&root.join("host_key"), "host");
-        run_keygen(&root.join("user_key"), "user");
-        std::fs::copy(root.join("user_key.pub"), root.join("authorized_keys")).unwrap();
-        let fingerprint = {
-            let output = Command::new(locate("ssh-keygen"))
-                .args(["-l", "-E", "sha256", "-f"])
-                .arg(root.join("host_key.pub"))
-                .output()
-                .unwrap();
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .to_string()
-        };
-        let port = free_port();
-        let config = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nAuthorizedKeysFile {authorized}\n\
-             PidFile {pid}\nUsePAM no\nStrictModes no\nPasswordAuthentication no\n\
-             PubkeyAuthentication yes\nAllowTcpForwarding yes\nLogLevel ERROR\n",
-            host = root.join("host_key").display(),
-            authorized = root.join("authorized_keys").display(),
-            pid = root.join("sshd.pid").display(),
-        );
-        std::fs::write(root.join("sshd_config"), config).unwrap();
-        let child = Command::new(locate("sshd"))
-            .args(["-D", "-e", "-f"])
-            .arg(root.join("sshd_config"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start sshd");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "sshd did not start");
-            thread::sleep(Duration::from_millis(50));
-        }
-        Self {
-            child,
-            port,
-            directory,
-            fingerprint,
-        }
-    }
-
-    fn config(&self) -> SshTunnelConfig {
-        SshTunnelConfig {
-            host: "127.0.0.1".to_string(),
-            port: self.port,
-            user: std::env::var("USER").unwrap_or_else(|_| "iperez".to_string()),
-            auth_method: SshAuthMethod::PrivateKey {
-                key_path: Some(self.directory.path().join("user_key")),
-            },
-            ssh_config_host: None,
-        }
-    }
-
-    fn known_hosts(&self) -> PathBuf {
-        self.directory.path().join("known_hosts")
-    }
-}
-
-impl Drop for Sshd {
-    fn drop(&mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
-    }
-}
-
-/// A target that echoes one connection's bytes back.
-/// The listener check reads every listening socket of this process, and
-/// `cargo test` runs tests in parallel threads of one process, so a sibling
-/// test's echo target would show up as a new listener. Every test that binds
-/// a socket or checks for one holds this lock for its whole run.
+/// The sshd tests run one at a time: each picks a free port before its sshd
+/// binds it.
 static SOCKET_TESTS: Mutex<()> = Mutex::new(());
 
 fn hold_the_socket_lock() -> std::sync::MutexGuard<'static, ()> {
     SOCKET_TESTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn echo_target() -> (u16, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        for connection in listener.incoming().take(2) {
-            let mut connection = connection.unwrap();
-            thread::spawn(move || {
-                let mut buffer = [0_u8; 1024];
-                while let Ok(count) = connection.read(&mut buffer) {
-                    if count == 0 || connection.write_all(&buffer[..count]).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    (port, handle)
-}
-
-#[test]
-#[ignore = "needs sshd and ssh-keygen on the machine"]
-fn a_channel_to_the_target_carries_bytes_and_opens_no_listening_socket() {
-    let _socket_lock = hold_the_socket_lock();
-    let sshd = Sshd::start();
-    let (target_port, _target) = echo_target();
-    let before = own_listening_sockets();
-
-    let dialer = SshStreamDialer::connect_with_known_hosts(
-        &sshd.config(),
-        None,
-        Some(&sshd.fingerprint),
-        &sshd.known_hosts(),
-    )
-    .unwrap();
-    let mut stream = dialer.dial("127.0.0.1", target_port).unwrap();
-    stream.write_all(b"through the bastion").unwrap();
-    let mut echoed = [0_u8; 19];
-    stream.read_exact(&mut echoed).unwrap();
-
-    assert_eq!(&echoed, b"through the bastion");
-    assert!(
-        !before.is_empty(),
-        "the echo target listens in this process, so the check can see sockets"
-    );
-    assert_eq!(
-        own_listening_sockets(),
-        before,
-        "the daemon path must not bind a listening socket"
-    );
-    assert_eq!(dialer.route().kind, TransportKind::SshTunnel);
-    assert!(
-        dialer
-            .route()
-            .via
-            .contains(&format!("127.0.0.1:{}", sshd.port))
-    );
 }
 
 #[test]
