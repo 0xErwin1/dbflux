@@ -2783,7 +2783,6 @@ document:
     script:
       title: "Executar script SQL"
       task: "Executar script SQL"
-      thousands_separator: "."
       classification:
         metadata: "Metadados"
         read: "Leitura"
@@ -6118,7 +6117,6 @@ settings:
       search_aria: "Buscar chaves de host registradas"
       count: "· %{total}"
       count_filtered: "· %{shown} de %{total}"
-      thousands_separator: "."
       count_aria: "%{total} chaves de host registradas"
       count_filtered_aria: "%{shown} de %{total} chaves de host registradas"
       clear_filter: "Limpar filtro"

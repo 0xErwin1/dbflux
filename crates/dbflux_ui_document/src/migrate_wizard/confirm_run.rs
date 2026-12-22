@@ -1218,7 +1218,11 @@ impl ConfirmRunPhase {
                 (
                     TableRunStatus::Done,
                     1.0,
-                    format!("{} / {}", group_digits(rows), group_digits(rows)),
+                    format!(
+                        "{} / {}",
+                        dbflux_i18n::group_thousands(rows),
+                        dbflux_i18n::group_thousands(rows)
+                    ),
                 )
             } else if index == current_index {
                 let fraction =
@@ -1226,12 +1230,16 @@ impl ConfirmRunPhase {
                         .unwrap_or(0.0);
                 let total = progress
                     .estimated_total
-                    .map(group_digits)
+                    .map(dbflux_i18n::group_thousands)
                     .unwrap_or_else(|| "\u{2014}".to_string());
                 (
                     TableRunStatus::Running,
                     fraction,
-                    format!("{} / {}", group_digits(progress.rows_done), total),
+                    format!(
+                        "{} / {}",
+                        dbflux_i18n::group_thousands(progress.rows_done),
+                        total
+                    ),
                 )
             } else {
                 (TableRunStatus::Pending, 0.0, "\u{2014}".to_string())
@@ -1451,21 +1459,6 @@ fn percent_label(fraction: f32) -> String {
     format!("{}%", (fraction.clamp(0.0, 1.0) * 100.0).round() as u32)
 }
 
-/// `value` with thousands separated by commas (`219,277`).
-fn group_digits(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-
-    grouped
-}
-
 /// Formats an elapsed run duration as `M:SS` for the live timer and the
 /// completed-run readout.
 fn format_elapsed(elapsed: Duration) -> String {
@@ -1479,7 +1472,7 @@ fn format_elapsed(elapsed: Duration) -> String {
 mod tests {
     use super::{
         OrderDecision, PlanSummary, RunLedger, RunTaskAction, build_plan_summary, decide_order,
-        group_digits, mapping_mode_label, percent_label, resolve_run_outcome,
+        mapping_mode_label, percent_label, resolve_run_outcome,
     };
     use crate::migrate_wizard::column_mapping::TableMigrationConfig;
     use dbflux_core::{OrderResult, TableRef, TransferColumn};
@@ -1534,9 +1527,6 @@ mod tests {
 
     #[test]
     fn counts_and_percentages_are_formatted_for_the_run_table() {
-        assert_eq!(group_digits(219_277), "219,277");
-        assert_eq!(group_digits(1_204), "1,204");
-        assert_eq!(group_digits(0), "0");
         assert_eq!(percent_label(0.64), "64%");
         assert_eq!(percent_label(1.5), "100%");
     }

@@ -2846,7 +2846,6 @@ document:
     script:
       title: "运行 SQL 脚本"
       task: "运行 SQL 脚本"
-      thousands_separator: ","
       classification:
         metadata: "元数据"
         read: "读取"
@@ -6185,7 +6184,6 @@ settings:
       search_aria: "搜索已记录的主机密钥"
       count: "· %{total}"
       count_filtered: "· %{shown} / %{total}"
-      thousands_separator: ","
       count_aria: "%{total} 个已记录的主机密钥"
       count_filtered_aria: "%{total} 个已记录的主机密钥中的 %{shown} 个"
       clear_filter: "清除筛选"

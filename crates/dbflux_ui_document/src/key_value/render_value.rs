@@ -9,7 +9,6 @@ use super::collection_panes::{
 use super::context_menu::KvMenuTarget;
 use super::decode::{Compression, SpanKind, ViewAs, may_edit_value, parses_as_json_document};
 use super::expiry::{EXPIRY_PRESETS, ExpiryMode};
-use super::key_tree::group_thousands;
 use super::metadata::format_size;
 use super::render::{type_badge_element, update_document};
 use super::{KeyValueDocument, KeyValueFocusMode, KvValueViewMode, TtlState};
@@ -26,6 +25,7 @@ use dbflux_components::tokens::{
 };
 use dbflux_components::typography::AppFonts;
 use dbflux_core::{KeyLoadState, KeyType, KeyValueFeatures, RangeOrder, ValueRepr};
+use dbflux_i18n::group_thousands;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;

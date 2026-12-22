@@ -53,7 +53,7 @@ pub use admin::{
 };
 pub use approvals::{
     ApprovalBook, BookChange, Decision, DecisionOutcome, EstimateLine, estimate_line,
-    group_thousands, interpret_decision,
+    interpret_decision,
 };
 pub use argv::{UnsafeSshPath, ssh_argv};
 pub use backoff::{Backoff, BackoffPolicy, Clock, TokioClock};

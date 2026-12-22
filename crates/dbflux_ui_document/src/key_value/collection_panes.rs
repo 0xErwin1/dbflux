@@ -119,7 +119,7 @@ pub(super) fn format_score(score: f64) -> String {
 
     let grouped = integer
         .parse::<u64>()
-        .map(super::key_tree::group_thousands)
+        .map(dbflux_i18n::group_thousands)
         .unwrap_or_else(|_| integer.to_string());
 
     let sign = if score < 0.0 { "-" } else { "" };

@@ -95,22 +95,8 @@ pub(super) fn format_size_detail(size_bytes: u64) -> String {
     format!(
         "{} ({} bytes)",
         format_bytes(size_bytes),
-        group_digits(size_bytes)
+        dbflux_i18n::group_thousands(size_bytes)
     )
-}
-
-fn group_digits(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-
-    grouped
 }
 
 /// Shortened version id for the versions list; full ids are opaque and long.

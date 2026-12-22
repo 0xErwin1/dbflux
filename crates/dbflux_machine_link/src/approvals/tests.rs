@@ -234,11 +234,3 @@ fn the_estimate_reads_as_a_count_or_as_the_reason_it_is_missing() {
         }
     );
 }
-
-#[test]
-fn a_thousands_separator_groups_the_count() {
-    assert_eq!(group_thousands(0), "0");
-    assert_eq!(group_thousands(999), "999");
-    assert_eq!(group_thousands(1_204), "1,204");
-    assert_eq!(group_thousands(1_234_567), "1,234,567");
-}
