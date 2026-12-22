@@ -1364,6 +1364,10 @@ impl Sidebar {
         &self.machines
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -1868,6 +1872,10 @@ impl Sidebar {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
         if let Some(SchemaNodeId::Machine { machine_id }) = parse_node_id(item_id) {
             self.run_machine_primary_action(&machine_id, cx);

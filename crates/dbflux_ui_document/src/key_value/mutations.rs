@@ -733,6 +733,10 @@ impl super::KeyValueDocument {
 
     // -- Add Member modal --
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_add_member_event(
         &mut self,
         event: AddMemberEvent,
@@ -852,6 +856,10 @@ impl super::KeyValueDocument {
 
     // -- New Key creation --
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_new_key_created(
         &mut self,
         event: NewKeyCreatedEvent,

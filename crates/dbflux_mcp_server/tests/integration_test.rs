@@ -108,14 +108,26 @@ fn create_test_server_state() -> dbflux_mcp_server::state::ServerState {
 
     // Register built-in roles and policies
     for role in builtin_roles() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = runtime.upsert_role_mut(role);
     }
 
     for policy in builtin_policies() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = runtime.upsert_policy_mut(policy);
     }
 
     // Register test trusted client
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = runtime.upsert_trusted_client_mut(TrustedClientDto {
         id: "test-client".to_string(),
         name: "Test Client".to_string(),

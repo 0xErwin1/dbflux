@@ -138,6 +138,10 @@ fn cleanup_test_tables(conn: &dyn Connection) {
         "cancel_test",
         "transaction_test",
     ] {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP TABLE IF EXISTS dbo.[{}]",
             table

@@ -110,6 +110,10 @@ fn script_column_traits(
 ///
 /// `on_progress` is invoked with `(table_index, rows_done_in_table,
 /// estimated_total_in_table)` after each written chunk of any table.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn run_export(
     connection: &Arc<dyn Connection>,
     tables: &[ExportTable],

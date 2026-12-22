@@ -210,6 +210,10 @@ impl RowEntry {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(super) fn render_tree_item(
     params: &TreeRenderParams,
     ix: usize,
@@ -1367,6 +1371,10 @@ pub(super) fn render_tree_item(
 ///
 /// Every slice lays out the whole block and shows the band of it that
 /// falls on its row, so the rows read as one block.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_failure_slice(
     params: &TreeRenderParams,
     ix: usize,
@@ -1581,6 +1589,10 @@ fn machine_block_element_id(machine_id: &str, slice: usize) -> String {
 /// One row-tall slice of the block under a machine: the link's own message
 /// and the buttons its state offers. The buttons run the same actions as the
 /// machine's menu, which is their keyboard path.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_machine_block_slice(
     params: &TreeRenderParams,
     ix: usize,
@@ -1824,6 +1836,10 @@ pub(crate) fn icon_for_node_kind(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn resolve_node_icon(
     node_kind: SchemaNodeKind,
     parsed_id: &Option<SchemaNodeId>,

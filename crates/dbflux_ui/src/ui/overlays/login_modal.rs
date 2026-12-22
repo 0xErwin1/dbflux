@@ -349,6 +349,10 @@ fn emphasized(text: String, names: &[&str], cx: &App) -> StyledText {
 }
 
 impl LoginModal {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_waiting_body(
         &self,
         provider_name: &str,
@@ -474,6 +478,10 @@ impl LoginModal {
 }
 
 impl Render for LoginModal {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();

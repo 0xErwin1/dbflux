@@ -75,6 +75,10 @@ impl CodeDocument {
     /// are populated so that `write_session_manifest` and the empty-script
     /// cleanup in `actions/documents.rs` can operate without pattern-matching on
     /// the `DocumentHandle::Code` variant.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn into_pane(entity: Entity<Self>, cx: &App) -> PaneHandle {
         let id = entity.read(cx).id();
 

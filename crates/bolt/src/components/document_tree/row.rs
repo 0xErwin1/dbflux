@@ -208,6 +208,10 @@ impl From<DocumentTreeRowView> for DocumentTreeRow {
 }
 
 /// Draw one document tree row.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn render_row(
     row: impl Into<DocumentTreeRow>,
     host: &DocumentTreeRowHost,

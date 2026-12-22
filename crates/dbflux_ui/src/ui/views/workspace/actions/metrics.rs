@@ -182,6 +182,10 @@ impl Workspace {
     /// The dashboard layout is produced by the driver's `InstanceCatalog::default_dashboard()`
     /// at open time — no rows are written to the database. The resulting tab is
     /// marked read-only so the user cannot mutate it; "Save as" produces an editable copy.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn open_instance_overview(
         &mut self,
         profile_id: uuid::Uuid,
@@ -331,6 +335,10 @@ impl Workspace {
     /// with `source = InstanceMetric { metric_id }`. Inspector panels are
     /// persisted as `DashboardPanelDraft::Inspector`. The new dashboard then
     /// has the same layout as the read-only overview.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn save_overview_as_editable(
         &mut self,
         source_title: String,

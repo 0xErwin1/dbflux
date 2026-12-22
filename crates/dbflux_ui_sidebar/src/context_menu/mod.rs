@@ -467,6 +467,10 @@ impl Sidebar {
         true
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn build_context_menu_items(
         &self,
         node_kind: SchemaNodeKind,
@@ -1988,6 +1992,10 @@ impl Sidebar {
 
     /// Runs the action a menu row carries, on the node the menu was opened
     /// on.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn run_menu_action(
         &mut self,
         action: ContextMenuAction,

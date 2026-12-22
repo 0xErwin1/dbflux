@@ -189,6 +189,10 @@ impl Sidebar {
 /// The destructuring is exhaustive on purpose: a new field in
 /// [`TreeRenderParams`] fails to compile here until it is hashed or named as
 /// constant, so a row cannot go stale on it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn row_fingerprint(
     params: &TreeRenderParams,
     ix: usize,

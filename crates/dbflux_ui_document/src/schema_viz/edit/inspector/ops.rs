@@ -422,6 +422,10 @@ impl SchemaVizDocument {
     }
 
     /// Puts a constraint back as it was before the changes.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::schema_viz) fn revert_constraint(
         &mut self,
         class: ConstraintClass,

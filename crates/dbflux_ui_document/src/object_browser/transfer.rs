@@ -99,6 +99,10 @@ impl ObjectBrowserDocument {
 
     /// Resolves a destination, streams the object straight to disk on the
     /// background executor, audits the outcome, and reports it to the user.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_object_transfer(
         &mut self,
         key: String,

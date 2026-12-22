@@ -80,6 +80,10 @@ pub fn unsupported_command_message(op: &str) -> String {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn parse_command_envelope(input: &str) -> Result<DynamoCommandEnvelope, DbError> {
     let json: serde_json::Value = serde_json::from_str(input).map_err(|error| {
         DbError::syntax_error(format!(

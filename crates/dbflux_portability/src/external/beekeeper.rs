@@ -193,6 +193,10 @@ fn get_opt_text(row: &rusqlite::Row<'_>, column: &Option<String>) -> Option<Stri
 }
 
 /// Maps one saved-connection row into a `(DbConfig, DbKind, has_secret)` triple.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn map_row(
     row: &rusqlite::Row<'_>,
     columns: &ColumnSet,

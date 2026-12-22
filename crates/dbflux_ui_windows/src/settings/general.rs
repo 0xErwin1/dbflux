@@ -276,6 +276,10 @@ impl GeneralSection {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn gen_activate_current_field(
         &mut self,
         window: &mut Window,
@@ -765,6 +769,10 @@ impl GeneralSection {
         None
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn save_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gen_field_error = None;
 
@@ -966,6 +974,10 @@ impl GeneralSection {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_general_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_index = Self::startup_focus_index(self.gen_settings.default_focus_on_startup);
 

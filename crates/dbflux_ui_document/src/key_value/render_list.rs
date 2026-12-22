@@ -265,6 +265,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_key_entry_row(
         &self,
         row_index: usize,
@@ -482,6 +486,10 @@ impl KeyValueDocument {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_key_list_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let strong = ChromeColors::strong(theme);

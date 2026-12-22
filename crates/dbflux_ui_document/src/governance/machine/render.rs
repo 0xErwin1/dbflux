@@ -43,6 +43,10 @@ impl McpApprovalsView {
 
     /// One row of the merged list: the tool and its classification, where
     /// the call waits, what it targets and who asked.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::governance) fn render_merged_row(
         &self,
         row: &MergedRow,
@@ -302,6 +306,10 @@ impl McpApprovalsView {
     }
 
     /// The detail of the selected call of a machine.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::governance) fn render_machine_detail(
         &self,
         now_ms: i64,

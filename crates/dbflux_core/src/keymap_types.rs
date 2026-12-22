@@ -400,6 +400,10 @@ impl Command {
 
     /// Returns the display name for this command (used in command palette).
     #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn display_name(&self) -> &'static str {
         match self {
             Command::ToggleCommandPalette => "Toggle command palette",
@@ -626,6 +630,10 @@ impl Command {
     /// [`Command::from_palette_id`]), this returns the exact same string so
     /// the settings translation catalog and the palette translation catalog
     /// can share one `<id>` namespace per command.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn id(&self) -> &'static str {
         match self {
             Command::ToggleCommandPalette => "toggle_command_palette",
@@ -875,6 +883,10 @@ impl Command {
             .find(|command| command.id() == action_id)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn all_variants() -> Vec<Command> {
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut variants = vec![
@@ -1090,6 +1102,10 @@ impl Command {
 
     /// Returns the category for this command (used in command palette grouping).
     #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn category(&self) -> &'static str {
         match self {
             Command::ToggleCommandPalette

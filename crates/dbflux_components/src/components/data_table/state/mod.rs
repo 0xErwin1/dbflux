@@ -1378,6 +1378,10 @@ impl DataTableState {
 
     /// Opens the inline editor. `as_expression` starts it in expression
     /// mode; a cell that already holds an expression starts there anyway.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn open_editor(
         &mut self,
         coord: CellCoord,

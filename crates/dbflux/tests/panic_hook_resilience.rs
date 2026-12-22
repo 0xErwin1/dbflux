@@ -13,6 +13,10 @@ static MOCK_PREV_HOOK: Mutex<Option<i32>> = Mutex::new(None);
 
 #[test]
 fn poisoned_mutex_does_not_re_panic_with_into_inner() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = panic::catch_unwind(|| {
         let _guard = MOCK_AUDIT.lock().unwrap();
         panic!("poison the mutex on purpose");
@@ -35,6 +39,10 @@ fn poisoned_mutex_does_not_re_panic_with_into_inner() {
 
 #[test]
 fn poisoned_prev_hook_mutex_does_not_re_panic_with_into_inner() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = panic::catch_unwind(|| {
         let _guard = MOCK_PREV_HOOK.lock().unwrap();
         panic!("poison the prev-hook mutex on purpose");

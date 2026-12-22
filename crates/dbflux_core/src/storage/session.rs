@@ -126,6 +126,10 @@ impl SessionStore {
     }
 
     pub fn delete(&self, path: &Path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = fs::remove_file(path);
     }
 
@@ -190,6 +194,10 @@ impl SessionStore {
             }
 
             if !referenced.contains(&path) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = fs::remove_file(&path);
             }
         }

@@ -83,6 +83,10 @@ impl StdioAgent {
 
         let stderr = std::thread::spawn(move || {
             let mut buffer = String::new();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = stderr.read_to_string(&mut buffer);
             buffer
         });
@@ -213,6 +217,10 @@ impl StdioAgent {
                     break;
                 }
                 None if Instant::now() >= deadline => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                    )]
                     let _ = child.kill();
                     panic!(
                         "`dbflux mcp` did not exit within {SHUTDOWN_TIMEOUT:?} of stdin EOF.\nstderr:\n{}",
@@ -248,6 +256,10 @@ impl StdioAgent {
                   and failure diagnostics"
     )]
     fn fail(&mut self, message: String) -> ! {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = self.child.kill();
         let stderr = self.take_stderr();
         panic!("{message}\nstderr:\n{stderr}");

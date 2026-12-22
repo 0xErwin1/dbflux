@@ -21,6 +21,10 @@ impl gpui::FrameObserver for MenuWidths {
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn completion_menu_keeps_table_labels_visible_while_typing(cx: &mut TestAppContext) {
     struct TableCompletions;
 

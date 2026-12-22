@@ -156,6 +156,10 @@ pub(crate) fn compute_qualifier(source: &str, prefix_start: usize) -> Option<Str
 /// `mode` determines which data sources to draw from. `cache` is borrowed
 /// read-only at the call site. `prefix` and `qualifier` are derived from the
 /// cursor position in the current input text.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn compute_suggestions(
     mode: &CompletionMode,
     cache: &SchemaCache,

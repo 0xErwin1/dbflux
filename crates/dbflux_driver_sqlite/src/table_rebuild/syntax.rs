@@ -163,6 +163,10 @@ impl Token {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(super) fn parse_create_table(source: &str) -> Result<CreateTable, String> {
     let tokens = tokenize(source)?;
     let mut cursor = Cursor::new(source, &tokens);
@@ -690,6 +694,10 @@ impl CreateTable {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
     let mut cursor = Cursor::new(source, tokens);
     let name = cursor.identifier()?;
@@ -1956,6 +1964,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn rewrite_keeps_specific_messages_for_malformed_default_literals() {
         let parsed =
             parse_create_table("CREATE TABLE t (id INTEGER, d INTEGER DEFAULT 1)").expect("parse");

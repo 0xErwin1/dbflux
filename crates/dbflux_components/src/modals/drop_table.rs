@@ -253,6 +253,10 @@ impl ModalDropTable {
 impl EventEmitter<DropTableOutcome> for ModalDropTable {}
 
 impl Render for ModalDropTable {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();

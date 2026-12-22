@@ -44,6 +44,10 @@ fn connect_mysql(uri: String) -> Result<(Box<dyn dbflux_core::Connection>, Mysql
 }
 
 fn cleanup_test_tables(conn: &dyn dbflux_core::Connection) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = conn.execute(&QueryRequest::new("SET FOREIGN_KEY_CHECKS = 0"));
 
     let tables = vec![
@@ -59,6 +63,10 @@ fn cleanup_test_tables(conn: &dyn dbflux_core::Connection) {
     ];
 
     for table in tables {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP TABLE IF EXISTS `{}`",
             table
@@ -67,12 +75,20 @@ fn cleanup_test_tables(conn: &dyn dbflux_core::Connection) {
 
     let views = vec!["active_users", "test_view"];
     for view in views {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP VIEW IF EXISTS `{}`",
             view
         )));
     }
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = conn.execute(&QueryRequest::new("SET FOREIGN_KEY_CHECKS = 1"));
 }
 

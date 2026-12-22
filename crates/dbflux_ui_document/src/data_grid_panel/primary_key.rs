@@ -2,6 +2,10 @@ use super::*;
 
 impl DataGridPanel {
     /// Fetch table details to get PK columns if not already cached.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn fetch_table_details_for_pk(
         &mut self,
         profile_id: Uuid,

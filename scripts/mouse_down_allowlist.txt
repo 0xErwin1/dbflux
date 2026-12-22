@@ -32,7 +32,7 @@ crates/bolt/src/controls/button.rs:render: focus guard
 crates/bolt/src/controls/checkbox.rs:render: focus guard
 crates/bolt/src/modals/modal.rs:render: propagation guard
 crates/bolt/src/modals/modal.rs:render: outside-press dismiss
-crates/dbflux_ui/src/ui/dock/sidebar_dock.rs:render_grip: resize grip
+crates/dbflux_ui/src/ui/dock/sidebar_dock/mod.rs:render_grip: resize grip
 crates/bolt/src/command_palette/render.rs:render: propagation guard
 crates/bolt/src/command_palette/render.rs:render: outside-press dismiss
 crates/bolt/src/command_palette/render.rs:render: propagation guard
@@ -75,8 +75,8 @@ crates/dbflux_ui_windows/src/connection_manager/render_tabs.rs:render_mcp_tab: c
 crates/dbflux_ui_windows/src/settings/audit_section.rs:render_audit_dropdown: cursor sync
 crates/dbflux_ui_windows/src/settings/audit_section.rs:render_audit_input_field: cursor sync
 crates/dbflux_ui_windows/src/settings/audit_section.rs:render_audit_unsupported_checkbox: cursor sync
-crates/dbflux_ui_windows/src/settings/auth_profiles_section.rs:render_input_row_disabled: cursor sync
-crates/dbflux_ui_windows/src/settings/auth_profiles_section.rs:render_profile_list: cursor sync
+crates/dbflux_ui_windows/src/settings/auth_profiles_section/mod.rs:render_input_row_disabled: cursor sync
+crates/dbflux_ui_windows/src/settings/auth_profiles_section/mod.rs:render_profile_list: cursor sync
 crates/dbflux_ui_windows/src/settings/drivers.rs:render_global_overrides: cursor sync
 crates/dbflux_ui_windows/src/settings/drivers.rs:render_global_overrides: cursor sync
 crates/dbflux_ui_windows/src/settings/drivers.rs:render_global_overrides: cursor sync
@@ -89,18 +89,18 @@ crates/dbflux_ui_windows/src/settings/hooks.rs:hook_input_row: cursor sync
 crates/dbflux_ui_windows/src/settings/hooks.rs:render_hook_form: cursor sync
 crates/dbflux_ui_windows/src/settings/hooks.rs:render_hook_form: cursor sync
 crates/dbflux_ui_windows/src/settings/mcp_section.rs:render_mcp_input_field: cursor sync
-crates/dbflux_ui_windows/src/settings/proxies_section.rs:render_proxy_input: cursor sync
-crates/dbflux_ui_windows/src/settings/render.rs:render_sidebar_grip: resize grip
+crates/dbflux_ui_windows/src/settings/proxies_section/mod.rs:render_proxy_input: cursor sync
+crates/dbflux_ui_windows/src/settings/render/mod.rs:render_sidebar_grip: resize grip
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_args_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_env_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_env_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_input_field: cursor sync
 crates/dbflux_ui_windows/src/settings/ssh_tunnels_section/host_keys_render.rs:render_host_key_search: cursor sync
 crates/dbflux_ui_windows/src/settings/ssh_tunnels_section/render.rs:render_ssh_input: cursor sync
-crates/dbflux_ui_windows/src/settings/updates_section.rs:render_checkbox: cursor sync
+crates/dbflux_ui_windows/src/settings/updates_section/mod.rs:render_checkbox: cursor sync
 crates/dbflux_ui_document/src/add_member_modal.rs:render: cursor sync
 crates/dbflux_ui_document/src/add_member_modal.rs:render: cursor sync
-crates/dbflux_ui_document/src/audit/render.rs:render_timeline: drag start
+crates/dbflux_ui_document/src/audit/render/mod.rs:render_timeline: drag start
 crates/dbflux_ui_document/src/buckets_table/render.rs:render: focus on press
 crates/dbflux_ui_document/src/buckets_table/render.rs:render_toolbar: cursor sync
 crates/dbflux_ui_document/src/code/render.rs:render_editor: focus on press

@@ -264,6 +264,10 @@ pub fn cell_paint(
 /// consumed by the one visible cell that is editing; an editing cell with
 /// no editor paints as a plain cell, as before.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn render_rows(
     visible_range: Range<usize>,
     source: &dyn RowSource,

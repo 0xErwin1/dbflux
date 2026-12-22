@@ -70,9 +70,14 @@ Rules that keep the site build happy:
   English body under your language's URL with a "not translated yet" notice,
   never a 404.
 
-When the English documentation changes, the translated page keeps rendering
-its last state — updating translations after a behavior change is welcome as
-its own pull request.
+A pull request that changes an English page must apply the same change to
+every existing translation of it, in the same pull request. A page without a
+translation needs nothing. CI enforces both rules with
+`python3 scripts/docs_translations.py`: the structure of a translation
+(headings, ```mermaid fences and relative links) must match the English page,
+and an edited English page fails the check while any of its translations is
+left untouched. Translators who only improve a translation are not affected —
+a pull request that touches translations alone passes.
 
 ## Website chrome — a small code change
 
@@ -104,7 +109,7 @@ native-speaker time actually matters.
 | Change | Check |
 |---|---|
 | App catalog YAML | `cargo test -p dbflux_i18n` |
-| Documentation markdown | Read it on GitHub — if it renders correctly there, the site renders it |
+| Documentation markdown | Read it on GitHub — if it renders correctly there, the site renders it; then run `python3 scripts/docs_translations.py` |
 | Website dictionaries | `cd web && pnpm check && pnpm build` |
 
 Weblate contributions need none of this — its pull requests run the full CI

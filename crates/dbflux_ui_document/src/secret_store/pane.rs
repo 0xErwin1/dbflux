@@ -47,6 +47,10 @@ impl SecretStoreDocument {
     }
 
     /// Wrap a typed `Entity<SecretStoreDocument>` in a `PaneHandle`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn into_pane(entity: Entity<Self>, cx: &App) -> PaneHandle {
         let id = entity.read(cx).id();
         let store_id = entity.read(cx).store_id().to_string();

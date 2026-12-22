@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use dbflux_audit::AuditService;
 use dbflux_core::observability::actions;
-use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
+use dbflux_core::observability::types::{EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{EventOrigin, EventSink};
 use dbflux_ipc::daemon_socket::UidIdentityMap;
 use dbflux_storage::StorageRuntime;
@@ -431,19 +431,17 @@ fn change_event(
     verb: &str,
     name: Option<&str>,
 ) -> EventRecord {
-    EventRecord::new(
+    EventRecord::config(
         chrono::Utc::now().timestamp_millis(),
         EventSeverity::Info,
-        EventCategory::Config,
         EventOutcome::Success,
+        format!("Trusted client '{client_id}' {verb} with dbflux-server trust-client by uid {uid}"),
+        OBJECT_TYPE,
+        client_id,
     )
     .with_action(action.as_str())
     .with_origin(EventOrigin::local())
     .with_actor_id(format!("cli-uid-{uid}"))
-    .with_object_ref(OBJECT_TYPE, client_id)
-    .with_summary(format!(
-        "Trusted client '{client_id}' {verb} with dbflux-server trust-client by uid {uid}"
-    ))
     .with_details_json(
         serde_json::json!({
             "client_id": client_id,

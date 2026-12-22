@@ -974,6 +974,10 @@ fn windows_1252_output_is_one_byte_per_character() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn an_inconsistent_edit_set_is_refused_before_anything_is_written() {
     let bytes = b"a,b\nc,d\ne,f\n";
 

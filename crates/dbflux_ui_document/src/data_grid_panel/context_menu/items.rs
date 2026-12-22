@@ -2,6 +2,10 @@ use super::ContextMenuItem;
 use dbflux_components::components::data_table::ContextMenuAction;
 use dbflux_components::icons::AppIcon;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(super) fn build_context_menu_items(
     is_editable: bool,
     is_document_view: bool,

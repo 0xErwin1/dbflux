@@ -983,6 +983,10 @@ fn parse_failure_leaves_relational_state_inactive(cx: &mut TestAppContext) {
 // On MCP builds it enqueues via ApprovalService and returns early.
 // In either case `pending_mutation_modal` must remain None.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn h3_approval_required_does_not_open_confirmation_modal(cx: &mut TestAppContext) {
     use dbflux_core::{
         ConnectedProfile, Connection, DatabaseCategory, DbConfig, DbError, DbKind,
@@ -1880,6 +1884,10 @@ impl dbflux_core::Connection for FkBatchConnection {
 /// and the round swaps the grid's model once. An id the batch does not
 /// answer is cached as a miss, so a second round fetches nothing.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fk_display_batches_one_fetch_per_referenced_table_and_caches_misses(cx: &mut TestAppContext) {
     let calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedBatchCall>>> = Default::default();
     let connection = std::sync::Arc::new(FkBatchConnection {
@@ -2359,6 +2367,10 @@ fn fk_display_batches_groups_with_a_display_column_and_skips_the_rest(cx: &mut T
 /// `database: None`, schema-less — whose `customer_id` TEXT foreign key
 /// points at `customers` keyed by a TEXT uuid id.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fk_display_resolution_labels_text_uuid_ids(cx: &mut TestAppContext) {
     let fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let connection = std::sync::Arc::new(FkResolveConnection {

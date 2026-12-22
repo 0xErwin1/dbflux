@@ -241,6 +241,10 @@ fn profile(root: &Path, ssl_mode: &str) -> ConnectionProfile {
 
 #[test]
 #[ignore = "requires Docker daemon and the openssl command"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn sql_server_runs_cancels_and_reconnects_over_a_provided_proxy_stream_with_required()
 -> Result<(), DbError> {
     let scratch = Scratch::new();

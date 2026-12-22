@@ -1455,6 +1455,10 @@ fn postgres_document_ops_not_supported() -> Result<(), DbError> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn postgres_array_columns_round_trip() -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let (connection, _) = connect_postgres(uri)?;
@@ -1612,6 +1616,10 @@ fn postgres_array_columns_round_trip() -> Result<(), DbError> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn postgres_semantic_update_and_upsert_array_columns() -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let (connection, _) = connect_postgres(uri)?;

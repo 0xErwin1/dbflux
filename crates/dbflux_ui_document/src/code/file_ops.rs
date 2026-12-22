@@ -95,6 +95,10 @@ fn refusal_error(kind: WriteKind, path: &std::path::Path, cause: String) -> User
 /// failures, reconciles dirty state by write kind, and lets the queue start
 /// the next write. The queue slot is freed inside the entity update, so the
 /// next write starts only after this outcome is fully applied.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn finish_physical_write(
     entity: &Entity<CodeDocument>,
     executed: ExecutedWrite,

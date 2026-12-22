@@ -476,6 +476,10 @@ impl AuditDocument {
     /// Called by the workspace on every key event when this document is active.
     /// Returns `true` if the command was consumed, `false` if it should fall
     /// through to the workspace.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn dispatch_command(
         &mut self,
         cmd: Command,

@@ -129,6 +129,10 @@ impl GeneralSettingsRepository {
     }
 
     /// Upserts the general settings.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn upsert(&self, settings: &GeneralSettingsDto) -> Result<(), StorageError> {
         self.conn()
             .execute(
@@ -382,8 +386,20 @@ mod tests {
             name,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         path
     }
@@ -483,6 +499,10 @@ mod tests {
         assert_eq!(fetched.schema_snapshot_retention, 15);
         assert_eq!(fetched.object_preview_size_limit_mib, 25);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -554,6 +574,10 @@ mod tests {
                 label
             );
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -577,6 +601,10 @@ mod tests {
             "language column default should be the empty string"
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -644,6 +672,10 @@ mod tests {
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.language, "es");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -688,6 +720,10 @@ mod tests {
             "vim_leader column default should be 'space'"
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -755,6 +791,10 @@ mod tests {
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.key_value_size_limit_mib, 42);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 

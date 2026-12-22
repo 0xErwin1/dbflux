@@ -14,6 +14,10 @@ impl Workspace {
     /// Every registered driver is asked for `dump_analyzer()`; whichever
     /// analyzer's extensions match the picked file drives the analysis. The
     /// workspace never branches on driver id or name.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn analyze_dump_file(
         &mut self,
         _window: &mut Window,

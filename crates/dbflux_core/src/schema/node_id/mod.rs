@@ -770,6 +770,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn test_roundtrip_all_variants() {
         let uuid = Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap();
 

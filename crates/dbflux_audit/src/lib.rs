@@ -410,6 +410,10 @@ impl AuditService {
     /// Returns `EventSinkError::MissingRequiredField` if a required field is absent,
     /// and a validation error for the actions reserved for the purge and clear
     /// anchor events (`system_audit_purge`, `system_audit_clear`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn validate_event(event: &EventRecord) -> Result<(), AuditError> {
         use dbflux_core::observability::types::{EventActorType, EventCategory};
 
@@ -1044,6 +1048,10 @@ mod tests {
             name,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
         AuditService::new_sqlite(&path).expect("should create service")
     }

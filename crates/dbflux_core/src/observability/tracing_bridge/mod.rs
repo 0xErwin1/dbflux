@@ -231,6 +231,10 @@ impl std::error::Error for AlreadySetError {}
 ///
 /// Must be called exactly once per process, before any `log::*!` or
 /// `tracing::*!` calls. A second call returns `Err(InitError::AlreadyInitialized)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn init_tracing(config: BridgeConfig) -> Result<BridgeHandle, InitError> {
     if INIT_GUARD
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -390,6 +394,10 @@ pub fn init_tracing(config: BridgeConfig) -> Result<BridgeHandle, InitError> {
     // another logger is already registered (e.g. the Rust test runner or a dep
     // that initialised first), which is acceptable — the tracing subscriber is
     // still installed and tracing events still work.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = LogTracer::init();
 
     Ok(BridgeHandle {

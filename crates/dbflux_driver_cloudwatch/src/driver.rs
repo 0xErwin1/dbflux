@@ -298,6 +298,10 @@ impl Connection for CloudWatchConnection {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         if req.statement_timeout.is_some() {
             return Err(DbError::NotSupported(
@@ -522,6 +526,10 @@ impl Connection for CloudWatchConnection {
         }])
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn browse_collection(&self, request: &CollectionBrowseRequest) -> Result<QueryResult, DbError> {
         let started = Instant::now();
         let filter = CloudWatchCollectionFilter::from_json(request.filter.as_ref())?;
@@ -898,6 +906,10 @@ impl CloudWatchConnection {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn fetch_recent_stream_events(
         &self,
         log_group_name: &str,
@@ -2046,6 +2058,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn cloudwatch_query_safety() {
         use dbflux_core::{DbError, ExecutionContext, ExecutionSourceContext, QueryRequest};
 
