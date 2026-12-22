@@ -4,6 +4,8 @@ use crate::QueryLanguage;
 
 use super::language_service::{LanguageService, classify_query_for_language_with_service};
 
+pub(super) mod dangerous;
+
 /// Lexical rules of one SQL dialect. Classification lexes the query once per
 /// dialect and keeps the most restrictive result, so a keyword counts as code
 /// when any supported dialect would read it as code. This closes gaps where
@@ -621,6 +623,29 @@ const WRITE_STATEMENT_KEYWORDS: &[&str] = &[
 /// A quoted name in the parenthesized option list counts as `ANALYZE`, because
 /// PostgreSQL accepts `EXPLAIN ("analyze") ...`.
 fn classify_explain(tokens: &[Token]) -> ExecutionClassification {
+    let (analyze, target) = explained_statement(tokens);
+
+    if !analyze || target.is_empty() {
+        return ExecutionClassification::Metadata;
+    }
+
+    // No dialect explains an EXPLAIN; refusing it also bounds the recursion to
+    // one level, even when the nested EXPLAIN sits inside parentheses.
+    let explains_an_explain = skip_leading_symbols(target)
+        .first()
+        .and_then(Token::word)
+        .is_some_and(|word| matches!(word, "EXPLAIN" | "DESC" | "DESCRIBE"));
+
+    if explains_an_explain {
+        return ExecutionClassification::Write;
+    }
+
+    classify_statement(target)
+}
+
+/// Reads the options that follow `EXPLAIN`: whether they make it execute the
+/// statement, and the statement itself.
+fn explained_statement(tokens: &[Token]) -> (bool, &[Token]) {
     let mut analyze = false;
     let mut index = 0;
 
@@ -677,24 +702,7 @@ fn classify_explain(tokens: &[Token]) -> ExecutionClassification {
         index += 1;
     }
 
-    let target = tokens.get(index..).unwrap_or_default();
-
-    if !analyze || target.is_empty() {
-        return ExecutionClassification::Metadata;
-    }
-
-    // No dialect explains an EXPLAIN; refusing it also bounds the recursion to
-    // one level, even when the nested EXPLAIN sits inside parentheses.
-    let explains_an_explain = skip_leading_symbols(target)
-        .first()
-        .and_then(Token::word)
-        .is_some_and(|word| matches!(word, "EXPLAIN" | "DESC" | "DESCRIBE"));
-
-    if explains_an_explain {
-        return ExecutionClassification::Write;
-    }
-
-    classify_statement(target)
+    (analyze, tokens.get(index..).unwrap_or_default())
 }
 
 /// Classifies the body of a `SELECT` or `WITH` statement: a write keyword
@@ -815,11 +823,16 @@ fn push_identifier_char(tokens: &mut [Token], character: char) {
 
 /// Splits `sql` into words and symbols outside comments, string literals and
 /// quoted identifiers, following one dialect's lexical rules.
+fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
+    scan(sql, rules).0
+}
+
+/// [`tokenize`], with the state the scan ended in.
 #[expect(
     clippy::too_many_lines,
     reason = "legacy; split into helpers before extending"
 )]
-fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
+fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
     let chars: Vec<(usize, char)> = sql.char_indices().collect();
     let char_at = |index: usize| chars.get(index).map(|&(_, character)| character);
 
@@ -1018,7 +1031,7 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
         }
     }
 
-    tokens
+    (tokens, state)
 }
 
 #[cfg(test)]

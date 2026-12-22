@@ -33,7 +33,7 @@
 - [ ] I added or updated tests when needed
 - [ ] I documented follow-up work or known limitations when applicable
 - [ ] I updated `CHANGELOG.md` under `## [Unreleased]` if this is user-visible
-- [ ] I applied the appropriate labels (see [CONTRIBUTING.md](../CONTRIBUTING.md#label-guide))
+- [ ] I applied the appropriate labels (see [CONTRIBUTING.md](https://github.com/0xErwin1/dbflux/blob/main/CONTRIBUTING.md#label-guide))
 
 ## Labels to apply
 
