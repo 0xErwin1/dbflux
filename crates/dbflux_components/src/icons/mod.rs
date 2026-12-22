@@ -172,6 +172,10 @@ pub enum AppIcon {
 
 impl AppIcon {
     /// Returns the asset path for this icon.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub const fn path(self) -> &'static str {
         match self {
             Self::ChevronDown => "icons/ui/chevron-down.svg",

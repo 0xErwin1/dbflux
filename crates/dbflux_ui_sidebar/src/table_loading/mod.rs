@@ -261,6 +261,10 @@ impl Sidebar {
 
     /// Check if a table has detailed schema (columns/indexes) loaded.
     /// If not, spawns a background task to fetch them and returns `Loading`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn ensure_table_details(
         &mut self,
         item_id: &str,
@@ -737,6 +741,10 @@ impl Sidebar {
         self.rebuild_tree_with_overrides(cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn settle_table_details(&mut self, event: &ObjectTreeEvent, cx: &mut Context<Self>) {
         self.release_returned_table_refreshes(cx);
         if matches!(event.outcome, ObjectTreeOutcome::WorkerReturned) {
@@ -1943,6 +1951,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn implicit_single_database_preserves_direct_legacy_ids(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -2118,6 +2130,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn unnamed_primary_uses_first_schema_for_legacy_cache_context(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -2355,6 +2371,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn projected_schema_groups_keep_database_ids_and_independent_expansion(
         cx: &mut TestAppContext,
     ) {
@@ -3179,6 +3199,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn invalidation_during_table_details_flight_rejects_result_and_keeps_cache_clean(
         cx: &mut TestAppContext,
     ) {
@@ -3408,6 +3432,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn profile_retry_removed_table_keeps_honest_action_without_fetch(
         cx: &mut TestAppContext,
     ) {
@@ -3531,6 +3559,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn externally_repopulated_details_hide_stale_nested_retry(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -3644,6 +3676,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn same_uuid_reconnect_cannot_reuse_old_details_retry(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -3845,6 +3881,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn in_flight_old_session_key_is_superseded_before_new_intent(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -3978,6 +4018,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn same_arc_reinstall_retires_retry_and_known_database(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -4168,6 +4212,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn in_flight_details_use_latest_explicit_pending_action(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -4273,6 +4321,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn collapse_during_fetch_stays_collapsed_and_never_cancels_shared_work(
         cx: &mut TestAppContext,
     ) {
@@ -4624,6 +4676,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn document_schema_retry_restores_collection_nodes_after_invalidation(
         cx: &mut TestAppContext,
     ) {
@@ -5056,6 +5112,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn cancelled_refresh_does_not_replace_newer_shared_schema(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -5160,6 +5220,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn failed_refresh_preserves_newer_shared_schema(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -5265,6 +5329,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn failed_explicit_refresh_restores_held_state_without_switching_database(
         cx: &mut TestAppContext,
     ) {
@@ -5662,6 +5730,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn secondary_refresh_same_arc_reconnect_preserves_replacement_slot_and_active_context(
         cx: &mut TestAppContext,
     ) {
@@ -6119,6 +6191,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn secondary_refresh_settle_preserves_newer_database_click(cx: &mut TestAppContext) {
         for settle in ["failure", "cancel", "success"] {
             let state = test_app_state(cx);
@@ -6332,6 +6408,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn cached_reopen_skips_driver_and_same_named_tables_stay_distinct(
         cx: &mut TestAppContext,
     ) {
@@ -6527,6 +6607,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn view_refresh_slot_churn_preserves_replacement_views(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -6822,6 +6906,10 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn table_refresh_uses_shared_coordinator_after_cached_details(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let profile_id = Uuid::new_v4();

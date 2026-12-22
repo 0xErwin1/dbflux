@@ -270,6 +270,10 @@ fn bson_to_json(bson: Bson) -> serde_json::Value {
     bson.into_relaxed_extjson()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn dispatch_mongo_operation(
     client: &Client,
     db: &Database,

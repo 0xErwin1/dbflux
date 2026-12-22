@@ -127,6 +127,10 @@ fn enumeration_only_primary_uses_applied_lazy_schema_for_current_database(cx: &m
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn primary_authority_and_session_replacement_override_stale_lazy_cache(cx: &mut TestAppContext) {
     use dbflux_core::SchemaSnapshotAuthority as Authority;
     let state = test_app_state(cx);
@@ -1817,6 +1821,10 @@ fn stale_schema_error_after_same_arc_reconnect_is_rejected_without_reporting(
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn stale_list_and_details_errors_reject_old_session_and_preserve_new_attempt(
     cx: &mut TestAppContext,
 ) {
@@ -2251,6 +2259,10 @@ fn object_tree_key_parent_links_tables_to_their_container() {
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn stale_install_error_rejects_old_waiters_without_poisoning_new_session(cx: &mut TestAppContext) {
     let state = test_app_state(cx);
     wire_production_globals(&state, cx);

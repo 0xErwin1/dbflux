@@ -202,6 +202,10 @@ fn render_record_header(visual_ix: usize, row_count: usize, cx: &App) -> AnyElem
 }
 
 /// Render the visible slice of fields for the record's uniform list.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_fields(
     state_entity: &Entity<DataTableState>,
     state: &DataTableState,

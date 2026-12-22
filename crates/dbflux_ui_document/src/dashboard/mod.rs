@@ -485,6 +485,10 @@ impl DashboardDocument {
     /// `viz_dashboards.grid_columns` field is ignored by the UI (it is kept in
     /// the schema for forward compatibility only).
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         dashboard_id: Uuid,
         title: String,
@@ -2201,6 +2205,10 @@ impl DashboardDocument {
     /// queries) are not lost. Returns the number of slots appended.
     ///
     /// Returns 0 when the dashboard already matches the manager's state.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn reconcile_panels_from_manager(
         &mut self,
         window: &mut Window,
@@ -3218,6 +3226,10 @@ mod tests {
         assert!(matches!(slots[0], DashboardPanelSlot::Orphan { .. }));
         // The production code guards with `if let Loaded { title_override, .. } = ...`
         // so Orphan slots are skipped. Structural compile guarantee only.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = slots.get_mut(0);
     }
 

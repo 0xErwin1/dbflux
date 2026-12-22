@@ -665,6 +665,10 @@ impl ConnectionManagerWindow {
         Self::field_row_cm(label, false, control, None::<&str>, cx).into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_settings_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let effective = self.resolve_driver_effective_settings(cx);
@@ -1136,6 +1140,10 @@ impl ConnectionManagerWindow {
     }
 
     #[cfg(feature = "mcp")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_mcp_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let enabled = self.mcp_tab.conn_mcp_enabled;
@@ -1293,6 +1301,10 @@ impl ConnectionManagerWindow {
     }
 
     #[cfg(feature = "mcp")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_mcp_client_detail(
         &self,
         selected_actor_id: Option<&str>,

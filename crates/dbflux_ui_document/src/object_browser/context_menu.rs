@@ -500,6 +500,10 @@ impl ObjectBrowserDocument {
 
     /// Deferred popup panel, positioned at the click and dismissed by any
     /// click outside it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_context_menu(
         &self,
         menu: &ObjectContextMenu,

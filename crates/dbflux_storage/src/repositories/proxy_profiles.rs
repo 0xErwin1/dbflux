@@ -494,6 +494,10 @@ mod tests {
     #[test]
     fn proxy_insert_and_fetch() {
         let path = temp_db("proxy_insert_fetch");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -519,14 +523,30 @@ mod tests {
         assert_eq!(fetched[0].name, "HTTP Proxy");
         assert_eq!(fetched[0].auth_kind, "none");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn proxy_insert_with_auth() {
         let path = temp_db("proxy_insert_with_auth");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -565,14 +585,30 @@ mod tests {
             Some("testuser")
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn proxy_upsert_updates_auth() {
         let path = temp_db("proxy_upsert_auth");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -617,8 +653,20 @@ mod tests {
             Some("updated")
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

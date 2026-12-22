@@ -570,6 +570,10 @@ impl Render for AuditSection {
 }
 
 impl AuditSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_audit_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.content_focused;
         let cursor = self.audit_form_cursor;

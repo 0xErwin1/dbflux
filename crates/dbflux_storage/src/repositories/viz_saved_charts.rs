@@ -294,6 +294,10 @@ impl SavedChartsRepository {
     /// `viz_saved_chart_binding_y`) are written within one transaction. On any
     /// failure the entire operation is rolled back and the previous state is
     /// preserved.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn upsert(&self, chart: &SavedChartDto) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(lock_err)?;
         let now_ms = now_millis();
@@ -522,6 +526,10 @@ impl SavedChartsRepository {
     }
 
     // Attaches series and binding_y rows to a list of charts using two bulk SELECTs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn attach_children(
         &self,
         mut charts: Vec<SavedChartDto>,
@@ -1000,6 +1008,10 @@ mod tests {
             suffix,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
         path
     }

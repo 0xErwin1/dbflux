@@ -33,6 +33,10 @@ fn distance_for_segment(id: &str) -> Option<VectorDistance> {
 }
 
 impl DataGridPanel {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn render_neighbor_bar(
         &self,
         search: &NearestNeighborSearch,

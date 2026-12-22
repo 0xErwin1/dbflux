@@ -347,6 +347,10 @@ impl MultiSelect {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_menu(&self, cx: &Context<Self>) -> gpui::AnyElement {
         if !self.open || self.items.is_empty() {
             return div().into_any_element();
@@ -462,6 +466,10 @@ impl MultiSelect {
 }
 
 impl Render for MultiSelect {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyboard_focused = self.is_focused(window);
         let theme = cx.theme();

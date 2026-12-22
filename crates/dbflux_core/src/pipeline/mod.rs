@@ -293,6 +293,10 @@ pub async fn run_pipeline_observed(
     // --- Stage 2: Resolve values ---
 
     let total_refs = input.profile.value_refs.len();
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = state_tx.send(PipelineState::ResolvingValues {
         total: total_refs,
         resolved: 0,
@@ -308,6 +312,10 @@ pub async fn run_pipeline_observed(
         resolve_profile_values_observed(&input.profile, &input.resolver, &resolve_ctx, observer)
             .await?;
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = state_tx.send(PipelineState::ResolvingValues {
         total: total_refs,
         resolved: total_refs,
@@ -322,6 +330,10 @@ pub async fn run_pipeline_observed(
         .clone()
         .unwrap_or(AccessKind::Direct);
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = state_tx.send(PipelineState::OpeningAccess {
         method_label: access_kind_label(&access_kind),
     });
@@ -370,6 +382,10 @@ async fn run_auth_stage(
 
     let provider_name = provider.display_name().to_string();
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = state_tx.send(PipelineState::Authenticating {
         provider_name: provider_name.clone(),
     });
@@ -406,6 +422,10 @@ async fn run_auth_stage(
 
             // Send an initial WaitingForLogin with no URL — the real device URL
             // arrives asynchronously once the AWS CLI starts and prints to stdout.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = state_tx.send(PipelineState::WaitingForLogin {
                 provider_name: provider_name.clone(),
                 verification_url: None,
@@ -426,6 +446,10 @@ async fn run_auth_stage(
                 if cancel_for_url.is_cancelled() {
                     return;
                 }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = state_tx_for_url.send(PipelineState::WaitingForLogin {
                     provider_name: provider_name_for_url,
                     verification_url: url,

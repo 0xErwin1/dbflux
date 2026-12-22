@@ -714,6 +714,10 @@ pub(crate) fn dispatch_inspector_snapshot(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fetch_current_op(client: &Client) -> Result<QueryResult, DbError> {
     let db = get_admin_db(client);
 

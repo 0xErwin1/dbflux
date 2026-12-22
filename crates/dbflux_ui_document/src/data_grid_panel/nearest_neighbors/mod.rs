@@ -595,6 +595,10 @@ impl DataGridPanel {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_nearest_neighbors(&mut self, search: NearestNeighborSearch, cx: &mut Context<Self>) {
         let DataSource::Table {
             profile_id,

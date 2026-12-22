@@ -359,6 +359,10 @@ fn render_footer(
 // Body
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_body(
     panel: &DocumentBuilderPanel,
     theme: &Theme,
@@ -665,6 +669,10 @@ fn render_conflict(
 // Filter
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_group(
     panel: &DocumentBuilderPanel,
     group: &GroupDraft,
@@ -991,6 +999,10 @@ fn render_field_button(
 /// The operator select of condition `id`: a trigger showing the operator and,
 /// while open, the list of the operators its field offers. The list takes the
 /// keyboard: Up and Down move, Enter picks, Escape closes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_operator_select(
     panel: &DocumentBuilderPanel,
     condition: &ConditionDraft,
@@ -1271,6 +1283,10 @@ fn toggle(id: NodeId, flag: bool, cx: &mut Context<DocumentBuilderPanel>) -> Seg
 // Project
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_projection(
     panel: &DocumentBuilderPanel,
     theme: &Theme,
@@ -1418,6 +1434,10 @@ impl Render for SortDragPreview {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_sort(
     panel: &DocumentBuilderPanel,
     theme: &Theme,
@@ -1819,6 +1839,10 @@ fn render_add_group_stage(
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_group_stage(
     panel: &DocumentBuilderPanel,
     stage: &GroupStageDraft,
@@ -1969,6 +1993,10 @@ fn render_group_stage(
 
 /// One accumulator: its output name, `$count` / `$sum` / `$avg`, the field
 /// it reads (none for `$count`) and its problem, if any.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_accumulator(
     panel: &DocumentBuilderPanel,
     accumulator: &AccumulatorDraft,
@@ -2371,6 +2399,10 @@ fn picker_offset(anchor: Bounds<Pixels>, rail: Bounds<Pixels>) -> Pixels {
 /// The field picker of `target` while it is open, with the element that
 /// measures where it opens from. It shows once that element and the rail
 /// have been painted, so it never opens past the rail's right edge.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_picker_if_open(
     panel: &DocumentBuilderPanel,
     target: PickTarget,

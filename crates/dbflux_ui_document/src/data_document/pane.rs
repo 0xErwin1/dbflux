@@ -20,6 +20,10 @@ impl DataDocument {
     /// The `matches_dedup_key` closure handles both `Table` and `Collection`
     /// keys, mirroring the former `is_table_with_database` and `is_collection`
     /// predicates in `DocumentHandle`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn into_pane(entity: Entity<Self>, cx: &App) -> PaneHandle {
         let id = entity.read(cx).id();
 

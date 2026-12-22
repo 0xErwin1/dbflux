@@ -269,6 +269,10 @@ impl GeneralSection {
         self.commit_general_settings(window, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_appearance_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_index = Self::theme_index(self.gen_settings.theme);
         let style_index = Self::style_index(self.gen_settings.style);

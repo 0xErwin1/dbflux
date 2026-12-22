@@ -758,6 +758,10 @@ impl NativeConsole {
         container.child(self.render_body(cx))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let tint = ChromeColors::tint(theme);

@@ -1,6 +1,10 @@
 use super::*;
 
 impl Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn dispatch_query(
         &mut self,
         cmd: Command,

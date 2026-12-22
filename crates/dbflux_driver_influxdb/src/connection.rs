@@ -380,6 +380,10 @@ impl Connection for InfluxConnection {
         ))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         if req.statement_timeout.is_some() {
             return Err(DbError::NotSupported(
@@ -1161,6 +1165,10 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn influx_query_safety_refuses_protected_requests_before_dispatch() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("local listener");
         listener

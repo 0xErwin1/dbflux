@@ -15,6 +15,10 @@ use gpui::{App, Entity, IntoElement};
 
 impl SpreadsheetDocument {
     /// Wrap a typed `Entity<SpreadsheetDocument>` in a `PaneHandle`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn into_pane(entity: Entity<Self>, cx: &App) -> PaneHandle {
         let id = entity.read(cx).id();
 

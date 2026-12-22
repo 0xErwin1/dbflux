@@ -32,6 +32,10 @@ pub(crate) fn render_filters(
 ///
 /// Routes all mutations through `add_predicate_for`, `remove_filter_node_for`,
 /// etc., so the same predicate-tree UI serves both sections.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn render_filters_for_target(
     panel: &mut QueryBuilderPanel,
     target: FilterTarget,
@@ -224,6 +228,10 @@ fn render_filter_node(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_filter_group(
     op: dbflux_core::BoolOp,
     children: Vec<dbflux_core::FilterNode>,

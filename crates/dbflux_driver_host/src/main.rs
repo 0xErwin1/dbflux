@@ -24,6 +24,10 @@ use uuid::Uuid;
 
 fn main() {
     use dbflux_core::observability::tracing_bridge::{BridgeConfig, FmtWriter, init_tracing};
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = init_tracing(BridgeConfig {
         include_audit_layer: false,
         fmt_writer: FmtWriter::Stderr,
@@ -100,6 +104,10 @@ fn is_hello_authorized(client_token: Option<&str>, expected_auth_token: Option<&
 #[expect(
     clippy::expect_used,
     reason = "the loop-top guard rejects every non-Hello request while `negotiated_version` is `None`, so these dispatch-time lookups cannot miss"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
 )]
 fn handle_connection(
     mut stream: interprocess::local_socket::Stream,

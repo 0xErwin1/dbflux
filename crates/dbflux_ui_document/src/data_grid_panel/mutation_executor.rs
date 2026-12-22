@@ -437,6 +437,10 @@ impl MutationExecutor {
         self.with_operation_session(|connection| self.run_single_tx_on(connection, cancel))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_single_tx_on(
         &self,
         connection: Arc<dyn Connection>,
@@ -762,6 +766,10 @@ impl MutationExecutor {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_chunked_tx_on(
         &self,
         connection: Arc<dyn Connection>,
@@ -2260,6 +2268,10 @@ mod tests {
         // If the user cancels between the SET and the BEGIN, no transaction was opened so no
         // ROLLBACK is needed. The session timeout must still be reset.
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "legacy; split into helpers before extending"
+        )]
         fn single_tx_cancel_after_lock_timeout_set_returns_cancelled_without_begin() {
             struct CancelOnSetConnection {
                 meta: dbflux_core::DriverMetadata,
@@ -2394,6 +2406,10 @@ mod tests {
         // The DML may have mutated rows. If the user cancels in the window between DML completion
         // and COMMIT, we must ROLLBACK to discard those changes and return Cancelled.
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "legacy; split into helpers before extending"
+        )]
         fn single_tx_cancel_after_dml_rolls_back() {
             struct CancelOnDmlConnection {
                 meta: dbflux_core::DriverMetadata,
@@ -4304,6 +4320,10 @@ mod tests {
         // F-R2-5: MySQL lock_timeout must be emitted BEFORE START TRANSACTION.
         // Sequence must be: SET SESSION innodb_lock_wait_timeout = N, START TRANSACTION, DELETE ..., COMMIT
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "legacy; split into helpers before extending"
+        )]
         fn mysql_lock_timeout_emitted_before_begin() {
             use dbflux_core::{
                 DatabaseCategory, DefaultSqlDialect, DriverCapabilities, DriverMetadataBuilder,

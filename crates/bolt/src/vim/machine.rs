@@ -218,6 +218,10 @@ pub struct VimKey<'a> {
     clippy::indexing_slicing,
     reason = "the digit arm guard requires digit.len() == 1, so byte index 0 always exists"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn command_for(mode: VimMode, key: VimKey<'_>) -> Option<VimCommand> {
     if key.command_modifier {
         return None;

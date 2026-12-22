@@ -56,6 +56,10 @@ impl dbflux_core::values::SecretProvider for AwsSecretsManagerProvider {
                     }
                 };
 
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = result_tx.send(result);
             });
 

@@ -12,6 +12,10 @@ use dbflux_diagram::Direction;
 impl SchemaVizDocument {
     /// Dispatches a keymap command, from the diagram's own key handler or
     /// from the workspace. Returns true if the command was handled.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn dispatch_command(
         &mut self,
         cmd: Command,

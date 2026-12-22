@@ -180,12 +180,17 @@ fn install_panic_hook() {
             match audit_service.record_panic_report_best_effort(&report) {
                 Some(_) => {}
                 None => {
+                    #[expect(clippy::let_underscore_must_use, reason = "legacy discard; handle the Result with ?, log_err or report_error")]
                     let _ = std::io::stderr().write_all(
                         b"[dbflux_audit] panic hook: record_panic_report_best_effort returned None\n",
                     );
                 }
             }
         } else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::io::stderr()
                 .write_all(b"[dbflux_audit] panic hook: audit service not available\n");
         }
@@ -360,6 +365,10 @@ fn bind_ipc_socket() -> Result<IpcListener, ()> {
     reason = "startup preserves the existing fail-fast behavior for poisoned \
               process-global locks; bridge initialization runs under its \
               guard, so panic-freedom is an assumption, not a mutex guarantee"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
 )]
 fn run_gui() {
     // Runs first: it sets PATH, which is only sound before any other thread
@@ -833,6 +842,10 @@ async fn flush_document_edits(cx: &mut AsyncApp) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn run_shutdown_sequence(app_state: Entity<AppStateEntity>, cx: &mut AsyncApp) {
     let start = Instant::now();
 

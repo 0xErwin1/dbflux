@@ -137,6 +137,10 @@ pub(super) struct KeybindingsSection {
 }
 
 impl KeybindingsSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -775,6 +779,10 @@ impl SettingsSection for KeybindingsSection {
         SettingsSectionId::Keybindings
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn handle_key_event(
         &mut self,
         event: &KeyDownEvent,

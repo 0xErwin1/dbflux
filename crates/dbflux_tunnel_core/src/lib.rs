@@ -151,6 +151,10 @@ impl Drop for Tunnel {
 pub fn blocking_write_all(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let result = (&*stream).write_all(data);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = stream.set_nonblocking(true);
     result
 }

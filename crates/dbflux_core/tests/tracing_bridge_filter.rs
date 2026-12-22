@@ -102,6 +102,10 @@ mod filter_tests {
 
         // Suppress unused import warning — BridgeHandle::set_min_level is the
         // production API; testing through the Arc directly avoids ownership issues.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::mem::size_of::<BridgeHandle>();
     }
 }

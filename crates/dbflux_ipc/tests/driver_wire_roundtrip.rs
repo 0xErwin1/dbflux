@@ -321,6 +321,10 @@ fn document_delete() -> DocumentDelete {
 }
 
 /// One representative value for every `DriverRequestBody` variant.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn request_variants() -> Vec<(&'static str, DriverRequestBody)> {
     vec![
         ("Hello", DriverRequestBody::Hello(hello_request())),
@@ -730,6 +734,10 @@ fn request_variants() -> Vec<(&'static str, DriverRequestBody)> {
 }
 
 /// One representative value for every `DriverResponseBody` variant.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn response_variants() -> Vec<(&'static str, DriverResponseBody)> {
     vec![
         ("Hello", DriverResponseBody::Hello(hello_response())),

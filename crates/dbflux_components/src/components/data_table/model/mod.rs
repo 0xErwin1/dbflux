@@ -1523,6 +1523,10 @@ impl EditBuffer {
     }
 
     /// Undo the last action. Returns true if an action was undone.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn undo(&mut self) -> bool {
         let Some(action) = self.undo_stack.pop() else {
             return false;
@@ -1649,6 +1653,10 @@ impl EditBuffer {
     }
 
     /// Redo the last undone action. Returns true if an action was redone.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn redo(&mut self) -> bool {
         let Some(action) = self.redo_stack.pop() else {
             return false;

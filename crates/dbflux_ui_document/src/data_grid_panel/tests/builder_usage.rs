@@ -454,6 +454,10 @@ fn builder_usage_counts(app: &mut AppStateEntity) -> serde_json::Value {
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn builder_closed_grid_still_terminalizes_actual_select(cx: &mut TestAppContext) {
     for scenario in ["success", "failure", "cancel"] {
         let gate = BuilderWorkerGate::new("SELECT");
@@ -652,6 +656,10 @@ fn builder_superseded_select_never_replaces_the_newer_result(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn builder_actual_mutation_edits_invalidate_blocked_run(cx: &mut TestAppContext) {
     let mut incorrect_credits = Vec::new();
     for scenario in [
@@ -779,6 +787,10 @@ fn builder_actual_mutation_edits_invalidate_blocked_run(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn builder_document_owner_liveness_with_retained_grid(cx: &mut TestAppContext) {
     for scenario in [
         "select_open",
@@ -1096,6 +1108,10 @@ fn builder_user_run_credits_successful_current_result(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn builder_select_origin_owner_and_epoch_matrix(cx: &mut TestAppContext) {
     for scenario in [
         "rows",
@@ -1308,6 +1324,10 @@ fn builder_select_origin_owner_and_epoch_matrix(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn builder_mutation_origin_owner_and_outcome_matrix(cx: &mut TestAppContext) {
     for scenario in [
         "rows",

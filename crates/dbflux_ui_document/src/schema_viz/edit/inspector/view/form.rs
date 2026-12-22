@@ -23,6 +23,10 @@ use crate::schema_viz::edit::{marker_chip, marker_color, marker_label};
 use crate::schema_viz::inspector::SchemaInspectorEvent;
 
 impl EditInspector {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_form(
         &mut self,
         model: &TableModel,

@@ -277,6 +277,10 @@ fn render_metric_header(state: &MetricPickerState, cx: &mut Context<ChartShell>)
 // Dimensions section
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_dimensions_section(
     state: &MetricPickerState,
     cx: &mut Context<ChartShell>,

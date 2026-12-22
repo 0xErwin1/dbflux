@@ -51,6 +51,10 @@ fn aliased_pk_builder_result_computes_no_editable_binding() {
 /// unaliased) triggers exactly one UPDATE via `save_table_row`. The recorded
 /// RowPatch carries the correct PK identity and the edited column assignment.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn save_table_row_issues_one_update_for_editable_builder_result(cx: &mut TestAppContext) {
     use dbflux_components::components::data_table::model::CellValue;
     use dbflux_core::{
@@ -247,6 +251,10 @@ fn save_table_row_issues_one_update_for_editable_builder_result(cx: &mut TestApp
 /// directly — paste, set-default and set-null — on a grid where a pending
 /// insert sits between the base rows, so the two index spaces disagree.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn staging_paths_write_the_row_the_grid_shows(cx: &mut TestAppContext) {
     use dbflux_components::components::data_table::model::CellValue;
     use dbflux_components::components::data_table::selection::CellCoord;
@@ -523,6 +531,10 @@ fn staging_paths_write_the_row_the_grid_shows(cx: &mut TestAppContext) {
 /// it, or onto another cell holding the same kind of value, must not
 /// stage that text as a change.
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn pasting_a_cells_copied_text_back_is_not_a_change(cx: &mut TestAppContext) {
     use dbflux_components::components::data_table::selection::CellCoord;
 

@@ -150,6 +150,10 @@ impl Call<'_> {
 /// not calls of this mapping: each caller answers them itself, because what
 /// they mean depends on the caller's session, so reaching their arms is a bug
 /// and is answered as an internal error instead of a call.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn call_connection(
     connection: &dyn Connection,
     body: DriverRequestBody,

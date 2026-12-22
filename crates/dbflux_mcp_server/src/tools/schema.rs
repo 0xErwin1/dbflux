@@ -364,6 +364,10 @@ impl DbFluxServer {
         Ok(serde_json::json!({ "tables": collections }))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) async fn list_tables_impl(
         state: ServerState,
         connection_id: &str,

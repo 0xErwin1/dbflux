@@ -2285,6 +2285,10 @@ fn split_bounded_sql(sql: &str) -> Result<Vec<&str>, DbError> {
 /// affected-row count. This is the per-statement unit used both for a lone
 /// query and for each statement of a multi-statement batch (a script), since
 /// `rusqlite::prepare` only parses the first statement of a string.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn execute_one_statement(
     conn: &RusqliteConnection,
     sql: &str,

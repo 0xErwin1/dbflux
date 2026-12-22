@@ -64,6 +64,10 @@ mod tests;
 /// Convert a flat `SavedChartDto` (storage layer) into a `SavedChart`
 /// (domain layer). Returns `Err(StorageError::Data)` for unrecognized enum
 /// values rather than panicking.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn dto_to_chart(dto: SavedChartDto) -> Result<SavedChart, StorageError> {
     let id = Uuid::parse_str(&dto.id)
         .map_err(|e| StorageError::Data(format!("invalid chart id '{}': {e}", dto.id)))?;
@@ -222,6 +226,10 @@ fn dto_to_chart(dto: SavedChartDto) -> Result<SavedChart, StorageError> {
 }
 
 /// Convert a `SavedChart` domain value to a `SavedChartDto` for storage.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn chart_to_dto(
     chart: &SavedChart,
     series: Vec<SeriesDto>,

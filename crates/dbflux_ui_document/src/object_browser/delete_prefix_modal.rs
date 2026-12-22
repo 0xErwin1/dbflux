@@ -143,6 +143,10 @@ impl ObjectBrowserDocument {
         self.delete_prefix_input = Some(input);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_delete_prefix_confirm(
         &self,
         confirm: &DeletePrefixConfirmState,

@@ -151,6 +151,10 @@ impl FakeDriverRpcServer {
 impl Drop for FakeDriverRpcServer {
     fn drop(&mut self) {
         if let Some(handle) = self.join_handle.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = handle.join();
         }
     }
