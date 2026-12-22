@@ -610,25 +610,46 @@ after its kind:
   the new profile id. `store_status` counts such a profile in `unavailable_profiles`
   while the store is locked, and unlocking changes nothing else.
 - **The desktop.** The copy dialog reads each file when it opens: bounded to 64 KiB,
-  as text, off the foreground. A file that cannot be read, is too large or is not PEM
-  text blocks the copy and the refusal names the field, the path and the reason;
-  nothing is sent. **What travels** has one row per file. Paths of the desktop are
-  not sent.
-- **A file on the machine.** An operator can point a profile at a file that already
-  lives on the machine by sending the path in the profile and **no** secret of that
-  kind. The daemon keeps the path only when the file is a regular file owned by root
-  or by the daemon's user, not writable by its group or by others, in a directory
-  with the same ownership and no group or other write, and (for a private key, which
-  is `ssh_private_key` and `tls_client_key`) not accessible to its group or to others;
-  the path must be absolute. Otherwise the copy is refused with the reason, naming the
-  field. The same check runs again at every connect, because the file can change. A
-  VM's own `/etc/dbflux/pg-tls/ca.crt` passes when root owns it and it is mode 0644.
-  The desktop dialog has no control for this choice yet (a new control needs an
-  approved artboard); the protocol and `dbflux_machine_link` support it.
+  as text, off the foreground. **What travels** has one row per file, with the choice
+  **Copy this file** (the default) or **Use a file on the machine**. A file to be
+  copied that cannot be read, is too large or is not PEM text blocks the copy, and the
+  row and the refusal say why. Paths of the desktop are not sent.
+- **A file on the machine.** Choose **Use a file on the machine** on the file's row and
+  type its absolute path on the machine (it starts with `/`; `~` is not expanded).
+  Only that path is sent: the desktop does not send the file's content, and the local
+  profile and its saved SSH tunnel keep their own paths. In the protocol this is the
+  path in the profile and **no** secret of that kind. `copy_profile` is refused, naming
+  the file, when the server cannot use it; the dialog then keeps what was typed so the
+  file or the path can be fixed. The same checks run again at every connect, because
+  the file can change. See [Where to put the file](#where-to-put-the-file).
 - **A URI profile.** A connection URI that names a file parameter (`sslrootcert`,
   `sslcert`, `sslkey`, `ssl-ca`, `ssl-cert`, `ssl-key`, `tlsCAFile`,
   `tlsCertificateKeyFile`) hides a path inside a string, so the copy is refused;
   copy the connection in host and port mode.
+
+#### Where to put the file
+
+The server accepts a path only when all of these hold:
+
+| Rule | Detail |
+|---|---|
+| A regular file | A directory, device or socket is refused. Links are resolved and the file they reach is checked. |
+| Owner | `root` or the daemon's user (`dbflux`). |
+| Mode | Not writable by its group or by others. A private key (`ssh_private_key`, `tls_client_key`) is also not readable by them: `0600` or `0400`. |
+| Every directory above it | Up to `/`, owned by `root` or the daemon's user and not writable by group or others. A sticky directory of `root` (mode `1777`, such as `/tmp`) is accepted when the entry below it has a trusted owner. |
+| Not the server's own files | The data, configuration, state and cache directories of the daemon, the directory of the secret store and the carried-files directory are refused. |
+| Readable | The daemon's user can open it. |
+
+A directory such as `/etc/dbflux/tls`, owned by `root`, works:
+
+```bash
+sudo install -d -o root -g root -m 0755 /etc/dbflux/tls
+sudo install -o dbflux -g dbflux -m 0600 client.key /etc/dbflux/tls/client.key
+sudo install -o root -g root -m 0644 ca.crt /etc/dbflux/tls/ca.crt
+```
+
+The systemd unit sets `ProtectHome=yes` and `PrivateTmp=yes`, so the service does not
+see files under `/home`, `/root` or `/tmp`: do not put them there.
 
 **At connect.** The daemon reads the content from the store only for a profile that
 references it, so a locked store refuses only the profiles that need it

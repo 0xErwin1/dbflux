@@ -24,7 +24,10 @@ mod tests;
 pub const MAX_CARRIED_FILE_BYTES: usize = 64 * 1024;
 
 /// A file a profile names that travels as content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum CarriedFileKind {
     /// The private key an SSH tunnel authenticates with.
     SshPrivateKey,

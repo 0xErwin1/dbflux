@@ -24,6 +24,7 @@ fn error(code: &str, confirmation: Option<ConfirmationChallenge>) -> OperatorRep
         code: code.to_string(),
         message: format!("{code} said by the machine"),
         confirmation,
+        file_kind: None,
     }
 }
 

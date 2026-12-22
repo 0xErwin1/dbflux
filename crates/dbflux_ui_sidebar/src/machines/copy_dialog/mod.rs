@@ -8,6 +8,9 @@
 //! store, its audit) comes back as the answer. Nothing here names a driver.
 
 mod destination;
+mod file_rows;
+mod files;
+mod refusal_text;
 mod result;
 mod source;
 mod view;
@@ -16,6 +19,7 @@ use std::collections::HashMap;
 
 use dbflux_components::controls::{InputEvent, InputState};
 use dbflux_components::modals::ModalFocus;
+use dbflux_ipc::daemon_socket::error_code;
 use dbflux_machine_link::{
     CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, build_copy_op,
     interpret_copy_reply,
@@ -28,6 +32,7 @@ use gpui::{Context, Entity, EventEmitter, FocusHandle, Subscription, Task, Windo
 use uuid::Uuid;
 
 use self::destination::{Destination, DestinationAction};
+use self::files::{MachineFiles, ScrollTarget};
 use self::result::Travelled;
 use super::panel::MachinesPanel;
 
@@ -66,6 +71,13 @@ pub(crate) enum Refusal {
     /// The destination cannot serve this connection's driver; the machine's
     /// own words say which drivers it serves.
     DriverUnavailable { message: String },
+    /// The machine cannot use a file it was told to read, or one the copy
+    /// names.
+    File {
+        kind: Option<dbflux_core::CarriedFileKind>,
+        code: String,
+        message: String,
+    },
 }
 
 pub struct CopyConnectionDialog {
@@ -79,6 +91,7 @@ pub struct CopyConnectionDialog {
     /// A tab stop for each destination row.
     row_focus: HashMap<String, FocusHandle>,
     name: Entity<InputState>,
+    files: MachineFiles,
     sending: bool,
     refusal: Option<(String, Refusal)>,
     task: Option<Task<()>>,
@@ -95,18 +108,26 @@ impl CopyConnectionDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe(&name, |this, _, cx| {
-                this.refusal = None;
+                // A refused file stays until it, or the name, is edited.
+                if !matches!(this.refusal, Some((_, Refusal::File { .. }))) {
+                    this.refusal = None;
+                }
                 cx.notify();
             }),
             cx.observe(&panel, |_, _, cx| cx.notify()),
-            cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.copy(cx);
+            cx.subscribe(&name, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => this.copy(cx),
+                InputEvent::Change => {
+                    this.refusal = None;
+                    cx.notify();
                 }
+                _ => {}
             }),
         ];
+        let (files, file_subscriptions) = MachineFiles::new(window, cx);
+        subscriptions.extend(file_subscriptions);
         Self {
             panel,
             app_state,
@@ -117,6 +138,7 @@ impl CopyConnectionDialog {
             selected: None,
             row_focus: HashMap::new(),
             name,
+            files,
             sending: false,
             refusal: None,
             task: None,
@@ -137,6 +159,7 @@ impl CopyConnectionDialog {
         self.refusal = None;
         self.sending = false;
         self.visible = true;
+        self.files.reset(window, cx);
         self.focus.focus_on_next_render();
 
         let Some(gathered) = gathered else {
@@ -182,6 +205,7 @@ impl CopyConnectionDialog {
                 .find(|destination| destination.ready)
                 .map(|destination| destination.id);
         }
+        self.scroll_to_first_problem(cx);
         cx.notify();
     }
 
@@ -254,7 +278,7 @@ impl CopyConnectionDialog {
         };
         loaded.preview.can_copy()
             && !self.sending
-            && self.refusal.is_none()
+            && matches!(self.refusal, None | Some((_, Refusal::File { .. })))
             && !self.name_on_machine(cx).is_empty()
             && self
                 .selected_destination(cx)
@@ -285,6 +309,7 @@ impl CopyConnectionDialog {
         let travelled = Travelled::of(&loaded.preview);
         let request = host.request(&destination.id, operation);
         self.sending = true;
+        self.refusal = None;
         cx.notify();
 
         self.task = Some(cx.spawn(async move |this, cx| {
@@ -294,10 +319,12 @@ impl CopyConnectionDialog {
                 Ok(Err(error)) => CopyOutcome::Refused {
                     code: "link".to_string(),
                     message: error.to_string(),
+                    file_kind: None,
                 },
                 Err(error) => CopyOutcome::Refused {
                     code: "link".to_string(),
                     message: error.to_string(),
+                    file_kind: None,
                 },
             };
             this.update(cx, |this, cx| {
@@ -373,7 +400,24 @@ impl CopyConnectionDialog {
                     cx,
                 );
             }
-            CopyOutcome::Refused { code, message } => {
+            CopyOutcome::Refused {
+                code,
+                message,
+                file_kind,
+            } if file_kind.is_some()
+                || (code == error_code::INVALID_PROFILE && !self.files.chosen.is_empty()) =>
+            {
+                self.refusal = Some((
+                    destination.id.clone(),
+                    Refusal::File {
+                        kind: file_kind,
+                        code,
+                        message,
+                    },
+                ));
+                self.files.pending_scroll = Some(ScrollTarget::RefusedBox);
+            }
+            CopyOutcome::Refused { code, message, .. } => {
                 report_error(
                     UserFacingError::new(
                         ErrorKind::Network,

@@ -1001,6 +1001,10 @@ pub enum OperatorReply {
         /// and whose statement the operator can still confirm.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation: Option<ConfirmationChallenge>,
+        /// Present when a copy is refused because of a file it names on the
+        /// server: which of the connection's files that is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_kind: Option<dbflux_core::CarriedFileKind>,
     },
     /// An unlock the daemon did not accept (`wrong_passphrase` or
     /// `unlock_throttled`), sent instead of an `error` reply to a client that
@@ -1036,6 +1040,25 @@ impl OperatorResponse {
                 code: code.into(),
                 message: message.into(),
                 confirmation: None,
+                file_kind: None,
+            },
+        }
+    }
+
+    /// An error reply for `id` about one of the files a connection names.
+    pub fn file_error(
+        id: u64,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        file_kind: dbflux_core::CarriedFileKind,
+    ) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::Error {
+                code: code.into(),
+                message: message.into(),
+                confirmation: None,
+                file_kind: Some(file_kind),
             },
         }
     }
@@ -1074,6 +1097,7 @@ impl OperatorResponse {
                 code: code.into(),
                 message: message.into(),
                 confirmation: Some(confirmation),
+                file_kind: None,
             },
         }
     }
@@ -2068,6 +2092,40 @@ mod tests {
             OperatorReply::Error { confirmation, .. } => assert_eq!(confirmation, Some(challenge)),
             other => panic!("unexpected reply: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_file_refusal_names_the_file_kind_and_an_old_error_parses_without_it() {
+        let line = serde_json::to_string(&OperatorResponse::file_error(
+            3,
+            error_code::FORBIDDEN_REFERENCE,
+            "no",
+            dbflux_core::CarriedFileKind::TlsClientKey,
+        ))
+        .expect("serialize");
+        assert!(line.contains(r#""file_kind":"tls_client_key""#), "{line}");
+        let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse");
+        assert!(matches!(
+            parsed.reply,
+            OperatorReply::Error {
+                file_kind: Some(dbflux_core::CarriedFileKind::TlsClientKey),
+                ..
+            }
+        ));
+
+        let plain = serde_json::to_string(&OperatorResponse::error(1, "read_only", "no"))
+            .expect("serialize");
+        assert!(!plain.contains("file_kind"), "{plain}");
+        let old: OperatorResponse =
+            serde_json::from_str(r#"{"id":1,"type":"error","code":"c","message":"m"}"#)
+                .expect("an old error parses");
+        assert!(matches!(
+            old.reply,
+            OperatorReply::Error {
+                file_kind: None,
+                ..
+            }
+        ));
     }
 
     #[test]

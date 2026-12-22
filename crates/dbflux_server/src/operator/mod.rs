@@ -150,6 +150,8 @@ struct ChannelError {
     /// How many unlock attempts are left and how long to wait, on a refused
     /// unlock.
     unlock_hints: Option<Box<UnlockHints>>,
+    /// The file of a copied connection the refusal is about.
+    file_kind: Option<dbflux_core::CarriedFileKind>,
 }
 
 /// What a refused unlock tells a client that declared `store_status`.
@@ -166,7 +168,13 @@ impl ChannelError {
             message: message.into(),
             confirmation: None,
             unlock_hints: None,
+            file_kind: None,
         }
+    }
+
+    fn with_file_kind(mut self, file_kind: Option<dbflux_core::CarriedFileKind>) -> Self {
+        self.file_kind = file_kind;
+        self
     }
 
     fn with_unlock_hints(mut self, attempts_left: u32, retry_after_ms: u64) -> Self {
@@ -207,7 +215,12 @@ impl ChannelError {
             Some(challenge) => {
                 OperatorResponse::error_with_confirmation(id, self.code, self.message, *challenge)
             }
-            None => OperatorResponse::error(id, self.code, self.message),
+            None => match self.file_kind {
+                Some(file_kind) => {
+                    OperatorResponse::file_error(id, self.code, self.message, file_kind)
+                }
+                None => OperatorResponse::error(id, self.code, self.message),
+            },
         }
     }
 }

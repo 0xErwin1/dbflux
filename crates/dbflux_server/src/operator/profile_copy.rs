@@ -99,12 +99,14 @@ impl OperatorServer {
             secrets,
             bastion_host_key.as_deref(),
             access,
+            &self.directories,
         ) {
             Ok(normalized) => normalized,
             Err(refusal) => {
                 return Err(self
                     .refuse_copy(uid, &source_id, refusal.code, refusal.reason)
-                    .await);
+                    .await
+                    .with_file_kind(refusal.file_kind));
             }
         };
 

@@ -122,6 +122,7 @@ impl AdminRefusal {
                 code,
                 message,
                 confirmation,
+                ..
             } => Self::from_error(code, message, confirmation.as_ref()),
             OperatorReply::RemovalRefused { code, pending, .. }
                 if code == error_code::APPROVALS_PENDING =>

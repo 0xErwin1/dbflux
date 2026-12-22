@@ -186,6 +186,7 @@ impl Tunnel {
                     code,
                     message,
                     confirmation: Some(challenge),
+                    ..
                 } => {
                     confirmation = Some(self.confirm(&body, &code, &message, challenge)?);
                 }

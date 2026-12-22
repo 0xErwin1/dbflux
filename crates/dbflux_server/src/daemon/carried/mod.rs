@@ -84,6 +84,7 @@ impl CarriedContent {
         &self,
         profile: &ConnectionProfile,
         root: &CarriedRoot,
+        directories: &local_path::DaemonDirectories,
     ) -> Result<(ConnectionProfile, Option<MaterializedFiles>), EgressFailure> {
         let carried_ssh = self.ssh_private_key.is_some();
         for kind in CarriedFileKind::ALL {
@@ -95,7 +96,7 @@ impl CarriedContent {
                 continue;
             }
             if let Some(path) = profile.config.carried_file_path(kind) {
-                local_path::validate_server_local(kind, &path).map_err(|reason| {
+                local_path::validate_server_local(directories, kind, &path).map_err(|reason| {
                     EgressFailure::Unverifiable(format!(
                         "the profile's {} {reason}",
                         kind.secret_name()

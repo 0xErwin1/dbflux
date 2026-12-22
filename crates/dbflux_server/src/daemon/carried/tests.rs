@@ -303,7 +303,9 @@ fn prepare_names_the_materialized_files_in_the_profile_and_keeps_them_until_drop
         .expect("store the key");
 
     let content = CarriedContent::load(&store, &profile).expect("load");
-    let (prepared, files) = content.prepare(&profile, &root).expect("prepare");
+    let (prepared, files) = content
+        .prepare(&profile, &root, &Default::default())
+        .expect("prepare");
     let files = files.expect("files were materialized");
 
     let ca_path = prepared
@@ -343,7 +345,7 @@ fn prepare_refuses_a_server_local_path_the_daemon_cannot_trust() {
     );
 
     let failure = CarriedContent::default()
-        .prepare(&profile, &root)
+        .prepare(&profile, &root, &Default::default())
         .expect_err("an untrusted path is refused at connect too");
 
     assert!(
@@ -359,7 +361,7 @@ fn prepare_changes_nothing_for_a_profile_with_no_files() {
     let profile = referencing(&[]);
 
     let (prepared, files) = CarriedContent::default()
-        .prepare(&profile, &root)
+        .prepare(&profile, &root, &Default::default())
         .expect("prepare");
 
     assert!(files.is_none());

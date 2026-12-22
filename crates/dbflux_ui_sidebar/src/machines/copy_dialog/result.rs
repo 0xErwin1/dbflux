@@ -23,7 +23,7 @@ impl Travelled {
                 .proxy
                 .as_ref()
                 .is_some_and(|proxy| proxy.has_credentials),
-            files: !preview.files.is_empty(),
+            files: preview.files.iter().any(|file| file.server_path.is_none()),
         }
     }
 

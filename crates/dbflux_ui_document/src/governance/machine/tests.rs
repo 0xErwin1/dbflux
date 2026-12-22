@@ -93,6 +93,7 @@ fn machine_holding(held: Arc<Held>) -> ScriptedMachine {
                     code: error_code::PENDING_NOT_FOUND.to_string(),
                     message: "gone".to_string(),
                     confirmation: None,
+                    file_kind: None,
                 },
             }
         }
@@ -436,6 +437,7 @@ fn a_missing_audit_row_keeps_the_call_on_screen_and_blocks_a_second_decision(
         code: error_code::AUDIT_UNAVAILABLE.to_string(),
         message: "no audit row".to_string(),
         confirmation: None,
+        file_kind: None,
     });
 
     window.update(|window, cx| {
@@ -482,6 +484,7 @@ fn a_call_that_is_no_longer_pending_says_so_and_leaves_the_list(cx: &mut TestApp
         code: error_code::PENDING_NOT_FOUND.to_string(),
         message: "gone".to_string(),
         confirmation: None,
+        file_kind: None,
     });
 
     window.update(|window, cx| {
