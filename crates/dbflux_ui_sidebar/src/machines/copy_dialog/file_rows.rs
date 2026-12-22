@@ -6,7 +6,7 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
     BannerBlock, BannerVariant, Icon, SegmentedControl, SegmentedItem, Text,
 };
-use dbflux_components::tokens::{Heights, ModalMetrics, Spacing, ui};
+use dbflux_components::tokens::{ChromeColors, Heights, ModalMetrics, Spacing, ui};
 use dbflux_core::CarriedFileKind;
 use dbflux_machine_link::{FileLine, FileProblem};
 use gpui::prelude::*;
@@ -35,7 +35,9 @@ impl CopyConnectionDialog {
         let theme = cx.theme();
         let (icon, color) = match state {
             RowState::Copied => (AppIcon::Check, theme.success),
-            RowState::MachineFile | RowState::NoPath => (AppIcon::Server, theme.primary),
+            RowState::MachineFile | RowState::NoPath => {
+                (AppIcon::Server, ChromeColors::tint(theme))
+            }
             RowState::CannotCopy(_) => (AppIcon::CircleSlash, theme.danger),
             RowState::NotAbsolute | RowState::Refused => (AppIcon::CircleX, theme.danger),
         };

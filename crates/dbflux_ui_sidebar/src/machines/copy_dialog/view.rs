@@ -5,7 +5,7 @@ use dbflux_components::controls::{Button, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_hint};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Spinner, Text};
-use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing, ui};
+use dbflux_components::tokens::{ChromeColors, Heights, ModalMetrics, ShellMetrics, Spacing, ui};
 use dbflux_machine_link::{BastionLine, CopyPreview, DriverGap, ProfileLine, TlsLine};
 use gpui::prelude::*;
 use gpui::{
@@ -160,7 +160,7 @@ impl CopyConnectionDialog {
             theme.foreground,
             theme.muted_foreground,
             theme.border,
-            theme.primary,
+            ChromeColors::tint(theme),
         );
         let color = tone_color(destination.tone, cx);
         let id = destination.id.clone();
