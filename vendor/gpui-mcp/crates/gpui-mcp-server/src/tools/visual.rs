@@ -6,8 +6,8 @@ use tokio::time::timeout;
 use crate::recording::{FrameTiming, LiveRecorder, MAX_RECORDING_FRAMES, validate_artifact_name};
 
 use super::{
-    CallToolResult, Capability, CaptureNamedArgs, CompareImagesArgs, ElementArgs, GpuiMcp, Json,
-    MAX_IMAGE_SNAPSHOTS, Parameters, Point, Rect, RegionArgs, ScreenshotTarget,
+    CallToolResult, Capability, CaptureNamedArgs, CompareImagesArgs, DeleteSnapshotArgs,
+    ElementArgs, GpuiMcp, Json, Parameters, Point, Rect, RegionArgs, ScreenshotTarget,
     StartVideoRecordingArgs, ToolRouter, Value, compare_images, get_node, image_result,
     object_output, require_bounds, tool, tool_router, validate_name,
 };
@@ -84,15 +84,28 @@ impl GpuiMcp {
         Parameters(args): Parameters<CaptureNamedArgs>,
     ) -> Result<CallToolResult, String> {
         validate_name(&args.name)?;
+        self.snapshots
+            .read()
+            .await
+            .check_image_capacity(&args.name)?;
         let screenshot = self.capture(ScreenshotTarget::Window).await?;
-        let mut snapshots = self.snapshots.write().await;
-        if !snapshots.images.contains_key(&args.name)
-            && snapshots.images.len() >= MAX_IMAGE_SNAPSHOTS
-        {
-            return Err("image snapshot capacity (8) has been reached".to_owned());
-        }
-        snapshots.images.insert(args.name, screenshot.clone());
+        self.snapshots
+            .write()
+            .await
+            .insert_image(args.name, screenshot.clone())?;
         Ok(image_result(screenshot))
+    }
+
+    #[tool(description = "Delete one named in-memory image or tree snapshot to free its slot")]
+    async fn delete_snapshot(
+        &self,
+        Parameters(args): Parameters<DeleteSnapshotArgs>,
+    ) -> Result<Json<Value>, String> {
+        validate_name(&args.name)?;
+        self.snapshots.write().await.remove(args.kind, &args.name)?;
+        Ok(object_output(
+            serde_json::json!({ "kind": args.kind, "name": args.name }),
+        ))
     }
 
     #[tool(
@@ -436,9 +449,164 @@ pub(super) fn router() -> ToolRouter<GpuiMcp> {
 
 #[cfg(test)]
 mod tests {
+    use gpui_mcp_protocol::{Screenshot, UiTree};
     use image::{Rgba, RgbaImage};
+    use tempfile::TempDir;
 
+    use super::super::{
+        CaptureNamedArgs, DeleteSnapshotArgs, GpuiMcp, MAX_IMAGE_SNAPSHOTS, MAX_TREE_SNAPSHOTS,
+        Parameters, SnapshotKind,
+    };
     use super::draw_pointer_marker;
+    use crate::client::BridgeRegistry;
+    use crate::recording::ArtifactStore;
+
+    /// A server whose endpoint does not exist, so any capture attempt fails to connect.
+    fn disconnected_server() -> Result<(GpuiMcp, TempDir), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let registry = BridgeRegistry::new(Some(directory.path().join("absent")), None, None);
+        let artifacts = ArtifactStore::open(directory.path().join("artifacts"))?;
+        Ok((GpuiMcp::new(registry, artifacts), directory))
+    }
+
+    fn screenshot() -> Screenshot {
+        Screenshot {
+            mime_type: "image/png".to_owned(),
+            base64_data: String::new(),
+            width: 1,
+            height: 1,
+        }
+    }
+
+    async fn fill_images(server: &GpuiMcp) {
+        let mut snapshots = server.snapshots.write().await;
+        for index in 0..MAX_IMAGE_SNAPSHOTS {
+            snapshots
+                .images
+                .insert(format!("image-{index}"), screenshot());
+        }
+    }
+
+    async fn capture_error(server: &GpuiMcp, name: &str) -> String {
+        let args = CaptureNamedArgs {
+            name: name.to_owned(),
+        };
+        server
+            .capture_screenshot_snapshot(Parameters(args))
+            .await
+            .err()
+            .unwrap_or_default()
+    }
+
+    async fn delete(server: &GpuiMcp, kind: SnapshotKind, name: &str) -> Result<String, String> {
+        let args = DeleteSnapshotArgs {
+            kind,
+            name: name.to_owned(),
+        };
+        let output = server.delete_snapshot(Parameters(args)).await?;
+        serde_json::to_string(&output.0).map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_new_image_name_at_capacity_is_refused_before_capturing() -> Result<(), String> {
+        let (server, _directory) = disconnected_server()?;
+        fill_images(&server).await;
+
+        assert_eq!(
+            capture_error(&server, "extra").await,
+            "image snapshot capacity (8) has been reached; delete one with delete_snapshot"
+        );
+        assert_eq!(
+            server.snapshots.read().await.images.len(),
+            MAX_IMAGE_SNAPSHOTS
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_existing_image_name_at_capacity_still_captures() -> Result<(), String> {
+        let (server, _directory) = disconnected_server()?;
+        fill_images(&server).await;
+
+        let error = capture_error(&server, "image-0").await;
+        assert!(!error.is_empty() && !error.contains("capacity"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_tree_name_at_capacity_is_refused_and_names_the_fix() -> Result<(), String> {
+        let (server, _directory) = disconnected_server()?;
+        let mut snapshots = server.snapshots.write().await;
+        for index in 0..MAX_TREE_SNAPSHOTS {
+            snapshots.insert_tree(format!("tree-{index}"), UiTree::default())?;
+        }
+
+        assert_eq!(
+            snapshots.insert_tree("extra".to_owned(), UiTree::default()),
+            Err(
+                "tree snapshot capacity (32) has been reached; delete one with delete_snapshot"
+                    .to_owned()
+            )
+        );
+        assert_eq!(snapshots.trees.len(), MAX_TREE_SNAPSHOTS);
+        assert!(!snapshots.trees.contains_key("extra"));
+        snapshots.insert_tree("tree-0".to_owned(), UiTree::default())
+    }
+
+    #[tokio::test]
+    async fn delete_snapshot_removes_only_the_named_snapshot_of_that_kind() -> Result<(), String> {
+        let (server, _directory) = disconnected_server()?;
+        fill_images(&server).await;
+        server
+            .snapshots
+            .write()
+            .await
+            .insert_tree("image-0".to_owned(), UiTree::default())?;
+
+        assert_eq!(
+            delete(&server, SnapshotKind::Image, "image-0").await?,
+            r#"{"kind":"image","name":"image-0"}"#
+        );
+        {
+            let snapshots = server.snapshots.read().await;
+            assert!(!snapshots.images.contains_key("image-0"));
+            assert_eq!(snapshots.images.len(), MAX_IMAGE_SNAPSHOTS - 1);
+            assert!(snapshots.trees.contains_key("image-0"));
+        }
+
+        assert_eq!(
+            delete(&server, SnapshotKind::Tree, "image-0").await?,
+            r#"{"kind":"tree","name":"image-0"}"#
+        );
+        assert!(server.snapshots.read().await.trees.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_snapshot_rejects_unknown_and_invalid_names() -> Result<(), String> {
+        let (server, _directory) = disconnected_server()?;
+        fill_images(&server).await;
+
+        assert_eq!(
+            delete(&server, SnapshotKind::Image, "missing").await,
+            Err("image snapshot \"missing\" was not found".to_owned())
+        );
+        assert_eq!(
+            delete(&server, SnapshotKind::Tree, "image-0").await,
+            Err("tree snapshot \"image-0\" was not found".to_owned())
+        );
+        assert_eq!(
+            delete(&server, SnapshotKind::Image, "bad name").await,
+            Err(
+                "snapshot name must contain 1-64 ASCII letters, digits, '.', '_' or '-'".to_owned()
+            )
+        );
+        assert_eq!(
+            server.snapshots.read().await.images.len(),
+            MAX_IMAGE_SNAPSHOTS
+        );
+        Ok(())
+    }
 
     #[test]
     fn pointer_marker_is_visible_and_stays_inside_the_frame() {

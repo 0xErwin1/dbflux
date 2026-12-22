@@ -44,18 +44,19 @@ bridge's exact protocol version.
 - Contents: `crates/gpui-mcp/`, `crates/gpui-mcp-protocol/`, `crates/gpui-mcp-server/` and
   `crates/gpui-mcp-capture/` as they are at that commit, with `dbflux-port.patch`,
   `text-input-automation.patch`, `screenshot-freshness.patch`,
-  `text-input-read-only-focus.patch` and then `gpui-0.3.16-port.patch` applied. `refresh.sh`
-  rebuilds exactly this tree.
+  `text-input-read-only-focus.patch`, `gpui-0.3.16-port.patch` and then
+  `snapshot-delete.patch` applied. `refresh.sh` rebuilds exactly this tree.
 
 ## The DBFlux delta
 
-Five patches, applied in this order. `dbflux-port.patch` changes only the four `Cargo.toml`
+Six patches, applied in this order. `dbflux-port.patch` changes only the four `Cargo.toml`
 files. `text-input-automation.patch`, `screenshot-freshness.patch`,
-`text-input-read-only-focus.patch` and `gpui-0.3.16-port.patch` are the only changes to Rust
-source and are described in [Text input automation](#text-input-automation),
+`text-input-read-only-focus.patch`, `gpui-0.3.16-port.patch` and `snapshot-delete.patch` are
+the only changes to Rust source and are described in [Text input automation](#text-input-automation),
 [Screenshot freshness](#screenshot-freshness),
-[Read-only state and text input focus](#read-only-state-and-text-input-focus) and
-[Port to gpui-pre 0.3.16](#port-to-gpui-pre-0316) below.
+[Read-only state and text input focus](#read-only-state-and-text-input-focus),
+[Port to gpui-pre 0.3.16](#port-to-gpui-pre-0316) and
+[Snapshot deletion](#snapshot-deletion) below.
 
 - Package metadata. Upstream inherits `version`, `edition`, `license`, `repository` and
   `homepage` from its own workspace root, which is not vendored. Inheriting from DBFlux's
@@ -195,7 +196,7 @@ build and their tests pass against `vendor/gpui` unchanged.
 
 ### Port to gpui-pre 0.3.16
 
-`gpui-0.3.16-port.patch` is applied last, on top of the four patches above, and carries the
+`gpui-0.3.16-port.patch` is applied on top of the four patches above, and carries the
 source changes gpui-pre 0.3.16 and the 1.100 toolchain forced. Three files, 107 diff lines.
 It changes no behavior.
 
@@ -206,6 +207,21 @@ It changes no behavior.
   targets (`parse_keystroke`); `secondary-` is the only spelling that depends on it.
 - `gpui-mcp-server/src/client.rs` and `src/tools/visual.rs`: `AtomicU64::fetch_update` is
   deprecated in favor of `try_update`, which has the same arguments and result.
+
+### Snapshot deletion
+
+`snapshot-delete.patch` was written for DBFlux against this directory with the five patches
+above applied, and has no upstream counterpart. It needs no change to `vendor/gpui`.
+Three files, 328 diff lines, all in `gpui-mcp-server`.
+
+The server keeps at most 8 image and 32 tree snapshots, and only selecting a target cleared
+them, so a long session could not save another baseline.
+
+- `delete_snapshot` takes a `kind` (`image` or `tree`) and a `name` and removes that one
+  snapshot. An unknown name is an error.
+- `capture_screenshot_snapshot` refuses a new name at capacity before it captures the window.
+  The capacity is checked again when the image is stored.
+- Both capacity errors say to delete a snapshot with `delete_snapshot`.
 
 ### What the refresh to `eb248ccf` changed
 
@@ -352,7 +368,8 @@ vendor/gpui-mcp/refresh.sh <full commit SHA>
 
 The script downloads that commit, rebuilds `crates/` and `LICENSE` from it and re-applies
 `dbflux-port.patch`, `text-input-automation.patch`, `screenshot-freshness.patch`,
-`text-input-read-only-focus.patch` and then `gpui-0.3.16-port.patch`, leaving a `<file>.<patch>.rej` file next to any hunk that
+`text-input-read-only-focus.patch`, `gpui-0.3.16-port.patch` and then `snapshot-delete.patch`,
+leaving a `<file>.<patch>.rej` file next to any hunk that
 no longer applies, for example `src/service.rs.screenshot-freshness.rej`. Refresh `vendor/gpui/frame-observer.patch` from the same commit first (see
 `vendor/gpui/VENDOR.md`); the bridge calls the hooks that patch adds.
 
