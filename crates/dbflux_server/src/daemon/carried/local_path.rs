@@ -112,6 +112,16 @@ pub(crate) fn validate_server_local_as(
              file's content with the copy, or name a file by its absolute path on the server"
         ));
     }
+    // Climbing out of a daemon directory resolves only through an entry that
+    // exists, which would tell the entries of that directory apart.
+    if named
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "'{path}' goes up with '..'; name the file by its direct path on the server"
+        ));
+    }
     let canonical = std::fs::canonicalize(named);
     // Refused before anything else is told, so that the answer does not show
     // which files the daemon's directories hold.

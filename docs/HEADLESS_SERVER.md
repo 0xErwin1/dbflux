@@ -641,6 +641,7 @@ The server accepts a path only when all of these hold:
 | Mode | Not writable by its group or by others. A private key (`ssh_private_key`, `tls_client_key`) is also not readable by them: `0600` or `0400`. |
 | Every directory above it | Up to `/`, owned by `root` or the daemon's user and not writable by group or others. A sticky directory of `root` (mode `1777`, such as `/tmp`) is accepted when the entry below it has a trusted owner. |
 | Not the server's own files | The data, configuration, state and cache directories of the daemon, the directory of the secret store, the carried-files directory and the unit's credentials directory (`$CREDENTIALS_DIRECTORY`) are refused. A path inside one gets the same answer whether or not the file exists. |
+| No `..` | A path that goes up with `..` is refused; name the file by its direct path. |
 | Readable | The daemon's user can open it. |
 
 A directory such as `/etc/dbflux/tls`, owned by `root`, works:
@@ -662,6 +663,10 @@ references it, so a locked store refuses only the profiles that need it
 |---|---|---|
 | `ssh_private_key` | the SSH layer, `userauth_pubkey_memory` | in memory; no file is ever written, and nothing else is offered (no agent, no default key files) |
 | `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL, MySQL and SQL Server drivers (SQL Server takes the root CA only) | as a path to a `.pem` file: the drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
+
+A key tunnel copied with neither a key's content nor a path uses what the daemon's own user
+has: its SSH agent, then the default key files in its home directory. Those files are not
+checked by the rules above.
 
 The files are written to a directory on tmpfs, so a private key never reaches the
 disk: `/run/dbflux-carried`, or the `carried_directory` of `daemon.toml`. The unit has

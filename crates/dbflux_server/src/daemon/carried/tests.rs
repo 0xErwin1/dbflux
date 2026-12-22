@@ -547,6 +547,30 @@ fn a_daemon_directory_answers_the_same_whether_the_file_exists() {
     );
 }
 
+/// Climbing out of a daemon directory only resolves when the entry climbed
+/// through exists, so the answer would show which ones do.
+#[test]
+fn a_path_that_climbs_answers_the_same_whether_the_directory_exists() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let own = scratch.path().join("state");
+    private_directory(&own);
+    private_directory(&own.join("present"));
+    server_file(scratch.path(), "root-ca");
+    let directories = DaemonDirectories::new(vec![own.clone()]);
+
+    for name in ["present", "absent"] {
+        let path = own.join(name).join("../../root-ca");
+        let reason = validate_server_local(
+            &directories,
+            CarriedFileKind::TlsRootCa,
+            path.to_str().expect("utf-8 path"),
+        )
+        .expect_err("a path that climbs is refused");
+
+        assert!(reason.contains("'..'"), "{name}: {reason}");
+    }
+}
+
 #[test]
 fn a_bare_store_file_name_protects_the_directory_it_resolves_to() {
     let current = std::fs::canonicalize(std::env::current_dir().expect("current directory"))
