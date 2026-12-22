@@ -7,10 +7,10 @@
 //! | Field | How the consumer receives it |
 //! |---|---|
 //! | SSH private key | in memory: `userauth_pubkey_memory`, never a file |
-//! | TLS root CA, client certificate, client key | a path: the PostgreSQL and MySQL drivers take file paths, so the content is written to a private directory ([`files`]) for the life of the connection |
+//! | TLS root CA, client certificate, client key | a path: the PostgreSQL, MySQL and SQL Server drivers take file paths, so the content is written to a private directory ([`files`]) for the life of the connection |
 //!
-//! A file the operator named on the server itself keeps its path, after the
-//! [`local_path`] checks. Nothing here logs or prints content.
+//! A file the operator named on the server itself is opened by its resolved
+//! path, after the [`local_path`] checks. Nothing here logs or prints content.
 
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -86,26 +86,9 @@ impl CarriedContent {
         root: &CarriedRoot,
         directories: &local_path::DaemonDirectories,
     ) -> Result<(ConnectionProfile, Option<MaterializedFiles>), EgressFailure> {
-        let carried_ssh = self.ssh_private_key.is_some();
-        for kind in CarriedFileKind::ALL {
-            let carried = match kind {
-                CarriedFileKind::SshPrivateKey => carried_ssh,
-                tls => self.tls.iter().any(|(held, _)| *held == tls),
-            };
-            if carried {
-                continue;
-            }
-            if let Some(path) = profile.config.carried_file_path(kind) {
-                local_path::validate_server_local(directories, kind, &path).map_err(|reason| {
-                    EgressFailure::Unverifiable(format!(
-                        "the profile's {} {reason}",
-                        kind.secret_name()
-                    ))
-                })?;
-            }
-        }
+        let mut prepared = self.with_checked_server_files(profile, directories)?;
         if self.tls.is_empty() {
-            return Ok((profile.clone(), None));
+            return Ok((prepared, None));
         }
 
         let wanted: Vec<(CarriedFileKind, &str)> = self
@@ -114,7 +97,6 @@ impl CarriedContent {
             .map(|(kind, value)| (*kind, value.expose_secret()))
             .collect();
         let files = root.materialize(&wanted).map_err(EgressFailure::Failed)?;
-        let mut prepared = profile.clone();
         for (kind, path) in files.paths() {
             let named = path.to_str().ok_or_else(|| {
                 EgressFailure::Failed("a carried file's path is not valid UTF-8".to_string())
@@ -131,6 +113,50 @@ impl CarriedContent {
             }
         }
         Ok((prepared, Some(files)))
+    }
+
+    /// The profile with every path that stayed a server-local one checked
+    /// again and replaced, in memory only, by the file the check looked at, so
+    /// that a link repointed afterwards is not followed.
+    fn with_checked_server_files(
+        &self,
+        profile: &ConnectionProfile,
+        directories: &local_path::DaemonDirectories,
+    ) -> Result<ConnectionProfile, EgressFailure> {
+        if let Some(parameter) = profile.config.uri_file_parameter() {
+            return Err(EgressFailure::Unverifiable(format!(
+                "the profile's connection URI names the file parameter '{parameter}', a path the \
+                 daemon cannot check"
+            )));
+        }
+        let mut checked = profile.clone();
+        for kind in CarriedFileKind::ALL {
+            let carried = match kind {
+                CarriedFileKind::SshPrivateKey => self.ssh_private_key.is_some(),
+                tls => self.tls.iter().any(|(held, _)| *held == tls),
+            };
+            if carried {
+                continue;
+            }
+            let Some(path) = profile.config.carried_file_path(kind) else {
+                continue;
+            };
+            let refused = |reason: String| {
+                EgressFailure::Unverifiable(format!(
+                    "the profile's {} {reason}",
+                    kind.secret_name()
+                ))
+            };
+            let resolved =
+                local_path::validate_server_local(directories, kind, &path).map_err(refused)?;
+            let resolved = resolved
+                .to_str()
+                .ok_or_else(|| refused(format!("'{path}' resolves to a path that is not UTF-8")))?;
+            checked
+                .config
+                .set_carried_file_path(kind, Some(resolved.to_string()));
+        }
+        Ok(checked)
     }
 }
 

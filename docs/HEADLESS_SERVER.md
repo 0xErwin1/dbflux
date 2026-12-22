@@ -624,8 +624,11 @@ after its kind:
   the file can change. See [Where to put the file](#where-to-put-the-file).
 - **A URI profile.** A connection URI that names a file parameter (`sslrootcert`,
   `sslcert`, `sslkey`, `ssl-ca`, `ssl-cert`, `ssl-key`, `tlsCAFile`,
-  `tlsCertificateKeyFile`) hides a path inside a string, so the copy is refused;
-  copy the connection in host and port mode.
+  `tlsCertificateKeyFile`, and `TrustServerCertificateCA` in a SQL Server connection
+  string), in any letter case or percent-encoding, hides a path inside a string, so
+  the copy is refused, and so is a connect of a stored profile that has one; copy the
+  connection in host and port mode.
+- **SQL Server** has one such file, the root CA (`tls_root_ca`).
 
 #### Where to put the file
 
@@ -633,11 +636,11 @@ The server accepts a path only when all of these hold:
 
 | Rule | Detail |
 |---|---|
-| A regular file | A directory, device or socket is refused. Links are resolved and the file they reach is checked. |
+| A regular file | A directory, device or socket is refused. Links are resolved and the file they reach is checked and is the one the connection opens. The stored profile keeps the path you typed. For SQL Server the resolved file name must end in `.pem`, `.crt` or `.der`. |
 | Owner | `root` or the daemon's user (`dbflux`). |
 | Mode | Not writable by its group or by others. A private key (`ssh_private_key`, `tls_client_key`) is also not readable by them: `0600` or `0400`. |
 | Every directory above it | Up to `/`, owned by `root` or the daemon's user and not writable by group or others. A sticky directory of `root` (mode `1777`, such as `/tmp`) is accepted when the entry below it has a trusted owner. |
-| Not the server's own files | The data, configuration, state and cache directories of the daemon, the directory of the secret store and the carried-files directory are refused. |
+| Not the server's own files | The data, configuration, state and cache directories of the daemon, the directory of the secret store, the carried-files directory and the unit's credentials directory (`$CREDENTIALS_DIRECTORY`) are refused. A path inside one gets the same answer whether or not the file exists. |
 | Readable | The daemon's user can open it. |
 
 A directory such as `/etc/dbflux/tls`, owned by `root`, works:
@@ -658,7 +661,7 @@ references it, so a locked store refuses only the profiles that need it
 | Content | Consumer | Delivered |
 |---|---|---|
 | `ssh_private_key` | the SSH layer, `userauth_pubkey_memory` | in memory; no file is ever written, and nothing else is offered (no agent, no default key files) |
-| `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL and MySQL drivers | as a path: both drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
+| `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL, MySQL and SQL Server drivers (SQL Server takes the root CA only) | as a path to a `.pem` file: the drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
 
 The files are written to a directory on tmpfs, so a private key never reaches the
 disk: `/run/dbflux-carried`, or the `carried_directory` of `daemon.toml`. The unit has

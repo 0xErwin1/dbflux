@@ -399,7 +399,7 @@ fn a_server_local_path_owned_by_someone_else_is_refused() {
     )
     .expect_err("a file of another user is not trusted");
 
-    assert!(reason.contains("owned by"), "{reason}");
+    assert!(reason.contains("is owned by uid"), "{reason}");
 }
 
 #[test]
@@ -533,7 +533,7 @@ fn the_daemons_directories_include_the_store_the_carried_files_and_its_data() {
     let files = ServerFiles::new();
     let store = directory(files.directory.path(), "store", 0o700);
     let carried = directory(files.directory.path(), "carried", 0o700);
-    let directories = DaemonDirectories::of_daemon(&store.join("store.db"), &carried);
+    let directories = DaemonDirectories::of_daemon(&store.join("store.db"), &carried, None);
 
     for own in [&store, &carried] {
         let refusal = refusal_for(&certificate_in(own), &directories)
@@ -546,4 +546,24 @@ fn the_daemons_directories_include_the_store_the_carried_files_and_its_data() {
     }
     let data = dirs::data_dir().expect("a data directory").join("dbflux");
     assert!(directories.contains(&data.join("dbflux.db")));
+}
+
+#[test]
+fn a_sql_server_desktop_root_ca_path_without_content_is_refused() {
+    let mut profile = ConnectionProfile::new("copied", DbConfig::default_sqlserver());
+    profile.config = {
+        let mut config = profile.config.clone();
+        if let DbConfig::SqlServer {
+            ssl_root_cert_path, ..
+        } = &mut config
+        {
+            *ssl_root_cert_path = Some("/desktop/pki/root".to_string());
+        }
+        config
+    };
+
+    let reason = reason(normalize_copied_profile(profile, vec![], None));
+
+    assert!(reason.contains("tls_root_ca"), "{reason}");
+    assert!(reason.contains("does not exist on this server"), "{reason}");
 }

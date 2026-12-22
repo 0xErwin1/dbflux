@@ -104,6 +104,7 @@ fn a_file_on_the_machine_sends_its_path_and_leaves_the_saved_connection(cx: &mut
 
     use_machine_file(window, &opened, ROOT_CA);
     type_path(window, &opened, ROOT_CA, MACHINE_PATH);
+    let sent = copy_and_wait(window, &opened);
     let still_saved = opened.dialog.read_with(window, |dialog, cx| {
         dialog
             .app_state
@@ -113,7 +114,6 @@ fn a_file_on_the_machine_sends_its_path_and_leaves_the_saved_connection(cx: &mut
             .find(|profile| profile.id == opened.profile_id)
             .and_then(|profile| profile.config.carried_file_path(ROOT_CA))
     });
-    let sent = copy_and_wait(window, &opened);
 
     assert_eq!(sent["secrets"], serde_json::json!(["password"]));
     assert!(sent["profile"].to_string().contains(MACHINE_PATH), "{sent}");

@@ -284,6 +284,7 @@ async fn start_serving(
     let directories = carried::local_path::DaemonDirectories::of_daemon(
         settings.store_path(),
         settings.carried_directory(),
+        credentials_directory.as_deref(),
     );
     let transports = std::sync::Arc::new(
         transport::DaemonTransports::new(

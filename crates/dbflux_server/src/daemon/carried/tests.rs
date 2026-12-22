@@ -12,6 +12,7 @@ use dbflux_core::{
 };
 use secrecy::SecretString;
 
+use super::local_path::{DaemonDirectories, check_ancestors, validate_server_local};
 use super::{CarriedContent, CarriedRoot, DirectDialer, LeasedDialer};
 use crate::store::{Argon2Params, Passphrase, SecretStoreHandle, Store};
 
@@ -410,4 +411,186 @@ fn the_direct_dialer_names_the_failure_when_nothing_listens() {
     let error = DirectDialer.dial("127.0.0.1", free).expect_err("refused");
 
     assert!(error.to_string().contains("cannot connect"), "{error}");
+}
+
+fn server_file(directory: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = directory.join(name);
+    std::fs::write(&path, CERTIFICATE).expect("write the file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("set the mode");
+    path
+}
+
+fn naming_root_ca(config: DbConfig, path: &std::path::Path) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("carried", config);
+    let named = path.to_str().expect("utf-8 path").to_string();
+    match &mut profile.config {
+        DbConfig::Postgres {
+            ssl_root_cert_path, ..
+        }
+        | DbConfig::SqlServer {
+            ssl_root_cert_path, ..
+        } => *ssl_root_cert_path = Some(named),
+        other => panic!("unexpected config {other:?}"),
+    }
+    profile
+}
+
+fn refusal_at_connect(profile: &ConnectionProfile, directories: &DaemonDirectories) -> String {
+    let (root, _scratch) = root();
+    match CarriedContent::default().prepare(profile, &root, directories) {
+        Err(EgressFailure::Unverifiable(reason)) => reason,
+        Err(other) => panic!("unexpected failure {other}"),
+        Ok(_) => panic!("expected the connect to be refused"),
+    }
+}
+
+#[test]
+fn prepare_refuses_an_untrusted_sql_server_root_ca() {
+    let profile = naming_root_ca(
+        DbConfig::default_sqlserver(),
+        std::path::Path::new("/no/such/dir/root-ca"),
+    );
+
+    let reason = refusal_at_connect(&profile, &Default::default());
+
+    assert!(reason.contains("tls_root_ca"), "{reason}");
+}
+
+#[test]
+fn every_materialized_file_is_named_as_pem() {
+    let (root, _scratch) = root();
+    let files = root
+        .materialize(&[(CarriedFileKind::TlsRootCa, CERTIFICATE)])
+        .expect("materialize");
+
+    for (kind, path) in files.paths() {
+        assert_eq!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("pem"),
+            "{kind:?}: the SQL Server driver picks the format by extension"
+        );
+    }
+}
+
+#[test]
+fn prepare_refuses_a_uri_that_names_a_file() {
+    let mut profile = ConnectionProfile::new("carried", DbConfig::default_postgres());
+    if let DbConfig::Postgres { use_uri, uri, .. } = &mut profile.config {
+        *use_uri = true;
+        *uri = Some("postgres://u@h/db?sslmode=verify-full&ssl%72ootcert=/x/ca".to_string());
+    }
+
+    let reason = refusal_at_connect(&profile, &Default::default());
+
+    assert!(reason.contains("file parameter"), "{reason}");
+}
+
+#[test]
+fn prepare_connects_with_the_resolved_path_and_leaves_the_profile_as_named() {
+    let (root, scratch) = root();
+    let target = server_file(scratch.path(), "root-ca");
+    let link = scratch.path().join("link");
+    symlink(&target, &link).expect("symlink");
+    let profile = naming_root_ca(DbConfig::default_postgres(), &link);
+
+    let (prepared, _files) = CarriedContent::default()
+        .prepare(&profile, &root, &Default::default())
+        .expect("prepare");
+
+    let resolved = std::fs::canonicalize(&target).expect("resolve");
+    assert_eq!(
+        prepared
+            .config
+            .carried_file_path(CarriedFileKind::TlsRootCa)
+            .as_deref(),
+        resolved.to_str()
+    );
+    assert_eq!(
+        profile
+            .config
+            .carried_file_path(CarriedFileKind::TlsRootCa)
+            .as_deref(),
+        link.to_str()
+    );
+}
+
+#[test]
+fn a_daemon_directory_answers_the_same_whether_the_file_exists() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let own = scratch.path().join("state");
+    private_directory(&own);
+    server_file(&own, "present.txt");
+    let directories = DaemonDirectories::new(vec![own.clone()]);
+
+    let mut answers = Vec::new();
+    for name in [
+        "present.txt",
+        "absent.txt",
+        "absent/deeper.txt",
+        "present.txt/below",
+    ] {
+        let path = own.join(name);
+        let reason = validate_server_local(
+            &directories,
+            CarriedFileKind::TlsRootCa,
+            path.to_str().expect("utf-8 path"),
+        )
+        .map(|_| ())
+        .expect_err("the daemon's own directory");
+        answers.push(reason.replace(path.to_str().expect("utf-8 path"), "<path>"));
+    }
+
+    assert!(answers[0].contains("own directories"), "{answers:?}");
+    assert!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "{answers:?}"
+    );
+}
+
+#[test]
+fn a_bare_store_file_name_protects_the_directory_it_resolves_to() {
+    let current = std::fs::canonicalize(std::env::current_dir().expect("current directory"))
+        .expect("resolve");
+
+    let directories = DaemonDirectories::of_daemon(
+        std::path::Path::new("store.db"),
+        std::path::Path::new("/nonexistent/carried"),
+        None,
+    );
+
+    assert!(directories.contains(&current.join("store.db")));
+}
+
+#[test]
+fn the_credentials_directory_is_one_of_the_daemons_own() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let credentials = std::fs::canonicalize(scratch.path()).expect("resolve");
+    let file = credentials.join("credential.txt");
+
+    let without = DaemonDirectories::of_daemon(
+        std::path::Path::new("/nonexistent/store.db"),
+        std::path::Path::new("/nonexistent/carried"),
+        None,
+    );
+    let with = DaemonDirectories::of_daemon(
+        std::path::Path::new("/nonexistent/store.db"),
+        std::path::Path::new("/nonexistent/carried"),
+        Some(&credentials),
+    );
+
+    assert!(!without.contains(&file));
+    assert!(with.contains(&file));
+}
+
+#[test]
+fn an_ancestor_of_another_owner_is_refused() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let file = std::fs::canonicalize(server_file(scratch.path(), "root-ca")).expect("resolve");
+    let daemon_uid = std::fs::metadata(&file).expect("metadata").uid();
+
+    let reason = check_ancestors(daemon_uid.wrapping_add(4242), &file, "root-ca")
+        .expect_err("a directory of another user is not trusted");
+
+    assert!(reason.contains("is below"), "{reason}");
+    assert!(reason.contains(&format!("uid {daemon_uid}")), "{reason}");
 }

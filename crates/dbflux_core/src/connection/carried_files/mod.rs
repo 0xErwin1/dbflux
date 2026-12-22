@@ -84,13 +84,64 @@ const URI_FILE_PARAMETERS: [&str; 10] = [
     "tlsCertificateKeyFile",
 ];
 
+fn query_file_parameter(uri: &str) -> Option<String> {
+    // The `url` crate drops tabs and line breaks before it reads a key.
+    let cleaned: String = uri
+        .chars()
+        .filter(|character| !matches!(character, '\t' | '\n' | '\r'))
+        .collect();
+    // `?` separates too: an unencoded one in a password would otherwise hide
+    // the first real parameter.
+    cleaned
+        .split(['?', '&', ';'])
+        .skip(1)
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, _)| percent_decoded(key))
+        .find(|key| {
+            URI_FILE_PARAMETERS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key))
+        })
+}
+
+/// ADO.NET and JDBC strings take the key quoted, braced or broken across lines.
+fn connection_string_file_parameter(text: &str) -> Option<String> {
+    let compact: String = text
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == '=')
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    compact
+        .contains("trustservercertificateca=")
+        .then(|| "TrustServerCertificateCA".to_string())
+}
+
+fn percent_decoded(text: &str) -> String {
+    let raw = text.as_bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while let Some(&byte) = raw.get(index) {
+        let escaped = (byte == b'%')
+            .then(|| raw.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        decoded.push(escaped.unwrap_or(byte));
+        index += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 fn non_blank(path: &str) -> Option<&str> {
     let trimmed = path.trim();
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-type TlsSlots<'a, T> = (&'a T, &'a T, &'a T);
+/// The root, client certificate and client key slots; a driver may read only some.
+type TlsSlots<'a, T> = (Option<&'a T>, Option<&'a T>, Option<&'a T>);
+type TlsSlotsMut<'a, T> = (Option<&'a mut T>, Option<&'a mut T>, Option<&'a mut T>);
 
+/// No wildcard arm: a new `DbConfig` variant has to say which files it names.
 macro_rules! tls_slots {
     ($config:expr) => {
         match $config {
@@ -123,31 +174,49 @@ macro_rules! tls_slots {
                 ssl_client_cert_path,
                 ssl_client_key_path,
                 ..
-            } => Some((
-                ssl_root_cert_path,
-                ssl_client_cert_path,
-                ssl_client_key_path,
-            )),
-            _ => None,
+            } => (
+                Some(ssl_root_cert_path),
+                Some(ssl_client_cert_path),
+                Some(ssl_client_key_path),
+            ),
+            DbConfig::SqlServer {
+                ssl_root_cert_path, ..
+            } => (Some(ssl_root_cert_path), None, None),
+            DbConfig::SQLite { .. }
+            | DbConfig::DynamoDB { .. }
+            | DbConfig::CloudWatchLogs { .. }
+            | DbConfig::InfluxDB { .. }
+            | DbConfig::S3 { .. }
+            | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Turso { .. }
+            | DbConfig::DuckDB { .. }
+            | DbConfig::AwsSecrets { .. }
+            | DbConfig::External { .. }
+            | DbConfig::Presto { .. } => (None, None, None),
         }
     };
 }
 
 impl DbConfig {
-    /// The root, client certificate and client key path slots of a config
-    /// whose driver reads TLS files, in that order.
-    fn tls_file_slots(&self) -> Option<TlsSlots<'_, Option<String>>> {
-        tls_slots!(self)
+    fn tls_file_slot(&self, kind: CarriedFileKind) -> Option<&Option<String>> {
+        let (root, cert, key): TlsSlots<'_, Option<String>> = tls_slots!(self);
+        match kind {
+            CarriedFileKind::TlsRootCa => root,
+            CarriedFileKind::TlsClientCert => cert,
+            CarriedFileKind::TlsClientKey => key,
+            CarriedFileKind::SshPrivateKey => None,
+        }
     }
 
-    fn tls_file_slots_mut(
-        &mut self,
-    ) -> Option<(
-        &mut Option<String>,
-        &mut Option<String>,
-        &mut Option<String>,
-    )> {
-        tls_slots!(self)
+    fn tls_file_slot_mut(&mut self, kind: CarriedFileKind) -> Option<&mut Option<String>> {
+        let (root, cert, key): TlsSlotsMut<'_, Option<String>> = tls_slots!(self);
+        match kind {
+            CarriedFileKind::TlsRootCa => root,
+            CarriedFileKind::TlsClientCert => cert,
+            CarriedFileKind::TlsClientKey => key,
+            CarriedFileKind::SshPrivateKey => None,
+        }
     }
 
     /// Whether the config has a place for a file of this kind: a TLS file slot
@@ -158,7 +227,7 @@ impl DbConfig {
             CarriedFileKind::SshPrivateKey => self.ssh_tunnel().is_some_and(|tunnel| {
                 matches!(tunnel.auth_method, SshAuthMethod::PrivateKey { .. })
             }),
-            _ => self.tls_file_slots().is_some(),
+            _ => self.tls_file_slot(kind).is_some(),
         }
     }
 
@@ -172,15 +241,11 @@ impl DbConfig {
                 .and_then(Path::to_str)
                 .and_then(non_blank)
                 .map(str::to_string),
-            _ => {
-                let (root, cert, key) = self.tls_file_slots()?;
-                let slot = match kind {
-                    CarriedFileKind::TlsRootCa => root,
-                    CarriedFileKind::TlsClientCert => cert,
-                    _ => key,
-                };
-                slot.as_deref().and_then(non_blank).map(str::to_string)
-            }
+            _ => self
+                .tls_file_slot(kind)?
+                .as_deref()
+                .and_then(non_blank)
+                .map(str::to_string),
         }
     }
 
@@ -195,13 +260,8 @@ impl DbConfig {
                 tunnel.set_private_key_path(path.map(PathBuf::from))
             }
             _ => {
-                let Some((root, cert, key)) = self.tls_file_slots_mut() else {
+                let Some(slot) = self.tls_file_slot_mut(kind) else {
                     return false;
-                };
-                let slot = match kind {
-                    CarriedFileKind::TlsRootCa => root,
-                    CarriedFileKind::TlsClientCert => cert,
-                    _ => key,
                 };
                 *slot = path;
                 true
@@ -209,28 +269,30 @@ impl DbConfig {
         }
     }
 
-    /// The first query parameter of the connection URI that names a file
-    /// (`sslrootcert`, `ssl-ca`, `tlsCAFile`, ...). A URI carries such a path
-    /// inside a string no field accessor reaches, so a copy refuses it rather
-    /// than keep a path of the desktop.
+    /// The first parameter of the connection URI or string that names a file
+    /// (`sslrootcert`, `ssl-ca`, `tlsCAFile`, ...). Such a path sits inside a
+    /// string no field accessor reaches, so a copy and a connect refuse it.
     pub fn uri_file_parameter(&self) -> Option<String> {
-        let uri = match self {
+        match self {
             DbConfig::Postgres { uri, .. }
             | DbConfig::MySQL { uri, .. }
             | DbConfig::MongoDB { uri, .. }
-            | DbConfig::Redis { uri, .. } => uri.as_deref()?,
-            _ => return None,
-        };
-        let (_, query) = uri.split_once('?')?;
-        query
-            .split(['&', ';'])
-            .filter_map(|pair| pair.split_once('=').map(|(key, _)| key))
-            .find(|key| {
-                URI_FILE_PARAMETERS
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(key))
-            })
-            .map(str::to_string)
+            | DbConfig::Redis { uri, .. }
+            | DbConfig::Redshift { uri, .. } => query_file_parameter(uri.as_deref()?),
+            DbConfig::SqlServer { uri, .. } => connection_string_file_parameter(uri.as_deref()?),
+            DbConfig::SQLite { .. }
+            | DbConfig::DynamoDB { .. }
+            | DbConfig::CloudWatchLogs { .. }
+            | DbConfig::InfluxDB { .. }
+            | DbConfig::S3 { .. }
+            | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Turso { .. }
+            | DbConfig::DuckDB { .. }
+            | DbConfig::AwsSecrets { .. }
+            | DbConfig::External { .. }
+            | DbConfig::Presto { .. } => None,
+        }
     }
 
     fn ssh_tunnel_mut(&mut self) -> Option<&mut SshTunnelConfig> {

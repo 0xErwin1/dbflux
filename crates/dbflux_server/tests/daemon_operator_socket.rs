@@ -2968,3 +2968,84 @@ fn the_detail_of_a_pending_approval_is_audited_says_what_it_cannot_do_and_never_
         plain.request(json!({"op": "get_pending_approval", "pending_id": pending_id}));
     assert_eq!(answer["code"], "not_supported", "{raw}");
 }
+
+// ---------------------------------------------------------------------------
+// Files named on the server: none of the daemon's own, at copy and at connect
+// ---------------------------------------------------------------------------
+
+/// A readable certificate inside the store's directory, which is one of the
+/// daemon's own.
+fn certificate_beside_the_store(directory: &Path) -> String {
+    let path = directory.join("root-ca");
+    std::fs::write(
+        &path,
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write the file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("set the mode");
+    path.to_str().expect("utf-8 path").to_string()
+}
+
+#[test]
+fn a_copy_that_names_a_file_of_the_daemon_is_refused_saying_which_file() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let named = certificate_beside_the_store(scratch.path());
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+    let mut profile = desktop_postgres(Some("verify-full"));
+    if let dbflux_core::DbConfig::Postgres {
+        ssl_root_cert_path, ..
+    } = &mut profile.config
+    {
+        *ssl_root_cert_path = Some(named);
+    }
+
+    let (answer, raw) = copy(&mut client, &profile);
+
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["file_kind"], "tls_root_ca", "{raw}");
+    let message = answer["message"].as_str().expect("the message");
+    assert!(message.contains("own directories"), "{raw}");
+    drop(daemon);
+}
+
+#[test]
+fn a_connect_refuses_a_saved_profile_that_names_a_file_of_the_daemon() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let named = certificate_beside_the_store(scratch.path());
+    let profile_uuid = uuid::Uuid::new_v4();
+    let (daemon, mut client) = start_with_unlocked_store(
+        |runtime| {
+            let id = seed_postgres_profile_at(
+                runtime,
+                profile_uuid,
+                "names a daemon file",
+                ("127.0.0.1", 1),
+                ProfileRules {
+                    read_only: false,
+                    environment: None,
+                    environment_rule_override: None,
+                },
+                None,
+            );
+            let repository = runtime.connection_profiles();
+            let mut config = repository
+                .driver_configs()
+                .get_for_profile(&id)
+                .expect("read the driver config")
+                .expect("the driver config exists");
+            config.ssl_ca = Some(named.clone());
+            repository
+                .driver_configs()
+                .upsert(&config)
+                .expect("name the file");
+        },
+        scratch.path(),
+    );
+    let session = client.open_session(&profile_uuid.to_string());
+
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+
+    let message = answer["message"].as_str().expect("the message");
+    assert!(message.contains("own directories"), "{raw}");
+    drop(daemon);
+}

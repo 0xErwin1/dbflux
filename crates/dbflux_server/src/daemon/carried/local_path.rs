@@ -33,8 +33,13 @@ impl DaemonDirectories {
     }
 
     /// The data, config, state and cache directories of this process, the
-    /// directory of the secret store and the carried-files directory.
-    pub(crate) fn of_daemon(store_path: &Path, carried_directory: &Path) -> Self {
+    /// directory of the secret store, the carried-files directory and the
+    /// unit's credentials directory.
+    pub(crate) fn of_daemon(
+        store_path: &Path,
+        carried_directory: &Path,
+        credentials_directory: Option<&Path>,
+    ) -> Self {
         let own_data = [
             dirs::data_dir(),
             dirs::config_dir(),
@@ -44,16 +49,25 @@ impl DaemonDirectories {
         .into_iter()
         .flatten()
         .map(|base| base.join("dbflux"));
-        // An empty path is a prefix of every path, so a bare store file name
-        // contributes no directory.
-        let store_directory = store_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
+        // A bare file name resolves against the working directory. When that is
+        // `/`, protecting the parent would refuse every file, so only the
+        // store itself is protected there.
+        let store_directory =
+            std::path::absolute(store_path)
+                .ok()
+                .map(|store| match store.parent() {
+                    Some(parent) if parent.parent().is_some() => parent.to_path_buf(),
+                    _ => store,
+                });
+        // An empty path is a prefix of every path.
+        let credentials_directory = credentials_directory
+            .filter(|directory| !directory.as_os_str().is_empty())
             .map(Path::to_path_buf);
 
         Self(
             own_data
                 .chain(store_directory)
+                .chain(credentials_directory)
                 .chain([carried_directory.to_path_buf()])
                 .collect(),
         )
@@ -69,12 +83,13 @@ impl DaemonDirectories {
     }
 }
 
-/// Checks `path` as the daemon's own user.
+/// Checks `path` as the daemon's own user and returns the resolved file the
+/// check looked at, which is the one to open.
 pub(crate) fn validate_server_local(
     directories: &DaemonDirectories,
     kind: CarriedFileKind,
     path: &str,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     validate_server_local_as(
         dbflux_ipc::daemon_socket::current_uid(),
         directories,
@@ -89,7 +104,7 @@ pub(crate) fn validate_server_local_as(
     directories: &DaemonDirectories,
     kind: CarriedFileKind,
     path: &str,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let named = Path::new(path);
     if !named.is_absolute() {
         return Err(format!(
@@ -97,7 +112,20 @@ pub(crate) fn validate_server_local_as(
              file's content with the copy, or name a file by its absolute path on the server"
         ));
     }
-    let resolved = std::fs::canonicalize(named).map_err(|error| match error.kind() {
+    let canonical = std::fs::canonicalize(named);
+    // Refused before anything else is told, so that the answer does not show
+    // which files the daemon's directories hold.
+    let located = match &canonical {
+        Ok(resolved) => resolved.clone(),
+        Err(_) => nearest_existing(named),
+    };
+    if directories.contains(&located) {
+        return Err(format!(
+            "'{path}' is inside the DBFlux server's own directories, which no connection may \
+             read; keep the file elsewhere, for example under /etc"
+        ));
+    }
+    let resolved = canonical.map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => format!(
             "'{path}' does not exist on this server; send the file's content with the copy, or \
              name a file that exists here"
@@ -108,12 +136,6 @@ pub(crate) fn validate_server_local_as(
         .map_err(|error| format!("'{path}' cannot be inspected on this server: {error}"))?;
     if !metadata.is_file() {
         return Err(format!("'{path}' is not a regular file"));
-    }
-    if directories.contains(&resolved) {
-        return Err(format!(
-            "'{path}' is inside the DBFlux server's own directories, which no connection may \
-             read; keep the file elsewhere, for example under /etc"
-        ));
     }
 
     if !trusted_owner(metadata.uid(), daemon_uid) {
@@ -142,13 +164,21 @@ pub(crate) fn validate_server_local_as(
     File::open(&resolved).map_err(|error| {
         format!("'{path}' cannot be read by the daemon (uid {daemon_uid}): {error}")
     })?;
-    Ok(())
+    Ok(resolved)
+}
+
+fn nearest_existing(named: &Path) -> PathBuf {
+    named
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())
+        .unwrap_or_else(|| named.to_path_buf())
 }
 
 /// Every directory above `resolved` must be one where only root or the daemon
 /// can replace an entry: a sticky directory of root, such as `/tmp`, lets
 /// others add entries but not replace the trusted one below it.
-fn check_ancestors(daemon_uid: u32, resolved: &Path, path: &str) -> Result<(), String> {
+pub(super) fn check_ancestors(daemon_uid: u32, resolved: &Path, path: &str) -> Result<(), String> {
     for directory in resolved.ancestors().skip(1) {
         let shown = directory.display();
         let metadata = std::fs::metadata(directory).map_err(|error| {

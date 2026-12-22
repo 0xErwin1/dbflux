@@ -2113,6 +2113,16 @@ mod tests {
             }
         ));
 
+        // A peer that predates the field sees a key it does not know.
+        #[derive(serde::Deserialize)]
+        struct EarlierError {
+            code: String,
+            message: String,
+        }
+        let earlier: EarlierError = serde_json::from_str(&line).expect("an earlier peer parses");
+        assert_eq!(earlier.code, error_code::FORBIDDEN_REFERENCE);
+        assert_eq!(earlier.message, "no");
+
         let plain = serde_json::to_string(&OperatorResponse::error(1, "read_only", "no"))
             .expect("serialize");
         assert!(!plain.contains("file_kind"), "{plain}");

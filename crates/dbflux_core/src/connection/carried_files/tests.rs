@@ -192,3 +192,255 @@ fn a_uri_parameter_that_names_a_file_is_found_whatever_its_case() {
     assert_eq!(config.uri_file_parameter(), None);
     assert_eq!(DbConfig::default_sqlite().uri_file_parameter(), None);
 }
+
+#[test]
+fn a_sql_server_root_ca_is_a_carried_file_and_it_has_no_client_files() {
+    let mut config = DbConfig::default_sqlserver();
+
+    assert!(config.supports_carried_file(CarriedFileKind::TlsRootCa));
+    assert!(config.set_carried_file_path(
+        CarriedFileKind::TlsRootCa,
+        Some("/work/tls/root-ca".to_string())
+    ));
+    assert_eq!(
+        config
+            .carried_file_path(CarriedFileKind::TlsRootCa)
+            .as_deref(),
+        Some("/work/tls/root-ca")
+    );
+    for kind in [
+        CarriedFileKind::TlsClientCert,
+        CarriedFileKind::TlsClientKey,
+    ] {
+        assert!(!config.supports_carried_file(kind), "{kind:?}");
+        assert!(!config.set_carried_file_path(kind, None), "{kind:?}");
+        assert_eq!(config.carried_file_path(kind), None, "{kind:?}");
+    }
+}
+
+fn with_uri(mut config: DbConfig, value: &str) -> DbConfig {
+    if let DbConfig::Postgres { use_uri, uri, .. }
+    | DbConfig::MySQL { use_uri, uri, .. }
+    | DbConfig::MongoDB { use_uri, uri, .. }
+    | DbConfig::Redshift { use_uri, uri, .. }
+    | DbConfig::SqlServer { use_uri, uri, .. } = &mut config
+    {
+        *use_uri = true;
+        *uri = Some(value.to_string());
+    }
+    config
+}
+
+#[test]
+fn a_uri_file_parameter_is_found_however_its_key_is_written() {
+    for (config, uri) in [
+        (
+            DbConfig::default_postgres(),
+            "postgres://u@h/db?ssl%72ootcert=/x/ca",
+        ),
+        (
+            DbConfig::default_postgres(),
+            "postgres://u@h/db?sslmode=verify-full&ssl\troot\ncert=/x/ca",
+        ),
+        (
+            DbConfig::default_postgres(),
+            "postgres://u:p?w@h/db?sslrootcert=/x/ca",
+        ),
+        (
+            DbConfig::default_mongodb(),
+            "mongodb://h/db?tls%43AFile=/x/ca",
+        ),
+        (
+            DbConfig::default_redshift(),
+            "postgres://u@h/db?sslrootcert=/x/ca",
+        ),
+        (
+            DbConfig::default_sqlserver(),
+            "Server=h;TrustServerCertificateCA=/x/ca.pem",
+        ),
+        (
+            DbConfig::default_sqlserver(),
+            "Server=h;\"trustservercertificateCA\"=/x/ca.pem",
+        ),
+        (
+            DbConfig::default_sqlserver(),
+            "jdbc:sqlserver://h;TrustServer\nCertificateCA=/x/ca.pem",
+        ),
+    ] {
+        assert!(
+            with_uri(config, uri).uri_file_parameter().is_some(),
+            "{uri:?}"
+        );
+    }
+
+    let plain = with_uri(
+        DbConfig::default_sqlserver(),
+        "Server=h;TrustServerCertificate=false",
+    );
+    assert_eq!(plain.uri_file_parameter(), None);
+}
+
+/// Compiles only while every variant and field is listed. A field that names a
+/// file on disk also needs a carried kind, or a reason not to have one.
+#[allow(dead_code)]
+fn every_config_field_has_been_reviewed_for_file_paths(config: DbConfig) {
+    match config {
+        // `ssl_*_path` and the tunnel key are carried; `uri` is refused when it names a file.
+        DbConfig::Postgres {
+            use_uri: _,
+            uri: _,
+            host: _,
+            port: _,
+            user: _,
+            database: _,
+            ssl_mode: _,
+            ssl_root_cert_path: _,
+            ssl_client_cert_path: _,
+            ssl_client_key_path: _,
+            ssh_tunnel: _,
+            ssh_tunnel_profile_id: _,
+        }
+        | DbConfig::Redshift {
+            use_uri: _,
+            uri: _,
+            host: _,
+            port: _,
+            user: _,
+            database: _,
+            ssl_mode: _,
+            ssl_root_cert_path: _,
+            ssl_client_cert_path: _,
+            ssl_client_key_path: _,
+            ssh_tunnel: _,
+            ssh_tunnel_profile_id: _,
+        } => {}
+        DbConfig::MySQL {
+            use_uri: _,
+            uri: _,
+            host: _,
+            port: _,
+            user: _,
+            database: _,
+            ssl_mode: _,
+            ssl_root_cert_path: _,
+            ssl_client_cert_path: _,
+            ssl_client_key_path: _,
+            ssh_tunnel: _,
+            ssh_tunnel_profile_id: _,
+        } => {}
+        DbConfig::MongoDB {
+            use_uri: _,
+            uri: _,
+            host: _,
+            port: _,
+            user: _,
+            database: _,
+            auth_database: _,
+            ssl_mode: _,
+            ssl_root_cert_path: _,
+            ssl_client_cert_path: _,
+            ssl_client_key_path: _,
+            ssh_tunnel: _,
+            ssh_tunnel_profile_id: _,
+        } => {}
+        DbConfig::Redis {
+            use_uri: _,
+            uri: _,
+            host: _,
+            port: _,
+            user: _,
+            database: _,
+            tls: _,
+            ssl_mode: _,
+            ssl_root_cert_path: _,
+            ssl_client_cert_path: _,
+            ssl_client_key_path: _,
+            ssh_tunnel: _,
+            ssh_tunnel_profile_id: _,
+            topology: _,
+            sentinel_master_name: _,
+            additional_nodes: _,
+        } => {}
+        DbConfig::SqlServer {
+            use_uri: _,
+            uri: _,
+            host: _,
+            port: _,
+            user: _,
+            database: _,
+            instance: _,
+            ssl_mode: _,
+            trust_server_certificate: _,
+            ssl_root_cert_path: _,
+            ssh_tunnel: _,
+            ssh_tunnel_profile_id: _,
+        } => {}
+        // Not carried: the daemon has no strict TLS gate for these, so it serves none.
+        DbConfig::SQLite {
+            path: _,
+            connection_id: _,
+        } => {}
+        DbConfig::DuckDB {
+            path: _,
+            ducklake_catalog: _,
+            ducklake_data_path: _,
+            init_sql: _,
+        } => {}
+        DbConfig::External { kind: _, values: _ } => {}
+        // No field names a file.
+        DbConfig::DynamoDB {
+            region: _,
+            profile: _,
+            endpoint: _,
+            table: _,
+        } => {}
+        DbConfig::CloudWatchLogs {
+            region: _,
+            profile: _,
+            endpoint: _,
+        } => {}
+        DbConfig::InfluxDB {
+            version: _,
+            url: _,
+            org: _,
+            default_bucket: _,
+            retention_policy: _,
+            user: _,
+            request_timeout_seconds: _,
+        } => {}
+        DbConfig::S3 {
+            region: _,
+            profile: _,
+            access_key_id: _,
+            endpoint: _,
+            path_style: _,
+        } => {}
+        DbConfig::AwsSecrets {
+            region: _,
+            profile: _,
+            access_key_id: _,
+            endpoint: _,
+        } => {}
+        DbConfig::ClickHouse {
+            url: _,
+            user: _,
+            database: _,
+            request_timeout_seconds: _,
+        } => {}
+        DbConfig::Trino {
+            url: _,
+            user: _,
+            catalog: _,
+            schema: _,
+            request_timeout_seconds: _,
+        }
+        | DbConfig::Presto {
+            url: _,
+            user: _,
+            catalog: _,
+            schema: _,
+            request_timeout_seconds: _,
+        } => {}
+        DbConfig::Turso { url: _ } => {}
+    }
+}
