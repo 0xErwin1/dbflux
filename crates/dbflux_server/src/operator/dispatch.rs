@@ -111,6 +111,7 @@ impl OperatorServer {
                         protocol_version,
                         &client_name,
                         identity.connection_id,
+                        self.server_id.map(|server_id| server_id.to_string()),
                     )
                     .await;
                     if answered && let Some(subscription) = subscription {
@@ -558,6 +559,7 @@ async fn answer_hello(
     protocol_version: u32,
     client_name: &str,
     connection_id: u64,
+    server_id: Option<String>,
 ) -> bool {
     if protocol_version != OPERATOR_PROTOCOL_VERSION {
         send(
@@ -587,6 +589,7 @@ async fn answer_hello(
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 session_nonce: handshake.nonce().to_string(),
                 capabilities: ALL_CAPABILITIES.to_vec(),
+                server_id,
             },
         },
     )

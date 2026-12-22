@@ -5,6 +5,7 @@ fn only_a_connected_state_is_connected() {
     let connected = LinkState::Connected {
         server_version: "1.0".to_string(),
         capabilities: Vec::new(),
+        server_id: None,
     };
 
     assert!(connected.is_connected());

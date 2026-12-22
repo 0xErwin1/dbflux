@@ -96,9 +96,14 @@ impl Workspace {
             loop {
                 let prepared = workspace.update(cx, |workspace, cx| {
                     workspace.app_state.update(cx, |state, _| {
-                        state
-                            .telemetry_mut()
-                            .map(|scheduler| scheduler.prepare(chrono::Utc::now(), &locale))
+                        let servers = state.machine_servers();
+                        state.telemetry_mut().map(|scheduler| {
+                            scheduler.prepare_with_servers(
+                                chrono::Utc::now(),
+                                &locale,
+                                servers.as_ref(),
+                            )
+                        })
                     })
                 });
                 let job = match prepared {
