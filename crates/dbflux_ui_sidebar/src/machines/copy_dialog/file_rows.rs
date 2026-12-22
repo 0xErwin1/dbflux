@@ -34,8 +34,10 @@ impl CopyConnectionDialog {
         let state = self.row_state(kind, cx);
         let theme = cx.theme();
         let (icon, color) = match state {
-            RowState::Copied | RowState::MachineFile => (AppIcon::Check, theme.success),
-            _ => (AppIcon::CircleX, theme.danger),
+            RowState::Copied => (AppIcon::Check, theme.success),
+            RowState::MachineFile | RowState::NoPath => (AppIcon::Server, theme.primary),
+            RowState::CannotCopy(_) => (AppIcon::CircleSlash, theme.danger),
+            RowState::NotAbsolute | RowState::Refused => (AppIcon::CircleX, theme.danger),
         };
         let foreground = theme.foreground;
         let anchor = self
@@ -190,7 +192,7 @@ impl CopyConnectionDialog {
             return Vec::new();
         };
         let theme = cx.theme();
-        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let (danger, warning, muted) = (theme.danger, theme.warning, theme.muted_foreground);
         let label = dbflux_i18n::t!(
             "machines.copy.file.path_label",
             file = dbflux_i18n::t!(file_title_key(kind)),
@@ -198,10 +200,9 @@ impl CopyConnectionDialog {
         );
         let input = div()
             .border_1()
-            .border_color(if *state == RowState::MachineFile {
-                gpui::transparent_black()
-            } else {
-                danger
+            .border_color(match state {
+                RowState::NotAbsolute | RowState::Refused => danger,
+                _ => gpui::transparent_black(),
             })
             .font_family(dbflux_components::fonts::editor_family(cx))
             .child(
@@ -233,7 +234,11 @@ impl CopyConnectionDialog {
                 .id(SharedString::from(format!("{row_id}-{suffix}")))
                 .role(Role::Alert)
                 .text_size(ModalMetrics::FIELD_LABEL_FONT)
-                .text_color(danger)
+                .text_color(if *state == RowState::NoPath {
+                    warning
+                } else {
+                    danger
+                })
                 .child(text)
                 .into_any_element(),
             None => mono_sentence(

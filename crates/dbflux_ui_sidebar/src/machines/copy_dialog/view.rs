@@ -584,7 +584,7 @@ impl CopyConnectionDialog {
                     )
                     .children(reasons)
                     .child(
-                        div().child(
+                        div().flex().child(
                             Button::new(
                                 "copy-machine-open-settings",
                                 dbflux_i18n::t!("machines.copy.open_settings"),
