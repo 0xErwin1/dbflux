@@ -47,6 +47,10 @@ use std::rc::Rc;
 pub(crate) const MIN_PANEL_HEIGHT_PX: f32 = 240.0;
 
 impl Render for DashboardDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Reconcile in-memory slots with the manager when AppStateChanged
         // signalled a possible mutation (panel added through the workspace

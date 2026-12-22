@@ -231,6 +231,10 @@ impl DataGridPanel {
         self.set_result((*result).clone(), cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn rebuild_table(
         &mut self,
         initial_sort: Option<TableSortState>,

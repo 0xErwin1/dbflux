@@ -680,6 +680,10 @@ impl ImportWizard {
     /// token to trip. When the run cannot start (the connection went away, or
     /// no bundle is loaded) the wizard returns to `Configure` with the
     /// destructive confirmation cleared, as a Back from `Confirm` would.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn start_import(&mut self, cx: &mut Context<Self>) {
         let Some(connection) = self.resolve_connection(cx) else {
             report_error(

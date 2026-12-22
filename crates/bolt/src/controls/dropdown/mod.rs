@@ -977,6 +977,10 @@ impl Dropdown {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_menu(&self, cx: &Context<Self>) -> gpui::AnyElement {
         if !self.open || self.items.is_empty() {
             return div().into_any_element();
@@ -1121,6 +1125,10 @@ impl Dropdown {
         .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_trigger(
         &self,
         label: SharedString,

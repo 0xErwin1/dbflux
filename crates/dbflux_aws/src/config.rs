@@ -982,7 +982,15 @@ fn write_atomic_with_backup_perms(path: &Path, content: &str) -> Result<(), io::
     }
 
     if let Err(error) = fs::rename(&temp_path, path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = fs::remove_file(&temp_path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = fs::copy(&backup_path, path);
         return Err(error);
     }

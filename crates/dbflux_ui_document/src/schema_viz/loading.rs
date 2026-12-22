@@ -29,17 +29,22 @@ impl SchemaVizDocument {
             .map(|d| format!("{}/{}", self.profile_id, d))
             .unwrap_or_else(|| self.profile_id.to_string());
 
-        let event = EventRecord::new(now_ms, severity, EventCategory::Config, outcome)
-            .with_summary(summary)
-            .with_typed_action(action)
-            .with_origin(EventOrigin::local())
-            .with_actor_id("local")
-            .with_connection_context(
-                self.profile_id.to_string(),
-                self.database.as_deref().unwrap_or(""),
-                "",
-            )
-            .with_object_ref("schema_diagram", object_id);
+        let event = EventRecord::config(
+            now_ms,
+            severity,
+            outcome,
+            summary,
+            "schema_diagram",
+            object_id,
+        )
+        .with_typed_action(action)
+        .with_origin(EventOrigin::local())
+        .with_actor_id("local")
+        .with_connection_context(
+            self.profile_id.to_string(),
+            self.database.as_deref().unwrap_or(""),
+            "",
+        );
 
         let event = event.with_details_json(details.to_string());
 
@@ -61,6 +66,10 @@ impl SchemaVizDocument {
     }
 
     /// Spawns the background loading task for schema data.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn spawn_loading(
         &mut self,
         profile_id: Uuid,

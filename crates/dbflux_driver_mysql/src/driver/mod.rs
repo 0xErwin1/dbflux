@@ -1613,6 +1613,10 @@ impl MysqlDriver {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_via_ssh_tunnel(
         &self,
         tunnel_config: &SshTunnelConfig,
@@ -2398,6 +2402,10 @@ impl Connection for MysqlConnection {
         ))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         // Execution-safety preflight: reject requests this driver cannot honor
         // before any SQL reaches the server, so a rejection never carries side
@@ -4167,6 +4175,10 @@ fn mysql_collect_result_sets<P: mysql::prelude::Protocol>(
     Ok(result_sets)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn mysql_value_to_value(row: &mysql::Row, idx: usize, col: &mysql::Column) -> Value {
     use mysql::consts::{ColumnFlags, ColumnType};
 

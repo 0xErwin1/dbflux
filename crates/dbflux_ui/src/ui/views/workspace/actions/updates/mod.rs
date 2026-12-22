@@ -68,6 +68,10 @@ impl TelemetryWake {
 
 #[cfg(feature = "telemetry")]
 impl Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn start_telemetry(&mut self, cx: &mut Context<Self>) {
         use dbflux_app::telemetry::{Preparation, TelemetryConfig};
         if self._telemetry_task.is_some() {

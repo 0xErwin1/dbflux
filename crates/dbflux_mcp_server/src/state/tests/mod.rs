@@ -168,6 +168,10 @@ fn insert_profile(runtime: &StorageRuntime, name: &str) -> uuid::Uuid {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn load_profiles_keeps_inline_hooks_and_resolves_global_hook_bindings() {
     let (_temp_dir, runtime) = temp_runtime();
     let inline_profile_id = insert_profile(&runtime, "inline");

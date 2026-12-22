@@ -104,6 +104,10 @@ struct DBeaverConfiguration {
 }
 
 /// Maps one DBeaver connection entry to a candidate, or a skip reason.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn map_connection(
     entry: &DBeaverConnection,
     connection_id: &str,

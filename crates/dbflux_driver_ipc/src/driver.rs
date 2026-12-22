@@ -290,7 +290,15 @@ impl IpcDriver {
         let mut hosts = match managed_hosts().lock() {
             Ok(hosts) => hosts,
             Err(_) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = child.kill();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = child.wait();
                 return Err(DbError::ConnectionFailed(
                     "Managed RPC host registry is poisoned".into(),
@@ -301,7 +309,15 @@ impl IpcDriver {
         if let Some(mut previous) = hosts.insert(socket_id.to_string(), child)
             && let Ok(None) = previous.try_wait()
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = previous.kill();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = previous.wait();
         }
 
@@ -317,6 +333,10 @@ impl IpcDriver {
     }
 
     #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn ensure_host_running_for(
         socket_id: &str,
         launch: Option<&IpcDriverLaunchConfig>,
@@ -425,7 +445,15 @@ impl IpcDriver {
             thread::sleep(Duration::from_millis(75));
         }
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = child.kill();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = child.wait();
 
         let details = output_collector.failure_details();
@@ -656,6 +684,10 @@ impl StartupOutputCollector {
         };
 
         for handle in readers.drain(..) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = handle.join();
         }
     }
@@ -801,6 +833,10 @@ impl dbflux_core::DbDriver for IpcDriver {
 
         let result = client.ping(session_id).map_err(DbError::from);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = client.close_session(session_id);
 
         result

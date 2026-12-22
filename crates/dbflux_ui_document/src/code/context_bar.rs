@@ -676,6 +676,10 @@ impl CodeDocument {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn sync_context_dropdowns(&mut self, cx: &mut Context<Self>) {
         let mut did_change = false;
 
@@ -1326,6 +1330,10 @@ impl CodeDocument {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn dispatch_context_bar_command(
         &mut self,
         cmd: Command,
@@ -1813,6 +1821,10 @@ impl CodeDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_context_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.supports_connection_context() {
             return self.render_script_context_bar(cx);

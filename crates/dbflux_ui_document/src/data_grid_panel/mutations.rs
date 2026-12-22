@@ -254,6 +254,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_document_tree_inline_edit(
         &mut self,
         node_id: &NodeId,
@@ -790,6 +794,10 @@ impl DataGridPanel {
         .detach();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn save_document(
         &mut self,
         profile_id: Uuid,
@@ -1094,6 +1102,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_insert_collection(
         &mut self,
         profile_id: Uuid,
@@ -1237,6 +1249,10 @@ impl DataGridPanel {
         .detach();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_insert_table(
         &mut self,
         profile_id: Uuid,
@@ -1503,6 +1519,10 @@ impl DataGridPanel {
         self.pending_delete_confirm.is_some()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_delete_collection(
         &mut self,
         profile_id: Uuid,
@@ -2123,6 +2143,10 @@ impl DataGridPanel {
     }
 
     /// Execute multiple document deletes for a collection in a single async block.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_bulk_deletes_collection(
         &mut self,
         profile_id: Uuid,

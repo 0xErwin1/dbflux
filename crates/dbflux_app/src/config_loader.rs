@@ -493,6 +493,10 @@ fn save_profile_to(
     repo.in_transaction(|| write_profile_rows(repo, profile))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn write_profile_rows(
     repo: &dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository,
     profile: &ConnectionProfile,

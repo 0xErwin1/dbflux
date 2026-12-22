@@ -50,6 +50,10 @@ fn no_op_preview(_spec: &VisualQuerySpec) -> String {
 /// GPUI handle fields (`focus_handle`, `data_grid`) are set to `None`.
 /// Tests MUST only call the `t_*` helpers defined below, which route
 /// through `rebuild_spec_pure()` and never touch those handles.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn make_panel(spec: VisualQuerySpec) -> QueryBuilderPanel {
     let projection_rows = Vec::new();
     let join_rows: Vec<JoinRow> = spec

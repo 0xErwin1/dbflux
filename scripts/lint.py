@@ -13,6 +13,9 @@ Usage:
     scripts/lint.py server-deps [--crate NAME]
     scripts/lint.py agent-deps [--crate NAME]
     scripts/lint.py storage-boundary [--root DIR]
+    scripts/lint.py repo-contracts [--check NAME ...]
+    scripts/lint.py source-layout [--check NAME ...]
+    scripts/lint.py docs-translations [--base REF]
 
 Arguments given to `clippy` are passed to cargo verbatim before `--`, for
 example `--locked --features "sqlite,postgres"` or `--tests`.
@@ -46,6 +49,17 @@ inside `crates/dbflux_storage/src`, an item with plain `pub` visibility
 `Connection`, `OwnedConnection` or `Transaction`; `#[cfg(test)]` modules are
 skipped. Rule (b) has no allowlist and never looks at error types.
 `--root DIR` scans another tree, which is how the scanner is tested.
+
+`repo-contracts` runs `scripts/repo_contracts.py`: manifest, CI and
+documentation contracts from AGENTS.md (driver features in `default`,
+`ui-automation` never default, driver-agnostic UI crates, registered live
+suites, driver READMEs, screenshot pairs, site links, channel literals, Config
+audit events). `source-layout` runs `scripts/source_layout.py`: no sibling
+`*_tests.rs` files and no file over 1000 production lines, with legacy cases
+frozen in a shrink-only baseline. `docs-translations` runs
+`scripts/docs_translations.py`: translated pages keep the English structure,
+and with `--base REF` an English page changed since REF must change its
+existing translations too. Arguments after the subcommand go to the script.
 """
 
 import argparse
@@ -77,6 +91,11 @@ TRAIT_METHOD = re.compile(r"^\s*(?:(?:const|async|unsafe)\s+)*fn\b")
 PUBLIC_ENUM = re.compile(r"^\s*pub\s+enum\b")
 RUST_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 BLOCK_COMMENT = re.compile(r"/\*.*?\*/")
+DELEGATED_CHECKS = {
+    "repo-contracts": "repo_contracts.py",
+    "source-layout": "source_layout.py",
+    "docs-translations": "docs_translations.py",
+}
 
 
 def first_party_packages() -> list[str]:
@@ -613,6 +632,9 @@ def main() -> int:
         help="Fail when dbflux_agent links a DBFlux, embedded-engine or GUI crate (scripts/agent_deps.py)",
     )
 
+    for name, script in DELEGATED_CHECKS.items():
+        subcommands.add_parser(name, help=f"Run scripts/{script}; extra arguments go to it")
+
     storage_parser = subcommands.add_parser(
         "storage-boundary",
         help="Fail on rusqlite outside crates/dbflux_storage and on public connection types inside it",
@@ -631,6 +653,10 @@ def main() -> int:
 
     if arguments.command == "storage-boundary":
         return check_storage_boundary(arguments.root.resolve())
+
+    if arguments.command in DELEGATED_CHECKS:
+        script = ROOT / "scripts" / DELEGATED_CHECKS[arguments.command]
+        return run([sys.executable, str(script), *extra])
 
     if arguments.command == "server-deps":
         return run([sys.executable, str(ROOT / "scripts" / "server_deps.py"), *extra])

@@ -1386,6 +1386,10 @@ impl DbConfig {
 
     /// Returns a new DbConfig with the database field updated.
     /// Returns `Err` if the database type doesn't support changing the database.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn with_database(self, database: &str) -> Result<Self, String> {
         match self {
             DbConfig::Postgres {

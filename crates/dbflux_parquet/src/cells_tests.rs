@@ -130,6 +130,10 @@ struct ScalarCase {
     cells: Vec<(CellKind, &'static str)>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn scalar_cases() -> Vec<ScalarCase> {
     vec![
         ScalarCase {

@@ -88,6 +88,10 @@ pub(super) struct DriversSection {
 impl EventEmitter<SectionFocusEvent> for DriversSection {}
 
 impl DriversSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -337,6 +341,10 @@ impl SettingsSection for DriversSection {
         SettingsSectionId::Drivers
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn handle_key_event(
         &mut self,
         event: &KeyDownEvent,

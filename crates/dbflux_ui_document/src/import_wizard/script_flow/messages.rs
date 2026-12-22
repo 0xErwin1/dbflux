@@ -51,6 +51,10 @@ pub(in crate::import_wizard) struct DoneView {
 /// The block of a script that could not be loaded: what went wrong and what
 /// to do next. `ScriptError` variants this flow does not know yet fall back
 /// to the engine's own message.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(in crate::import_wizard) fn load_error_block(error: &ScriptError) -> ErrorBlock {
     let (message, next_step) = match error {
         ScriptError::TooLarge { size, limit } => (

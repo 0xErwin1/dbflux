@@ -170,6 +170,10 @@ impl ChartView {
     /// - Applies LTTB decimation when `len > spec.decimation_threshold`.
     /// - Generates axis ticks.
     /// - Resolves palette colours.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn build(result: &QueryResult, spec: ChartSpec) -> Result<Self, ChartBuildError> {
         if result.rows.is_empty() {
             return Err(ChartBuildError::Empty);
@@ -915,6 +919,10 @@ impl ChartView {
     ///
     /// Requires `plot_bounds` to have been written by the canvas prepaint.
     /// Does nothing when bounds or hover coordinates are unavailable.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn update_focused_from_hover(&mut self) {
         let hover_x = match self.hover_x_screen {
             Some(x) => x,
@@ -1356,6 +1364,10 @@ fn effective_x_label_padding(
 
 impl Render for ChartView {
     #[allow(refining_impl_trait_reachable)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::chart::spec::ChartKind;
 
@@ -2786,6 +2798,10 @@ fn paint_scatter<FX, FY>(
 /// vertical line segment and the stroke paints a square marker, matching the
 /// Line arm's single-point fallback.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn paint_area<FX, FY>(
     window: &mut Window,
     decimated: &[Vec<(f64, f64)>],

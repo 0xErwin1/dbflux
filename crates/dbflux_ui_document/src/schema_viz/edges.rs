@@ -17,6 +17,10 @@ impl SchemaVizDocument {
     ///
     /// Column-level anchor Y positions are computed using the same formula as
     /// `compute_node_height` so that edge endpoints always hit the correct row.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_edges_overlay(
         &self,
         layout: &LayoutResult,

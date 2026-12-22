@@ -725,7 +725,7 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - 侧边栏：`crates/dbflux_ui_sidebar/src/` 显示两个标签页 —— 连接（带文件夹组织、拖放、多选的 Schema 树）与脚本（用于已保存查询文件、脚本 Hook 及其他用户文件的文件/文件夹管理）。用 `q` 或 `e` 键切换标签页。按数据库类别显示表/集合、列、索引，并采用延迟加载。通过 `crates/dbflux_ui/src/ui/views/sidebar/mod.rs` 处的垫片重新导出。
 - 由驱动程序拥有的、位于集合/容器之下的子资源，通过通用的 `CollectionChildInfo` 元数据发布。侧边栏不得根据名称、字段类型或驱动程序 ID 去推断驱动程序特有的子项。
 - 例程（函数、存储过程、聚合函数、窗口函数）会在驱动程序设置了 `ROUTINES` 能力并填充 `schema_routines` 接缝时，显示为一个按 Schema 划分的「例程」文件夹。界面通用地渲染该文件夹，不会为任何驱动程序做特殊处理。
-- 侧边栏 dock：`crates/dbflux_ui/src/ui/dock/sidebar_dock.rs` 仍可通过 ToggleSidebar（Ctrl+B）折叠和调整大小，同时将临时展开与明确的折叠选择分开管理。
+- 侧边栏 dock：`crates/dbflux_ui/src/ui/dock/sidebar_dock/mod.rs` 仍可通过 ToggleSidebar（Ctrl+B）折叠和调整大小，同时将临时展开与明确的折叠选择分开管理。
 - 连接树只遍历一个投影：`SchemaSnapshot::database_layout`（`crates/dbflux_core/src/schema/listing.rs`）说明每个数据库是把表和视图归入 schema、把对象列在一个 `ObjectFolder`（集合或度量）中，还是一个 keyspace。侧边栏（`tree_builder/object_folder.rs`）根据该描述构建每个数据库的内容，其上下文菜单读取对象的 facet 和同一布局。驱动程序在连接根部显示的对象类型（例如 S3 存储桶）不在快照中，而是来自驱动程序的根分区（参见驱动程序系统）。
 - `dbflux_ui_base::object_tree` 提供通用的延迟加载层级结构，每个 `AppStateEntity` 配备一个协调器。core/app 边界按会话及目标槽位限定结果的应用；侧边栏和向导适配器保留兼容的 ID，同时各自管理交互状态。并非所有侧边栏特有类别都已迁移。
 - 连接树：`crates/dbflux_core/src/connection/tree.rs` 把文件夹与连接建模为树结构；`tree_manager.rs` 负责内存中的管理。
@@ -1065,18 +1065,18 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 
 ## 外部集成
 
-- PostgreSQL：`tokio-postgres` 客户端，带可选 TLS、取消支持、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_postgres/src/driver.rs）。
-- MySQL/MariaDB：`mysql` crate，采用双连接架构（同步用于 Schema，异步用于查询）、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_mysql/src/driver.rs）。
-- SQLite：`rusqlite` 文件连接，带延迟 Schema 加载（crates/dbflux_driver_sqlite/src/driver.rs）。
-- Microsoft SQL Server：`tiberius` TDS 客户端，带 TLS 模式（`off`/`on`/`required`）、SSH 隧道、SQL Browser 命名实例查找、经由限定 `sys.*` 目录查询的多数据库/多 Schema 探查、使用 `OUTPUT INSERTED.*` / `OUTPUT DELETED.*` 的 CRUD，以及基于旁路通道 `KILL <spid>` 并自动恢复会话的协作式取消（crates/dbflux_driver_mssql/src/driver.rs）。
+- PostgreSQL：`tokio-postgres` 客户端，带可选 TLS、取消支持、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_postgres/src/driver/mod.rs）。
+- MySQL/MariaDB：`mysql` crate，采用双连接架构（同步用于 Schema，异步用于查询）、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_mysql/src/driver/mod.rs）。
+- SQLite：`rusqlite` 文件连接，带延迟 Schema 加载（crates/dbflux_driver_sqlite/src/driver/mod.rs）。
+- Microsoft SQL Server：`tiberius` TDS 客户端，带 TLS 模式（`off`/`on`/`required`）、SSH 隧道、SQL Browser 命名实例查找、经由限定 `sys.*` 目录查询的多数据库/多 Schema 探查、使用 `OUTPUT INSERTED.*` / `OUTPUT DELETED.*` 的 CRUD，以及基于旁路通道 `KILL <spid>` 并自动恢复会话的协作式取消（crates/dbflux_driver_mssql/src/driver/mod.rs）。
 - MongoDB：`mongodb` 异步驱动程序，带 BSON 处理、针对 `db.collection.method()` 语法的查询解析器、集合/索引发现、文档 CRUD、shell 查询生成，以及面向 MCP/界面元数据工作流的集合描述支持（crates/dbflux_driver_mongodb/src/driver.rs）。
-- Redis：`redis` 驱动程序，带面向所有 Redis 类型的键值 API、变参命令、键空间支持、键扫描与命令生成（crates/dbflux_driver_redis/src/driver.rs）。
+- Redis：`redis` 驱动程序，带面向所有 Redis 类型的键值 API、变参命令、键空间支持、键扫描与命令生成（crates/dbflux_driver_redis/src/driver/mod.rs）。
 - DynamoDB：`aws-sdk-dynamodb` 驱动程序，支持 AWS 配置/区域以连接远端 DynamoDB，并可为本地模拟器与测试覆盖端点（crates/dbflux_driver_dynamodb/src/driver.rs）。
 - ClickHouse：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
 - Trino：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 REST 客户端协议驱动程序，带 `nextUri` 轮询、取消、基于 `information_schema` 的目录/Schema 发现，以及面向 Trino 协调器的以读取为主的 SQL 支持（crates/dbflux_driver_trino/src/driver.rs）。
 - Presto：复用 Trino 驱动程序客户端的 REST 客户端协议驱动程序，带 Presto 的请求头、`OFFSET` 处理与错误分类，面向 Presto 协调器（crates/dbflux_driver_presto/src/driver/mod.rs）。
 - TursoDB：构建在共享出站 HTTP 客户端之上的自有阻塞 Hrana-over-HTTP 客户端，基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
-- DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection.rs）。
+- DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection/mod.rs）。
 - Amazon S3：`aws-sdk-s3` 驱动程序，支持 AWS 配置/SSO 或静态凭据，对兼容 S3 的端点（Cloudflare R2、MinIO）支持端点覆盖与路径风格寻址，并支持存储桶/对象 CRUD、预签名 URL 与复制/版本（crates/dbflux_driver_s3/src/driver.rs）。
 - AWS Secrets：`aws-sdk-secretsmanager` 与 `aws-sdk-ssm` 驱动程序，支持 AWS 配置/SSO 或静态凭据与端点覆盖、分页的密钥与参数列表、详情以及显式读取值（crates/dbflux_driver_aws_secrets/src/driver/mod.rs）。
 - AWS 认证栈：`dbflux_aws` 提供 AWS SSO/共享/静态认证提供程序、SSO 登录编排、账户/角色发现，以及新保存认证配置对 `~/.aws/config` 的回写。

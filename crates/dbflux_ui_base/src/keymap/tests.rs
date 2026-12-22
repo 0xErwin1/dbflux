@@ -726,6 +726,10 @@ fn confirm_modal_layer_binds_enter_and_escape_only() {
 /// must resolve, in the SchemaViz context, to the command that performs
 /// the same action.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn schema_viz_layer_keeps_the_diagram_keys() {
     let keymap = default_keymap();
     let mut expectations = vec![

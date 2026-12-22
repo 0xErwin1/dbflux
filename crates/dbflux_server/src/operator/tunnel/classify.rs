@@ -233,6 +233,10 @@ fn row_write(
 
 /// Rates one request. `language` is the query language of the session's
 /// driver, which decides how the text of a statement is read.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(in crate::operator) fn classify(body: &DriverRequestBody, language: &QueryLanguage) -> Verdict {
     use DriverRequestBody as Body;
 

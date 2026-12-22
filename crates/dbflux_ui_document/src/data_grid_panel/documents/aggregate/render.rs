@@ -87,6 +87,10 @@ impl DataGridPanel {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_pipeline_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let vim = &self.collection.aggregate.pipeline_vim;
         let input = vim.input_id();

@@ -67,6 +67,10 @@ fn cleanup_test_tables(conn: &dyn Connection) {
     ];
 
     for table in tables {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP TABLE IF EXISTS dbo.[{}]",
             table
@@ -74,6 +78,10 @@ fn cleanup_test_tables(conn: &dyn Connection) {
     }
 
     for view in ["active_users", "test_view"] {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP VIEW IF EXISTS dbo.[{}]",
             view
@@ -452,6 +460,10 @@ fn mssql_ddl_alter_table_add_column() -> Result<(), DbError> {
         assert!(after_cols.iter().any(|c| c.name == "age"));
 
         for sql in &scenario.cleanup_sql {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = connection.execute(&QueryRequest::new(sql));
         }
 
@@ -485,6 +497,10 @@ fn mssql_ddl_alter_table_drop_column() -> Result<(), DbError> {
         assert!(!after_cols.iter().any(|c| c.name == "age"));
 
         for sql in &scenario.cleanup_sql {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = connection.execute(&QueryRequest::new(sql));
         }
 
@@ -751,6 +767,10 @@ fn type_of<'a>(columns: &'a [dbflux_core::ColumnInfo], name: &str) -> &'a str {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn mssql_ddl_create_table_generation_roundtrip_preserves_metadata_fidelity() -> Result<(), DbError>
 {
     containers::with_mssql_url(|uri| {

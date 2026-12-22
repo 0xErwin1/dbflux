@@ -14,6 +14,10 @@ impl SettingsCoordinator {
     /// Navigation tree of the settings window, keeping only the entries whose
     /// label, or whose group's label, contains `query` (case-insensitive), and
     /// the groups that still hold an entry. An empty query keeps every entry.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn build_sidebar_tree(query: &str) -> TreeNav {
         let query = query.trim().to_lowercase();
 

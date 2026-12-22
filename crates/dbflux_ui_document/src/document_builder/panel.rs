@@ -1347,6 +1347,10 @@ impl DocumentBuilderPanel {
     // ---- inputs ----------------------------------------------------------
 
     /// Creates the inputs the draft needs and flushes pending texts.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let conditions: Vec<(NodeId, String)> = self
             .draft

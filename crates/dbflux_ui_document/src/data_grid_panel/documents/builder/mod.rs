@@ -881,17 +881,17 @@ fn saved_query_audit_event(
     let now_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
     let details = serde_json::json!({ "collection": scope.collection });
 
-    let mut event = EventRecord::new(
+    let mut event = EventRecord::config(
         now_ms,
         EventSeverity::Info,
-        EventCategory::Config,
         EventOutcome::Success,
+        summary,
+        SAVED_QUERY_OBJECT_TYPE,
+        id,
     )
-    .with_summary(summary)
     .with_typed_action(action)
     .with_origin(EventOrigin::local())
     .with_actor_id("local")
-    .with_object_ref(SAVED_QUERY_OBJECT_TYPE, id)
     .with_details_json(details.to_string());
 
     event.connection_id = Some(scope.profile_id.clone());

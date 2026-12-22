@@ -222,6 +222,10 @@ impl Workspace {
 }
 
 impl Render for Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(command_id) = self.pending_command.take() {
             // `take` before scheduling keeps dispatch at most once across

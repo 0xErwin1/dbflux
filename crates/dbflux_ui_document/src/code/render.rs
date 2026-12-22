@@ -33,6 +33,10 @@ impl CodeDocument {
     /// same buttons, under the same conditions, so the whole toolbar is
     /// reachable from the pane-actions menu. `entity` is this document, for
     /// the entries that call back into it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn pane_actions(
         &self,
         entity: &Entity<Self>,
@@ -161,6 +165,10 @@ impl CodeDocument {
     /// The results header as pane actions, while there are results to show:
     /// Refresh and the auto-refresh interval, the result tabs (switch, close)
     /// and the maximize and hide buttons.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn results_pane_actions(&self, cx: &App) -> Vec<crate::pane::PaneAction> {
         use crate::pane::PaneAction;
 
@@ -302,6 +310,10 @@ impl CodeDocument {
     /// editor's left edge, with Run first and set apart by a short line. The
     /// buttons keep the ids the toolbar row had. A read-only document has no
     /// strip.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_action_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.read_only {
             return None;
@@ -1143,6 +1155,10 @@ impl CodeDocument {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_dangerous_query_modal(
         &self,
         window: &Window,
@@ -1332,6 +1348,10 @@ impl CodeDocument {
 }
 
 impl Render for CodeDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_statement_gutter_style(cx);
 

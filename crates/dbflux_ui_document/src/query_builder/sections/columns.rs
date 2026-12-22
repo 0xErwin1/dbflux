@@ -46,6 +46,10 @@ fn column_chip(
 /// source-table column with its own checkbox. A free-text "alias.column" +
 /// Add row remains below for columns from joined tables that are not in the
 /// source's column list.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn render_columns(
     panel: &mut QueryBuilderPanel,
     cx: &mut Context<QueryBuilderPanel>,
