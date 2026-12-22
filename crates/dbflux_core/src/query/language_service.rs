@@ -9,6 +9,7 @@ use dbflux_policy::ExecutionClassification;
 use tree_sitter::{Node, Parser};
 
 use super::safety::classify_sql_execution;
+use super::safety::dangerous::{detect_dangerous_statement, holds_code};
 use super::sql_context::SqlContextEngine;
 
 /// Severity level for a diagnostic message.
@@ -679,7 +680,9 @@ fn sql_code_actions(query: &str, offset: usize, schema: &dyn SchemaColumns) -> V
 }
 
 /// Offers to append a no-op `WHERE 1 = 0` to an UPDATE/DELETE statement that
-/// has no WHERE clause, using the same detection as `detect_dangerous_sql`.
+/// has no WHERE clause. Narrower than `detect_dangerous_sql`: the edit goes at
+/// the end of the statement, so it is not offered when the word WHERE appears
+/// anywhere, not even in a comment or a subquery.
 fn add_where_action(statement: &str, base_offset: usize) -> Option<CodeAction> {
     let normalized = statement.trim().to_lowercase();
     if normalized.is_empty() {
@@ -1360,8 +1363,7 @@ fn split_executable_statements(query: &str, backslash_escapes: bool) -> Vec<&str
     sql_statement_ranges(query, options)
         .into_iter()
         .filter_map(|range| query.get(range))
-        .map(strip_leading_comments)
-        .filter(|statement| !statement.is_empty())
+        .filter(|statement| holds_code(statement))
         .collect()
 }
 
@@ -1371,34 +1373,11 @@ pub fn detect_dangerous_query(query: &str) -> Option<DangerousQueryKind> {
 }
 
 fn detect_dangerous_single(sql: &str) -> Option<DangerousQueryKind> {
-    if let Some(body) = do_block_body(sql) {
+    if let Some(body) = do_block_body(strip_leading_comments(sql)) {
         return do_body_is_dangerous(&body).then_some(DangerousQueryKind::Script);
     }
 
-    let normalized = sql.trim().to_lowercase();
-    let main_stmt = skip_cte_prefix(&normalized);
-
-    if main_stmt.starts_with("delete") && !contains_where_clause(&normalized) {
-        return Some(DangerousQueryKind::DeleteNoWhere);
-    }
-
-    if main_stmt.starts_with("update") && !contains_where_clause(&normalized) {
-        return Some(DangerousQueryKind::UpdateNoWhere);
-    }
-
-    if main_stmt.starts_with("truncate") {
-        return Some(DangerousQueryKind::Truncate);
-    }
-
-    if main_stmt.starts_with("drop") {
-        return Some(DangerousQueryKind::Drop);
-    }
-
-    if main_stmt.starts_with("alter") {
-        return Some(DangerousQueryKind::Alter);
-    }
-
-    None
+    detect_dangerous_statement(sql)
 }
 
 /// The code of a PostgreSQL `DO` statement, which the server runs: a
@@ -1625,12 +1604,13 @@ fn is_empty_filter(args_start: &str) -> bool {
     false
 }
 
-/// Strip leading SQL comments (line and block).
+/// Strip leading SQL comments (line and block) and a byte order mark, which a
+/// script opened from a file may start with.
 ///
 /// Returns the SQL after removing leading `-- ...` and `/* ... */` comments.
 /// If a block comment is incomplete, returns empty string (safe default).
 pub fn strip_leading_comments(sql: &str) -> &str {
-    let mut s = sql.trim_start();
+    let mut s = sql.trim_start().trim_start_matches('\u{feff}').trim_start();
 
     loop {
         if s.starts_with("--") {
