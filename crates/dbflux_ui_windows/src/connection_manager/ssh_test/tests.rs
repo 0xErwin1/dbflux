@@ -825,3 +825,22 @@ fn a_stale_trust_result_releases_its_busy_state_while_the_old_banner_shows(
         "the stale trust must release the busy state it set"
     );
 }
+
+/// A connect refused outside this window for its host key opens the SSH
+/// form and runs the typed test there, whose banner offers the review.
+#[gpui::test]
+fn reviewing_a_host_key_opens_the_ssh_form_and_tests_its_tunnel(cx: &mut TestAppContext) {
+    let (manager, window) = open_inline_ssh_form(cx, "127.0.0.1", "1");
+
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.active_tab = ActiveTab::Main;
+            manager.access.access_tab_mode = AccessTabMode::Direct;
+            manager.review_ssh_host_key(cx);
+
+            assert_eq!(manager.active_tab, ActiveTab::Access);
+            assert_eq!(manager.access.access_tab_mode, AccessTabMode::Ssh);
+            assert_eq!(manager.ssh_test_status, TestStatus::Testing);
+        })
+    });
+}

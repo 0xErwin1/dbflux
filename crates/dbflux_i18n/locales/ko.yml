@@ -6431,6 +6431,7 @@ sidebar:
     filter: "필터"
   failure:
     retry: "다시 시도"
+    review_host_key: "호스트 키 검토"
     edit: "연결 편집"
     audit: "감사에서 보기"
     dismiss: "닫기"
@@ -6480,6 +6481,7 @@ sidebar:
     connect: 연결
     retry_connect: 다시 시도
     diagnose: "진단…"
+    review_host_key: "호스트 키 검토…"
     dismiss_error: 오류 닫기
     disconnect: 연결 끊기
     edit: 편집

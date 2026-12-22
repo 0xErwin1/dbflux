@@ -6430,6 +6430,7 @@ sidebar:
     filter: "筛选"
   failure:
     retry: "重试"
+    review_host_key: "检查主机密钥"
     edit: "编辑连接"
     audit: "在审计中查看"
     dismiss: "忽略"
@@ -6479,6 +6480,7 @@ sidebar:
     connect: 连接
     retry_connect: 重试
     diagnose: "诊断…"
+    review_host_key: "检查主机密钥…"
     dismiss_error: 忽略错误
     disconnect: 断开连接
     edit: 编辑
