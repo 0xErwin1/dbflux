@@ -199,6 +199,10 @@ mod tests {
     #[test]
     fn hook_env_insert_and_fetch() {
         let path = temp_db("hook_env_insert");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -230,14 +234,30 @@ mod tests {
         let map = repo.get_map_for_hook(&hook.id).expect("should get map");
         assert_eq!(map.get("HOOK_VAR"), Some(&"hook_value".to_string()));
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn hook_env_replace_existing() {
         let path = temp_db("hook_env_replace");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -272,8 +292,20 @@ mod tests {
         assert_eq!(fetched.len(), 1);
         assert_eq!(fetched[0].key, "NEW_VAR");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

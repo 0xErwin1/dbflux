@@ -36,6 +36,8 @@ cargo test --workspace
 
 `python3 scripts/lint.py storage-boundary` rejects `rusqlite` outside `crates/dbflux_storage` and public `dbflux_storage` items that expose a SQLite connection type. Only `dbflux_storage` talks to the internal `dbflux.db`; code that reads a user's own SQLite file is listed in `scripts/storage_boundary_allowlist.txt`.
 
+Three more checks read files only and run in CI on every pull request. `python3 scripts/lint.py repo-contracts` checks the manifest, CI and documentation contracts: every driver feature is in the binary's `default`, `ui-automation` never is, UI crates do not depend on drivers, every live integration suite runs in CI, every driver README has Features and Limitations sections, screenshots come in light and dark WebP pairs, and Config audit events are built with `EventRecord::config`. `python3 scripts/lint.py source-layout` rejects new sibling `*_tests.rs` files and new files over 1000 lines of production code; existing cases are listed in `scripts/source_layout_baseline.txt`, which may only shrink. `python3 scripts/lint.py docs-translations` checks that translated pages keep the English structure, and in a pull request it fails when an English page changes without its existing translations.
+
 Tests can also be run with [`cargo-nextest`](https://nexte.st) (faster on this workspace, provided by the Nix dev shell). Note nextest does not run doctests:
 
 ```bash

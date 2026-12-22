@@ -265,6 +265,10 @@ fn change_tone(change: &SchemaChange) -> BadgeTone {
 }
 
 /// The name, cached value, current value and note of one change.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn change_cells(change: &SchemaChange) -> (String, String, String, String) {
     let dash = "\u{2014}".to_string();
 

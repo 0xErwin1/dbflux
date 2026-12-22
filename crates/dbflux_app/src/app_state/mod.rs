@@ -1529,19 +1529,17 @@ impl AppState {
             EventOutcome::Success => EventSeverity::Info,
         };
 
-        let mut event = EventRecord::new(
+        let mut event = EventRecord::config(
             dbflux_core::chrono::Utc::now().timestamp_millis(),
             severity,
-            EventCategory::Config,
             outcome,
-        );
-        event = event.with_origin(EventOrigin::local());
-
-        let mut event = event
-            .with_action(action.as_str())
-            .with_summary(summary)
-            .with_actor_id("local")
-            .with_object_ref(object_type, object_id);
+            summary,
+            object_type,
+            object_id,
+        )
+        .with_origin(EventOrigin::local())
+        .with_action(action.as_str())
+        .with_actor_id("local");
 
         if let Some(error_message) = error_message {
             event.error_message = Some(error_message);
@@ -3454,17 +3452,17 @@ impl AppState {
 
         let now_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
         let summary = format!("Updated hook definitions ({} hooks)", hook_count);
-        let event = EventRecord::new(
+        let event = EventRecord::config(
             now_ms,
             EventSeverity::Info,
-            EventCategory::Config,
             EventOutcome::Success,
+            &summary,
+            "hook_definition",
+            "global",
         )
         .with_typed_action(CONFIG_CHANGE)
-        .with_summary(&summary)
         .with_origin(EventOrigin::local())
         .with_actor_id("local")
-        .with_object_ref("hook_definition", "global")
         .with_details_json(serde_json::json!({ "hook_count": hook_count }).to_string());
 
         if let Err(error) = self.audit_service.record(event) {

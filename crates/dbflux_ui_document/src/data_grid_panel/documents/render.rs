@@ -119,6 +119,10 @@ impl DataGridPanel {
     /// slots, Find and the query history (P1DocTable). While the builder
     /// composes an aggregation the slots are not its query, so the bar shows
     /// the pipeline summary instead.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn render_document_query_bar(
         &self,
         cx: &mut Context<Self>,
@@ -305,6 +309,10 @@ impl DataGridPanel {
 
     /// Row under the query bar: the view switch, the step breadcrumb or the
     /// keyboard hint, and the pending edits with Revert and Commit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn render_document_view_row(
         &self,
         cx: &mut Context<Self>,
@@ -645,6 +653,10 @@ impl DataGridPanel {
     }
 
     /// Schema view (P1DocSchema): sample controls and one row per field.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn render_schema_view(
         &self,
         cx: &mut Context<Self>,
@@ -789,6 +801,10 @@ impl DataGridPanel {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_schema_row(
         &self,
         index: usize,
@@ -995,6 +1011,10 @@ impl DataGridPanel {
 
     /// Card shown when a document changed on the server after the page
     /// loaded (P2DocNested): what changed, the exact write, and the choice.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn render_conflict_card(
         &self,
         cx: &mut Context<Self>,

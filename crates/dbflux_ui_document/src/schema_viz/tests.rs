@@ -1505,6 +1505,10 @@ fn loader_bulk_result_extra_relation_becomes_no_node() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn loader_returns_unfiltered_bulk_maps_for_cache_seeding() {
     let mut source = FakeSource::new();
     let mut columns = users_from_bulk();
@@ -1768,6 +1772,10 @@ fn loader_missing_relation_falls_back_per_relation() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn loader_global_bulks_each_schema_once_without_table_details() {
     let mut source = FakeSource::new();
     source.schemas.insert(
@@ -1992,6 +2000,10 @@ fn loader_same_name_in_two_schemas_keeps_schema_scoped_maps() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn loader_global_not_supported_columns_fall_back_per_relation() {
     let mut source = FakeSource::new();
     // No `columns` entries: every `schema_columns` attempt returns
@@ -2105,6 +2117,10 @@ fn loader_global_not_supported_columns_fall_back_per_relation() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn loader_global_succeeds_with_empty_indexes_and_fks_when_bulk_seams_fail() {
     let mut source = FakeSource::new();
     source.fail_indexes_and_fks = true;

@@ -994,6 +994,10 @@ impl OutputCollector {
         }
 
         if let Some(sender) = output {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = sender.send(OutputEvent::new(event.stream, text.clone()));
         }
 
@@ -2421,6 +2425,10 @@ mod tests {
 
         let start = Instant::now();
         token.cancel();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = handle.join();
         let elapsed = start.elapsed();
 

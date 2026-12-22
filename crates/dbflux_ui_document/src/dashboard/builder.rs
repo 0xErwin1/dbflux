@@ -204,6 +204,10 @@ pub(super) fn preset_label(preset: TimeRangePreset) -> String {
 /// and the View/Edit switch. Read-only dashboards trade the last two for
 /// "Save as editable". While the Custom preset is selected, a second row
 /// carries the date and time pickers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(super) fn dashboard_toolbar(
     dashboard: &DashboardDocument,
     cx: &mut Context<DashboardDocument>,
@@ -420,6 +424,10 @@ fn build_custom_time_controls(
 /// When `is_editing_title` is true, an `Input` entity is rendered inline for
 /// title editing. In edit mode the header is the drag handle.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(super) fn panel_header(
     panel_index: u32,
     title: &str,

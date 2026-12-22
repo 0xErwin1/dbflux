@@ -367,6 +367,10 @@ fn apply_fetch_error_state(
 }
 
 impl AuthProfilesSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -553,6 +557,10 @@ impl AuthProfilesSection {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn rebuild_form_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(provider) = self.selected_provider(cx) else {
             self.form_inputs.clear();
@@ -749,6 +757,10 @@ impl AuthProfilesSection {
     /// - `requires_session == true` and no active session.
     ///
     /// On fetch completion the cache is updated and `cx.notify()` is called.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn fetch_dynamic_options_if_needed(
         &mut self,
         provider_id: String,
@@ -1446,6 +1458,10 @@ impl AuthProfilesSection {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Dangling profiles (truly read-only) cannot be saved.
         if self.profile_is_read_only {
@@ -1765,6 +1781,10 @@ impl AuthProfilesSection {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn login_selected_profile(&mut self, cx: &mut Context<Self>) {
         let Some(provider) = self.selected_provider(cx) else {
             self.provider_login_status = Some((
@@ -2410,6 +2430,10 @@ impl AuthProfilesSection {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_editor_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Read-only (reflected) profiles get a mirror view with no editable
         // inputs and no save/delete controls.

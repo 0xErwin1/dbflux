@@ -28,6 +28,10 @@ impl super::KeyValueDocument {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_key_mutation(&self, keyspace: Option<u32>) -> Option<MutationRequest> {
         let key = self.selected_key()?;
         let value = self.selected_value.as_ref()?;

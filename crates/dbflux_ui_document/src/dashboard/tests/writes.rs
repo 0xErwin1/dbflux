@@ -44,6 +44,10 @@ fn fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
 }
 
 /// Like [`fixture`], with one divider panel per label, one above the other.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fixture_with<'a>(
     cx: &'a mut TestAppContext,
     labels: &[String],

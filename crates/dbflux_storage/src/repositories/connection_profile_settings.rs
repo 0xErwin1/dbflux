@@ -220,6 +220,10 @@ mod tests {
     #[test]
     fn cfg_connection_profile_settings_insert_and_fetch() {
         let path = temp_db("settings_insert");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -248,14 +252,30 @@ mod tests {
         assert_eq!(fetched.len(), 1);
         assert_eq!(fetched[0].setting_key, "refresh_policy");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn cfg_connection_profile_settings_replace() {
         let path = temp_db("settings_replace");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -292,8 +312,20 @@ mod tests {
         let fetched = repo.get_for_profile(&profile.id).expect("should fetch");
         assert_eq!(fetched.len(), 2);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

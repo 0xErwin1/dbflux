@@ -86,6 +86,10 @@ fn fetch_dump_rdb(container: &Container<GenericImage>) -> tempfile::NamedTempFil
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn rdb_analyzer_matches_real_redis_produced_dump() -> Result<(), DbError> {
     containers::with_redis_container(|uri, container| -> Result<(), DbError> {
         let connection = connect_redis(uri)?;

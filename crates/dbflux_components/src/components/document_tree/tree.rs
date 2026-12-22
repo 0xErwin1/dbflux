@@ -133,6 +133,10 @@ impl DocumentTree {
 }
 
 impl Render for DocumentTree {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.clone();
         let state_ref = self.state.read(cx);

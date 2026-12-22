@@ -378,6 +378,10 @@ impl DriversSection {
         cx: &mut Context<Self>,
     ) {
         if self.drv_editor_dirty {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = self.drv_sync_selected_editor(cx, false);
         }
 
@@ -946,6 +950,10 @@ impl DriversSection {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_global_overrides(
         &self,
         global: &dbflux_core::GeneralSettings,
@@ -1133,6 +1141,10 @@ impl DriversSection {
             ))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_driver_schema(
         &self,
         entry: &DriverSettingsEntry,

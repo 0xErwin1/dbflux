@@ -1222,7 +1222,7 @@ fn every_plan_control_is_named_for_assistive_technology(cx: &mut TestAppContext)
 #[test]
 fn every_string_the_plan_tab_uses_is_translated_in_every_language() {
     const SOURCES: [&str; 14] = [
-        include_str!("../plan_tab.rs"),
+        include_str!("mod.rs"),
         include_str!("../../query_plan/mod.rs"),
         include_str!("../../query_plan/actions.rs"),
         include_str!("../../query_plan/chrome.rs"),

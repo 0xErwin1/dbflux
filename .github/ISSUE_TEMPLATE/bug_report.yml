@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for taking the time to file a bug.
         Please apply the relevant subsystem and driver labels after submitting — see
-        [CONTRIBUTING.md → Label Guide](../blob/main/CONTRIBUTING.md#label-guide).
+        [CONTRIBUTING.md → Label Guide](https://github.com/0xErwin1/dbflux/blob/main/CONTRIBUTING.md#label-guide).
 
   - type: input
     id: version

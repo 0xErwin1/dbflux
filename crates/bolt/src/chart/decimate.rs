@@ -132,6 +132,10 @@ pub fn lttb(points: &[(f64, f64)], target: usize) -> Vec<(f64, f64)> {
 /// account for any prior sort reindexing via `original_indices`).
 ///
 /// Shares the same invariants as `lttb`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn lttb_with_indices(
     points: &[(f64, f64)],
     original_indices: &[usize],

@@ -213,6 +213,10 @@ fn column_name(columns: &[ChartColumn], column: usize) -> SharedString {
 /// the element builds owned values, so a host may call it with borrows that
 /// end at the call (an adapter over a converted column list, for example).
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn axis_bar_element<FPill, FX, FY, FGroup, FAgg>(
     bindings: &BindingSpec,
     columns: &[ChartColumn],

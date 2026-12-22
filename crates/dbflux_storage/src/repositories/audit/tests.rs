@@ -8,8 +8,20 @@ fn temp_db(name: &str) -> std::path::PathBuf {
     let path =
         std::env::temp_dir().join(format!("dbflux_repo_audit_{}_{}", name, std::process::id()));
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 
     path
@@ -169,10 +181,18 @@ fn query_filters_by_action_and_object_type() {
     assert_eq!(config_events.len(), 1);
     assert_eq!(config_events[0].object_id.as_deref(), Some("local-dev"));
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn query_matches_legacy_and_canonical_tool_and_decision_aliases() {
     let path = temp_db("tool_decision_aliases");
     let conn = open_database(&path).expect("should open");
@@ -308,6 +328,10 @@ fn query_matches_legacy_and_canonical_tool_and_decision_aliases() {
         .expect("failure query should succeed");
     assert!(failure_query.is_empty());
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -382,6 +406,10 @@ fn aggregate_zero_bucket_returns_error() {
         err
     );
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -407,6 +435,10 @@ fn aggregate_empty_result() {
     let results = repo.aggregate(&params).expect("aggregate should succeed");
     assert!(results.is_empty());
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -454,6 +486,10 @@ fn aggregate_buckets_by_category() {
     assert_eq!(results[0], (0, "query".to_string(), 3));
     assert_eq!(results[1], (60_000, "connection".to_string(), 2));
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -483,6 +519,10 @@ fn aggregate_null_group_becomes_unknown() {
     assert_eq!(results[0].1, "unknown");
     assert_eq!(results[0].2, 2);
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -516,6 +556,10 @@ fn aggregate_time_filter() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].2, 1);
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -551,6 +595,10 @@ fn aggregate_group_by_outcome() {
     assert!(labels.contains(&"failure"));
     assert!(labels.contains(&"unknown"));
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -583,6 +631,10 @@ fn aggregate_group_by_level() {
     assert!(labels.contains(&"error"));
     assert!(labels.contains(&"warn"));
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -614,6 +666,10 @@ fn aggregate_ordering_ascending() {
     assert_eq!(results[1].0, 60_000);
     assert_eq!(results[2].0, 120_000);
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
 }
 
@@ -809,6 +865,10 @@ mod write_deadline {
 
     #[test]
     fn a_waiting_write_logs_once_when_it_starts_waiting_and_once_when_it_gives_up() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = log::set_logger(&CapturingLogger);
         log::set_max_level(log::LevelFilter::Warn);
 

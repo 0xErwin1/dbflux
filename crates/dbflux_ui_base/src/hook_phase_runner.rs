@@ -396,6 +396,10 @@ async fn drain_task_output(
                     ready_seen.store(true, std::sync::atomic::Ordering::SeqCst);
 
                     if let Some(sender) = ready_sender.take() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                        )]
                         let _ = sender.send(Ok(()));
                     }
                 }
@@ -451,6 +455,10 @@ fn detached_hook_task_request(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn start_detached_hook_task(
     app_state: Entity<AppStateEntity>,
     profile_id: Uuid,
@@ -534,6 +542,10 @@ fn start_detached_hook_task(
                     && let (Some(signal), Some(sender)) =
                         (ready_signal_for_completion.as_ref(), ready_sender.as_ref())
                 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                    )]
                     let _ = sender.send(Err(format!(
                         "Detached hook process exited before ready signal '{signal}'",
                     )));
@@ -699,6 +711,10 @@ pub async fn run_hook_phase(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn run_hook_phase_with_executor<E>(
     app_state: Entity<AppStateEntity>,
     profile_id: Uuid,

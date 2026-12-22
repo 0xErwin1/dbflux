@@ -567,6 +567,10 @@ impl OperatorServer {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn run_ready(
         &self,
         session: &OperatorSession,

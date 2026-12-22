@@ -806,7 +806,15 @@ fn register_managed_host(socket_id: &str, mut child: Child) -> Result<(), DbErro
     let mut hosts = match managed_hosts().lock() {
         Ok(hosts) => hosts,
         Err(_) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = child.kill();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = child.wait();
             return Err(DbError::connection_failed(
                 "Managed auth-provider host registry is poisoned".to_string(),
@@ -817,7 +825,15 @@ fn register_managed_host(socket_id: &str, mut child: Child) -> Result<(), DbErro
     if let Some(mut previous) = hosts.insert(socket_id.to_string(), child)
         && let Ok(None) = previous.try_wait()
     {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = previous.kill();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = previous.wait();
     }
 

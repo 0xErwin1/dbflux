@@ -2901,6 +2901,10 @@ impl Connection for MssqlConnection {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn table_creation_metadata(
         &self,
         database: &str,
@@ -5615,6 +5619,10 @@ fn missing_property_label(missing: &MissingCreationMetadata) -> &'static str {
 /// supposed to describe. Every refusal names the problem: generation must
 /// fail closed rather than silently flattening identity, key order, or
 /// unsupported creation semantics into a lossy statement.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn validate_creation_metadata(
     table: &TableInfo,
     metadata: &TableCreationMetadata,
@@ -8594,6 +8602,10 @@ mod query_safety_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn mssql_query_safety_bounded_context_rejection_precedes_client_lock() {
         let connection = lockless_connection();
 

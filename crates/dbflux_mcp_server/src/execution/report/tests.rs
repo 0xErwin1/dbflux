@@ -435,6 +435,10 @@ async fn a_failed_poll_is_retried_and_the_finish_is_still_sent() {
             dbflux_ipc::IpcResponse::McpExecutionCancelRequested { cancel: false },
         )
         .await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = answered_poll.send(());
 
         let (request, body) = next_body(&mut finish_peer).await;

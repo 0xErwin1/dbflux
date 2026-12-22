@@ -546,6 +546,10 @@ fn clickhouse_read_only_requests_cannot_write() -> Result<(), DbError> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn clickhouse_table_views_read_metadata_partitions_estimates_and_samples() -> Result<(), DbError> {
     use dbflux_core::{
         ColumnBadge, EstimateScope, PartUnit, ProfileSource, TableBrowseRequest, TableFactKind,

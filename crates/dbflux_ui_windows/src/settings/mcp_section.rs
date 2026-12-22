@@ -941,6 +941,10 @@ impl McpSection {
 
     // ─── Render helpers ───────────────────────────────────────────────────────
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_clients_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let clients = self.trusted_clients(cx);
         let selected = self.selected_client_id.clone();
@@ -1123,6 +1127,10 @@ impl McpSection {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_roles_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let roles = self.roles(cx);
         let selected = self.selected_role_id.clone();
@@ -1239,6 +1247,10 @@ impl McpSection {
             .child(form)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_policies_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tool_meta = tool_meta();
         let class_meta = class_meta();

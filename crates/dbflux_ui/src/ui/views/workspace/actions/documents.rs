@@ -186,6 +186,10 @@ impl Workspace {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn open_collection_document(
         &mut self,
         profile_id: uuid::Uuid,
@@ -1746,6 +1750,10 @@ mod tests {
 
     #[cfg(feature = "telemetry")]
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn schema_inspect_real_workspace_loads(cx: &mut TestAppContext) {
         use crate::ui::document::schema_viz::LoadStatus;
         use crate::ui::document::{SchemaVizDocument, SchemaVizMode};
@@ -2851,6 +2859,10 @@ mod tests {
     /// what the user gets (the rows the tab ends up showing) and that the
     /// filtered browse was requested, never the order of the stub's log.
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query(
         cx: &mut TestAppContext,
     ) {

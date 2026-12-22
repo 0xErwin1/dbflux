@@ -251,6 +251,10 @@ impl SelectedColumnAlter {
 /// The output only contains selected fields. Any duplicate, conflicting, missing,
 /// or unsupported selected change rejects the entire request so callers cannot
 /// execute a supported prefix of an incoherent table alteration.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn normalize_selected_table_alter(
     table: TableRef,
     selected: &[SchemaChange],
@@ -1168,6 +1172,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn selected_delta_normalizer_rejects_duplicate_conflicting_and_unsupported_changes() {
         let column = ColumnSnapshot {
             name: "status".to_string(),

@@ -58,6 +58,10 @@ const STATEMENT_INDEX_COLUMN: &str = "statement_index";
 ///
 /// Within each statement, multiple series are flattened and a `_series` column
 /// is prepended when more than one series is present.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn parse_influxql_json(body: &str) -> Result<QueryResult, ParseError> {
     let root: Json =
         serde_json::from_str(body).map_err(|e| ParseError::Malformed(e.to_string()))?;

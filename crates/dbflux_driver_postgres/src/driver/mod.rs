@@ -2512,6 +2512,10 @@ impl Connection for PostgresConnection {
         ))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         if req.statement_timeout.is_some() {
             return Err(DbError::NotSupported(
@@ -5448,6 +5452,10 @@ fn postgres_pgvector_array_to_value(
     ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn postgres_array_to_value(row: &postgres::Row, idx: usize, type_name: &str) -> Option<Value> {
     match type_name {
         "_bool" => match row.try_get::<_, Option<Vec<bool>>>(idx) {

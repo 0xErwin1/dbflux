@@ -124,6 +124,10 @@ impl SettingsCoordinator {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn new_section_entity(
         section_id: SettingsSectionId,
         app_state: Entity<AppStateEntity>,

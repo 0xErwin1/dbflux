@@ -1,0 +1,22 @@
+# Translated pages whose structure already differed from the English page when
+# `scripts/docs_translations.py` was introduced.
+#
+# Checked by `python3 scripts/docs_translations.py`. This list is shrink-only:
+# never add a line. Fix the translation (same headings, ```mermaid fences and
+# relative links as the English page) and delete its line. A line whose pair now
+# matches, or whose file is gone, fails the check as stale.
+#
+# Format: `structure <translated path>`, one line per file.
+structure docs/ko/AUDIT.md
+structure docs/ko/CHARTS.md
+structure docs/es/DASHBOARDS.md
+structure docs/ko/DASHBOARDS.md
+structure docs/ko/DRIVERS.md
+structure docs/ko/DRIVER_AUTHORING.md
+structure docs/ko/KEYBOARD.md
+structure docs/ko/QUERY_BUILDER.md
+structure docs/ko/SCHEMA_BROWSER.md
+structure docs/ko/USAGE.md
+structure docs/ko/drivers/clickhouse.md
+structure docs/ko/drivers/postgres.md
+structure docs/ko/drivers/redshift.md

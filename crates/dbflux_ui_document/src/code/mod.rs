@@ -864,6 +864,10 @@ impl CodeDocument {
     }
 
     /// Create a document with an explicit language (used when opening files).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new_with_language(
         app_state: Entity<AppStateEntity>,
         connection_id: Option<Uuid>,
@@ -1980,6 +1984,10 @@ impl CodeDocument {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn dispatch_command(
         &mut self,
         cmd: Command,

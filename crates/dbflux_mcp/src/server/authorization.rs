@@ -150,6 +150,10 @@ pub fn authorize_request(
 /// approval), `pending` for a queued call, and `failure` for a denied one.
 /// `approve_execution` and `reject_execution` are denied before any policy
 /// is consulted.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn authorize_request_with_approval(
     trusted_clients: &TrustedClientRegistry,
     policy_engine: &PolicyEngine,
@@ -504,6 +508,10 @@ fn deny_before_policy(
 }
 
 /// Resolves a `RequireApproval` decision and records its authorization event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn resolve_approval(
     audit_service: &AuditService,
     request: &AuthorizationRequest,

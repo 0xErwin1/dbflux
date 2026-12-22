@@ -44,6 +44,10 @@ use crate::{
 /// Export the connection graph to serialized (and optionally encrypted) TOML bytes.
 ///
 /// Returns the bundle bytes and an `ExportReport` with any non-fatal warnings.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn export(
     graph: &ExportGraph<'_>,
     opts: &ExportOptions,

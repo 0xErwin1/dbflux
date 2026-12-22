@@ -2753,6 +2753,10 @@ pub(crate) mod shared_coordinator_tests {
     /// counting toward Continue readiness. Surviving checked tables and the
     /// removed table's check intent behave per the current projection.
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn removed_source_tables_stop_counting_toward_readiness(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let source_id = Uuid::new_v4();
@@ -2927,6 +2931,10 @@ pub(crate) mod shared_coordinator_tests {
     /// the effective selection (and notify the host), while an unloaded or
     /// merely refetching profile must NOT invalidate a retained selection.
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn removed_target_container_clears_the_selection_and_notifies(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let source_id = Uuid::new_v4();
@@ -3113,6 +3121,10 @@ pub(crate) mod shared_coordinator_tests {
     /// still offer its implicit container for selection — never a perpetual
     /// `Loading…` row masquerading on a settled-empty profile.
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn authoritatively_empty_target_gets_a_selectable_implicit_container(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let source_id = Uuid::new_v4();
@@ -3247,6 +3259,10 @@ pub(crate) mod shared_coordinator_tests {
 
     /// A non-empty active-database identity names the implicit target.
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn non_empty_active_database_names_the_implicit_target(cx: &mut TestAppContext) {
         let state = test_app_state(cx);
         let source_id = Uuid::new_v4();

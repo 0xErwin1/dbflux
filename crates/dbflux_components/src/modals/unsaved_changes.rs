@@ -187,6 +187,10 @@ fn confirm_label(actions: &[CloseAction]) -> String {
 impl EventEmitter<UnsavedChangesOutcome> for ModalUnsavedChanges {}
 
 impl Render for ModalUnsavedChanges {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();

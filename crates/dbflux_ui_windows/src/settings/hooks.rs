@@ -523,6 +523,10 @@ impl HooksSection {
             || !self.input_hook_timeout.read(cx).value().trim().is_empty()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn hook_from_form(
         &self,
         cx: &App,
@@ -770,6 +774,10 @@ impl HooksSection {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn load_hook_values_without_focus(
         &mut self,
         hook_id: &str,
@@ -946,6 +954,10 @@ impl HooksSection {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn load_hook_into_form(
         &mut self,
         hook_id: &str,
@@ -1781,6 +1793,10 @@ impl HooksSection {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_hook_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
 
@@ -2078,6 +2094,10 @@ impl HooksSection {
         .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_key_event(
         &mut self,
         event: &KeyDownEvent,

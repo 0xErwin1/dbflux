@@ -365,6 +365,10 @@ impl DataGridPanel {
 
     /// Run (Ctrl+Enter): validates the pipeline, classifies it and runs it,
     /// or asks first when it writes.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn run_aggregate(
         &mut self,
         window: &mut Window,

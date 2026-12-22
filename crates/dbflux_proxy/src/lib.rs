@@ -42,9 +42,17 @@ impl ProxiedStream {
     fn set_nodelay(&self) {
         match self {
             Self::Plain(stream) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = stream.set_nodelay(true);
             }
             Self::Tls(stream) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = stream.get_ref().set_nodelay(true);
             }
         }
@@ -53,9 +61,17 @@ impl ProxiedStream {
     fn set_nonblocking(&self, nonblocking: bool) {
         match self {
             Self::Plain(stream) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = stream.set_nonblocking(nonblocking);
             }
             Self::Tls(stream) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = stream.get_ref().set_nonblocking(nonblocking);
             }
         }
@@ -423,6 +439,10 @@ fn write_to_proxied_stream(stream: &mut ProxiedStream, data: &[u8]) -> io::Resul
 
             {
                 let inner = tls_stream.get_mut();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = inner.set_nonblocking(true);
             }
 

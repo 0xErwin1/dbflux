@@ -20,6 +20,10 @@ use super::{
 };
 
 impl ConnectionManagerWindow {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_access_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let ring_color = theme.ring;
@@ -215,6 +219,10 @@ impl ConnectionManagerWindow {
         sections
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_ssm_access_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let ring_color = theme.ring;
@@ -460,6 +468,10 @@ impl ConnectionManagerWindow {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_proxy_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let proxies = self.app_state.read(cx).proxies().to_vec();
         let selected_proxy_id = self.access.selected_proxy_id;
@@ -620,6 +632,10 @@ impl ConnectionManagerWindow {
         sections
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_ssh_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.drop_stale_ssh_host_key_banner(cx);
         let ssh_enabled = self.access.ssh_enabled;
@@ -1155,6 +1171,10 @@ impl ConnectionManagerWindow {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_ssh_auth_inputs(
         &self,
         auth_method: SshAuthSelection,

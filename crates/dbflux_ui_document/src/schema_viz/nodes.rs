@@ -129,6 +129,10 @@ impl SchemaVizDocument {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_node(
         &self,
         node: &dbflux_schema_viz::graph::TableNode,
@@ -458,6 +462,10 @@ impl SchemaVizDocument {
 
     /// One column of a table card: its key icon, name and type, the pending
     /// marker of the column and, in Edit mode, the start of a foreign key.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_column_row(
         &self,
         node_idx: NodeIndex,

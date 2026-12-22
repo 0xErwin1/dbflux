@@ -149,6 +149,10 @@ impl SessionRepository {
     }
 
     /// Returns a full session by ID with its tabs assembled.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn get_full_session(&self, id: &str) -> Result<Option<FullSession>, StorageError> {
         let mut session_stmt = self
             .conn()
@@ -542,6 +546,10 @@ impl SessionRepository {
     /// We always reuse the single active workspace session so that repeated
     /// saves do not accumulate stale rows. If no workspace session exists yet,
     /// we create one with a stable UUID that persists across saves.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn save_workspace_session(
         &self,
         manifest: &WorkspaceSessionManifest,
@@ -860,8 +868,20 @@ mod tests {
             name,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         path
     }
@@ -1146,6 +1166,10 @@ mod tests {
         );
 
         // Cleanup
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&artifact_root);
     }
 
@@ -1223,6 +1247,10 @@ mod tests {
         assert_eq!(exec_ctx_restored.database.as_deref(), Some("testdb"));
         assert_eq!(exec_ctx_restored.schema.as_deref(), Some("public"));
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&artifact_root);
     }
 
@@ -1295,10 +1323,18 @@ mod tests {
         assert_eq!(restored_ctx.schema.as_deref(), Some("metrics"));
         assert_eq!(restored_ctx.container.as_deref(), Some("events"));
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&artifact_root);
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn cloudwatch_exec_context_roundtrips_per_document() {
         let path = temp_db("cloudwatch_exec_ctx");
         let conn = open_database(&path).expect("should open");
@@ -1422,6 +1458,10 @@ mod tests {
             other => panic!("unexpected second source: {other:?}"),
         }
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&artifact_root);
     }
 
@@ -1523,6 +1563,10 @@ mod tests {
             other => panic!("unexpected restored source: {other:?}"),
         }
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&artifact_root);
     }
 
@@ -1599,6 +1643,10 @@ mod tests {
             "active_index must be restored"
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&artifact_root);
     }
 

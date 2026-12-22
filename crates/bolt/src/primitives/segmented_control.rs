@@ -336,6 +336,10 @@ impl SegmentedControl {
 }
 
 impl RenderOnce for SegmentedControl {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         if self.items.is_empty() {
             return div().into_any_element();

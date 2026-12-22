@@ -708,6 +708,10 @@ impl ConnectionManagerWindow {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -1344,6 +1348,10 @@ impl ConnectionManagerWindow {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new_for_edit(
         app_state: Entity<AppStateEntity>,
         profile: &dbflux_core::ConnectionProfile,
@@ -2889,6 +2897,10 @@ impl ConnectionManagerWindow {
 
     /// Initialize the Settings tab controls from the selected driver's defaults
     /// and (if editing) the profile's saved overrides.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn load_settings_tab(
         &mut self,
         overrides: Option<&GlobalOverrides>,
@@ -3783,6 +3795,10 @@ impl ConnectionManagerWindow {
     // -----------------------------------------------------------------
 
     /// Populate the auth profile dropdown from the current list of saved profiles.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn populate_auth_profile_dropdown(&mut self, cx: &mut Context<Self>) {
         let profiles = self.app_state.read(cx).list_auth_profiles();
 

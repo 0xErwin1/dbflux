@@ -982,6 +982,10 @@ fn apply_changes_does_nothing_in_view_mode(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn a_partly_failed_apply_keeps_the_designer_refreshes_before_and_names_the_failing_table(
     cx: &mut TestAppContext,
 ) {

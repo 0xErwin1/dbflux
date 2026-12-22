@@ -174,6 +174,10 @@ impl McpApprovalsView {
             .children(grid_rows)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn detail_fields(source: &MachineSource, detail: &ApprovalDetail, cx: &App) -> Vec<AnyElement> {
         let theme = cx.theme();
         let tint = ChromeColors::tint(theme);
