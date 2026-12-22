@@ -373,6 +373,22 @@ pub fn classify_query_for_language_with_service(
     }
 }
 
+/// Lowercase calls that rule out a read rating. A write can mention a read call
+/// inside a string argument, so these are checked before the read calls. The
+/// opening parenthesis keeps a field such as `meta.updatedAt` from matching.
+const MONGO_WRITE_METHODS: &[&str] = &[
+    ".insertone(",
+    ".insertmany(",
+    ".updateone(",
+    ".updatemany(",
+    ".replaceone(",
+    ".deleteone(",
+    ".deletemany(",
+    ".createcollection(",
+    ".runcommand(",
+    ".admincommand(",
+];
+
 fn classify_mongo_query(query: &str) -> ExecutionClassification {
     let normalized = query.trim().to_ascii_lowercase();
 
@@ -406,15 +422,24 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
         return ExecutionClassification::Write;
     }
 
-    if normalized.contains(".find(")
-        || normalized.contains(".findone(")
-        || normalized.contains(".aggregate(")
-    {
-        return ExecutionClassification::Read;
-    }
+    let calls_write_method = MONGO_WRITE_METHODS
+        .iter()
+        .any(|method| normalized.contains(method));
 
-    if normalized.contains(".countdocuments(") || normalized.contains(".estimateddocumentcount(") {
-        return ExecutionClassification::Metadata;
+    if !calls_write_method {
+        if normalized.contains(".find(")
+            || normalized.contains(".findone(")
+            || normalized.contains(".aggregate(")
+        {
+            return ExecutionClassification::Read;
+        }
+
+        if normalized.contains(".count(")
+            || normalized.contains(".countdocuments(")
+            || normalized.contains(".estimateddocumentcount(")
+        {
+            return ExecutionClassification::Metadata;
+        }
     }
 
     if normalized.contains(".insert")
@@ -2707,6 +2732,53 @@ END $$;"#;
         ] {
             assert_eq!(classify(query), ExecutionClassification::Write, "{query}");
         }
+    }
+
+    #[test]
+    fn mongo_write_that_mentions_a_read_call_is_not_a_read() {
+        let classify = |query: &str| classify_query_for_language(&QueryLanguage::MongoQuery, query);
+
+        for read in [
+            ".find(",
+            ".findOne(",
+            ".aggregate(",
+            ".count(",
+            ".countDocuments(",
+        ] {
+            for query in [
+                format!(r#"db.users.insertOne({{"note": "{read}"}})"#),
+                format!(r#"db.users.insertMany([{{"note": "{read}"}}])"#),
+                format!(r#"db.users.updateOne({{}}, {{"$set": {{"note": "{read}"}}}})"#),
+                format!(r#"db.users.updateMany({{"a": 1}}, {{"$set": {{"note": "{read}"}}}})"#),
+                format!(r#"db.users.replaceOne({{}}, {{"note": "{read}"}})"#),
+                format!(r#"db.users.deleteOne({{"note": "{read}"}})"#),
+                format!(r#"db.users.deleteMany({{"note": "{read}"}})"#),
+                format!(r#"db.createCollection("{read}")"#),
+                format!(r#"db.runCommand({{"drop": "users", "comment": "{read}"}})"#),
+                format!(r#"db.adminCommand({{"fsync": 1, "comment": "{read}"}})"#),
+            ] {
+                assert_eq!(classify(&query), ExecutionClassification::Write, "{query}");
+            }
+        }
+
+        assert_eq!(
+            classify(r#"db.runCommand({"createUser": "a", "comment": ".find("})"#),
+            ExecutionClassification::Admin
+        );
+    }
+
+    #[test]
+    fn mongo_read_on_a_field_named_like_a_write_stays_a_read() {
+        let classify = |query: &str| classify_query_for_language(&QueryLanguage::MongoQuery, query);
+
+        assert_eq!(
+            classify(r#"db.users.find({"meta.updatedAt": {"$gt": 1}})"#),
+            ExecutionClassification::Read
+        );
+        assert_eq!(
+            classify(r#"db.users.count({"meta.deletedAt": null})"#),
+            ExecutionClassification::Metadata
+        );
     }
 
     #[test]
