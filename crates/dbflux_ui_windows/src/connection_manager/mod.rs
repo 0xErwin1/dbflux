@@ -383,6 +383,7 @@ pub(super) enum DeferredAction {
     Save,
     TestConnection,
     Diagnose,
+    ReviewHostKey,
 }
 
 impl DeferredAction {
@@ -390,7 +391,9 @@ impl DeferredAction {
     /// cancel it, while a Save requested after a Test replaces it.
     fn merge(pending: Option<Self>, requested: Self) -> Self {
         match (pending, requested) {
-            (Some(Self::Save), Self::TestConnection | Self::Diagnose) => Self::Save,
+            (Some(Self::Save), Self::TestConnection | Self::Diagnose | Self::ReviewHostKey) => {
+                Self::Save
+            }
             (_, requested) => requested,
         }
     }
@@ -1998,6 +2001,7 @@ impl ConnectionManagerWindow {
                 self.diagnostics_reread_keyring = false;
             }
             Some(DeferredAction::Diagnose) => self.start_diagnostics(window, cx),
+            Some(DeferredAction::ReviewHostKey) => self.review_ssh_host_key(cx),
             None => {}
         }
     }

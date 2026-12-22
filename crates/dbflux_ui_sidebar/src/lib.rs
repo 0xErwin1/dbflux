@@ -393,6 +393,13 @@ pub enum SidebarEvent {
         profile_id: Uuid,
     },
 
+    /// Request to open the Connection Manager for a profile whose connect
+    /// was refused for an unknown or changed SSH host key, at the SSH test
+    /// that offers the review.
+    RequestReviewHostKey {
+        profile_id: Uuid,
+    },
+
     /// Request to open the Connection Manager window with a specific folder
     /// pre-selected for the new-connection flow.
     RequestOpenConnectionManagerInFolder {
@@ -609,6 +616,7 @@ pub enum ContextMenuAction {
     Connect,
     DismissConnectError,
     DiagnoseConnection,
+    ReviewHostKey,
     Disconnect,
     Refresh,
     Edit,
@@ -799,6 +807,7 @@ impl ContextMenuAction {
             Self::Connect => Some(AppIcon::Plug),
             Self::DismissConnectError => Some(AppIcon::X),
             Self::DiagnoseConnection => Some(AppIcon::Activity),
+            Self::ReviewHostKey => Some(AppIcon::KeyRound),
             Self::Disconnect => Some(AppIcon::Unplug),
             Self::Refresh => Some(AppIcon::RefreshCcw),
             Self::Edit => Some(AppIcon::Pencil),

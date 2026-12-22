@@ -71,9 +71,13 @@ impl Sidebar {
 
         let failure_details: HashMap<Uuid, ConnectionFailure> = all_profiles()
             .filter_map(|profile| {
-                state
-                    .connect_failure(profile.id)
-                    .map(|error| (profile.id, ConnectionFailure::from_error(error)))
+                state.connect_failure(profile.id).map(|error| {
+                    let mut failure = ConnectionFailure::from_error(error);
+                    // A linked machine reached that host, not this desktop.
+                    failure.host_key_review &=
+                        !remote_profiles.iter().any(|remote| remote.id == profile.id);
+                    (profile.id, failure)
+                })
             })
             .collect();
 
