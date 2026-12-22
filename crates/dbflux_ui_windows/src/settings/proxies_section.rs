@@ -38,6 +38,9 @@ pub(super) enum ProxyFormField {
     KindSocks5,
     Host,
     Port,
+    CaCertificate,
+    BrowseCaCertificate,
+    ClearCaCertificate,
     AuthNone,
     AuthBasic,
     Username,
@@ -48,6 +51,15 @@ pub(super) enum ProxyFormField {
     ExportButton,
     SaveButton,
     DeleteButton,
+}
+
+/// What the CA certificate row of the form holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum CaCertificateRow {
+    /// The protocol is not HTTPS.
+    Hidden,
+    Empty,
+    Filled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +77,14 @@ pub(super) struct ProxiesSection {
     pub(super) input_proxy_username: Entity<InputState>,
     pub(super) input_proxy_password: Entity<InputState>,
     pub(super) input_proxy_no_proxy: Entity<InputState>,
+    pub(super) input_proxy_ca_certificate: Entity<InputState>,
+    /// Why the CA file in the form cannot be used.
+    pub(super) ca_certificate_problem: Option<String>,
+    /// Mirrors the CA input, for the keyboard rows that are built without a context.
+    pub(super) ca_certificate_filled: bool,
+    /// Holds the running file check; a newer one replaces it.
+    pub(super) ca_certificate_check: Option<Task<()>>,
+    pub(super) save_after_ca_check: bool,
     pub(super) proxy_kind: ProxyKind,
     pub(super) proxy_auth_selection: ProxyAuthSelection,
     pub(super) proxy_save_secret: bool,
@@ -136,6 +156,12 @@ impl ProxiesSection {
         });
         let input_proxy_no_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("localhost, 127.0.0.1, .internal"));
+
+        let input_proxy_ca_certificate = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(dbflux_i18n::t!(
+                "settings.proxies.placeholder_ca_certificate"
+            ))
+        });
 
         let delete_confirm = cx.new(ModalConfirm::new);
         let discard_confirm = cx.new(ModalConfirm::new);
@@ -218,6 +244,17 @@ impl ProxiesSection {
                 }
             });
 
+        let ca_certificate_events = cx.subscribe_in(
+            &input_proxy_ca_certificate,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.ca_certificate_changed(window, cx),
+                InputEvent::Blur if this.switching_input => this.switching_input = false,
+                InputEvent::Blur => cx.emit(SectionFocusEvent::RequestFocusReturn),
+                _ => {}
+            },
+        );
+
         Self {
             app_state,
             editing_proxy_id: None,
@@ -227,6 +264,11 @@ impl ProxiesSection {
             input_proxy_username,
             input_proxy_password,
             input_proxy_no_proxy,
+            input_proxy_ca_certificate,
+            ca_certificate_problem: None,
+            ca_certificate_filled: false,
+            ca_certificate_check: None,
+            save_after_ca_check: false,
             proxy_kind: ProxyKind::Http,
             proxy_auth_selection: ProxyAuthSelection::None,
             proxy_save_secret: false,
@@ -255,6 +297,7 @@ impl ProxiesSection {
                 blur_username,
                 blur_password,
                 blur_no_proxy,
+                ca_certificate_events,
             ],
         }
     }
@@ -287,6 +330,10 @@ impl ProxiesSection {
 
         if let Some(suffix) = suffix {
             control = control.suffix(suffix);
+        }
+
+        if field == ProxyFormField::CaCertificate {
+            control = control.error(self.ca_certificate_problem.clone());
         }
 
         layout::field_frame(self.is_cursor_on(field), width, mono, control, cx).on_mouse_down(
@@ -634,6 +681,10 @@ impl ProxiesSection {
                     host_port,
                     None,
                 ))
+                .when(
+                    self.ca_certificate_row() != CaCertificateRow::Hidden,
+                    |form| form.child(self.render_ca_certificate_row(cx)),
+                )
                 .child(layout::form_row(
                     dbflux_i18n::t!("settings.proxies.field.no_proxy"),
                     self.render_proxy_input(
@@ -730,6 +781,7 @@ fn proxy_field_id(field: ProxyFormField) -> &'static str {
         ProxyFormField::Username => "username",
         ProxyFormField::Password => "password",
         ProxyFormField::NoProxy => "no-proxy",
+        ProxyFormField::CaCertificate => "ca-certificate",
         _ => "control",
     }
 }
@@ -789,6 +841,7 @@ impl FormSection for ProxiesSection {
     fn form_rows(&self) -> Vec<Vec<Self::FormField>> {
         ProxyFormNav::new(
             self.proxy_auth_selection,
+            self.ca_certificate_row(),
             self.editing_proxy_id,
             self.proxy_form_field,
         )
@@ -810,6 +863,7 @@ impl FormSection for ProxiesSection {
     fn validate_form_field(&mut self) {
         let mut nav = ProxyFormNav::new(
             self.proxy_auth_selection,
+            self.ca_certificate_row(),
             self.editing_proxy_id,
             self.proxy_form_field,
         );
@@ -1079,5 +1133,8 @@ mod tests {
     }
 }
 
+mod ca_certificate;
+#[cfg(test)]
+mod ca_certificate_tests;
 #[cfg(test)]
 mod confirm_tests;

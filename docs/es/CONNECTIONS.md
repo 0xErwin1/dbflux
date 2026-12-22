@@ -227,6 +227,7 @@ pestaña te enlaza a Settings.
 | **Host** / **Port** | El endpoint del proxy.                                                                                                                                                                                             |
 | **Auth**            | `None`, o `Basic` con un usuario (la contraseña se guarda en el keyring).                                                                                                                                          |
 | **No Proxy**        | Hosts/patrones separados por comas para omitir el proxy. Soporta `*` (todos), hosts exactos y coincidencias de sufijo (con o sin punto inicial), sin distinguir mayúsculas/minúsculas. **No soporta rangos CIDR.** |
+| **Certificado de CA** | Solo `HTTPS`, opcional. La ruta de un archivo PEM (`.pem` o `.crt`, uno o varios certificados) para un proxy cuyo certificado emitió tu organización. Los certificados se suman a los del sistema para la conexión con ese proxy; la verificación nunca se desactiva. Un archivo que no se puede leer o que no contiene ningún certificado impide guardar, y hace fallar la conexión si se estropea después. Los paquetes exportados llevan la ruta, no el archivo. |
 | **Enabled**         | Cuando un perfil de proxy está deshabilitado, la conexión recurre a una conexión **directa** (con un aviso) en lugar de fallar.                                                                                    |
 
 > **Aviso:** un proxy deshabilitado, o un host remoto que coincide con **No

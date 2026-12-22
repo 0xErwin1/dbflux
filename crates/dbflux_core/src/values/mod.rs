@@ -19,6 +19,7 @@ pub use dotenv::{
 };
 pub use resolver::CompositeValueResolver;
 pub use secret_file::{MAX_FILE_BYTES as SECRET_FILE_MAX_FILE_BYTES, read_secret_file};
+pub use source_file::expand_home_path;
 
 /// Structured error from a value provider (Secrets Manager, SSM, etc.)
 /// with enough context to display actionable diagnostics in the UI.

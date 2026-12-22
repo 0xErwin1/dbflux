@@ -6203,6 +6203,8 @@ settings:
     placeholder_name: Nombre del proxy
     placeholder_username: usuario
     placeholder_password: contraseña
+    placeholder_ca_certificate: "Ruta del certificado de CA"
+    select_ca_certificate_title: "Seleccionar certificado de CA"
     section_title: "Perfiles de proxy"
     section_description: "Proxies HTTP y SOCKS. Las conexiones eligen uno en su pestaña Acceso."
     empty: No hay proxies guardados
@@ -6222,9 +6224,11 @@ settings:
       host: Host
       port: Puerto
       no_proxy: "Omitir para"
+      ca_certificate: "Certificado de CA"
       enabled: "Habilitado"
     hint:
       no_proxy_list: "Hosts y CIDR separados por comas que no usan el proxy."
+      ca_certificate: "Solo se necesita si tu organización emitió el certificado del proxy. Se suma a los certificados del sistema."
     auth:
       none: Ninguna
       basic: Básica
@@ -6233,6 +6237,8 @@ settings:
     error:
       save_failed: "No se pudieron guardar los perfiles de proxy: %{error}"
       delete_failed: "No se pudo eliminar el perfil de proxy: %{error}"
+      ca_no_certificate: "Este archivo no tiene ningún certificado. Elige un archivo PEM (.pem o .crt) o vacía el campo para guardar."
+      ca_unreadable: "No se puede leer este archivo: %{reason}. Elige otro archivo o vacía el campo para guardar."
     action:
       save: Guardar
       import: "Importar"
@@ -6240,6 +6246,8 @@ settings:
       delete: Eliminar
       update: Actualizar
       create: Crear
+      browse_ca_certificate: "Examinar"
+      clear_ca_certificate: "Borrar"
     delete_dialog_title: Eliminar proxy
     delete_dialog:
       body_none: '¿Seguro que quieres eliminar "%{name}"?'

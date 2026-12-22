@@ -57,7 +57,7 @@ impl ProxyProfileRepository {
             .conn()
             .prepare(
                 r#"
-                SELECT id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at
+                SELECT id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at, ca_certificate_path
                 FROM cfg_proxy_profiles
                 ORDER BY name ASC
                 "#,
@@ -81,6 +81,7 @@ impl ProxyProfileRepository {
                     save_secret: row.get::<_, i32>(8)? != 0,
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
+                    ca_certificate_path: row.get(11)?,
                 })
             })
             .map_err(|source| StorageError::Sqlite {
@@ -113,7 +114,7 @@ impl ProxyProfileRepository {
             .conn()
             .prepare(
                 r#"
-                SELECT id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at
+                SELECT id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at, ca_certificate_path
                 FROM cfg_proxy_profiles
                 WHERE id = ?1
                 "#,
@@ -136,6 +137,7 @@ impl ProxyProfileRepository {
                 save_secret: row.get::<_, i32>(8)? != 0,
                 created_at: row.get(9)?,
                 updated_at: row.get(10)?,
+                ca_certificate_path: row.get(11)?,
             })
         });
 
@@ -174,9 +176,9 @@ impl ProxyProfileRepository {
         tx.execute(
             r#"
             INSERT INTO cfg_proxy_profiles (
-                id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at
+                id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at, ca_certificate_path
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now')
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now'), ?10
             )
             "#,
             params![
@@ -189,6 +191,7 @@ impl ProxyProfileRepository {
                 profile.no_proxy,
                 profile.enabled as i32,
                 profile.save_secret as i32,
+                profile.ca_certificate_path,
             ],
         )
         .map_err(|source| StorageError::Sqlite {
@@ -250,6 +253,7 @@ impl ProxyProfileRepository {
                     no_proxy = ?7,
                     enabled = ?8,
                     save_secret = ?9,
+                    ca_certificate_path = ?10,
                     updated_at = datetime('now')
                 WHERE id = ?1
                 "#,
@@ -263,6 +267,7 @@ impl ProxyProfileRepository {
                     profile.no_proxy,
                     profile.enabled as i32,
                     profile.save_secret as i32,
+                    profile.ca_certificate_path,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -310,9 +315,9 @@ impl ProxyProfileRepository {
         tx.execute(
             r#"
             INSERT INTO cfg_proxy_profiles (
-                id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at
+                id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at, ca_certificate_path
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now')
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now'), ?10
             )
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
@@ -323,6 +328,7 @@ impl ProxyProfileRepository {
                 no_proxy = excluded.no_proxy,
                 enabled = excluded.enabled,
                 save_secret = excluded.save_secret,
+                ca_certificate_path = excluded.ca_certificate_path,
                 updated_at = datetime('now')
             "#,
             params![
@@ -335,6 +341,7 @@ impl ProxyProfileRepository {
                 profile.no_proxy,
                 profile.enabled as i32,
                 profile.save_secret as i32,
+                profile.ca_certificate_path,
             ],
         )
         .map_err(|source| StorageError::Sqlite {
@@ -423,6 +430,8 @@ pub struct ProxyProfileDto {
     pub no_proxy: Option<String>,
     pub enabled: bool,
     pub save_secret: bool,
+    /// CA file of an HTTPS proxy, as typed.
+    pub ca_certificate_path: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -440,6 +449,7 @@ impl ProxyProfileDto {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -464,6 +474,7 @@ impl ProxyProfileDto {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
             created_at: String::new(),
             updated_at: String::new(),
         }

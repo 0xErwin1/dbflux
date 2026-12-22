@@ -6203,6 +6203,8 @@ settings:
     placeholder_name: 代理名称
     placeholder_username: 用户名
     placeholder_password: 密码
+    placeholder_ca_certificate: "CA 证书路径"
+    select_ca_certificate_title: "选择 CA 证书"
     section_title: "代理"
     section_description: "HTTP 和 SOCKS 代理。连接在其“访问”标签页中选择一个。"
     empty: 没有已保存的代理
@@ -6222,9 +6224,11 @@ settings:
       host: 主机
       port: 端口
       no_proxy: "绕过"
+      ca_certificate: "CA 证书"
       enabled: "启用"
     hint:
       no_proxy_list: "不经过代理的主机和 CIDR，用逗号分隔。"
+      ca_certificate: "仅当代理证书由您的组织签发时才需要。它会添加到系统证书中。"
     auth:
       none: 无
       basic: 基本认证
@@ -6233,6 +6237,8 @@ settings:
     error:
       save_failed: "保存代理配置失败：%{error}"
       delete_failed: "删除代理配置失败：%{error}"
+      ca_no_certificate: "此文件不包含证书。请选择 PEM 文件（.pem 或 .crt），或清空该字段后保存。"
+      ca_unreadable: "无法读取此文件：%{reason}。请选择其他文件，或清空该字段后保存。"
     action:
       save: 保存
       import: "导入"
@@ -6240,6 +6246,8 @@ settings:
       delete: 删除
       update: 更新
       create: 创建
+      browse_ca_certificate: "浏览"
+      clear_ca_certificate: "清除"
     delete_dialog_title: 删除代理
     delete_dialog:
       body_none: "确定要删除 %{name} 吗？"

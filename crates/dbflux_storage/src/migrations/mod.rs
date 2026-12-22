@@ -202,6 +202,7 @@ impl MigrationRegistry {
         registry.register(mod_056_cfg_environments::MigrationImpl);
         registry.register(mod_057_aud_audit_hash_chain::MigrationImpl);
         registry.register(mod_058_cfg_linked_machines::MigrationImpl);
+        registry.register(mod_060_cfg_proxy_ca_certificate::MigrationImpl);
         registry
     }
 
@@ -542,6 +543,7 @@ mod mod_055_general_settings_key_hints;
 mod mod_056_cfg_environments;
 mod mod_057_aud_audit_hash_chain;
 mod mod_058_cfg_linked_machines;
+mod mod_060_cfg_proxy_ca_certificate;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -615,6 +617,7 @@ mod tests {
     mod general_settings_scrollbar_visibility_migration;
     mod get_applied_migrations_tests;
     mod grid_fk_labels_migration;
+    mod proxy_ca_certificate_migration;
     mod qry_saved_queries_migration;
     use super::*;
     use rusqlite::Connection;
@@ -1382,6 +1385,7 @@ mod tests {
             "056_cfg_environments",
             "057_aud_audit_hash_chain",
             "058_cfg_linked_machines",
+            "060_cfg_proxy_ca_certificate",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

@@ -693,6 +693,14 @@ fn build_proxy_entries(
                 }
             };
 
+            let ca_certificate_path = proxy.ca_certificate_file().map(str::to_string);
+            if ca_certificate_path.is_some() {
+                report.warnings.push(format!(
+                    "proxy '{}' field 'ca_certificate_path' is a local path and may not be portable on the target",
+                    proxy.name
+                ));
+            }
+
             ProxyEntry {
                 local_id: proxy.id.to_string(),
                 name: proxy.name.clone(),
@@ -701,6 +709,7 @@ fn build_proxy_entries(
                 port: proxy.port,
                 username,
                 no_proxy: proxy.no_proxy.clone(),
+                ca_certificate_path,
                 has_secret,
                 required_refs,
             }
@@ -775,7 +784,7 @@ mod tests {
     use secrecy::SecretString;
 
     use crate::{
-        AwsRef, ConnectionWithValues, EncryptionChoice, ExportGraph, ExportOptions,
+        AwsRef, ConnectionWithValues, EncryptionChoice, ExportGraph, ExportOptions, ExportReport,
         FieldHintResolver, SecretReader, export::export,
     };
 
@@ -1074,6 +1083,72 @@ mod tests {
             !report.warnings.is_empty(),
             "a portability warning must be recorded"
         );
+    }
+
+    fn export_one_proxy(proxy: &dbflux_core::ProxyProfile) -> (String, ExportReport) {
+        let graph = ExportGraph {
+            connections: vec![],
+            auth_profiles: vec![],
+            aws_references: vec![],
+            ssh_tunnels: vec![],
+            proxies: vec![proxy],
+        };
+        let (bytes, report) = export(
+            &graph,
+            &default_opts_plaintext(),
+            &IncludeAllHints,
+            &NoTransforms,
+            &NoSecrets,
+        )
+        .expect("export");
+        (String::from_utf8(bytes).expect("utf8"), report)
+    }
+
+    fn imported_ca_path(bundle: &str) -> Option<String> {
+        let parsed = crate::import::parse(bundle.as_bytes()).expect("parse");
+        let destination = crate::DestSnapshot {
+            auth_profiles: vec![],
+            ssh_tunnels: vec![],
+            proxies: vec![],
+            connections: vec![],
+        };
+        let plan = crate::import::plan(&parsed, &destination);
+        let actions = crate::import::apply(&parsed, &plan, &Default::default()).expect("apply");
+        assert_eq!(actions.proxies.len(), 1);
+        actions.proxies[0].ca_certificate_path.clone()
+    }
+
+    #[test]
+    fn https_proxy_ca_path_travels_with_a_portability_warning() {
+        let mut proxy = dbflux_core::ProxyProfile::new("corp", dbflux_core::ProxyKind::Https);
+        proxy.ca_certificate_path = Some("~/certs/corp-ca.crt".to_string());
+
+        let (bundle, report) = export_one_proxy(&proxy);
+
+        assert_eq!(
+            imported_ca_path(&bundle).as_deref(),
+            Some("~/certs/corp-ca.crt")
+        );
+        assert_eq!(
+            report.warnings,
+            vec![
+                "proxy 'corp' field 'ca_certificate_path' is a local path and may not be \
+                 portable on the target"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_proxy_bundle_without_a_ca_path_keeps_its_old_shape() {
+        let mut proxy = dbflux_core::ProxyProfile::new("corp", dbflux_core::ProxyKind::Http);
+        proxy.ca_certificate_path = Some("~/certs/unused.crt".to_string());
+
+        let (bundle, report) = export_one_proxy(&proxy);
+
+        assert!(!bundle.contains("ca_certificate_path"), "{bundle}");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(imported_ca_path(&bundle), None);
     }
 
     #[test]
@@ -1818,6 +1893,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
 
         let graph = ExportGraph {
@@ -2121,6 +2197,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
 
         let values = FormValues::default();

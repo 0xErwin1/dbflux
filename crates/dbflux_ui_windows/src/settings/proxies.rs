@@ -9,7 +9,8 @@ use uuid::Uuid;
 use super::form_nav::FormGridNav;
 use super::form_section::FormSection;
 use super::proxies_section::{
-    PendingProxyAction, ProxiesSection, ProxyAuthSelection, ProxyFocus, ProxyFormField,
+    CaCertificateRow, PendingProxyAction, ProxiesSection, ProxyAuthSelection, ProxyFocus,
+    ProxyFormField,
 };
 
 /// Proxy-specific form navigation state, built on top of `FormGridNav`.
@@ -19,6 +20,7 @@ use super::proxies_section::{
 #[derive(Clone)]
 pub(super) struct ProxyFormNav {
     pub(super) auth_selection: ProxyAuthSelection,
+    pub(super) ca_row: CaCertificateRow,
     pub(super) editing_id: Option<Uuid>,
     nav: FormGridNav<ProxyFormField>,
 }
@@ -26,11 +28,13 @@ pub(super) struct ProxyFormNav {
 impl ProxyFormNav {
     pub(super) fn new(
         auth_selection: ProxyAuthSelection,
+        ca_row: CaCertificateRow,
         editing_id: Option<Uuid>,
         field: ProxyFormField,
     ) -> Self {
         Self {
             auth_selection,
+            ca_row,
             editing_id,
             nav: FormGridNav::new(field),
         }
@@ -60,6 +64,21 @@ impl ProxyFormNav {
         if self.auth_selection == ProxyAuthSelection::Basic {
             rows.push(vec![ProxyFormField::Username]);
             rows.push(vec![ProxyFormField::Password, ProxyFormField::SaveSecret]);
+        }
+
+        let mut ca_certificate = match self.ca_row {
+            CaCertificateRow::Hidden => Vec::new(),
+            CaCertificateRow::Empty | CaCertificateRow::Filled => vec![
+                ProxyFormField::CaCertificate,
+                ProxyFormField::BrowseCaCertificate,
+            ],
+        };
+        if self.ca_row == CaCertificateRow::Filled {
+            ca_certificate.push(ProxyFormField::ClearCaCertificate);
+        }
+        if !ca_certificate.is_empty() {
+            // Directly under host and port, where the form draws it.
+            rows.insert(3, ca_certificate);
         }
 
         rows.push(vec![ProxyFormField::NoProxy]);
@@ -104,6 +123,7 @@ impl ProxyFormNav {
                 | ProxyFormField::Username
                 | ProxyFormField::Password
                 | ProxyFormField::NoProxy
+                | ProxyFormField::CaCertificate
         )
     }
 }
@@ -132,6 +152,7 @@ impl ProxiesSection {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.input_proxy_no_proxy
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.set_ca_certificate_path("", window, cx);
 
         cx.notify();
     }
@@ -186,11 +207,24 @@ impl ProxiesSection {
         let no_proxy = proxy.no_proxy.clone().unwrap_or_default();
         self.input_proxy_no_proxy
             .update(cx, |state, cx| state.set_value(no_proxy, window, cx));
+        let ca_certificate = proxy.ca_certificate_path.clone().unwrap_or_default();
+        self.set_ca_certificate_path(&ca_certificate, window, cx);
 
         cx.notify();
     }
 
     pub(super) fn save_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The file may have changed since it was chosen, so a save reads it again.
+        if self.ca_certificate_to_save(cx).is_some() {
+            self.save_after_ca_check = true;
+            self.check_ca_certificate(window, cx);
+            return;
+        }
+
+        self.commit_proxy(window, cx);
+    }
+
+    pub(super) fn commit_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.input_proxy_name.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
@@ -237,6 +271,7 @@ impl ProxiesSection {
             no_proxy,
             enabled: self.proxy_enabled,
             save_secret: self.proxy_save_secret,
+            ca_certificate_path: self.ca_certificate_to_save(cx),
         };
 
         let is_edit = self.editing_proxy_id.is_some();
@@ -371,6 +406,7 @@ impl ProxiesSection {
                 || self.proxy_save_secret != saved.save_secret
                 || self.input_proxy_no_proxy.read(cx).value().trim()
                     != saved.no_proxy.as_deref().unwrap_or("")
+                || self.ca_certificate_to_save(cx).as_deref() != saved.ca_certificate_file()
             {
                 return true;
             }
@@ -402,6 +438,7 @@ impl ProxiesSection {
                 || !self.input_proxy_username.read(cx).value().trim().is_empty()
                 || !self.input_proxy_password.read(cx).value().is_empty()
                 || !self.input_proxy_no_proxy.read(cx).value().trim().is_empty()
+                || self.ca_certificate_to_save(cx).is_some()
                 || self.proxy_kind != ProxyKind::Http
                 || self.proxy_auth_selection != ProxyAuthSelection::None
                 || !self.proxy_enabled
@@ -691,6 +728,10 @@ impl ProxiesSection {
                 self.input_proxy_no_proxy
                     .update(cx, |state, cx| state.focus(window, cx));
             }
+            ProxyFormField::CaCertificate => {
+                self.input_proxy_ca_certificate
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
             _ => {
                 self.proxy_editing_field = false;
             }
@@ -729,6 +770,12 @@ impl ProxiesSection {
                 self.proxy_auth_selection = ProxyAuthSelection::Basic;
                 self.validate_proxy_form_field();
             }
+            ProxyFormField::BrowseCaCertificate => {
+                self.browse_ca_certificate(window, cx);
+            }
+            ProxyFormField::ClearCaCertificate => {
+                self.clear_ca_certificate(window, cx);
+            }
             ProxyFormField::Enabled => {
                 self.proxy_enabled = !self.proxy_enabled;
             }
@@ -760,20 +807,31 @@ impl ProxiesSection {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProxyAuthSelection, ProxyFormField, ProxyFormNav};
+    use super::{CaCertificateRow, ProxyAuthSelection, ProxyFormField, ProxyFormNav};
     use uuid::Uuid;
 
     fn nav_no_auth_new() -> ProxyFormNav {
-        ProxyFormNav::new(ProxyAuthSelection::None, None, ProxyFormField::Name)
+        ProxyFormNav::new(
+            ProxyAuthSelection::None,
+            CaCertificateRow::Hidden,
+            None,
+            ProxyFormField::Name,
+        )
     }
 
     fn nav_basic_auth_new() -> ProxyFormNav {
-        ProxyFormNav::new(ProxyAuthSelection::Basic, None, ProxyFormField::Name)
+        ProxyFormNav::new(
+            ProxyAuthSelection::Basic,
+            CaCertificateRow::Hidden,
+            None,
+            ProxyFormField::Name,
+        )
     }
 
     fn nav_basic_auth_editing() -> ProxyFormNav {
         ProxyFormNav::new(
             ProxyAuthSelection::Basic,
+            CaCertificateRow::Hidden,
             Some(Uuid::new_v4()),
             ProxyFormField::Name,
         )
@@ -855,7 +913,12 @@ mod tests {
 
     #[test]
     fn validate_resets_orphaned_field() {
-        let mut nav = ProxyFormNav::new(ProxyAuthSelection::None, None, ProxyFormField::Username);
+        let mut nav = ProxyFormNav::new(
+            ProxyAuthSelection::None,
+            CaCertificateRow::Hidden,
+            None,
+            ProxyFormField::Username,
+        );
         nav.validate_field();
         assert_eq!(nav.field(), ProxyFormField::Name);
     }

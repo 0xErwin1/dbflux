@@ -31,6 +31,16 @@ pub(crate) fn read_owner_only_file(label: &str, path: &str) -> Result<SecretStri
     read_file(label, path, &resolved_path)
 }
 
+/// A file field's path as typed, with a leading `~/` expanded.
+pub fn expand_home_path(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
 fn error(message: String) -> DbError {
     DbError::value_resolution_failed(message)
 }

@@ -64,6 +64,11 @@ pub struct ProxyProfile {
     /// Whether to persist the password (for Basic auth) in the system keyring.
     #[serde(default)]
     pub save_secret: bool,
+
+    /// PEM file of CA certificates trusted, besides the system store, for the
+    /// TLS hop to an HTTPS proxy. Kept as typed, so it may start with `~/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_certificate_path: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -82,7 +87,15 @@ impl ProxyProfile {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         }
+    }
+
+    /// The configured CA file, only for the scheme that has a TLS hop to verify.
+    pub fn ca_certificate_file(&self) -> Option<&str> {
+        self.ca_certificate_path
+            .as_deref()
+            .filter(|path| self.kind == ProxyKind::Https && !path.trim().is_empty())
     }
 
     /// Why this profile's login cannot be sent, when it would cross the hop
@@ -196,6 +209,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         }
     }
 
@@ -415,5 +429,19 @@ mod tests {
         assert!(host_matches_no_proxy("::1", "::1"));
         assert!(host_matches_no_proxy("::1", "localhost,::1,127.0.0.1"));
         assert!(!host_matches_no_proxy("::2", "::1"));
+    }
+
+    #[test]
+    fn ca_certificate_file_applies_only_to_https() {
+        let mut proxy = http_proxy("proxy.local", 8080);
+        proxy.ca_certificate_path = Some("~/ca.pem".to_string());
+
+        assert_eq!(proxy.ca_certificate_file(), None);
+        proxy.kind = ProxyKind::Socks5;
+        assert_eq!(proxy.ca_certificate_file(), None);
+        proxy.kind = ProxyKind::Https;
+        assert_eq!(proxy.ca_certificate_file(), Some("~/ca.pem"));
+        proxy.ca_certificate_path = Some("  ".to_string());
+        assert_eq!(proxy.ca_certificate_file(), None);
     }
 }

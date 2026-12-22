@@ -861,6 +861,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         }
     }
 
@@ -1259,6 +1260,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let conn = make_conn_profile("TestConn", "postgres");
 

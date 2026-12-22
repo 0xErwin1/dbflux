@@ -571,6 +571,9 @@ each naming its field.
   on a driver that can take a provided stream; a profile of another driver
   answers `egress_unverifiable` on its first statement, and the agent socket
   refuses it the same way, instead of connecting directly and skipping the hop.
+  A CA certificate path saved with the proxy on the desktop names a file of that
+  computer, so it is not sent, and the daemon drops one that arrives. The daemon
+  trusts its own `proxy_ca_file` for an HTTPS proxy with a private CA.
 
 A client that did not declare the capability and sends either field gets
 `not_supported`; its copy of a profile that references a saved profile gets the

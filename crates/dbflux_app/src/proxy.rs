@@ -4,6 +4,8 @@ use dbflux_core::ResolvedProxy;
 use dbflux_core::secrecy::ExposeSecret;
 use dbflux_proxy::{ProxyTunnel, ProxyTunnelConfig};
 
+pub use dbflux_proxy::ca_certificate::{ProxyCaError, load_proxy_ca_certificates};
+
 /// Creates a proxy tunnel and returns a type-erased handle plus the local port.
 ///
 /// This is the bridge between `dbflux_core` (which cannot depend on

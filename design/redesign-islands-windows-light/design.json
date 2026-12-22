@@ -36,6 +36,34 @@
       "tradeoff": "Islands, light: floating panes on a light desk; readable in bright rooms, more glare in long night sessions.",
       "width": 1040,
       "height": 1000
+    },
+    {
+      "file": "06-isl-light-settings-proxy-ca-empty.html",
+      "title": "Settings: proxy, CA certificate empty",
+      "tradeoff": "HTTPS proxy with no CA certificate chosen: the field and one line that says when it is needed.",
+      "width": 1320,
+      "height": 900
+    },
+    {
+      "file": "07-isl-light-settings-proxy-ca-chosen.html",
+      "title": "Settings: proxy, CA certificate chosen",
+      "tradeoff": "A file is chosen: its path, the folder button and the clear button, as in the connection form.",
+      "width": 1320,
+      "height": 900
+    },
+    {
+      "file": "08-isl-light-settings-proxy-ca-invalid.html",
+      "title": "Settings: proxy, unusable CA certificate",
+      "tradeoff": "The file holds no certificate: red field, the reason with what to do (choose a PEM file or clear the field), and Update disabled.",
+      "width": 1320,
+      "height": 900
+    },
+    {
+      "file": "09-isl-light-settings-proxy-ca-http.html",
+      "title": "Settings: proxy over HTTP, no CA field",
+      "tradeoff": "HTTP (and SOCKS5) proxies do not show the field.",
+      "width": 1320,
+      "height": 900
     }
   ]
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 /// Keeps the latest rendered frame of the window it observes.
 #[derive(Default)]
-struct FrameCapture(Mutex<Option<AccessibilityFrame>>);
+pub(super) struct FrameCapture(Mutex<Option<AccessibilityFrame>>);
 
 impl FrameObserver for FrameCapture {
     fn accessibility_updated(&self, frame: &AccessibilityFrame) {
@@ -25,7 +25,7 @@ impl FrameObserver for FrameCapture {
 }
 
 impl FrameCapture {
-    fn bounds_of(&self, id: &str) -> Option<Bounds<Pixels>> {
+    pub(super) fn bounds_of(&self, id: &str) -> Option<Bounds<Pixels>> {
         let frame = self.0.lock().expect("frame capture lock").clone()?;
         frame
             .nodes()
@@ -34,10 +34,10 @@ impl FrameCapture {
     }
 }
 
-struct Harness {
-    app_state: Entity<AppStateEntity>,
-    section: Entity<ProxiesSection>,
-    capture: Arc<FrameCapture>,
+pub(super) struct Harness {
+    pub(super) app_state: Entity<AppStateEntity>,
+    pub(super) section: Entity<ProxiesSection>,
+    pub(super) capture: Arc<FrameCapture>,
 }
 
 struct SectionView {
@@ -54,7 +54,7 @@ impl gpui::Render for SectionView {
     }
 }
 
-fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+pub(super) fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
     cx.update(gpui_component::init);
     cx.update(dbflux_components::theme::init);
     cx.update(|cx| {
