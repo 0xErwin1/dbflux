@@ -70,7 +70,6 @@ fn the_start_message_names_the_level_and_how_to_turn_it_off_at_every_start() {
 mod scheduler {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use chrono::{DateTime, Duration, Utc};
@@ -386,7 +385,7 @@ mod scheduler {
         }
         let mut listening = std::collections::BTreeSet::new();
         for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            let Ok(text) = std::fs::read_to_string(Path::new(table)) else {
+            let Ok(text) = std::fs::read_to_string(table) else {
                 continue;
             };
             for line in text.lines().skip(1) {
@@ -403,8 +402,31 @@ mod scheduler {
     }
 
     #[cfg(target_os = "linux")]
+    const ISOLATED_CHILD: &str = "DBFLUX_SERVER_TELEMETRY_NO_LISTENER_CHILD";
+
+    /// Runs alone in a child process: the inodes cover the whole process, and
+    /// the other tests here open collectors of their own.
+    #[cfg(target_os = "linux")]
     #[test]
     fn delivering_opens_no_listening_socket() {
+        if std::env::var_os(ISOLATED_CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "telemetry::tests::scheduler::delivering_opens_no_listening_socket",
+                ])
+                .env(ISOLATED_CHILD, "1")
+                .output()
+                .expect("child test process");
+            let summary = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && summary.contains("1 passed; 0 failed"),
+                "{summary}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let collector = Collector::start();
         let database = Database::new();
         let before = listening_inodes();
