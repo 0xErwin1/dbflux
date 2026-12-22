@@ -27,9 +27,8 @@
 //! decision of the desktop's Trust this host action, and it never replaces a
 //! different recorded key.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -170,12 +169,15 @@ pub(crate) fn remove_recorded_host_key_at(
     host: &str,
     port: u16,
 ) -> Result<bool, DbError> {
-    let store_lock = known_hosts_lock(known_hosts);
-    let _store = store_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut entries = load_tofu_known_hosts(known_hosts)?;
     let entry_key = format!("{host}\t{port}");
+    // With nothing recorded there is nothing to write, so the store's
+    // directory need not be writable, or exist.
+    if !load_tofu_known_hosts(known_hosts)?.contains_key(&entry_key) {
+        return Ok(false);
+    }
+
+    let _store = lock_known_hosts(known_hosts)?;
+    let mut entries = load_tofu_known_hosts(known_hosts)?;
     let removed = entries.remove(&entry_key).is_some();
     if removed {
         save_tofu_known_hosts(known_hosts, &entries)?;
@@ -353,33 +355,39 @@ fn load_tofu_known_hosts(path: &Path) -> Result<BTreeMap<String, String>, DbErro
     Ok(entries)
 }
 
-/// Serializes known-hosts mutations on one store file within this process.
-/// Keyed by the canonical path, so every spelling of the same file shares
-/// one lock; a store that does not exist yet (first enrollment) is keyed by
-/// its given path.
+/// Takes the exclusive lock of the store at `path`, held by every
+/// read-modify-write caller from its read through its commit, so two
+/// mutations cannot interleave: a removal that read `{A, B}` cannot overwrite
+/// the enrollment or removal another thread, or another process sharing the
+/// store (the desktop app and a headless server), committed in between.
 ///
-/// Every mutator holds its store's lock from the read through the commit,
-/// so two mutations cannot interleave: a removal that read `{A, B}` can no
-/// longer overwrite the enrollment or removal another thread committed in
-/// between.
-///
-/// Processes that share the store file (the desktop app and a headless
-/// server) are **not** serialized by this lock — that needs `flock`, which
-/// std does not expose and the workspace carries no file-locking crate for.
-/// Adding one is a dependency decision that belongs to the workspace owner;
-/// until then, run one process per store file.
-static KNOWN_HOSTS_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The lock is on a sibling file because a commit replaces the store itself.
+/// It belongs to the returned handle, so dropping that releases it, and it
+/// excludes other handles of this process as well as other processes. Every
+/// spelling of an existing store shares one lock file.
+fn lock_known_hosts(path: &Path) -> Result<std::fs::File, DbError> {
+    let store = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut name = std::ffi::OsString::from(store.file_name().unwrap_or_default());
+    name.push(".lock");
 
-/// The mutation lock of the store at `path`, held by every read-modify-write
-/// caller. A poisoned lock keeps guarding: the store is only rewritten from
-/// a fresh read, so a panic in one mutation cannot corrupt a later one.
-fn known_hosts_lock(path: &Path) -> Arc<Mutex<()>> {
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut registry = KNOWN_HOSTS_LOCKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    registry.entry(key).or_default().clone()
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    apply_store_mode(&mut options, None);
+    let file = options
+        .open(store.with_file_name(name))
+        .map_err(|error| store_lock_error(&error))?;
+
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(store_lock_error(&error)),
+        }
+    }
+}
+
+fn store_lock_error(error: &std::io::Error) -> DbError {
+    DbError::connection_failed(format!("Failed to lock SSH known hosts: {error}"))
 }
 
 /// Writes `entries` to the store at `path` as an atomic replacement: the
@@ -669,15 +677,24 @@ pub(crate) fn verify_host_key_at_typed(
     presented_key: &[u8],
     expected: Option<&str>,
 ) -> Result<Result<(), SshHostKeyError>, DbError> {
-    let store_lock = known_hosts_lock(known_hosts);
-    let _store = store_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut entries = load_tofu_known_hosts(known_hosts)?;
     let entry_key = format!("{}\t{}", host, port);
-    let recorded = entries.get(&entry_key).map(String::as_str);
+    let decide = |entries: &BTreeMap<String, String>| {
+        let recorded = entries.get(&entry_key).map(String::as_str);
+        decide_host_key(recorded, presented_key, expected, host, port)
+    };
 
-    match decide_host_key(recorded, presented_key, expected, host, port) {
+    // Most connections record nothing, so they neither wait for the lock nor
+    // need a writable directory. Only a decision to record is taken again
+    // under the lock, against what the store holds by then.
+    match decide(&load_tofu_known_hosts(known_hosts)?) {
+        HostKeyDecision::Connect => return Ok(Ok(())),
+        HostKeyDecision::Refuse(error) => return Ok(Err(error)),
+        HostKeyDecision::Record { .. } => {}
+    }
+
+    let _store = lock_known_hosts(known_hosts)?;
+    let mut entries = load_tofu_known_hosts(known_hosts)?;
+    match decide(&entries) {
         HostKeyDecision::Connect => Ok(Ok(())),
         HostKeyDecision::Record { fingerprint } => {
             entries.insert(entry_key, fingerprint);
@@ -716,10 +733,7 @@ pub(crate) fn enroll_host_key_at(
     presented_key: &[u8],
     expected: Option<&str>,
 ) -> Result<EnrolledHostKey, DbError> {
-    let store_lock = known_hosts_lock(known_hosts);
-    let _store = store_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _store = lock_known_hosts(known_hosts)?;
     let mut entries = load_tofu_known_hosts(known_hosts)?;
     let entry_key = format!("{}\t{}", host, port);
     let recorded = entries.get(&entry_key).map(String::as_str);
