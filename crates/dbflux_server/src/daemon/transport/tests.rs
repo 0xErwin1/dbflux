@@ -49,6 +49,7 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
                     .expect("make it private");
                 CarriedRoot::at(directory)
             },
+            directories: Default::default(),
             audit_sink: None,
         },
         scratch,

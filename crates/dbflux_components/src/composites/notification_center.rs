@@ -132,6 +132,10 @@ impl NotificationRow {
         self
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(self, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let tint = ChromeColors::tint(theme);

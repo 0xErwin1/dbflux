@@ -1,6 +1,7 @@
 //! The operator server: its shared registries, the accept loop and the
 //! per-connection task (C2', C11).
 
+use crate::daemon::carried::local_path::DaemonDirectories;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -33,6 +34,8 @@ use crate::store::SecretStoreHandle;
 /// Serves the operator socket next to the agent socket.
 pub struct OperatorServer {
     pub(super) state: ServerState,
+    /// Where the daemon keeps its own files, which a copy may not name.
+    pub(super) directories: DaemonDirectories,
     pub(super) store: SecretStoreHandle,
     pub(super) limits: DaemonLimits,
     pub(super) budget: ConnectionBudget,
@@ -75,6 +78,9 @@ pub struct OperatorServer {
     /// The agent socket's sessions, closed with the operator's when a
     /// connection's credential changes or the connection is removed.
     pub(super) agent_sessions: Option<Arc<dyn super::AgentSessions>>,
+    /// This daemon's own id, handed out in every hello. `None` when the
+    /// database could not give one: the hello then omits it.
+    pub(super) server_id: Option<uuid::Uuid>,
 }
 
 impl OperatorServer {
@@ -82,8 +88,10 @@ impl OperatorServer {
     pub fn new(state: ServerState, store: SecretStoreHandle, limits: DaemonLimits) -> Self {
         let max_connections = limits.max_connections_per_uid();
         let budget = ConnectionBudget::new(max_connections);
+        let server_id = super::server_identity::load(state.profile_store_path.as_deref());
         Self {
             state,
+            directories: DaemonDirectories::default(),
             store,
             limits,
             budget,
@@ -101,7 +109,19 @@ impl OperatorServer {
             events: Arc::new(EventHub::new()),
             removal_challenges: Arc::new(StdMutex::new(RemovalChallenges::default())),
             agent_sessions: None,
+            server_id,
         }
+    }
+
+    /// The same server, refusing copies that name a file in `directories`.
+    pub(crate) fn with_daemon_directories(mut self, directories: DaemonDirectories) -> Self {
+        self.directories = directories;
+        self
+    }
+
+    /// The id this daemon hands out in its hello.
+    pub fn server_id(&self) -> Option<uuid::Uuid> {
+        self.server_id
     }
 
     /// The same server with another event poll interval, so the tests that
@@ -140,6 +160,7 @@ impl OperatorServer {
     pub(super) fn clone_shallow(&self) -> Self {
         Self {
             state: self.state.clone(),
+            directories: self.directories.clone(),
             store: self.store.clone(),
             limits: self.limits.clone(),
             budget: self.budget.clone(),
@@ -157,6 +178,7 @@ impl OperatorServer {
             events: Arc::clone(&self.events),
             removal_challenges: Arc::clone(&self.removal_challenges),
             agent_sessions: self.agent_sessions.clone(),
+            server_id: self.server_id,
         }
     }
 

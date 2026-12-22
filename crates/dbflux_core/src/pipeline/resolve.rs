@@ -141,6 +141,10 @@ fn patch_access_kind_field(
 /// Patches a single field in the `DbConfig` variant with a resolved value.
 /// Unknown fields are silently ignored (the pipeline may carry extra
 /// metadata fields that don't map to config).
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn patch_config_field(config: &mut DbConfig, field: &str, value: &ResolvedValue) {
     let val = value.expose_secret();
 

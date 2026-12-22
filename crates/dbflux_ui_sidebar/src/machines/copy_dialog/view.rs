@@ -5,19 +5,18 @@ use dbflux_components::controls::{Button, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_hint};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Spinner, Text};
-use dbflux_components::tokens::{Heights, ModalMetrics, ShellMetrics, Spacing, ui};
-use dbflux_machine_link::{
-    BastionLine, CopyPreview, DriverGap, ProfileLine, ReferenceKind, Refusal as ReferenceRefusal,
-    TlsLine,
-};
+use dbflux_components::tokens::{ChromeColors, Heights, ModalMetrics, ShellMetrics, Spacing, ui};
+use dbflux_machine_link::{BastionLine, CopyPreview, DriverGap, ProfileLine, TlsLine};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent,
-    SharedString, StyledText, TextRun, Window, div, px,
+    ScrollHandle, SharedString, StyledText, TextRun, Window, div, px,
 };
 use gpui_component::ActiveTheme;
+use gpui_component::scroll::ScrollableElement as _;
 
 use super::destination::Destination;
+use super::refusal_text::refusal_text;
 use super::{CopyConnectionDialog, Load, Loaded, Refusal};
 use crate::machines::model::RowTone;
 use crate::machines::{escape_hint, execute_hint};
@@ -95,10 +94,19 @@ fn info_line(
 
 /// A sentence whose first part is set in the strong weight, the way a
 /// refusal names its subject before it says why.
-fn lead_sentence(lead: &str, rest: &str, window: &Window, cx: &gpui::App) -> StyledText {
+pub(super) fn lead_sentence(
+    lead: &str,
+    rest: &str,
+    family: Option<SharedString>,
+    window: &Window,
+    cx: &gpui::App,
+) -> StyledText {
     let theme = cx.theme();
     let text = format!("{lead} {rest}");
-    let base = window.text_style().font();
+    let mut base = window.text_style().font();
+    if let Some(family) = family {
+        base.family = family;
+    }
     let mut strong = base.clone();
     strong.weight = FontWeight::SEMIBOLD;
     let run = |len: usize, font: &gpui::Font, color: Hsla| TextRun {
@@ -124,101 +132,26 @@ fn section(key: &str, cx: &gpui::App) -> Div {
     )
 }
 
-/// What a refused reference says, from the field and what it reads from.
-pub(super) fn refusal_text(refusal: &ReferenceRefusal) -> (String, String) {
-    let field = refusal.field.clone();
-    let subject = refusal.subject.clone();
-    let detail = refusal.detail.clone().unwrap_or_default();
-    match refusal.kind {
-        ReferenceKind::EnvironmentVariable => (
-            dbflux_i18n::t!("machines.copy.refusal.env.title", field = field),
-            dbflux_i18n::t!("machines.copy.refusal.env.body", key = subject),
-        ),
-        ReferenceKind::DotenvFile => (
-            dbflux_i18n::t!("machines.copy.refusal.dotenv.title", field = field),
-            dbflux_i18n::t!(
-                "machines.copy.refusal.dotenv.body",
-                key = detail,
-                path = subject
-            ),
-        ),
-        ReferenceKind::File => (
-            dbflux_i18n::t!("machines.copy.refusal.file.title", field = field),
-            dbflux_i18n::t!("machines.copy.refusal.file.body", path = subject),
-        ),
-        ReferenceKind::SecretProvider => (
-            dbflux_i18n::t!("machines.copy.refusal.secret_provider.title", field = field),
-            dbflux_i18n::t!(
-                "machines.copy.refusal.secret_provider.body",
-                provider = subject,
-                locator = detail
-            ),
-        ),
-        ReferenceKind::ParameterProvider => (
-            dbflux_i18n::t!(
-                "machines.copy.refusal.parameter_provider.title",
-                field = field
-            ),
-            dbflux_i18n::t!(
-                "machines.copy.refusal.parameter_provider.body",
-                provider = subject,
-                name = detail
-            ),
-        ),
-        ReferenceKind::AuthProfile => (
-            dbflux_i18n::t!("machines.copy.refusal.auth.title"),
-            dbflux_i18n::t!("machines.copy.refusal.auth.body", name = subject),
-        ),
-        ReferenceKind::ManagedAccess => (
-            dbflux_i18n::t!("machines.copy.refusal.managed.title"),
-            dbflux_i18n::t!("machines.copy.refusal.managed.body"),
-        ),
-        ReferenceKind::SshConfigAlias => (
-            dbflux_i18n::t!("machines.copy.refusal.alias.title"),
-            dbflux_i18n::t!("machines.copy.refusal.alias.body", alias = subject),
-        ),
-        ReferenceKind::ClearProxyLogin => (
-            dbflux_i18n::t!("machines.copy.refusal.proxy_login.title", name = subject),
-            dbflux_i18n::t!("machines.copy.refusal.proxy_login.body", scheme = detail),
-        ),
-        ReferenceKind::LoopbackHost => (
-            dbflux_i18n::t!("machines.copy.refusal.loopback.title", host = subject),
-            dbflux_i18n::t!("machines.copy.refusal.loopback.body"),
-        ),
-        ReferenceKind::UnreadableFile => (
-            dbflux_i18n::t!("machines.copy.refusal.file_unreadable.title", field = field),
-            dbflux_i18n::t!(
-                "machines.copy.refusal.file_unreadable.body",
-                path = subject,
-                reason = detail
-            ),
-        ),
-        ReferenceKind::FileTooLarge => (
-            dbflux_i18n::t!("machines.copy.refusal.file_too_large.title", field = field),
-            dbflux_i18n::t!(
-                "machines.copy.refusal.file_too_large.body",
-                path = subject,
-                limit = dbflux_core::MAX_CARRIED_FILE_BYTES / 1024
-            ),
-        ),
-        ReferenceKind::FileNotPem => (
-            dbflux_i18n::t!("machines.copy.refusal.file_not_pem.title", field = field),
-            dbflux_i18n::t!("machines.copy.refusal.file_not_pem.body", path = subject),
-        ),
-    }
-}
-
-/// The row title of a file that travels, by what it is.
-fn file_title_key(kind: dbflux_core::CarriedFileKind) -> &'static str {
-    match kind {
-        dbflux_core::CarriedFileKind::SshPrivateKey => "machines.copy.file.ssh_private_key",
-        dbflux_core::CarriedFileKind::TlsClientKey => "machines.copy.file.tls_client_key",
-        dbflux_core::CarriedFileKind::TlsClientCert => "machines.copy.file.tls_client_cert",
-        dbflux_core::CarriedFileKind::TlsRootCa => "machines.copy.file.tls_root_ca",
+/// What the ready box promises: the machine checks the paths it was given
+/// only when the copy arrives.
+fn ready_body(preview: &CopyPreview, machine: &str) -> String {
+    let own_files = preview
+        .files
+        .iter()
+        .filter(|file| file.server_path.is_some())
+        .count();
+    match own_files {
+        0 => dbflux_i18n::t!("machines.copy.ready_body"),
+        1 => dbflux_i18n::t!("machines.copy.ready_body_path", machine = machine),
+        _ => dbflux_i18n::t!("machines.copy.ready_body_paths", machine = machine),
     }
 }
 
 impl CopyConnectionDialog {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn destination_row(
         &mut self,
         destination: &Destination,
@@ -231,7 +164,7 @@ impl CopyConnectionDialog {
             theme.foreground,
             theme.muted_foreground,
             theme.border,
-            theme.primary,
+            ChromeColors::tint(theme),
         );
         let color = tone_color(destination.tone, cx);
         let id = destination.id.clone();
@@ -410,7 +343,18 @@ impl CopyConnectionDialog {
             .child(modal_hint(dbflux_i18n::t!("machines.copy.name_hint"), cx))
     }
 
-    fn travels(&self, preview: &CopyPreview, would: bool, cx: &gpui::App) -> Div {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
+    fn travels(
+        &self,
+        preview: &CopyPreview,
+        would: bool,
+        machine: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
         let (success, warning) = (theme.success, theme.warning);
         let mut lines: Vec<AnyElement> = Vec::new();
@@ -437,13 +381,7 @@ impl CopyConnectionDialog {
         }
         if !would {
             for file in &preview.files {
-                lines.push(info_line(
-                    AppIcon::Check,
-                    success,
-                    dbflux_i18n::t!(file_title_key(file.kind)),
-                    dbflux_i18n::t!("machines.copy.file_line", path = file.path.clone()),
-                    cx,
-                ));
+                lines.push(self.file_row(file, machine, window, cx));
             }
         }
         if !would && let Some(tunnel) = &preview.tunnel {
@@ -620,7 +558,7 @@ impl CopyConnectionDialog {
                 let (lead, rest) = refusal_text(refusal);
                 div()
                     .text_size(ModalMetrics::FIELD_LABEL_FONT)
-                    .child(lead_sentence(&lead, &rest, window, cx))
+                    .child(lead_sentence(&lead, &rest, None, window, cx))
                     .into_any_element()
             })
             .collect();
@@ -654,7 +592,7 @@ impl CopyConnectionDialog {
                     )
                     .children(reasons)
                     .child(
-                        div().child(
+                        div().flex().child(
                             Button::new(
                                 "copy-machine-open-settings",
                                 dbflux_i18n::t!("machines.copy.open_settings"),
@@ -768,6 +706,14 @@ impl CopyConnectionDialog {
                 );
                 return boxes;
             }
+            Some(Refusal::File {
+                kind,
+                code,
+                message,
+            }) => {
+                boxes.push(self.refused_file_box(*kind, code, message, &destination.name, cx));
+                return boxes;
+            }
             Some(Refusal::SecretsLocked) => {
                 boxes.push(self.locked_box(destination, cx));
                 return boxes;
@@ -783,7 +729,9 @@ impl CopyConnectionDialog {
         // A copy whose TLS mode the machine refuses at connect is not a copy
         // that is ready: the row above carries the warning, and no green
         // banner contradicts it.
-        if !destination.ready || loaded.preview.refused_at_connect() {
+        // The same goes for a file on the machine whose path is missing or not
+        // absolute: its row says what to fix.
+        if !destination.ready || !loaded.preview.can_copy() || loaded.preview.refused_at_connect() {
             return boxes;
         }
         boxes.push(
@@ -797,7 +745,7 @@ impl CopyConnectionDialog {
                     .size(Heights::ICON_SM)
                     .color(success),
             )
-            .with_body(dbflux_i18n::t!("machines.copy.ready_body"))
+            .with_body(ready_body(&loaded.preview, &destination.name))
             .into_any_element(),
         );
         boxes
@@ -837,7 +785,7 @@ impl CopyConnectionDialog {
         .into_any_element()
     }
 
-    fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let list = self.destination_list(cx);
         let name = self.name_field(cx);
         let destination = self.selected_destination(cx);
@@ -870,7 +818,12 @@ impl CopyConnectionDialog {
                         self.refusal_for_selection(),
                         Some(Refusal::DriverUnavailable { .. })
                     );
-                let travels = self.travels(&loaded.preview, would, cx);
+                let machine = destination.as_ref().map_or_else(
+                    || dbflux_i18n::t!("machines.copy.any_machine"),
+                    |destination| destination.name.clone(),
+                );
+                self.files.name_machine(&machine, window, cx);
+                let travels = self.travels(&loaded.preview, would, &machine, window, cx);
                 let stays = Self::stays(&loaded.preview, cx);
                 let verdict = self.verdict(loaded, destination.as_ref(), window, cx);
                 body.child(travels)
@@ -907,12 +860,33 @@ impl CopyConnectionDialog {
     }
 }
 
+fn scrolling_body(content: Div, scroll: &ScrollHandle) -> Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("copy-machine-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .p(ModalMetrics::PADDING)
+                .child(content),
+        )
+        .vertical_scrollbar(scroll)
+}
+
 impl Render for CopyConnectionDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();
         }
         self.focus.apply_pending(window, cx);
+        self.apply_pending_scroll(window, cx);
 
         let name = match &self.load {
             Load::Ready(loaded) => loaded.preview.profile.name.clone(),
@@ -938,16 +912,27 @@ impl Render for CopyConnectionDialog {
             );
         let footer = self.footer(cx);
 
-        Modal::new(dbflux_i18n::t!("machines.copy.title", name = name))
-            .id("copy-machine-dialog")
-            .body(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(ModalMetrics::BODY_GAP)
-                    .child(body)
-                    .child(note),
-            )
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(ModalMetrics::BODY_GAP)
+            .child(body)
+            .child(note);
+        let modal = Modal::new(dbflux_i18n::t!("machines.copy.title", name = name))
+            .id("copy-machine-dialog");
+        // The file rows make the body tall enough to need scrolling by keys
+        // and to a row, which the modal's own body does not offer.
+        let has_files =
+            matches!(&self.load, Load::Ready(loaded) if !loaded.preview.files.is_empty());
+        let modal = if has_files {
+            modal
+                .child(scrolling_body(content, &self.files.scroll))
+                .scroll_with_keys(&self.files.scroll)
+        } else {
+            modal.body(content)
+        };
+
+        modal
             .footer(footer)
             .icon(AppIcon::Link)
             .variant(ModalVariant::Default)

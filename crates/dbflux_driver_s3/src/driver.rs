@@ -1378,6 +1378,10 @@ impl ObjectStoreConnection for S3Connection {
     /// at `CreateBucket` time, so it rides on the initial request — if the
     /// endpoint rejects that flag, the bucket creation is retried without it
     /// and a warning is recorded instead.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn create_bucket(
         &self,
         bucket: &str,

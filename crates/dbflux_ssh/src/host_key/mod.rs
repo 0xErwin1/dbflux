@@ -110,6 +110,15 @@ impl std::fmt::Display for SshHostKeyError {
 
 impl std::error::Error for SshHostKeyError {}
 
+/// Whether a connect error is a host-key refusal the user settles by
+/// reviewing the key: an unknown or a changed key, by the wording
+/// [`SshHostKeyError`] renders. A pin mismatch is not one: the pin the caller
+/// supplied decides it, not a review.
+pub fn is_reviewable_host_key_refusal(message: &str) -> bool {
+    message.contains("SSH host key for ")
+        && (message.contains(" is unknown") || message.contains(" has changed"))
+}
+
 impl From<SshHostKeyError> for DbError {
     fn from(error: SshHostKeyError) -> Self {
         DbError::connection_failed(error.to_string())

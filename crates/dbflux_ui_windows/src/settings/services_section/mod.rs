@@ -147,6 +147,10 @@ impl SettingsSection for ServicesSection {
         SettingsSectionId::Services
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn handle_key_event(
         &mut self,
         event: &KeyDownEvent,

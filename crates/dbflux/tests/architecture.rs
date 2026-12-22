@@ -110,7 +110,7 @@ fn postgres_config_pattern_is_confined_to_core_and_driver() {
     // form.rs may legitimately match against DbConfig::Postgres; it now lives in the
     // extracted dbflux_ui_windows crate.
     let allowed_connection_form =
-        workspace.join("crates/dbflux_ui_windows/src/connection_manager/form.rs");
+        workspace.join("crates/dbflux_ui_windows/src/connection_manager/form/mod.rs");
     let allowed_test_support = workspace.join("crates/dbflux_test_support");
     // dbflux_mcp_server and dbflux_storage may use DbConfig::Postgres directly in tests only
     let allowed_mcp_server = workspace.join("crates/dbflux_mcp_server");
@@ -132,8 +132,14 @@ fn postgres_config_pattern_is_confined_to_core_and_driver() {
             continue;
         }
 
-        // Skip test modules - tests may legitimately need to inspect internal config structure
-        if content.contains("#[cfg(test)]") || content.contains("#[test]") {
+        // Skip test modules - tests may legitimately need to inspect internal config structure.
+        // A module's tests live in its `tests.rs` or `tests/` directory (AGENTS.md), and GPUI
+        // tests there carry `#[gpui::test]` rather than `#[test]`.
+        let in_test_module = file
+            .components()
+            .any(|component| component.as_os_str() == "tests")
+            || file.file_name().is_some_and(|name| name == "tests.rs");
+        if in_test_module || content.contains("#[cfg(test)]") || content.contains("#[test]") {
             continue;
         }
 

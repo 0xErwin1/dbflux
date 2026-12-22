@@ -342,6 +342,10 @@ fn postgres_sql_export_resyncs_a_descending_sequence() -> Result<(), DbError> {
 /// serial sequences past the replayed values.
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn postgres_sql_export_replays_generated_always_identity_ids() -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let boxed_connection = connect_postgres(uri)?;

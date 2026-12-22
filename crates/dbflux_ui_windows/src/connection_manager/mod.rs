@@ -383,6 +383,7 @@ pub(super) enum DeferredAction {
     Save,
     TestConnection,
     Diagnose,
+    ReviewHostKey,
 }
 
 impl DeferredAction {
@@ -390,7 +391,9 @@ impl DeferredAction {
     /// cancel it, while a Save requested after a Test replaces it.
     fn merge(pending: Option<Self>, requested: Self) -> Self {
         match (pending, requested) {
-            (Some(Self::Save), Self::TestConnection | Self::Diagnose) => Self::Save,
+            (Some(Self::Save), Self::TestConnection | Self::Diagnose | Self::ReviewHostKey) => {
+                Self::Save
+            }
             (_, requested) => requested,
         }
     }
@@ -708,6 +711,10 @@ impl ConnectionManagerWindow {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -1344,6 +1351,10 @@ impl ConnectionManagerWindow {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new_for_edit(
         app_state: Entity<AppStateEntity>,
         profile: &dbflux_core::ConnectionProfile,
@@ -1990,6 +2001,7 @@ impl ConnectionManagerWindow {
                 self.diagnostics_reread_keyring = false;
             }
             Some(DeferredAction::Diagnose) => self.start_diagnostics(window, cx),
+            Some(DeferredAction::ReviewHostKey) => self.review_ssh_host_key(cx),
             None => {}
         }
     }
@@ -2889,6 +2901,10 @@ impl ConnectionManagerWindow {
 
     /// Initialize the Settings tab controls from the selected driver's defaults
     /// and (if editing) the profile's saved overrides.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn load_settings_tab(
         &mut self,
         overrides: Option<&GlobalOverrides>,
@@ -3783,6 +3799,10 @@ impl ConnectionManagerWindow {
     // -----------------------------------------------------------------
 
     /// Populate the auth profile dropdown from the current list of saved profiles.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn populate_auth_profile_dropdown(&mut self, cx: &mut Context<Self>) {
         let profiles = self.app_state.read(cx).list_auth_profiles();
 

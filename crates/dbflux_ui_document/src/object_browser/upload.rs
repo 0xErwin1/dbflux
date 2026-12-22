@@ -25,6 +25,10 @@ impl ObjectBrowserDocument {
         self.start_upload_flow(cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn start_upload_flow(&mut self, cx: &mut Context<Self>) {
         if !file_dialog::is_native_file_dialog_available() {
             report_error(

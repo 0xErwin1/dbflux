@@ -246,6 +246,10 @@ impl Workspace {
     }
 
     /// Restore tabs from the session manifest on startup (dbflux.db-backed).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn restore_session(
         &mut self,
         window: &mut Window,

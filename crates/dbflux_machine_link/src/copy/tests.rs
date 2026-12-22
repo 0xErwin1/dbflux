@@ -678,6 +678,7 @@ fn error(code: &str) -> OperatorReply {
         code: code.to_string(),
         message: "from the machine".to_string(),
         confirmation: None,
+        file_kind: None,
     }
 }
 
@@ -738,7 +739,8 @@ fn any_other_refusal_keeps_its_code_and_message() {
         interpret_copy_reply(&error(error_code::FORBIDDEN_REFERENCE)),
         CopyOutcome::Refused {
             code: "forbidden_reference".to_string(),
-            message: "from the machine".to_string()
+            message: "from the machine".to_string(),
+            file_kind: None,
         }
     );
 }
@@ -1123,26 +1125,155 @@ mod files {
         assert!(!tunnel.contains("/home/dev"), "{tunnel}");
     }
 
-    #[test]
-    fn a_path_declared_as_a_file_on_the_machine_travels_as_a_path_with_no_content() {
-        let mut copy = named("/etc/dbflux/pg-tls/ca.crt", CarriedFileKind::TlsRootCa);
-        copy.server_local_files.push(CarriedFileKind::TlsRootCa);
+    fn on_machine(copy: &mut CopySource, kind: CarriedFileKind, path: &str) {
+        copy.server_local_files.push(CarriedFileRef {
+            kind,
+            path: path.to_string(),
+        });
+    }
 
-        let preview = copy.preview();
-        assert!(
-            preview.files.is_empty(),
-            "nothing is read from this computer"
-        );
-        assert!(preview.can_copy());
-
+    fn built(copy: &CopySource, secrets: CopySecrets) -> (String, Option<String>, Vec<String>) {
         let OperatorOp::CopyProfile {
-            profile, secrets, ..
-        } = build_copy_op(&copy, "shop-eu", CopySecrets::default()).expect("builds")
+            profile,
+            secrets,
+            ssh_tunnel_profile,
+            ..
+        } = build_copy_op(copy, "shop-eu", secrets).expect("builds")
         else {
             panic!("a copy request");
         };
-        assert!(secrets.is_empty());
-        assert!(profile.to_string().contains("/etc/dbflux/pg-tls/ca.crt"));
+        (
+            profile.to_string(),
+            ssh_tunnel_profile.map(|tunnel| tunnel.to_string()),
+            secrets.into_iter().map(|secret| secret.field).collect(),
+        )
+    }
+
+    #[test]
+    fn a_file_on_the_machine_sends_the_machine_path_and_no_content() {
+        let mut copy = named("/home/dev/ca-root", CarriedFileKind::TlsRootCa);
+        on_machine(
+            &mut copy,
+            CarriedFileKind::TlsRootCa,
+            "/etc/dbflux/pg-tls/ca.crt",
+        );
+
+        let preview = copy.preview();
+        assert_eq!(preview.files.len(), 1, "the row stays listed");
+        assert_eq!(preview.files[0].path, "/home/dev/ca-root");
+        assert_eq!(
+            preview.files[0].server_path.as_deref(),
+            Some("/etc/dbflux/pg-tls/ca.crt")
+        );
+        assert!(preview.can_copy());
+        assert!(copy.carried_files().is_empty(), "nothing is read here");
+
+        let read_before_the_switch = CopySecrets {
+            files: vec![(CarriedFileKind::TlsRootCa, SecretValue::new(CERTIFICATE))],
+            ..CopySecrets::default()
+        };
+        let (profile, _, fields) = built(&copy, read_before_the_switch);
+
+        assert!(fields.is_empty(), "{fields:?}");
+        assert!(profile.contains("/etc/dbflux/pg-tls/ca.crt"), "{profile}");
+        assert!(!profile.contains("/home/dev"), "{profile}");
+        assert_eq!(
+            copy.profile
+                .config
+                .carried_file_path(CarriedFileKind::TlsRootCa)
+                .as_deref(),
+            Some("/home/dev/ca-root"),
+            "the saved connection is untouched"
+        );
+    }
+
+    #[test]
+    fn a_saved_tunnels_key_on_the_machine_is_written_into_the_sent_tunnel_only() {
+        let tunnel = tunnel_profile(
+            SshAuthMethod::PrivateKey {
+                key_path: Some("/home/dev/identity".into()),
+            },
+            None,
+        );
+        let mut copy = with_saved_tunnel(
+            source(postgres("db.example.com", Some("verify-full"))),
+            tunnel,
+        );
+        on_machine(
+            &mut copy,
+            CarriedFileKind::SshPrivateKey,
+            "/etc/dbflux/identity",
+        );
+
+        let (profile, tunnel, fields) = built(&copy, CopySecrets::default());
+
+        let tunnel = tunnel.expect("the saved tunnel travels");
+        assert!(tunnel.contains("/etc/dbflux/identity"), "{tunnel}");
+        assert!(!tunnel.contains("/home/dev"), "{tunnel}");
+        assert!(!profile.contains("/home/dev"), "{profile}");
+        assert!(fields.is_empty(), "{fields:?}");
+        assert_eq!(
+            copy.ssh_tunnel
+                .as_ref()
+                .and_then(|saved| saved.config.private_key_path()),
+            Some(std::path::Path::new("/home/dev/identity")),
+            "the saved tunnel is untouched"
+        );
+    }
+
+    #[test]
+    fn a_file_on_the_machine_lifts_the_refusal_of_the_one_this_computer_cannot_read() {
+        let mut copy = named("/home/dev/ca-root", CarriedFileKind::TlsRootCa);
+        copy.file_problems
+            .push(crate::copy::files::FileProblemEntry {
+                kind: CarriedFileKind::TlsRootCa,
+                path: "/home/dev/ca-root".to_string(),
+                problem: FileProblem::Unreadable {
+                    reason: "permission denied".to_string(),
+                },
+            });
+        on_machine(&mut copy, CarriedFileKind::TlsRootCa, "/etc/dbflux/ca.crt");
+
+        assert!(copy.preview().refusals.is_empty());
+        let (profile, _, _) = built(&copy, CopySecrets::default());
+        assert!(profile.contains("/etc/dbflux/ca.crt"), "{profile}");
+    }
+
+    #[test]
+    fn an_empty_or_relative_machine_path_blocks_the_copy() {
+        for path in ["", "  ", "~/identity", "certs/ca.crt", "C:\\certs\\ca.crt"] {
+            let mut copy = named("/home/dev/ca-root", CarriedFileKind::TlsRootCa);
+            on_machine(&mut copy, CarriedFileKind::TlsRootCa, path);
+
+            assert!(!copy.preview().can_copy(), "{path:?}");
+            assert_eq!(
+                build_copy_op(&copy, "shop-eu", CopySecrets::default()).unwrap_err(),
+                CopyBuildError::Blocked,
+                "{path:?}"
+            );
+        }
+        assert!(is_machine_path("/etc/dbflux/ca.crt"));
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_file_the_machine_named() {
+        let reply = |file_kind| OperatorReply::Error {
+            code: error_code::INVALID_PROFILE.to_string(),
+            message: "no".to_string(),
+            confirmation: None,
+            file_kind,
+        };
+
+        for file_kind in [None, Some(CarriedFileKind::TlsClientKey)] {
+            assert_eq!(
+                interpret_copy_reply(&reply(file_kind)),
+                CopyOutcome::Refused {
+                    code: error_code::INVALID_PROFILE.to_string(),
+                    message: "no".to_string(),
+                    file_kind,
+                }
+            );
+        }
     }
 
     #[test]

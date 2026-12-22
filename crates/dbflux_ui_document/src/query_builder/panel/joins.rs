@@ -9,6 +9,10 @@ impl QueryBuilderPanel {
         clippy::indexing_slicing,
         reason = "the six join_rows[i] accesses sit in the loop running start..join_rows.len()"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn rebuild_join_input_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target_len = self.join_rows.len();
         let current_len = self.join_input_states.len();

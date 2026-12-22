@@ -16,6 +16,10 @@ impl<T: PaletteEntry, H: PaletteHost> Render for CommandPalette<T, H>
 where
     Self: EventEmitter<T::Selection> + EventEmitter<H::Closed>,
 {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();

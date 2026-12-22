@@ -436,6 +436,10 @@ async fn a_profile_without_an_environment_records_no_environment_keys() {
         ExecutionClassification::Read,
     )
     .await;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = result;
 
     let runtime = state.runtime.read().await;

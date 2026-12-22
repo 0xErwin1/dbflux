@@ -306,7 +306,12 @@ fn a_file_that_cannot_be_read_blocks_the_copy_and_no_other_file_is_kept() {
 
     assert_eq!(source.file_problems.len(), 1);
     assert!(!source.preview().can_copy());
-    assert!(secrets.files.is_empty(), "a refused copy keeps no content");
+    let read: Vec<_> = secrets.files.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(
+        read,
+        [CarriedFileKind::TlsRootCa],
+        "kept for a switch to the machine's own file"
+    );
 }
 
 struct VersionConnection {

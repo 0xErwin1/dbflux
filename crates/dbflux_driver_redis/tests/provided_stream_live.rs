@@ -245,6 +245,10 @@ fn profile(root: &Path, ssl_mode: &str, topology: Option<&str>) -> ConnectionPro
 
 #[test]
 #[ignore = "requires Docker daemon and the openssl command"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn redis_runs_over_a_provided_proxy_stream_with_verified_tls() -> Result<(), DbError> {
     let scratch = Scratch::new();
     tls_material(&scratch);

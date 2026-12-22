@@ -258,6 +258,10 @@ impl AuditDocument {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn new_with_source(
         app_state: Entity<AppStateEntity>,
         source: AuditDocumentSource,
@@ -1063,6 +1067,10 @@ impl AuditDocument {
         self.pagination.offset() + (self.events.len() as u64) < self.total_events
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn load_events(&mut self, cx: &mut Context<Self>) {
         self.load_request_id += 1;
         let request_id = self.load_request_id;
@@ -2097,7 +2105,7 @@ mod tests {
     fn audit_export_does_not_hardcode_home_downloads_path() {
         let sources = [
             ("mod.rs", include_str!("mod.rs")),
-            ("render.rs", include_str!("render.rs")),
+            ("render.rs", include_str!("render/mod.rs")),
             ("commands.rs", include_str!("commands.rs")),
             ("source_adapter.rs", include_str!("source_adapter.rs")),
         ];
@@ -2157,6 +2165,10 @@ mod tests {
             .expect("metadata")
             .permissions()
             .mode();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(

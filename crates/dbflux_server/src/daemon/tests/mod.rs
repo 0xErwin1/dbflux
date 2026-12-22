@@ -712,6 +712,61 @@ fn a_proxy_ca_file_that_cannot_be_read_or_holds_no_certificate_stops_the_daemon(
 }
 
 #[test]
+fn telemetry_defaults_to_basic_and_each_level_is_read() {
+    use crate::telemetry::TelemetryLevel;
+    let fixture = ConfigFixture::new();
+
+    let default = fixture.load(&valid_body_with("")).expect("valid");
+    assert_eq!(default.telemetry(), TelemetryLevel::Basic);
+
+    for (value, expected) in [
+        ("basic", TelemetryLevel::Basic),
+        ("minimal", TelemetryLevel::Minimal),
+        ("off", TelemetryLevel::Off),
+    ] {
+        let settings = fixture
+            .load(&valid_body_with(&format!("telemetry = \"{value}\"")))
+            .expect("a declared level");
+        assert_eq!(settings.telemetry(), expected, "{value}");
+    }
+}
+
+#[test]
+fn an_unknown_telemetry_level_stops_the_daemon_and_names_the_choices() {
+    let fixture = ConfigFixture::new();
+
+    for value in ["full", "Basic", "", "on"] {
+        let error = fixture
+            .load(&valid_body_with(&format!("telemetry = \"{value}\"")))
+            .expect_err("only the three levels are a declaration");
+
+        assert!(
+            matches!(&error, DaemonStartupError::UnknownTelemetryLevel { value: seen } if seen == value),
+            "{error}"
+        );
+        let message = error.to_string();
+        for choice in ["basic", "minimal", "off"] {
+            assert!(message.contains(choice), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_telemetry_value_that_is_not_a_string_is_refused_like_any_other_key() {
+    let fixture = ConfigFixture::new();
+
+    for body in ["telemetry = false", "telemetry = 1"] {
+        let error = fixture
+            .load(&valid_body_with(body))
+            .expect_err("the key is a string");
+        assert!(
+            matches!(error, DaemonStartupError::ConfigInvalid { .. }),
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn a_daemon_that_is_root_is_refused() {
     let fixture = ConfigFixture::new();
     let body = valid_config_with_agents(

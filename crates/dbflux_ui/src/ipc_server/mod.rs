@@ -499,6 +499,10 @@ fn serve_connection<S: io::Read + io::Write>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn handle_connection<S: io::Read + io::Write>(
     mut stream: S,
     cmd_tx: &Sender<IpcCommand>,

@@ -693,6 +693,10 @@ mod tests {
 
     fn runtime_for_tests(file_name: &str) -> McpRuntime {
         let path = dbflux_audit::temp_sqlite_path(file_name);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
         let audit = dbflux_audit::AuditService::new_sqlite(&path)
             .expect("audit service should initialize for runtime tests");
@@ -1174,6 +1178,10 @@ mod tests {
         // error path without any test-only mocking seam.
         let dir_path = {
             let p = dbflux_audit::temp_sqlite_path("dbflux-mcp-runtime-audit-failure-dir");
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::fs::create_dir_all(&p);
             p
         };

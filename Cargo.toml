@@ -289,6 +289,9 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+self_named_module_files = "warn"
+too_many_lines = "warn"
 
 # The schema visualizer pans and zooms by handing one transform to a subtree
 # (`crates/dbflux_ui_document/src/schema_viz/mod.rs`), which needs the

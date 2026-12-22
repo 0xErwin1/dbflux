@@ -67,7 +67,7 @@ aviso.
 |-------|-----------|
 | Apagado | Nada: ni aviso, ni evento de actividad, ni informe de uso. No se pone nada en cola, y elegir Apagado borra todos los envíos pendientes y los contadores de uso. |
 | Mínimo | Un aviso por cada compilación publicada, más un evento de actividad por semana: identificador aleatorio de instalación, versión de la app, canal, sistema operativo y arquitectura. Sin idioma del sistema, país ni recuentos de uso. |
-| Básico (preseleccionado) | El aviso de Mínimo, más un informe semanal en lugar del evento de actividad. El informe añade idioma del sistema (no el de la interfaz), país (ver abajo) y recuentos acotados de operaciones compatibles exitosas en las seis categorías siguientes. |
+| Básico (preseleccionado) | El aviso de Mínimo, más un informe semanal en lugar del evento de actividad. El informe añade idioma del sistema (no el de la interfaz), país (ver abajo) y recuentos acotados de operaciones compatibles exitosas en las diez categorías siguientes. |
 
 **País.** La app no envía país; envía el valor de relleno `ZZ`. Solo en los
 informes de Básico, el colector guarda el país aproximado que Cloudflare resuelve
@@ -110,6 +110,10 @@ disponible o Audit desactivado o degradado impiden contabilizar.
 | `script_run` | Ejecuciones explícitas de scripts del editor con código de salida canónico 0, sin timeout ni ejecución detached. |
 | `mcp_tool` | Solo operaciones principales revisadas, compatibles y exitosas a través del propietario de primer plano de una GUI en ejecución y autenticada; ver los límites siguientes. |
 | `schema_inspect` | Inspección explícita enfocada o global que carga por primera vez todos los metadatos requeridos hasta Ready; no reenfocar una pestaña existente. Un alcance deliberadamente acotado a 100 tablas puede contar; los metadatos requeridos fallidos no, pero una recuperación completa sí. |
+| `linked_machine` | La conexión a una máquina vinculada que llega a conectada, una vez por máquina y sesión. |
+| `remote_query` | Una sentencia, o la exploración de una tabla o colección, que se completa en una conexión de una máquina vinculada. |
+| `machine_approval` | Una decisión de aprobación (aprobar o rechazar) enviada desde el escritorio a una máquina vinculada y confirmada por ella. |
+| `copy_to_machine` | Una copia de conexión a una máquina vinculada que la máquina confirmó. |
 
 **La cobertura de MCP es limitada, no un recuento de todas las llamadas.** Un
 servidor independiente sin el propietario de la GUI en ejecución no cuenta.
@@ -166,6 +170,60 @@ pendiente y los contadores, y Apagado también borra un aviso pendiente; un
 envío ya entregado a la red aún puede completarse. Confirmar una instantánea
 enviada conserva los incrementos posteriores. Reiniciar invalida el trabajo de
 uso en curso anterior y conserva el historial de compilaciones confirmadas.
+
+#### Máquinas vinculadas, servidores y el servidor headless
+
+DBFlux puede vincular servidores headless (`dbflux-server`) y ejecutar trabajo
+en ellos desde el escritorio. Los recuentos de servidores son recuentos de
+instalaciones, nunca de contenido:
+
+- **`server_id`.** Cada servidor headless crea un UUID aleatorio la primera vez
+  que arranca y lo guarda en su propio `dbflux.db`. No se deriva del host, de
+  la dirección ni de ninguna cuenta. El servidor lo envía en el saludo con un
+  escritorio vinculado (el `hello`) y, como telemetría propia, al colector. Es
+  **seudónimo, no anónimo**, igual que el identificador de instalación.
+- **El informe del propio servidor.** El servidor es una instalación en sí
+  misma: su identificador de telemetría es su `server_id`. En Básico (el
+  predeterminado de un servidor) envía el aviso de compilación y un informe
+  semanal; en Mínimo, un aviso y un evento semanal de actividad; en Desactivado,
+  nada. Los eventos llevan el `server_id`, la versión, el canal, el sistema
+  operativo y la arquitectura, e indican que el emisor es un servidor. No
+  llevan recuentos de funciones, perfiles, consultas, hosts, usuarios, agentes
+  ni rutas. El nivel es `telemetry = "basic"|"minimal"|"off"` en `daemon.toml`,
+  fijado por el indicador `--telemetry` del script de instalación; el
+  predeterminado es Básico, y el script, `store init` y el registro del demonio
+  en cada arranque lo dicen e indican cómo desactivarlo. `DBFLUX_TELEMETRY=off`
+  en el entorno del demonio prevalece sobre el archivo. El servidor solo se
+  conecta hacia fuera, por HTTPS a la dirección del colector, con verificación
+  de certificado, sin proxy ni redirecciones, y no abre ningún puerto de
+  escucha para ello. Es un camino separado de las conexiones del servidor a
+  las bases de datos.
+- **La lista de servidores del escritorio.** En Básico, el informe semanal de
+  un escritorio con máquinas vinculadas también lista el `server_id` de hasta
+  ocho servidores distintos que esas máquinas identificaron en la sesión
+  actual, y cuántos hubo en total. La lista se mantiene en memoria y se
+  reconstruye con los saludos de las máquinas; no se guarda en el estado de
+  telemetría, y una máquina que se desvincula sale de ella. Mínimo nunca la
+  envía. Un servidor que no envía id no se cuenta.
+- **`account_id`.** El contrato reserva un identificador de cuenta aleatorio
+  para contar personas distintas entre sus máquinas cuando exista una
+  sincronización cifrada entre dispositivos. Esa sincronización aún no existe,
+  así que ninguna compilación de DBFlux envía `account_id`. Si llega, se
+  anunciará en las notas de la versión y aquí antes de enviar nada.
+- **Qué ve el colector.** Por evento: el identificador de la instalación o del
+  servidor, la compilación, el canal, el sistema operativo y la arquitectura,
+  el tipo de emisor (escritorio o servidor) y, en Básico, idioma, país,
+  recuentos y la lista de servidores anterior. Ve la dirección IP de la
+  petición, como cualquier host, y no la almacena. No ve nombres de bases de
+  datos, hosts, consultas, resultados, nombres de máquinas, direcciones ni
+  claves.
+- **Retención.** La misma que todo evento de telemetría: los eventos en bruto,
+  con los identificadores, se conservan 90 días; los servidores y cuentas
+  distintos de un periodo se cuentan con identificadores que se eliminan al
+  final de ese periodo, y solo quedan recuentos sin identificadores.
+- **Para qué.** Para contar cuántas instalaciones, servidores y personas usan
+  DBFlux y para decidir si una sincronización de pago es viable. Es solo
+  contar: no se usa para marketing y los datos nunca se venden.
 
 ## Tus datos en este equipo
 

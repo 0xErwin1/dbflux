@@ -373,6 +373,10 @@ impl ServicesSection {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn save_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ensure_services_saveable(cx) {
             return;

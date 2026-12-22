@@ -24,6 +24,9 @@ use dbflux_ipc::daemon_socket::{
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 
+/// The id a scripted machine hands out in its hello.
+pub const SCRIPTED_SERVER_ID: &str = "7a1e4d2c-8b3f-4c5d-a6e7-0f1a2b3c4d5e";
+
 use crate::backoff::TokioClock;
 use crate::connector::{Connector, Transport, TransportProcess};
 use crate::enrollment::{HostKeyScanner, ScanError};
@@ -131,6 +134,7 @@ async fn serve(
                         server_version: "9.9.9-scripted".to_string(),
                         session_nonce: "scripted-nonce".to_string(),
                         capabilities: inner.capabilities.clone(),
+                        server_id: Some(SCRIPTED_SERVER_ID.to_string()),
                     },
                     op => {
                         locked(&inner.requests).push(op.clone());
@@ -171,6 +175,7 @@ pub fn unscripted(op: &OperatorOp) -> OperatorReply {
         code: error_code::INTERNAL.to_string(),
         message: format!("the scripted machine has no answer for {op:?}"),
         confirmation: None,
+        file_kind: None,
     }
 }
 

@@ -131,6 +131,10 @@ fn through_proxy(proxy: &ProxyProfile) -> ConnectionProfile {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn a_copied_secret_appears_in_no_log_audit_row_error_frame_or_debug_output() {
     capture_logs();
     let harness = Harness::start_with(
@@ -241,6 +245,7 @@ async fn a_copied_secret_appears_in_no_log_audit_row_error_frame_or_debug_output
             secrets.clone(),
             None,
             InlineAccess::default(),
+            &Default::default(),
         );
         format!("{secrets:?} {normalized:?}")
     };

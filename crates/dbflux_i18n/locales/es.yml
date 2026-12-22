@@ -6424,6 +6424,7 @@ sidebar:
     filter: "Filtrar"
   failure:
     retry: "Reintentar"
+    review_host_key: "Revisar la clave de host"
     edit: "Editar la conexión"
     audit: "Ver en Auditoría"
     dismiss: "Descartar"
@@ -6473,6 +6474,7 @@ sidebar:
     connect: Conectar
     retry_connect: Reintentar
     diagnose: "Diagnosticar…"
+    review_host_key: "Revisar la clave de host…"
     dismiss_error: Descartar error
     disconnect: Desconectar
     edit: Editar
@@ -7542,6 +7544,25 @@ machines:
       tls_client_key: "Clave de cliente TLS"
       tls_client_cert: "Certificado de cliente TLS"
       tls_root_ca: "CA raíz TLS"
+      mode_copy: "Copiar este archivo"
+      mode_machine: "Usar un archivo de la máquina"
+      copied: "Se copia."
+      cannot_copy: "No se puede copiar."
+      unreadable: "%{path} no se puede leer en este equipo."
+      too_large: "%{path} es demasiado grande para viajar."
+      not_pem: "%{path} no es texto PEM."
+      path_label: "Ruta de %{file} en %{machine}"
+      path_placeholder: "Ruta absoluta en %{machine}"
+      no_path: "Escribe la ruta para copiar la conexión, o elige Copiar este archivo."
+      not_absolute: "No es una ruta absoluta. Empiézala con / (~ no se expande en %{machine})."
+      refused: "%{machine} rechazó este archivo. El motivo está más abajo."
+      not_copied: "No se copia."
+      reads_own: "%{machine} lee su propio archivo; solo se envía esta ruta."
+      rules_key: "Debe pertenecer al usuario del servidor de DBFlux y estar cerrado para todos los demás (modo 0600), en una carpeta en la que solo ese usuario o root puedan escribir."
+      rules_certificate: "Debe pertenecer a root o al usuario del servidor de DBFlux y nadie más puede escribirlo, en una carpeta en la que solo ese usuario o root puedan escribir."
+      refused_title: "%{machine} no puede usar el archivo de %{file}"
+      refused_title_unnamed: "%{machine} rechazó la copia"
+      refused_body: "No se copió nada. Corrige el archivo en %{machine} y copia de nuevo, cambia la ruta o elige Copiar este archivo. El servicio del servidor no ve los archivos de /home, /root ni /tmp."
     file_line: "%{path} · el contenido del archivo va al almacén de secretos de la máquina, ligado a este perfil; la ruta se queda aquí"
     tunnel_title: "Túnel SSH guardado"
     tunnel_line: "%{name} · %{endpoint} · incluido"
@@ -7560,6 +7581,8 @@ machines:
     lua_other: "%{count} scripts: misma regla, se quedan aquí"
     ready_title: "Lista para copiar"
     ready_body: "Nada de esta conexión se lee de este equipo. La máquina vuelve a comprobar la copia cuando llega y la rechaza con un motivo si algo cambió."
+    ready_body_path: "Nada de esta conexión se lee de este equipo. %{machine} comprueba la ruta que escribiste cuando llega la copia, y la rechaza con un motivo si no puede usar el archivo."
+    ready_body_paths: "Nada de esta conexión se lee de este equipo. %{machine} comprueba las rutas que escribiste cuando llega la copia, y la rechaza con un motivo si no puede usar algún archivo."
     blocked_one: "Un valor no puede cruzar el enlace"
     blocked_other: "%{count} valores no pueden cruzar el enlace"
     open_settings: "Abrir ajustes de la conexión"
@@ -7617,15 +7640,13 @@ machines:
       loopback:
         title: "Host %{host}."
         body: "Esa dirección es este equipo, no la máquina. Copia una conexión que llegue a la base de datos por la red."
+      file_title: "Archivo para %{file}."
       file_unreadable:
-        title: "Archivo para %{field}."
-        body: "%{path} no se puede leer en este equipo (%{reason}). Su contenido tiene que viajar con la copia, porque la ruta no significa nada en la máquina."
+        body: "%{path} no se puede leer en este equipo (%{reason}). Hazlo legible, o elige Usar un archivo de la máquina."
       file_too_large:
-        title: "Archivo para %{field}."
-        body: "%{path} supera los %{limit} KiB que el almacén de la máquina guarda por archivo."
+        body: "%{path} supera los %{limit} KiB que el almacén de la máquina guarda por archivo. Elige Usar un archivo de la máquina."
       file_not_pem:
-        title: "Archivo para %{field}."
-        body: "%{path} no es texto PEM: un archivo de certificado o clave empieza con una línea -----BEGIN."
+        body: "%{path} no es texto PEM: un archivo de certificado o de clave empieza con una línea -----BEGIN. Elige Usar un archivo de la máquina, u otro archivo."
     result:
       copied_title: "%{profile} copiada a %{machine} como %{name}"
       copied_with_secrets: "Guardado en el almacén de secretos de %{machine}: %{items}. Los hooks y Lua se quedaron aquí."

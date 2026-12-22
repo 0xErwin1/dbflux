@@ -736,6 +736,10 @@ impl Harness {
         Self::start_with(database, ProfileSetup::default()).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) async fn start_with(database: FakeDatabase, setup: ProfileSetup) -> Self {
         let scratch = tempfile::tempdir().expect("scratch directory");
         let database = Arc::new(database);

@@ -3,7 +3,9 @@
 //! Settings SSH tunnels form shows, so a new host on a profile-inline tunnel
 //! can be trusted here and a changed key is a hard stop.
 
-use super::{AccessTabMode, ActiveTab, ConnectionManagerWindow, FormFocus, TestStatus};
+use super::{
+    AccessTabMode, ActiveTab, ConnectionManagerWindow, DeferredAction, FormFocus, TestStatus,
+};
 use crate::ssh_host_key_banner::HostKeyRefusal;
 use dbflux_core::secrecy::ExposeSecret;
 use dbflux_core::{SshTunnelConfig, SshTunnelProfile};
@@ -23,8 +25,7 @@ pub(super) struct SshHostKeyBanner {
 /// Whether a connect error is an SSH host-key refusal that needs the user
 /// (unknown or changed key), by the wording `SshHostKeyError` renders.
 fn is_ssh_host_key_refusal(error: &str) -> bool {
-    error.contains("SSH host key for ")
-        && (error.contains(" is unknown") || error.contains(" has changed"))
+    dbflux_ssh::is_reviewable_host_key_refusal(error)
 }
 
 /// The action a visible host-key banner adds to the SSH form's ring.
@@ -161,6 +162,28 @@ impl ConnectionManagerWindow {
         self.access.access_tab_mode = AccessTabMode::Ssh;
         self.start_ssh_test(cx);
         true
+    }
+
+    /// Opens the SSH form and tests its tunnel, so a host-key refusal of a
+    /// connect started outside this window shows the banner with its action:
+    /// Trust this host for an unknown key, Open Settings for a changed one.
+    /// The test waits for the saved secrets, so a key that is already trusted
+    /// is not reported as an authentication failure.
+    pub fn review_ssh_host_key(&mut self, cx: &mut Context<Self>) {
+        if !self.access.ssh_enabled {
+            return;
+        }
+
+        self.active_tab = ActiveTab::Access;
+        self.access.access_tab_mode = AccessTabMode::Ssh;
+        self.form_focus = FormFocus::TestSsh;
+        cx.notify();
+
+        if self.defer_until_secrets_read(DeferredAction::ReviewHostKey) {
+            return;
+        }
+
+        self.start_ssh_test(cx);
     }
 
     /// A banner action is a ring stop only while its banner shows; a cursor

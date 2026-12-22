@@ -146,6 +146,10 @@ fn key_sequence_keycaps(keys: &KeySequence) -> Div {
 }
 
 impl KeybindingsSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_keybindings_section(
         &mut self,
         cx: &mut Context<Self>,
@@ -589,6 +593,10 @@ impl KeybindingsSection {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_binding_row(
         &self,
         entry: BindingEntry,

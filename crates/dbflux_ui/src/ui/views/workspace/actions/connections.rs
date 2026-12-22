@@ -57,7 +57,7 @@ impl Workspace {
     pub(in crate::ui::views::workspace) fn open_connection_manager_for_edit(
         &self,
         profile_id: uuid::Uuid,
-        diagnose: bool,
+        entry: ConnectionEditorEntry,
         cx: &mut Context<Self>,
     ) {
         let app_state = self.app_state.clone();
@@ -99,8 +99,14 @@ impl Workspace {
 
             let manager =
                 cx.new(|cx| ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx));
-            if diagnose {
-                manager.update(cx, |manager, cx| manager.open_diagnostics(window, cx));
+            match entry {
+                ConnectionEditorEntry::Form => {}
+                ConnectionEditorEntry::Diagnostics => {
+                    manager.update(cx, |manager, cx| manager.open_diagnostics(window, cx));
+                }
+                ConnectionEditorEntry::HostKeyReview => {
+                    manager.update(cx, |manager, cx| manager.review_ssh_host_key(cx));
+                }
             }
             cx.new(|cx| Root::new(manager, window, cx))
         });
@@ -1312,4 +1318,15 @@ mod active_query_prompt_tests {
         assert!(harness.is_connected(profile_id));
         assert_eq!(harness.task_status(query), Some(TaskStatus::Cancelled));
     }
+}
+
+/// Where the connection editor opens for an existing profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui::views::workspace) enum ConnectionEditorEntry {
+    /// The form, as Edit connection opens it.
+    Form,
+    /// The Diagnostics tab, running a diagnostic.
+    Diagnostics,
+    /// The SSH form, testing the tunnel to review a refused host key.
+    HostKeyReview,
 }

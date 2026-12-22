@@ -24,6 +24,10 @@ pub const MUTATING_CLASS_IDS: &[&str] = &[
 /// Reading is allowed; every mutating class a built-in grants requires
 /// approval. None of them lists `approve_execution` or `reject_execution`:
 /// pending executions are resolved by a person in the DBFlux UI only.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn builtin_policies() -> Vec<ToolPolicyDto> {
     vec![
         ToolPolicyDto {

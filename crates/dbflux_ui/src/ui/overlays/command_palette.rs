@@ -110,6 +110,10 @@ impl PaletteItem {
     /// matches on the English name, regardless of the active locale)
     /// followed by the process-locale translated kind word (so it also
     /// matches on the localized name).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn search_text(&self) -> String {
         match self {
             Self::Action {

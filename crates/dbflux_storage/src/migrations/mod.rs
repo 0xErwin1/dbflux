@@ -202,6 +202,7 @@ impl MigrationRegistry {
         registry.register(mod_056_cfg_environments::MigrationImpl);
         registry.register(mod_057_aud_audit_hash_chain::MigrationImpl);
         registry.register(mod_058_cfg_linked_machines::MigrationImpl);
+        registry.register(mod_059_cfg_server_identity::MigrationImpl);
         registry
     }
 
@@ -542,6 +543,7 @@ mod mod_055_general_settings_key_hints;
 mod mod_056_cfg_environments;
 mod mod_057_aud_audit_hash_chain;
 mod mod_058_cfg_linked_machines;
+mod mod_059_cfg_server_identity;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -656,6 +658,10 @@ mod tests {
     #[test]
     fn test_run_all_idempotent() {
         let temp_dir = temp_dir("idempotent");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -686,12 +692,24 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn test_run_all_creates_all_tables() {
         let temp_dir = temp_dir("tables");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -806,12 +824,20 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_get_pending_returns_unapplied() {
         let temp_dir = temp_dir("pending");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -842,12 +868,20 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_verification_passes() {
         let temp_dir = std::env::temp_dir().join("dbflux_migration_verify");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -885,12 +919,20 @@ mod tests {
         }
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_run_all_adds_service_kind_column_to_cfg_services() {
         let temp_dir = temp_dir("service_kind_column");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -902,12 +944,20 @@ mod tests {
         assert!(columns.contains("service_kind"));
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_pending_service_kind_migration_upgrades_legacy_rows_to_driver() {
         let temp_dir = temp_dir("service_kind_legacy");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -970,12 +1020,20 @@ mod tests {
         assert_eq!(service_kind, "driver");
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_session_exec_ctx_json_migration_skips_when_session_tabs_table_is_absent() {
         let temp_dir = temp_dir("exec_ctx_json_missing_table");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1000,12 +1058,20 @@ mod tests {
         assert_eq!(applied, 1);
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_010_all_viz_tables_present() {
         let temp_dir = temp_dir("010_viz_tables");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1029,12 +1095,20 @@ mod tests {
         }
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_010_idempotent_rerun() {
         let temp_dir = temp_dir("010_idempotent");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1061,6 +1135,10 @@ mod tests {
         }
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
@@ -1082,6 +1160,10 @@ mod tests {
     #[test]
     fn test_first_migration_failure_rolls_back_sys_table() {
         let temp_dir = temp_dir("first_fail_rollback");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1107,12 +1189,20 @@ mod tests {
         );
 
         drop(conn2);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_run_all_recovers_from_partial_first_migration_crash() {
         let temp_dir = temp_dir("partial_crash");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1139,6 +1229,10 @@ mod tests {
         assert_eq!(count, registry.migrations.len() as i64);
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
@@ -1152,6 +1246,10 @@ mod tests {
     #[test]
     fn test_023_profile_hook_interpreter_upgrades_and_is_idempotent() {
         let temp_dir = temp_dir("023_profile_hook_interpreter");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1186,12 +1284,20 @@ mod tests {
         assert_eq!(applied, 1);
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_046_existing_profiles_load_as_not_read_only() {
         let temp_dir = temp_dir("046_connection_profile_read_only");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1221,12 +1327,20 @@ mod tests {
             .expect("rerun profile schema upgrade");
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_056_existing_profiles_keep_environment_and_no_override() {
         let temp_dir = temp_dir("056_cfg_environments");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1274,12 +1388,20 @@ mod tests {
         registry.run_all(&conn).expect("rerun schema upgrade");
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_056_rerun_keeps_user_edited_built_in_rule() {
         let temp_dir = temp_dir("056_rerun_keeps_rule");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1307,12 +1429,20 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_migration_name_order_invariant() {
         let temp_dir = temp_dir("name_order");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1382,6 +1512,7 @@ mod tests {
             "056_cfg_environments",
             "057_aud_audit_hash_chain",
             "058_cfg_linked_machines",
+            "059_cfg_server_identity",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();
@@ -1394,6 +1525,10 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

@@ -163,6 +163,10 @@ impl EditInspector {
         clippy::too_many_arguments,
         reason = "a row is drawn from the cursor, the open edit, the pending drop and the theme at once"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_grids(
         &mut self,
         model: &TableModel,
@@ -524,6 +528,10 @@ impl EditInspector {
         clippy::too_many_arguments,
         reason = "a row is drawn from the cursor, the open edit, the pending drop and the theme at once"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_column_row(
         &mut self,
         index: usize,
@@ -818,6 +826,10 @@ impl EditInspector {
     #[expect(
         clippy::too_many_arguments,
         reason = "a row is drawn from the cursor, the open edit, the pending drop and the theme at once"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
     )]
     fn render_constraint_row(
         &self,

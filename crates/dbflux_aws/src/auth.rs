@@ -86,6 +86,10 @@ pub struct SsoLoginHandle {
 /// during that scan. Returning `false` aborts the login at once and makes this
 /// function return a cancellation error. The same error is returned when the
 /// login is aborted during the scan.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn start_sso_login_blocking(
     profile_name: &str,
     on_abort_ready: impl FnOnce(&std::sync::mpsc::SyncSender<()>) -> bool,
@@ -241,6 +245,10 @@ pub fn start_sso_login_blocking(
                     if let Ok(mut guard) = child_for_reader.lock()
                         && let Some(mut child) = guard.take()
                     {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                        )]
                         let _ = child.kill();
                     }
                     return;
@@ -1189,6 +1197,10 @@ fn new_profile_endpoint_url(profile: &AuthProfile) -> String {
 /// Builds an `SdkConfig` from explicit static credentials stored in the
 /// auth profile's `fields` map, bypassing the default credential chain.
 ///
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 #[async_trait::async_trait]
 impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
     fn provider_id(&self) -> &'static str {
@@ -1640,6 +1652,10 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
                 _ => unreachable!("field_id validated above"),
             };
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = result_tx.send(result);
         });
 
@@ -1789,6 +1805,10 @@ impl dbflux_core::auth::DynAuthProvider for AwsSharedCredentialsAuthProvider {
     /// Secret fields: `aws_secret_access_key` and `aws_session_token` transit
     /// only transiently inside the write transform and are never persisted to
     /// DBFlux storage or logs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn save_edit(
         &self,
         name: &str,
@@ -2238,6 +2258,10 @@ async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCreden
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
 
     std::thread::spawn(move || {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = result_tx.send(resolve_aws_credentials_blocking(profile_name, region));
     });
 
@@ -2726,6 +2750,10 @@ impl std::future::Future for SleepFuture {
 
                 std::thread::spawn(move || {
                     std::thread::sleep(duration);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                    )]
                     let _ = tx.send(());
                     waker.wake();
                 });

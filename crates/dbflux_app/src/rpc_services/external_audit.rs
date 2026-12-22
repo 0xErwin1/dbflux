@@ -232,6 +232,10 @@ impl ExternalAuditSink {
 }
 
 impl ExternalAuditEmitter for ExternalAuditSink {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn emit(&self, source: ExternalAuditSource, dto: AuditEventEmitDto) {
         let socket_id = source.socket_id().to_string();
 

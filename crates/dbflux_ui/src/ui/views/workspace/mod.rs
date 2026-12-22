@@ -11,7 +11,7 @@ pub mod pipeline;
 mod remote_admin;
 mod render;
 mod shell;
-use actions::TabPlacement;
+use actions::{ConnectionEditorEntry, TabPlacement};
 
 pub use inspector::{WorkspaceInspector, WorkspaceInspectorEvent};
 
@@ -542,6 +542,10 @@ impl Workspace {
         &self.app_state
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -638,7 +642,11 @@ impl Workspace {
             &copy_machine_dialog,
             |this, _, event: &CopyMachineEvent, cx| {
                 if let CopyMachineEvent::OpenSettings { profile_id } = event {
-                    this.open_connection_manager_for_edit(*profile_id, false, cx);
+                    this.open_connection_manager_for_edit(
+                        *profile_id,
+                        ConnectionEditorEntry::Form,
+                        cx,
+                    );
                 }
             },
         )
@@ -987,7 +995,11 @@ impl Workspace {
         cx.subscribe(
             &app_state,
             |this, _, event: &dbflux_ui_base::OpenDiagnosticsRequested, cx| {
-                this.open_connection_manager_for_edit(event.profile_id, true, cx);
+                this.open_connection_manager_for_edit(
+                    event.profile_id,
+                    ConnectionEditorEntry::Diagnostics,
+                    cx,
+                );
             },
         )
         .detach();
@@ -1736,7 +1748,18 @@ impl Workspace {
                     this.open_connection_manager(cx);
                 }
                 SidebarEvent::RequestEditConnection { profile_id } => {
-                    this.open_connection_manager_for_edit(*profile_id, false, cx);
+                    this.open_connection_manager_for_edit(
+                        *profile_id,
+                        ConnectionEditorEntry::Form,
+                        cx,
+                    );
+                }
+                SidebarEvent::RequestReviewHostKey { profile_id } => {
+                    this.open_connection_manager_for_edit(
+                        *profile_id,
+                        ConnectionEditorEntry::HostKeyReview,
+                        cx,
+                    );
                 }
                 SidebarEvent::RequestOpenConnectionManagerInFolder { folder_id } => {
                     this.open_connection_manager_in_folder(*folder_id, cx);
@@ -2250,6 +2273,10 @@ impl Workspace {
         workspace
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn default_commands() -> Vec<PaletteCommand> {
         // Keycaps come from the effective keymap for every command it binds
         // (see `palette_command_keycaps`). An explicit shortcut is only

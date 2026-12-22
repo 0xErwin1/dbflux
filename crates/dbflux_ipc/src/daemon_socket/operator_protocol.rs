@@ -861,6 +861,11 @@ pub enum OperatorReply {
         server_version: String,
         session_nonce: String,
         capabilities: Vec<OperatorCapability>,
+        /// The daemon's own random UUIDv4, created once and kept in its
+        /// database. Additive within protocol v2: an older daemon sends none and
+        /// an older client ignores it, so the version does not change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
     },
     Profiles {
         profiles: Vec<ProfileSummary>,
@@ -1001,6 +1006,10 @@ pub enum OperatorReply {
         /// and whose statement the operator can still confirm.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation: Option<ConfirmationChallenge>,
+        /// Present when a copy is refused because of a file it names on the
+        /// server: which of the connection's files that is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_kind: Option<dbflux_core::CarriedFileKind>,
     },
     /// An unlock the daemon did not accept (`wrong_passphrase` or
     /// `unlock_throttled`), sent instead of an `error` reply to a client that
@@ -1036,6 +1045,25 @@ impl OperatorResponse {
                 code: code.into(),
                 message: message.into(),
                 confirmation: None,
+                file_kind: None,
+            },
+        }
+    }
+
+    /// An error reply for `id` about one of the files a connection names.
+    pub fn file_error(
+        id: u64,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        file_kind: dbflux_core::CarriedFileKind,
+    ) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::Error {
+                code: code.into(),
+                message: message.into(),
+                confirmation: None,
+                file_kind: Some(file_kind),
             },
         }
     }
@@ -1074,6 +1102,7 @@ impl OperatorResponse {
                 code: code.into(),
                 message: message.into(),
                 confirmation: Some(confirmation),
+                file_kind: None,
             },
         }
     }
@@ -2071,6 +2100,50 @@ mod tests {
     }
 
     #[test]
+    fn a_file_refusal_names_the_file_kind_and_an_old_error_parses_without_it() {
+        let line = serde_json::to_string(&OperatorResponse::file_error(
+            3,
+            error_code::FORBIDDEN_REFERENCE,
+            "no",
+            dbflux_core::CarriedFileKind::TlsClientKey,
+        ))
+        .expect("serialize");
+        assert!(line.contains(r#""file_kind":"tls_client_key""#), "{line}");
+        let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse");
+        assert!(matches!(
+            parsed.reply,
+            OperatorReply::Error {
+                file_kind: Some(dbflux_core::CarriedFileKind::TlsClientKey),
+                ..
+            }
+        ));
+
+        // A peer that predates the field sees a key it does not know.
+        #[derive(serde::Deserialize)]
+        struct EarlierError {
+            code: String,
+            message: String,
+        }
+        let earlier: EarlierError = serde_json::from_str(&line).expect("an earlier peer parses");
+        assert_eq!(earlier.code, error_code::FORBIDDEN_REFERENCE);
+        assert_eq!(earlier.message, "no");
+
+        let plain = serde_json::to_string(&OperatorResponse::error(1, "read_only", "no"))
+            .expect("serialize");
+        assert!(!plain.contains("file_kind"), "{plain}");
+        let old: OperatorResponse =
+            serde_json::from_str(r#"{"id":1,"type":"error","code":"c","message":"m"}"#)
+                .expect("an old error parses");
+        assert!(matches!(
+            old.reply,
+            OperatorReply::Error {
+                file_kind: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn typed_confirmation_is_advertised_and_named_in_snake_case() {
         assert!(ALL_CAPABILITIES.contains(&OperatorCapability::TypedConfirmation));
         assert_eq!(
@@ -2302,6 +2375,75 @@ mod tests {
                 OperatorCapability::DriverTunnel,
             ]
         );
+    }
+
+    /// What a client built before `server_id` reads: the same variant without
+    /// the field, with serde's default of ignoring what it does not know.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum HelloReplyBeforeServerId {
+        Hello {
+            protocol_version: u32,
+            server_version: String,
+            session_nonce: String,
+            capabilities: Vec<OperatorCapability>,
+        },
+    }
+
+    fn hello_reply(server_id: Option<&str>) -> OperatorReply {
+        OperatorReply::Hello {
+            protocol_version: OPERATOR_PROTOCOL_VERSION,
+            server_version: "9".to_string(),
+            session_nonce: "n".to_string(),
+            capabilities: vec![OperatorCapability::Sessions],
+            server_id: server_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_hello_reply_without_a_server_id_is_byte_identical_to_the_old_shape() {
+        let line = serde_json::to_string(&hello_reply(None)).expect("serialize");
+
+        assert_eq!(
+            line,
+            r#"{"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":["sessions"]}"#
+        );
+    }
+
+    #[test]
+    fn a_hello_reply_from_an_older_server_parses_with_no_server_id() {
+        let line = r#"{"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":["sessions"]}"#;
+
+        let parsed: OperatorReply = serde_json::from_str(line).expect("the reply parses");
+
+        let OperatorReply::Hello { server_id, .. } = parsed else {
+            panic!("not a hello: {parsed:?}");
+        };
+        assert_eq!(server_id, None);
+    }
+
+    #[test]
+    fn a_hello_reply_with_a_server_id_round_trips_and_an_older_client_still_parses_it() {
+        let id = "6f1c2c1e-6c1d-4a3e-9d44-0e6f0d9a1b11";
+        let line = serde_json::to_string(&hello_reply(Some(id))).expect("serialize");
+        assert!(line.contains(&format!("\"server_id\":\"{id}\"")), "{line}");
+
+        let parsed: OperatorReply = serde_json::from_str(&line).expect("a new client parses it");
+        let OperatorReply::Hello { server_id, .. } = parsed else {
+            panic!("not a hello");
+        };
+        assert_eq!(server_id.as_deref(), Some(id));
+
+        let HelloReplyBeforeServerId::Hello {
+            protocol_version,
+            server_version,
+            session_nonce,
+            capabilities,
+        } = serde_json::from_str(&line).expect("an older client parses it");
+        assert_eq!(protocol_version, OPERATOR_PROTOCOL_VERSION);
+        assert_eq!(server_version, "9");
+        assert_eq!(session_nonce, "n");
+        assert_eq!(capabilities, vec![OperatorCapability::Sessions]);
     }
 
     #[test]

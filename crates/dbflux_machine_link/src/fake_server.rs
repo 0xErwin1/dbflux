@@ -12,6 +12,9 @@ use dbflux_ipc::daemon_socket::{
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
+/// The id the fake server hands out in its hello.
+pub(crate) const FAKE_SERVER_ID: &str = "3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Script {
     /// Answers every request.
@@ -238,6 +241,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
             code: error_code::VERSION_MISMATCH.to_string(),
             message: "no".to_string(),
             confirmation: None,
+            file_kind: None,
         },
         (OperatorOp::Hello { .. }, script) => OperatorReply::Hello {
             protocol_version: match script {
@@ -253,6 +257,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
                 Script::Capabilities(capabilities) => capabilities.clone(),
                 _ => ALL_CAPABILITIES.to_vec(),
             },
+            server_id: Some(FAKE_SERVER_ID.to_string()),
         },
         (OperatorOp::ExecuteStatement { .. }, Script::NonFiniteRows) => {
             let result = dbflux_core::QueryResult::table(
@@ -303,6 +308,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
             code: error_code::INTERNAL.to_string(),
             message: "the fake server does not implement this".to_string(),
             confirmation: None,
+            file_kind: None,
         },
     };
     Some(OperatorResponse {

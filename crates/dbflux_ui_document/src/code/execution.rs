@@ -492,6 +492,10 @@ impl CodeDocument {
     /// Runs `query` with the given read-only enforcement. Only auto-refresh
     /// requests [`ReadOnlyEnforcement::Required`]; every run the user starts
     /// goes through [`Self::run_query_text`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_query_text_with(
         &mut self,
         origin: ExecutionOrigin,
@@ -791,6 +795,10 @@ impl CodeDocument {
     }
 
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn execute_query_internal(
         &mut self,
         usage_ticket: Option<super::UsageTicket>,
@@ -1217,6 +1225,10 @@ impl CodeDocument {
                 && on_session
                 && !session_binding.is_current_generation(session_generation)
             {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = this.update(cx, |doc, cx| {
                     doc.discard_stale_query(task_id, exec_id, cx);
                 });
@@ -1782,6 +1794,10 @@ impl CodeDocument {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn process_pending_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.pending.result.take() else {
             return;
@@ -1905,6 +1921,13 @@ impl CodeDocument {
                         dbflux_core::observability::usage::UsageFeature::QueryRun
                     };
                     if let Err(error) = ticket.record(feature) {
+                        log::warn!("Usage completion failed: {error:?}");
+                    }
+                    if !is_script
+                        && self.connection_origin(cx).is_some()
+                        && let Err(error) = ticket
+                            .record(dbflux_core::observability::usage::UsageFeature::RemoteQuery)
+                    {
                         log::warn!("Usage completion failed: {error:?}");
                     }
                 }
@@ -2282,6 +2305,10 @@ impl CodeDocument {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn create_result_tab(
         &mut self,
         result: Arc<QueryResult>,
@@ -2931,6 +2958,10 @@ impl CodeDocument {
             .map(|tab| tab.result_panel.clone())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_script(
         &mut self,
         _origin: ExecutionOrigin,
@@ -6854,6 +6885,7 @@ mod auto_refresh_tests {
         dbflux_app::machine_links::LinkState::Connected {
             server_version: "0.13".to_string(),
             capabilities: Vec::new(),
+            server_id: None,
         }
     }
 

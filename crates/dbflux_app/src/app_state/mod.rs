@@ -54,6 +54,7 @@ use crate::access_write::{
 use crate::auth_provider_registry::AuthProviderRegistry;
 use crate::config_loader::AuthProfileRow;
 use crate::config_loader::EditableGlobalHook;
+use crate::machine_links::{MachineUsage, SeenServers};
 use crate::rpc_services::ExternalDriverDiagnostic;
 
 pub use dbflux_core::{
@@ -274,7 +275,19 @@ impl AppState {
                 now,
             )?);
         }
+        self.wire_machine_usage();
         Ok(())
+    }
+
+    /// Hands the machine host the credit gate for `LinkedMachine`. Runs when
+    /// telemetry starts and when the host is created, whichever comes last.
+    #[cfg(feature = "telemetry")]
+    fn wire_machine_usage(&self) {
+        let (Some(scheduler), Some(Ok(host))) = (self.telemetry.as_ref(), self.machines_host.get())
+        else {
+            return;
+        };
+        host.set_usage_source(scheduler.usage_gate());
     }
 
     #[cfg(feature = "telemetry")]
@@ -1341,6 +1354,59 @@ impl AppState {
                 .map(Arc::new)
             })
             .clone()
+            .inspect(|_| {
+                #[cfg(feature = "telemetry")]
+                self.wire_machine_usage();
+            })
+    }
+
+    /// A credit for a feature of the linked machines (approving from one,
+    /// copying to one). Capture before the operation starts and record only
+    /// when it succeeds. Inert unless telemetry is compiled in and at Basic.
+    pub fn machine_usage(&mut self, now: chrono::DateTime<chrono::Utc>) -> MachineUsage {
+        #[cfg(feature = "telemetry")]
+        {
+            let source = self.telemetry_usage_source(now);
+            MachineUsage::with_ticket(source.and_then(|source| match source.ticket() {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    log::warn!("Usage ticket capture failed: {error:?}");
+                    None
+                }
+            }))
+        }
+        #[cfg(not(feature = "telemetry"))]
+        {
+            let _unused = now;
+            MachineUsage::none()
+        }
+    }
+
+    /// [`Self::machine_usage`] for a statement or browse, inert unless the
+    /// connection runs on a linked machine.
+    pub fn remote_query_usage(
+        &mut self,
+        profile_id: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> MachineUsage {
+        let on_machine = self
+            .connections()
+            .get(&profile_id)
+            .is_some_and(|connected| connected.profile.runtime.origin.is_some());
+        if on_machine {
+            self.machine_usage(now)
+        } else {
+            MachineUsage::none()
+        }
+    }
+
+    /// The servers the linked machines reported in this session; `None` while
+    /// a link is still dialing. Never starts the host.
+    pub fn machine_servers(&self) -> Option<SeenServers> {
+        match self.machines_host.get() {
+            Some(Ok(host)) => host.seen_servers(),
+            _ => Some(SeenServers::default()),
+        }
     }
 
     /// How the machine's link is doing, for the chips that name the machine.
@@ -1463,19 +1529,17 @@ impl AppState {
             EventOutcome::Success => EventSeverity::Info,
         };
 
-        let mut event = EventRecord::new(
+        let mut event = EventRecord::config(
             dbflux_core::chrono::Utc::now().timestamp_millis(),
             severity,
-            EventCategory::Config,
             outcome,
-        );
-        event = event.with_origin(EventOrigin::local());
-
-        let mut event = event
-            .with_action(action.as_str())
-            .with_summary(summary)
-            .with_actor_id("local")
-            .with_object_ref(object_type, object_id);
+            summary,
+            object_type,
+            object_id,
+        )
+        .with_origin(EventOrigin::local())
+        .with_action(action.as_str())
+        .with_actor_id("local");
 
         if let Some(error_message) = error_message {
             event.error_message = Some(error_message);
@@ -3388,17 +3452,17 @@ impl AppState {
 
         let now_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
         let summary = format!("Updated hook definitions ({} hooks)", hook_count);
-        let event = EventRecord::new(
+        let event = EventRecord::config(
             now_ms,
             EventSeverity::Info,
-            EventCategory::Config,
             EventOutcome::Success,
+            &summary,
+            "hook_definition",
+            "global",
         )
         .with_typed_action(CONFIG_CHANGE)
-        .with_summary(&summary)
         .with_origin(EventOrigin::local())
         .with_actor_id("local")
-        .with_object_ref("hook_definition", "global")
         .with_details_json(serde_json::json!({ "hook_count": hook_count }).to_string());
 
         if let Err(error) = self.audit_service.record(event) {

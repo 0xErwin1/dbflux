@@ -52,6 +52,10 @@ impl Render for ObjectEditorDocument {
 impl ObjectEditorDocument {
     /// Header row: the object's icon and URI, the modified badge, the
     /// Auto/Raw interpretation switch, Find, Discard and the primary Save.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let is_dirty = self.is_dirty();

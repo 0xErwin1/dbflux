@@ -122,6 +122,10 @@ pub(super) fn type_badge_element(key_type: Option<KeyType>, cx: &App) -> impl In
 }
 
 impl Render for KeyValueDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_open_new_key_modal {
             self.pending_open_new_key_modal = false;
@@ -448,6 +452,10 @@ impl KeyValueDocument {
             .child(actions)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_filter_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let entity = cx.entity().downgrade();
@@ -617,6 +625,10 @@ impl KeyValueDocument {
         .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_bulk_delete_modal(
         &self,
         state: &BulkDeleteState,

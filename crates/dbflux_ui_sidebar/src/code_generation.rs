@@ -500,6 +500,10 @@ impl Sidebar {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn generate_foreign_key_sql(
         &mut self,
         item_id: &str,

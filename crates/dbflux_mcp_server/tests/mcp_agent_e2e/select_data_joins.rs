@@ -169,6 +169,10 @@ async fn join_columns_field_selects_columns_of_the_joined_table() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn hostile_join_input_is_rejected_and_leaves_the_tables_intact() {
     let (agent, connection_id, _directory) = start_join_agent().await;
 
