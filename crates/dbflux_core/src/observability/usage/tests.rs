@@ -1,6 +1,6 @@
 use super::*;
-fn counts(owner: &mut UsageController) -> [u16; 6] {
-    let mut result = [0; 6];
+fn counts(owner: &mut UsageController) -> [u16; FEATURE_COUNT] {
+    let mut result = [0; FEATURE_COUNT];
     owner
         .commit(|counts| {
             result = counts;
@@ -18,7 +18,7 @@ fn usage_stale_ticket_cannot_credit_new_generation() {
     owner.invalidate().expect("invalidate");
     owner.set_enabled(true).expect("enable new era");
     assert!(!ticket.record(UsageFeature::QueryRun).expect("record"));
-    assert_eq!(counts(&mut owner), [0; 6]);
+    assert_eq!(counts(&mut owner), [0; FEATURE_COUNT]);
 }
 #[test]
 fn usage_clones_deduplicate_each_feature_but_fresh_operations_count() {
@@ -39,7 +39,7 @@ fn usage_clones_deduplicate_each_feature_but_fresh_operations_count() {
                 .expect("record")
         );
     }
-    assert_eq!(counts(&mut owner), [2; 6]);
+    assert_eq!(counts(&mut owner), [2; FEATURE_COUNT]);
 }
 #[test]
 fn usage_failed_commit_retains_counts_and_rejection_does_not_consume_bit() {
@@ -50,11 +50,11 @@ fn usage_failed_commit_retains_counts_and_rejection_does_not_consume_bit() {
     assert_eq!(owner.commit(|_| Err::<(), _>(())).expect("gate"), Err(()));
     assert!(!ticket.record(UsageFeature::ScriptRun).expect("disabled"));
     assert!(owner.source().ticket().expect("gate").is_none());
-    assert_eq!(counts(&mut owner), [1, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&mut owner), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     owner.set_enabled(true).expect("retry committed");
     assert!(ticket.record(UsageFeature::ScriptRun).expect("retry"));
-    assert_eq!(counts(&mut owner), [0, 0, 0, 1, 0, 0]);
-    assert_eq!(counts(&mut owner), [0; 6]);
+    assert_eq!(counts(&mut owner), [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&mut owner), [0; FEATURE_COUNT]);
 }
 #[test]
 fn usage_owner_drop_disables_send_tickets_and_sources() {
@@ -82,7 +82,7 @@ fn usage_permission_is_checked_by_retained_sources_and_tickets() {
     permission.store(false, Ordering::SeqCst);
     assert!(source.ticket().expect("gate").is_none());
     assert!(!ticket.record(UsageFeature::QueryRun).expect("denied"));
-    assert_eq!(counts(&mut owner), [0; 6]);
+    assert_eq!(counts(&mut owner), [0; FEATURE_COUNT]);
 }
 #[test]
 fn usage_commit_serializes_concurrent_credit_without_losing_delta() {
@@ -92,7 +92,7 @@ fn usage_commit_serializes_concurrent_credit_without_losing_delta() {
     assert!(first.record(UsageFeature::QueryRun).expect("first credit"));
     let next = owner.source().ticket().expect("gate").expect("next");
     let (send, receive) = std::sync::mpsc::sync_channel(0);
-    let mut snapshot = [0; 6];
+    let mut snapshot = [0; FEATURE_COUNT];
     let mut worker = None;
     owner
         .commit(|counts| {
@@ -108,9 +108,9 @@ fn usage_commit_serializes_concurrent_credit_without_losing_delta() {
         .expect("gate")
         .expect("persist");
     assert!(worker.expect("worker").join().expect("join"));
-    assert_eq!(snapshot, [1, 0, 0, 0, 0, 0]);
-    assert_eq!(counts(&mut owner), [1, 0, 0, 0, 0, 0]);
-    assert_eq!(counts(&mut owner), [0; 6]);
+    assert_eq!(snapshot, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&mut owner), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&mut owner), [0; FEATURE_COUNT]);
 }
 #[test]
 fn usage_validity_is_side_effect_free_and_preserves_feature_credits() {
@@ -121,13 +121,13 @@ fn usage_validity_is_side_effect_free_and_preserves_feature_credits() {
         assert!(ticket.is_current().expect("current"));
         assert!(ticket.clone().is_current().expect("clone current"));
     }
-    assert_eq!(counts(&mut owner), [0; 6]);
+    assert_eq!(counts(&mut owner), [0; FEATURE_COUNT]);
     for feature in UsageFeature::ALL {
         assert!(ticket.record(feature).expect("first credit"));
         assert!(ticket.is_current().expect("current after credit"));
         assert!(!ticket.record(feature).expect("duplicate credit"));
     }
-    assert_eq!(counts(&mut owner), [1; 6]);
+    assert_eq!(counts(&mut owner), [1; FEATURE_COUNT]);
 }
 
 #[test]
@@ -184,5 +184,5 @@ fn usage_counts_saturate_at_canonical_bound() {
         let ticket = owner.source().ticket().expect("gate").expect("ticket");
         assert!(ticket.record(UsageFeature::QueryRun).expect("record"));
     }
-    assert_eq!(counts(&mut owner), [MAX_COUNT, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&mut owner), [MAX_COUNT, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }

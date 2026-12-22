@@ -112,6 +112,8 @@ pub(super) struct MachineApprovals {
     pub(super) selected: Option<(String, String)>,
     detail_task: Option<Task<()>>,
     decision_task: Option<Task<()>>,
+    /// Captured when a decision is sent; credited only if the machine applies it.
+    decision_usage: dbflux_app::machine_links::MachineUsage,
     scanning: bool,
 }
 
@@ -124,6 +126,7 @@ impl MachineApprovals {
             selected: None,
             detail_task: None,
             decision_task: None,
+            decision_usage: dbflux_app::machine_links::MachineUsage::none(),
             scanning: false,
         }
     }
@@ -727,6 +730,9 @@ impl McpApprovalsView {
                 reason: (!reason.is_empty()).then_some(reason),
             },
         };
+        self.machines.decision_usage = self
+            .app_state
+            .update(cx, |state, _| state.machine_usage(chrono::Utc::now()));
         let request = host.request(&machine_id, operation);
         let window_handle = window.window_handle();
         self.machines.decision_task = Some(cx.spawn(async move |this, cx| {
@@ -756,6 +762,10 @@ impl McpApprovalsView {
         cx: &mut Context<Self>,
     ) {
         self.machines.decision_task = None;
+        let usage = std::mem::replace(
+            &mut self.machines.decision_usage,
+            dbflux_app::machine_links::MachineUsage::none(),
+        );
         let machine = self
             .machines
             .source(machine_id)
@@ -783,6 +793,7 @@ impl McpApprovalsView {
 
         match outcome {
             DecisionOutcome::Applied(applied) => {
+                usage.record(dbflux_app::machine_links::MachineFeature::MachineApproval);
                 self.depart(machine_id, pending_id);
                 self.announce_decision(applied, &machine, &tool, cx);
                 self.clear_reject_reason(window, cx);

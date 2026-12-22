@@ -202,6 +202,7 @@ impl MigrationRegistry {
         registry.register(mod_056_cfg_environments::MigrationImpl);
         registry.register(mod_057_aud_audit_hash_chain::MigrationImpl);
         registry.register(mod_058_cfg_linked_machines::MigrationImpl);
+        registry.register(mod_059_cfg_server_identity::MigrationImpl);
         registry.register(mod_060_cfg_proxy_ca_certificate::MigrationImpl);
         registry
     }
@@ -543,6 +544,7 @@ mod mod_055_general_settings_key_hints;
 mod mod_056_cfg_environments;
 mod mod_057_aud_audit_hash_chain;
 mod mod_058_cfg_linked_machines;
+mod mod_059_cfg_server_identity;
 mod mod_060_cfg_proxy_ca_certificate;
 
 // ---------------------------------------------------------------------------
@@ -1385,6 +1387,7 @@ mod tests {
             "056_cfg_environments",
             "057_aud_audit_hash_chain",
             "058_cfg_linked_machines",
+            "059_cfg_server_identity",
             "060_cfg_proxy_ca_certificate",
         ];
 

@@ -50,6 +50,7 @@ mod profile_copy;
 mod refusals;
 mod schema;
 mod server;
+pub(crate) mod server_identity;
 mod sessions;
 mod shutdown;
 mod statement;

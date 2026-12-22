@@ -75,6 +75,9 @@ pub struct OperatorServer {
     /// The agent socket's sessions, closed with the operator's when a
     /// connection's credential changes or the connection is removed.
     pub(super) agent_sessions: Option<Arc<dyn super::AgentSessions>>,
+    /// This daemon's own id, handed out in every hello. `None` when the
+    /// database could not give one: the hello then omits it.
+    pub(super) server_id: Option<uuid::Uuid>,
 }
 
 impl OperatorServer {
@@ -82,6 +85,7 @@ impl OperatorServer {
     pub fn new(state: ServerState, store: SecretStoreHandle, limits: DaemonLimits) -> Self {
         let max_connections = limits.max_connections_per_uid();
         let budget = ConnectionBudget::new(max_connections);
+        let server_id = super::server_identity::load(state.profile_store_path.as_deref());
         Self {
             state,
             store,
@@ -101,7 +105,13 @@ impl OperatorServer {
             events: Arc::new(EventHub::new()),
             removal_challenges: Arc::new(StdMutex::new(RemovalChallenges::default())),
             agent_sessions: None,
+            server_id,
         }
+    }
+
+    /// The id this daemon hands out in its hello.
+    pub fn server_id(&self) -> Option<uuid::Uuid> {
+        self.server_id
     }
 
     /// The same server with another event poll interval, so the tests that
@@ -157,6 +167,7 @@ impl OperatorServer {
             events: Arc::clone(&self.events),
             removal_challenges: Arc::clone(&self.removal_challenges),
             agent_sessions: self.agent_sessions.clone(),
+            server_id: self.server_id,
         }
     }
 
