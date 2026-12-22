@@ -376,6 +376,7 @@ pub(crate) mod replies {
             code: code.to_string(),
             message: message.to_string(),
             confirmation: None,
+            file_kind: None,
         }
     }
 
@@ -389,6 +390,7 @@ pub(crate) mod replies {
                 reasons: vec!["dangerous:delete_no_where".to_string()],
                 expires_in_ms,
             }),
+            file_kind: None,
         }
     }
 }

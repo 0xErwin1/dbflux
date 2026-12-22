@@ -20,6 +20,8 @@ use crate::machines::test_support::{enrolled_machine, test_host_with_connector, 
 use crate::table_loading::object_tree_adapter_tests::test_app_state;
 use dbflux_machine_link::ProfileLine;
 
+mod machine_files;
+
 const COPY_DIALOG: SurfaceRegistry = SurfaceRegistry {
     name: "copy a connection to a machine dialog",
     contexts: &[ContextId::Modal],
@@ -98,6 +100,7 @@ fn refusal(code: &str) -> OperatorReply {
         code: code.to_string(),
         message: format!("the machine says {code}"),
         confirmation: None,
+        file_kind: None,
     }
 }
 
@@ -412,7 +415,7 @@ fn a_proxy_login_in_clear_is_a_blocking_reason_and_sends_nothing(cx: &mut TestAp
             refusal.kind,
             dbflux_machine_link::ReferenceKind::ClearProxyLogin
         );
-        let (title, body) = super::view::refusal_text(refusal);
+        let (title, body) = super::refusal_text::refusal_text(refusal);
         assert!(title.contains("corp-http"), "{title}");
         assert!(body.contains("HTTP") && body.contains("HTTPS"), "{body}");
         assert!(!dialog.can_copy(cx));

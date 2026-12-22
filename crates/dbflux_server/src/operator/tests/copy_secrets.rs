@@ -245,6 +245,7 @@ async fn a_copied_secret_appears_in_no_log_audit_row_error_frame_or_debug_output
             secrets.clone(),
             None,
             InlineAccess::default(),
+            &Default::default(),
         );
         format!("{secrets:?} {normalized:?}")
     };

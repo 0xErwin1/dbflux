@@ -51,6 +51,7 @@ use super::inline_access::{
     CopyRefusal, InlineAccess, inline_carried_tunnel, is_connect_parameter, match_carried_access,
     refuse_cross_profile_references, take_carried_proxy,
 };
+use crate::daemon::carried::local_path::DaemonDirectories;
 use crate::daemon::egress::{HOST_KEY_PIN_SETTING, host_key_pin_setting_of};
 use crate::store::STORE_PROVIDER_ID;
 
@@ -97,8 +98,14 @@ pub(crate) fn normalize_copied_profile(
     secrets: Vec<OperatorSecret>,
     bastion_host_key: Option<&str>,
 ) -> Result<NormalizedCopy, String> {
-    normalize_with_inline_access(profile, secrets, bastion_host_key, InlineAccess::default())
-        .map_err(|refusal| refusal.reason)
+    normalize_with_inline_access(
+        profile,
+        secrets,
+        bastion_host_key,
+        InlineAccess::default(),
+        &DaemonDirectories::default(),
+    )
+    .map_err(|refusal| refusal.reason)
 }
 
 /// [`normalize_copied_profile`] for a copy that also carries the saved SSH
@@ -109,6 +116,7 @@ pub(crate) fn normalize_with_inline_access(
     secrets: Vec<OperatorSecret>,
     bastion_host_key: Option<&str>,
     access: InlineAccess,
+    directories: &DaemonDirectories,
 ) -> Result<NormalizedCopy, CopyRefusal> {
     let declared = access.declared;
     let carried = match_carried_access(&profile, access)?;
@@ -120,7 +128,7 @@ pub(crate) fn normalize_with_inline_access(
     inline_carried_tunnel(&mut profile, &carried)?;
     validate_tunnel(&profile, &store_entries, bastion_host_key)?;
     carry_host_key_pin(&mut profile, bastion_host_key)?;
-    carry_files(&mut profile, &store_entries)?;
+    carry_files(&mut profile, &store_entries, directories)?;
 
     // A literal password never reaches the profile database: the desktop's
     // config loader would persist it in the clear. It moves into the store

@@ -11,7 +11,8 @@
 use dbflux_core::{CarriedFileKind, ConnectionProfile, MAX_CARRIED_FILE_BYTES};
 
 use super::copy::StoreEntry;
-use crate::daemon::carried::local_path::validate_server_local;
+use super::inline_access::CopyRefusal;
+use crate::daemon::carried::local_path::{DaemonDirectories, validate_server_local};
 
 fn field_label(kind: CarriedFileKind) -> &'static str {
     match kind {
@@ -28,12 +29,14 @@ fn field_label(kind: CarriedFileKind) -> &'static str {
 pub(super) fn carry_files(
     profile: &mut ConnectionProfile,
     entries: &[StoreEntry],
-) -> Result<(), String> {
+    directories: &DaemonDirectories,
+) -> Result<(), CopyRefusal> {
     if let Some(parameter) = profile.config.uri_file_parameter() {
         return Err(format!(
             "the connection URI names the file parameter '{parameter}', a path the daemon cannot \
              read; copy the connection in host and port mode, where its TLS files travel with it"
-        ));
+        )
+        .into());
     }
 
     for kind in CarriedFileKind::ALL {
@@ -47,17 +50,21 @@ pub(super) fn carry_files(
                     return Err(format!(
                         "a '{name}' secret arrived, but the profile has nothing that reads it \
                          ({label} is not part of this connection)"
-                    ));
+                    )
+                    .into());
                 }
                 profile.config.set_carried_file_path(kind, None);
             }
             None => {
                 if let Some(path) = profile.config.carried_file_path(kind) {
-                    validate_server_local(kind, &path).map_err(|reason| {
-                        format!(
-                            "the field '{name}' ({label}) names a file the daemon cannot use: \
-                             {reason}"
-                        )
+                    validate_server_local(directories, kind, &path).map_err(|reason| {
+                        CopyRefusal {
+                            file_kind: Some(kind),
+                            ..CopyRefusal::from(format!(
+                                "the field '{name}' ({label}) names a file the daemon cannot \
+                                 use: {reason}"
+                            ))
+                        }
                     })?;
                 }
             }

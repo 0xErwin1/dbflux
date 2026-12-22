@@ -86,6 +86,13 @@
       "tradeoff": "One dialog for every secret kind a connection can carry (password, tunnel password, tunnel key, proxy password, TLS certificate and key), listing only what the connection can have, marking what is stored and never showing a value. The value is typed once, with the eye toggle and no repeat field, so a typo is caught by the database, not by the dialog; pending approvals and bound agents are shown but do not block, because a rotation does not remove anything. A refusal drops the typed value instead of keeping it in memory for a retry.",
       "width": 1360,
       "height": 3448
+    },
+    {
+      "file": "13-isl-copy-connection-files.html",
+      "title": "Copy a connection with certificate and key files: copy the content or use the machine's own file",
+      "tradeoff": "A two-segment choice on each file row, so every file says on its own whether it is copied or read from the machine. The default stays as today. The dialog grows with each file and scrolls inside its 90% height cap, and the path is typed by hand because this computer cannot browse the machine's files. The machine is the only judge of the file, after Copy connection.",
+      "width": 1920,
+      "height": 3489
     }
   ]
 }
