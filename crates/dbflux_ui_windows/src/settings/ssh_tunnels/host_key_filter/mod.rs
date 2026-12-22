@@ -77,60 +77,44 @@ pub(super) fn matching_host_keys(keys: &[RecordedHostKey], query: &str) -> Vec<u
         .collect()
 }
 
-/// `1284` as `1,284`, with the locale's grouping separator.
-pub(super) fn group_digits(count: usize, separator: &str) -> String {
-    let digits = count.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 * separator.len());
-
-    for (position, digit) in digits.chars().enumerate() {
-        if position > 0 && (digits.len() - position).is_multiple_of(3) {
-            grouped.push_str(separator);
-        }
-        grouped.push(digit);
-    }
-
-    grouped
-}
-
 /// The header count — `· 1,284`, or `· 3 of 1,284` while a query filters —
-/// resolved through `translate`, so a test can pick the locale.
+/// in `locale`, so a test can pick it.
 pub(super) fn host_key_count_label(
-    translate: impl Fn(&str) -> String,
+    locale: &str,
     shown: usize,
     total: usize,
     filtered: bool,
 ) -> String {
     format_count(
-        &translate,
+        locale,
         if filtered { "count_filtered" } else { "count" },
         shown,
         total,
     )
 }
 
-fn format_count(
-    translate: &impl Fn(&str) -> String,
-    key: &str,
-    shown: usize,
-    total: usize,
-) -> String {
-    let separator = translate("settings.ssh_tunnels.host_keys.thousands_separator");
-
-    translate(&format!("settings.ssh_tunnels.host_keys.{key}"))
-        .replace("%{shown}", &group_digits(shown, &separator))
-        .replace("%{total}", &group_digits(total, &separator))
+fn format_count(locale: &str, key: &str, shown: usize, total: usize) -> String {
+    dbflux_i18n::translate_in(locale, &format!("settings.ssh_tunnels.host_keys.{key}"))
+        .replace(
+            "%{shown}",
+            &dbflux_i18n::group_thousands_in(locale, shown as u64),
+        )
+        .replace(
+            "%{total}",
+            &dbflux_i18n::group_thousands_in(locale, total as u64),
+        )
 }
 
 /// The accessible name of the count: `1,304 recorded host keys`, or
 /// `3 of 1,304 recorded host keys` while a query filters.
 pub(super) fn host_key_count_aria(
-    translate: impl Fn(&str) -> String,
+    locale: &str,
     shown: usize,
     total: usize,
     filtered: bool,
 ) -> String {
     format_count(
-        &translate,
+        locale,
         if filtered {
             "count_filtered_aria"
         } else {
@@ -162,7 +146,7 @@ impl SshTunnelsSection {
 
     pub(in crate::settings) fn host_key_count_text(&self) -> String {
         host_key_count_label(
-            dbflux_i18n::translate,
+            &dbflux_i18n::current_locale(),
             self.visible_host_key_count(),
             self.ssh_host_keys.len(),
             !self.host_key_query.is_empty(),
@@ -171,7 +155,7 @@ impl SshTunnelsSection {
 
     pub(in crate::settings) fn host_key_count_aria_text(&self) -> String {
         host_key_count_aria(
-            dbflux_i18n::translate,
+            &dbflux_i18n::current_locale(),
             self.visible_host_key_count(),
             self.ssh_host_keys.len(),
             !self.host_key_query.is_empty(),

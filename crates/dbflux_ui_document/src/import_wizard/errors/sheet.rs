@@ -24,21 +24,6 @@ pub(in crate::import_wizard) fn column_letters(index: usize) -> String {
     letters.iter().rev().collect()
 }
 
-/// `value` with thousands separated by commas (`14,200,000`).
-fn group_digits(value: usize) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-
-    for (position, digit) in digits.chars().enumerate() {
-        if position > 0 && (digits.len() - position).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-
-    grouped
-}
-
 /// `a`, `a and b`, `a, b and c`.
 fn join_list(items: &[String]) -> String {
     match items {
@@ -195,13 +180,13 @@ impl ErrorBlock {
                 message: dbflux_i18n::t!(
                     "document.import_wizard.sheet.large.message",
                     sheet = sheet.as_str(),
-                    cells = group_digits(*cells),
-                    limit = group_digits(*limit)
+                    cells = dbflux_i18n::group_thousands(*cells as u64),
+                    limit = dbflux_i18n::group_thousands(*limit as u64)
                 ),
                 next_step: dbflux_i18n::t!("document.import_wizard.sheet.large.next"),
                 footer_reason: Some(dbflux_i18n::t!(
                     "document.import_wizard.footer.reason.sheet_large",
-                    limit = group_digits(*limit)
+                    limit = dbflux_i18n::group_thousands(*limit as u64)
                 )),
             },
         }

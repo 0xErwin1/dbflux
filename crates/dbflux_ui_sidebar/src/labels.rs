@@ -121,7 +121,7 @@ pub(crate) fn empty_databases_label(count: usize) -> String {
 /// narrow.
 pub(crate) fn compact_key_count(count: u64) -> String {
     if count < 10_000 {
-        return group_thousands(count);
+        return dbflux_i18n::group_thousands(count);
     }
 
     if count < 1_000_000 {
@@ -130,20 +130,6 @@ pub(crate) fn compact_key_count(count: u64) -> String {
 
     let millions = count as f64 / 1_000_000.0;
     format!("~{millions:.1}M")
-}
-
-fn group_thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-
-    grouped
 }
 
 /// Translated label for a retryable fetch error sentinel row, e.g.

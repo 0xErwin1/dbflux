@@ -7,7 +7,7 @@ use super::bulk_delete::{
     BULK_DELETE_BATCH_SIZE, BULK_DELETE_PREVIEW_KEYS, BulkDeleteStage, BulkDeleteState,
     BulkScanState,
 };
-use super::key_tree::{KeyListLayout, group_thousands};
+use super::key_tree::KeyListLayout;
 use super::metadata::{format_ttl, ttl_tone};
 use super::parsing::{database_label, key_type_label, type_badge};
 use super::view::{render_delete_confirm_modal, render_kv_context_menu};
@@ -26,6 +26,7 @@ use dbflux_components::primitives::{
 use dbflux_components::tokens::{ChamferCut, ChromeColors, FontSizes, KeyValueMetrics, Spacing};
 use dbflux_components::typography::AppFonts;
 use dbflux_core::{KeyType, KeyValueFeatures};
+use dbflux_i18n::group_thousands;
 use dbflux_ui_base::keymap::RunCommand;
 use gpui::prelude::*;
 use gpui::*;

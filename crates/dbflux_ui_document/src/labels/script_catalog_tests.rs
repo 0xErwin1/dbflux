@@ -10,7 +10,6 @@ const SCRIPT_KEYS: &[&str] = &[
     "document.import_wizard.script.error.interrupt_failed",
     "document.import_wizard.script.title",
     "document.import_wizard.script.task",
-    "document.import_wizard.script.thousands_separator",
     "document.import_wizard.script.classification.metadata",
     "document.import_wizard.script.classification.read",
     "document.import_wizard.script.classification.write",

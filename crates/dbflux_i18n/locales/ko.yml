@@ -2846,7 +2846,6 @@ document:
     script:
       title: "SQL 스크립트 실행"
       task: "SQL 스크립트 실행"
-      thousands_separator: ","
       classification:
         metadata: "메타데이터"
         read: "읽기"
@@ -6184,7 +6183,6 @@ settings:
       search_aria: "기록된 호스트 키 검색"
       count: "· %{total}"
       count_filtered: "· %{total}개 중 %{shown}개"
-      thousands_separator: ","
       count_aria: "기록된 호스트 키 %{total}개"
       count_filtered_aria: "기록된 호스트 키 %{total}개 중 %{shown}개"
       clear_filter: "필터 지우기"

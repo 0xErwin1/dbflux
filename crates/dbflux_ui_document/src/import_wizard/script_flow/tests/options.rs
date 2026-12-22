@@ -3,8 +3,8 @@ use std::time::Duration;
 use dbflux_transfer::sql_script::OnError;
 
 use super::super::options::{
-    ConnectionRules, ScriptOptions, TransactionAvailability, elapsed_label, group_digits,
-    read_only_conflict, size_label,
+    ConnectionRules, ScriptOptions, TransactionAvailability, elapsed_label, read_only_conflict,
+    size_label,
 };
 use super::summary_with;
 
@@ -98,14 +98,6 @@ fn sizes_read_in_bytes_kilobytes_and_megabytes() {
     assert_eq!(size_label(4_404_019), "4.2 MB");
     assert_eq!(size_label(240 * 1024 * 1024), "240 MB");
     assert_eq!(size_label(100 * 1024 * 1024), "100 MB");
-}
-
-#[test]
-fn digits_group_in_threes() {
-    assert_eq!(group_digits(0, ","), "0");
-    assert_eq!(group_digits(999, ","), "999");
-    assert_eq!(group_digits(12_481, ","), "12,481");
-    assert_eq!(group_digits(1_234_567, "."), "1.234.567");
 }
 
 #[test]

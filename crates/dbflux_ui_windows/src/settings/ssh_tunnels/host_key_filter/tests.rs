@@ -1,7 +1,5 @@
 use super::super::tests::{HostKeyStoreFixture, focus_form, with_ssh_section_harness};
-use super::{
-    group_digits, highlight_ranges, host_key_count_aria, host_key_count_label, matching_host_keys,
-};
+use super::{highlight_ranges, host_key_count_aria, host_key_count_label, matching_host_keys};
 use crate::settings::form_section::FormSection;
 use crate::settings::ssh_tunnels_section::{SshFocus, SshFormField, SshTunnelsSection};
 use dbflux_ssh::RecordedHostKey;
@@ -156,44 +154,18 @@ fn the_query_matches_host_port_and_fingerprint_ignoring_case() {
 }
 
 #[test]
-fn digits_group_by_thousands_with_the_given_separator() {
-    assert_eq!(group_digits(0, ","), "0");
-    assert_eq!(group_digits(999, ","), "999");
-    assert_eq!(group_digits(1000, ","), "1,000");
-    assert_eq!(group_digits(1_284, "."), "1.284");
-    assert_eq!(group_digits(1_234_567, ","), "1,234,567");
-}
-
-#[test]
 fn the_header_count_has_a_plain_and_a_filtered_form_per_locale() {
-    let in_locale = |locale: &'static str| move |key: &str| dbflux_i18n::translate_in(locale, key);
-
+    assert_eq!(host_key_count_label("en", 1284, 1284, false), "· 1,284");
+    assert_eq!(host_key_count_label("en", 3, 1284, true), "· 3 of 1,284");
+    assert_eq!(host_key_count_label("en", 0, 1284, true), "· 0 of 1,284");
+    assert_eq!(host_key_count_label("es", 1284, 1284, false), "· 1284");
+    assert_eq!(host_key_count_label("es", 3, 1284, true), "· 3 de 1284");
     assert_eq!(
-        host_key_count_label(in_locale("en"), 1284, 1284, false),
-        "· 1,284"
-    );
-    assert_eq!(
-        host_key_count_label(in_locale("en"), 3, 1284, true),
-        "· 3 of 1,284"
-    );
-    assert_eq!(
-        host_key_count_label(in_locale("en"), 0, 1284, true),
-        "· 0 of 1,284"
-    );
-    assert_eq!(
-        host_key_count_label(in_locale("es"), 1284, 1284, false),
-        "· 1.284"
-    );
-    assert_eq!(
-        host_key_count_label(in_locale("es"), 3, 1284, true),
-        "· 3 de 1.284"
-    );
-    assert_eq!(
-        host_key_count_label(in_locale("pt_BR"), 3, 1284, true),
-        "· 3 de 1.284"
+        host_key_count_label("pt_BR", 3, 1284, true),
+        "· 3 de 1\u{202F}284"
     );
     for locale in ["ko", "zh_Hans"] {
-        let label = host_key_count_label(in_locale(locale), 3, 1284, true);
+        let label = host_key_count_label(locale, 3, 1284, true);
         assert!(
             label.contains("1,284") && label.contains('3'),
             "{locale}: {label}"
@@ -218,7 +190,7 @@ fn every_locale_translates_the_host_key_search_strings() {
         "hint_remove",
     ];
 
-    for key in KEYS.iter().copied().chain(["count", "thousands_separator"]) {
+    for key in KEYS.iter().copied().chain(["count"]) {
         let path = format!("settings.ssh_tunnels.host_keys.{key}");
         for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
             let value = dbflux_i18n::translate_in(locale, &path);
@@ -1052,17 +1024,16 @@ fn highlight_ranges_are_the_case_insensitive_match_positions() {
 
 #[test]
 fn the_count_has_an_accessible_name_per_locale_form() {
-    let en = |key: &str| dbflux_i18n::translate_in("en", key);
     assert_eq!(
-        host_key_count_aria(en, 1304, 1304, false),
+        host_key_count_aria("en", 1304, 1304, false),
         "1,304 recorded host keys"
     );
     assert_eq!(
-        host_key_count_aria(en, 3, 1304, true),
+        host_key_count_aria("en", 3, 1304, true),
         "3 of 1,304 recorded host keys"
     );
     for locale in ["es", "ko", "pt_BR", "zh_Hans"] {
-        let name = host_key_count_aria(|key| dbflux_i18n::translate_in(locale, key), 3, 1304, true);
+        let name = host_key_count_aria(locale, 3, 1304, true);
         assert!(
             !name.is_empty() && !name.contains("recorded host keys"),
             "{locale}: {name}"

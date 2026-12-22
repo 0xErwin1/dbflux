@@ -158,6 +158,31 @@ async fn enrolling_then_unlinking_leaves_no_pin_behind() {
 }
 
 #[tokio::test]
+async fn retrying_an_interrupted_unlink_drops_the_pin_it_had_moved_aside() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+    let aside = fixture
+        .links
+        .pins
+        .set_aside(machine.id())
+        .expect("set aside")
+        .expect("a pin file");
+    assert!(aside.exists());
+
+    assert!(fixture.links.unlink(machine.id()).expect("unlink"));
+
+    assert!(!aside.exists(), "the pin moved aside is gone too");
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+}
+
+#[tokio::test]
 async fn unlinking_still_forgets_the_machine_when_the_keyring_refuses_the_delete() {
     let fixture = fixture();
     let machine = fixture.links.add_machine(sample_fields()).expect("add");

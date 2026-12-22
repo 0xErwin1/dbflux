@@ -2846,7 +2846,6 @@ document:
     script:
       title: "Run SQL script"
       task: "Run SQL script"
-      thousands_separator: ","
       classification:
         metadata: "Metadata"
         read: "Read"
@@ -6185,7 +6184,6 @@ settings:
       search_aria: "Search recorded host keys"
       count: "· %{total}"
       count_filtered: "· %{shown} of %{total}"
-      thousands_separator: ","
       count_aria: "%{total} recorded host keys"
       count_filtered_aria: "%{shown} of %{total} recorded host keys"
       clear_filter: "Clear filter"
