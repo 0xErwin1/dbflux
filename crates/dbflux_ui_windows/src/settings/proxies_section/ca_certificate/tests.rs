@@ -1,7 +1,7 @@
 // Explicit imports: a parent glob would make `#[test]` resolve to
 // `gpui::test`, whose expansion recurses without bound.
-use super::confirm_tests::{Harness, open};
-use super::{ProxyFormField, ProxyFormNav};
+use super::super::confirm_tests::{Harness, open};
+use super::super::{ProxyFormField, ProxyFormNav};
 use dbflux_core::{ProxyKind, ProxyProfile};
 use gpui::{TestAppContext, VisualTestContext};
 use std::path::PathBuf;
@@ -169,7 +169,7 @@ fn a_hidden_ca_path_neither_blocks_nor_is_saved(cx: &mut TestAppContext) {
 
 #[test]
 fn the_ca_certificate_stops_follow_host_and_port() {
-    use super::{CaCertificateRow, ProxyAuthSelection};
+    use super::super::{CaCertificateRow, ProxyAuthSelection};
 
     let rows = |ca_row| {
         ProxyFormNav::new(ProxyAuthSelection::None, ca_row, None, ProxyFormField::Name).form_rows()

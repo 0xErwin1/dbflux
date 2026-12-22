@@ -1,13 +1,49 @@
 //! The CA certificate row of the proxy form and the check of its file.
 
-use super::super::layout;
-use super::{CaCertificateRow, ProxiesSection, ProxyFocus, ProxyFormField};
+use super::{ProxiesSection, ProxyFocus, ProxyFormField};
+use crate::settings::layout;
+use crate::settings::section_trait::SectionFocusEvent;
 use dbflux_app::proxy::{ProxyCaError, load_proxy_ca_certificates};
-use dbflux_components::controls::Button;
+use dbflux_components::controls::{Button, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_core::{LogErr, ProxyKind};
 use gpui::prelude::*;
 use gpui::*;
+
+/// What the CA certificate row of the form holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(in crate::settings) enum CaCertificateRow {
+    /// The protocol is not HTTPS.
+    Hidden,
+    Empty,
+    Filled,
+}
+
+/// The CA path input and the subscription that checks what is typed into it.
+pub(super) fn new_input(
+    window: &mut Window,
+    cx: &mut Context<ProxiesSection>,
+) -> (Entity<InputState>, Subscription) {
+    let input = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(dbflux_i18n::t!(
+            "settings.proxies.placeholder_ca_certificate"
+        ))
+    });
+
+    let events =
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.ca_certificate_changed(window, cx),
+                InputEvent::Blur if this.switching_input => this.switching_input = false,
+                InputEvent::Blur => cx.emit(SectionFocusEvent::RequestFocusReturn),
+                _ => {}
+            },
+        );
+
+    (input, events)
+}
 
 impl ProxiesSection {
     pub(in crate::settings) fn set_ca_certificate_path(
@@ -188,3 +224,6 @@ fn ca_certificate_message(error: ProxyCaError) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

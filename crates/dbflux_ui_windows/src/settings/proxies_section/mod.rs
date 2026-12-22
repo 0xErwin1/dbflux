@@ -7,7 +7,7 @@ use super::section_trait::{SectionFocusEvent, SectionPortabilityEvent};
 use crate::connection_manager::ExportTarget;
 use crate::labels::proxies_delete_body;
 use crate::tokens::{FormMetrics, SettingsMetrics};
-use dbflux_components::controls::{Button, Checkbox, Input, InputEvent, InputState};
+use dbflux_components::controls::{Button, Checkbox, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{ConfirmOutcome, ConfirmRequest, ModalConfirm, ModalVariant};
 use dbflux_components::primitives::{Badge, BadgeTone, SegmentedControl, SegmentedItem};
@@ -17,6 +17,8 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
 use uuid::Uuid;
+
+pub(super) use ca_certificate::CaCertificateRow;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ProxyAuthSelection {
@@ -51,15 +53,6 @@ pub(super) enum ProxyFormField {
     ExportButton,
     SaveButton,
     DeleteButton,
-}
-
-/// What the CA certificate row of the form holds.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum CaCertificateRow {
-    /// The protocol is not HTTPS.
-    Hidden,
-    Empty,
-    Filled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,11 +154,8 @@ impl ProxiesSection {
         let input_proxy_no_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("localhost, 127.0.0.1, .internal"));
 
-        let input_proxy_ca_certificate = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(dbflux_i18n::t!(
-                "settings.proxies.placeholder_ca_certificate"
-            ))
-        });
+        let (input_proxy_ca_certificate, ca_certificate_events) =
+            ca_certificate::new_input(window, cx);
 
         let delete_confirm = cx.new(ModalConfirm::new);
         let discard_confirm = cx.new(ModalConfirm::new);
@@ -248,17 +238,6 @@ impl ProxiesSection {
                 }
             });
 
-        let ca_certificate_events = cx.subscribe_in(
-            &input_proxy_ca_certificate,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.ca_certificate_changed(window, cx),
-                InputEvent::Blur if this.switching_input => this.switching_input = false,
-                InputEvent::Blur => cx.emit(SectionFocusEvent::RequestFocusReturn),
-                _ => {}
-            },
-        );
-
         Self {
             app_state,
             editing_proxy_id: None,
@@ -311,45 +290,6 @@ impl ProxiesSection {
             && self.proxy_focus == ProxyFocus::Form
             && self.proxy_form_field == field
             && !self.proxy_editing_field
-    }
-
-    /// Text field of the detail form, framed for the keyboard cursor.
-    #[allow(clippy::too_many_arguments)]
-    fn render_proxy_input(
-        &self,
-        input: &Entity<InputState>,
-        field: ProxyFormField,
-        label: String,
-        width: Option<Rems>,
-        mono: bool,
-        suffix: Option<AnyElement>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let element_id = format!("proxy-{}", proxy_field_id(field));
-
-        let mut control = Input::new(input)
-            .id(SharedString::from(element_id))
-            .aria_label(label)
-            .secret(field == ProxyFormField::Password);
-
-        if let Some(suffix) = suffix {
-            control = control.suffix(suffix);
-        }
-
-        if field == ProxyFormField::CaCertificate {
-            control = control.error(self.ca_certificate_problem.clone());
-        }
-
-        layout::field_frame(self.is_cursor_on(field), width, mono, control, cx).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                this.switching_input = true;
-                this.proxy_focus = ProxyFocus::Form;
-                this.proxy_form_field = field;
-                this.proxy_focus_current_field(window, cx);
-                cx.notify();
-            }),
-        )
     }
 
     fn render_proxy_kind_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -776,20 +716,6 @@ impl ProxiesSection {
     }
 }
 
-/// Element-id suffix of a detail form field.
-fn proxy_field_id(field: ProxyFormField) -> &'static str {
-    match field {
-        ProxyFormField::Name => "name",
-        ProxyFormField::Host => "host",
-        ProxyFormField::Port => "port",
-        ProxyFormField::Username => "username",
-        ProxyFormField::Password => "password",
-        ProxyFormField::NoProxy => "no-proxy",
-        ProxyFormField::CaCertificate => "ca-certificate",
-        _ => "control",
-    }
-}
-
 impl FormSection for ProxiesSection {
     type Focus = ProxyFocus;
     type FormField = ProxyFormField;
@@ -1139,6 +1065,5 @@ mod tests {
 
 mod ca_certificate;
 #[cfg(test)]
-mod ca_certificate_tests;
-#[cfg(test)]
 mod confirm_tests;
+mod field_input;
