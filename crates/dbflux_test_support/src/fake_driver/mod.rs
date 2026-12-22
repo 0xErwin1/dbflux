@@ -505,6 +505,10 @@ impl DbDriver for FakeDriver {
         form_for_kind(self.kind)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let config = match self.kind {
             DbKind::Postgres => DbConfig::Postgres {
@@ -684,6 +688,10 @@ impl DbDriver for FakeDriver {
         Ok(config)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn extract_values(&self, config: &DbConfig) -> FormValues {
         let mut values = FormValues::new();
 

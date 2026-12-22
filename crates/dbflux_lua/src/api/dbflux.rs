@@ -107,6 +107,10 @@ where
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn run_process(lua: &Lua, state: &LuaRuntimeState, options: Table) -> LuaResult<Table> {
     let program = read_required_string(&options, "program")?;
     let allowlist = read_required_string(&options, "allowlist")?;
@@ -431,6 +435,10 @@ fn append_log(state: &LuaRuntimeState, stream: OutputStreamKind, message: String
         .push(message.clone());
 
     if let Some(output) = &state.output {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = output.send(OutputEvent::new(stream, format!("{message}\n")));
     }
 }
@@ -770,6 +778,10 @@ mod tests {
             let result = resolve_program_in_path("definitely-not-here-xyz");
             assert!(result.is_none(), "absent program must return None");
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::fs::remove_dir_all(&empty);
         }
 
@@ -796,6 +808,10 @@ mod tests {
                     "exec binary must be found"
                 );
 
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = std::fs::remove_dir_all(&dir);
             }
 
@@ -813,6 +829,10 @@ mod tests {
                 let result = resolve_program_in_path("fakeprog");
                 assert!(result.is_none(), "non-executable file must not be returned");
 
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }

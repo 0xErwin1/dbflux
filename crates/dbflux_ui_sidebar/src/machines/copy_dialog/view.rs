@@ -219,6 +219,10 @@ fn file_title_key(kind: dbflux_core::CarriedFileKind) -> &'static str {
 }
 
 impl CopyConnectionDialog {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn destination_row(
         &mut self,
         destination: &Destination,
@@ -410,6 +414,10 @@ impl CopyConnectionDialog {
             .child(modal_hint(dbflux_i18n::t!("machines.copy.name_hint"), cx))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn travels(&self, preview: &CopyPreview, would: bool, cx: &gpui::App) -> Div {
         let theme = cx.theme();
         let (success, warning) = (theme.success, theme.warning);

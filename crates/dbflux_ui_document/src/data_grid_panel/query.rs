@@ -249,6 +249,10 @@ impl DataGridPanel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn run_table_query(
         &mut self,
         profile_id: Uuid,
@@ -534,6 +538,10 @@ impl DataGridPanel {
     /// On success, sets `current_visual_spec` from `builder_draft_spec` and
     /// applies `project_aggregate_kinds` so aggregate result columns carry the
     /// correct `ColumnKind` for the chart engine.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn run_visual_query(
         &mut self,
         profile_id: Uuid,
@@ -752,6 +760,10 @@ impl DataGridPanel {
         .detach();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn run_collection_query(
         &mut self,
         profile_id: Uuid,
@@ -1250,6 +1262,10 @@ impl DataGridPanel {
     /// 2. `data_source == Table`
     /// 3. `fk_cache` is `Ready` with at least one FK
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn try_relational_filter(
         &mut self,
         profile_id: Uuid,

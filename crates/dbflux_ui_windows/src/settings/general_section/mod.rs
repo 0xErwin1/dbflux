@@ -162,6 +162,10 @@ pub(super) struct GeneralSection {
 impl EventEmitter<SectionFocusEvent> for GeneralSection {}
 
 impl GeneralSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new(
         app_state: Entity<AppStateEntity>,
         page: GeneralPage,

@@ -359,6 +359,10 @@ impl super::KeyValueDocument {
 
     /// Loads the selected key: through its ranged pane for sorted sets and
     /// streams when the driver supports it, otherwise with one `get_key`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn reload_selected_value(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.selected_key() else {
             self.selected_value = None;

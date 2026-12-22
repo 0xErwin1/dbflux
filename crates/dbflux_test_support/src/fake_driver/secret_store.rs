@@ -892,6 +892,10 @@ impl FakeSecretStore {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn create_parameter(&self, request: &SecretCreateRequest) -> Result<SecretCreated, DbError> {
         let name = &request.name;
         let reserved = name.trim_start_matches('/').to_ascii_lowercase();
@@ -1590,6 +1594,10 @@ fn label_current(mut secret: FakeSecret) -> FakeSecret {
 /// Six secrets, so the default page of four leaves a second page: a
 /// key/value secret with rotation, a secret managed by another service, a
 /// plaintext one, a binary one, one pending deletion and one more key/value.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fake_flat_secrets() -> Vec<FakeSecret> {
     let rotation = SecretRotation {
         enabled: true,

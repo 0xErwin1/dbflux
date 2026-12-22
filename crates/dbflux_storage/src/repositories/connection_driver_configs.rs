@@ -121,6 +121,10 @@ impl ConnectionDriverConfigDto {
     }
 
     /// Converts a DbConfig to this DTO.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn from_db_config(profile_id: String, config: &DbConfig) -> Self {
         let mut dto = Self::new(profile_id, db_kind_to_str(config.kind()));
 
@@ -460,6 +464,10 @@ impl ConnectionDriverConfigDto {
     }
 
     /// Converts this DTO back to a DbConfig.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn to_db_config(&self) -> Option<DbConfig> {
         let kind = str_to_db_kind(&self.config_key)?;
 
@@ -1074,6 +1082,10 @@ impl ConnectionDriverConfigsRepository {
     }
 
     /// Upserts a driver config (insert or update by profile_id).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn upsert(&self, config: &ConnectionDriverConfigDto) -> Result<(), StorageError> {
         self.conn()
             .execute(

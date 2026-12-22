@@ -26,6 +26,10 @@ impl CommandDispatcher for Workspace {
 impl Workspace {
     /// The whole dispatch path: `Some(handled)` when a branch or a domain
     /// claims `cmd`, `None` when nothing routes it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn route_command(
         &mut self,
         cmd: Command,

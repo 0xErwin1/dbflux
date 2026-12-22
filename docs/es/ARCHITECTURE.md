@@ -1093,7 +1093,7 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
   como una carpeta "Routines" por schema cuando el driver activa la capability
   `ROUTINES` y puebla el seam `schema_routines`. La UI renderiza la carpeta de
   forma genérica; no hace casos especiales para ningún driver.
-- Sidebar dock: `crates/dbflux_ui/src/ui/dock/sidebar_dock.rs` sigue siendo
+- Sidebar dock: `crates/dbflux_ui/src/ui/dock/sidebar_dock/mod.rs` sigue siendo
   contraíble y redimensionable mediante ToggleSidebar (Ctrl+B), y gestiona la
   vista temporal por separado de la elección explícita de contraer.
 - El árbol de conexiones recorre una sola proyección: `SchemaSnapshot::database_layout`
@@ -1994,18 +1994,18 @@ IA con una capa completa de gobernanza:
 
 - PostgreSQL: cliente `tokio-postgres` con TLS opcional, soporte de cancelación,
   carga perezosa de schema, y modo de conexión por URI
-  (crates/dbflux_driver_postgres/src/driver.rs).
+  (crates/dbflux_driver_postgres/src/driver/mod.rs).
 - MySQL/MariaDB: crate `mysql` con arquitectura de conexión dual (sync para
   schema, async para queries), carga perezosa de schema, y modo de conexión por
-  URI (crates/dbflux_driver_mysql/src/driver.rs).
+  URI (crates/dbflux_driver_mysql/src/driver/mod.rs).
 - SQLite: conexiones basadas en archivo con `rusqlite` y carga perezosa de
-  schema (crates/dbflux_driver_sqlite/src/driver.rs).
+  schema (crates/dbflux_driver_sqlite/src/driver/mod.rs).
 - Microsoft SQL Server: cliente TDS `tiberius` con modos TLS
   (`off`/`on`/`required`), SSH tunneling, lookup de named-instance vía SQL
   Browser, introspección multi-database/multi-schema vía queries calificadas al
   catálogo `sys.*`, CRUD con `OUTPUT INSERTED.*` / `OUTPUT DELETED.*`, y
   cancelación cooperativa vía side-channel `KILL <spid>` con restauración
-  automática de sesión (crates/dbflux_driver_mssql/src/driver.rs).
+  automática de sesión (crates/dbflux_driver_mssql/src/driver/mod.rs).
 - MongoDB: driver async `mongodb` con manejo de BSON, query parser para la
   sintaxis `db.collection.method()`, descubrimiento de collection/index, CRUD de
   documents, generación de shell query, y soporte de descripción de collection
@@ -2013,7 +2013,7 @@ IA con una capa completa de gobernanza:
   (crates/dbflux_driver_mongodb/src/driver.rs).
 - Redis: driver `redis` con API key-value para todos los tipos de Redis,
   comandos variádicos, soporte de keyspace, key scanning, y generación de
-  comandos (crates/dbflux_driver_redis/src/driver.rs).
+  comandos (crates/dbflux_driver_redis/src/driver/mod.rs).
 - DynamoDB: driver `aws-sdk-dynamodb` con soporte de AWS profile/region para
   DynamoDB remoto, más override de endpoint opcional para emuladores locales y
   tests (crates/dbflux_driver_dynamodb/src/driver.rs).
@@ -2036,7 +2036,7 @@ IA con una capa completa de gobernanza:
 - DuckDB: driver `duckdb` incluido para archivos, bases en memoria y catálogos
   DuckLake, con una instancia compartida por archivo, un catálogo por database,
   cancelación de queries y transactions de solo lectura
-  (crates/dbflux_driver_duckdb/src/connection.rs).
+  (crates/dbflux_driver_duckdb/src/connection/mod.rs).
 - Amazon S3: driver `aws-sdk-s3` con AWS profile/SSO o credenciales estáticas,
   override de endpoint y direccionamiento path-style para endpoints compatibles
   con S3 (Cloudflare R2, MinIO), CRUD de bucket/object, URLs presignadas, y

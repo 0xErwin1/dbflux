@@ -247,6 +247,10 @@ impl ObjectBrowserDocument {
 
     /// The header row: up a level, the path, the prefix filter, the List and
     /// Tree switch, Upload, New folder and the primary Refresh.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_loading = self.state == DocumentState::Loading;
         let tree_mode_on = self.tree.is_tree_mode();
@@ -454,6 +458,10 @@ impl ObjectBrowserDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_row(&self, row: &VisibleRow, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         // Built before the theme borrow: the chevron installs a listener and
         // so needs `cx` mutably.
@@ -742,6 +750,10 @@ impl ObjectBrowserDocument {
 }
 
 impl Render for ObjectBrowserDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Both of these need a `Window` that the background continuations that
         // queued them never had: building the editor's buffer, and resuming a

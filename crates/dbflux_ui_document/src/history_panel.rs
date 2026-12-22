@@ -695,6 +695,10 @@ impl HistoryPanel {
             .child(text)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_list(
         &self,
         rename_input: &Entity<InputState>,

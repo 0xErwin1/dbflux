@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for the proposal. Please apply the relevant `*:feature` label and any
         subsystem / driver labels — see
-        [CONTRIBUTING.md → Label Guide](../blob/main/CONTRIBUTING.md#label-guide).
+        [CONTRIBUTING.md → Label Guide](https://github.com/0xErwin1/dbflux/blob/main/CONTRIBUTING.md#label-guide).
 
   - type: textarea
     id: problem

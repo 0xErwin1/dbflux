@@ -879,6 +879,10 @@ impl Sidebar {
         self.rebuild_tree_with_overrides(cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn handle_connection_per_database_click(
         &mut self,
         profile_id: Uuid,
@@ -1098,6 +1102,10 @@ impl Sidebar {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn refresh_schema_object(&mut self, item_id: &str, cx: &mut Context<Self>) {
         if matches!(parse_node_id(item_id), Some(SchemaNodeId::Table { .. })) {
             self.refresh_table_details_via_coordinator(item_id, cx);

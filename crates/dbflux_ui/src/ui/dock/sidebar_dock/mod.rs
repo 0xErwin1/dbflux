@@ -310,6 +310,10 @@ impl SidebarDock {
 }
 
 impl Render for SidebarDock {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_default_width(cx);
         let now = cx.background_executor().now();

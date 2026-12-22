@@ -775,6 +775,10 @@ impl DataGridPanel {
     /// Computes distributions from a bounded sample of rows and merges them
     /// into the profile. It reads table data, so it runs only from its button
     /// and leaves an audit event.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn sample_table_profile(&mut self, cx: &mut Context<Self>) {
         let (Some(connection), Some(table), Some(profile), Some(view)) = (
             self.table_view_connection(cx),

@@ -98,6 +98,10 @@ fn wait_for_postgres(tunnel_port: u16, timeout: Duration) {
             postgres::NoTls,
         ) {
             Ok(mut client) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = client.simple_query("SELECT 1");
                 return;
             }
@@ -116,6 +120,10 @@ fn wait_for_postgres(tunnel_port: u16, timeout: Duration) {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn socks5_tunnel_connects_to_postgres() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = env_logger::try_init();
 
     let (_pg_container, pg_port) = start_postgres();
@@ -160,6 +168,10 @@ fn socks5_tunnel_connects_to_postgres() {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn socks5_tunnel_with_auth_connects_to_postgres() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = env_logger::try_init();
 
     let (_pg_container, pg_port) = start_postgres();
@@ -201,6 +213,10 @@ fn socks5_tunnel_with_auth_connects_to_postgres() {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn socks5_tunnel_wrong_auth_fails() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = env_logger::try_init();
 
     let (_pg_container, pg_port) = start_postgres();
@@ -223,6 +239,10 @@ fn socks5_tunnel_wrong_auth_fails() {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn socks5_tunnel_unreachable_target_fails() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = env_logger::try_init();
 
     let (_proxy_container, proxy_port) = start_socks5_proxy();
@@ -242,6 +262,10 @@ fn socks5_tunnel_unreachable_target_fails() {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn socks5_tunnel_multiple_connections() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = env_logger::try_init();
 
     let (_pg_container, pg_port) = start_postgres();
@@ -285,6 +309,10 @@ fn socks5_tunnel_multiple_connections() {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn socks5_tunnel_drops_cleanly() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = env_logger::try_init();
 
     let (_pg_container, pg_port) = start_postgres();
@@ -341,6 +369,10 @@ fn start_tinyproxy() -> (testcontainers::Container<GenericImage>, u16) {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn http_connect_tunnel_to_postgres() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = env_logger::try_init();
 
     let (_pg_container, pg_port) = start_postgres();

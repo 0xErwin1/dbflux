@@ -1304,6 +1304,10 @@ impl VimBinding {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn handle_command_key<H: VimHost>(
         &mut self,
         event: &KeyDownEvent,
@@ -1592,6 +1596,10 @@ impl VimBinding {
         true
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn apply_vim_command<H: VimHost>(
         &mut self,
         command: VimCommand,

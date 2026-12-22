@@ -302,6 +302,10 @@ impl AuditDocument {
             })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_toolbar(
         &mut self,
         _window: &mut Window,
@@ -536,6 +540,10 @@ impl AuditDocument {
     /// The timeline strip: one bar per time bucket, errors stacked on the
     /// rest of the events, and a legend. Dragging across bars zooms the
     /// time range to them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let events_color = theme.primary;
@@ -840,6 +848,10 @@ impl AuditDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_event_row(
         &mut self,
         row_index: usize,
@@ -1189,6 +1201,10 @@ impl AuditDocument {
         spaced.replace("{  }", "{}")
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_inline_detail(
         &mut self,
         event: AuditEventDto,
@@ -1369,6 +1385,10 @@ impl AuditDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_external_inline_detail(
         &mut self,
         event: AuditEventDto,

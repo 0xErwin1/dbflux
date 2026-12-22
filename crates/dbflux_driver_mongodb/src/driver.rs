@@ -1017,6 +1017,10 @@ impl CombinedPemFile {
 
 impl Drop for CombinedPemFile {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -3654,6 +3658,10 @@ fn collect_cursor_documents(
     Ok(documents)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn execute_mongo_query(
     client: &Client,
     db: &Database,
@@ -3996,6 +4004,10 @@ fn execute_mongo_query(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn execute_db_operation(
     client: &Client,
     db: &Database,
@@ -5778,6 +5790,10 @@ mod tests {
 
         impl Drop for TempDir {
             fn drop(&mut self) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = std::fs::remove_dir_all(&self.path);
             }
         }

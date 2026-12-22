@@ -271,6 +271,10 @@ pub fn menu_row(
 ///
 /// The ring only paints while focus is visible in the window, so a row reached
 /// by the pointer never wears it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn menu_row_with_ring(
     id: impl Into<ElementId>,
     item: &MenuItem,

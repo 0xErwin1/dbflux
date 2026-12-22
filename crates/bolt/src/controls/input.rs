@@ -229,6 +229,10 @@ impl Input {
 }
 
 impl RenderOnce for Input {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let chamfered = self.appearance;
         let w_full = self.w_full;

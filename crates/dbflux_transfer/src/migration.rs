@@ -99,6 +99,10 @@ pub enum MigrationOutcome {
 /// estimated_total_in_table)` after each written chunk of any table, where
 /// `plan_index` refers to the resolved (post-ordering) sequence, not the
 /// caller's original `plans` order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn run_migration(
     source_connection: &Arc<dyn Connection>,
     target_connection: &Arc<dyn Connection>,

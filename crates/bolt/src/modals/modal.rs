@@ -551,6 +551,10 @@ fn report_missing_seams(cx: &mut App) {
 }
 
 impl RenderOnce for Modal {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         report_missing_seams(cx);
 

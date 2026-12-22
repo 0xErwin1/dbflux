@@ -40,6 +40,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Repository contracts from AGENTS.md that read files only: manifests, CI,
+  # documentation and source layout. Not gated on the Rust scope, because a
+  # docs-only change is exactly what the translation and link checks guard.
+  contracts:
+    name: Repository contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # docs-translations compares the pull request with its base commit.
+          fetch-depth: 0
+
+      - name: Test the contract checkers
+        run: python3 -m unittest -v scripts/test_repo_contracts.py scripts/test_source_layout.py scripts/test_docs_translations.py
+
+      - name: Check repository contracts
+        run: python3 scripts/lint.py repo-contracts
+
+      - name: Check source layout
+        run: python3 scripts/lint.py source-layout
+
+      # On a pull request an English page must change together with its
+      # existing translations; other events only check the structure.
+      - name: Check documentation translations
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            python3 scripts/lint.py docs-translations --base "$BASE_SHA"
+          else
+            python3 scripts/lint.py docs-translations
+          fi
+
   changes:
     name: Detect change scope
     runs-on: ubuntu-latest

@@ -143,7 +143,7 @@ suite safe.
 - **SQL Server**: `ssl_mode = "required"` and named-instance routing are not
   covered by the live suite (self-signed test cert, no SQL Browser sidecar);
   both paths are covered by unit tests in
-  `crates/dbflux_driver_mssql/src/driver.rs::tests`. See the SQL Server
+  `crates/dbflux_driver_mssql/src/driver/mod.rs::tests`. See the SQL Server
   specifics below.
 - **Redshift**: the selected introspection tests that need fixtures (`DBFLUX_TEST_REDSHIFT_EMPTY_SCHEMA`, `_TABLE`, `_PK_TABLE`, `_SUPER_TABLE`/`_SUPER_COLUMN`) **fail** — via `.expect(...)` panics, not skips — when those variables are absent; set them (or filter those tests out) before running the suite.
 - Every suite exercises driver **source** under `cargo test`; none exercise
@@ -220,4 +220,4 @@ Coverage includes:
 suite: the test image ships a self-signed cert (so strict-validation paths
 would fail by design) and only the default `MSSQLSERVER` instance is exposed
 (no SQL Browser sidecar). Both paths are covered by unit tests in
-`crates/dbflux_driver_mssql/src/driver.rs::tests`.
+`crates/dbflux_driver_mssql/src/driver/mod.rs::tests`.

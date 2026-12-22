@@ -87,6 +87,10 @@ fn assert_columns_equal(bulk: &ColumnInfo, per_table: &ColumnInfo, context: &str
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn schema_columns_bulk_matches_table_details_and_resolves_out_of_search_path_enums()
 -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
@@ -268,6 +272,10 @@ fn schema_columns_bulk_matches_table_details_and_resolves_out_of_search_path_enu
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn schema_indexes_and_foreign_keys_bulk_match_table_details_including_partitioned_parent()
 -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
@@ -486,6 +494,10 @@ fn schema_indexes_and_foreign_keys_bulk_match_table_details_including_partitione
 /// - a UNIQUE constraint is still reported and a primary key is not.
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn schema_foreign_keys_pair_positionally_and_constraint_text_is_pinned() -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let connection = connect_postgres(uri)?;

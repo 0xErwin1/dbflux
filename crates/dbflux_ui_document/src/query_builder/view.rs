@@ -278,6 +278,10 @@ fn render_body(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_sections(
     panel: &mut QueryBuilderPanel,
     theme: &Theme,
@@ -664,6 +668,10 @@ fn render_preview_body(
 // Footer
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_footer(
     panel: &mut QueryBuilderPanel,
     theme: &Theme,

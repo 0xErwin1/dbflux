@@ -321,6 +321,10 @@ impl BucketsTableDocument {
     }
 
     /// Renders the modal, or nothing when it is closed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_new_bucket_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = self.new_bucket.as_ref() else {
             return div().into_any_element();

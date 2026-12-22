@@ -201,6 +201,10 @@ impl CompletionEvidence {
         self.completed.load(Ordering::Relaxed) && !self.failed.load(Ordering::Relaxed)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn observe_json(&self, value: &serde_json::Value) {
         use serde_json::Value;
         let array = |key| value.get(key).is_some_and(Value::is_array);

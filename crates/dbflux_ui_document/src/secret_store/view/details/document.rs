@@ -249,6 +249,10 @@ impl SecretView {
     /// A tab that has no summary yet: the secret is still being described, or
     /// the describe failed. It says which, keeps Refresh, and offers a retry,
     /// so a new tab is never blank.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_document_pending(&mut self, subtitle: String, cx: &mut Context<Self>) -> AnyElement {
         let Some(name) = self.name.clone() else {
             return div().flex_1().into_any_element();

@@ -1411,6 +1411,10 @@ fn keeps_bytes(saved: &[u8], original: &[u8], is_last_of_file: bool) -> bool {
 /// One random case: a file of a random dialect, read whole or in part,
 /// random pending changes, and a random edit of its raw text. Returns false
 /// when the edit is refused, which is checked by its own tests.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn random_case(cx: &mut TestAppContext, case: usize) -> bool {
     let seed = 0x9E37_79B9_7F4A_7C15 ^ (case as u64 + 1);
     let mut random = Random(seed);

@@ -578,6 +578,10 @@ impl ReplaceRemoteSecretDialog {
 }
 
 impl Render for ReplaceRemoteSecretDialog {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(target) = self.target.clone().filter(|_| self.visible) else {
             return div().into_any_element();

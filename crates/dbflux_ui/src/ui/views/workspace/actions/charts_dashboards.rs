@@ -343,6 +343,10 @@ impl Workspace {
     /// This method does not inspect `driver_id`; capability gating for the
     /// import affordance is handled separately in the import flow.
     #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn open_dashboard(
         &mut self,
         dashboard_id: uuid::Uuid,
@@ -623,6 +627,10 @@ impl Workspace {
     /// `DashboardPanel { kind: Divider }` per text widget, upserts a new
     /// `Dashboard` and its panel set, then opens the dashboard in a new tab.
     /// This method does not inspect `driver_id`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn run_dashboard_import(
         &mut self,
         json: String,
@@ -1009,6 +1017,10 @@ impl Workspace {
     /// Build the ephemeral `DashboardDocument` from parsed widget specs and open
     /// it. In-memory only — no `SavedChart`/`Dashboard`/panel rows are written.
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn open_remote_dashboard_document(
         &mut self,
         dashboard_id: uuid::Uuid,
@@ -1877,6 +1889,10 @@ impl Workspace {
     /// Build a new SavedChart from a metric selection, persist it, and append
     /// it as a panel to the target dashboard.
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::ui::views::workspace) fn on_create_panel_from_metric(
         &mut self,
         dashboard_id: uuid::Uuid,

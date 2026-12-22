@@ -388,6 +388,10 @@ impl Sidebar {
         self.close_child_picker(cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn render_child_picker_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let app: &App = cx;
         let theme = app.theme();

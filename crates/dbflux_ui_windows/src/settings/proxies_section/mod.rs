@@ -109,6 +109,10 @@ impl ProxiesSection {
         cx.emit(SectionPortabilityEvent::OpenImport);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,

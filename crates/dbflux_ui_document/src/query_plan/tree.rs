@@ -171,6 +171,10 @@ impl PlanView {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_tree_header(
         &self,
         columns: PlanColumns,

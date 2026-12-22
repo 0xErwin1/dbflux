@@ -333,6 +333,10 @@ impl RedisDriver {
         Self
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_direct(
         &self,
         params: DirectConnectParams<'_>,
@@ -474,6 +478,10 @@ impl RedisDriver {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_with_uri(
         &self,
         params: UriConnectParams<'_>,
@@ -1310,6 +1318,10 @@ impl RedisConnection {
                 && keyspace != active
                 && let Some(db) = active
             {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = select_db(conn, db);
             }
 
@@ -3849,6 +3861,10 @@ fn gate_decision(size_bytes: u64, max_value_bytes: Option<u64>) -> SizeGateDecis
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fetch_key_payload(
     conn: &mut dyn redis::ConnectionLike,
     key: &str,

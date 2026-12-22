@@ -97,6 +97,10 @@ impl ConnectionManagerWindow {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn validate_form(&mut self, require_name: bool, cx: &mut Context<Self>) -> bool {
         self.validation_errors.clear();
 
@@ -554,6 +558,10 @@ impl ConnectionManagerWindow {
         ssh_shared::get_ssh_secret(self.access.ssh_auth_method, &passphrase, &password)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The window closes when the row write lands. A second save asked for
         // while it is in flight would write the same profile twice.
@@ -827,6 +835,10 @@ impl ConnectionManagerWindow {
         window.remove_window();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.test_status == TestStatus::Testing {
             return;

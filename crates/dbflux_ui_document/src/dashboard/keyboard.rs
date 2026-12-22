@@ -603,6 +603,10 @@ impl DashboardDocument {
     }
 
     /// The actions of the selected panel, as its menu and keys offer them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn selected_panel_actions(&self, context: ContextId) -> Vec<PaneAction> {
         let Some((_, slot)) = self.selected_slot() else {
             return Vec::new();

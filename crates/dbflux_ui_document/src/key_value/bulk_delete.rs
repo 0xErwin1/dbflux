@@ -155,6 +155,10 @@ impl super::KeyValueDocument {
 
     /// Opens the confirmation for the current pattern and type filter and
     /// starts the full scan that counts the matches.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn open_bulk_delete(&mut self, cx: &mut Context<Self>) {
         self.bulk_actions_open = false;
 
