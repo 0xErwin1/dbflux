@@ -1071,9 +1071,14 @@ fn a_desktop_ca_path_is_not_kept_with_the_copied_proxy() {
     saved.ca_certificate_path = Some("/home/jon/certs/corp-ca.crt".to_string());
     let profile = profile_through_proxy(&saved);
 
-    let normalized =
-        normalize_with_inline_access(profile, vec![], None, declared(None, Some(saved)))
-            .expect("the proxy is carried");
+    let normalized = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(None, Some(saved)),
+        &Default::default(),
+    )
+    .expect("the proxy is carried");
 
     let kept = normalized.proxy.expect("the proxy travels with the copy");
     assert_eq!(kept.ca_certificate_path, None);
