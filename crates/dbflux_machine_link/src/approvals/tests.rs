@@ -144,6 +144,7 @@ fn error(code: &str) -> OperatorReply {
         code: code.to_string(),
         message: "the machine says no".to_string(),
         confirmation: None,
+        file_kind: None,
     }
 }
 

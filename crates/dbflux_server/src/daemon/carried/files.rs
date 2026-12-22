@@ -120,7 +120,10 @@ impl CarriedRoot {
             paths: Vec::new(),
         };
         for (kind, content) in files {
-            let path = materialized.directory.join(kind.secret_name());
+            // The SQL Server driver picks the certificate format by extension.
+            let path = materialized
+                .directory
+                .join(format!("{}.pem", kind.secret_name()));
             write_private(&path, content.as_bytes()).map_err(|error| {
                 format!(
                     "cannot write the {} for the connection: {error}",

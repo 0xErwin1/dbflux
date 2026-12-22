@@ -5,31 +5,106 @@
 //! CA the VM's own tooling maintains). The daemon trusts such a file only when
 //! nobody who could swap it or read a private key out of it can: it is a
 //! regular file owned by root or by the daemon's user, writable by neither its
-//! group nor others, and — for a private key — readable by neither; the
-//! directory holding it must not let anyone replace it either. The same check
-//! runs when the copy arrives and again when the connection is made, because
-//! the file can change in between.
+//! group nor others, and — for a private key — readable by neither; no
+//! directory on the way to it may let anyone else replace what it holds; and
+//! it is not one of the daemon's own files. The same check runs when the copy
+//! arrives and again when the connection is made, because the file can change
+//! in between.
 
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dbflux_core::CarriedFileKind;
 
 const GROUP_OR_OTHERS_WRITE: u32 = 0o022;
 const GROUP_OR_OTHERS_ACCESS: u32 = 0o077;
+const STICKY: u32 = 0o1000;
 
-/// Checks `path` as the daemon's own user.
-pub(crate) fn validate_server_local(kind: CarriedFileKind, path: &str) -> Result<(), String> {
-    validate_server_local_as(dbflux_ipc::daemon_socket::current_uid(), kind, path)
+/// The directories the daemon keeps its own files in, which no profile may
+/// name a file of.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DaemonDirectories(Vec<PathBuf>);
+
+impl DaemonDirectories {
+    #[cfg(test)]
+    pub(crate) fn new(directories: Vec<PathBuf>) -> Self {
+        Self(directories)
+    }
+
+    /// The data, config, state and cache directories of this process, the
+    /// directory of the secret store, the carried-files directory and the
+    /// unit's credentials directory.
+    pub(crate) fn of_daemon(
+        store_path: &Path,
+        carried_directory: &Path,
+        credentials_directory: Option<&Path>,
+    ) -> Self {
+        let own_data = [
+            dirs::data_dir(),
+            dirs::config_dir(),
+            dirs::state_dir(),
+            dirs::cache_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|base| base.join("dbflux"));
+        // A bare file name resolves against the working directory. When that is
+        // `/`, protecting the parent would refuse every file, so only the
+        // store itself is protected there.
+        let store_directory =
+            std::path::absolute(store_path)
+                .ok()
+                .map(|store| match store.parent() {
+                    Some(parent) if parent.parent().is_some() => parent.to_path_buf(),
+                    _ => store,
+                });
+        // An empty path is a prefix of every path.
+        let credentials_directory = credentials_directory
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+
+        Self(
+            own_data
+                .chain(store_directory)
+                .chain(credentials_directory)
+                .chain([carried_directory.to_path_buf()])
+                .collect(),
+        )
+    }
+
+    /// Whether `resolved`, a canonical path, is inside one of them. Each is
+    /// resolved here, since it may not exist yet when the daemon starts.
+    pub(crate) fn contains(&self, resolved: &Path) -> bool {
+        self.0.iter().any(|directory| {
+            let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.clone());
+            resolved.starts_with(directory)
+        })
+    }
+}
+
+/// Checks `path` as the daemon's own user and returns the resolved file the
+/// check looked at, which is the one to open.
+pub(crate) fn validate_server_local(
+    directories: &DaemonDirectories,
+    kind: CarriedFileKind,
+    path: &str,
+) -> Result<PathBuf, String> {
+    validate_server_local_as(
+        dbflux_ipc::daemon_socket::current_uid(),
+        directories,
+        kind,
+        path,
+    )
 }
 
 /// Checks `path` as a daemon that runs as `daemon_uid`.
 pub(crate) fn validate_server_local_as(
     daemon_uid: u32,
+    directories: &DaemonDirectories,
     kind: CarriedFileKind,
     path: &str,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let named = Path::new(path);
     if !named.is_absolute() {
         return Err(format!(
@@ -37,7 +112,30 @@ pub(crate) fn validate_server_local_as(
              file's content with the copy, or name a file by its absolute path on the server"
         ));
     }
-    let resolved = std::fs::canonicalize(named).map_err(|error| match error.kind() {
+    // Climbing out of a daemon directory resolves only through an entry that
+    // exists, which would tell the entries of that directory apart.
+    if named
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "'{path}' goes up with '..'; name the file by its direct path on the server"
+        ));
+    }
+    let canonical = std::fs::canonicalize(named);
+    // Refused before anything else is told, so that the answer does not show
+    // which files the daemon's directories hold.
+    let located = match &canonical {
+        Ok(resolved) => resolved.clone(),
+        Err(_) => nearest_existing(named),
+    };
+    if directories.contains(&located) {
+        return Err(format!(
+            "'{path}' is inside the DBFlux server's own directories, which no connection may \
+             read; keep the file elsewhere, for example under /etc"
+        ));
+    }
+    let resolved = canonical.map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => format!(
             "'{path}' does not exist on this server; send the file's content with the copy, or \
              name a file that exists here"
@@ -71,24 +169,44 @@ pub(crate) fn validate_server_local_as(
         ));
     }
 
-    let directory = resolved
-        .parent()
-        .ok_or_else(|| format!("'{path}' has no directory"))?;
-    let directory_metadata = std::fs::metadata(directory).map_err(|error| {
-        format!("the directory of '{path}' cannot be inspected on this server: {error}")
-    })?;
-    if !trusted_owner(directory_metadata.uid(), daemon_uid)
-        || directory_metadata.mode() & GROUP_OR_OTHERS_WRITE != 0
-    {
-        return Err(format!(
-            "the directory of '{path}' is not owned by root or the daemon's user, or is writable \
-             by its group or by others, so the file could be replaced"
-        ));
-    }
+    check_ancestors(daemon_uid, &resolved, path)?;
 
     File::open(&resolved).map_err(|error| {
         format!("'{path}' cannot be read by the daemon (uid {daemon_uid}): {error}")
     })?;
+    Ok(resolved)
+}
+
+fn nearest_existing(named: &Path) -> PathBuf {
+    named
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())
+        .unwrap_or_else(|| named.to_path_buf())
+}
+
+/// Every directory above `resolved` must be one where only root or the daemon
+/// can replace an entry: a sticky directory of root, such as `/tmp`, lets
+/// others add entries but not replace the trusted one below it.
+pub(super) fn check_ancestors(daemon_uid: u32, resolved: &Path, path: &str) -> Result<(), String> {
+    for directory in resolved.ancestors().skip(1) {
+        let shown = directory.display();
+        let metadata = std::fs::metadata(directory).map_err(|error| {
+            format!("'{path}' is below '{shown}', which cannot be inspected: {error}")
+        })?;
+        let shared_but_sticky = metadata.uid() == 0 && metadata.mode() & STICKY != 0;
+        if !trusted_owner(metadata.uid(), daemon_uid)
+            || (metadata.mode() & GROUP_OR_OTHERS_WRITE != 0 && !shared_but_sticky)
+        {
+            return Err(format!(
+                "'{path}' is below '{shown}', which is not owned by root or the daemon's user, \
+                 or is writable by its group or by others (uid {}, mode {:04o}), so the file \
+                 could be replaced",
+                metadata.uid(),
+                metadata.mode() & 0o7777
+            ));
+        }
+    }
     Ok(())
 }
 

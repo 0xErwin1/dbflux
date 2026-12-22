@@ -1,6 +1,7 @@
 //! The operator server: its shared registries, the accept loop and the
 //! per-connection task (C2', C11).
 
+use crate::daemon::carried::local_path::DaemonDirectories;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -33,6 +34,8 @@ use crate::store::SecretStoreHandle;
 /// Serves the operator socket next to the agent socket.
 pub struct OperatorServer {
     pub(super) state: ServerState,
+    /// Where the daemon keeps its own files, which a copy may not name.
+    pub(super) directories: DaemonDirectories,
     pub(super) store: SecretStoreHandle,
     pub(super) limits: DaemonLimits,
     pub(super) budget: ConnectionBudget,
@@ -88,6 +91,7 @@ impl OperatorServer {
         let server_id = super::server_identity::load(state.profile_store_path.as_deref());
         Self {
             state,
+            directories: DaemonDirectories::default(),
             store,
             limits,
             budget,
@@ -107,6 +111,12 @@ impl OperatorServer {
             agent_sessions: None,
             server_id,
         }
+    }
+
+    /// The same server, refusing copies that name a file in `directories`.
+    pub(crate) fn with_daemon_directories(mut self, directories: DaemonDirectories) -> Self {
+        self.directories = directories;
+        self
     }
 
     /// The id this daemon hands out in its hello.
@@ -150,6 +160,7 @@ impl OperatorServer {
     pub(super) fn clone_shallow(&self) -> Self {
         Self {
             state: self.state.clone(),
+            directories: self.directories.clone(),
             store: self.store.clone(),
             limits: self.limits.clone(),
             budget: self.budget.clone(),

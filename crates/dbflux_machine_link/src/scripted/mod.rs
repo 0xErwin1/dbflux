@@ -175,6 +175,7 @@ pub fn unscripted(op: &OperatorOp) -> OperatorReply {
         code: error_code::INTERNAL.to_string(),
         message: format!("the scripted machine has no answer for {op:?}"),
         confirmation: None,
+        file_kind: None,
     }
 }
 

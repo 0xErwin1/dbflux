@@ -217,15 +217,10 @@ impl Gathered {
             secret.map(|secret| SecretValue::new(secret.expose_secret().to_string()))
         };
         // Each file the connection names is read here, off the foreground. A
-        // file that cannot be read stays a refusal of the copy; its content
-        // is never kept beside a refusal.
+        // file that cannot be read stays a refusal of the copy. The others
+        // are kept: using the machine's own file for that one lifts it.
         let (files, problems) = read_carried_files(&source);
         source.file_problems = problems;
-        let files = if source.file_problems.is_empty() {
-            files
-        } else {
-            Vec::new()
-        };
         let secrets = CopySecrets {
             password: value(password),
             ssh_secret: value(tunnel_secret),

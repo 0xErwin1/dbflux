@@ -43,14 +43,26 @@ pub struct FileProblemEntry {
 
 impl CopySource {
     /// The files the connection names that this computer reads and sends,
-    /// in the order the preview lists them. A kind declared as a file on the
-    /// machine is not among them: its path stays in the profile.
+    /// in the order the preview lists them. A kind the machine has its own
+    /// copy of is not among them: it is never opened here.
     pub fn carried_files(&self) -> Vec<CarriedFileRef> {
+        self.named_files()
+            .filter(|file| self.machine_path(file.kind).is_none())
+            .collect()
+    }
+
+    /// Every file the connection names, whichever machine's copy it uses.
+    pub(super) fn named_files(&self) -> impl Iterator<Item = CarriedFileRef> + '_ {
         CarriedFileKind::ALL
             .into_iter()
-            .filter(|kind| !self.server_local_files.contains(kind))
             .filter_map(|kind| self.path_of(kind).map(|path| CarriedFileRef { kind, path }))
-            .collect()
+    }
+
+    pub(super) fn machine_path(&self, kind: CarriedFileKind) -> Option<&str> {
+        self.server_local_files
+            .iter()
+            .find(|file| file.kind == kind)
+            .map(|file| file.path.as_str())
     }
 
     fn path_of(&self, kind: CarriedFileKind) -> Option<String> {

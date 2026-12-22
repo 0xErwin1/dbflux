@@ -47,10 +47,18 @@ pub mod test_host {
         cx.update(crate::keymap::init_keymap);
         cx.update(dbflux_components::modals::modal::install_modal_seams);
 
-        let (host, window) = cx.add_window_view(|window, cx| Host {
-            outside: cx.focus_handle(),
-            modal: cx.new(|cx| build(window, cx)),
+        // Every window of the app renders under `Root`, which handles Tab.
+        let mut host = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Host {
+                outside: cx.focus_handle(),
+                modal: cx.new(|cx| build(window, cx)),
+            });
+            host = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
         });
+        #[allow(clippy::expect_used, reason = "test helper")]
+        let host = host.expect("the host is built with the window");
 
         let (modal, outside) = window.update(|window, cx| {
             let host = host.read(cx);

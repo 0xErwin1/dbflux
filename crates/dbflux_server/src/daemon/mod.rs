@@ -290,13 +290,19 @@ async fn start_serving(
     // connect path, the agents' and the operator's, asks this transport how a
     // profile reaches its database and hands the driver a stream.
     let proxy_ca = read_proxy_ca(settings)?;
+    let directories = carried::local_path::DaemonDirectories::of_daemon(
+        settings.store_path(),
+        settings.carried_directory(),
+        credentials_directory.as_deref(),
+    );
     let transports = std::sync::Arc::new(
         transport::DaemonTransports::new(
             &state,
             store.clone(),
             settings.carried_directory().to_path_buf(),
         )
-        .with_proxy_ca_pem(proxy_ca),
+        .with_proxy_ca_pem(proxy_ca)
+        .with_daemon_directories(directories.clone()),
     );
     // Files an earlier run materialized for its connections are gone with
     // those connections; whatever is left is stale and holds key material. A
@@ -318,6 +324,7 @@ async fn start_serving(
     let limits: DaemonLimits = settings.limits().clone();
     let server = DaemonServer::new(state.clone(), limits.clone());
     let operator_server = crate::operator::OperatorServer::new(state, store, limits)
+        .with_daemon_directories(directories)
         .with_agent_sessions(std::sync::Arc::new(server.clone()));
     Ok(Running {
         agent_socket,

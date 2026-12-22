@@ -62,8 +62,8 @@ pub use connector::{Connector, ExitReport, SshConnector, Transport, TransportPro
 pub use copy::{
     BastionLine, CarriedFileRef, CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource,
     DriverGap, DriverSupport, FileLine, FileProblem, FileProblemEntry, HookCounts, ProfileLine,
-    ProxyLine, ReferenceKind, Refusal, TlsLine, TunnelLine, build_copy_op, count_hooks,
-    interpret_copy_reply, read_carried_file, read_carried_files,
+    ProxyLine, ReferenceKind, Refusal, TlsLine, TunnelLine, build_copy_op, count_hooks, field_of,
+    interpret_copy_reply, is_machine_path, read_carried_file, read_carried_files,
 };
 pub use enrollment::{
     ConfirmationProblem, EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment,
