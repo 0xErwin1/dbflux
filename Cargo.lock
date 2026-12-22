@@ -4208,6 +4208,7 @@ dependencies = [
  "dbflux_proxy",
  "dbflux_ssh",
  "dbflux_storage",
+ "dbflux_telemetry",
  "dirs 6.0.0",
  "getrandom 0.3.4",
  "libc",

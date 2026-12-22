@@ -19,6 +19,90 @@ pub enum Feature {
     ScriptRun,
     McpTool,
     SchemaInspect,
+    LinkedMachine,
+    RemoteQuery,
+    MachineApproval,
+    CopyToMachine,
+}
+
+impl Feature {
+    pub const ALL: [Self; 10] = [
+        Self::QueryRun,
+        Self::VisualQueryBuilder,
+        Self::DashboardOpen,
+        Self::ScriptRun,
+        Self::McpTool,
+        Self::SchemaInspect,
+        Self::LinkedMachine,
+        Self::RemoteQuery,
+        Self::MachineApproval,
+        Self::CopyToMachine,
+    ];
+}
+
+/// Sender kind. A desktop omits the wire key, so every event a desktop sends
+/// without the optional identity fields stays byte-identical to the original
+/// contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Client {
+    #[default]
+    Desktop,
+    Server,
+}
+
+/// Most server ids one event may list; the rest are counted in `servers_total`.
+pub const MAX_SERVERS_PER_EVENT: usize = 8;
+const SERVERS_TOTAL_MAX: u16 = 10_000;
+
+/// Who is sending and which optional identity fields ride along. The default is
+/// a plain desktop with nothing extra. A server sends `client` and its
+/// `server_id` (its install id) on every kind; a desktop sends `account_id`,
+/// `servers` and `servers_total` on the Basic report only.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Origin {
+    client: Client,
+    account_id: Option<Uuid>,
+    servers: Vec<Uuid>,
+    servers_total: u16,
+}
+impl Origin {
+    pub fn server() -> Self {
+        Self {
+            client: Client::Server,
+            ..Self::default()
+        }
+    }
+    pub fn with_account(mut self, account_id: Uuid) -> Self {
+        self.account_id = Some(account_id);
+        self
+    }
+    /// `listed` is at most [`MAX_SERVERS_PER_EVENT`] distinct ids; `total` is how
+    /// many distinct servers the desktop has seen, never fewer than listed.
+    pub fn with_servers(mut self, listed: Vec<Uuid>, total: u16) -> Self {
+        self.servers = listed;
+        self.servers_total = total;
+        self
+    }
+    fn validate(&self) -> Result<(), ProtocolError> {
+        let mut distinct = std::collections::HashSet::new();
+        if self.servers.len() > MAX_SERVERS_PER_EVENT
+            || usize::from(self.servers_total) < self.servers.len()
+            || self.servers_total > SERVERS_TOTAL_MAX
+            || !self
+                .servers
+                .iter()
+                .all(|id| valid_uuid(*id) && distinct.insert(*id))
+            || self.account_id.is_some_and(|id| !valid_uuid(id))
+        {
+            return Err(ProtocolError);
+        }
+        let reports_servers = self.servers_total != 0;
+        if self.client == Client::Server && (self.account_id.is_some() || reports_servers) {
+            return Err(ProtocolError);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,6 +198,12 @@ enum Payload {
         system_language: String,
         country: String,
         features: BTreeMap<Feature, u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account_id: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        servers: Option<Vec<Uuid>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        servers_total: Option<u16>,
     },
 }
 
@@ -127,6 +217,10 @@ struct Event {
     channel: Channel,
     os: Platform,
     arch: Architecture,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client: Option<Client>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_id: Option<Uuid>,
     #[serde(flatten)]
     payload: Payload,
 }
@@ -396,6 +490,11 @@ struct WireEvent {
     system_language: Option<String>,
     country: Option<String>,
     features: Option<BTreeMap<Feature, u16>>,
+    client: Option<Client>,
+    server_id: Option<Uuid>,
+    account_id: Option<Uuid>,
+    servers: Option<Vec<Uuid>>,
+    servers_total: Option<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -434,7 +533,23 @@ fn decode_event(json: &str) -> Result<DecodedEvent, ProtocolError> {
     let delivery_id = wire_uuid(&value["delivery_id"])?;
     let sent_at = wire_time(&value["sent_at"])?;
     require_string_fields(&value, &["schema", "event", "channel", "os", "arch"])?;
-    let keys = value.as_object().ok_or(ProtocolError)?.len();
+    let object = value.as_object().ok_or(ProtocolError)?;
+    for key in ["client", "server_id", "account_id"] {
+        if object.get(key).is_some_and(|value| !value.is_string()) {
+            return Err(ProtocolError);
+        }
+    }
+    for key in ["server_id", "account_id"] {
+        if let Some(id) = object.get(key) {
+            wire_uuid(id)?;
+        }
+    }
+    if let Some(servers) = object.get("servers") {
+        for id in servers.as_array().ok_or(ProtocolError)? {
+            wire_uuid(id)?;
+        }
+    }
+    let keys = object.len();
     let wire: WireEvent = serde_json::from_value(value).map_err(|_| ProtocolError)?;
     if wire.install_id != install_id || wire.delivery_id != delivery_id || wire.sent_at != sent_at {
         return Err(ProtocolError);
@@ -443,12 +558,40 @@ fn decode_event(json: &str) -> Result<DecodedEvent, ProtocolError> {
 }
 
 /// Checks the field set and the Basic dimensions that belong to the event kind.
-fn validated_kind(decoded: &DecodedEvent) -> Result<EventKind, ProtocolError> {
+/// The key count is deliberate: nine required keys, plus the Basic dimensions
+/// for a report, plus exactly the optional identity keys that are present.
+fn validated_kind(decoded: &DecodedEvent, install_id: Uuid) -> Result<EventKind, ProtocolError> {
     let wire = &decoded.wire;
+    let server = wire.client == Some(Client::Server);
+    if wire.server_id.is_some_and(|id| !server || id != install_id) {
+        return Err(ProtocolError);
+    }
+    let identity_keys = usize::from(wire.client.is_some()) + usize::from(wire.server_id.is_some());
     match wire.event {
         // Active carries exactly the ping shape: identity and platform only.
-        EventKind::Ping | EventKind::Active if decoded.keys == 9 => Ok(wire.event),
-        EventKind::Basic if decoded.keys == 12 => {
+        EventKind::Ping | EventKind::Active if decoded.keys == 9 + identity_keys => Ok(wire.event),
+        EventKind::Basic => {
+            let account = usize::from(wire.account_id.is_some());
+            let servers =
+                usize::from(wire.servers.is_some()) + usize::from(wire.servers_total.is_some());
+            if decoded.keys != 12 + identity_keys + account + servers {
+                return Err(ProtocolError);
+            }
+            if wire.servers.is_some() != wire.servers_total.is_some()
+                || (server && (account + servers) != 0)
+            {
+                return Err(ProtocolError);
+            }
+            if let (Some(listed), Some(total)) = (&wire.servers, wire.servers_total) {
+                let distinct: std::collections::HashSet<_> = listed.iter().collect();
+                if listed.len() > MAX_SERVERS_PER_EVENT
+                    || distinct.len() != listed.len()
+                    || usize::from(total) < listed.len()
+                    || total > SERVERS_TOTAL_MAX
+                {
+                    return Err(ProtocolError);
+                }
+            }
             let language = wire.system_language.as_ref().ok_or(ProtocolError)?;
             let country = wire.country.as_ref().ok_or(ProtocolError)?;
             let features = wire.features.as_ref().ok_or(ProtocolError)?;
@@ -477,7 +620,7 @@ pub fn validate_payload(json: &str) -> Result<(), ProtocolError> {
     }) {
         return Err(ProtocolError);
     }
-    validated_kind(&decoded).map(|_| ())
+    validated_kind(&decoded, decoded.wire.install_id).map(|_| ())
 }
 
 fn valid_build(build: &Build) -> bool {
@@ -572,8 +715,13 @@ pub struct TelemetryState {
 }
 impl TelemetryState {
     pub fn new(_now: DateTime<Utc>) -> Self {
+        Self::with_install_id(Uuid::new_v4())
+    }
+    /// A fresh state for an identity that exists elsewhere: the headless
+    /// server's install id is its server id.
+    pub fn with_install_id(install_id: Uuid) -> Self {
         Self {
-            install_id: Uuid::new_v4(),
+            install_id,
             rotated_at: None,
             disclosure_dismissed: false,
             level: Level::Basic,
@@ -652,7 +800,11 @@ impl TelemetryState {
             {
                 return Err(ProtocolError);
             }
-            match (validated_kind(&decoded)?, delivery.basic, delivery.active) {
+            match (
+                validated_kind(&decoded, self.install_id)?,
+                delivery.basic,
+                delivery.active,
+            ) {
                 (EventKind::Ping, false, false)
                 | (EventKind::Active, false, true)
                 | (EventKind::Basic, true, false) => {}
@@ -708,7 +860,7 @@ impl TelemetryState {
         self.disclosure_dismissed && self.level == Level::Basic
     }
 
-    pub fn increment_batch(&mut self, counts: [(Feature, u16); 6]) {
+    pub fn increment_batch(&mut self, counts: [(Feature, u16); Feature::ALL.len()]) {
         if !self.counts_usage() {
             return;
         }
@@ -766,6 +918,23 @@ impl TelemetryState {
         locale: &str,
         country: Option<&str>,
     ) -> Result<(), ProtocolError> {
+        self.schedule_with(now, build, os, arch, locale, country, &Origin::default())
+    }
+    /// [`Self::schedule`] for a sender that adds identity fields: a server, or a
+    /// desktop reporting an account and the servers it has seen. An
+    /// inconsistent origin fails before anything changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_with(
+        &mut self,
+        now: DateTime<Utc>,
+        build: &Build,
+        os: Platform,
+        arch: Architecture,
+        locale: &str,
+        country: Option<&str>,
+        origin: &Origin,
+    ) -> Result<(), ProtocolError> {
+        origin.validate()?;
         self.validate()?;
         if !valid_build(build) || !(1..=9999).contains(&now.year()) {
             return Err(ProtocolError);
@@ -789,7 +958,7 @@ impl TelemetryState {
                 .iter()
                 .any(|delivery| !delivery.basic && !delivery.active && &delivery.build == build)
         {
-            candidate.queue(now, build, os, arch, Payload::Ping)?;
+            candidate.queue(now, build, os, arch, origin, Payload::Ping)?;
         }
         if candidate.level == Level::Minimal
             && !candidate.pending.iter().any(|delivery| delivery.active)
@@ -797,7 +966,7 @@ impl TelemetryState {
                 .last_active_success
                 .is_none_or(|last| now.signed_duration_since(last) >= Duration::days(7))
         {
-            candidate.queue(now, build, os, arch, Payload::Active)?;
+            candidate.queue(now, build, os, arch, origin, Payload::Active)?;
         }
         if candidate.level == Level::Basic
             && !candidate.pending.iter().any(|delivery| delivery.basic)
@@ -812,15 +981,20 @@ impl TelemetryState {
                 .unwrap_or("ZZ")
                 .to_string();
             let features = std::mem::take(&mut candidate.counters);
+            let reports_servers = origin.servers_total != 0;
             candidate.queue(
                 now,
                 build,
                 os,
                 arch,
+                origin,
                 Payload::Basic {
                     system_language: normalize_system_language(locale),
                     country,
                     features,
+                    account_id: origin.account_id,
+                    servers: reports_servers.then(|| origin.servers.clone()),
+                    servers_total: reports_servers.then_some(origin.servers_total),
                 },
             )?;
         }
@@ -833,6 +1007,7 @@ impl TelemetryState {
         build: &Build,
         os: Platform,
         arch: Architecture,
+        origin: &Origin,
         payload: Payload,
     ) -> Result<(), ProtocolError> {
         let id = Uuid::new_v4();
@@ -847,6 +1022,8 @@ impl TelemetryState {
             channel: build.channel,
             os,
             arch,
+            client: (origin.client == Client::Server).then_some(Client::Server),
+            server_id: (origin.client == Client::Server).then_some(self.install_id),
             payload,
         };
         let json = serde_json::to_string(&event).map_err(|_| ProtocolError)?;

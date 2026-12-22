@@ -43,6 +43,10 @@ async fn the_spawned_process_gets_the_exact_argv_a_clean_environment_and_speaks_
             .expect("handshake through the process");
 
     assert_eq!(hello.server_version, "stand-in");
+    assert_eq!(
+        hello.server_id, None,
+        "a server that predates server_id sends none"
+    );
     drop(client);
     let seen: Vec<String> = fs::read_to_string(format!("{}.args", log.display()))
         .expect("args")

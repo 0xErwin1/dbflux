@@ -30,6 +30,8 @@ mod proxy;
 #[cfg(feature = "postgres")]
 mod schema;
 #[cfg(feature = "postgres")]
+mod server_identity;
+#[cfg(feature = "postgres")]
 mod store_status;
 #[cfg(feature = "postgres")]
 mod t9b3_probes;

@@ -28,6 +28,7 @@ mod confirmations;
 mod health;
 mod remote;
 mod transport;
+mod usage;
 
 pub use audit_notices::AuditNotices;
 pub use confirmations::{PendingConfirmation, RemoteConfirmations};
@@ -36,6 +37,7 @@ pub use dbflux_machine_link::{LinkEvent, PinProblem, StoreView, UnreachableReaso
 pub use health::{MachineHealth, MachineHealthWatch};
 pub use remote::{RemoteProfileEntry, RemoteProfiles};
 pub use transport::MachineTransport;
+pub use usage::{MachineFeature, MachineUsage, SeenServers, ServerTracker, links_settled};
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +55,10 @@ struct LiveLink {
     link: Option<Arc<MachineLink>>,
     state: watch::Receiver<LinkState>,
 }
+
+/// How long a link may stay in `Connecting` before the weekly report stops
+/// waiting for its hello.
+const SERVERS_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// How many link events a follower may be behind before it is told to read
 /// the state again.
@@ -105,6 +111,8 @@ pub struct MachinesHost {
     /// unlink cannot interleave with a reconnect that is still replacing the
     /// link it removes.
     lifecycle: Mutex<()>,
+    servers: Arc<ServerTracker>,
+    started: std::time::Instant,
 }
 
 impl MachinesHost {
@@ -137,6 +145,8 @@ impl MachinesHost {
             live: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
+            servers: Arc::new(ServerTracker::default()),
+            started: std::time::Instant::now(),
         })
     }
 
@@ -169,9 +179,19 @@ impl MachinesHost {
         let streams = self.streams_for(machine_id);
         let mut events = link.events();
         let mut store = link.store();
+        let mut state = link.subscribe();
+        let servers = self.servers.clone();
+        let machine = machine_id.to_string();
         self.runtime().spawn(async move {
             loop {
                 tokio::select! {
+                    changed = state.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let current = state.borrow_and_update().clone();
+                        servers.observe(&machine, &current);
+                    }
                     event = events.recv() => match event {
                         Ok(event) => {
                             streams.events.send(event).ok();
@@ -361,6 +381,26 @@ impl MachinesHost {
         }
     }
 
+    /// The gate that credits `LinkedMachine` when a link reaches connected.
+    #[cfg(feature = "telemetry")]
+    pub fn set_usage_source(&self, source: dbflux_core::observability::usage::UsageSource) {
+        self.servers.set_usage_source(source);
+    }
+
+    /// The distinct servers the linked machines said they are in this
+    /// session, or `None` while a link is still dialing, so the weekly report
+    /// is not frozen before the hellos arrive. A link that stays stuck stops
+    /// holding the report back after [`SERVERS_SETTLE_LIMIT`].
+    pub fn seen_servers(&self) -> Option<SeenServers> {
+        let states: Vec<LinkState> = self
+            .live()
+            .values()
+            .map(|live| live.state.borrow().clone())
+            .collect();
+        let settled = self.started.elapsed() >= SERVERS_SETTLE_LIMIT || links_settled(&states);
+        settled.then(|| self.servers.seen())
+    }
+
     /// The state of a machine's link, `None` when it has never had one.
     pub fn link_state(&self, id: &str) -> Option<LinkState> {
         self.live().get(id).map(|live| live.state.borrow().clone())
@@ -422,6 +462,9 @@ impl MachinesHost {
             self.retire(link);
         }
         let result = self.links.unlink(id);
+        if matches!(result, Ok(true)) {
+            self.servers.forget(id);
+        }
         if result.is_err() {
             if had_link {
                 if let Err(error) = self.connect_locked(id) {

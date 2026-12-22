@@ -1907,6 +1907,13 @@ impl CodeDocument {
                     if let Err(error) = ticket.record(feature) {
                         log::warn!("Usage completion failed: {error:?}");
                     }
+                    if !is_script
+                        && self.connection_origin(cx).is_some()
+                        && let Err(error) = ticket
+                            .record(dbflux_core::observability::usage::UsageFeature::RemoteQuery)
+                    {
+                        log::warn!("Usage completion failed: {error:?}");
+                    }
                 }
 
                 if shows_result && self.layout == SqlQueryLayout::EditorOnly {
@@ -6854,6 +6861,7 @@ mod auto_refresh_tests {
         dbflux_app::machine_links::LinkState::Connected {
             server_version: "0.13".to_string(),
             capabilities: Vec::new(),
+            server_id: None,
         }
     }
 
