@@ -374,9 +374,6 @@ pub fn classify_query_for_language_with_service(
     }
 }
 
-/// Lowercase calls that rule out a read rating. A write can mention a read call
-/// inside a string argument, so these are checked before the read calls. The
-/// opening parenthesis keeps a field such as `meta.updatedAt` from matching.
 const MONGO_WRITE_METHODS: &[&str] = &[
     ".insertone(",
     ".insertmany(",
@@ -427,8 +424,6 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
         .iter()
         .any(|method| normalized.contains(method));
 
-    // A JSON query names its operation in a key, so a read call in it is only
-    // ever text inside a value.
     let is_json_query = normalized.starts_with('{');
 
     if !calls_write_method && !is_json_query {
