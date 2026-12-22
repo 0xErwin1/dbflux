@@ -29,7 +29,8 @@ pub mod host_key;
 pub mod ssh_config;
 
 pub use host_key::{
-    EnrolledHostKey, InvalidHostKeyPin, RecordedHostKey, SshHostKeyError, parse_host_key_pin,
+    EnrolledHostKey, InvalidHostKeyPin, RecordedHostKey, SshHostKeyError,
+    is_reviewable_host_key_refusal, parse_host_key_pin,
 };
 pub use ssh_config::{
     ResolvedHost, SshConfigError, SshConfigFile, SshConfigHost, UnsupportedDirective,

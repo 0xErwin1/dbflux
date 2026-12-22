@@ -41,6 +41,9 @@ pub(crate) fn is_failure_row_id(id: &str) -> bool {
 pub(crate) struct ConnectionFailure {
     pub summary: String,
     pub detail: Option<String>,
+    /// The error is an unknown or changed SSH host key, which the user
+    /// settles by reviewing the key in the connection's editor.
+    pub host_key_review: bool,
 }
 
 impl ConnectionFailure {
@@ -51,7 +54,11 @@ impl ConnectionFailure {
         let rest: Vec<&str> = lines.collect();
         let detail = (!rest.is_empty()).then(|| rest.join(" \u{b7} "));
 
-        Self { summary, detail }
+        Self {
+            summary,
+            detail,
+            host_key_review: dbflux_ssh::is_reviewable_host_key_refusal(error),
+        }
     }
 }
 
@@ -118,6 +125,57 @@ mod tests {
         let single = ConnectionFailure::from_error("timed out");
         assert_eq!(single.summary, "timed out");
         assert_eq!(single.detail, None);
+    }
+
+    /// The errors a connect surfaces for a refused host key: the SSH layer's
+    /// own conversion, and the pipeline's wrapping of it.
+    fn surfaced(error: dbflux_ssh::SshHostKeyError) -> Vec<String> {
+        let converted = dbflux_core::DbError::from(error).to_string();
+        let wrapped = format!("Pipeline failed at access: {converted}");
+        vec![converted, wrapped]
+    }
+
+    #[test]
+    fn an_unknown_or_changed_host_key_offers_a_review() {
+        let unknown = dbflux_ssh::SshHostKeyError::Unknown {
+            host: "bastion.example.test".to_string(),
+            port: 22,
+            presented: "SHA256:presented".to_string(),
+        };
+        let changed = dbflux_ssh::SshHostKeyError::Changed {
+            host: "bastion.example.test".to_string(),
+            port: 22,
+            recorded: "SHA256:recorded".to_string(),
+            presented: "SHA256:presented".to_string(),
+        };
+
+        for message in surfaced(unknown).into_iter().chain(surfaced(changed)) {
+            assert!(
+                ConnectionFailure::from_error(&message).host_key_review,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_failures_offer_no_host_key_review() {
+        let mismatch = dbflux_ssh::SshHostKeyError::Mismatch {
+            host: "bastion.example.test".to_string(),
+            port: 22,
+            expected: "SHA256:expected".to_string(),
+            presented: "SHA256:presented".to_string(),
+        };
+
+        let mut messages = surfaced(mismatch);
+        messages.push("connection refused".to_string());
+        messages.push("SSH authentication failed for ec2-user".to_string());
+
+        for message in messages {
+            assert!(
+                !ConnectionFailure::from_error(&message).host_key_review,
+                "{message}"
+            );
+        }
     }
 
     #[test]
