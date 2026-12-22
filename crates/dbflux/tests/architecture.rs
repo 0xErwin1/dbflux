@@ -132,8 +132,14 @@ fn postgres_config_pattern_is_confined_to_core_and_driver() {
             continue;
         }
 
-        // Skip test modules - tests may legitimately need to inspect internal config structure
-        if content.contains("#[cfg(test)]") || content.contains("#[test]") {
+        // Skip test modules - tests may legitimately need to inspect internal config structure.
+        // A module's tests live in its `tests.rs` or `tests/` directory (AGENTS.md), and GPUI
+        // tests there carry `#[gpui::test]` rather than `#[test]`.
+        let in_test_module = file
+            .components()
+            .any(|component| component.as_os_str() == "tests")
+            || file.file_name().is_some_and(|name| name == "tests.rs");
+        if in_test_module || content.contains("#[cfg(test)]") || content.contains("#[test]") {
             continue;
         }
 
