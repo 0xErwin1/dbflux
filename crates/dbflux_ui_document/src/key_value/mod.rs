@@ -245,6 +245,10 @@ impl EventEmitter<DocumentEvent> for KeyValueDocument {}
 // ---------------------------------------------------------------------------
 
 impl KeyValueDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         profile_id: Uuid,
         database: String,

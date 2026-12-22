@@ -11,6 +11,10 @@ impl QueryBuilderPanel {
         clippy::indexing_slicing,
         reason = "four reads: group_by_rows[i] in the loop to gb_target = group_by_rows.len(), and three aggregate_rows[i] in the loop to agg_target = aggregate_rows.len()"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn rebuild_group_by_input_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let gb_target = self.group_by_rows.len();
         let agg_target = self.aggregate_rows.len();

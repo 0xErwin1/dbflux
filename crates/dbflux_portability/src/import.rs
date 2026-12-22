@@ -116,6 +116,10 @@ pub fn decrypt(
 /// - Present (by deterministic `aws_profile_uuid`): auto-resolved, NOT surfaced
 ///   as a resolution item.
 /// - Absent: emitted as a `RequiredResolution` of kind `AwsReference`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn plan(parsed: &ParsedBundle, dest: &DestSnapshot<'_>) -> ImportPlan {
     let mut conflicts: Vec<ProfileConflict> = Vec::new();
     let mut required_resolutions: Vec<RequiredResolution> = Vec::new();
@@ -310,6 +314,10 @@ pub fn plan(parsed: &ParsedBundle, dest: &DestSnapshot<'_>) -> ImportPlan {
 ///
 /// When `choices` specifies `Reuse` or `MapTo` for a conflict, the destination UUID
 /// is used instead of minting a new one, and no new entity is emitted for that entry.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn apply(
     parsed: &ParsedBundle,
     plan: &ImportPlan,

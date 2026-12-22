@@ -49,6 +49,10 @@ fn viewport_dot_grid(color: Hsla, pan: Point<Pixels>, zoom: f32) -> AnyElement {
 }
 
 impl SchemaVizDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_diagram(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let zoom = self.zoom;
         let pan = self.diagram_pan(window);

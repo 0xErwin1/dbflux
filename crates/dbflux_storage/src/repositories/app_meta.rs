@@ -92,6 +92,10 @@ mod tests {
 
     fn open_repo(label: &str) -> AppMetaRepository {
         let path = temp_path(label);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
         let conn = open_database(&path).expect("open");
         MigrationRegistry::new().run_all(&conn).expect("migrations");

@@ -626,6 +626,10 @@ impl ExportBundleModal {
 
     /// Validate inputs, assemble the export graph for the target, and run the
     /// export on a background thread.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn do_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_exporting {
             return;

@@ -975,6 +975,10 @@ mod tests {
         let arc: Arc<RwLock<Box<dyn SecretStore>>> = make_store_arc(FakeSecretStore::empty());
         let arc2 = arc.clone();
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::thread::spawn(move || {
             let _guard = arc2.write().unwrap();
             panic!("poisoning the lock intentionally");

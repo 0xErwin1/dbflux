@@ -1127,6 +1127,10 @@ impl ConfirmRunPhase {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_running(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let ledger = self

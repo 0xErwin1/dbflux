@@ -154,6 +154,10 @@ impl DataTable {
 }
 
 impl gpui::Render for DataTable {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A closed inline editor unmounted the focused element, which leaves the
         // window with no focus at all and every action bound to the table's key
@@ -734,6 +738,10 @@ impl gpui::Render for DataTable {
 }
 
 impl DataTable {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_header(
         &self,
         state: &DataTableState,
@@ -949,6 +957,10 @@ impl DataTable {
     /// Header of a document grid: an optional row of column-group labels over
     /// the name row, and a presence bar under each name when the host knows
     /// how often each field appears.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_document_header(
         &self,
         state: &DataTableState,
@@ -1182,6 +1194,10 @@ impl DataTable {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_body(&self, row_count: usize, total_width: f32, cx: &gpui::App) -> impl IntoElement {
         let state = self.state.read(cx);
         let vertical_scroll_handle = state.vertical_scroll_handle().clone();

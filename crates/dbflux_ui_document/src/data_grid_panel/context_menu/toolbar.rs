@@ -284,6 +284,10 @@ impl DataGridPanel {
     /// The toolbar and header buttons the grid shows right now: the ones
     /// with a key binding first (Export, clear filter), then the filter row,
     /// the edit bar, the chart toolbar and the embedded panel's header.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn toolbar_actions(&self, cx: &App) -> Vec<ToolbarAction> {
         let mut actions = Vec::new();
 
@@ -520,6 +524,10 @@ impl DataGridPanel {
 
     /// The label of a Toolbar flyout row (the same label the toolbar's own
     /// button draws).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn toolbar_action_label(&self, action: ToolbarAction) -> String {
         match action {
             ToolbarAction::Export => {
@@ -756,6 +764,10 @@ impl DataGridPanel {
     }
 
     /// Runs what the button behind `action` runs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn run_toolbar_action(
         &mut self,
         action: ToolbarAction,

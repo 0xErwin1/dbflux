@@ -990,6 +990,10 @@ impl ObjectBrowserDocument {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn dispatch_command(
         &mut self,
         cmd: Command,

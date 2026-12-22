@@ -826,6 +826,10 @@ impl SchemaDiffDocument {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn compute_diff(&mut self, cx: &mut Context<Self>) {
         self.invalidate_active_compute();
         self.invalidate_preparation();
@@ -1277,6 +1281,10 @@ impl SchemaDiffDocument {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn prepare_selected(&mut self, action: PreparedAction, cx: &mut Context<Self>) {
         let selected = self.selected_changes_by_table();
         if selected.is_empty() {
@@ -1508,6 +1516,10 @@ impl SchemaDiffDocument {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_apply(&mut self, binding: PreparationBinding, cx: &mut Context<Self>) {
         let context = match self.preparation_context(cx) {
             Ok(Some(context)) => context,

@@ -90,6 +90,10 @@ fn vim_normal_layer() -> KeymapLayer {
     layer
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn global_layer() -> KeymapLayer {
     let mut layer = KeymapLayer::new(ContextId::Global);
 
@@ -603,6 +607,10 @@ fn history_modal_layer() -> KeymapLayer {
     layer
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn results_layer() -> KeymapLayer {
     let mut layer = KeymapLayer::new(ContextId::Results);
 
@@ -1499,6 +1507,10 @@ fn dropdown_layer() -> KeymapLayer {
 /// The table handles these as its own GPUI actions in its `DataTable` key
 /// context, below the window root, and never while an inline cell editor or
 /// another input inside it has focus.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn data_table_layer() -> KeymapLayer {
     let mut layer = KeymapLayer::new(ContextId::DataTable);
 

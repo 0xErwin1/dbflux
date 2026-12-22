@@ -152,6 +152,10 @@ enum FakeResponse {
     ),
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn handle_request(
     config: &FakeAuthProviderRpcConfig,
     validate_session_sequence: &mut VecDeque<FakeAuthRpcResult<AuthSessionState>>,
@@ -227,6 +231,10 @@ fn handle_request(
             )))
         }
         AuthProviderRequestBody::ValidateSession(validate) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = parse_auth_profile(&validate.profile_json);
 
             let session_state = validate_session_sequence
@@ -253,6 +261,10 @@ fn handle_request(
             }
         }
         AuthProviderRequestBody::Login(login) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = parse_auth_profile(&login.profile_json);
 
             let terminal = match &config.login {
@@ -284,6 +296,10 @@ fn handle_request(
             }
         }
         AuthProviderRequestBody::ResolveCredentials(resolve) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = parse_auth_profile(&resolve.profile_json);
 
             match &config.resolve_credentials {
@@ -306,6 +322,10 @@ fn handle_request(
             }
         }
         AuthProviderRequestBody::FetchDynamicOptions(fetch) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = parse_auth_profile(&fetch.profile_json);
 
             match &config.fetch_dynamic_options {

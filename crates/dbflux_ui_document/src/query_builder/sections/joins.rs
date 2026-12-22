@@ -17,6 +17,10 @@ use gpui_component::input::EditorState;
 /// or shows raw FK / free-text when the row is in a non-structured mode.
 ///
 /// A banner appears when FK metadata is unavailable.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub(crate) fn render_joins(
     panel: &mut QueryBuilderPanel,
     cx: &mut Context<QueryBuilderPanel>,
@@ -222,6 +226,10 @@ pub(crate) fn render_joins(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_join_tree(
     join_idx: usize,
     node: &dbflux_core::JoinFilterNode,

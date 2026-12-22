@@ -167,6 +167,10 @@ impl AppState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new_with_drivers_and_settings(
         mut drivers: HashMap<String, Arc<dyn DbDriver>>,
         mut external_driver_diagnostics: HashMap<String, ExternalDriverDiagnostic>,

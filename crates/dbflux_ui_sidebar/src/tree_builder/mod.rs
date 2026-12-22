@@ -201,6 +201,10 @@ impl Sidebar {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn with_table_details_status(
         item: TreeItem,
         state: &AppStateEntity,
@@ -838,6 +842,10 @@ impl Sidebar {
             .collect()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_profile_item_with_errors(
         profile: &dbflux_core::ConnectionProfile,
         state: &AppStateEntity,
@@ -1602,6 +1610,10 @@ impl Sidebar {
         TreeItem::new(retry_sentinel_id.to_string(), label)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_collection_item(
         profile_id: Uuid,
         database_name: &str,
@@ -2168,6 +2180,10 @@ mod keyspace_plan_tests {
 }
 
 /// Render shared relational identity with sidebar-local chrome and details.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn build_projected_relational_children(
     projection: &dbflux_ui_base::object_tree::ProjectedDatabase<'_>,
     connected: &dbflux_core::ConnectedProfile,
@@ -2178,6 +2194,10 @@ fn build_projected_relational_children(
     use dbflux_ui_base::object_tree::{ObjectTreeKey, ObjectTreeNode};
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn content(
         nodes: &[ObjectTreeNode],
         projection: &dbflux_ui_base::object_tree::ProjectedDatabase<'_>,
@@ -4940,6 +4960,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn lazy_database_expansion_overrides_are_scoped_to_database_schema_parents() {
         use dbflux_core::{DbSchemaInfo, SchemaNodeId, SchemaSnapshot, ViewInfo};
 
@@ -5067,6 +5091,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn lazy_database_children_use_fetched_schema_groups_and_cache_identity() {
         use dbflux_core::{
             CustomTypeKind, DbSchemaInfo, RelationalSchema, SchemaCacheKey, SchemaNodeId,

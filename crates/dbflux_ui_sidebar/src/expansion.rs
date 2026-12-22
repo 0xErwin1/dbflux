@@ -107,6 +107,10 @@ impl Sidebar {
     /// Starts any background fetches required when a node is expanded.
     /// Returns `false` if expansion should be blocked (e.g. fetch preparation failed).
     /// Does not modify `expansion_overrides` or rebuild the tree.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn trigger_expansion_fetch(
         &mut self,
         item_id: &str,

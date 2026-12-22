@@ -802,6 +802,10 @@ impl Render for ToastHost {
 }
 
 impl ToastHost {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_toast(&self, toast: &StoredToast, cx: &Context<Self>) -> gpui::AnyElement {
         let toast_id = toast.id;
         let has_progress = toast.progress.is_some();

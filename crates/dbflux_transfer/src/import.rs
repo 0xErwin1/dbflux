@@ -883,6 +883,10 @@ mod tests {
     /// must both be preserved in the returned outcome — not discarded by a
     /// bare `Err` that only carries the last error.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn a_mid_run_table_failure_itemizes_completed_failed_and_not_started_tables() {
         let dir = temp_dir("partial_failure");
         std::fs::write(dir.join("t1.csv"), "id\n1\n2\n").unwrap();

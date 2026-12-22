@@ -435,6 +435,10 @@ impl TasksPanel {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_task_row(
         &mut self,
         view: &TaskRowView,

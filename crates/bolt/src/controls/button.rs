@@ -431,6 +431,10 @@ impl Button {
 }
 
 impl RenderOnce for Button {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| ButtonState {
             focus_handle: cx.focus_handle(),

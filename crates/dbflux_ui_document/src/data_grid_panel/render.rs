@@ -239,6 +239,10 @@ pub(super) fn content_mode_for_result(
 }
 
 impl Render for DataGridPanel {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.process_pending_actions(window, cx);
         self.apply_pending_neighbor_controls(window, cx);
@@ -509,6 +513,10 @@ impl DataGridPanel {
     }
 
     /// Derives the per-frame render state from `&self`. Pure read — no mutation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn derive_render_state(&self, cx: &mut Context<Self>) -> RenderState {
         let theme = cx.theme().clone();
 
@@ -1200,6 +1208,10 @@ impl DataGridPanel {
     /// Filter row: WHERE filter and LIMIT in one field (flex_1) | view toggle
     /// | Builder | Refresh.
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_filter_row(
         &self,
         filter_keyword: &str,
@@ -1481,6 +1493,10 @@ impl DataGridPanel {
     /// Right side of the header of an editable table: the unsaved-changes
     /// status, a divider, undo and redo, then Save (primary while there are
     /// changes) and Revert.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_edit_controls(
         &self,
         controls: EditControls,
@@ -1828,6 +1844,10 @@ impl DataGridPanel {
     /// Delegates the toolbar row to the shared `render_chart_toolbar` function
     /// and assembles the AxisBar row below it. The AxisBar row is kept here and
     /// is not part of the shared toolbar.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_chart_toolbar(
         &mut self,
         theme: &gpui_component::theme::Theme,
@@ -2448,6 +2468,10 @@ impl DataGridPanel {
     ///
     /// When the picker overlay is open, `render_chart_picker_overlay` is shown below
     /// the card.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_chart_degraded(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let chart_colors = ChartColors::for_current(cx);
 
@@ -2640,6 +2664,10 @@ impl DataGridPanel {
     ///
     /// Contains the X-axis column selector, Y-axis checkboxes, and Apply button.
     /// Extracted from the old inline degraded view so the card action button can toggle it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_chart_picker_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let primary = cx.theme().primary;
         let primary_foreground = cx.theme().primary_foreground;
@@ -2974,6 +3002,10 @@ impl DataGridPanel {
     /// and Reset-to-auto + Apply footer buttons.
     ///
     /// Preserved for reference only. Replaced by `AxisBar` as of Phase E.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_rail_configure_tab(
         &mut self,
         theme: &gpui_component::theme::Theme,
@@ -3297,6 +3329,10 @@ impl DataGridPanel {
     }
 
     /// Stats tab body: focused-series descriptive statistics and window summary.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_rail_stats_tab(
         &mut self,
         theme: &gpui_component::theme::Theme,
@@ -3548,6 +3584,10 @@ impl DataGridPanel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_status_bar(
         &self,
         row_count: usize,

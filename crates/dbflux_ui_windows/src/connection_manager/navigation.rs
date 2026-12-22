@@ -2280,6 +2280,10 @@ impl ConnectionManagerWindow {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn activate_focused_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.form_focus {
             FormFocus::Name => {

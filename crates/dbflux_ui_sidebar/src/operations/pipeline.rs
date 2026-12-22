@@ -1502,6 +1502,10 @@ mod connect_capture_tests {
     use uuid::Uuid;
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_capture_stale_pre_capture_cannot_prune_new_generation(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
         let repo = Arc::new(
@@ -2093,6 +2097,10 @@ mod connect_capture_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_capture_replacement_after_background_completion_does_not_seed_new_connection(
         cx: &mut TestAppContext,
     ) {
@@ -2225,6 +2233,10 @@ mod connect_capture_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_capture_profile_deleted_before_hydration_stays_deleted(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
         let repo = Arc::new(

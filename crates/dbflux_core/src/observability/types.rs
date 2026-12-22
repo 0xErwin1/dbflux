@@ -430,6 +430,28 @@ impl EventRecord {
         }
     }
 
+    /// Creates a `Config` event record with the fields `Config` events require.
+    ///
+    /// `dbflux_audit` rejects a `Config` event that has no summary, object type
+    /// or object id, so this constructor takes all three and is the only way
+    /// to build one; `EventRecord::new` with `EventCategory::Config` is
+    /// refused by `scripts/repo_contracts.py`.
+    ///
+    /// The `action` must still be set afterwards (use `with_action()` or
+    /// `with_typed_action()`).
+    pub fn config(
+        ts_ms: i64,
+        level: EventSeverity,
+        outcome: EventOutcome,
+        summary: impl Into<String>,
+        object_type: impl Into<String>,
+        object_id: impl Into<String>,
+    ) -> Self {
+        Self::new(ts_ms, level, EventCategory::Config, outcome)
+            .with_summary(summary)
+            .with_object_ref(object_type, object_id)
+    }
+
     /// Sets the action field.
     pub fn with_action(mut self, action: impl Into<String>) -> Self {
         self.action = action.into();
@@ -662,6 +684,27 @@ impl Default for EventCapturePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_constructor_sets_category_summary_and_object_ref() {
+        let event = EventRecord::config(
+            42,
+            EventSeverity::Warn,
+            EventOutcome::Failure,
+            "Updated hooks",
+            "hook_definition",
+            "global",
+        );
+
+        assert_eq!(event.ts_ms, 42);
+        assert_eq!(event.level, EventSeverity::Warn);
+        assert_eq!(event.outcome, EventOutcome::Failure);
+        assert_eq!(event.category, EventCategory::Config);
+        assert_eq!(event.summary, "Updated hooks");
+        assert_eq!(event.object_type.as_deref(), Some("hook_definition"));
+        assert_eq!(event.object_id.as_deref(), Some("global"));
+        assert!(event.action.is_empty());
+    }
 
     #[test]
     fn test_event_severity_conversion() {

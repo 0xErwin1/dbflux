@@ -53,6 +53,10 @@ fn column_info(name: &str, type_name: &str, default: Option<&str>) -> ColumnInfo
 
 /// An editable `public.users` grid (`id`, `name`, `created_at`) on a SQL
 /// connection, with `name` and `created_at` carrying a default.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn fixture(cx: &mut TestAppContext) -> (Fixture, &mut gpui::VisualTestContext) {
     init_test_runtime(cx);
 

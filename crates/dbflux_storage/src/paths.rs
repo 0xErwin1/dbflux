@@ -227,7 +227,15 @@ mod tests {
         }
 
         // Missing -journal must be silently tolerated (no error).
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&wal);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&shm);
     }
 
@@ -246,6 +254,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = unique_tmp_path("dir");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&path);
 
         ensure_private_dir(&path).expect("ensure_private_dir should succeed");
@@ -261,6 +273,10 @@ mod tests {
             mode & 0o777
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&path);
     }
 
@@ -285,6 +301,10 @@ mod tests {
             mode & 0o777
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 }

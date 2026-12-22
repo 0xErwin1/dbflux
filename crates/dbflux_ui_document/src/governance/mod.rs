@@ -734,6 +734,10 @@ impl McpApprovalsView {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_detail(
         &self,
         detail: PendingExecutionDetail,

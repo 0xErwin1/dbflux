@@ -294,6 +294,10 @@ impl ExportWizard {
     /// registers the run's `TaskManager` entry, and hands off to the
     /// progress ticker and the background `run_export` call. Any table-schema
     /// fetch failure fails the task immediately and never starts the run.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn start_export(&mut self, cx: &mut Context<Self>) {
         if self.run_state == RunState::Running {
             return;

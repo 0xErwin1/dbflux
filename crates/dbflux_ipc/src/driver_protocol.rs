@@ -1272,6 +1272,10 @@ mod tests {
     /// sides of the encoding. Then a request carrying it encodes exactly like
     /// one that does not and every other field keeps its place.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn browse_and_count_database_never_shifts_the_wire_layout() {
         use dbflux_core::{
             Pagination, SemanticFilter, TableBrowseRequest, TableCountRequest, TableRef, Value,

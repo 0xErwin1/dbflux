@@ -238,6 +238,10 @@ impl ConnectionManagerWindow {
             .child(content)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_form(
         &mut self,
         _window: &mut Window,
@@ -598,6 +602,10 @@ impl ConnectionManagerWindow {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_form_field(
         &self,
         field_def: &FormFieldDef,
@@ -1298,6 +1306,10 @@ impl ConnectionManagerWindow {
 }
 
 impl Render for ConnectionManagerWindow {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(path) = self.pending.ssh_key_path.take() {
             self.access.input_ssh_key_path.update(cx, |state, cx| {

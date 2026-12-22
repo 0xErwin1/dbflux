@@ -594,6 +594,10 @@ impl Harness<'_> {
 // ---------------------------------------------------------------------------
 
 #[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn five_gui_counters_compose_into_one_basic_payload(cx: &mut TestAppContext) {
     let mut harness = new_harness(cx);
     let collector_configured = harness.enable_telemetry();

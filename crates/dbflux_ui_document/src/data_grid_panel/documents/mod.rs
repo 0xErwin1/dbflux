@@ -264,6 +264,10 @@ impl VimHost for DataGridPanel {
 }
 
 impl CollectionViewState {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn new(window: &mut Window, cx: &mut Context<DataGridPanel>) -> Self {
         let field_paths = Rc::new(RefCell::new(Vec::new()));
 
@@ -1819,6 +1823,10 @@ impl DataGridPanel {
         self.refresh_keeping_edits(window, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn write_document_commit(&mut self, commit: DocumentCommit, cx: &mut Context<Self>) {
         let DataSource::Collection {
             profile_id,

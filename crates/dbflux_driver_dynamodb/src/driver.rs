@@ -610,6 +610,10 @@ impl Connection for DynamoConnection {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         let started = std::time::Instant::now();
 
@@ -969,6 +973,10 @@ impl Connection for DynamoConnection {
         Ok(crud_result_with_affected_rows(plan.total_items))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn update_document(&self, update: &DocumentUpdate) -> Result<dbflux_core::CrudResult, DbError> {
         if update.many && update.upsert {
             return Err(unsupported_operation(

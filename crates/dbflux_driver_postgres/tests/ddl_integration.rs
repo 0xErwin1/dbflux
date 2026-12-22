@@ -62,6 +62,10 @@ fn cleanup_test_tables(conn: &dyn dbflux_core::Connection) {
     ];
 
     for table in tables {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP TABLE IF EXISTS {} CASCADE",
             table
@@ -70,6 +74,10 @@ fn cleanup_test_tables(conn: &dyn dbflux_core::Connection) {
 
     let views = vec!["active_users", "test_view"];
     for view in views {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!("DROP VIEW IF EXISTS {}", view)));
     }
 
@@ -79,6 +87,10 @@ fn cleanup_test_tables(conn: &dyn dbflux_core::Connection) {
         "idx_orders_user_status",
     ];
     for index in indexes {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP INDEX IF EXISTS {}",
             index
@@ -466,6 +478,10 @@ fn postgres_ddl_alter_table_add_column() -> Result<(), DbError> {
         assert!(has_age, "should have age column");
 
         for sql in &scenario.cleanup_sql {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = connection.execute(&QueryRequest::new(sql));
         }
 
@@ -501,6 +517,10 @@ fn postgres_ddl_alter_table_drop_column() -> Result<(), DbError> {
         assert!(!after_cols.iter().any(|c| c.name == "age"));
 
         for sql in &scenario.cleanup_sql {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = connection.execute(&QueryRequest::new(sql));
         }
 
@@ -534,6 +554,10 @@ fn postgres_ddl_alter_table_rename_column() -> Result<(), DbError> {
         assert!(after_cols.iter().any(|c| c.name == "new_name"));
 
         for sql in &scenario.cleanup_sql {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = connection.execute(&QueryRequest::new(sql));
         }
 

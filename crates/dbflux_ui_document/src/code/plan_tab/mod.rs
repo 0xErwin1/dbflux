@@ -469,6 +469,10 @@ impl CodeDocument {
         self.launch_plan(target, QueryPlanMode::Analyze, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn launch_plan(&mut self, target: PlanTarget, mode: QueryPlanMode, cx: &mut Context<Self>) {
         if let Some(message) = self.plan_refusal(&target, mode, cx) {
             self.show_plan_refused(target, message, mode, cx);

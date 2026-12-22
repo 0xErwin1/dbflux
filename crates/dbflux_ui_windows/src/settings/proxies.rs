@@ -446,6 +446,10 @@ impl ProxiesSection {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_key_event(
         &mut self,
         event: &KeyDownEvent,

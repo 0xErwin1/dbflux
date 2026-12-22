@@ -1,6 +1,10 @@
 use super::*;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn sqlite_rebuild_prepare_is_read_only_and_execute_applies_requested_delta() -> Result<(), DbError>
 {
     let (connection, _, _db_path) = connect_sqlite()?;
@@ -377,6 +381,10 @@ fn sqlite_rebuild_preserves_mixed_foreign_key_declarations_and_related_table_met
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn sqlite_rebuild_executes_preserving_foreign_key_timing_forms() -> Result<(), DbError> {
     for (label, timing) in [
         ("omitted timing", ""),
@@ -535,6 +543,10 @@ fn sqlite_rebuild_executes_preserving_foreign_key_timing_forms() -> Result<(), D
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn sqlite_rebuild_preview_declares_ordered_lifecycle_and_exact_streamed_comparison_intent()
 -> Result<(), DbError> {
     let (connection, _, _db_path) = connect_sqlite()?;
@@ -729,6 +741,10 @@ fn sqlite_rebuild_preview_declares_ordered_lifecycle_and_exact_streamed_comparis
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn sqlite_rebuild_prepare_and_execute_preserve_complete_boundaries() -> Result<(), DbError> {
     for (label, foreign_keys, insert) in [
         ("empty-fk-on", "ON", ""),
@@ -1020,6 +1036,10 @@ fn sqlite_native_drop_rolls_back_all_selected_columns_when_later_drop_is_rejecte
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn sqlite_rebuild_executes_payload_alter_and_independent_drop_preserving_data_index_and_fk_state()
 -> Result<(), DbError> {
     let (connection, _, _db_path) = connect_sqlite()?;

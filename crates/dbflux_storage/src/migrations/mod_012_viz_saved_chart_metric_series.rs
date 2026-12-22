@@ -262,6 +262,10 @@ mod tests {
     /// re-run materialises the backfill behaviour.
     #[test]
     #[ignore = "rebuilds pre-012 schema by hand; brittle to schema drift"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn legacy_metric_row_backfills_into_series_table() {
         let conn = fresh_conn();
         let registry = MigrationRegistry::new();

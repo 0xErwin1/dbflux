@@ -828,6 +828,10 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
 }
 
 /// [`tokenize`], with the state the scan ended in.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
     let chars: Vec<(usize, char)> = sql.char_indices().collect();
     let char_at = |index: usize| chars.get(index).map(|&(_, character)| character);

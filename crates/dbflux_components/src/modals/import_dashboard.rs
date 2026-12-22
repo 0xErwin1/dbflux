@@ -233,6 +233,10 @@ impl EventEmitter<ImportDashboardConfirmed> for ModalImportDashboard {}
 impl EventEmitter<ImportDashboardCancelled> for ModalImportDashboard {}
 
 impl Render for ModalImportDashboard {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();

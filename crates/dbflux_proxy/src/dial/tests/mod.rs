@@ -338,6 +338,10 @@ fn a_proxy_that_never_answers_is_abandoned_at_the_deadline() {
     let (release, hold) = mpsc::channel::<()>();
     let proxy = FakeProxy::spawn(move |mut stream| {
         read_request_head(&mut stream);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = hold.recv_timeout(Duration::from_secs(10));
     });
     let dialer =
@@ -364,6 +368,10 @@ fn a_target_that_could_split_the_request_line_is_refused_before_anything_is_sent
             .set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
         let mut sink = Vec::new();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = stream.read_to_end(&mut sink);
         sink
     });
@@ -577,6 +585,10 @@ fn a_socks5_password_longer_than_the_protocol_allows_is_refused_before_it_is_sen
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         let mut sink = Vec::new();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = stream.read_to_end(&mut sink);
         sink
     });

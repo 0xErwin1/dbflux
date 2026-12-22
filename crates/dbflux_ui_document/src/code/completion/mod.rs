@@ -460,6 +460,10 @@ impl QueryCompletionProvider {
     /// Results land in the connection's shared `table_details` cache via
     /// `set_table_details`, where the next completion request picks them up.
     /// Failures are logged only (autocomplete is not a user-facing operation).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn prefetch_sql_table_details(&self, source: &str, cursor: usize, cx: &mut App) {
         let Some(connection_id) = self.connection_id else {
             return;
@@ -1282,6 +1286,10 @@ fn sql_items_with_kind_words(
 }
 
 impl QueryCompletionProvider {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn completion_items_for_mongo(
         &self,
         source: &str,

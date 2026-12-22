@@ -121,6 +121,10 @@ impl ModalMutationConfirm {
 impl EventEmitter<MutationConfirmOutcome> for ModalMutationConfirm {}
 
 impl Render for ModalMutationConfirm {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();
@@ -441,6 +445,10 @@ fn type_to_confirm_label(expected: &str) -> String {
 impl EventEmitter<MutationConfirmOutcome> for ModalMutationConfirmHard {}
 
 impl Render for ModalMutationConfirmHard {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();

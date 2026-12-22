@@ -929,6 +929,10 @@ fn planner_alter_response(
 /// ALTER_COLUMN may return multiple statements (TYPE, NOT NULL, SET/DROP DEFAULT).
 /// All other operations return a single-element Vec.
 /// Returns `Err(String)` for unsupported actions or missing required fields.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn build_alter_op_sql(
     op: &AlterOperation,
     table_quoted: &str,
@@ -1482,6 +1486,10 @@ impl DbFluxServer {
     ///
     /// Returns the JSON response and the flat list of SQL statements executed,
     /// which the caller joins for the audit trail.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn run_alter_transactional(
         connection: std::sync::Arc<dyn dbflux_core::Connection>,
         ops: &[AlterOperation],
@@ -2961,6 +2969,10 @@ mod alter_table_integration_tests {
     // non-atomic helper's stop-on-first-failure semantics without a MySQL container.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn alter_table_marks_non_atomic_flag() {
         use dbflux_core::{
             AddColumnRequest, CodeGenCapabilities, CodeGenerator, Connection, DatabaseCategory,
