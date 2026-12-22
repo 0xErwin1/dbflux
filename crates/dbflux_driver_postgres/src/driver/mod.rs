@@ -809,10 +809,7 @@ pub static POSTGRES_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                             ),
                             "Use the AWS auth profile selected under Access, or the SDK credential chain. Requires verified TLS.",
                         ),
-                        with_help(
-                            field_password(),
-                            "via Auth Profile · resolved at runtime, never persisted on disk",
-                        ),
+                        field_password(),
                     ],
                 },
             ],
@@ -7390,7 +7387,7 @@ fn get_schema_routines(
 
 #[cfg(test)]
 mod tests {
-    use super::{SentStatement, sent_byte_position};
+    use super::{POSTGRES_FORM, SentStatement, sent_byte_position};
     use postgres::error::ErrorPosition;
 
     #[test]
@@ -9151,6 +9148,19 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_password_field_has_no_help_that_ignores_its_source() {
+        let password = POSTGRES_FORM
+            .tabs
+            .iter()
+            .flat_map(|tab| &tab.sections)
+            .flat_map(|section| &section.fields)
+            .find(|field| field.id == "password")
+            .expect("password field");
+
+        assert_eq!(password.help, None);
     }
 
     #[test]

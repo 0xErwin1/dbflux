@@ -156,7 +156,7 @@ pub(crate) fn affected_rows_label(count: u64) -> String {
     } else {
         dbflux_i18n::t!(
             "document.data.grid.status.affected_rows.many",
-            count = grouped_count(count)
+            count = dbflux_i18n::group_thousands(count)
         )
     }
 }
@@ -180,7 +180,7 @@ pub(crate) fn row_count_label(count: usize) -> String {
     } else {
         dbflux_i18n::t!(
             "document.data.grid.status.rows.many",
-            count = grouped_count(count as u64)
+            count = dbflux_i18n::group_thousands(count as u64)
         )
     }
 }
@@ -191,12 +191,12 @@ pub(crate) fn nearest_rows_label(count: usize, total: Option<u64>) -> String {
     match total {
         Some(total) => dbflux_i18n::t!(
             "document.data.grid.nearest.rows.of_total",
-            count = grouped_count(count as u64),
-            total = grouped_count(total)
+            count = dbflux_i18n::group_thousands(count as u64),
+            total = dbflux_i18n::group_thousands(total)
         ),
         None => dbflux_i18n::t!(
             "document.data.grid.nearest.rows.count",
-            count = grouped_count(count as u64)
+            count = dbflux_i18n::group_thousands(count as u64)
         ),
     }
 }
@@ -205,7 +205,7 @@ pub(crate) fn nearest_rows_label(count: usize, total: Option<u64>) -> String {
 pub(crate) fn limited_row_count_label(count: usize) -> String {
     dbflux_i18n::t!(
         "document.data.grid.status.limited_rows.first",
-        count = grouped_count(count as u64)
+        count = dbflux_i18n::group_thousands(count as u64)
     )
 }
 
@@ -214,8 +214,8 @@ pub(crate) fn limited_row_count_label(count: usize) -> String {
 pub(crate) fn limited_row_count_of_total_label(loaded: usize, total: u64) -> String {
     dbflux_i18n::t!(
         "document.data.grid.status.limited_rows.of_total",
-        loaded = grouped_count(loaded as u64),
-        total = grouped_count(total)
+        loaded = dbflux_i18n::group_thousands(loaded as u64),
+        total = dbflux_i18n::group_thousands(total)
     )
 }
 
@@ -2697,25 +2697,10 @@ pub(crate) fn dump_analysis_summary_line(total_keys: u64, total_serialized_bytes
 
 // === Document collections ===
 
-/// `1234567` as `1,234,567`.
-fn grouped_count(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-
-    grouped
-}
-
 pub(crate) fn collection_sample_size_label(size: u32) -> String {
     dbflux_i18n::t!(
         "document.collection.schema.sample_size",
-        count = grouped_count(u64::from(size))
+        count = dbflux_i18n::group_thousands(u64::from(size))
     )
 }
 
@@ -2770,7 +2755,7 @@ pub(crate) fn collection_pending_count(count: usize, documents: bool) -> String 
 }
 
 pub(crate) fn collection_documents(count: usize) -> String {
-    let grouped = grouped_count(count as u64);
+    let grouped = dbflux_i18n::group_thousands(count as u64);
     if count == 1 {
         dbflux_i18n::t!("document.collection.count.documents.one", count = grouped)
     } else {
@@ -2785,8 +2770,8 @@ pub(crate) fn collection_document_count(total: u64) -> String {
 pub(crate) fn collection_matching(shown: usize, total: u64) -> String {
     dbflux_i18n::t!(
         "document.collection.count.matching",
-        shown = grouped_count(shown as u64),
-        total = grouped_count(total)
+        shown = dbflux_i18n::group_thousands(shown as u64),
+        total = dbflux_i18n::group_thousands(total)
     )
 }
 
@@ -2794,7 +2779,7 @@ pub(crate) fn collection_matching_estimated(shown: usize, total: u64) -> String 
     dbflux_i18n::t!(
         "document.collection.count.estimated",
         documents = collection_documents(shown),
-        total = grouped_count(total)
+        total = dbflux_i18n::group_thousands(total)
     )
 }
 
@@ -2922,7 +2907,7 @@ pub(crate) fn document_builder_conflict_title(slot: dbflux_core::DocumentSlot) -
 pub(crate) fn document_builder_sample_note(sampled: u64) -> String {
     dbflux_i18n::t!(
         "document.collection.builder.picker.sample_note",
-        count = grouped_count(sampled)
+        count = dbflux_i18n::group_thousands(sampled)
     )
 }
 
@@ -2938,7 +2923,7 @@ pub(crate) fn collection_inspector_json_failed(error: &str) -> String {
 pub(crate) fn collection_presence_note(sampled: u64) -> String {
     dbflux_i18n::t!(
         "document.collection.count.presence_note",
-        count = grouped_count(sampled)
+        count = dbflux_i18n::group_thousands(sampled)
     )
 }
 
@@ -2946,12 +2931,12 @@ pub(crate) fn collection_sampled(sampled: u64, total: Option<u64>) -> String {
     match total {
         Some(total) => dbflux_i18n::t!(
             "document.collection.schema.sampled_of",
-            sampled = grouped_count(sampled),
-            total = grouped_count(total)
+            sampled = dbflux_i18n::group_thousands(sampled),
+            total = dbflux_i18n::group_thousands(total)
         ),
         None => dbflux_i18n::t!(
             "document.collection.schema.sampled",
-            sampled = grouped_count(sampled)
+            sampled = dbflux_i18n::group_thousands(sampled)
         ),
     }
 }
@@ -2968,12 +2953,12 @@ pub(crate) fn collection_distinct(count: u64, capped: bool) -> String {
     if capped {
         dbflux_i18n::t!(
             "document.collection.schema.distinct_capped",
-            count = grouped_count(count)
+            count = dbflux_i18n::group_thousands(count)
         )
     } else {
         dbflux_i18n::t!(
             "document.collection.schema.distinct",
-            count = grouped_count(count)
+            count = dbflux_i18n::group_thousands(count)
         )
     }
 }
@@ -4117,7 +4102,7 @@ mod tests {
     };
     use super::{
         collection_documents, collection_matching, collection_matching_estimated,
-        collection_pending_count, collection_presence_note, grouped_count,
+        collection_pending_count, collection_presence_note,
     };
     use crate::buckets_table::BucketEncryptionChoice;
     use crate::object_browser::{PresignExpiry, PresignMethodChoice, PreviewGate};
@@ -4200,9 +4185,6 @@ mod tests {
 
     #[test]
     fn collection_labels_group_digits_and_pluralize() {
-        assert_eq!(grouped_count(0), "0");
-        assert_eq!(grouped_count(1_208), "1,208");
-        assert_eq!(grouped_count(48_211_000), "48,211,000");
         assert_eq!(collection_matching(50, 1_208), "50 of 1,208 matching");
         assert_eq!(
             collection_matching_estimated(50, 640),

@@ -15,6 +15,7 @@ use dbflux_components::tokens::{Radii, Spacing, ui};
 use dbflux_driver_remote::{
     CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY, MAX_RETAINED_BYTES,
 };
+use dbflux_i18n::group_thousands;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, SharedString, div, px};
 use gpui_component::ActiveTheme;
@@ -77,19 +78,6 @@ const SKELETON_ROWS: usize = 3;
 /// How much of its column each placeholder bar fills, so the rows do not read
 /// as one repeated shape.
 const SKELETON_FILL: [f32; 3] = [0.7, 0.5, 0.85];
-
-/// `10000` as `10,000`: the footer groups digits the way the artboard does.
-fn group_thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
 
 impl DataGridPanel {
     /// The machine this result came from, when a linked machine produced it.

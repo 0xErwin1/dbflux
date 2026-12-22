@@ -103,7 +103,7 @@ fn translate_raw(locale: &str, key: &str) -> String {
 }
 
 /// Returns the process-wide active locale used by [`translate`] and [`t!`].
-fn current_locale() -> String {
+pub fn current_locale() -> String {
     CURRENT_LOCALE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -327,6 +327,36 @@ pub fn try_translate(key: &str) -> Option<String> {
     lookup_translation(&current_locale(), key)
 }
 
+/// `1204331` with its digits grouped the way the active locale writes them.
+pub fn group_thousands(value: u64) -> String {
+    group_thousands_in(&current_locale(), value)
+}
+
+/// `value` grouped for an explicit `locale`.
+///
+/// Spanish and Portuguese take a narrow no-break space rather than a dot:
+/// decimals are shown with a dot in every locale, so `1.204.50` could not be
+/// read. Spanish does not separate a number of four digits.
+pub fn group_thousands_in(locale: &str, value: u64) -> String {
+    let separator = match locale {
+        "es" | "pt_BR" => '\u{202F}',
+        _ => ',',
+    };
+    let digits = value.to_string();
+    if locale == "es" && digits.len() == 4 {
+        return digits;
+    }
+
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 * separator.len_utf8());
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(separator);
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
 /// Translates `key` for an explicit `locale`, ignoring the process-wide
 /// active locale.
 pub fn translate_in(locale: &str, key: &str) -> String {
@@ -361,6 +391,26 @@ mod tests {
 
     fn spanish() -> Language {
         Language::from_storage_str("es").expect("es.yml ships a catalog for Spanish")
+    }
+
+    #[test]
+    fn thousands_are_grouped_the_way_each_locale_writes_them() {
+        for (locale, four_digits, seven_digits) in [
+            ("en", "1,204", "1,204,331"),
+            ("ko", "1,204", "1,204,331"),
+            ("zh_Hans", "1,204", "1,204,331"),
+            ("es", "1204", "1\u{202F}204\u{202F}331"),
+            ("pt_BR", "1\u{202F}204", "1\u{202F}204\u{202F}331"),
+        ] {
+            assert_eq!(group_thousands_in(locale, 0), "0", "{locale}");
+            assert_eq!(group_thousands_in(locale, 999), "999", "{locale}");
+            assert_eq!(group_thousands_in(locale, 1_204), four_digits, "{locale}");
+            assert_eq!(
+                group_thousands_in(locale, 1_204_331),
+                seven_digits,
+                "{locale}"
+            );
+        }
     }
 
     #[test]

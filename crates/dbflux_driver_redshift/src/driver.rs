@@ -11,7 +11,7 @@ use dbflux_core::{
     FormSection, FormTab, FormValues, Icon, OrderByMode, PaginationStyle, PlaceholderStyle,
     QueryCapabilities, QueryLanguage, SshTunnelConfig, SyntaxInfo, TransactionCapabilities,
     TransferFamily, WhereOperator, field_password, field_required, field_use_uri, ssh_tab,
-    when_checked, when_unchecked, with_default, with_help,
+    when_checked, when_unchecked, with_default,
 };
 use dbflux_ssh::OpenedSshTunnel;
 use postgres::Config;
@@ -231,10 +231,7 @@ pub static REDSHIFT_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                             ),
                             "use_uri",
                         ),
-                        with_help(
-                            field_password(),
-                            "via Auth Profile · resolved at runtime, never persisted on disk",
-                        ),
+                        field_password(),
                     ],
                 },
             ],
@@ -783,7 +780,7 @@ impl RedshiftDriver {
 
 #[cfg(test)]
 mod tests {
-    use super::{METADATA, RedshiftDriver};
+    use super::{METADATA, REDSHIFT_FORM, RedshiftDriver};
     use dbflux_core::{
         DatabaseCategory, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
         QueryLanguage, TransferFamily,
@@ -827,6 +824,19 @@ mod tests {
                 "capability {capability:?} must be absent from the read-only Redshift metadata"
             );
         }
+    }
+
+    #[test]
+    fn the_password_field_has_no_help_that_ignores_its_source() {
+        let password = REDSHIFT_FORM
+            .tabs
+            .iter()
+            .flat_map(|tab| &tab.sections)
+            .flat_map(|section| &section.fields)
+            .find(|field| field.id == "password")
+            .expect("password field");
+
+        assert_eq!(password.help, None);
     }
 
     #[test]

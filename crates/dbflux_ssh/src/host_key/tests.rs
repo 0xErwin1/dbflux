@@ -806,6 +806,7 @@ fn concurrent_writes_to_two_stores_keep_their_own_contents() {
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name())
         .filter(|name| name != "hosts.one" && name != "hosts.two")
+        .filter(|name| name != "hosts.one.lock" && name != "hosts.two.lock")
         .collect();
     assert!(
         strays.is_empty(),
@@ -879,7 +880,7 @@ fn a_store_replacement_preserves_the_files_mode() {
 }
 
 // ---------------------------------------------------------------------------
-// Mutations of one store are serialized within the process
+// Mutations of one store are serialized within and across processes
 // ---------------------------------------------------------------------------
 
 /// Concurrent mutations of one store all land: each mutation holds the
@@ -925,6 +926,71 @@ fn concurrent_mutations_of_one_store_all_land() {
         listed, expected,
         "no removal or enrollment may be lost to an interleaved write"
     );
+}
+
+/// Takes the store's lock the way another process sharing the store does:
+/// through a descriptor of its own on the sibling lock file.
+fn lock_as_another_process(store: &Path) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(store.with_file_name("ssh_known_hosts.lock"))
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn a_mutation_waits_for_another_process_that_holds_the_store() {
+    let (_dir, store) = scratch_store();
+    let other_process = lock_as_another_process(&store);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let enrolling = std::thread::spawn({
+        let store = store.clone();
+        move || {
+            let enrolled = enroll_host_key_at(&store, HOST, PORT, KEY_A, None);
+            sender.send(()).unwrap();
+            enrolled
+        }
+    });
+
+    assert_eq!(
+        receiver.recv_timeout(std::time::Duration::from_millis(300)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "the enrollment must wait for the lock"
+    );
+    let from_the_other = format!("other\t{PORT}\t{}\n", fingerprint_of(KEY_B));
+    fs::write(&store, from_the_other).unwrap();
+    drop(other_process);
+
+    enrolling.join().expect("no panic").expect("enrolled");
+    let hosts: Vec<String> = list_recorded_host_keys_at(&store)
+        .unwrap()
+        .into_iter()
+        .map(|key| key.host)
+        .collect();
+    assert_eq!(hosts, [HOST, "other"], "both processes' keys are kept");
+}
+
+#[test]
+fn connecting_with_a_recorded_key_does_not_wait_for_the_lock() {
+    let (_dir, store) = scratch_store();
+    enroll_host_key_at(&store, HOST, PORT, KEY_A, None).unwrap();
+    let _other_process = lock_as_another_process(&store);
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, None).expect("the recorded key connects");
+}
+
+#[test]
+fn removing_an_unrecorded_key_needs_no_store_directory() {
+    let (dir, _store) = scratch_store();
+    let store = dir.path().join("absent").join("known_hosts");
+
+    let removed = remove_recorded_host_key_at(&store, HOST, PORT).expect("nothing to remove");
+
+    assert!(!removed);
+    assert!(!dir.path().join("absent").exists());
 }
 
 // ---------------------------------------------------------------------------

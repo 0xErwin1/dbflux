@@ -128,27 +128,9 @@ pub(in crate::import_wizard) fn size_label(bytes: u64) -> String {
     }
 }
 
-/// `value` with `separator` between groups of three digits.
-pub(in crate::import_wizard) fn group_digits(value: usize, separator: &str) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 * separator.len());
-
-    for (position, digit) in digits.chars().enumerate() {
-        if position > 0 && (digits.len() - position).is_multiple_of(3) {
-            grouped.push_str(separator);
-        }
-        grouped.push(digit);
-    }
-
-    grouped
-}
-
-/// `value` grouped with the locale's thousands separator.
+/// `value` with its digits grouped for the active locale.
 pub(in crate::import_wizard) fn grouped(value: usize) -> String {
-    group_digits(
-        value,
-        &dbflux_i18n::t!("document.import_wizard.script.thousands_separator"),
-    )
+    dbflux_i18n::group_thousands(value as u64)
 }
 
 /// Seconds with one decimal: `8.4 s`.
