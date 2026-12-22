@@ -89,7 +89,7 @@ crates/dbflux_ui_windows/src/settings/hooks.rs:hook_input_row: cursor sync
 crates/dbflux_ui_windows/src/settings/hooks.rs:render_hook_form: cursor sync
 crates/dbflux_ui_windows/src/settings/hooks.rs:render_hook_form: cursor sync
 crates/dbflux_ui_windows/src/settings/mcp_section.rs:render_mcp_input_field: cursor sync
-crates/dbflux_ui_windows/src/settings/proxies_section/mod.rs:render_proxy_input: cursor sync
+crates/dbflux_ui_windows/src/settings/proxies_section/field_input.rs:render_proxy_input: cursor sync
 crates/dbflux_ui_windows/src/settings/render/mod.rs:render_sidebar_grip: resize grip
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_args_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_env_section: cursor sync
