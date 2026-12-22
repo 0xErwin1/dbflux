@@ -426,7 +426,11 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
         .iter()
         .any(|method| normalized.contains(method));
 
-    if !calls_write_method {
+    // A JSON query names its operation in a key, so a read call in it is only
+    // ever text inside a value.
+    let is_json_query = normalized.starts_with('{');
+
+    if !calls_write_method && !is_json_query {
         if normalized.contains(".find(")
             || normalized.contains(".findone(")
             || normalized.contains(".aggregate(")
@@ -2765,6 +2769,30 @@ END $$;"#;
             classify(r#"db.runCommand({"createUser": "a", "comment": ".find("})"#),
             ExecutionClassification::Admin
         );
+    }
+
+    #[test]
+    fn mongo_json_write_that_mentions_a_read_call_is_not_a_read() {
+        let classify = |query: &str| classify_query_for_language(&QueryLanguage::MongoQuery, query);
+
+        for read in [
+            ".find(",
+            ".findOne(",
+            ".aggregate(",
+            ".count(",
+            ".countDocuments(",
+        ] {
+            for query in [
+                format!(
+                    r#"{{"collection": "users", "replace": {{"filter": {{}}, "replacement": {{"note": "{read}"}}}}}}"#
+                ),
+                format!(
+                    r#"  {{"collection": "users", "aggregate": [{{"$match": {{"note": "{read}"}}}}, {{"$out": "archive"}}]}}"#
+                ),
+            ] {
+                assert_eq!(classify(&query), ExecutionClassification::Write, "{query}");
+            }
+        }
     }
 
     #[test]
