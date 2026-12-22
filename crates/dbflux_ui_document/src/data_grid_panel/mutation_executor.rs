@@ -125,36 +125,56 @@ pub enum CountState {
 /// not bind `QueryRequest.params`.
 ///
 /// The query is run on a detached thread so the deadline is enforced via
-/// `std::sync::mpsc::Receiver::recv_timeout`.
+/// `std::sync::mpsc::Receiver::recv_timeout`. What a machine said about the
+/// count (that it ran without an audit row) is kept in `notices` for the
+/// caller to tell the operator: a count has no result to carry it.
 #[allow(dead_code)]
 pub(crate) fn count_with_deadline(
     connection: Arc<dyn Connection>,
     sql: String,
     params: Vec<Value>,
     deadline: Duration,
+    notices: crate::result_warnings::NoticeLog,
 ) -> CountState {
     let (tx, rx) = std::sync::mpsc::channel::<Result<u64, String>>();
+    // Whether the caller gave up waiting; decided under the lock, so an answer
+    // is kept for the run or sent late, never both and never neither.
+    let gave_up = Arc::new(std::sync::Mutex::new(false));
 
-    std::thread::spawn(move || {
-        let request = QueryRequest::new(inline_params(&sql, &params, connection.dialect()));
+    std::thread::spawn({
+        let gave_up = gave_up.clone();
+        let notices = notices.clone();
+        move || {
+            let request = QueryRequest::new(inline_params(&sql, &params, connection.dialect()));
 
-        let result = connection
-            .execute(&request)
-            .map(|qr| {
-                qr.rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .and_then(|val| match val {
-                        Value::Int(n) => Some(*n as u64),
-                        Value::Float(f) => Some(*f as u64),
-                        _ => None,
-                    })
-                    .unwrap_or(0)
-            })
-            .map_err(|e| e.to_string());
+            let result = connection
+                .execute(&request)
+                .inspect(|answer| {
+                    let gave_up = gave_up
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *gave_up {
+                        notices.note_late(answer);
+                    } else {
+                        notices.note(answer);
+                    }
+                })
+                .map(|qr| {
+                    qr.rows
+                        .first()
+                        .and_then(|row| row.first())
+                        .and_then(|val| match val {
+                            Value::Int(n) => Some(*n as u64),
+                            Value::Float(f) => Some(*f as u64),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                })
+                .map_err(|e| e.to_string());
 
-        // The receiver may have already timed out and been dropped; drop the send error.
-        let _drop_send = tx.send(result);
+            // The receiver may have already timed out and been dropped; drop the send error.
+            let _drop_send = tx.send(result);
+        }
     });
 
     match rx.recv_timeout(deadline) {
@@ -162,9 +182,15 @@ pub(crate) fn count_with_deadline(
         Ok(Err(msg)) => CountState::Unknown {
             reason: CountUnknownReason::Failed(msg),
         },
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => CountState::Unknown {
-            reason: CountUnknownReason::TimedOut,
-        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            *gave_up
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+
+            CountState::Unknown {
+                reason: CountUnknownReason::TimedOut,
+            }
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => CountState::Unknown {
             reason: CountUnknownReason::Failed("Count thread disconnected".to_string()),
         },
@@ -355,6 +381,9 @@ pub(crate) struct MutationExecutor {
     spec: VisualMutationSpec,
     opts: MutationExecOptions,
     deps: MutationDeps,
+    /// The answers a machine gave with a notice on them: statements the run
+    /// sent that the machine could not write an audit row for.
+    noticed: crate::result_warnings::NoticeLog,
 }
 
 impl MutationExecutor {
@@ -363,7 +392,31 @@ impl MutationExecutor {
         opts: MutationExecOptions,
         deps: MutationDeps,
     ) -> Self {
-        Self { spec, opts, deps }
+        Self {
+            spec,
+            opts,
+            deps,
+            noticed: crate::result_warnings::NoticeLog::default(),
+        }
+    }
+
+    /// Sends one statement of the run. An answer that carries a server notice
+    /// is kept, rows aside, so the run can tell the operator what a machine
+    /// said about it: the statement ran, and it is not in the machine's audit
+    /// log. Every statement goes through here, including the ones whose answer
+    /// the run otherwise ignores.
+    #[allow(clippy::result_large_err)]
+    fn execute(
+        &self,
+        connection: &Arc<dyn Connection>,
+        request: &QueryRequest,
+    ) -> Result<dbflux_core::QueryResult, dbflux_core::DbError> {
+        self.noticed.execute(connection.as_ref(), request)
+    }
+
+    /// The answers that carried a notice, taken once the run is over.
+    pub(crate) fn take_noticed(&self) -> Vec<dbflux_core::QueryResult> {
+        self.noticed.take()
     }
 
     /// Execute the mutation as a single BEGIN / DML / COMMIT sequence.
@@ -441,7 +494,7 @@ impl MutationExecutor {
             && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
         {
             let lock_req = QueryRequest::new(lock_sql);
-            if let Err(e) = connection.execute(&lock_req) {
+            if let Err(e) = self.execute(&connection, &lock_req) {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                 self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -458,7 +511,7 @@ impl MutationExecutor {
         }
 
         let begin_req = QueryRequest::new(vocab.begin);
-        if let Err(e) = connection.execute(&begin_req) {
+        if let Err(e) = self.execute(&connection, &begin_req) {
             let err_msg = e.to_string();
             self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
             self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -468,7 +521,7 @@ impl MutationExecutor {
         // Site (c): cancel check after BEGIN, before DML (existing).
         if cancel.is_cancelled() {
             let rollback_req = QueryRequest::new(vocab.rollback);
-            if let Err(rb_err) = connection.execute(&rollback_req) {
+            if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                 let error = format!("ROLLBACK failed during cancellation after BEGIN: {rb_err}");
                 self.emit_failure_event(&run_id, op_kind, &table_name, &error);
                 self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -484,10 +537,10 @@ impl MutationExecutor {
             && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
         {
             let lock_req = QueryRequest::new(lock_sql);
-            if let Err(e) = connection.execute(&lock_req) {
+            if let Err(e) = self.execute(&connection, &lock_req) {
                 let err_msg = e.to_string();
                 let rollback_req = QueryRequest::new(vocab.rollback);
-                if let Err(rb_err) = connection.execute(&rollback_req) {
+                if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                     log::warn!("ROLLBACK failed after lock_timeout error: {}", rb_err);
                 }
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -498,13 +551,13 @@ impl MutationExecutor {
 
         let dml_sql = inline_params(&generated.sql, &generated.params, connection.dialect());
         let dml_req = QueryRequest::new(dml_sql);
-        let dml_result = connection.execute(&dml_req);
+        let dml_result = self.execute(&connection, &dml_req);
 
         match dml_result {
             Err(e) => {
                 let err_msg = e.to_string();
                 let rollback_req = QueryRequest::new(vocab.rollback);
-                if let Err(rb_err) = connection.execute(&rollback_req) {
+                if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                     log::warn!("ROLLBACK failed during error recovery: {}", rb_err);
                 }
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -518,7 +571,7 @@ impl MutationExecutor {
                 // DML has mutated rows but we haven't committed. ROLLBACK discards the changes.
                 if cancel.is_cancelled() {
                     let rollback_req = QueryRequest::new(vocab.rollback);
-                    if let Err(rb_err) = connection.execute(&rollback_req) {
+                    if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                         let error =
                             format!("ROLLBACK failed during cancellation after DML: {rb_err}");
                         self.emit_failure_event(&run_id, op_kind, &table_name, &error);
@@ -531,7 +584,7 @@ impl MutationExecutor {
                 }
 
                 let commit_req = QueryRequest::new(vocab.commit);
-                if let Err(e) = connection.execute(&commit_req) {
+                if let Err(e) = self.execute(&connection, &commit_req) {
                     let err_msg = e.to_string();
                     self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                     self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -632,7 +685,7 @@ impl MutationExecutor {
             && let Some(lock_sql) = v.autocommit_lock_timeout_sql(ms)
         {
             let lock_req = QueryRequest::new(lock_sql);
-            if let Err(e) = connection.execute(&lock_req) {
+            if let Err(e) = self.execute(&connection, &lock_req) {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                 self.reset_autocommit_lock_timeout_if_needed(v, &connection);
@@ -646,7 +699,7 @@ impl MutationExecutor {
         let dml_sql = inline_params(&generated.sql, &generated.params, connection.dialect());
         let dml_req = QueryRequest::new(dml_sql);
 
-        match connection.execute(&dml_req) {
+        match self.execute(&connection, &dml_req) {
             Err(e) => {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -884,7 +937,7 @@ impl MutationExecutor {
 
             let select_req = QueryRequest::new(inline_params(&select_sql, &select_params, dialect));
 
-            let pk_rows = match connection.execute(&select_req) {
+            let pk_rows = match self.execute(&connection, &select_req) {
                 Ok(r) => r.rows,
                 Err(e) => {
                     let err_msg = e.to_string();
@@ -921,7 +974,7 @@ impl MutationExecutor {
                 && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
             {
                 let lock_req = QueryRequest::new(lock_sql);
-                if let Err(e) = connection.execute(&lock_req) {
+                if let Err(e) = self.execute(&connection, &lock_req) {
                     let err_msg = e.to_string();
                     self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                     self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -953,7 +1006,7 @@ impl MutationExecutor {
             }
 
             let begin_req = QueryRequest::new(vocab.begin);
-            if let Err(e) = connection.execute(&begin_req) {
+            if let Err(e) = self.execute(&connection, &begin_req) {
                 let err_msg = e.to_string();
                 self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                 self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -965,10 +1018,10 @@ impl MutationExecutor {
                 && let Some(lock_sql) = vocab.lock_timeout_sql(ms)
             {
                 let lock_req = QueryRequest::new(lock_sql);
-                if let Err(e) = connection.execute(&lock_req) {
+                if let Err(e) = self.execute(&connection, &lock_req) {
                     let err_msg = e.to_string();
                     let rollback_req = QueryRequest::new(vocab.rollback);
-                    if let Err(rb_err) = connection.execute(&rollback_req) {
+                    if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                         log::warn!("ROLLBACK failed after lock_timeout error: {}", rb_err);
                     }
                     self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
@@ -979,13 +1032,13 @@ impl MutationExecutor {
 
             let dml_req =
                 QueryRequest::new(inline_params(&generated.sql, &generated.params, dialect));
-            let dml_result = connection.execute(&dml_req);
+            let dml_result = self.execute(&connection, &dml_req);
 
             match dml_result {
                 Err(e) => {
                     let err_msg = e.to_string();
                     let rollback_req = QueryRequest::new(vocab.rollback);
-                    if let Err(rb_err) = connection.execute(&rollback_req) {
+                    if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                         log::warn!("ROLLBACK failed during chunk error recovery: {}", rb_err);
                     }
 
@@ -1015,7 +1068,7 @@ impl MutationExecutor {
                     // DML mutated rows but they're uncommitted — ROLLBACK discards them.
                     if cancel.is_cancelled() {
                         let rollback_req = QueryRequest::new(vocab.rollback);
-                        if let Err(rb_err) = connection.execute(&rollback_req) {
+                        if let Err(rb_err) = self.execute(&connection, &rollback_req) {
                             let error = format!(
                                 "ROLLBACK failed during cancellation after chunk DML: {rb_err}"
                             );
@@ -1044,7 +1097,7 @@ impl MutationExecutor {
                     }
 
                     let commit_req = QueryRequest::new(vocab.commit);
-                    if let Err(e) = connection.execute(&commit_req) {
+                    if let Err(e) = self.execute(&connection, &commit_req) {
                         let err_msg = e.to_string();
                         self.emit_failure_event(&run_id, op_kind, &table_name, &err_msg);
                         self.reset_lock_timeout_if_needed(&vocab, &connection);
@@ -1125,7 +1178,7 @@ impl MutationExecutor {
             && let Some(reset_sql) = vocab.lock_timeout_reset_sql
         {
             let reset_req = dbflux_core::QueryRequest::new(reset_sql);
-            if let Err(e) = connection.execute(&reset_req) {
+            if let Err(e) = self.execute(connection, &reset_req) {
                 log::warn!(
                     "lock_timeout reset failed (connection may retain previous timeout): {}",
                     e
@@ -1148,7 +1201,7 @@ impl MutationExecutor {
             && let Some(reset_sql) = vocab.autocommit_lock_timeout_reset_sql
         {
             let reset_req = dbflux_core::QueryRequest::new(reset_sql);
-            if let Err(e) = connection.execute(&reset_req) {
+            if let Err(e) = self.execute(connection, &reset_req) {
                 log::warn!(
                     "autocommit lock_timeout reset failed (connection may retain previous timeout): {}",
                     e
@@ -1248,6 +1301,7 @@ mod tests {
             cancel_outcomes: Mutex<Vec<dbflux_core::CancelOutcome>>,
             pk_batches: Mutex<Vec<Vec<Vec<Value>>>>,
             dml_affected_rows: u64,
+            unaudited_on: Mutex<Option<String>>,
         }
 
         impl RecordingConnection {
@@ -1269,7 +1323,14 @@ mod tests {
                     cancel_outcomes: Mutex::new(Vec::new()),
                     pk_batches: Mutex::new(Vec::new()),
                     dml_affected_rows,
+                    unaudited_on: Mutex::new(None),
                 })
+            }
+
+            /// From now on every answer says the named machine ran the
+            /// statement without being able to write its audit row.
+            pub(super) fn stop_auditing_on(&self, machine: &str) {
+                *self.unaudited_on.lock().unwrap() = Some(machine.to_string());
             }
 
             pub(super) fn recorded_calls(&self) -> Vec<String> {
@@ -1345,6 +1406,12 @@ mod tests {
                     || sql_upper.starts_with("INSERT")
                 {
                     result.affected_rows = Some(self.dml_affected_rows);
+                }
+                if let Some(machine) = self.unaudited_on.lock().unwrap().as_ref() {
+                    result.set_audit_gap(Some(dbflux_core::AuditGap {
+                        machine: machine.clone(),
+                        detail: "not written".to_string(),
+                    }));
                 }
                 Ok(result)
             }
@@ -3453,6 +3520,7 @@ mod tests {
         struct CountReturningConnection {
             sleep_ms: u64,
             result: Result<u64, String>,
+            unaudited_on: Option<&'static str>,
         }
 
         impl CountReturningConnection {
@@ -3460,6 +3528,7 @@ mod tests {
                 Arc::new(Self {
                     sleep_ms: 0,
                     result: Ok(count),
+                    unaudited_on: None,
                 })
             }
 
@@ -3467,6 +3536,27 @@ mod tests {
                 Arc::new(Self {
                     sleep_ms,
                     result: Ok(count),
+                    unaudited_on: None,
+                })
+            }
+
+            fn slow_without_an_audit_row(
+                sleep_ms: u64,
+                count: u64,
+                machine: &'static str,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    sleep_ms,
+                    result: Ok(count),
+                    unaudited_on: Some(machine),
+                })
+            }
+
+            fn without_an_audit_row(count: u64, machine: &'static str) -> Arc<Self> {
+                Arc::new(Self {
+                    sleep_ms: 0,
+                    result: Ok(count),
+                    unaudited_on: Some(machine),
                 })
             }
 
@@ -3474,6 +3564,7 @@ mod tests {
                 Arc::new(Self {
                     sleep_ms: 0,
                     result: Err(msg.into()),
+                    unaudited_on: None,
                 })
             }
         }
@@ -3519,6 +3610,12 @@ mod tests {
                         let row: Vec<Value> = vec![Value::Int(*count as i64)];
                         let mut result = QueryResult::empty();
                         result.rows = vec![row];
+                        if let Some(machine) = self.unaudited_on {
+                            result.set_audit_gap(Some(dbflux_core::AuditGap {
+                                machine: machine.to_string(),
+                                detail: "not written".to_string(),
+                            }));
+                        }
                         Ok(result)
                     }
                     Err(msg) => Err(dbflux_core::DbError::query_failed(msg.clone())),
@@ -3555,8 +3652,112 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(42));
+        }
+
+        #[test]
+        fn a_count_a_machine_could_not_audit_is_kept_for_the_operator() {
+            let notices = crate::result_warnings::NoticeLog::default();
+
+            let result = count_with_deadline(
+                CountReturningConnection::without_an_audit_row(5, "vps-agents"),
+                "SELECT COUNT(*) FROM t".to_string(),
+                vec![],
+                Duration::from_millis(1_000),
+                notices.clone(),
+            );
+
+            assert_eq!(result, CountState::Done(5));
+            assert_eq!(
+                notices.take_gaps(),
+                vec![dbflux_core::AuditGap {
+                    machine: "vps-agents".to_string(),
+                    detail: "not written".to_string(),
+                }]
+            );
+        }
+
+        #[derive(Default)]
+        struct RecordingSink {
+            told: std::sync::Mutex<Vec<dbflux_driver_remote::AuditUnavailable>>,
+        }
+
+        impl dbflux_driver_remote::AuditNoticeSink for RecordingSink {
+            fn audit_unavailable(&self, notice: dbflux_driver_remote::AuditUnavailable) {
+                self.told
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice);
+            }
+        }
+
+        impl RecordingSink {
+            fn wait_for(&self, count: usize) -> Vec<dbflux_driver_remote::AuditUnavailable> {
+                for _ in 0..200 {
+                    let told = self
+                        .told
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if told.len() >= count {
+                        return told;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Vec::new()
+            }
+        }
+
+        #[test]
+        fn a_count_that_answers_after_the_deadline_still_tells_the_sink() {
+            let sink = Arc::new(RecordingSink::default());
+            let notices = crate::result_warnings::NoticeLog::default()
+                .with_late_sink(sink.clone(), "shop-eu".to_string());
+
+            let result = count_with_deadline(
+                CountReturningConnection::slow_without_an_audit_row(150, 5, "vps-agents"),
+                "SELECT COUNT(*) FROM t".to_string(),
+                vec![],
+                Duration::from_millis(30),
+                notices.clone(),
+            );
+
+            assert_eq!(
+                result,
+                CountState::Unknown {
+                    reason: CountUnknownReason::TimedOut
+                }
+            );
+            assert!(notices.take_gaps().is_empty(), "the run was already over");
+            assert_eq!(
+                sink.wait_for(1),
+                vec![dbflux_driver_remote::AuditUnavailable {
+                    machine: "vps-agents".to_string(),
+                    profile_name: "shop-eu".to_string(),
+                    detail: "not written".to_string(),
+                }]
+            );
+        }
+
+        #[test]
+        fn a_count_that_answers_in_time_is_kept_for_the_run_and_not_sent_twice() {
+            let sink = Arc::new(RecordingSink::default());
+            let notices = crate::result_warnings::NoticeLog::default()
+                .with_late_sink(sink.clone(), "shop-eu".to_string());
+
+            count_with_deadline(
+                CountReturningConnection::without_an_audit_row(5, "vps-agents"),
+                "SELECT COUNT(*) FROM t".to_string(),
+                vec![],
+                Duration::from_millis(1_000),
+                notices.clone(),
+            );
+            std::thread::sleep(Duration::from_millis(50));
+
+            assert_eq!(notices.take_gaps().len(), 1);
+            assert!(sink.wait_for(1).is_empty());
         }
 
         // DR-6.2: Returns Unknown { TimedOut } when connection exceeds the deadline.
@@ -3569,6 +3770,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(50),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(
                 result,
@@ -3587,6 +3789,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert!(
                 matches!(
@@ -3609,6 +3812,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(0));
         }
@@ -3622,6 +3826,7 @@ mod tests {
                 "SELECT COUNT(*) FROM t".to_string(),
                 vec![],
                 Duration::from_millis(500),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(7));
         }
@@ -3723,6 +3928,7 @@ mod tests {
                 sql.to_string(),
                 vec![dbflux_core::Value::Text("it's".to_string())],
                 Duration::from_millis(1_000),
+                crate::result_warnings::NoticeLog::default(),
             );
             assert_eq!(result, CountState::Done(3));
 
@@ -4060,6 +4266,55 @@ mod tests {
                 "expected Success(13); got: {:?}",
                 result
             );
+        }
+
+        #[test]
+        fn every_statement_a_machine_could_not_audit_is_kept_for_the_operator() {
+            for mode in [
+                ExecutionMode::DirectAutocommit,
+                ExecutionMode::SingleTransaction,
+            ] {
+                let conn = RecordingConnection::new(DbKind::Postgres, 4);
+                conn.stop_auditing_on("vps-agents");
+                let opts = MutationExecOptions::new(mode, 5_000, None, 3_000);
+                let executor = MutationExecutor::new(
+                    make_delete_spec("logs"),
+                    opts,
+                    make_deps_no_sink(conn.clone()),
+                );
+
+                let outcome = match mode {
+                    ExecutionMode::DirectAutocommit => executor.run_direct(&no_cancel()),
+                    _ => executor.run_single_tx(&no_cancel()),
+                };
+
+                assert!(matches!(
+                    outcome,
+                    Ok(MutationOutcome::Success { rows_affected: 4 })
+                ));
+                let noticed = executor.take_noticed();
+                assert_eq!(
+                    noticed.len(),
+                    conn.recorded_calls().len(),
+                    "{mode:?}: BEGIN, the write and COMMIT each said it: {:?}",
+                    conn.recorded_calls()
+                );
+                assert!(noticed.iter().all(|result| result.audit_gap().is_some()));
+                assert!(executor.take_noticed().is_empty(), "taken once");
+            }
+        }
+
+        #[test]
+        fn an_audited_run_keeps_nothing_for_the_operator() {
+            let conn = RecordingConnection::new(DbKind::Postgres, 4);
+            let opts =
+                MutationExecOptions::new(ExecutionMode::DirectAutocommit, 5_000, None, 3_000);
+            let executor =
+                MutationExecutor::new(make_delete_spec("logs"), opts, make_deps_no_sink(conn));
+
+            executor.run_direct(&no_cancel()).expect("the run succeeds");
+
+            assert!(executor.take_noticed().is_empty());
         }
 
         // F-R2-5: MySQL lock_timeout must be emitted BEFORE START TRANSACTION.

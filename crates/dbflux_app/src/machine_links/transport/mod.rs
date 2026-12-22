@@ -27,11 +27,30 @@ impl MachineTransport {
 
 impl RemoteTransport for MachineTransport {
     fn request(&self, op: OperatorOp) -> Result<OperatorReply, TransportError> {
-        match futures::executor::block_on(self.host.request(&self.machine_id, op)) {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(error)) => Err(transport_error(error)),
-            Err(error) => Err(TransportError::Failed(error.to_string())),
-        }
+        settle(futures::executor::block_on(
+            self.host.request(&self.machine_id, op),
+        ))
+    }
+
+    fn request_noticed(
+        &self,
+        op: OperatorOp,
+    ) -> Result<(OperatorReply, Option<String>), TransportError> {
+        settle(futures::executor::block_on(
+            self.host.request_noticed(&self.machine_id, op),
+        ))
+    }
+}
+
+/// What a request on the host's runtime came back with, as the connection
+/// reads it.
+fn settle<T>(
+    answered: Result<Result<T, LinkError>, tokio::task::JoinError>,
+) -> Result<T, TransportError> {
+    match answered {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(error)) => Err(transport_error(error)),
+        Err(error) => Err(TransportError::Failed(error.to_string())),
     }
 }
 

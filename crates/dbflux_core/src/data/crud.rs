@@ -972,11 +972,111 @@ impl CrudResult {
     pub fn take_unsupported_types(&mut self) -> Vec<String> {
         crate::query::types::take_unsupported_types(&mut self.metadata_extra)
     }
+
+    /// Replaces the notices the server (or the machine that ran the
+    /// mutation) raised for this result. An empty input removes them.
+    pub fn set_server_notices(&mut self, notices: impl IntoIterator<Item = crate::ServerNotice>) {
+        crate::query::types::encode_server_notices(&mut self.metadata_extra, notices);
+    }
+
+    /// Takes the notices out of the result, so each is reported once.
+    pub fn take_server_notices(&mut self) -> Vec<crate::ServerNotice> {
+        crate::query::types::take_server_notices(&mut self.metadata_extra)
+    }
+
+    /// Replaces the audit gap of this result: the machine that ran the
+    /// mutation could not write its audit row. `None` removes it.
+    pub fn set_audit_gap(&mut self, gap: Option<crate::AuditGap>) {
+        crate::query::types::encode_audit_gap(&mut self.metadata_extra, gap);
+    }
+
+    /// Takes the audit gap out of the result, so it is reported once.
+    pub fn take_audit_gap(&mut self) -> Option<crate::AuditGap> {
+        let gap = crate::query::types::read_audit_gap(&self.metadata_extra);
+        crate::query::types::encode_audit_gap(&mut self.metadata_extra, None);
+        gap
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::CrudResult;
+    use crate::ServerNotice;
+
+    fn notice(message: &str) -> ServerNotice {
+        ServerNotice {
+            severity: "WARNING".to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn crud_result_server_notices_are_taken_once() {
+        let mut result = CrudResult::empty();
+        result.set_server_notices([notice("first"), notice("second")]);
+
+        assert_eq!(
+            result.take_server_notices(),
+            vec![notice("first"), notice("second")]
+        );
+        assert!(result.take_server_notices().is_empty());
+    }
+
+    #[test]
+    fn taking_the_notices_leaves_the_other_metadata_alone() {
+        let mut result = CrudResult::empty();
+        result.set_unsupported_types(["bit".to_string()]);
+        result
+            .metadata_extra
+            .get_or_insert_with(Default::default)
+            .insert("remote_machine".to_string(), "vps".into());
+        result.set_server_notices([notice("n")]);
+
+        result.take_server_notices();
+
+        let extra = result.metadata_extra.as_ref().expect("the rest stays");
+        assert_eq!(extra["remote_machine"], serde_json::json!("vps"));
+        assert_eq!(result.take_unsupported_types(), vec!["bit"]);
+    }
+
+    #[test]
+    fn setting_no_notices_removes_the_entry_and_an_empty_map() {
+        let mut result = CrudResult::empty();
+        result.set_server_notices([notice("n")]);
+
+        result.set_server_notices(Vec::new());
+
+        assert!(result.metadata_extra.is_none());
+    }
+
+    #[test]
+    fn a_crud_audit_gap_is_taken_once_and_leaves_the_rest() {
+        let mut result = CrudResult::empty();
+        result.set_unsupported_types(["bit".to_string()]);
+        result.set_audit_gap(Some(crate::AuditGap {
+            machine: "vps".to_string(),
+            detail: "not written".to_string(),
+        }));
+
+        let gap = result.take_audit_gap().expect("the gap");
+
+        assert_eq!(gap.machine, "vps");
+        assert_eq!(gap.detail, "not written");
+        assert!(result.take_audit_gap().is_none());
+        assert_eq!(result.take_unsupported_types(), vec!["bit"]);
+    }
+
+    #[test]
+    fn malformed_crud_notices_read_as_none_and_are_dropped() {
+        let mut result = CrudResult::empty();
+        result
+            .metadata_extra
+            .get_or_insert_with(Default::default)
+            .insert("server_notices".to_string(), serde_json::json!("nope"));
+
+        assert!(result.take_server_notices().is_empty());
+        assert!(result.metadata_extra.is_none());
+    }
 
     #[test]
     fn crud_result_unsupported_types_round_trip() {

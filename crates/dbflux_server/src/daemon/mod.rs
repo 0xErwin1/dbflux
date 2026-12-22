@@ -187,6 +187,13 @@ async fn serve(
     // serving one from a process that is about to refuse and exit. From here
     // the run's teardown owns the sockets' removal.
     announce_ready();
+    #[cfg(feature = "telemetry")]
+    crate::telemetry::spawn(
+        crate::telemetry::announce(settings.telemetry()),
+        running.database.clone(),
+    );
+    #[cfg(not(feature = "telemetry"))]
+    crate::telemetry::announce(settings.telemetry());
     running.agent_socket.stand_down();
     running.operator_socket.stand_down();
 
@@ -208,6 +215,7 @@ struct Running {
     operator_server: crate::operator::OperatorServer,
     agent_policy: PeerPolicy,
     operator_policy: PeerPolicy,
+    database: Option<PathBuf>,
 }
 
 /// Verifies the socket directory, binds or adopts both sockets, then opens
@@ -253,6 +261,7 @@ async fn start_serving(
     );
 
     let mut state = open_state(settings)?;
+    let database = state.profile_store_path.clone();
     // C1': every profile the daemon loaded reaches its database over verified
     // TLS, or is not served.
     egress::harden_loaded_profiles(&state).await;
@@ -317,6 +326,7 @@ async fn start_serving(
         operator_server,
         agent_policy,
         operator_policy: settings.operator_policy(),
+        database,
     })
 }
 

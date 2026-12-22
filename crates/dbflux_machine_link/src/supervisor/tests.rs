@@ -247,6 +247,7 @@ async fn a_machine_connects_and_serves_requests() {
         LinkState::Connected {
             server_version: "9.9.9-test".to_string(),
             capabilities: ALL_CAPABILITIES.to_vec(),
+            server_id: uuid::Uuid::parse_str(crate::fake_server::FAKE_SERVER_ID).ok(),
         }
     );
     let reply = fixture
@@ -255,6 +256,24 @@ async fn a_machine_connects_and_serves_requests() {
         .await
         .expect("reply");
     assert!(matches!(reply, OperatorReply::Profiles { .. }));
+    fixture.link.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_noticed_on_the_link_carries_the_audit_notice() {
+    let fixture = start(vec![Step::Serve(Script::AuditUnavailable(
+        "not written".to_string(),
+    ))]);
+    reaches(&fixture.link, LinkState::is_connected).await;
+
+    let (reply, notice) = fixture
+        .link
+        .request_noticed(OperatorOp::ListProfiles)
+        .await
+        .expect("reply");
+
+    assert!(matches!(reply, OperatorReply::Profiles { .. }));
+    assert_eq!(notice.as_deref(), Some("not written"));
     fixture.link.shutdown().await;
 }
 

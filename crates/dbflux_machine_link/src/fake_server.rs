@@ -8,9 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dbflux_ipc::daemon_socket::{
     ALL_CAPABILITIES, Handshake, HandshakeViolation, OPERATOR_PROTOCOL_VERSION, OperatorCapability,
-    OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, error_code,
+    OperatorOp, OperatorReply, OperatorRequest, OperatorResponse, WithAuditNotice, error_code,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+
+/// The id the fake server hands out in its hello.
+pub(crate) const FAKE_SERVER_ID: &str = "3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Script {
@@ -53,6 +56,10 @@ pub(crate) enum Script {
     EventsAroundReplies,
     /// Pushes an event with sequence 5 and then another with sequence 5.
     EventsOutOfOrder,
+    /// Answers every request after the hello with the daemon's
+    /// `audit_unavailable` notice next to the reply, as a daemon whose audit
+    /// store cannot be written does.
+    AuditUnavailable(String),
 }
 
 #[derive(Default)]
@@ -160,6 +167,20 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             continue;
         }
 
+        if let Script::AuditUnavailable(notice) = &script
+            && !matches!(request.op, OperatorOp::Hello { .. })
+        {
+            let marked = WithAuditNotice {
+                response,
+                audit_unavailable: Some(notice.clone()),
+            };
+            if let Ok(mut bytes) = serde_json::to_vec(&marked) {
+                bytes.push(b'\n');
+                write_raw(&mut writer, &bytes).await;
+            }
+            continue;
+        }
+
         write_response(&mut writer, &response).await;
         match (&script, &request.op) {
             (Script::GarbageAfterHello, OperatorOp::Hello { .. }) => {
@@ -235,6 +256,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
                 Script::Capabilities(capabilities) => capabilities.clone(),
                 _ => ALL_CAPABILITIES.to_vec(),
             },
+            server_id: Some(FAKE_SERVER_ID.to_string()),
         },
         (OperatorOp::ExecuteStatement { .. }, Script::NonFiniteRows) => {
             let result = dbflux_core::QueryResult::table(

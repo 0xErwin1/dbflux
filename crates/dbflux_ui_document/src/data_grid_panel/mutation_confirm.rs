@@ -86,7 +86,7 @@ fn mutation_subject(spec: &VisualMutationSpec) -> String {
 pub(crate) fn fetch_sample_rows(
     connection: Arc<dyn Connection>,
     spec: &VisualMutationSpec,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(crate::result_warnings::HandoffWarning),
 ) -> (Vec<String>, Vec<Vec<String>>) {
     let dialect = connection.dialect();
     let qualified_table = dialect.qualified_table(spec.from.schema.as_deref(), &spec.from.name);
@@ -124,7 +124,7 @@ pub(crate) fn fetch_sample_rows(
 
 fn sample_rows_from_result(
     result: &mut dbflux_core::QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(crate::result_warnings::HandoffWarning),
 ) -> (Vec<String>, Vec<Vec<String>>) {
     crate::result_warnings::handoff_mutation_preview_result(result, report);
 
@@ -507,7 +507,7 @@ impl DataGridPanel {
             crate::data_grid_panel::mutation_confirm::fetch_sample_rows(
                 connection,
                 &spec,
-                |warning| dbflux_ui_base::user_error::report_error(warning, cx),
+                |warning| warning.report(cx),
             );
 
         let sample_rows_opt = if sample_rows.is_empty() {
@@ -986,7 +986,7 @@ impl DataGridPanel {
                 .spawn(async move {
                     let execute = move || {
                         let executor = MutationExecutor::new(spec, opts, deps);
-                        match mode {
+                        let outcome = match mode {
                             crate::labels::VisualMutationTaskMode::Chunked => {
                                 let pk_refs: Vec<&str> =
                                     pk_columns.iter().map(String::as_str).collect();
@@ -998,7 +998,8 @@ impl DataGridPanel {
                             crate::labels::VisualMutationTaskMode::SingleTransaction => {
                                 executor.run_single_tx(&cancel_handle)
                             }
-                        }
+                        };
+                        (outcome, executor.take_noticed())
                     };
                     #[cfg(all(test, feature = "telemetry"))]
                     return super::tests::run_builder_fixture_worker(execute).await;
@@ -1006,6 +1007,11 @@ impl DataGridPanel {
                     execute()
                 })
                 .await;
+
+            let (result, mut noticed) = result;
+            crate::result_warnings::handoff_mutation_statement_results(&mut noticed, |warning| {
+                warning.report_async(cx)
+            });
 
             #[cfg(feature = "telemetry")]
             let run = {
@@ -1220,7 +1226,7 @@ mod tests {
         result.set_unsupported_types(["bit".to_string(), "bit".to_string()]);
 
         let mut summaries = Vec::new();
-        let _ = sample_rows_from_result(&mut result, |warning| summaries.push(warning.summary));
+        let _ = sample_rows_from_result(&mut result, |warning| summaries.push(warning.label()));
 
         assert_eq!(
             summaries,

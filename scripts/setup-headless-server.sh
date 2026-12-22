@@ -81,6 +81,7 @@ operator_key_file=""
 operator_from=""
 agent_from=""
 skip_store_init=false
+telemetry_level=basic
 sums_file=""
 sums_signature=""
 public_key_file=""
@@ -130,6 +131,12 @@ Operator and agents (each needs a source address, never "anywhere"):
                            its public key; repeatable
   --agent-from PATTERN     sshd from= pattern for every --agent key
 
+Telemetry (the server reports a count of itself; see PRIVACY.md):
+  --telemetry LEVEL        basic (default), minimal or off, written to daemon.toml
+                           as telemetry = "LEVEL". Turn it off later by setting
+                           telemetry = "off" there or DBFLUX_TELEMETRY=off in the
+                           daemon's environment
+
 Other:
   --skip-store-init        do not create the encrypted store. The sockets are then
                            not enabled either, because the daemon they start has
@@ -172,6 +179,13 @@ parse_arguments() {
             --operator-from) require_value "$@"; operator_from="$2"; shift 2 ;;
             --agent) require_value "$@"; agent_specs+=("$2"); shift 2 ;;
             --agent-from) require_value "$@"; agent_from="$2"; shift 2 ;;
+            --telemetry)
+                require_value "$@"
+                case "$2" in
+                    basic | minimal | off) telemetry_level="$2" ;;
+                    *) die "--telemetry takes basic, minimal or off, not \"$2\"" ;;
+                esac
+                shift 2 ;;
             --skip-store-init) skip_store_init=true; shift ;;
             --no-enable) enable_sockets=false; shift ;;
             -h | --help) usage; exit 0 ;;
@@ -526,7 +540,7 @@ operator_uid() {
 
 write_daemon_config() {
     if [[ -e "$CONFIG_FILE" ]]; then
-        note "$CONFIG_FILE exists; leaving it as it is"
+        note "$CONFIG_FILE exists; leaving it as it is (its telemetry setting applies, not --telemetry)"
         return 0
     fi
     local temporary
@@ -539,11 +553,20 @@ store_path = "${STORE_FILE}"
 agents_group = "${AGENTS_GROUP}"
 operator_group = "${OPERATOR_GROUP}"
 operator_uid = $(operator_uid)
+
+# What the server reports about itself: "basic" (default), "minimal" or "off".
+# DBFLUX_TELEMETRY=off in the daemon's environment also turns it off.
+telemetry = "${telemetry_level}"
 CONFIG
     chown root:"$DAEMON_USER" "$temporary"
     chmod 0640 "$temporary"
     mv -f "$temporary" "$CONFIG_FILE"
     note "wrote $CONFIG_FILE"
+    print_telemetry_notice
+}
+
+print_telemetry_notice() {
+    note "telemetry: this server reports its usage at level \"${telemetry_level}\" (the default is \"basic\"). It sends a count only: a random server id, the version, channel, operating system and architecture, once per build and once per week, to https://telemetry.dbflux.dev. It never sends profiles, queries, results, hosts, users, agents or paths. To turn it off set telemetry = \"off\" in ${CONFIG_FILE}, or start the daemon with DBFLUX_TELEMETRY=off in its environment. Details: PRIVACY.md."
 }
 
 # Reads the [[agents]] tables of the configuration block by block, so the

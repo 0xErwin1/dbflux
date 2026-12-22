@@ -986,6 +986,76 @@ mod tests {
         serde_json::to_value(scheduler.state()).expect("state")["counters"].clone()
     }
 
+    #[cfg(feature = "telemetry")]
+    fn run_one_query_counting(
+        on_machine: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> serde_json::Value {
+        let app_state = initialized_app_state(cx);
+        cx.update(|cx| {
+            app_state.update(cx, |app, _| enable_usage(app));
+        });
+        let (root, _factory, _isolated) = factory_backed_root();
+        let profile_id = add_test_profile(cx, &app_state, root);
+        if on_machine {
+            cx.update(|cx| {
+                app_state.update(cx, |app, _| {
+                    let connected = app.connections_mut().get_mut(&profile_id).expect("profile");
+                    connected.profile.runtime.origin = Some(dbflux_core::ConnectionOrigin {
+                        machine_id: "m1".to_string(),
+                        machine_name: "vps-agents".to_string(),
+                        profile_id: "remote-1".to_string(),
+                    });
+                });
+            });
+        }
+        let document = Rc::new(RefCell::new(None));
+        let document_ref = document.clone();
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|cx| {
+                let mut document = CodeDocument::new_with_language(
+                    app_state.clone(),
+                    Some(profile_id),
+                    dbflux_core::QueryLanguage::Sql,
+                    window,
+                    cx,
+                );
+                document.set_content("SELECT 1", window, cx);
+                document
+            });
+            document_ref.replace(Some(document.clone()));
+            Root::new(document, window, cx)
+        });
+        let document = document.borrow().clone().expect("document created");
+        window.run_until_parked();
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| document.run_query(window, cx));
+        });
+        window.run_until_parked();
+        window.run_until_parked();
+        window.update(|_, cx| app_state.update(cx, |app, _| usage_counts(app)))
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[gpui::test]
+    fn a_statement_on_a_linked_machine_counts_remote_query_beside_query_run(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let counts = run_one_query_counting(true, cx);
+
+        assert_eq!(counts["query_run"], 1);
+        assert_eq!(counts["remote_query"], 1);
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[gpui::test]
+    fn a_local_statement_counts_no_remote_query(cx: &mut gpui::TestAppContext) {
+        let counts = run_one_query_counting(false, cx);
+
+        assert_eq!(counts["query_run"], 1);
+        assert!(counts.get("remote_query").is_none());
+    }
+
     #[gpui::test]
     #[expect(
         clippy::too_many_lines,

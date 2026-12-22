@@ -187,7 +187,12 @@ impl dbflux_core::Connection for MutationFixture {
 pub(crate) async fn with_usage_owner<F, Fut>(
     state: ServerState,
     call: F,
-) -> (Fut::Output, Vec<bool>, [u16; 6], usize)
+) -> (
+    Fut::Output,
+    Vec<bool>,
+    [u16; dbflux_core::observability::usage::FEATURE_COUNT],
+    usize,
+)
 where
     F: FnOnce(GovernanceMiddleware) -> Fut,
     Fut: Future,
@@ -268,7 +273,7 @@ where
         result
     };
     let ((finishes, leases), result) = tokio::join!(owner, call);
-    let mut counts = [0; 6];
+    let mut counts = mcp_tool_credits(0);
     controller
         .commit(|snapshot| {
             counts = snapshot;
@@ -420,7 +425,7 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
         served.cancel().await.expect("close server");
     };
     let ((steps, leases), ()) = tokio::join!(owner_work, calls);
-    let mut counts = [0; 6];
+    let mut counts = mcp_tool_credits(0);
     owner
         .commit(|snapshot| {
             counts = snapshot;
@@ -428,9 +433,25 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
         })
         .expect("gate")
         .expect("snapshot");
-    assert_eq!(counts, [0, 0, 0, 0, 2, 0]);
+    assert_eq!(counts, mcp_tool_credits(2));
     assert_eq!(steps, ["begin", "finish", "begin", "finish"]);
     assert_eq!(leases, 0);
+}
+
+/// A usage snapshot holding only `count` MCP tool credits.
+#[cfg(feature = "telemetry")]
+pub(crate) fn mcp_tool_credits(
+    count: u16,
+) -> [u16; dbflux_core::observability::usage::FEATURE_COUNT] {
+    use dbflux_core::observability::usage::UsageFeature;
+
+    UsageFeature::ALL.map(|feature| {
+        if feature == UsageFeature::McpTool {
+            count
+        } else {
+            0
+        }
+    })
 }
 
 #[cfg(feature = "telemetry")]
@@ -580,7 +601,7 @@ async fn telemetry_normal_document_and_typed_mutation_contracts() {
                 serde_json::json!({key: 0})
             );
             let success = !document && !failure;
-            assert_eq!(counts, [0, 0, 0, 0, u16::from(success), 0]);
+            assert_eq!(counts, mcp_tool_credits(u16::from(success)));
             assert_eq!(
                 begins, 1,
                 "reviewed tool captures permission, not opaque completion"
@@ -695,7 +716,7 @@ async fn telemetry_normal_insert_and_script_listing_are_ineligible() {
         } else {
             assert_eq!(value, serde_json::json!({"inserted": 1, "records": []}));
         }
-        assert_eq!(counts, [0; 6], "opaque contracts never earn credit");
+        assert_eq!(counts, mcp_tool_credits(0), "opaque contracts never earn credit");
         assert_eq!(begins, 0);
         assert!(finishes.is_empty());
         assert_eq!(leases, 0);
@@ -759,7 +780,7 @@ async fn telemetry_normal_insert_and_script_listing_are_ineligible() {
         } else {
             baseline = Some(bytes);
         }
-        assert_eq!(counts, [0; 6]);
+        assert_eq!(counts, mcp_tool_credits(0));
         assert_eq!(begins, 0);
         assert!(finishes.is_empty());
         assert_eq!(leases, 0);
@@ -849,7 +870,7 @@ async fn telemetry_mutation_primary_role_rejects_probe_and_opaque_results() {
     .await;
     assert_eq!(
         counts,
-        [0, 0, 0, 0, 3, 0],
+        mcp_tool_credits(3),
         "only primary mutation observations qualify"
     );
     assert_eq!(finishes, [false, true, false, true, false, true]);
@@ -966,7 +987,7 @@ async fn telemetry_normal_count_dispatch_is_ineligible_even_when_successful() {
         let expected_credit = u16::from(tool == "list_connections");
         assert_eq!(
             counts,
-            [0, 0, 0, 0, expected_credit, 0],
+            mcp_tool_credits(expected_credit),
             "only proven operations earn credit"
         );
         assert_eq!(
@@ -1072,7 +1093,7 @@ async fn telemetry_authorize_begin_handler_audit_finish_order() {
     })
     .await;
     assert_eq!(finishes, [true]);
-    assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+    assert_eq!(counts, mcp_tool_credits(1));
     assert_eq!(leases, 0);
 }
 
@@ -1153,7 +1174,7 @@ async fn telemetry_failures_unknown_scope_and_controls_never_credit() {
     assert_eq!(results.1.expect("error-shaped Ok").is_error, Some(true));
     assert!(results.2.is_ok() && results.3.is_ok());
     assert_eq!(finishes, [false, false, false]);
-    assert_eq!(counts, [0; 6]);
+    assert_eq!(counts, mcp_tool_credits(0));
     assert_eq!(leases, 0);
 }
 
@@ -1198,7 +1219,7 @@ async fn telemetry_nested_and_unrelated_child_evidence_cannot_complete_parent() 
         .await;
     assert!(result.is_ok());
     assert_eq!(finishes, [false]);
-    assert_eq!(counts, [0; 6]);
+    assert_eq!(counts, mcp_tool_credits(0));
     assert_eq!(leases, 0);
 }
 
@@ -1223,7 +1244,7 @@ async fn telemetry_audit_error_terminalizes_false_and_preserves_error() {
             .contains("Execution audit error")
     );
     assert_eq!(finishes, [false]);
-    assert_eq!(counts, [0; 6]);
+    assert_eq!(counts, mcp_tool_credits(0));
     assert_eq!(leases, 0);
 }
 
@@ -1251,7 +1272,7 @@ async fn telemetry_cancelled_handler_abandons_only_one_bounded_lease() {
         })
         .await;
     assert!(finishes.is_empty());
-    assert_eq!(counts, [0; 6]);
+    assert_eq!(counts, mcp_tool_credits(0));
     assert_eq!(leases, 1);
 }
 
@@ -1302,7 +1323,7 @@ async fn telemetry_concurrent_typed_multisets_sticky_failure_and_truncation() {
     assert!(results.0.is_ok() && results.1.is_ok());
     assert_eq!(finishes.len(), 2);
     assert_eq!(finishes.iter().filter(|success| **success).count(), 1);
-    assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+    assert_eq!(counts, mcp_tool_credits(1));
     assert_eq!(leases, 0);
 }
 
@@ -1358,7 +1379,7 @@ async fn telemetry_denied_and_approval_queue_zero_then_approved_retry_one() {
     })
     .await;
     assert_eq!(finishes, [true]);
-    assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+    assert_eq!(counts, mcp_tool_credits(1));
     assert_eq!(leases, 0);
 }
 

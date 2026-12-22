@@ -171,7 +171,7 @@ DDL or transaction contract. See
 ### TursoDB
 
 Relational SQL driver for Turso Cloud and self-hosted `sqld` over HTTP, built on
-the `turso_serverless` SDK. It speaks the SQLite dialect, discovers tables,
+its own Hrana-over-HTTP client. It speaks the SQLite dialect, discovers tables,
 views, columns, indexes, foreign keys, and constraints through `sqlite_master`
 and PRAGMAs, and supports typed CRUD, bound parameters, batched scripts, and
 interactive transactions on per-document server streams, one control

@@ -3119,7 +3119,7 @@ mod alter_table_integration_tests {
         #[cfg(feature = "telemetry")]
         {
             use crate::{
-                governance::tests::{create_test_state, with_usage_owner},
+                governance::tests::{create_test_state, mcp_tool_credits, with_usage_owner},
                 telemetry_usage::scope_call,
             };
             let state = create_test_state();
@@ -3173,7 +3173,7 @@ mod alter_table_integration_tests {
             );
             assert_eq!(values[2]["altered"], true);
             assert_eq!(finishes, [false, false, true]);
-            assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+            assert_eq!(counts, mcp_tool_credits(1));
             assert_eq!(leases, 0);
         }
     }

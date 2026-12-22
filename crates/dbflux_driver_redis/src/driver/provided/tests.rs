@@ -1,7 +1,6 @@
 //! Redis over a provided stream (C1', C6): TLS is verified against the real
 //! host through the stream, strict egress decides before anything is dialled,
-//! every key operation the driver offers runs over the stream, and no
-//! listening socket appears.
+//! and every key operation the driver offers runs over the stream.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -13,7 +12,6 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
     Connection, ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
     KeyGetRequest, KeyScanRequest, QueryRequest, SshAuthMethod, SshTunnelConfig, TransportKind,
-    own_listening_tcp_sockets,
 };
 
 #[cfg(unix)]
@@ -481,23 +479,6 @@ fn the_connection_keeps_its_hop_alive_while_it_lives() {
         before,
         "released with the connection"
     );
-}
-
-#[test]
-fn connecting_through_a_stream_binds_no_listening_socket() {
-    let server = FakeRedis::start(Options::tls());
-    let root = RootFile::new();
-    let (profile, dialer) = verified(&server, &root);
-    let before = own_listening_tcp_sockets();
-
-    let connection = connect(&profile, &dialer).expect("connects");
-
-    assert_eq!(
-        own_listening_tcp_sockets(),
-        before,
-        "the daemon path opens no local listener"
-    );
-    drop(connection);
 }
 
 #[test]

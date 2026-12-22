@@ -31,6 +31,7 @@ fn connected() -> MachineRow {
     row(Some(LinkState::Connected {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
+        server_id: None,
     }))
 }
 

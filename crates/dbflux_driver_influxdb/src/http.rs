@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use dbflux_egress_http::EgressPolicy;
+use dbflux_egress_http::client::{Client, Response, Url, header};
 use thiserror::Error;
 
 use dbflux_core::InfluxVersion;
@@ -149,30 +151,58 @@ pub fn auth_header(creds: &AuthCreds) -> Option<(String, String)> {
 
 /// Blocking HTTP client for InfluxDB queries.
 ///
-/// Cheap to clone: `reqwest::blocking::Client` is internally reference-counted,
+/// Cheap to clone: the shared egress client is internally reference-counted,
 /// so cloning shares the connection pool rather than opening a new one. This
 /// lets the instance-catalog seam hold its own copy without wrapping the
 /// connection in a mutex, since HTTP calls need no mutable state.
 #[derive(Clone)]
 pub struct HttpClient {
-    client: reqwest::blocking::Client,
+    client: Client,
     pub base_url: String,
     pub auth: AuthCreds,
     pub version: InfluxVersion,
 }
 
 impl HttpClient {
-    /// Build a new HTTP client for the given base URL and credentials.
+    /// Build a new HTTP client for the given base URL and credentials, with
+    /// the desktop's egress.
     pub fn new(
         base_url: String,
         auth: AuthCreds,
         version: InfluxVersion,
     ) -> Result<Self, HttpError> {
-        let client = reqwest::blocking::Client::builder()
+        Self::with_egress(base_url, auth, version, &EgressPolicy::desktop())
+    }
+
+    /// Build a new HTTP client under `egress`: the desktop's, or the strict
+    /// egress of a daemon, which accepts an `https://` URL only and connects
+    /// through the hop the policy carries.
+    pub fn with_egress(
+        base_url: String,
+        auth: AuthCreds,
+        version: InfluxVersion,
+        egress: &EgressPolicy,
+    ) -> Result<Self, HttpError> {
+        match Url::parse(&base_url) {
+            Ok(url) => egress
+                .check_endpoint(&url)
+                .map_err(|refusal| HttpError::Transport(refusal.to_string()))?,
+            Err(_) if egress.is_strict() => {
+                return Err(HttpError::Transport(
+                    "strict egress requires an https:// URL, and the InfluxDB URL is not valid"
+                        .to_string(),
+                ));
+            }
+            // The desktop never validated the URL here: a bad one fails on the
+            // first request.
+            Err(_) => {}
+        }
+        // Redirects are never followed: the shared client returns a 3xx as the
+        // response, so a token cannot be replayed to another host.
+        let client = egress
+            .client_builder()
             .timeout(Duration::from_secs(30))
             .gzip(true)
-            .tcp_nodelay(true)
-            .use_rustls_tls()
             .user_agent(dbflux_core::client_identity())
             .build()
             .map_err(|error| HttpError::Transport(error.to_string()))?;
@@ -239,6 +269,13 @@ impl HttpClient {
         self.get(&url)
     }
 
+    /// Issue a GET request for a complete URL, applying auth headers. The URL
+    /// must belong to the server this client was built for: the credentials
+    /// travel with it.
+    pub fn get_url(&self, url: &str) -> Result<HttpResponseBody, HttpError> {
+        self.get(url)
+    }
+
     /// Issue a GET request, applying auth headers.
     fn get(&self, url: &str) -> Result<HttpResponseBody, HttpError> {
         let mut req = self.client.get(url);
@@ -282,14 +319,11 @@ impl HttpClient {
         self.read_response(resp)
     }
 
-    fn read_response(
-        &self,
-        resp: reqwest::blocking::Response,
-    ) -> Result<HttpResponseBody, HttpError> {
+    fn read_response(&self, resp: Response) -> Result<HttpResponseBody, HttpError> {
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+            .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(|s| s.to_string());
 

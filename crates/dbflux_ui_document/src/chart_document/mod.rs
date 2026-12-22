@@ -1213,7 +1213,12 @@ impl ChartDocument {
         self.runner.complete_primary(pending.task_id, cx);
 
         match pending.result {
-            Ok(result) => {
+            Ok(mut result) => {
+                // The samples go to a chart, which has no footer to say what
+                // the machine reported about the read.
+                crate::result_warnings::handoff_unviewed_result(&mut result, |warning| {
+                    warning.report(cx)
+                });
                 self.exec_state = ExecState::Idle;
                 self.state = DocumentState::Clean;
 
@@ -3810,6 +3815,65 @@ mod tests {
             assert!(!doc.runner.has_primary_occupant(), "the slot is released");
         });
         assert_eq!(finished.get(), 1, "completion is announced once");
+    }
+
+    fn unaudited_samples(machine: &str) -> dbflux_core::QueryResult {
+        let mut result = dbflux_core::QueryResult::empty();
+        result.set_audit_gap(Some(dbflux_core::AuditGap {
+            machine: machine.to_string(),
+            detail: "not written".to_string(),
+        }));
+        result
+    }
+
+    #[gpui::test]
+    fn samples_a_machine_could_not_audit_tell_the_operator_because_no_footer_shows_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let doc = chart_with_running_query(cx);
+
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            cx.update(|cx| {
+                let task_id = start_running_query(&doc, "chart", cx);
+                doc.update(cx, |doc, cx| {
+                    doc.apply_result(
+                        PendingResult {
+                            task_id,
+                            result: Ok(unaudited_samples("vps-agents")),
+                        },
+                        cx,
+                    );
+                });
+            });
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].values().any(|value| value.contains("vps-agents")),
+            "{events:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn audited_samples_tell_the_operator_nothing(cx: &mut gpui::TestAppContext) {
+        let doc = chart_with_running_query(cx);
+
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            cx.update(|cx| {
+                let task_id = start_running_query(&doc, "chart", cx);
+                doc.update(cx, |doc, cx| {
+                    doc.apply_result(
+                        PendingResult {
+                            task_id,
+                            result: Ok(dbflux_core::QueryResult::empty()),
+                        },
+                        cx,
+                    );
+                });
+            });
+        });
+
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[gpui::test]

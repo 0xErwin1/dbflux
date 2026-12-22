@@ -47,6 +47,7 @@ default = []
 # so the feature set stays unified regardless of build entry point and dbflux_app
 # is never compiled twice with mismatched features.
 # Note: dbflux_ui_windows features are forwarded by dbflux_ui directly.
+telemetry = ["dbflux_app/telemetry"]
 mcp = ["dbflux_app/mcp", "dbflux_ui_base/mcp"]
 lua = ["dbflux_app/lua", "dbflux_ui_base/lua"]
 aws = ["dbflux_app/aws", "dbflux_ui_base/aws"]

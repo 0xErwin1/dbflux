@@ -27,6 +27,11 @@ pub mod trust;
 #[cfg(unix)]
 pub mod operator;
 
+/// The server's own telemetry: its level, the notice that announces it and
+/// the scheduler that reports it.
+#[cfg(unix)]
+pub mod telemetry;
+
 /// Process-level memory hardening the store's key material needs (C11).
 #[cfg(unix)]
 pub mod hardening;

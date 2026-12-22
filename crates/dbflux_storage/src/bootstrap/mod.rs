@@ -28,6 +28,7 @@ use crate::repositories::qry_saved_queries::SavedQueryRepo;
 use crate::repositories::saved_filters::SavedFiltersRepository;
 use crate::repositories::sch_schema_snapshots::SchemaSnapshotRepo;
 use crate::repositories::script_roots::ScriptRootsRepository;
+use crate::repositories::server_identity::ServerIdentityRepository;
 use crate::repositories::services::ServiceRepository;
 use crate::repositories::snp_snippets::SnippetRepo;
 use crate::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository;
@@ -382,6 +383,11 @@ impl StorageRuntime {
     /// Creates the repository of linked headless machines.
     pub fn linked_machines(&self) -> LinkedMachinesRepository {
         LinkedMachinesRepository::new(self.dbflux_db())
+    }
+
+    /// Creates the repository of the headless server's identity.
+    pub fn server_identity(&self) -> ServerIdentityRepository {
+        ServerIdentityRepository::new(self.dbflux_db())
     }
 
     /// Creates the repository of external script folders.

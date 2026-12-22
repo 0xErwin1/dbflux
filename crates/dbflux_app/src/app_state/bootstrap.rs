@@ -297,6 +297,7 @@ impl AppState {
             machine_link_overrides: HashMap::new(),
             remote_profiles: crate::machine_links::RemoteProfiles::default(),
             remote_confirmations: crate::machine_links::RemoteConfirmations::new(),
+            remote_audit_notices: crate::machine_links::AuditNotices::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
             #[cfg(feature = "mcp")]

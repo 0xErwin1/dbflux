@@ -373,7 +373,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
                             panel.apply_inline_value_to_result(&node_id, &inline_value);
@@ -968,7 +968,7 @@ impl DataGridPanel {
             Ok(mut crud_result) => {
                 crate::result_warnings::handoff_crud_returning_result(
                     &mut crud_result,
-                    |warning| report_error(warning, cx),
+                    |warning| warning.report(cx),
                 );
 
                 let grid_columns: Vec<String> = self
@@ -1206,7 +1206,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
 
@@ -1380,7 +1380,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
 
@@ -1614,7 +1614,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
 
@@ -2124,7 +2124,7 @@ impl DataGridPanel {
                 entity.update(cx, |panel, cx| {
                     crate::result_warnings::handoff_bulk_crud_returning_results(
                         &mut successful_results,
-                        |warning| report_error(warning, cx),
+                        |warning| warning.report(cx),
                     );
 
                     let outcome = BulkDeleteOutcome {
@@ -2277,7 +2277,7 @@ impl DataGridPanel {
                 entity.update(cx, |panel, cx| {
                     crate::result_warnings::handoff_bulk_crud_returning_results(
                         &mut successful_results,
-                        |warning| report_error(warning, cx),
+                        |warning| warning.report(cx),
                     );
 
                     let outcome = BulkDeleteOutcome {

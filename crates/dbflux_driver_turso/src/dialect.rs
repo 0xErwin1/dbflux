@@ -2,13 +2,13 @@
 //!
 //! Everything here is I/O free so it can be unit tested without a server.
 
+use crate::hrana::Value as WireValue;
 use dbflux_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnInfo,
     ColumnKind, CreateIndexRequest, DbError, DdlRejection, DropColumnRequest, DropIndexRequest,
     PlaceholderStyle, ReindexRequest, SqlDialect, TableInfo, Value, validate_column_type,
     validate_ddl_fragment,
 };
-use turso_serverless::Value as TursoValue;
 
 pub struct TursoDialect;
 
@@ -184,32 +184,32 @@ pub(crate) fn value_to_literal(value: &Value) -> String {
     }
 }
 
-/// Converts a core value into a bound SDK parameter.
+/// Converts a core value into a bound parameter.
 ///
 /// Non-finite floats are rejected instead of being silently encoded as NULL by
-/// the SDK. Structured values travel as JSON text, which is how SQLite stores
+/// the protocol client. Structured values travel as JSON text, which is how SQLite stores
 /// them anyway.
-pub(crate) fn value_to_param(value: &Value) -> Result<TursoValue, DbError> {
+pub(crate) fn value_to_param(value: &Value) -> Result<WireValue, DbError> {
     Ok(match value {
-        Value::Null => TursoValue::Null,
-        Value::Bool(b) => TursoValue::Integer(i64::from(*b)),
-        Value::Int(i) => TursoValue::Integer(*i),
+        Value::Null => WireValue::Null,
+        Value::Bool(b) => WireValue::Integer(i64::from(*b)),
+        Value::Int(i) => WireValue::Integer(*i),
         Value::Float(f) => {
             if !f.is_finite() {
                 return Err(DbError::query_failed(
                     "Cannot bind a non-finite floating point parameter",
                 ));
             }
-            TursoValue::Real(*f)
+            WireValue::Real(*f)
         }
         Value::Text(s) | Value::Json(s) | Value::Decimal(s) | Value::ObjectId(s) => {
-            TursoValue::Text(s.clone())
+            WireValue::Text(s.clone())
         }
-        Value::Bytes(b) => TursoValue::Blob(b.clone()),
-        Value::DateTime(dt) => TursoValue::Text(dt.to_rfc3339()),
-        Value::Date(d) => TursoValue::Text(d.format("%Y-%m-%d").to_string()),
-        Value::Time(t) => TursoValue::Text(t.format("%H:%M:%S%.f").to_string()),
-        Value::Array(_) | Value::Document(_) => TursoValue::Text(value.to_json_string()),
+        Value::Bytes(b) => WireValue::Blob(b.clone()),
+        Value::DateTime(dt) => WireValue::Text(dt.to_rfc3339()),
+        Value::Date(d) => WireValue::Text(d.format("%Y-%m-%d").to_string()),
+        Value::Time(t) => WireValue::Text(t.format("%H:%M:%S%.f").to_string()),
+        Value::Array(_) | Value::Document(_) => WireValue::Text(value.to_json_string()),
         Value::Unsupported(kind) => {
             return Err(DbError::query_failed(format!(
                 "Cannot bind unsupported value of kind '{kind}'"
@@ -218,14 +218,14 @@ pub(crate) fn value_to_param(value: &Value) -> Result<TursoValue, DbError> {
     })
 }
 
-/// Converts an SDK result value into a core value. Lossless for every variant.
-pub(crate) fn value_from_turso(value: TursoValue) -> Value {
+/// Converts a result value into a core value. Lossless for every variant.
+pub(crate) fn value_from_turso(value: WireValue) -> Value {
     match value {
-        TursoValue::Null => Value::Null,
-        TursoValue::Integer(i) => Value::Int(i),
-        TursoValue::Real(f) => Value::Float(f),
-        TursoValue::Text(t) => Value::Text(t),
-        TursoValue::Blob(b) => Value::Bytes(b),
+        WireValue::Null => Value::Null,
+        WireValue::Integer(i) => Value::Int(i),
+        WireValue::Real(f) => Value::Float(f),
+        WireValue::Text(t) => Value::Text(t),
+        WireValue::Blob(b) => Value::Bytes(b),
     }
 }
 
@@ -558,11 +558,11 @@ mod tests {
     fn params_round_trip_and_reject_non_finite_floats() {
         assert_eq!(
             value_to_param(&Value::Bool(true)).unwrap(),
-            TursoValue::Integer(1)
+            WireValue::Integer(1)
         );
         assert_eq!(
             value_to_param(&Value::Bytes(vec![1, 2])).unwrap(),
-            TursoValue::Blob(vec![1, 2])
+            WireValue::Blob(vec![1, 2])
         );
         assert!(value_to_param(&Value::Float(f64::NAN)).is_err());
         assert!(value_to_param(&Value::Unsupported("x".into())).is_err());
@@ -571,14 +571,14 @@ mod tests {
         doc.insert("a".to_string(), Value::Int(1));
         assert_eq!(
             value_to_param(&Value::Document(doc)).unwrap(),
-            TursoValue::Text("{\"a\":1}".into())
+            WireValue::Text("{\"a\":1}".into())
         );
 
         assert_eq!(
-            value_from_turso(TursoValue::Text("t".into())),
+            value_from_turso(WireValue::Text("t".into())),
             Value::Text("t".into())
         );
-        assert_eq!(value_from_turso(TursoValue::Real(1.5)), Value::Float(1.5));
+        assert_eq!(value_from_turso(WireValue::Real(1.5)), Value::Float(1.5));
     }
 
     #[test]

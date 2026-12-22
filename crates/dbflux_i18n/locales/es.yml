@@ -7215,6 +7215,12 @@ machines:
       stopped_at_bytes: "Se detuvo en %{size} en %{machine} — afina la consulta para ver el resto"
       first_page_only: "Solo están disponibles las primeras %{rows} filas — %{machine} no pudo conservar más páginas (%{reason}). Vuelve a ejecutar la consulta, o añade LIMIT / OFFSET, para ver más."
       loading_rows: "Cargando filas %{from}–%{to} de %{machine}…"
+  audit_unavailable:
+    summary: "%{machine}: la acción se ejecutó, pero no está en su registro de auditoría"
+    cause: "%{machine} no pudo escribir la fila de auditoría de esta acción. Se ejecutó, pero no está en el registro de auditoría de esa máquina. La máquina dijo: %{detail}"
+    footer: "%{machine} ejecutó esto, pero no pudo escribir su fila de auditoría, así que no está en el registro de auditoría de la máquina."
+    summary_many: "%{machine}: %{count} acciones se ejecutaron, pero no están en su registro de auditoría"
+    cause_many: "%{machine} no pudo escribir las filas de auditoría de estas acciones. Se ejecutaron, pero no están en el registro de auditoría de esa máquina. Lo último que dijo la máquina: %{detail}"
   profiles:
     listing_failed: "No se pudieron listar los perfiles en %{machine}"
     list_failed_detail: "list_profiles falló: %{cause}"

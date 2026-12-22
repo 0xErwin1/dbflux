@@ -483,7 +483,7 @@ mod tests {
     async fn telemetry_discarded_destructive_results_body() {
         use crate::{
             connection_cache::CachedConnection,
-            governance::tests::{create_test_state, with_usage_owner},
+            governance::tests::{create_test_state, mcp_tool_credits, with_usage_owner},
             telemetry_usage::scope_call,
         };
         use dbflux_core::{ConnectionProfile, DbConfig, DbKind, QueryResult};
@@ -621,7 +621,7 @@ mod tests {
             );
         }
         assert_eq!(finishes, [false, true, false, true, false, true]);
-        assert_eq!(counts, [0, 0, 0, 0, 3, 0]);
+        assert_eq!(counts, mcp_tool_credits(3));
         assert_eq!(leases, 0);
     }
 

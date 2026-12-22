@@ -94,6 +94,11 @@ dbflux_driver_s3 = { workspace = true, optional = true }
 dbflux_driver_aws_secrets = { workspace = true, optional = true }
 dbflux_driver_redshift = { workspace = true, optional = true }
 dbflux_driver_mssql = { workspace = true, optional = true }
+dbflux_driver_influxdb = { workspace = true, optional = true }
+dbflux_driver_clickhouse = { workspace = true, optional = true }
+dbflux_driver_turso = { workspace = true, optional = true }
+dbflux_driver_trino = { workspace = true, optional = true }
+dbflux_driver_presto = { workspace = true, optional = true }
 dbflux_driver_redis = { workspace = true, optional = true }
 # Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
 # refuses to disable the defaults of an inherited workspace dependency, and the
@@ -113,6 +118,9 @@ dbflux_egress_http.workspace = true
 # reqwest and the TLS drivers pull `aws-lc-rs`), so this binary installs a
 # process-wide default in `lib::run` for the same reason `crates/dbflux` does.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# The daemon's own telemetry (the `telemetry` feature): the transport and state
+# machine the desktop uses, so the egress policy is one implementation.
+dbflux_telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 # A real certificate authority for the `egress_ca_file` tests.
@@ -169,18 +177,18 @@ mongodb = ["dbflux_app/mongodb"]
 redis = ["dbflux_app/redis", "dep:dbflux_driver_redis"]
 dynamodb = ["dbflux_app/dynamodb", "dep:dbflux_driver_dynamodb", "dep:dbflux_aws"]
 cloudwatch = ["dbflux_app/cloudwatch", "dep:dbflux_driver_cloudwatch", "dep:dbflux_aws"]
-influxdb = ["dbflux_app/influxdb"]
+influxdb = ["dbflux_app/influxdb", "dep:dbflux_driver_influxdb"]
 mssql = ["dbflux_app/mssql", "dep:dbflux_driver_mssql"]
 redshift = ["dbflux_app/redshift", "dep:dbflux_driver_redshift"]
-clickhouse = ["dbflux_app/clickhouse"]
-trino = ["dbflux_app/trino"]
-presto = ["dbflux_app/presto"]
-turso = ["dbflux_app/turso"]
+clickhouse = ["dbflux_app/clickhouse", "dep:dbflux_driver_clickhouse"]
+trino = ["dbflux_app/trino", "dep:dbflux_driver_trino"]
+presto = ["dbflux_app/presto", "dep:dbflux_driver_presto"]
+turso = ["dbflux_app/turso", "dep:dbflux_driver_turso"]
 s3 = ["dbflux_app/s3", "dep:dbflux_driver_s3", "dep:dbflux_aws"]
 aws_secrets = ["dbflux_app/aws_secrets", "dep:dbflux_driver_aws_secrets", "dep:dbflux_aws"]
 aws = ["dbflux_app/aws", "dep:dbflux_aws"]
 mcp = ["dbflux_app/mcp", "dbflux_cli/mcp"]
-telemetry = ["dbflux_app/telemetry"]
+telemetry = ["dbflux_app/telemetry", "dep:dbflux_telemetry", "dbflux_storage/telemetry"]
 
 [lints]
 workspace = true

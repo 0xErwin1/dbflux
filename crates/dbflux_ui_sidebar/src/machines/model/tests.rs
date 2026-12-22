@@ -89,6 +89,7 @@ fn a_connected_link_shows_the_server_version_and_only_the_menu_acts() {
     let row = row(Some(LinkState::Connected {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
+        server_id: None,
     }));
 
     assert_eq!(
@@ -274,6 +275,7 @@ fn only_a_row_with_something_to_say_or_do_has_a_block() {
     let connected = row(Some(LinkState::Connected {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
+        server_id: None,
     }));
     let connecting = row(Some(LinkState::Connecting { attempt: 1 }));
 
@@ -317,6 +319,7 @@ fn every_state_has_the_glyph_and_the_dimming_06_gives_it() {
         glyph(Some(LinkState::Connected {
             server_version: "1.0.0".to_string(),
             capabilities: Vec::new(),
+            server_id: None,
         })),
         None,
         "a connected machine draws the status diamond"
@@ -358,6 +361,7 @@ fn the_profiles_of_a_machine_are_offered_only_while_its_link_is_connected() {
     let connected = LinkState::Connected {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
+        server_id: None,
     };
 
     assert_eq!(
@@ -384,6 +388,7 @@ fn connected_row() -> MachineRow {
     row(Some(LinkState::Connected {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
+        server_id: None,
     }))
 }
 

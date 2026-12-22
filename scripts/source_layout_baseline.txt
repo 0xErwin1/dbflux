@@ -75,6 +75,7 @@ file-size crates/dbflux_server/src/store/file.rs
 file-size crates/dbflux_ssh/src/lib.rs
 file-size crates/dbflux_ssh/src/ssh_config.rs
 file-size crates/dbflux_storage/src/repositories/connection_driver_configs.rs
+file-size crates/dbflux_telemetry/src/lib.rs
 file-size crates/dbflux_test_support/src/fake_driver/mod.rs
 file-size crates/dbflux_test_support/src/fake_driver/secret_store.rs
 file-size crates/dbflux_ui/src/ui/views/workspace/actions/charts_dashboards.rs
@@ -135,6 +136,7 @@ file-size crates/dbflux_ui_document/src/object_editor/mod.rs
 file-size crates/dbflux_ui_document/src/parquet/document.rs
 file-size crates/dbflux_ui_document/src/query_builder/keyboard.rs
 file-size crates/dbflux_ui_document/src/query_builder/panel/mod.rs
+file-size crates/dbflux_ui_document/src/schema_diff/apply.rs
 file-size crates/dbflux_ui_document/src/schema_diff/view.rs
 file-size crates/dbflux_ui_document/src/schema_viz/edit/inspector/view/grid.rs
 file-size crates/dbflux_ui_document/src/schema_viz/edit/mod.rs

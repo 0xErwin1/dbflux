@@ -22,6 +22,7 @@ mod table_views;
 pub mod types;
 
 pub use connection::ClickHouseConnection;
+pub use dbflux_egress_http::STRICT_EGRESS_TLS_SETTING;
 pub use dialect::ClickHouseDialect;
 pub use driver::{CLICKHOUSE_FORM, ClickHouseDriver, METADATA};
 pub use error_formatter::ClickHouseErrorFormatter;

@@ -639,6 +639,25 @@ fn the_remote_confirmation_dialog_is_covered(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_workspace_tells_the_operator_of_an_action_a_machine_did_not_audit(cx: &mut TestAppContext) {
+    let harness = open_workspace(cx);
+    let audit_notices = harness.window.update(|_, cx| {
+        harness
+            .workspace
+            .read(cx)
+            .app_state
+            .read(cx)
+            .remote_audit_notices()
+            .clone()
+    });
+
+    assert!(
+        audit_notices.take().is_none(),
+        "the workspace already shows the notices a machine sends"
+    );
+}
+
+#[gpui::test]
 fn the_tab_bar_is_covered(cx: &mut TestAppContext) {
     let mut harness = open_workspace(cx);
     harness.open_query_tab();

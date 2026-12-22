@@ -80,6 +80,7 @@ pub struct Identity {
 pub struct Recorded {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub host: Option<String>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -170,6 +171,7 @@ where
             let recorded = Recorded {
                 method: parts.method.to_string(),
                 path: parts.uri.path().to_string(),
+                query: parts.uri.query().map(str::to_string),
                 host: parts
                     .headers
                     .get("host")
@@ -316,9 +318,14 @@ pub async fn listen(server: Arc<FakeServer>) -> (SocketAddr, tokio::task::JoinHa
 /// by terminating TLS with a certificate for `host` signed by [`Self::ca_pem`]
 /// and forwarding the decrypted bytes to a fixed plain-text upstream (a
 /// container that speaks only http). It records the targets it was asked for.
+///
+/// [`Self::start_https`] makes it an HTTPS proxy: the client first runs TLS to
+/// the proxy itself (a certificate for `localhost` from the same authority),
+/// and the CONNECT request and the tunnel travel inside that session.
 pub struct TlsTerminatingProxy {
     port: u16,
     targets: Arc<Mutex<Vec<String>>>,
+    authorizations: Arc<Mutex<Vec<Option<String>>>>,
     ca_pem: String,
     _runtime: tokio::runtime::Runtime,
 }
@@ -340,27 +347,47 @@ impl TlsTerminatingProxy {
         Self::start_with(Arc::new(Authority::new()), upstream_port)
     }
 
+    /// An HTTPS proxy with an authority of its own, named `localhost`.
+    pub fn start_https_untrusted(upstream_port: u16) -> Self {
+        Self::start_inner(Arc::new(Authority::new()), upstream_port, true)
+    }
+
     fn start_with(authority: Arc<Authority>, upstream_port: u16) -> Self {
+        Self::start_inner(authority, upstream_port, false)
+    }
+
+    fn start_inner(authority: Arc<Authority>, upstream_port: u16, https_proxy: bool) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("proxy runtime");
         let ca_pem = authority.pem.clone();
         let targets: Arc<Mutex<Vec<String>>> = Arc::default();
+        let authorizations: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .expect("bind the proxy");
         let port = listener.local_addr().expect("address").port();
         let seen = Arc::clone(&targets);
+        let logins = Arc::clone(&authorizations);
         runtime.spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let authority = Arc::clone(&authority);
                 let seen = Arc::clone(&seen);
+                let logins = Arc::clone(&logins);
                 tokio::spawn(async move {
-                    let _outcome = relay(client, authority, seen, upstream_port).await;
+                    let _outcome = relay(
+                        client,
+                        authority,
+                        (seen, logins),
+                        upstream_port,
+                        https_proxy,
+                    )
+                    .await;
                 });
             }
         });
         Self {
             port,
             targets,
+            authorizations,
             ca_pem,
             _runtime: runtime,
         }
@@ -380,14 +407,42 @@ impl TlsTerminatingProxy {
     pub fn targets(&self) -> Vec<String> {
         self.targets.lock().expect("targets").clone()
     }
+
+    /// The `Proxy-Authorization` value of each CONNECT request, in order
+    /// (`None` when the request carried none).
+    pub fn authorizations(&self) -> Vec<Option<String>> {
+        self.authorizations.lock().expect("authorizations").clone()
+    }
 }
 
+/// What the proxy records about each CONNECT: its target and its login.
+type ConnectLog = (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<Option<String>>>>);
+
 async fn relay(
-    mut client: tokio::net::TcpStream,
+    client: tokio::net::TcpStream,
     authority: Arc<Authority>,
-    seen: Arc<Mutex<Vec<String>>>,
+    seen: ConnectLog,
     upstream_port: u16,
+    https_proxy: bool,
 ) -> io::Result<()> {
+    if https_proxy {
+        let own = FakeServer::new(authority.issue(&["localhost"]));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&own.config));
+        let session = acceptor.accept(client).await?;
+        return connect_and_relay(session, authority, seen, upstream_port).await;
+    }
+    connect_and_relay(client, authority, seen, upstream_port).await
+}
+
+async fn connect_and_relay<S>(
+    mut client: S,
+    authority: Arc<Authority>,
+    (seen, logins): ConnectLog,
+    upstream_port: u16,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut head = Vec::new();
@@ -403,6 +458,11 @@ async fn relay(
         .unwrap_or_default()
         .to_string();
     seen.lock().expect("targets").push(target.clone());
+    let login = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Proxy-Authorization: "))
+        .map(str::to_string);
+    logins.lock().expect("authorizations").push(login);
     let host = target
         .rsplit_once(':')
         .map_or(target.as_str(), |(host, _)| host);
@@ -416,4 +476,92 @@ async fn relay(
     let mut upstream = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port)).await?;
     tokio::io::copy_bidirectional(&mut tls, &mut upstream).await?;
     Ok(())
+}
+
+/// A response with `status`, `headers` and `body`, for a [`Handler`].
+pub fn reply(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder().status(status);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .expect("a valid response")
+}
+
+/// The authority every [`TlsHop`] of this process is signed by, installed as
+/// the process-wide authority so the connectors of the process trust it. It
+/// is shared because the process-wide authority can be installed only once.
+pub fn shared_authority() -> &'static Authority {
+    static SHARED: std::sync::OnceLock<Authority> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| {
+        let authority = Authority::new();
+        crate::install_process_authorities(authority.pem.as_bytes())
+            .expect("the shared authority installs");
+        authority
+    })
+}
+
+/// A hop for the driver tests: a dialer whose every stream is served by a TLS
+/// server for `names` that answers with `handler`. Which authority signed the
+/// certificate decides whether the process trusts it.
+pub struct TlsHop {
+    _runtime: tokio::runtime::Runtime,
+    pub server: Arc<FakeServer>,
+    pub dialer: Arc<PairDialer>,
+}
+
+impl TlsHop {
+    /// A server whose certificate for `names` the process trusts.
+    pub fn trusted(names: &[&str], handler: Handler) -> Self {
+        Self::build(shared_authority(), names, handler)
+    }
+
+    /// A server whose certificate for `names` was signed by an authority
+    /// nobody trusts.
+    pub fn untrusted(names: &[&str], handler: Handler) -> Self {
+        // The shared authority is installed first, so a test that mixes the
+        // two cannot be fooled into trusting this one.
+        shared_authority();
+        Self::build(&Authority::new(), names, handler)
+    }
+
+    fn build(authority: &Authority, names: &[&str], handler: Handler) -> Self {
+        let runtime = tokio::runtime::Runtime::new().expect("hop runtime");
+        let server = Arc::new(FakeServer::with_handler(authority.issue(names), handler));
+        let dialer = {
+            let _guard = runtime.enter();
+            PairDialer::new(Arc::clone(&server))
+        };
+        Self {
+            _runtime: runtime,
+            server,
+            dialer,
+        }
+    }
+
+    /// The `host:port` targets the hop was asked to dial.
+    pub fn dialed(&self) -> Vec<(String, u16)> {
+        self.dialer.dialed.lock().expect("dialed").clone()
+    }
+
+    /// The TLS server names the clients sent.
+    pub fn server_names(&self) -> Vec<Option<String>> {
+        self.server
+            .observed
+            .lock()
+            .expect("observed")
+            .server_names
+            .clone()
+    }
+
+    /// The requests the server answered.
+    pub fn requests(&self) -> Vec<Recorded> {
+        self.server
+            .observed
+            .lock()
+            .expect("observed")
+            .requests
+            .clone()
+    }
 }

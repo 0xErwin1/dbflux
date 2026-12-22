@@ -46,7 +46,7 @@ use super::apply_session::{
     ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
     apply_completion_disposition, approval_unavailable_toast, environment_allows_apply,
     error_toast, execute_prepared, highest_classification, policy_gate, prepare_changeset,
-    report_apply_failure, route_to_approval,
+    report_apply_audit_gaps, report_apply_failure, route_to_approval,
 };
 use super::changeset::qualified;
 use super::diff_source::{
@@ -1385,6 +1385,7 @@ impl SchemaDiffDocument {
             driver_id,
             policy: MutationPolicy::Allowed,
             read_only_reason: None,
+            notices: Default::default(),
         };
         let task = cx.background_executor().spawn(async move {
             let prepared = prepare_changeset(&connection, deps, &before, &changeset)
@@ -1610,6 +1611,7 @@ impl SchemaDiffDocument {
             if let Err(failure) = &result {
                 report_apply_failure(failure, cx);
             }
+            report_apply_audit_gaps(&result, cx);
             cx.update(|cx| {
                 this.update(cx, |doc, cx| {
                     // Statements ran whether or not this document still shows

@@ -181,6 +181,44 @@ another profile are refused.
 `dbflux.db`, serves agents over the agent socket and the desktop over the
 operator socket, and refuses to start on a configuration it cannot make safe.
 
+### Telemetry
+
+The daemon reports itself to the project's collector, as a count of installations
+and nothing else. This is the same collector and contract as the desktop's
+telemetry; [PRIVACY.md](../PRIVACY.md#linked-machines-servers-and-the-headless-server)
+is the policy, this section is how it behaves.
+
+- **Level.** `telemetry = "basic"|"minimal"|"off"` in `daemon.toml`. The default is
+  `basic`; an unknown value (or a value that is not a string) refuses to start, like
+  every other key. `DBFLUX_TELEMETRY=off` in the daemon's environment wins over the
+  file. `scripts/setup-headless-server.sh --telemetry LEVEL` writes the key when it
+  creates the file; an existing `daemon.toml` is left as it is.
+- **What is sent.** The server's identity is its `server_id` (the same random id the
+  hello hands out; the telemetry install id *is* the server id, so a server counts
+  once). Minimal sends a ping per build and one weekly `active` event; Basic sends the
+  ping and a weekly `basic` report. Every event says `client: server` and carries the
+  version, channel, OS and architecture. Basic carries **no feature counts**: the
+  daemon keeps no usage counters whose numbers say more than the ping and the weekly
+  event already do, and no profile, query, host, user, agent or path ever enters an
+  event. A server never sends `account_id` or a server list.
+- **Where it is announced.** The setup script and `dbflux-server store init` print a
+  notice naming the level and how to turn it off, and the daemon logs one line at every
+  start (`telemetry level is basic: … To turn it off set telemetry = "off" in
+  daemon.toml, or start the daemon with DBFLUX_TELEMETRY=off`, or `telemetry is off`
+  when it is). A build without the `telemetry` feature logs that it is not compiled in.
+- **State.** The scheduler's state (pending events and what was acknowledged) is kept
+  in the daemon's `dbflux.db` through `dbflux_storage`, apart from the encrypted store,
+  so it needs no unlock. Lowering the level discards what was queued. A failed delivery
+  is retried with backoff and logged as `telemetry delivery failed: <code>`; the code
+  never carries the endpoint or a diagnostic. The sent payload is logged at debug level.
+- **Egress.** Delivery uses `dbflux_telemetry`'s transport, one implementation shared
+  with the desktop: HTTPS only, to `https://telemetry.dbflux.dev/v1/events` (or the HTTPS URL of
+  `DBFLUX_TELEMETRY_ENDPOINT` in the daemon's environment; a debug build reports only
+  to that variable), verified TLS against
+  the public roots, no proxy (the environment's proxy variables are ignored), no
+  redirects, a 10-second deadline. The daemon only dials out for it: it binds no
+  socket and listens on nothing for telemetry.
+
 ### Startup refusals
 
 The daemon refuses to start, and exits with the reason, at these points:
@@ -227,6 +265,20 @@ starts at 2 s, doubles with each further failure and is capped at 300 s.
 
 ### Strict egress
 
+> **The telemetry egress is outside these rules.** Everything below governs the
+> daemon's connections to databases, proxies and tunnels. The daemon also makes one
+> other outbound connection, the telemetry report (see [Telemetry](#telemetry)): it is
+> not a profile, so it does not pass through the egress transport, the audit `egress_hop`
+> rows, the environment rules or the agents' policies, and it is not governed by
+> `proxy_ca_file`. Its own constraints replace them: HTTPS only, to the telemetry
+> endpoint compiled into the binary (only the daemon's own environment can override it, with another HTTPS URL),
+> certificate verification with the public roots, no proxy, no redirects, no listener,
+> and a payload that holds no profile, host, user, query or path. A host that must have
+> no outbound connection other than its databases sets `telemetry = "off"` (or
+> `DBFLUX_TELEMETRY=off`) or blocks that address at its firewall; the daemon works the
+> same either way. An attacker who controls an agent or a profile can neither choose
+> that destination nor read the payload through it.
+
 Every profile the daemon loads at startup or receives through a copy reaches its
 database over verified TLS, or is not served, except a profile admitted by the
 loopback exception below.
@@ -266,6 +318,10 @@ loopback exception below.
   TLS verified against the service's host name, with the refusals listed under
   [AWS drivers](#aws-drivers) below. The daemon removes `egress_tunnel_loopback`
   from these profiles too.
+- Trino, Presto, InfluxDB, ClickHouse and Turso profiles get the same `egress_tls = "true"`,
+  which makes the driver accept an `https://` URL only, with TLS verified against the
+  URL's host name, as described under [HTTP drivers](#http-drivers) below. The daemon
+  removes `egress_tunnel_loopback` from these profiles too.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is admitted by this TLS rule only
@@ -281,7 +337,7 @@ loopback exception below.
   never lets a driver open a listener: a profile that goes through an SSH tunnel is
   also subject to the next section, and only a driver that can take a provided
   stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift, SQL
-  Server, Redis and the AWS SDK drivers, and they all have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  Server, Redis, the AWS SDK drivers and the HTTP drivers, and they all have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
   the waiver never applies to them and they connect only over verified TLS. No driver
   takes the exception through a tunnel today.
 
@@ -298,8 +354,8 @@ the hop only relays bytes.
 
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
-  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3 and AWS
-  Secrets Manager. Every other driver is refused with
+  PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3, AWS Secrets
+  Manager, Trino, Presto, InfluxDB, ClickHouse and Turso. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -336,7 +392,7 @@ the hop only relays bytes.
     answers with this reason too). `copy_profile` refuses such a proxy the same way and
     stores nothing, and the desktop's copy preview lists it as a blocking reason. There is no
     exception and no option: put the login on an HTTPS proxy, drop it, or use an SSH
-    tunnel. A proxy without a login is dialled as before, and the audit row's `via`
+    tunnel. This is the daemon's rule: the desktop's own HTTP drivers send a login that an environment or system proxy carries (`http://user:pass@…`, `socks5://user:pass@…`), as they always did. A proxy without a login is dialled as before, and the audit row's `via`
     (`HTTPS CONNECT proxy host:port`) never carries a credential.
 - **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
   host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is
@@ -453,6 +509,54 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   certificate) each stop the daemon with the key named; put the authority that signed
   the endpoint's certificate in the file, not the endpoint's own certificate.
   Leave it out to trust the bundled roots only.
+
+### HTTP drivers
+
+Trino, Presto, InfluxDB, ClickHouse and Turso speak HTTP. They share one blocking HTTP client
+(`dbflux_egress_http::client`, built on hyper and the same connector as the AWS drivers)
+on every path, the desktop's included, and in daemon mode it runs under strict egress:
+
+- **Connection.** The client asks the profile's hop for a stream to the URL's real
+  `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS over it with
+  that host name as the server name, so the hop only relays bytes and no local port is
+  bound. A profile with no hop connects directly with the same client. Certificates are
+  verified against the bundled web PKI roots and the daemon's
+  [`egress_ca_file`](#aws-drivers), which applies to these drivers too; there is no
+  setting that skips verification. The proxy environment variables (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) and the macOS and Windows system proxy settings
+  are never read: a hop is the profile's, not the environment's. (The desktop reads them:
+  a variable wins over the system setting of its own kind, the system fills what the
+  variables leave unset, and `ALL_PROXY` serves a scheme without a proxy of its own;
+  HTTP, SOCKS5 and `https://` proxies are supported, an `https://` proxy on a Unix host
+  only, and refused with its reason elsewhere.)
+- **`https://` only.** Under `egress_tls = "true"` a URL that is not `https://` is refused
+  before anything is dialled, naming the host. The desktop's exceptions do not exist here:
+  Trino, Presto and ClickHouse accept `http://` on the desktop for a loopback address or
+  without a password, and InfluxDB accepts it unconditionally; a daemon refuses all of them.
+  A flag that is neither `true` nor `false` refuses the connection instead of leaving it
+  open. Handing a driver a hop always means strict, whatever the profile says.
+- **Redirects.** None are followed on any path: a 3xx is returned as the response, so a
+  token or a password cannot be replayed to another host. (InfluxDB used to follow up to
+  ten redirects on the desktop.)
+- **Trino and Presto `nextUri`.** A coordinator behind a TLS terminator that does not
+  forward the original scheme names itself as `http://` in `nextUri`. A `nextUri` that
+  names the same host and explicit port as the URL the client reached over `https://` is
+  read as `https://`, and the credentials follow it, as they do for any `nextUri` of the
+  configured origin. A `nextUri` for another host or port stays as it is: it is polled
+  without credentials, and strict egress refuses it when it is not `https://`.
+- **Cancel.** A cancel (Trino and Presto send `DELETE` to the latest `nextUri`) opens its
+  own stream through the same hop. ClickHouse stops a read-only query when the client closes
+  the connection, which dropping the response does; InfluxDB and Turso have no cancel request.
+- **Turso.** The driver speaks the Hrana-over-HTTP pipeline protocol with a client of its own on
+  the shared HTTP client (the `turso_serverless` SDK, which carried its own `reqwest`, is gone).
+  `libsql://` and `turso://` mean `https://`, and `https://` is the only scheme strict egress
+  accepts: `http://`, including a local `sqld`, is refused before anything is dialled. The server
+  keeps one stream per connection and names it with a baton; the daemon sends the auth token as
+  a bearer token only over the verified TLS session, and closes the stream when the session
+  ends. A `base_url` that the server asks the client to use for the next requests is followed
+  only if it passes the same rule as the profile's URL (`https://` in a daemon, no credentials),
+  and it is dialled through the same hop. Turso here is the remote service only: there are no
+  local database files to refuse.
 
 ### Copying a profile with an SSH tunnel
 
@@ -873,7 +977,17 @@ The first frame of a connection is a `hello`. It carries no `sequence` and no
   most 64 printable characters of it are kept.
 - `capabilities` is optional and defaults to none.
 
-The reply carries the `session_nonce`. Every later frame must carry it as
+The reply carries the `session_nonce`, the `server_version`, the `capabilities` and
+`server_id`: the daemon's own random UUIDv4. The daemon creates it the first time it
+opens its `dbflux.db` and keeps it in a single-row table there
+(`cfg_server_identity`, migration 059), not in the encrypted store, because the
+hello is answered before the store is unlocked. It never changes and says nothing
+about the host. `server_id` is optional on the wire and does not change the
+protocol version: a daemon that predates it sends none and a client that predates
+it ignores the field, and a daemon whose database cannot give an id omits it and
+logs why. The desktop keeps the id only when it is a valid random UUID.
+
+Every later frame must carry the session nonce as
 `session_nonce`, with a `sequence` that starts at 1 and rises by exactly 1.
 
 A frame that breaks these rules — a repeated or skipped `sequence`, a
@@ -1250,6 +1364,27 @@ older client that reads only the fields it knows ignores the key and still gets 
 result; a client should show the message to its operator, because the action is
 not in the trail. It is also logged as a warning. A reply that is replaced because
 it exceeds the frame cap (`response_too_large`) carries the key too.
+
+**What the desktop does with it.** The desktop reads the key on every reply and
+tells the operator, by the place the action's answer is shown, that the action ran
+on the machine and is not in its audit log:
+
+| The answer holds | The desktop shows the notice |
+|---|---|
+| A result set a grid shows (a statement, a browse, nearest neighbors, an instance inspector) | As a `WARNING` line of the result: in the footer of a result with columns, in the body of a statement without a result set, which keeps its result tab for it. |
+| A result no view draws (the samples of a chart, the statements of a schema change, a visual mutation, an import script, a count, the version read of a profile copy) | As a warning toast naming the machine, once for every distinct notice of the run. |
+| A row edit (insert, update, delete, in a table or a collection) | As a warning toast naming the machine, once for every distinct notice of a bulk edit. |
+| Anything else (a key-value write, a root section action, opening or closing a session, a refusal) | As the same warning toast. |
+
+The result footer says it in the language of the desktop, and the toast names the machine
+and carries what the machine said as its cause; the toast is also an entry of the
+desktop's own audit log and its notification center. The desktop never hides the
+result because its audit row is missing: the action ran, and the notice only says
+where it is not recorded.
+
+The desktop's driver for a machine carries the notice as data, never as text: a
+result holds the machine's name and what it said, and the desktop words it in its own
+language where it shows it.
 
 ## The agent socket
 

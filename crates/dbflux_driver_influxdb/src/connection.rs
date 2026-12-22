@@ -17,7 +17,7 @@ use dbflux_core::{
 };
 
 use crate::error_formatter::InfluxErrorFormatter;
-use crate::http::{HttpClient, HttpError, auth_header};
+use crate::http::{HttpClient, HttpError};
 use crate::injection::{
     ResolvedWindow as InjectionWindow, flux_has_range_call, influxql_has_time_predicate,
     inject_flux_window, inject_influxql_window,
@@ -1015,52 +1015,10 @@ impl InfluxConnection {
             .collect())
     }
 
-    /// Issue a raw GET request using the embedded HTTP client (for v2 REST APIs
-    /// not available as InfluxQL, such as `/api/v2/buckets`).
+    /// Issue a raw GET request using the connection's HTTP client (for v2 REST
+    /// APIs not available as InfluxQL, such as `/api/v2/buckets`).
     fn http_get_raw(&self, url: &str) -> Result<crate::http::HttpResponseBody, HttpError> {
-        // Reuse the client through a helper path that constructs the URL externally.
-        // We delegate to HttpClient::execute_influxql_v1 as a proxy because the HttpClient
-        // does not expose a raw GET method publicly; instead we add a dedicated path here.
-        // This is a minor design concession: a full REST client would expose `get(url)`.
-        //
-        // For now we call the v2 buckets URL via the blocking reqwest client indirectly
-        // through execute_influxql_v2 with an empty bucket. However, this does not match
-        // the correct path. We therefore expose a workaround: build the HTTP client ourselves.
-        //
-        // The cleanest solution without breaking the HttpClient API is to make this call
-        // directly, accepting a small code duplication.
-        use std::time::Duration;
-
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .gzip(true)
-            .use_rustls_tls()
-            .build()
-            .map_err(|e| HttpError::Transport(e.to_string()))?;
-
-        let mut req_builder = client.get(url);
-        if let Some((name, value)) = auth_header(&self.http.auth) {
-            req_builder = req_builder.header(name, value);
-        }
-
-        let resp = req_builder
-            .send()
-            .map_err(|e| HttpError::Transport(e.to_string()))?;
-
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        let body = resp.text().map_err(|e| HttpError::Body(e.to_string()))?;
-
-        Ok(crate::http::HttpResponseBody {
-            status,
-            content_type,
-            body,
-        })
+        self.http.get_url(url)
     }
 }
 

@@ -32,6 +32,12 @@ operator_group = "dbflux-operator"
 # admits. It must differ from the daemon's uid, from every agent uid and from 0.
 operator_uid = 990
 
+# What the server reports about itself: a random server id, its version and its
+# platform, once per build and once a week. "basic" (default), "minimal" or
+# "off"; DBFLUX_TELEMETRY=off in the daemon's environment also turns it off.
+# See PRIVACY.md.
+telemetry = "basic"
+
 # C9': leave this out on every VPS. Only on a physical TPM, with
 # physical-tpm.conf.example installed:
 # auto_unlock = "physical-tpm"
