@@ -16,6 +16,8 @@ use super::{ProxyCaError, load_proxy_ca_certificates};
 use crate::{ProxyProtocol, ProxyTunnel, ProxyTunnelConfig};
 
 struct Authority {
+    /// Only the unix tests write the authority's certificate to a file.
+    #[cfg(unix)]
     certificate_text: String,
     issuer: Issuer<'static, KeyPair>,
 }
@@ -26,8 +28,10 @@ fn authority(name: &str) -> Authority {
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.distinguished_name.push(DnType::CommonName, name);
     let signing = KeyPair::generate().unwrap();
+    #[cfg(unix)]
     let certificate = params.self_signed(&signing).unwrap();
     Authority {
+        #[cfg(unix)]
         certificate_text: certificate.pem(),
         issuer: Issuer::new(params, signing),
     }
