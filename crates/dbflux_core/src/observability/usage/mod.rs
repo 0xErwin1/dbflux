@@ -2,10 +2,12 @@
 
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const MAX_COUNT: u16 = 10_000;
+/// One slot per feature in every counter snapshot.
+pub const FEATURE_COUNT: usize = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -16,15 +18,23 @@ pub enum UsageFeature {
     ScriptRun,
     McpTool,
     SchemaInspect,
+    LinkedMachine,
+    RemoteQuery,
+    MachineApproval,
+    CopyToMachine,
 }
 impl UsageFeature {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; FEATURE_COUNT] = [
         Self::QueryRun,
         Self::VisualQueryBuilder,
         Self::DashboardOpen,
         Self::ScriptRun,
         Self::McpTool,
         Self::SchemaInspect,
+        Self::LinkedMachine,
+        Self::RemoteQuery,
+        Self::MachineApproval,
+        Self::CopyToMachine,
     ];
 }
 
@@ -37,7 +47,7 @@ pub enum UsageError {
 struct Gate {
     generation: u64,
     enabled: bool,
-    counts: [u16; 6],
+    counts: [u16; FEATURE_COUNT],
     permission: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -50,7 +60,7 @@ pub struct UsageSource {
 pub struct UsageTicket {
     gate: Arc<Mutex<Gate>>,
     generation: u64,
-    used: Arc<AtomicU8>,
+    used: Arc<AtomicU16>,
 }
 
 /// Not Send: lifecycle and persistence belong to the foreground owner.
@@ -68,7 +78,7 @@ impl UsageController {
             gate: Arc::new(Mutex::new(Gate {
                 generation: 0,
                 enabled: false,
-                counts: [0; 6],
+                counts: [0; FEATURE_COUNT],
                 permission,
             })),
             foreground: PhantomData,
@@ -86,23 +96,23 @@ impl UsageController {
     pub fn invalidate(&mut self) -> Result<(), UsageError> {
         let mut gate = self.gate.lock().map_err(|_| UsageError::Poisoned)?;
         gate.enabled = false;
-        gate.counts = [0; 6];
+        gate.counts = [0; FEATURE_COUNT];
         gate.generation = gate
             .generation
             .checked_add(1)
             .ok_or(UsageError::GenerationExhausted)?;
         Ok(())
     }
-    /// The finite six-slot snapshot is cleared only after a successful foreground commit.
+    /// The finite fixed-slot snapshot is cleared only after a successful foreground commit.
     /// Holding the gate excludes concurrent credits until the transaction has a disposition.
     pub fn commit<E>(
         &mut self,
-        persist: impl FnOnce([u16; 6]) -> Result<(), E>,
+        persist: impl FnOnce([u16; FEATURE_COUNT]) -> Result<(), E>,
     ) -> Result<Result<(), E>, UsageError> {
         let mut gate = self.gate.lock().map_err(|_| UsageError::Poisoned)?;
         match persist(gate.counts) {
             Ok(()) => {
-                gate.counts = [0; 6];
+                gate.counts = [0; FEATURE_COUNT];
                 Ok(Ok(()))
             }
             Err(error) => {
@@ -124,7 +134,7 @@ impl Drop for UsageController {
             Err(poisoned) => poisoned.into_inner(),
         };
         gate.enabled = false;
-        gate.counts = [0; 6];
+        gate.counts = [0; FEATURE_COUNT];
     }
 }
 impl UsageSource {
@@ -134,7 +144,7 @@ impl UsageSource {
         Ok((gate.enabled && (gate.permission)()).then(|| UsageTicket {
             gate: self.gate.clone(),
             generation: gate.generation,
-            used: Arc::new(AtomicU8::new(0)),
+            used: Arc::new(AtomicU16::new(0)),
         }))
     }
 }

@@ -134,6 +134,7 @@ impl Runner {
         self.publish(LinkState::Connected {
             server_version: hello.server_version,
             capabilities: hello.capabilities,
+            server_id: hello.server_id,
         });
 
         let since = self.deps.clock.now();

@@ -38,6 +38,7 @@ fn connected() -> LinkState {
     LinkState::Connected {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
+        server_id: None,
     }
 }
 

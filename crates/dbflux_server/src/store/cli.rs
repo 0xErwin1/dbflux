@@ -61,7 +61,12 @@ fn init(arguments: &StoreInitArgs) -> Result<(), StoreError> {
         &arguments.store,
         &Passphrase::new(passphrase.to_vec()),
         &params,
-    )
+    )?;
+    eprintln!(
+        "{}",
+        crate::telemetry::notice(crate::telemetry::TelemetryLevel::Basic)
+    );
+    Ok(())
 }
 
 /// Adds or replaces one named entry bound to a profile, reading the secret from

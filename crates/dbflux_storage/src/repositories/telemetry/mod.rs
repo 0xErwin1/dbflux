@@ -23,6 +23,35 @@ pub struct TelemetryRepository<C = OwnedConnection> {
     connection: C,
 }
 
+/// A repository over its own connection, for the headless daemon, which has
+/// no shared `StorageRuntime` on the thread that delivers. The connection stays
+/// private to this crate.
+pub struct StandaloneTelemetryRepository(OwnedByThread);
+
+// Not `Arc`: the daemon moves the repository to a blocking thread.
+type OwnedByThread = TelemetryRepository<rusqlite::Connection>;
+
+impl StandaloneTelemetryRepository {
+    /// Opens the database at `path`, which must already be migrated.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, TelemetryRepositoryError> {
+        crate::sqlite::open_database(path)
+            .map(|connection| Self(TelemetryRepository::new(connection)))
+            .map_err(|_| TelemetryRepositoryError::Storage)
+    }
+
+    pub fn load(&self) -> Result<Option<TelemetryState>, TelemetryRepositoryError> {
+        self.0.load()
+    }
+
+    pub fn update(
+        &self,
+        now: DateTime<Utc>,
+        update: impl FnOnce(&mut TelemetryState) -> Result<(), TelemetryRepositoryError>,
+    ) -> Result<TelemetryState, TelemetryRepositoryError> {
+        self.0.update(now, update)
+    }
+}
+
 impl<C: Borrow<Connection>> TelemetryRepository<C> {
     pub(crate) fn new(connection: C) -> Self {
         Self { connection }
