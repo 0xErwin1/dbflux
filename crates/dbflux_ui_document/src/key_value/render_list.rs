@@ -3,7 +3,7 @@
 
 use super::KeyValueDocument;
 use super::context_menu::KvMenuTarget;
-use super::key_tree::{KeyListLayout, KeyListRow, folder_count_label, group_thousands};
+use super::key_tree::{KeyListLayout, KeyListRow, folder_count_label};
 use super::metadata::{KeyExpiry, TtlTone, format_size, format_ttl, ttl_tone};
 use super::render::type_badge_element;
 use crate::handle::DocumentEvent;
@@ -12,6 +12,7 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, Text};
 use dbflux_components::tokens::{Borders, ChromeColors, KeyValueMetrics, Spacing};
 use dbflux_components::typography::AppFonts;
+use dbflux_i18n::group_thousands;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;

@@ -185,7 +185,7 @@ fn flatten_namespace(
 /// Count shown on a folder row: exact once the scan is complete, and a
 /// lower bound (`≥ 612 keys`) while more keys may still arrive.
 pub(super) fn folder_count_label(key_count: usize, scan_complete: bool) -> String {
-    let count = group_thousands(key_count as u64);
+    let count = dbflux_i18n::group_thousands(key_count as u64);
 
     match (scan_complete, key_count == 1) {
         (true, true) => dbflux_i18n::t!("document.key_value.tree.folder_count.one", count = count),
@@ -197,21 +197,6 @@ pub(super) fn folder_count_label(key_count: usize, scan_complete: bool) -> Strin
             count = count
         ),
     }
-}
-
-/// `1474` as `1,474`.
-pub(super) fn group_thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-
-    grouped
 }
 
 #[cfg(test)]
@@ -355,13 +340,5 @@ mod tests {
         assert_eq!(key_delimiter_from_setting(None), ":");
         assert_eq!(key_delimiter_from_setting(Some("")), ":");
         assert_eq!(key_delimiter_from_setting(Some("/")), "/");
-    }
-
-    #[test]
-    fn group_thousands_inserts_separators() {
-        assert_eq!(group_thousands(0), "0");
-        assert_eq!(group_thousands(999), "999");
-        assert_eq!(group_thousands(1_474), "1,474");
-        assert_eq!(group_thousands(12_480_000), "12,480,000");
     }
 }

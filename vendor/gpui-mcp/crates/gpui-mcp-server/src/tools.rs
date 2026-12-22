@@ -80,6 +80,46 @@ struct SnapshotStore {
     images: BTreeMap<String, Screenshot>,
 }
 
+impl SnapshotStore {
+    fn check_image_capacity(&self, name: &str) -> Result<(), String> {
+        if !self.images.contains_key(name) && self.images.len() >= MAX_IMAGE_SNAPSHOTS {
+            return Err(capacity_error("image", MAX_IMAGE_SNAPSHOTS));
+        }
+        Ok(())
+    }
+
+    fn insert_image(&mut self, name: String, image: Screenshot) -> Result<(), String> {
+        self.check_image_capacity(&name)?;
+        self.images.insert(name, image);
+        Ok(())
+    }
+
+    fn insert_tree(&mut self, name: String, tree: UiTree) -> Result<(), String> {
+        if !self.trees.contains_key(&name) && self.trees.len() >= MAX_TREE_SNAPSHOTS {
+            return Err(capacity_error("tree", MAX_TREE_SNAPSHOTS));
+        }
+        self.trees.insert(name, tree);
+        Ok(())
+    }
+
+    fn remove(&mut self, kind: SnapshotKind, name: &str) -> Result<(), String> {
+        let (label, removed) = match kind {
+            SnapshotKind::Image => ("image", self.images.remove(name).is_some()),
+            SnapshotKind::Tree => ("tree", self.trees.remove(name).is_some()),
+        };
+        if !removed {
+            return Err(format!("{label} snapshot {name:?} was not found"));
+        }
+        Ok(())
+    }
+}
+
+fn capacity_error(label: &str, capacity: usize) -> String {
+    format!(
+        "{label} snapshot capacity ({capacity}) has been reached; delete one with delete_snapshot"
+    )
+}
+
 /// MCP tool suite backed by a lazily selected, authenticated GPUI endpoint.
 #[derive(Clone)]
 pub(crate) struct GpuiMcp {
@@ -364,6 +404,21 @@ struct DiffCurrentArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CaptureNamedArgs {
     /// In-memory image snapshot name.
+    name: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SnapshotKind {
+    Image,
+    Tree,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DeleteSnapshotArgs {
+    /// Which snapshot store to delete from.
+    kind: SnapshotKind,
+    /// In-memory snapshot name.
     name: String,
 }
 
@@ -2296,6 +2351,7 @@ mod tests {
                 "capture_screenshot_snapshot",
                 "compare_screenshots",
                 "diff_screenshots",
+                "delete_snapshot",
                 "start_video_recording",
                 "stop_video_recording",
             ]

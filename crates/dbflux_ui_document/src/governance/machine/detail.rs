@@ -12,8 +12,9 @@ use dbflux_components::tokens::{
     ApprovalsMetrics, ChamferCut, ChromeColors, DocumentMetrics, ModalMetrics,
 };
 use dbflux_core::{ConnectionEnvironment, QueryLanguage};
+use dbflux_i18n::group_thousands;
 use dbflux_ipc::daemon_socket::{ApprovalDetail, RowEstimate, RowSample};
-use dbflux_machine_link::{EstimateLine, estimate_line, group_thousands};
+use dbflux_machine_link::{EstimateLine, estimate_line};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;

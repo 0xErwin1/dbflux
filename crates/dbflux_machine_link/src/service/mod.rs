@@ -210,9 +210,9 @@ impl MachineLinks {
                 return Err(LinksError::Store(error));
             }
         };
-        if aside.is_some()
-            && let Err(error) = self.pins.discard_aside(id)
-        {
+        // Also without a pin file of its own: an unlink interrupted after moving
+        // the pin aside leaves only the moved file for the retry to find.
+        if let Err(error) = self.pins.discard_aside(id) {
             log::warn!("machine {id} was unlinked but its moved-aside pin file remains: {error}");
         }
         if let Err(error) = self.pins.remove_keyring_copy(id) {

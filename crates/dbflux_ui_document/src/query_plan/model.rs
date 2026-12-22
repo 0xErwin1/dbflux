@@ -442,12 +442,12 @@ pub(crate) fn format_cost(cost: f64) -> String {
     let whole = rounded.trunc();
     let cents = ((rounded - whole) * 100.0).round() as u32;
 
-    format!("{}.{cents:02}", group_thousands(whole as u64))
+    format!("{}.{cents:02}", dbflux_i18n::group_thousands(whole as u64))
 }
 
 /// A row estimate as a whole number, thousands separated (`3,100`).
 pub(crate) fn format_rows(rows: f64) -> String {
-    group_thousands(rows.max(0.0).round() as u64)
+    dbflux_i18n::group_thousands(rows.max(0.0).round() as u64)
 }
 
 /// A share of the plan as a percentage with one decimal (`85.2%`). A node
@@ -475,7 +475,7 @@ pub(crate) fn format_ratio(ratio: f64) -> String {
 
 /// A row count worded for its number: `1 row`, `3,100 rows`.
 pub(crate) fn format_row_count(rows: f64) -> String {
-    let count = group_thousands(rows.max(0.0).round() as u64);
+    let count = dbflux_i18n::group_thousands(rows.max(0.0).round() as u64);
 
     if rows.round() == 1.0 {
         dbflux_i18n::t!("document.query_plan.rows.one", count = count)
@@ -486,7 +486,7 @@ pub(crate) fn format_row_count(rows: f64) -> String {
 
 /// A count of loops, thousands separated (`48,200`).
 pub(crate) fn format_loops(loops: u64) -> String {
-    group_thousands(loops)
+    dbflux_i18n::group_thousands(loops)
 }
 
 /// A duration given in milliseconds: three decimals at most under a
@@ -504,20 +504,6 @@ pub(crate) fn format_time(milliseconds: f64) -> String {
         let trimmed = text.trim_end_matches('0').trim_end_matches('.');
         format!("{} ms", if trimmed.is_empty() { "0" } else { trimmed })
     }
-}
-
-fn group_thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-
-    for (position, digit) in digits.chars().enumerate() {
-        if position > 0 && (digits.len() - position).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-
-    grouped
 }
 
 /// The raw plan as it is shown and copied: JSON re-indented with two spaces
