@@ -318,7 +318,7 @@ loopback exception below.
   TLS verified against the service's host name, with the refusals listed under
   [AWS drivers](#aws-drivers) below. The daemon removes `egress_tunnel_loopback`
   from these profiles too.
-- Trino, Presto, InfluxDB and ClickHouse profiles get the same `egress_tls = "true"`,
+- Trino, Presto, InfluxDB, ClickHouse and Turso profiles get the same `egress_tls = "true"`,
   which makes the driver accept an `https://` URL only, with TLS verified against the
   URL's host name, as described under [HTTP drivers](#http-drivers) below. The daemon
   removes `egress_tunnel_loopback` from these profiles too.
@@ -355,7 +355,7 @@ the hop only relays bytes.
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
   PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3, AWS Secrets
-  Manager, Trino, Presto, InfluxDB and ClickHouse. Every other driver is refused with
+  Manager, Trino, Presto, InfluxDB, ClickHouse and Turso. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -512,7 +512,7 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
 
 ### HTTP drivers
 
-Trino, Presto, InfluxDB and ClickHouse speak HTTP. They share one blocking HTTP client
+Trino, Presto, InfluxDB, ClickHouse and Turso speak HTTP. They share one blocking HTTP client
 (`dbflux_egress_http::client`, built on hyper and the same connector as the AWS drivers)
 on every path, the desktop's included, and in daemon mode it runs under strict egress:
 
@@ -546,7 +546,17 @@ on every path, the desktop's included, and in daemon mode it runs under strict e
   without credentials, and strict egress refuses it when it is not `https://`.
 - **Cancel.** A cancel (Trino and Presto send `DELETE` to the latest `nextUri`) opens its
   own stream through the same hop. ClickHouse stops a read-only query when the client closes
-  the connection, which dropping the response does; InfluxDB has no cancel request.
+  the connection, which dropping the response does; InfluxDB and Turso have no cancel request.
+- **Turso.** The driver speaks the Hrana-over-HTTP pipeline protocol with a client of its own on
+  the shared HTTP client (the `turso_serverless` SDK, which carried its own `reqwest`, is gone).
+  `libsql://` and `turso://` mean `https://`, and `https://` is the only scheme strict egress
+  accepts: `http://`, including a local `sqld`, is refused before anything is dialled. The server
+  keeps one stream per connection and names it with a baton; the daemon sends the auth token as
+  a bearer token only over the verified TLS session, and closes the stream when the session
+  ends. A `base_url` that the server asks the client to use for the next requests is followed
+  only if it passes the same rule as the profile's URL (`https://` in a daemon, no credentials),
+  and it is dialled through the same hop. Turso here is the remote service only: there are no
+  local database files to refuse.
 
 ### Copying a profile with an SSH tunnel
 

@@ -1,4 +1,4 @@
-//! Synchronous `Connection` adapter over the async `turso_serverless` SDK.
+//! `Connection` adapter over the Hrana-over-HTTP client.
 //!
 //! One `TursoConnection` wraps one Hrana stream. The root connection (built by
 //! the driver) additionally owns an `ExecutionSessionFactory` that hands out
@@ -6,8 +6,6 @@
 //! never shares a stream with grid CRUD or MCP work.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::sync::Arc;
 use std::time::Instant;
 
 use dbflux_core::{
@@ -22,9 +20,8 @@ use dbflux_core::{
     generate_delete_template, generate_drop_table, generate_insert_template, generate_select_star,
     generate_update_template,
 };
-use turso_serverless::{
-    BatchResult, Builder, Connection as SdkConnection, Database, Value as TursoValue,
-};
+
+use crate::hrana::{self, Database, Statement, StatementResult, Stream, Value as WireValue};
 
 use crate::dialect::{
     TURSO_CODE_GENERATOR, TURSO_DIALECT, escape_string, generate_create_table, kind_from_decltype,
@@ -34,96 +31,38 @@ use crate::driver::METADATA;
 use crate::session::TursoSessionFactory;
 
 // =============================================================================
-// Runtime bridge
-// =============================================================================
-
-/// Owns the Tokio runtime that drives SDK futures for one profile.
-///
-/// Shared between the root connection and every child session so a profile
-/// costs one runtime, not one per stream.
-pub(crate) struct Worker {
-    runtime: tokio::runtime::Runtime,
-}
-
-impl Worker {
-    pub(crate) fn new() -> Result<Self, DbError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("dbflux-turso-io")
-            .enable_all()
-            .build()
-            .map_err(|e| {
-                DbError::connection_failed(format!("Failed to start Turso I/O runtime: {e}"))
-            })?;
-        Ok(Self { runtime })
-    }
-
-    /// Drives a future to completion from synchronous code.
-    ///
-    /// Driver methods run on plain background threads, where `block_on` is
-    /// fine. When a caller is already inside a Tokio context (the MCP server
-    /// runs tools under `spawn_blocking`), nesting `block_on` would panic, so
-    /// the future is driven from a scoped helper thread instead.
-    pub(crate) fn block_on<F>(&self, future: F) -> F::Output
-    where
-        F: Future + Send,
-        F::Output: Send,
-    {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|scope| {
-                let handle = scope.spawn(|| self.runtime.block_on(future));
-                match handle.join() {
-                    Ok(output) => output,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                }
-            })
-        } else {
-            self.runtime.block_on(future)
-        }
-    }
-}
-
-// =============================================================================
 // Connection
 // =============================================================================
 
 pub struct TursoConnection {
-    sdk: SdkConnection,
-    worker: Arc<Worker>,
+    stream: Stream,
     /// Present on the root connection only. Child sessions never expose a
     /// factory, so generic helpers cannot accidentally nest isolation.
     factory: Option<TursoSessionFactory>,
 }
 
 impl TursoConnection {
-    /// Builds the root connection for a profile, opening its first stream.
-    pub(crate) fn open_root(builder: Builder) -> Result<Self, DbError> {
-        let worker = Arc::new(Worker::new()?);
-        // `build` is async for API symmetry but performs no I/O.
-        let database = worker.block_on(builder.build()).map_err(map_sdk_error)?;
-        let sdk = database.connect().map_err(map_sdk_error)?;
-        let factory = TursoSessionFactory::new(database, worker.clone());
-        Ok(Self {
-            sdk,
-            worker,
-            factory: Some(factory),
-        })
+    /// Builds the root connection for a database, on its first stream. No
+    /// request is sent until the first statement.
+    pub(crate) fn open_root(database: Database) -> Self {
+        Self {
+            stream: database.connect(),
+            factory: Some(TursoSessionFactory::new(database)),
+        }
     }
 
     /// Builds a child connection on a fresh stream for an isolated session.
-    pub(crate) fn open_child(database: &Database, worker: Arc<Worker>) -> Result<Self, DbError> {
-        let sdk = database.connect().map_err(map_sdk_error)?;
-        Ok(Self {
-            sdk,
-            worker,
+    pub(crate) fn open_child(database: &Database) -> Self {
+        Self {
+            stream: database.connect(),
             factory: None,
-        })
+        }
     }
 
     /// Whether the stream currently has an open transaction, as reported by
     /// the server after the last statement. Local, no I/O.
     pub(crate) fn in_transaction(&self) -> bool {
-        !self.sdk.is_autocommit().unwrap_or(true)
+        !self.stream.is_autocommit()
     }
 
     pub(crate) fn rollback(&self) -> Result<(), DbError> {
@@ -132,14 +71,12 @@ impl TursoConnection {
 
     /// Releases the server-side stream. Any open transaction is rolled back
     /// by the server when the stream closes.
-    pub(crate) fn close_stream(&self) -> Result<(), DbError> {
-        self.worker
-            .block_on(self.sdk.close())
-            .map_err(map_sdk_error)
+    pub(crate) fn close_stream(&self) {
+        self.stream.close();
     }
 
     /// Runs one statement with bound parameters and materializes the result.
-    fn run(&self, sql: &str, params: Vec<TursoValue>) -> Result<QueryResult, DbError> {
+    fn run(&self, sql: &str, params: Vec<WireValue>) -> Result<QueryResult, DbError> {
         let start = Instant::now();
         let mut results = self.run_batch(vec![(sql.to_string(), params)])?;
         let Some(result) = results.pop() else {
@@ -152,11 +89,13 @@ impl TursoConnection {
 
     fn run_batch(
         &self,
-        statements: Vec<(String, Vec<TursoValue>)>,
-    ) -> Result<Vec<BatchResult>, DbError> {
-        self.worker
-            .block_on(self.sdk.batch(statements))
-            .map_err(map_sdk_error)
+        statements: Vec<(String, Vec<WireValue>)>,
+    ) -> Result<Vec<StatementResult>, DbError> {
+        let statements = statements
+            .into_iter()
+            .map(|(sql, params)| Statement::new(sql, params))
+            .collect();
+        self.stream.batch(statements).map_err(map_hrana_error)
     }
 
     fn run_sql(&self, sql: &str) -> Result<QueryResult, DbError> {
@@ -234,7 +173,7 @@ impl TursoConnection {
         let resolved = self.run(
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') \
              AND name = ? COLLATE NOCASE",
-            vec![TursoValue::Text(table.to_string())],
+            vec![WireValue::Text(table.to_string())],
         )?;
 
         resolved
@@ -346,7 +285,7 @@ impl TursoConnection {
     fn get_constraints(&self, table: &str) -> Result<Vec<ConstraintInfo>, DbError> {
         let result = self.run(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?",
-            vec![TursoValue::Text(table.to_string())],
+            vec![WireValue::Text(table.to_string())],
         )?;
         let create_sql = result
             .rows
@@ -565,44 +504,36 @@ fn admit_within_budget(available: usize, remaining: &mut Option<usize>) -> (usiz
     (kept, kept < available)
 }
 
-/// Materializes one SDK batch result into a `QueryResult`.
+/// Materializes one statement result into a `QueryResult`.
 ///
 /// Row-returning statements report `affected_rows = None` because the server
 /// answers zero for them, which would read as "nothing happened".
 fn batch_result_to_query_result(
-    result: BatchResult,
+    result: StatementResult,
     remaining: &mut Option<usize>,
     start: Instant,
 ) -> QueryResult {
     // Only the rows the budget keeps are converted.
-    let (kept, truncated) = admit_within_budget(result.rows().len(), remaining);
+    let (kept, truncated) = admit_within_budget(result.rows.len(), remaining);
     let rows: Vec<Row> = result
-        .rows()
-        .iter()
+        .rows
+        .into_iter()
         .take(kept)
-        .map(|row| {
-            (0..row.column_count())
-                .map(|i| {
-                    row.get_value(i)
-                        .map(value_from_turso)
-                        .unwrap_or_else(|_| Value::Unsupported("turso-value".to_string()))
-                })
-                .collect()
-        })
+        .map(|row| row.into_iter().map(value_from_turso).collect())
         .collect();
 
     let columns: Vec<ColumnMeta> = result
-        .columns()
+        .columns
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            let decl = column.decl_type();
+            let decl = column.decl_type.as_deref();
             let mut kind = kind_from_decltype(decl);
             if kind == ColumnKind::Unknown && decl.is_none() {
                 kind = kind_from_values(rows.iter().filter_map(|row| row.get(index)));
             }
             ColumnMeta {
-                name: column.name().to_string(),
+                name: column.name.clone(),
                 type_name: decl
                     .filter(|d| !d.is_empty())
                     .map(str::to_uppercase)
@@ -615,7 +546,7 @@ fn batch_result_to_query_result(
         .collect();
 
     let affected_rows = if columns.is_empty() {
-        Some(result.rows_affected())
+        Some(result.rows_affected)
     } else {
         None
     };
@@ -656,11 +587,8 @@ impl Connection for TursoConnection {
             Some(factory) => factory.shutdown(),
             None => Ok(()),
         };
-        let own = self.close_stream();
-        match (children, own) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(e), _) | (Ok(()), Err(e)) => Err(e),
-        }
+        self.close_stream();
+        children
     }
 
     fn execution_session_factory(&self) -> Option<&dyn ExecutionSessionFactory> {
@@ -708,7 +636,7 @@ impl Connection for TursoConnection {
 
         // A script runs as one non-transactional batch: one round trip, each
         // statement committing as it goes, stopping at the first failure.
-        let batch: Vec<(String, Vec<TursoValue>)> = statements
+        let batch: Vec<(String, Vec<WireValue>)> = statements
             .into_iter()
             .map(|statement| (statement, Vec::new()))
             .collect();
@@ -825,7 +753,7 @@ impl Connection for TursoConnection {
 
         let objects = self.run(
             "SELECT type, name FROM sqlite_master WHERE type IN ('view', 'trigger') AND sql LIKE '%' || ? || '%'",
-            vec![TursoValue::Text(table.to_string())],
+            vec![WireValue::Text(table.to_string())],
         )?;
         for row in objects.rows {
             let mut cells = row.into_iter();
@@ -1030,14 +958,14 @@ impl Connection for TursoConnection {
             return Err(DbError::query_failed("Turso returned no result for INSERT"));
         };
 
-        let Some(rowid) = result.last_insert_rowid() else {
-            return Ok(CrudResult::new(result.rows_affected(), None));
+        let Some(rowid) = result.last_insert_rowid else {
+            return Ok(CrudResult::new(result.rows_affected, None));
         };
         let table_name = TURSO_DIALECT.qualified_table(insert.schema.as_deref(), &insert.table);
         let select_sql = format!("SELECT * FROM {table_name} WHERE rowid = {rowid} LIMIT 1");
         match self.select_first_row(&select_sql)? {
             Some(row) => Ok(CrudResult::success(row)),
-            None => Ok(CrudResult::new(result.rows_affected().max(1), None)),
+            None => Ok(CrudResult::new(result.rows_affected.max(1), None)),
         }
     }
 
@@ -1262,19 +1190,17 @@ fn plan_semantic_request(request: &SemanticRequest) -> Result<SemanticPlan, DbEr
 pub struct TursoErrorFormatter;
 
 impl TursoErrorFormatter {
-    fn format(error: &turso_serverless::Error) -> FormattedError {
-        use turso_serverless::Error as E;
+    fn format(error: &hrana::Error) -> FormattedError {
+        use hrana::Error as E;
         match error {
-            E::BatchStatementFailed { index, error, .. } => Self::format(error)
+            E::BatchStatementFailed { index, error } => Self::format(error)
                 .with_detail(format!("Statement {} of the batch failed", index + 1)),
-            E::BatchRollbackFailed {
-                error,
-                rollback_error,
-            } => Self::format(error).with_detail(format!("Rollback also failed: {rollback_error}")),
             E::Busy(message) | E::BusySnapshot(message) => {
                 FormattedError::new(message.clone()).with_retriable(true)
             }
-            E::Http(message) => FormattedError::new(sanitize_http_message(message)),
+            E::Http(_) | E::Status { .. } => {
+                FormattedError::new(sanitize_http_message(&error.to_string()))
+            }
             other => FormattedError::new(other.to_string()),
         }
     }
@@ -1282,8 +1208,8 @@ impl TursoErrorFormatter {
 
 impl QueryErrorFormatter for TursoErrorFormatter {
     fn format_query_error(&self, error: &(dyn std::error::Error + 'static)) -> FormattedError {
-        match error.downcast_ref::<turso_serverless::Error>() {
-            Some(sdk_error) => Self::format(sdk_error),
+        match error.downcast_ref::<hrana::Error>() {
+            Some(hrana_error) => Self::format(hrana_error),
             None => FormattedError::new(error.to_string()),
         }
     }
@@ -1299,39 +1225,41 @@ fn sanitize_http_message(message: &str) -> String {
         .to_string()
 }
 
-/// Classifies an SDK error into the `DbError` variant the UI reacts to.
-pub(crate) fn map_sdk_error(error: turso_serverless::Error) -> DbError {
-    use turso_serverless::Error as E;
+/// Classifies a Hrana error into the `DbError` variant the UI reacts to.
+pub(crate) fn map_hrana_error(error: hrana::Error) -> DbError {
+    use hrana::Error as E;
 
     let formatted = TursoErrorFormatter::format(&error);
     log::error!("Turso request failed: {}", formatted.to_display_string());
 
     let root = match &error {
-        E::BatchStatementFailed { error, .. } | E::BatchRollbackFailed { error, .. } => {
-            error.as_ref()
-        }
+        E::BatchStatementFailed { error, .. } => error.as_ref(),
         other => other,
     };
 
     match root {
         E::Constraint(_) => DbError::ConstraintViolation(formatted),
         E::Readonly(_) => DbError::PermissionDenied(formatted),
-        E::Http(message) => {
-            if is_auth_failure(message) {
+        E::Status { status, message } => {
+            if is_auth_failure(*status, message) {
                 DbError::AuthFailed(formatted)
             } else {
                 DbError::ConnectionFailed(formatted)
             }
         }
-        E::Error(message) | E::Misuse(message) => classify_sql_message(message, formatted),
+        E::Http(_) => DbError::ConnectionFailed(formatted),
+        E::Sql(message) | E::Misuse(message) => classify_sql_message(message, formatted),
         _ => DbError::QueryFailed(formatted),
     }
 }
 
-fn is_auth_failure(message: &str) -> bool {
+/// The server refused the credentials. It is told by the status the server
+/// answered with, and by what its message says; never by a number somewhere in
+/// the text of a transport error, such as a port.
+fn is_auth_failure(status: u16, message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    lower.contains("401")
-        || lower.contains("403")
+    status == 401
+        || status == 403
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
         || lower.contains("invalid token")
@@ -1363,14 +1291,18 @@ fn classify_sql_message(message: &str, formatted: FormattedError) -> DbError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_serverless::Error as E;
+    use hrana::Error as E;
 
     /// An explain that the driver refuses before it runs anything reaches no
     /// server, so a never-contacted local URL proves the refusal came first.
     fn unreachable_connection() -> TursoConnection {
-        let builder = turso_serverless::Builder::new_remote("wss://127.0.0.1:1");
-        TursoConnection::open_root(builder)
-            .expect("open_root performs no I/O against a closed local URL")
+        let database = Database::new(
+            "https://127.0.0.1:1",
+            None,
+            &dbflux_egress_http::EgressPolicy::desktop(),
+        )
+        .expect("a database performs no I/O");
+        TursoConnection::open_root(database)
     }
 
     #[test]
@@ -1410,9 +1342,7 @@ mod tests {
     /// these builders only format text.
     #[test]
     fn truncate_drop_index_and_version_statements_match_the_driver_contract() {
-        let builder = turso_serverless::Builder::new_remote("wss://127.0.0.1:1");
-        let connection = TursoConnection::open_root(builder)
-            .expect("open_root performs no I/O against a closed local URL");
+        let connection = unreachable_connection();
 
         assert_eq!(
             connection
@@ -1521,35 +1451,69 @@ mod tests {
     }
 
     #[test]
-    fn sdk_errors_map_to_ui_facing_variants() {
+    fn hrana_errors_map_to_ui_facing_variants() {
         assert!(matches!(
-            map_sdk_error(E::Constraint("UNIQUE constraint failed".into())),
+            map_hrana_error(E::Constraint("UNIQUE constraint failed".into())),
             DbError::ConstraintViolation(_)
         ));
         assert!(matches!(
-            map_sdk_error(E::Http("HTTP 401 Unauthorized".into())),
+            map_hrana_error(E::Status {
+                status: 401,
+                message: String::new()
+            }),
             DbError::AuthFailed(_)
         ));
         assert!(matches!(
-            map_sdk_error(E::Http("connection refused".into())),
+            map_hrana_error(E::Status {
+                status: 403,
+                message: "forbidden".into()
+            }),
+            DbError::AuthFailed(_)
+        ));
+        assert!(matches!(
+            map_hrana_error(E::Status {
+                status: 400,
+                message: "invalid token".into()
+            }),
+            DbError::AuthFailed(_)
+        ));
+        assert!(matches!(
+            map_hrana_error(E::Status {
+                status: 502,
+                message: String::new()
+            }),
+            DbError::ConnectionFailed(_)
+        ));
+        assert!(
+            matches!(
+                map_hrana_error(E::Http(
+                    "error sending request for url (https://db.example.test:4013/v3/pipeline)"
+                        .into()
+                )),
+                DbError::ConnectionFailed(_)
+            ),
+            "a port that contains 401 is not a credentials failure"
+        );
+        assert!(matches!(
+            map_hrana_error(E::Http("connection refused".into())),
             DbError::ConnectionFailed(_)
         ));
         assert!(matches!(
-            map_sdk_error(E::Error("near \"SELEC\": syntax error".into())),
+            map_hrana_error(E::Sql("near \"SELEC\": syntax error".into())),
             DbError::SyntaxError(_)
         ));
         assert!(matches!(
-            map_sdk_error(E::Error("SQLite error: no such table: nope".into())),
+            map_hrana_error(E::Sql("SQLite error: no such table: nope".into())),
             DbError::ObjectNotFound(_)
         ));
         assert!(matches!(
-            map_sdk_error(E::Error(
+            map_hrana_error(E::Sql(
                 "SQL string could not be parsed: syntax error around L1:6: `SELEC`".into()
             )),
             DbError::SyntaxError(_)
         ));
         assert!(matches!(
-            map_sdk_error(E::Readonly("attempt to write a readonly database".into())),
+            map_hrana_error(E::Readonly("attempt to write a readonly database".into())),
             DbError::PermissionDenied(_)
         ));
     }
@@ -1559,9 +1523,8 @@ mod tests {
         let error = E::BatchStatementFailed {
             index: 1,
             error: Box::new(E::Constraint("NOT NULL constraint failed".into())),
-            results: Vec::new(),
         };
-        match map_sdk_error(error) {
+        match map_hrana_error(error) {
             DbError::ConstraintViolation(formatted) => {
                 assert_eq!(formatted.message, "NOT NULL constraint failed");
                 assert_eq!(
@@ -1577,6 +1540,14 @@ mod tests {
     fn http_messages_keep_only_the_first_line() {
         let formatted = TursoErrorFormatter::format(&E::Http("HTTP 500\n<html>…".into()));
         assert_eq!(formatted.message, "HTTP 500");
+        let formatted = TursoErrorFormatter::format(&E::Status {
+            status: 500,
+            message: "boom\n<html>…".into(),
+        });
+        assert_eq!(
+            formatted.message,
+            "HTTP status 500 Internal Server Error: boom"
+        );
         assert!(TursoErrorFormatter::format(&E::Busy("busy".into())).retriable);
     }
 

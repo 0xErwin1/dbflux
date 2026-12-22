@@ -7,23 +7,20 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::connection::TursoConnection;
+use crate::hrana::Database;
 use dbflux_core::{Connection, DbError, ExecutionSession, ExecutionSessionFactory};
-use turso_serverless::Database;
-
-use crate::connection::{TursoConnection, Worker};
 
 pub(crate) struct TursoSessionFactory {
     database: Database,
-    worker: Arc<Worker>,
     closed: AtomicBool,
     children: Mutex<Vec<Weak<TursoSession>>>,
 }
 
 impl TursoSessionFactory {
-    pub(crate) fn new(database: Database, worker: Arc<Worker>) -> Self {
+    pub(crate) fn new(database: Database) -> Self {
         Self {
             database,
-            worker,
             closed: AtomicBool::new(false),
             children: Mutex::new(Vec::new()),
         }
@@ -48,7 +45,7 @@ impl ExecutionSessionFactory for TursoSessionFactory {
             ));
         }
 
-        let connection = TursoConnection::open_child(&self.database, self.worker.clone())?;
+        let connection = TursoConnection::open_child(&self.database);
         let session = Arc::new(TursoSession {
             connection: Arc::new(connection),
             closed: AtomicBool::new(false),
@@ -105,8 +102,8 @@ impl ExecutionSession for TursoSession {
         } else {
             Ok(())
         };
-        let close = self.connection.close_stream();
-        rollback.and(close)
+        self.connection.close_stream();
+        rollback
     }
 
     /// Ends a single scoped operation. A transaction still open at this point

@@ -96,6 +96,7 @@ dbflux_driver_redshift = { workspace = true, optional = true }
 dbflux_driver_mssql = { workspace = true, optional = true }
 dbflux_driver_influxdb = { workspace = true, optional = true }
 dbflux_driver_clickhouse = { workspace = true, optional = true }
+dbflux_driver_turso = { workspace = true, optional = true }
 dbflux_driver_trino = { workspace = true, optional = true }
 dbflux_driver_presto = { workspace = true, optional = true }
 dbflux_driver_redis = { workspace = true, optional = true }
@@ -182,7 +183,7 @@ redshift = ["dbflux_app/redshift", "dep:dbflux_driver_redshift"]
 clickhouse = ["dbflux_app/clickhouse", "dep:dbflux_driver_clickhouse"]
 trino = ["dbflux_app/trino", "dep:dbflux_driver_trino"]
 presto = ["dbflux_app/presto", "dep:dbflux_driver_presto"]
-turso = ["dbflux_app/turso"]
+turso = ["dbflux_app/turso", "dep:dbflux_driver_turso"]
 s3 = ["dbflux_app/s3", "dep:dbflux_driver_s3", "dep:dbflux_aws"]
 aws_secrets = ["dbflux_app/aws_secrets", "dep:dbflux_driver_aws_secrets", "dep:dbflux_aws"]
 aws = ["dbflux_app/aws", "dep:dbflux_aws"]
