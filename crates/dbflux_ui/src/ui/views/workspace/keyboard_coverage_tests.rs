@@ -150,7 +150,7 @@ const SIDEBAR_TREE: SurfaceRegistry = SurfaceRegistry {
 
 /// The error block under a profile whose last connect failed. Its rows are
 /// not selectable, so its buttons are reached from the profile row: the item
-/// menu (`m`) lists Retry, Edit and Dismiss error, and the audit viewer has
+/// menu (`m`) lists Retry, Review host key, Edit and Dismiss error, and the audit viewer has
 /// its own command.
 const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
     name: "sidebar connect failure block",
@@ -166,6 +166,10 @@ const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
         ),
         (
             "connect-failure-dismiss-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-review-host-key-*",
             KeyboardPath::Command(Command::OpenItemMenu),
         ),
         (
@@ -430,7 +434,16 @@ impl Harness<'_> {
             state.connection_tree_mut().add_node(
                 dbflux_core::ConnectionTreeNode::new_connection_ref(profile_id, None, 1000),
             );
-            state.record_connect_failure(profile_id, "connection refused");
+            // A host-key refusal, so the block draws every one of its buttons.
+            state.record_connect_failure(
+                profile_id,
+                dbflux_core::DbError::from(dbflux_ssh::SshHostKeyError::Unknown {
+                    host: "bastion.example.test".to_string(),
+                    port: 22,
+                    presented: "SHA256:presented".to_string(),
+                })
+                .to_string(),
+            );
             cx.emit(AppStateChanged);
         });
         self.window.update(|window, _| window.refresh());
@@ -674,7 +687,7 @@ fn the_sidebar_connect_failure_block_is_covered(cx: &mut TestAppContext) {
     let frame = harness.capture.frame(harness.window);
     let checked = shell_coverage().assert_covered(&frame);
 
-    for button in ["retry", "edit", "audit", "dismiss"] {
+    for button in ["review-host-key", "retry", "edit", "audit", "dismiss"] {
         let prefix = format!("connect-failure-{button}-");
         assert!(
             checked.iter().any(|id| id.starts_with(&prefix)),

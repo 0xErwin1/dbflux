@@ -1400,7 +1400,9 @@ fn render_failure_slice(
         .tab_stop(false)
     };
 
+    let host_key_review = failure.host_key_review;
     let retry_sidebar = params.sidebar_entity.clone();
+    let review_sidebar = params.sidebar_entity.clone();
     let edit_sidebar = params.sidebar_entity.clone();
     let audit_sidebar = params.sidebar_entity.clone();
     let dismiss_sidebar = params.sidebar_entity.clone();
@@ -1469,6 +1471,26 @@ fn render_failure_slice(
                 .flex()
                 .gap(ShellMetrics::FAILURE_ACTION_GAP)
                 .pt(ShellMetrics::FAILURE_ACTIONS_GAP_TOP)
+                .when(host_key_review, |row| {
+                    row.child(
+                        div()
+                            .debug_selector(move || {
+                                format!("connect-failure-review-host-key-{profile_id}-{slice}")
+                            })
+                            .child(
+                                action(
+                                    "review-host-key",
+                                    AppIcon::KeyRound,
+                                    dbflux_i18n::t!("sidebar.failure.review_host_key"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    review_sidebar.update(cx, |_, cx| {
+                                        cx.emit(SidebarEvent::RequestReviewHostKey { profile_id });
+                                    });
+                                }),
+                            ),
+                    )
+                })
                 .child(
                     action(
                         "retry",

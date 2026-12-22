@@ -6357,6 +6357,7 @@ sidebar:
     filter: "Filtrar"
   failure:
     retry: "Tentar novamente"
+    review_host_key: "Revisar a chave de host"
     edit: "Editar conexão"
     audit: "Ver na Auditoria"
     dismiss: "Descartar"
@@ -6406,6 +6407,7 @@ sidebar:
     connect: Conectar
     retry_connect: Tentar novamente
     diagnose: "Diagnosticar…"
+    review_host_key: "Revisar a chave de host…"
     dismiss_error: Descartar erro
     disconnect: Desconectar
     edit: Editar

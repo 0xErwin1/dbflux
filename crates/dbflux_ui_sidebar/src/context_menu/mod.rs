@@ -707,15 +707,20 @@ impl Sidebar {
                 items
             }
             SchemaNodeKind::Profile => {
-                let (is_connected, connect_failed) =
+                let (is_connected, connect_failed, host_key_review) =
                     if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(item_id) {
                         let state = self.app_state.read(cx);
+                        let failure = state.connect_failure(profile_id);
                         (
                             state.connections().contains_key(&profile_id),
-                            state.connect_failure(profile_id).is_some(),
+                            failure.is_some(),
+                            failure.is_some_and(|error| {
+                                crate::connection_failure::ConnectionFailure::from_error(error)
+                                    .host_key_review
+                            }),
                         )
                     } else {
-                        (false, false)
+                        (false, false, false)
                     };
 
                 let mut items = Vec::new();
@@ -778,6 +783,12 @@ impl Sidebar {
                         connect_label,
                         ContextMenuAction::Connect,
                     )];
+                    if host_key_review {
+                        connect_items.push(ContextMenuItem::item(
+                            dbflux_i18n::t!("sidebar.menu.review_host_key"),
+                            ContextMenuAction::ReviewHostKey,
+                        ));
+                    }
                     if connect_failed {
                         connect_items.push(ContextMenuItem::item(
                             dbflux_i18n::t!("sidebar.menu.diagnose"),
@@ -2042,6 +2053,11 @@ impl Sidebar {
             ContextMenuAction::DismissConnectError => {
                 if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
                     self.dismiss_connect_failure(profile_id, cx);
+                }
+            }
+            ContextMenuAction::ReviewHostKey => {
+                if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
+                    cx.emit(SidebarEvent::RequestReviewHostKey { profile_id });
                 }
             }
             ContextMenuAction::DiagnoseConnection => {
@@ -4155,6 +4171,12 @@ mod menu_availability_tests {
             items[1].action,
             ContextMenuAction::DiagnoseConnection
         ));
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item.action, ContextMenuAction::ReviewHostKey)),
+            "only a host-key refusal offers Review host key"
+        );
 
         let requested: std::rc::Rc<std::cell::RefCell<Vec<Uuid>>> = Default::default();
         cx.update(|_, cx| {
@@ -4177,6 +4199,88 @@ mod menu_availability_tests {
         cx.run_until_parked();
 
         assert_eq!(*requested.borrow(), [profile_id]);
+    }
+}
+
+#[cfg(test)]
+mod host_key_review_tests {
+    use crate::{ContextMenuAction, Sidebar, SidebarEvent};
+    use dbflux_core::{SchemaNodeId, SchemaNodeKind};
+    use gpui::{Modifiers, TestAppContext, point};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use uuid::Uuid;
+
+    #[gpui::test]
+    async fn a_host_key_refusal_offers_its_review_from_the_block_and_the_menu(
+        cx: &mut TestAppContext,
+    ) {
+        let state = crate::table_loading::object_tree_adapter_tests::test_app_state(cx);
+        let mut profile = dbflux_core::ConnectionProfile::new(
+            "host-key-test",
+            dbflux_core::DbConfig::default_postgres(),
+        );
+        let profile_id = Uuid::new_v4();
+        profile.id = profile_id;
+        let refusal = dbflux_core::DbError::from(dbflux_ssh::SshHostKeyError::Unknown {
+            host: "bastion.example.test".to_string(),
+            port: 22,
+            presented: "SHA256:presented".to_string(),
+        })
+        .to_string();
+        state.update(cx, |state, _| {
+            state.profiles_mut().push(profile);
+            state.connection_tree_mut().add_node(
+                dbflux_core::ConnectionTreeNode::new_connection_ref(profile_id, None, 1000),
+            );
+            state.record_connect_failure(profile_id, refusal);
+        });
+
+        let (sidebar, cx) =
+            cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let requested: Rc<RefCell<Vec<Uuid>>> = Default::default();
+        cx.update(|_, cx| {
+            let sink = requested.clone();
+            cx.subscribe(&sidebar, move |_, event: &SidebarEvent, _| {
+                if let SidebarEvent::RequestReviewHostKey { profile_id } = event {
+                    sink.borrow_mut().push(*profile_id);
+                }
+            })
+            .detach();
+        });
+
+        let selector: &'static str =
+            format!("connect-failure-review-host-key-{profile_id}-0").leak();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let review = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not rendered"));
+        cx.simulate_click(
+            point(
+                review.origin.x + review.size.width / 2.0,
+                review.origin.y + review.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert_eq!(*requested.borrow(), [profile_id]);
+
+        let profile_item = SchemaNodeId::Profile { profile_id }.to_string();
+        let items = sidebar.update(cx, |sidebar, cx| {
+            sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx)
+        });
+        let entry = items
+            .iter()
+            .find(|item| matches!(item.action, ContextMenuAction::ReviewHostKey))
+            .expect("a host-key refusal must offer Review host key");
+        assert_eq!(entry.label, dbflux_i18n::t!("sidebar.menu.review_host_key"));
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.run_menu_action(ContextMenuAction::ReviewHostKey, profile_item.clone(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(*requested.borrow(), [profile_id, profile_id]);
     }
 }
 
