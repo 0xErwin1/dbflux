@@ -857,9 +857,14 @@ fn a_saved_tunnel_is_stored_as_the_copys_inline_tunnel() {
     let saved = saved_tunnel();
     let profile = profile_through(&saved);
 
-    let normalized =
-        normalize_with_inline_access(profile, vec![], None, declared(Some(saved.clone()), None))
-            .expect("a saved tunnel the profile references is carried inline");
+    let normalized = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(Some(saved.clone()), None),
+        &Default::default(),
+    )
+    .expect("a saved tunnel the profile references is carried inline");
 
     assert_eq!(
         normalized.profile.config.ssh_tunnel(),
@@ -888,6 +893,7 @@ fn a_saved_tunnel_meets_the_inline_tunnels_password_rule() {
         vec![],
         None,
         declared(Some(saved.clone()), None),
+        &Default::default(),
     )
     .expect_err("a password tunnel without its password is refused like an inline one");
     assert!(
@@ -901,6 +907,7 @@ fn a_saved_tunnel_meets_the_inline_tunnels_password_rule() {
         vec![secret(SSH_SECRET_ENTRY, "tunnel-password")],
         None,
         declared(Some(saved), None),
+        &Default::default(),
     )
     .expect("the password travels as the ssh_secret entry");
     assert_eq!(normalized.store_entries.len(), 1);
@@ -913,8 +920,14 @@ fn a_saved_tunnel_that_is_an_ssh_config_alias_is_refused() {
     saved.config.ssh_config_host = Some("bastion-alias".to_string());
     let profile = profile_through(&saved);
 
-    let refusal = normalize_with_inline_access(profile, vec![], None, declared(Some(saved), None))
-        .expect_err("the daemon cannot resolve the desktop's SSH config");
+    let refusal = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(Some(saved), None),
+        &Default::default(),
+    )
+    .expect_err("the daemon cannot resolve the desktop's SSH config");
 
     assert!(refusal.reason.contains("SSH config"), "{}", refusal.reason);
 }
@@ -929,6 +942,7 @@ fn a_saved_tunnel_carries_the_bastion_pin_like_an_inline_one() {
         vec![],
         Some(VALID_PIN),
         declared(Some(saved), None),
+        &Default::default(),
     )
     .expect("a pinned saved tunnel is accepted");
 
@@ -949,8 +963,14 @@ fn a_saved_tunnel_the_profile_does_not_reference_is_refused() {
     let saved = saved_tunnel();
     let profile = postgres_profile();
 
-    let refusal = normalize_with_inline_access(profile, vec![], None, declared(Some(saved), None))
-        .expect_err("a tunnel nothing references is not stored");
+    let refusal = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(Some(saved), None),
+        &Default::default(),
+    )
+    .expect_err("a tunnel nothing references is not stored");
 
     assert!(
         refusal.reason.contains("no profile") || refusal.reason.contains("does not reference"),
@@ -965,8 +985,14 @@ fn a_saved_tunnel_that_is_not_the_one_referenced_is_refused() {
     let other = saved_tunnel();
     let profile = profile_through(&other);
 
-    let refusal = normalize_with_inline_access(profile, vec![], None, declared(Some(saved), None))
-        .expect_err("the carried tunnel must be the referenced one");
+    let refusal = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(Some(saved), None),
+        &Default::default(),
+    )
+    .expect_err("the carried tunnel must be the referenced one");
 
     assert!(
         refusal.reason.contains(&other.id.to_string()),
@@ -980,8 +1006,14 @@ fn a_reference_to_a_saved_tunnel_that_was_not_carried_is_refused_naming_it() {
     let saved = saved_tunnel();
     let profile = profile_through(&saved);
 
-    let refusal = normalize_with_inline_access(profile, vec![], None, declared(None, None))
-        .expect_err("a reference with nothing carried is refused");
+    let refusal = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(None, None),
+        &Default::default(),
+    )
+    .expect_err("a reference with nothing carried is refused");
 
     assert_eq!(
         refusal.code,
@@ -1009,9 +1041,14 @@ fn a_saved_proxy_is_kept_with_the_copy_under_a_fresh_id() {
     let saved = saved_proxy();
     let profile = profile_through_proxy(&saved);
 
-    let normalized =
-        normalize_with_inline_access(profile, vec![], None, declared(None, Some(saved.clone())))
-            .expect("a saved proxy the profile references is carried");
+    let normalized = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(None, Some(saved.clone())),
+        &Default::default(),
+    )
+    .expect("a saved proxy the profile references is carried");
 
     let kept = normalized.proxy.expect("the proxy travels with the copy");
     assert_ne!(kept.id, saved.id, "the daemon keeps it under its own id");
@@ -1056,6 +1093,7 @@ fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
         vec![],
         None,
         declared(None, Some(saved.clone())),
+        &Default::default(),
     )
     .expect_err("an authenticated proxy needs its password");
     assert!(
@@ -1069,6 +1107,7 @@ fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
         vec![secret(PROXY_SECRET_ENTRY, "proxy-pass")],
         None,
         declared(None, Some(saved)),
+        &Default::default(),
     )
     .expect("the password travels as proxy_secret");
     assert_eq!(normalized.store_entries.len(), 1);
@@ -1097,6 +1136,7 @@ fn a_login_over_http_or_socks5_is_refused_at_copy_time_and_nothing_is_kept() {
             vec![secret(PROXY_SECRET_ENTRY, "proxy-pass")],
             None,
             declared(None, Some(saved)),
+            &Default::default(),
         )
         .expect_err("a login in clear is refused");
 
@@ -1118,8 +1158,14 @@ fn a_proxy_without_a_login_is_kept_whatever_its_scheme() {
         saved.kind = kind;
         let profile = profile_through_proxy(&saved);
 
-        normalize_with_inline_access(profile, vec![], None, declared(None, Some(saved)))
-            .expect("no login, nothing travels in clear");
+        normalize_with_inline_access(
+            profile,
+            vec![],
+            None,
+            declared(None, Some(saved)),
+            &Default::default(),
+        )
+        .expect("no login, nothing travels in clear");
     }
 }
 
@@ -1142,9 +1188,14 @@ fn a_saved_proxy_the_daemon_cannot_keep_is_refused_with_its_reason() {
         change(&mut saved);
         let profile = profile_through_proxy(&saved);
 
-        let refusal =
-            normalize_with_inline_access(profile, vec![], None, declared(None, Some(saved)))
-                .expect_err("the proxy is not one the daemon keeps");
+        let refusal = normalize_with_inline_access(
+            profile,
+            vec![],
+            None,
+            declared(None, Some(saved)),
+            &Default::default(),
+        )
+        .expect_err("the proxy is not one the daemon keeps");
 
         assert!(
             refusal.reason.contains(expected),
@@ -1161,6 +1212,7 @@ fn a_proxy_password_without_a_proxy_is_refused_for_a_declared_client() {
         vec![secret(PROXY_SECRET_ENTRY, "x")],
         None,
         declared(None, None),
+        &Default::default(),
     )
     .expect_err("a password for nothing");
 
@@ -1176,6 +1228,7 @@ fn a_saved_proxy_nothing_references_is_refused() {
         vec![],
         None,
         declared(None, Some(saved)),
+        &Default::default(),
     )
     .expect_err("a proxy nothing references is not stored");
 
@@ -1191,8 +1244,14 @@ fn a_reference_to_a_saved_proxy_that_was_not_carried_is_refused_naming_it() {
     let saved = saved_proxy();
     let profile = profile_through_proxy(&saved);
 
-    let refusal = normalize_with_inline_access(profile, vec![], None, declared(None, None))
-        .expect_err("a reference with nothing carried is refused");
+    let refusal = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(None, None),
+        &Default::default(),
+    )
+    .expect_err("a reference with nothing carried is refused");
 
     assert_eq!(
         refusal.code,
@@ -1214,8 +1273,14 @@ fn a_reference_to_a_saved_proxy_that_was_not_carried_is_refused_naming_it() {
 fn auth_profiles_and_managed_access_stay_refused_with_a_declared_client() {
     let mut profile = postgres_profile();
     profile.auth_profile_id = Some(Uuid::new_v4());
-    let refusal = normalize_with_inline_access(profile, vec![], None, declared(None, None))
-        .expect_err("an auth profile is another local object");
+    let refusal = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(None, None),
+        &Default::default(),
+    )
+    .expect_err("an auth profile is another local object");
     assert!(
         refusal.reason.contains("auth profile"),
         "{}",
@@ -1227,8 +1292,14 @@ fn auth_profiles_and_managed_access_stay_refused_with_a_declared_client() {
         provider: "aws-ssm".to_string(),
         params: Default::default(),
     });
-    let refusal = normalize_with_inline_access(profile, vec![], None, declared(None, None))
-        .expect_err("managed access is not served");
+    let refusal = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(None, None),
+        &Default::default(),
+    )
+    .expect_err("managed access is not served");
     assert!(
         refusal.reason.contains("managed access"),
         "{}",

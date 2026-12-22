@@ -45,6 +45,8 @@ pub(crate) struct InlineAccess {
 pub(crate) struct CopyRefusal {
     pub code: &'static str,
     pub reason: String,
+    /// The file the refusal is about, when it is about one.
+    pub file_kind: Option<dbflux_core::CarriedFileKind>,
 }
 
 impl From<String> for CopyRefusal {
@@ -52,6 +54,7 @@ impl From<String> for CopyRefusal {
         Self {
             code: error_code::FORBIDDEN_REFERENCE,
             reason,
+            file_kind: None,
         }
     }
 }

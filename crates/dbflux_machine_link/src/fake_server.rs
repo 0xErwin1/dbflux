@@ -241,6 +241,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
             code: error_code::VERSION_MISMATCH.to_string(),
             message: "no".to_string(),
             confirmation: None,
+            file_kind: None,
         },
         (OperatorOp::Hello { .. }, script) => OperatorReply::Hello {
             protocol_version: match script {
@@ -307,6 +308,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
             code: error_code::INTERNAL.to_string(),
             message: "the fake server does not implement this".to_string(),
             confirmation: None,
+            file_kind: None,
         },
     };
     Some(OperatorResponse {

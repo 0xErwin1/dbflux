@@ -49,6 +49,7 @@ use dbflux_ssh::dial::SshStreamDialer;
 use secrecy::SecretString;
 use uuid::Uuid;
 
+use super::carried::local_path::DaemonDirectories;
 use super::carried::{CarriedContent, CarriedRoot, LeasedDialer};
 use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
@@ -72,6 +73,7 @@ pub(crate) struct DaemonTransports {
     /// Where the files a copy carried are written for a driver that reads
     /// only paths.
     carried_root: CarriedRoot,
+    directories: DaemonDirectories,
     /// Replaces the runtime's audit service as the hop's sink, so a test can
     /// make the write fail.
     #[cfg(test)]
@@ -92,9 +94,17 @@ impl DaemonTransports {
             known_hosts: None,
             proxy_ca_pem: None,
             carried_root: CarriedRoot::at(carried_directory),
+            directories: DaemonDirectories::default(),
             #[cfg(test)]
             audit_sink: None,
         }
+    }
+
+    /// Refuses server-local files inside these directories.
+    #[must_use]
+    pub(crate) fn with_daemon_directories(mut self, directories: DaemonDirectories) -> Self {
+        self.directories = directories;
+        self
     }
 
     /// Trusts `pem` for HTTPS proxies besides the public roots.
@@ -341,7 +351,7 @@ impl EgressTransport for DaemonTransports {
             return Err(EgressFailure::Unverifiable(refusal.to_string()));
         }
         let content = CarriedContent::load(&self.store, profile)?;
-        let (profile, files) = content.prepare(profile, &self.carried_root)?;
+        let (profile, files) = content.prepare(profile, &self.carried_root, &self.directories)?;
         let profile = &profile;
         let mut plan = match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
             (true, _) => self.plan_proxy(profile, requester)?,

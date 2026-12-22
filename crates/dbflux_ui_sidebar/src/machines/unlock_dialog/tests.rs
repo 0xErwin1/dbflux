@@ -222,6 +222,7 @@ fn an_audit_failure_keeps_the_store_locked_and_says_so(cx: &mut TestAppContext) 
             code: error_code::AUDIT_UNAVAILABLE.to_string(),
             message: "no audit row".to_string(),
             confirmation: None,
+            file_kind: None,
         }],
     );
     type_passphrase(&opened, window, "right");

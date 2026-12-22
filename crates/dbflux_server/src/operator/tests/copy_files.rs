@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use dbflux_core::{
@@ -13,7 +13,9 @@ use dbflux_core::{
 };
 use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
 
-use crate::operator::copy::normalize_copied_profile;
+use crate::daemon::carried::local_path::DaemonDirectories;
+use crate::operator::copy::{normalize_copied_profile, normalize_with_inline_access};
+use crate::operator::inline_access::InlineAccess;
 use crate::store::STORE_PROVIDER_ID;
 
 const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nMIIBplanted\n-----END CERTIFICATE-----\n";
@@ -391,12 +393,13 @@ fn a_server_local_path_owned_by_someone_else_is_refused() {
 
     let reason = crate::daemon::carried::local_path::validate_server_local_as(
         daemon_uid.wrapping_add(4242),
+        &Default::default(),
         CarriedFileKind::TlsRootCa,
         root.to_str().expect("utf-8 path"),
     )
     .expect_err("a file of another user is not trusted");
 
-    assert!(reason.contains("owned by"), "{reason}");
+    assert!(reason.contains("is owned by uid"), "{reason}");
 }
 
 #[test]
@@ -415,7 +418,8 @@ fn a_server_local_file_inside_a_directory_others_can_write_is_refused() {
         None,
     ));
 
-    assert!(reason.contains("directory"), "{reason}");
+    assert!(reason.contains("is below"), "{reason}");
+    assert!(reason.contains("could be replaced"), "{reason}");
 }
 
 #[test]
@@ -428,4 +432,138 @@ fn a_server_local_path_that_is_a_directory_is_refused() {
     ));
 
     assert!(reason.contains("not a regular file"), "{reason}");
+}
+
+fn refusal_for(
+    path: &Path,
+    directories: &DaemonDirectories,
+) -> Result<(), crate::operator::inline_access::CopyRefusal> {
+    normalize_with_inline_access(
+        naming(CarriedFileKind::TlsRootCa, path),
+        vec![],
+        None,
+        InlineAccess::default(),
+        directories,
+    )
+    .map(|_| ())
+}
+
+fn directory(parent: &Path, name: &str, mode: u32) -> PathBuf {
+    let path = parent.join(name);
+    std::fs::create_dir(&path).expect("create the directory");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("set the mode");
+    path
+}
+
+fn certificate_in(directory: &Path) -> PathBuf {
+    let path = directory.join("root-ca");
+    std::fs::write(&path, CERTIFICATE).expect("write the file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("set the mode");
+    path
+}
+
+#[test]
+fn a_directory_others_can_write_anywhere_above_the_file_is_refused_by_name() {
+    let files = ServerFiles::new();
+    for (name, mode) in [("open", 0o777), ("group", 0o770), ("own-sticky", 0o1777)] {
+        let open = directory(files.directory.path(), name, mode);
+        let file = certificate_in(&directory(&open, "private", 0o700));
+
+        let refusal = refusal_for(&file, &DaemonDirectories::default())
+            .expect_err("an ancestor others can write is not trusted");
+
+        let named = std::fs::canonicalize(&open).expect("resolve");
+        assert!(
+            refusal.reason.contains(&format!("'{}'", named.display())),
+            "{name}: {}",
+            refusal.reason
+        );
+        assert_eq!(
+            refusal.file_kind,
+            Some(CarriedFileKind::TlsRootCa),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_file_below_a_sticky_directory_of_root_is_accepted() {
+    let shared = std::fs::metadata("/tmp").expect("inspect /tmp");
+    assert_eq!((shared.uid(), shared.mode() & 0o7777), (0, 0o1777));
+    let scratch = tempfile::tempdir_in("/tmp").expect("scratch directory");
+    let file = certificate_in(scratch.path());
+
+    refusal_for(&file, &DaemonDirectories::default()).expect("others cannot replace the entry");
+}
+
+#[test]
+fn a_file_in_a_daemon_directory_is_refused_also_through_a_symlink() {
+    let files = ServerFiles::new();
+    let own = directory(files.directory.path(), "carried", 0o700);
+    let file = certificate_in(&directory(&own, "session", 0o700));
+    let link = files.directory.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).expect("symlink the file");
+    let alias = files.directory.path().join("alias");
+    std::os::unix::fs::symlink(&own, &alias).expect("symlink the directory");
+
+    for directories in [own.clone(), alias] {
+        let directories = DaemonDirectories::new(vec![directories]);
+        for named in [&file, &link] {
+            let refusal = refusal_for(named, &directories).expect_err("the daemon's own file");
+
+            assert!(
+                refusal.reason.contains("own directories"),
+                "{}",
+                refusal.reason
+            );
+            assert_eq!(refusal.file_kind, Some(CarriedFileKind::TlsRootCa));
+        }
+    }
+
+    let sibling = directory(files.directory.path(), "carried-other", 0o700);
+    refusal_for(
+        &certificate_in(&sibling),
+        &DaemonDirectories::new(vec![own]),
+    )
+    .expect("a directory that only shares a name prefix");
+}
+
+#[test]
+fn the_daemons_directories_include_the_store_the_carried_files_and_its_data() {
+    let files = ServerFiles::new();
+    let store = directory(files.directory.path(), "store", 0o700);
+    let carried = directory(files.directory.path(), "carried", 0o700);
+    let directories = DaemonDirectories::of_daemon(&store.join("store.db"), &carried, None);
+
+    for own in [&store, &carried] {
+        let refusal = refusal_for(&certificate_in(own), &directories)
+            .expect_err("a file of the daemon's own directory");
+        assert!(
+            refusal.reason.contains("own directories"),
+            "{}",
+            refusal.reason
+        );
+    }
+    let data = dirs::data_dir().expect("a data directory").join("dbflux");
+    assert!(directories.contains(&data.join("dbflux.db")));
+}
+
+#[test]
+fn a_sql_server_desktop_root_ca_path_without_content_is_refused() {
+    let mut profile = ConnectionProfile::new("copied", DbConfig::default_sqlserver());
+    profile.config = {
+        let mut config = profile.config.clone();
+        if let DbConfig::SqlServer {
+            ssl_root_cert_path, ..
+        } = &mut config
+        {
+            *ssl_root_cert_path = Some("/desktop/pki/root".to_string());
+        }
+        config
+    };
+
+    let reason = reason(normalize_copied_profile(profile, vec![], None));
+
+    assert!(reason.contains("tls_root_ca"), "{reason}");
+    assert!(reason.contains("does not exist on this server"), "{reason}");
 }

@@ -118,10 +118,10 @@ pub struct CopySource {
     /// Files the connection names that could not be read; each blocks the
     /// copy, because a path of this computer means nothing on the machine.
     pub file_problems: Vec<FileProblemEntry>,
-    /// Kinds whose path names a file on the machine itself: the path travels
-    /// as it is and nothing is read here. The machine accepts such a path
-    /// only when it can trust the file.
-    pub server_local_files: Vec<CarriedFileKind>,
+    /// Files the machine has its own copy of, each with its absolute path
+    /// there: that path is sent in place of this computer's, and nothing is
+    /// read here. The machine accepts it only when it can trust the file.
+    pub server_local_files: Vec<CarriedFileRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +156,8 @@ pub struct FileLine {
     pub kind: CarriedFileKind,
     /// Where it is on this computer.
     pub path: String,
+    /// Where the machine has its own copy, when the file is not sent.
+    pub server_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,7 +241,12 @@ pub struct CopyPreview {
 
 impl CopyPreview {
     pub fn can_copy(&self) -> bool {
-        self.refusals.is_empty() && self.driver_gap.is_none()
+        self.refusals.is_empty()
+            && self.driver_gap.is_none()
+            && self
+                .files
+                .iter()
+                .all(|file| file.server_path.as_deref().is_none_or(is_machine_path))
     }
 
     /// Whether the machine would refuse the connection when it connects: its
@@ -277,9 +284,9 @@ impl CopySource {
 
         CopyPreview {
             files: self
-                .carried_files()
-                .into_iter()
+                .named_files()
                 .map(|file| FileLine {
+                    server_path: self.machine_path(file.kind).map(str::to_string),
                     kind: file.kind,
                     path: file.path,
                 })
@@ -375,7 +382,11 @@ impl CopySource {
             });
         }
 
-        for entry in &self.file_problems {
+        for entry in self
+            .file_problems
+            .iter()
+            .filter(|entry| self.machine_path(entry.kind).is_none())
+        {
             let (kind, detail) = match &entry.problem {
                 FileProblem::Unreadable { reason } => {
                     (ReferenceKind::UnreadableFile, Some(reason.clone()))
@@ -411,7 +422,7 @@ impl CopySource {
 }
 
 /// The profile field a file kind is named in, as a refusal shows it.
-pub(crate) fn field_of(kind: CarriedFileKind) -> &'static str {
+pub fn field_of(kind: CarriedFileKind) -> &'static str {
     match kind {
         CarriedFileKind::SshPrivateKey => "key_path",
         CarriedFileKind::TlsClientKey => "ssl_client_key_path",
@@ -528,6 +539,22 @@ pub fn build_copy_op(
             }
         }
     }
+    for file in source.named_files() {
+        let Some(machine_path) = source.machine_path(file.kind) else {
+            continue;
+        };
+        let machine_path = machine_path.trim().to_string();
+        match (&mut saved_tunnel, file.kind) {
+            (Some(saved), CarriedFileKind::SshPrivateKey) => {
+                saved.config.set_private_key_path(Some(machine_path.into()));
+            }
+            _ => {
+                profile
+                    .config
+                    .set_carried_file_path(file.kind, Some(machine_path));
+            }
+        }
+    }
     let profile = serde_json::to_value(&profile)
         .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
     let ssh_tunnel_profile = saved_tunnel
@@ -568,7 +595,13 @@ pub fn build_copy_op(
         secrets.proxy_secret,
     );
 
-    for (kind, content) in secrets.files {
+    // Content read before the file was switched to the machine's own stays
+    // here.
+    let sent_files = secrets
+        .files
+        .into_iter()
+        .filter(|(kind, _)| source.machine_path(*kind).is_none());
+    for (kind, content) in sent_files {
         entries.push(OperatorSecret {
             field: kind.secret_name().to_string(),
             value: content,
@@ -585,6 +618,12 @@ pub fn build_copy_op(
         ssh_tunnel_profile,
         proxy_profile,
     })
+}
+
+/// Whether `path` can name a file on a machine. Machines run Linux, so this
+/// does not depend on what this computer calls an absolute path.
+pub fn is_machine_path(path: &str) -> bool {
+    path.trim().starts_with('/')
 }
 
 /// What the machine said to a copy.
@@ -605,7 +644,12 @@ pub enum CopyOutcome {
     /// The machine could not write the audit row, so it undid the copy.
     AuditUnavailable { message: String },
     /// Any other refusal, with the machine's own code and words.
-    Refused { code: String, message: String },
+    Refused {
+        code: String,
+        message: String,
+        /// The file the machine refused, when it named one.
+        file_kind: Option<CarriedFileKind>,
+    },
 }
 
 pub fn interpret_copy_reply(reply: &OperatorReply) -> CopyOutcome {
@@ -617,7 +661,12 @@ pub fn interpret_copy_reply(reply: &OperatorReply) -> CopyOutcome {
             profile_id: profile_id.clone(),
             warning: warning.clone(),
         },
-        OperatorReply::Error { code, message, .. } => match code.as_str() {
+        OperatorReply::Error {
+            code,
+            message,
+            file_kind,
+            ..
+        } => match code.as_str() {
             error_code::SECRETS_LOCKED => CopyOutcome::SecretsLocked,
             error_code::STORE_NOT_INITIALIZED => CopyOutcome::StoreNotInitialized,
             error_code::DRIVER_UNAVAILABLE => CopyOutcome::DriverUnavailable {
@@ -629,11 +678,13 @@ pub fn interpret_copy_reply(reply: &OperatorReply) -> CopyOutcome {
             other => CopyOutcome::Refused {
                 code: other.to_string(),
                 message: message.clone(),
+                file_kind: *file_kind,
             },
         },
         _ => CopyOutcome::Refused {
             code: error_code::INTERNAL.to_string(),
             message: "the machine answered with something that is not a copy result".to_string(),
+            file_kind: None,
         },
     }
 }
