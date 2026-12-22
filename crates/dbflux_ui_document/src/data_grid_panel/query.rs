@@ -437,6 +437,9 @@ impl DataGridPanel {
         let pagination_for_spawn = pagination.clone();
         let order_by_for_spawn = order_by.clone();
 
+        let usage = self.app_state.update(cx, |state, _| {
+            state.remote_query_usage(profile_id, chrono::Utc::now())
+        });
         let task = cx
             .background_executor()
             .spawn(async move { conn.browse_table(&browse_request) });
@@ -480,6 +483,7 @@ impl DataGridPanel {
 
                         entity.update(cx, |panel, cx| {
                             panel.runner.complete_primary(task_id, cx);
+                            usage.record(dbflux_app::machine_links::MachineFeature::RemoteQuery);
                             panel.grid_table.reload = reload;
                             panel.grid_table.keep_edits_on_reload = keep_edits;
                             panel.last_replayable_read =
@@ -601,6 +605,9 @@ impl DataGridPanel {
         #[cfg(all(test, feature = "telemetry"))]
         let fixture_sequence = super::tests::next_builder_fixture_sequence();
 
+        let usage = self.app_state.update(cx, |state, _| {
+            state.remote_query_usage(profile_id, chrono::Utc::now())
+        });
         let task = cx.background_executor().spawn(async move {
             #[cfg(all(test, feature = "telemetry"))]
             return *super::tests::run_sequenced_builder_fixture_worker(
@@ -689,6 +696,7 @@ impl DataGridPanel {
                                     } if *current_profile == profile_id && *current_database == database
                                 );
                             panel.runner.complete_primary(task_id, cx);
+                            usage.record(dbflux_app::machine_links::MachineFeature::RemoteQuery);
                             panel.builder.current_visual_spec = committed_spec.clone();
                             panel.last_replayable_read = committed_spec.clone().map(|spec| {
                                 dbflux_transfer::ReplayableRead::VisualQuery {
@@ -913,6 +921,9 @@ impl DataGridPanel {
         let applied_request = browse_request.clone();
         let pagination_for_spawn = pagination.clone();
 
+        let usage = self.app_state.update(cx, |state, _| {
+            state.remote_query_usage(profile_id, chrono::Utc::now())
+        });
         let task = cx
             .background_executor()
             .spawn(async move { conn.browse_collection(&browse_request) });
@@ -956,6 +967,7 @@ impl DataGridPanel {
 
                         entity.update(cx, |panel, cx| {
                             panel.runner.complete_primary(task_id, cx);
+                            usage.record(dbflux_app::machine_links::MachineFeature::RemoteQuery);
                             panel.grid_table.reload = reload;
                             panel.grid_table.keep_edits_on_reload = keep_edits;
                             panel.collection.applied_skip = skip;

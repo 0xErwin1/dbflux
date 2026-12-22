@@ -7,7 +7,7 @@ use dbflux_ipc::daemon_socket::{
 };
 use dbflux_machine_link::Decision;
 use dbflux_machine_link::scripted::{ScriptedMachine, fleet, unscripted};
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 
 use super::{DetailState, Note, Origin, Reach, RowKey, SourceFilter};
 use crate::governance::McpApprovalsView;
@@ -971,5 +971,75 @@ fn a_statement_is_laid_out_on_lines_without_changing_a_character() {
     assert_eq!(
         lay_out("TRUNCATE TABLE public.orders"),
         "TRUNCATE TABLE public.orders"
+    );
+}
+
+#[cfg(feature = "telemetry")]
+fn enable_basic_telemetry(
+    state: &Entity<dbflux_ui_base::AppStateEntity>,
+    cx: &mut impl AppContext,
+) {
+    state.update(cx, |app, _| {
+        let now = chrono::Utc::now();
+        app.initialize_telemetry(dbflux_app::telemetry::TelemetryConfig::default(), now)
+            .expect("telemetry");
+        app.set_telemetry_level(dbflux_app::telemetry::TelemetryLevel::Basic, now)
+            .expect("basic");
+        app.telemetry_mut()
+            .expect("scheduler")
+            .disclosure_dismissed(now)
+            .expect("disclosure");
+    });
+}
+
+#[cfg(feature = "telemetry")]
+fn usage_counters(
+    state: &Entity<dbflux_ui_base::AppStateEntity>,
+    cx: &mut impl AppContext,
+) -> serde_json::Value {
+    state.update(cx, |app, _| {
+        let scheduler = app.telemetry_mut().expect("scheduler");
+        scheduler
+            .prepare(chrono::Utc::now(), "en")
+            .expect("prepare");
+        serde_json::to_value(scheduler.state()).expect("state")["counters"].clone()
+    })
+}
+
+#[cfg(feature = "telemetry")]
+#[gpui::test]
+fn a_decision_the_machine_applied_counts_machine_approval(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    let state = window.update(|_, cx| opened.view.read(cx).app_state.clone());
+    enable_basic_telemetry(&state, window);
+    select(&opened, window, "a");
+
+    window.update(|window, cx| {
+        opened
+            .view
+            .update(cx, |view, cx| view.approve_selected(window, cx));
+    });
+    wait_for(window, &opened, |view| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| source.book.items().is_empty())
+    });
+
+    assert_eq!(usage_counters(&state, window)["machine_approval"], 1);
+}
+
+#[cfg(feature = "telemetry")]
+#[gpui::test]
+fn nothing_is_counted_when_no_decision_was_sent(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    let state = window.update(|_, cx| opened.view.read(cx).app_state.clone());
+    enable_basic_telemetry(&state, window);
+
+    select(&opened, window, "a");
+
+    assert!(
+        usage_counters(&state, window)
+            .get("machine_approval")
+            .is_none()
     );
 }

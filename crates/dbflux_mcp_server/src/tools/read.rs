@@ -1353,7 +1353,7 @@ mod tests {
     #[tokio::test]
     async fn telemetry_projected_select_observes_hidden_result_set_failure() {
         use crate::{
-            governance::tests::{create_test_state, with_usage_owner},
+            governance::tests::{create_test_state, mcp_tool_credits, with_usage_owner},
             telemetry_usage::scope_call,
         };
         let (results, finishes, counts, leases) =
@@ -1405,7 +1405,7 @@ mod tests {
             serde_json::to_value(&results[1]).expect("response")
         );
         assert_eq!(finishes, [false, true]);
-        assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+        assert_eq!(counts, mcp_tool_credits(1));
         assert_eq!(leases, 0);
     }
 

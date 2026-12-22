@@ -861,6 +861,11 @@ pub enum OperatorReply {
         server_version: String,
         session_nonce: String,
         capabilities: Vec<OperatorCapability>,
+        /// The daemon's own random UUIDv4, created once and kept in its
+        /// database. Additive within protocol v2: an older daemon sends none and
+        /// an older client ignores it, so the version does not change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
     },
     Profiles {
         profiles: Vec<ProfileSummary>,
@@ -2370,6 +2375,75 @@ mod tests {
                 OperatorCapability::DriverTunnel,
             ]
         );
+    }
+
+    /// What a client built before `server_id` reads: the same variant without
+    /// the field, with serde's default of ignoring what it does not know.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum HelloReplyBeforeServerId {
+        Hello {
+            protocol_version: u32,
+            server_version: String,
+            session_nonce: String,
+            capabilities: Vec<OperatorCapability>,
+        },
+    }
+
+    fn hello_reply(server_id: Option<&str>) -> OperatorReply {
+        OperatorReply::Hello {
+            protocol_version: OPERATOR_PROTOCOL_VERSION,
+            server_version: "9".to_string(),
+            session_nonce: "n".to_string(),
+            capabilities: vec![OperatorCapability::Sessions],
+            server_id: server_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_hello_reply_without_a_server_id_is_byte_identical_to_the_old_shape() {
+        let line = serde_json::to_string(&hello_reply(None)).expect("serialize");
+
+        assert_eq!(
+            line,
+            r#"{"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":["sessions"]}"#
+        );
+    }
+
+    #[test]
+    fn a_hello_reply_from_an_older_server_parses_with_no_server_id() {
+        let line = r#"{"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":["sessions"]}"#;
+
+        let parsed: OperatorReply = serde_json::from_str(line).expect("the reply parses");
+
+        let OperatorReply::Hello { server_id, .. } = parsed else {
+            panic!("not a hello: {parsed:?}");
+        };
+        assert_eq!(server_id, None);
+    }
+
+    #[test]
+    fn a_hello_reply_with_a_server_id_round_trips_and_an_older_client_still_parses_it() {
+        let id = "6f1c2c1e-6c1d-4a3e-9d44-0e6f0d9a1b11";
+        let line = serde_json::to_string(&hello_reply(Some(id))).expect("serialize");
+        assert!(line.contains(&format!("\"server_id\":\"{id}\"")), "{line}");
+
+        let parsed: OperatorReply = serde_json::from_str(&line).expect("a new client parses it");
+        let OperatorReply::Hello { server_id, .. } = parsed else {
+            panic!("not a hello");
+        };
+        assert_eq!(server_id.as_deref(), Some(id));
+
+        let HelloReplyBeforeServerId::Hello {
+            protocol_version,
+            server_version,
+            session_nonce,
+            capabilities,
+        } = serde_json::from_str(&line).expect("an older client parses it");
+        assert_eq!(protocol_version, OPERATOR_PROTOCOL_VERSION);
+        assert_eq!(server_version, "9");
+        assert_eq!(session_nonce, "n");
+        assert_eq!(capabilities, vec![OperatorCapability::Sessions]);
     }
 
     #[test]

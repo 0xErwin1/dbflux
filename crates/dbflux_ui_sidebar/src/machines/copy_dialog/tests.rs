@@ -9,7 +9,7 @@ use dbflux_ui_base::keyboard_coverage::{
     Coverage, FrameCapture, KeyboardPath, MODAL_CHROME, SurfaceRegistry,
 };
 use dbflux_ui_base::modals::test_host::host_modal;
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use uuid::Uuid;
 
 use super::result::Travelled;
@@ -759,4 +759,87 @@ fn a_file_that_cannot_be_read_blocks_the_copy_and_sends_nothing(cx: &mut TestApp
     opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
     window.run_until_parked();
     assert!(sent_copy(&opened.machine).is_none());
+}
+
+#[cfg(feature = "telemetry")]
+fn enable_basic_telemetry(
+    state: &Entity<dbflux_ui_base::AppStateEntity>,
+    cx: &mut impl AppContext,
+) {
+    state.update(cx, |app, _| {
+        let now = dbflux_core::chrono::Utc::now();
+        app.initialize_telemetry(dbflux_app::telemetry::TelemetryConfig::default(), now)
+            .expect("telemetry");
+        app.set_telemetry_level(dbflux_app::telemetry::TelemetryLevel::Basic, now)
+            .expect("basic");
+        app.telemetry_mut()
+            .expect("scheduler")
+            .disclosure_dismissed(now)
+            .expect("disclosure");
+    });
+}
+
+#[cfg(feature = "telemetry")]
+fn usage_counters(
+    state: &Entity<dbflux_ui_base::AppStateEntity>,
+    cx: &mut impl AppContext,
+) -> serde_json::Value {
+    state.update(cx, |app, _| {
+        let scheduler = app.telemetry_mut().expect("scheduler");
+        scheduler
+            .prepare(dbflux_core::chrono::Utc::now(), "en")
+            .expect("prepare");
+        serde_json::to_value(scheduler.state()).expect("state")["counters"].clone()
+    })
+}
+
+#[cfg(feature = "telemetry")]
+#[gpui::test]
+fn a_confirmed_copy_counts_copy_to_machine_once(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+    let state = opened
+        .dialog
+        .read_with(window, |dialog, _| dialog.app_state.clone());
+    enable_basic_telemetry(&state, window);
+
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |window| {
+        !opened
+            .dialog
+            .read_with(window, |dialog, _| dialog.is_visible())
+    });
+
+    assert_eq!(usage_counters(&state, window)["copy_to_machine"], 1);
+}
+
+#[cfg(feature = "telemetry")]
+#[gpui::test]
+fn a_refused_copy_counts_nothing(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        refusal(error_code::AUDIT_UNAVAILABLE),
+    );
+    let state = opened
+        .dialog
+        .read_with(window, |dialog, _| dialog.app_state.clone());
+    enable_basic_telemetry(&state, window);
+
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |window| {
+        sent_copy(&opened.machine).is_some()
+            && !opened.dialog.read_with(window, |dialog, _| dialog.sending)
+    });
+
+    assert!(
+        usage_counters(&state, window)
+            .get("copy_to_machine")
+            .is_none()
+    );
 }
