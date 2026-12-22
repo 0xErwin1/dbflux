@@ -2973,9 +2973,8 @@ fn the_detail_of_a_pending_approval_is_audited_says_what_it_cannot_do_and_never_
 // Files named on the server: none of the daemon's own, at copy and at connect
 // ---------------------------------------------------------------------------
 
-/// A readable certificate inside the store's directory, which is one of the
-/// daemon's own.
-fn certificate_beside_the_store(directory: &Path) -> String {
+/// A readable certificate inside `directory`.
+fn certificate_in(directory: &Path) -> String {
     let path = directory.join("root-ca");
     std::fs::write(
         &path,
@@ -2989,7 +2988,7 @@ fn certificate_beside_the_store(directory: &Path) -> String {
 #[test]
 fn a_copy_that_names_a_file_of_the_daemon_is_refused_saying_which_file() {
     let scratch = tempfile::tempdir().expect("the store's directory");
-    let named = certificate_beside_the_store(scratch.path());
+    let named = certificate_in(scratch.path());
     let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
     let mut profile = desktop_postgres(Some("verify-full"));
     if let dbflux_core::DbConfig::Postgres {
@@ -3009,9 +3008,51 @@ fn a_copy_that_names_a_file_of_the_daemon_is_refused_saying_which_file() {
 }
 
 #[test]
+fn a_copy_that_names_a_file_of_the_units_credentials_directory_is_refused() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let credentials = tempfile::tempdir().expect("the credentials directory");
+    let named = certificate_in(credentials.path());
+    let mut daemon = DaemonProcess::start_with(
+        &unmapped_agents(),
+        current_uid(),
+        |_| {},
+        &[(
+            "CREDENTIALS_DIRECTORY".to_string(),
+            credentials.path().to_string_lossy().into_owned(),
+        )],
+        &format!(
+            "store_path = \"{}\"\n",
+            empty_store_file(scratch.path()).display()
+        ),
+    );
+    daemon.wait_until_ready();
+    daemon.wait_for_operator_socket();
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (unlocked, raw) = client.request(json!({
+        "op": "unlock_store",
+        "passphrase": String::from_utf8_lossy(PASSPHRASE),
+    }));
+    assert_eq!(unlocked["type"], "store_unlocked", "{raw}");
+    let mut profile = desktop_postgres(Some("verify-full"));
+    if let dbflux_core::DbConfig::Postgres {
+        ssl_root_cert_path, ..
+    } = &mut profile.config
+    {
+        *ssl_root_cert_path = Some(named);
+    }
+
+    let (answer, raw) = copy(&mut client, &profile);
+
+    assert_eq!(answer["type"], "error", "{raw}");
+    let message = answer["message"].as_str().expect("the message");
+    assert!(message.contains("own directories"), "{raw}");
+    drop(daemon);
+}
+
+#[test]
 fn a_connect_refuses_a_saved_profile_that_names_a_file_of_the_daemon() {
     let scratch = tempfile::tempdir().expect("the store's directory");
-    let named = certificate_beside_the_store(scratch.path());
+    let named = certificate_in(scratch.path());
     let profile_uuid = uuid::Uuid::new_v4();
     let (daemon, mut client) = start_with_unlocked_store(
         |runtime| {

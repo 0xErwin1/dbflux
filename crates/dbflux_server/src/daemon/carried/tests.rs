@@ -547,6 +547,25 @@ fn a_daemon_directory_answers_the_same_whether_the_file_exists() {
     );
 }
 
+#[test]
+fn a_missing_file_below_a_link_into_a_daemon_directory_answers_as_one_of_its_own() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let own = scratch.path().join("state");
+    private_directory(&own);
+    let link = scratch.path().join("link");
+    std::os::unix::fs::symlink(&own, &link).expect("link to the directory");
+    let directories = DaemonDirectories::new(vec![own]);
+
+    let reason = validate_server_local(
+        &directories,
+        CarriedFileKind::TlsRootCa,
+        link.join("absent.txt").to_str().expect("utf-8 path"),
+    )
+    .expect_err("the daemon's own directory");
+
+    assert!(reason.contains("own directories"), "{reason}");
+}
+
 /// Climbing out of a daemon directory only resolves when the entry climbed
 /// through exists, so the answer would show which ones do.
 #[test]
