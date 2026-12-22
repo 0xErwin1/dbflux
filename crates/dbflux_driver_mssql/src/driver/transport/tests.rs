@@ -17,10 +17,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use dbflux_core::own_listening_tcp_sockets;
 use dbflux_core::{
     ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues, ProvidedStream,
     SshAuthMethod, SshTunnelConfig, StreamDialer, TransportKind, TransportRoute,
-    own_listening_tcp_sockets,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use uuid::Uuid;
@@ -646,8 +647,34 @@ fn the_kill_connection_travels_the_same_hop_and_verifies_the_real_host() {
     );
 }
 
+/// Set for the child process that runs the listener check on its own.
+#[cfg(target_os = "linux")]
+const ISOLATED_TEST_VARIABLE: &str = "DBFLUX_ISOLATED_LISTENER_TEST";
+
+/// The set of listening sockets is process-wide and sibling tests bind their
+/// own, so the check runs in a child process that holds only this test.
+#[cfg(target_os = "linux")]
 #[test]
 fn connecting_through_a_stream_binds_no_listening_socket() {
+    if std::env::var_os(ISOLATED_TEST_VARIABLE).is_none() {
+        let name =
+            "driver::transport::tests::connecting_through_a_stream_binds_no_listening_socket";
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([name, "--exact", "--nocapture"])
+            .env(ISOLATED_TEST_VARIABLE, "1")
+            .output()
+            .expect("run the test in its own process");
+        // `--exact` with an unknown name runs nothing and still succeeds.
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "the isolated run must pass exactly this test:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let server = FakeSqlServer::start();
     let root = RootFile::new();
     let dialer = LoopbackDialer::new(server.port, TransportKind::SshTunnel);
