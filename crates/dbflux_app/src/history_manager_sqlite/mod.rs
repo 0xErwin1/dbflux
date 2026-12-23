@@ -3,7 +3,7 @@
 //! This replaces the JSON-based `HistoryStore` with SQLite-backed storage
 //! while preserving the same external interface.
 
-use dbflux_core::chrono::Utc;
+use dbflux_core::chrono::{DateTime, NaiveDateTime, Utc};
 use dbflux_core::{HistoryEntry, SavedQuery};
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::state::query_history::QueryHistoryRepository;
@@ -261,7 +261,7 @@ impl HistoryManager {
                 .map(|dto| {
                     let id = Uuid::parse_str(&dto.id).unwrap_or_else(|_| Uuid::new_v4());
                     let duration = dto.duration_ms.map(|ms| Duration::from_millis(ms as u64));
-                    let timestamp = parse_rfc3339(&dto.executed_at);
+                    let timestamp = parse_stored_timestamp(&dto.executed_at);
                     HistoryEntry {
                         id,
                         sql: dto.query_text,
@@ -291,8 +291,8 @@ impl HistoryManager {
                         .connection_id
                         .as_ref()
                         .and_then(|s| Uuid::parse_str(s).ok());
-                    let created_at = parse_rfc3339(&dto.created_at);
-                    let last_used_at = parse_rfc3339(&dto.last_used_at);
+                    let created_at = parse_stored_timestamp(&dto.created_at);
+                    let last_used_at = parse_stored_timestamp(&dto.last_used_at);
                     dbflux_core::SavedQuery {
                         id,
                         name: dto.name,
@@ -322,7 +322,7 @@ impl HistoryManager {
                     }
                     Some(RecentFile {
                         path,
-                        last_opened: parse_rfc3339(&dto.accessed_at),
+                        last_opened: parse_stored_timestamp(&dto.accessed_at),
                     })
                 })
                 .collect(),
@@ -334,14 +334,16 @@ impl HistoryManager {
     }
 }
 
-/// Parses an RFC3339 timestamp string to a Unix timestamp (i64).
-/// Falls back to current time if parsing fails.
-fn parse_rfc3339(rfc3339: &str) -> i64 {
-    if rfc3339.is_empty() {
-        return Utc::now().timestamp();
-    }
-    dbflux_core::chrono::DateTime::parse_from_rfc3339(rfc3339)
-        .map(|dt| dt.with_timezone(&Utc).timestamp())
+/// Parses a stored timestamp to a Unix timestamp. Rows hold either RFC 3339 or
+/// the form SQLite's `datetime('now')` writes, which is UTC without an offset.
+/// Falls back to the current time if neither matches.
+fn parse_stored_timestamp(stored: &str) -> i64 {
+    DateTime::parse_from_rfc3339(stored)
+        .map(|date_time| date_time.timestamp())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(stored, "%Y-%m-%d %H:%M:%S")
+                .map(|date_time| date_time.and_utc().timestamp())
+        })
         .unwrap_or_else(|_| Utc::now().timestamp())
 }
 
@@ -349,7 +351,7 @@ fn parse_rfc3339(rfc3339: &str) -> i64 {
 fn chrono_utc_to_rfc3339(timestamp: i64) -> String {
     use std::time::UNIX_EPOCH;
     let duration = UNIX_EPOCH + std::time::Duration::from_secs(timestamp.max(0) as u64);
-    dbflux_core::chrono::DateTime::<Utc>::from(duration).to_rfc3339()
+    DateTime::<Utc>::from(duration).to_rfc3339()
 }
 
 fn query_history_dto_from_entry(
@@ -385,3 +387,6 @@ fn saved_query_dto_from_query(
         last_used_at: chrono_utc_to_rfc3339(query.last_used_at),
     }
 }
+
+#[cfg(test)]
+mod tests;

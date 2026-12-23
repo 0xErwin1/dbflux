@@ -372,7 +372,7 @@ crates/
       proxy.rs               # CreateTunnelFn을 위한 create_proxy_tunnel 콜백
       config_loader.rs       # SQLite 기반 구성 영속성
       rpc_services/          # 런타임 부트스트랩을 위한 RPC 서비스 탐색/어댑테이션 경계 (external_audit, ...)
-      history_manager_sqlite.rs # SQLite 기반 쿼리 기록
+      history_manager_sqlite/   # SQLite 기반 쿼리 기록
       mcp_command.rs         # MCP 서버와 `mcp approvals` 실행 (인수 파싱은 dbflux_cli)
       keymap/                # 키보드 시스템 (순수 도메인 타입)
         mod.rs               # dbflux_core::keymap_types에서 Command/ContextId 재노출
