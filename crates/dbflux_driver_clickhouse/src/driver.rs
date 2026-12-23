@@ -184,6 +184,19 @@ impl Default for ClickHouseDriver {
 }
 
 impl DbDriver for ClickHouseDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            match &hardened.config {
+                DbConfig::ClickHouse { url, .. } => EgressPolicy::strict().check_url(url),
+                _ => Ok(()),
+            }
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::ClickHouse
     }

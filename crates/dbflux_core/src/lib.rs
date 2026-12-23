@@ -47,6 +47,7 @@ pub use config::{
     is_openable_script, migrate_app_config,
 };
 
+pub use connection::daemon_egress;
 pub use connection::manager::FencedTableDetailsFailure;
 #[allow(deprecated)]
 pub use connection::{
@@ -94,8 +95,8 @@ pub use connection::{
 
 pub use connection::carried_files::{CarriedFileKind, MAX_CARRIED_FILE_BYTES};
 pub use connection::{
-    EgressFailure, EgressMode, EgressPlan, EgressTransport, ProvidedStream, StreamDialer,
-    TransportKind, TransportRoute, own_listening_tcp_sockets,
+    DaemonEgressMode, EgressFailure, EgressMode, EgressPlan, EgressTransport, ProvidedStream,
+    StreamDialer, TransportKind, TransportRoute, own_listening_tcp_sockets,
 };
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
 

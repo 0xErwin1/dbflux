@@ -26,6 +26,7 @@
 
 mod frame;
 
+use dbflux_core::DaemonEgressMode;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -126,6 +127,9 @@ pub struct ServerHello {
     /// The server's own id, when it sent a valid random UUID. A server that
     /// sends none, or something that is not one, reads as `None`.
     pub server_id: Option<uuid::Uuid>,
+    /// The server's egress mode. `None` for a server that sends none, or a
+    /// mode this build does not know.
+    pub egress_mode: Option<DaemonEgressMode>,
 }
 
 /// How the client introduces itself.
@@ -590,6 +594,7 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
             session_nonce,
             capabilities,
             server_id,
+            egress_mode,
         } => {
             if protocol_version != OPERATOR_PROTOCOL_VERSION {
                 return Err(ClientError::VersionMismatch {
@@ -612,6 +617,7 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
                     server_version: printable(&server_version, MAX_SERVER_VERSION_CHARS),
                     capabilities,
                     server_id: server_id.as_deref().and_then(parse_server_id),
+                    egress_mode: egress_mode.as_deref().and_then(DaemonEgressMode::parse),
                 },
             ))
         }

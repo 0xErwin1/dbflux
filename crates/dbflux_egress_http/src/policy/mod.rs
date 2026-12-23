@@ -81,11 +81,11 @@ impl EgressPolicy {
         }
     }
 
-    /// Strict egress through `dialer`'s hop. Handing a driver a hop always
-    /// means strict, whatever the profile's settings say.
+    /// The egress through `dialer`'s hop: strict whatever the profile's
+    /// settings say, unless the hop is a relaxed daemon's.
     pub fn through(dialer: Arc<dyn StreamDialer>) -> Self {
         Self {
-            strict: true,
+            strict: dialer.requires_verified_tls(),
             dialer: Some(dialer),
         }
     }
@@ -122,15 +122,27 @@ impl EgressPolicy {
         Ok(())
     }
 
+    /// [`Self::check_endpoint`] for a configured URL that is not parsed yet.
+    pub fn check_url(&self, url: &str) -> Result<(), DbError> {
+        let endpoint = Url::parse(url)
+            .map_err(|_| DbError::InvalidProfile(format!("'{url}' is not a valid URL")))?;
+        self.check_endpoint(&endpoint).map_err(DbError::from)
+    }
+
     /// A client builder for this policy. The caller adds its timeouts, gzip
     /// and user agent.
     pub fn client_builder(&self) -> ClientBuilder {
-        if !self.strict {
-            return Client::builder().allow_plain_http().environment_proxy();
-        }
         match &self.dialer {
-            Some(dialer) => Client::builder().route(Route::Through(Arc::clone(dialer))),
-            None => Client::builder().route(Route::Direct),
+            Some(dialer) => {
+                let builder = Client::builder().route(Route::Through(Arc::clone(dialer)));
+                if self.strict {
+                    builder
+                } else {
+                    builder.allow_plain_http()
+                }
+            }
+            None if self.strict => Client::builder().route(Route::Direct),
+            None => Client::builder().allow_plain_http().environment_proxy(),
         }
     }
 }

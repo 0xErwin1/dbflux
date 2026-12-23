@@ -45,6 +45,8 @@ use uuid::Uuid;
 
 use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
 
+use dbflux_core::DaemonEgressMode;
+use dbflux_core::daemon_egress::listener_target;
 use dbflux_ssh::parse_host_key_pin;
 
 use super::carry::{carry_files, carry_proxy_ca};
@@ -112,7 +114,28 @@ pub(crate) fn normalize_copied_profile(
 /// [`normalize_copied_profile`] for a copy that also carries the saved SSH
 /// tunnel and proxy profiles its profile references (see
 /// [`super::inline_access`]).
+#[cfg(test)]
 pub(crate) fn normalize_with_inline_access(
+    profile: ConnectionProfile,
+    secrets: Vec<OperatorSecret>,
+    bastion_host_key: Option<&str>,
+    access: InlineAccess,
+    directories: &DaemonDirectories,
+) -> Result<NormalizedCopy, CopyRefusal> {
+    normalize_copy_in(
+        DaemonEgressMode::Strict,
+        profile,
+        secrets,
+        bastion_host_key,
+        access,
+        directories,
+    )
+}
+
+/// [`normalize_with_inline_access`] under the daemon's egress mode, which
+/// decides what a pinned bastion key can bind to.
+pub(crate) fn normalize_copy_in(
+    mode: DaemonEgressMode,
     mut profile: ConnectionProfile,
     secrets: Vec<OperatorSecret>,
     bastion_host_key: Option<&str>,
@@ -127,8 +150,8 @@ pub(crate) fn normalize_with_inline_access(
     let mut store_entries = collect_store_entries(secrets)?;
     let mut proxy = take_carried_proxy(&carried, &store_entries, declared)?;
     inline_carried_tunnel(&mut profile, &carried)?;
-    validate_tunnel(&profile, &store_entries, bastion_host_key)?;
-    carry_host_key_pin(&mut profile, bastion_host_key)?;
+    validate_tunnel(mode, &profile, &store_entries, bastion_host_key)?;
+    carry_host_key_pin(mode, &mut profile, bastion_host_key)?;
     carry_files(&mut profile, &store_entries, directories)?;
     carry_proxy_ca(proxy.as_mut(), &store_entries, directories)?;
 
@@ -238,6 +261,7 @@ fn collect_store_entries(secrets: Vec<OperatorSecret>) -> Result<Vec<StoreEntry>
 
 /// The tunnel the copy carries must be one the daemon can dial itself.
 fn validate_tunnel(
+    mode: DaemonEgressMode,
     profile: &ConnectionProfile,
     store_entries: &[StoreEntry],
     bastion_host_key: Option<&str>,
@@ -256,9 +280,14 @@ fn validate_tunnel(
     // A pin-enforcing driver that names no single host to dial connects through
     // its URI, which never reaches the tunnel branch, so a pin there would be
     // reported as verified while nothing checks it.
+    let dials_the_hop = match mode {
+        DaemonEgressMode::Strict => profile.config.single_dial_host().is_some(),
+        // The daemon forwards to a Cluster's configured address too.
+        DaemonEgressMode::Relaxed => listener_target(&profile.config).is_some(),
+    };
     if tunnel.is_some()
-        && host_key_pin_setting_of(&profile.driver_id()).is_some()
-        && profile.config.single_dial_host().is_none()
+        && pin_setting_in(mode, &profile.driver_id()).is_some()
+        && !dials_the_hop
         && (bastion_host_key.is_some() || setting_pin(profile).is_some())
     {
         return Err(match non_standalone_redis(&profile.config) {
@@ -318,6 +347,7 @@ fn setting_pin(profile: &ConnectionProfile) -> Option<&str> {
 /// beside it — and leaves the canonical pin in the profile's connection
 /// settings, where the driver reads it.
 fn carry_host_key_pin(
+    mode: DaemonEgressMode,
     profile: &mut ConnectionProfile,
     bastion_host_key: Option<&str>,
 ) -> Result<(), String> {
@@ -325,7 +355,7 @@ fn carry_host_key_pin(
     if bastion_host_key.is_none() && from_settings.is_none() {
         return Ok(());
     }
-    let Some(key) = host_key_pin_setting_of(&profile.driver_id()) else {
+    let Some(key) = pin_setting_in(mode, &profile.driver_id()) else {
         return Err(format!(
             "the driver '{}' does not enforce a pinned bastion host key, so the pin would be \
              reported as verified while its tunnel checks the daemon's recorded keys; copy \
@@ -365,6 +395,14 @@ fn carry_host_key_pin(
         .get_or_insert_with(dbflux_core::FormValues::new)
         .insert(key.to_string(), pin);
     Ok(())
+}
+
+/// The setting a pinned bastion key is kept under, when something checks it:
+/// the driver's own tunnel in strict mode, and in relaxed also the daemon's
+/// transport, which opens every hop whatever the driver enforces.
+fn pin_setting_in(mode: DaemonEgressMode, driver_id: &str) -> Option<&'static str> {
+    host_key_pin_setting_of(driver_id)
+        .or_else(|| (mode == DaemonEgressMode::Relaxed).then_some(HOST_KEY_PIN_SETTING))
 }
 
 /// Moves a literal `password` into the store, unless the operator sent a

@@ -1,5 +1,7 @@
-//! Strict egress for daemon mode (C1', C1): every profile the daemon serves
-//! reaches its database over verified TLS, or is not served.
+//! The daemon's egress modes. Relaxed admits what each driver declares it
+//! serves and turns every verified-TLS gate off. Strict (C1', C1), the
+//! default: every profile the daemon serves reaches its database over verified
+//! TLS, or is not served.
 //!
 //! Two rules, both applied where a profile enters the daemon — loaded from
 //! its database at startup, or received through an operator copy:
@@ -22,8 +24,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use dbflux_core::daemon_egress::{
+    HopViolation, TUNNEL_LOOPBACK_EXCEPTION_SETTING, hop_violation, lift_verified_tls,
+    loopback_exception_applies, require_verified_tls,
+};
 use dbflux_core::{
-    ConnectionProfile, DbConfig, DbDriver, DriverCapabilities, FormValues, ProfileManager,
+    ConnectionProfile, DaemonEgressMode, DbDriver, DriverCapabilities, ProfileManager,
 };
 use dbflux_mcp_server::state::ServerState;
 
@@ -123,23 +129,6 @@ pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
 /// driver that does not enforce it must be seen, so it can be refused.
 pub(crate) const HOST_KEY_PIN_SETTING: &str = "ssh_host_key_pin";
 
-/// The setting that explicitly requests the bastion-loopback exception. The
-/// drivers share one key; the first driver this build has names it.
-fn loopback_exception_setting() -> Option<&'static str> {
-    #[cfg(feature = "postgres")]
-    {
-        Some(dbflux_driver_postgres::driver::TUNNEL_LOOPBACK_EXCEPTION_SETTING)
-    }
-    #[cfg(all(not(feature = "postgres"), feature = "mysql"))]
-    {
-        Some(dbflux_driver_mysql::driver::TUNNEL_LOOPBACK_EXCEPTION_SETTING)
-    }
-    #[cfg(all(not(feature = "postgres"), not(feature = "mysql")))]
-    {
-        None
-    }
-}
-
 /// A profile the daemon refuses to serve for its egress (C1').
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EgressRefusal {
@@ -155,15 +144,12 @@ pub(crate) struct EgressRefusal {
 impl EgressRefusal {
     /// Settles which routes the message may name, from what `drivers` can do.
     pub(crate) fn routed_through(mut self, drivers: &HashMap<String, Arc<dyn DbDriver>>) -> Self {
-        self.tunnel_route = Some(
-            loopback_exception_setting().is_some()
-                && drivers.get(&self.driver_id).is_some_and(|driver| {
-                    driver
-                        .metadata()
-                        .capabilities
-                        .contains(DriverCapabilities::PROVIDED_STREAM)
-                }),
-        );
+        self.tunnel_route = Some(drivers.get(&self.driver_id).is_some_and(|driver| {
+            driver
+                .metadata()
+                .capabilities
+                .contains(DriverCapabilities::PROVIDED_STREAM)
+        }));
         self
     }
 }
@@ -177,13 +163,13 @@ impl fmt::Display for EgressRefusal {
             self.driver_id,
             GATED_DRIVERS.join(", "),
         )?;
-        match (self.tunnel_route, loopback_exception_setting()) {
-            (Some(true), Some(setting)) => write!(
+        match self.tunnel_route {
+            Some(true) => write!(
                 formatter,
                 "; a profile of this driver is served only through an SSH tunnel to the \
-                 bastion's own loopback that sets '{setting}' to 'true'"
+                 bastion's own loopback that sets '{TUNNEL_LOOPBACK_EXCEPTION_SETTING}' to 'true'"
             ),
-            (Some(false), _) => formatter.write_str(
+            Some(false) => formatter.write_str(
                 "; this driver cannot run over a provided stream, so no route serves it in \
                  this build (the bastion-loopback exception does not apply to it)",
             ),
@@ -254,6 +240,37 @@ impl fmt::Display for HopRefusal {
 
 impl std::error::Error for HopRefusal {}
 
+/// [`check_available`] under the daemon's mode. Strict is that rule; relaxed
+/// serves what each driver declares, so a driver this daemon does not have is
+/// refused too.
+pub(crate) fn check_served(
+    drivers: &HashMap<String, Arc<dyn DbDriver>>,
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+) -> Result<(), String> {
+    match mode {
+        DaemonEgressMode::Strict => {
+            check_available(profile).map_err(|refusal| refusal.routed_through(drivers).to_string())
+        }
+        DaemonEgressMode::Relaxed => {
+            // The hop rule has its own refusal and error code.
+            if check_hop_egress_in(drivers, profile, mode).is_err() {
+                return Ok(());
+            }
+            let driver_id = profile.driver_id();
+            let Some(driver) = drivers.get(&driver_id) else {
+                return Err(format!(
+                    "the driver '{driver_id}' is not available on this daemon"
+                ));
+            };
+            match driver.daemon_egress_refusal(profile, mode) {
+                Some(reason) => Err(reason),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
 /// Decides whether the daemon can give the profile's hop a stream.
 ///
 /// A profile that goes direct always passes. One that names a proxy or an SSH
@@ -261,18 +278,21 @@ impl std::error::Error for HopRefusal {}
 /// [`DriverCapabilities::PROVIDED_STREAM`]: every other driver would open the
 /// hop as a local listener, so it is refused as unverifiable. One that names
 /// both hops is refused as ambiguous.
+#[cfg(test)]
 pub(crate) fn check_hop_egress(
     drivers: &HashMap<String, Arc<dyn DbDriver>>,
     profile: &ConnectionProfile,
 ) -> Result<(), HopRefusal> {
-    let proxy = profile.names_a_proxy();
-    let tunnel = profile.names_an_ssh_tunnel();
-    if !proxy && !tunnel {
-        return Ok(());
-    }
-    if proxy && tunnel {
-        return Err(HopRefusal::Ambiguous);
-    }
+    check_hop_egress_in(drivers, profile, DaemonEgressMode::Strict)
+}
+
+/// [`check_hop_egress`] under the daemon's mode: relaxed opens a local port
+/// for a driver that takes no stream.
+pub(crate) fn check_hop_egress_in(
+    drivers: &HashMap<String, Arc<dyn DbDriver>>,
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+) -> Result<(), HopRefusal> {
     let driver_id = profile.driver_id();
     let takes_stream = drivers.get(&driver_id).is_some_and(|driver| {
         driver
@@ -280,58 +300,28 @@ pub(crate) fn check_hop_egress(
             .capabilities
             .contains(DriverCapabilities::PROVIDED_STREAM)
     });
-    if takes_stream {
-        return Ok(());
+    match hop_violation(profile, mode, takes_stream) {
+        None => Ok(()),
+        Some(HopViolation::Ambiguous) => Err(HopRefusal::Ambiguous),
+        Some(HopViolation::NeedsProvidedStream { hop }) => {
+            let mut served: Vec<String> = drivers
+                .iter()
+                .filter(|(_, driver)| {
+                    driver
+                        .metadata()
+                        .capabilities
+                        .contains(DriverCapabilities::PROVIDED_STREAM)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            served.sort();
+            Err(HopRefusal::DriverCannotTakeStream {
+                driver_id,
+                hop,
+                served,
+            })
+        }
     }
-    let mut served: Vec<String> = drivers
-        .iter()
-        .filter(|(_, driver)| {
-            driver
-                .metadata()
-                .capabilities
-                .contains(DriverCapabilities::PROVIDED_STREAM)
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    served.sort();
-    Err(HopRefusal::DriverCannotTakeStream {
-        driver_id,
-        hop: if proxy { "a proxy" } else { "an SSH tunnel" },
-        served,
-    })
-}
-
-/// Whether the profile asks for the bastion-loopback exception and is shaped
-/// for it: an SSH tunnel whose database target is the bastion's loopback.
-fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {
-    let Some(key) = loopback_exception_setting() else {
-        return false;
-    };
-    let requested = profile
-        .connection_settings
-        .as_ref()
-        .and_then(|settings| settings.get(key))
-        .is_some_and(|value| value == "true");
-    // A value ref on the host replaces it before the driver dials, so the
-    // host the profile names is not the one that is dialed.
-    let host_is_resolved = profile.value_refs.contains_key("host");
-    requested
-        && !host_is_resolved
-        && profile.config.ssh_tunnel().is_some()
-        && dials_only_the_bastion_loopback(&profile.config)
-}
-
-/// Whether every address the driver will dial for `config` is the bastion's
-/// own loopback (C1'). What a configuration dials is `DbConfig`'s to say; only
-/// a single `host:port` target qualifies.
-fn dials_only_the_bastion_loopback(config: &DbConfig) -> bool {
-    config.single_dial_host().is_some_and(is_bastion_loopback)
-}
-
-/// The tunnel targets that leave no network hop after the SSH channel:
-/// `localhost` counts because the bastion resolves it on its own loopback.
-fn is_bastion_loopback(host: &str) -> bool {
-    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
 /// Turns the profile's strict egress gate on, or refuses the profile when its
@@ -339,44 +329,65 @@ fn is_bastion_loopback(host: &str) -> bool {
 pub(crate) fn harden_profile(profile: &mut ConnectionProfile) -> Result<(), EgressRefusal> {
     check_available(profile)?;
     if let Some(key) = strict_setting_of(&profile.driver_id()) {
-        let settings = profile
-            .connection_settings
-            .get_or_insert_with(FormValues::new);
-        settings.insert(key.to_string(), "true".to_string());
         // The exception is for drivers without a gate. A gated driver carries
         // its own waiver behind the same key, which would let it connect
         // without verifying the server.
-        if let Some(waiver) = loopback_exception_setting() {
-            settings.remove(waiver);
-        }
+        require_verified_tls(profile, key);
     }
     Ok(())
 }
 
-/// Hardens every profile the daemon loaded. A profile that is refused stays
-/// in the manager with its refusal recorded as its load error, which every
-/// connect path already reports, so no session can open on it.
+/// Makes a profile that enters the daemon ready for its mode, or refuses it:
+/// strict turns the driver's gate on, relaxed takes it off.
+pub(crate) fn admit_profile(
+    drivers: &HashMap<String, Arc<dyn DbDriver>>,
+    profile: &mut ConnectionProfile,
+    mode: DaemonEgressMode,
+) -> Result<(), String> {
+    match mode {
+        DaemonEgressMode::Strict => {
+            harden_profile(profile).map_err(|refusal| refusal.routed_through(drivers).to_string())
+        }
+        DaemonEgressMode::Relaxed => {
+            check_served(drivers, profile, mode)?;
+            lift_verified_tls(profile);
+            Ok(())
+        }
+    }
+}
+
+/// [`admit_loaded_profiles`] in strict mode.
+#[cfg(test)]
 pub(crate) async fn harden_loaded_profiles(state: &ServerState) {
+    admit_loaded_profiles(state, DaemonEgressMode::Strict).await;
+}
+
+/// Admits every profile the daemon loaded. A profile that is refused stays in
+/// the manager with its refusal recorded as its load error, which every
+/// connect path already reports, so no session can open on it.
+pub(crate) async fn admit_loaded_profiles(state: &ServerState, mode: DaemonEgressMode) {
     let mut manager = state.profile_manager.write().await;
     let mut profiles = manager.profiles.clone();
     let mut load_errors = HashMap::new();
     for profile in &mut profiles {
         let existing = manager.profile_load_error(profile.id).map(str::to_string);
-        match (harden_profile(profile), existing) {
+        match (
+            admit_profile(&state.driver_registry, profile, mode),
+            existing,
+        ) {
             (_, Some(error)) => {
                 load_errors.insert(profile.id, error);
             }
             (Err(refusal), None) => {
-                let refusal = refusal.routed_through(&state.driver_registry);
                 log::warn!(
                     "profile '{}' ({}) is unavailable in daemon mode: {refusal}",
                     profile.name,
                     profile.id
                 );
-                load_errors.insert(profile.id, refusal.to_string());
+                load_errors.insert(profile.id, refusal);
             }
             (Ok(()), None) => {
-                if let Err(refusal) = check_hop_egress(&state.driver_registry, profile) {
+                if let Err(refusal) = check_hop_egress_in(&state.driver_registry, profile, mode) {
                     log::warn!(
                         "profile '{}' ({}) does not connect in daemon mode: {refusal}",
                         profile.name,

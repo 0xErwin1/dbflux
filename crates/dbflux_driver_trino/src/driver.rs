@@ -307,6 +307,11 @@ impl ConnectionSettings {
 
 pub struct TrinoDriver;
 
+/// Whether strict egress accepts a coordinator URL.
+pub fn check_strict_endpoint(url: &str) -> Result<(), DbError> {
+    EgressPolicy::strict().check_url(url)
+}
+
 impl TrinoDriver {
     pub fn new() -> Self {
         Self
@@ -320,6 +325,19 @@ impl Default for TrinoDriver {
 }
 
 impl DbDriver for TrinoDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            match &hardened.config {
+                DbConfig::Trino { url, .. } => check_strict_endpoint(url),
+                _ => Ok(()),
+            }
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::Trino
     }

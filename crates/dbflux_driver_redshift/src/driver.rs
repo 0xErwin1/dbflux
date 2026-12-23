@@ -255,6 +255,14 @@ impl Default for RedshiftDriver {
 }
 
 impl DbDriver for RedshiftDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, crate::transport::preflight)
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::Redshift
     }

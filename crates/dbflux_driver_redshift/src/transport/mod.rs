@@ -186,6 +186,23 @@ impl AsyncWrite for RegisteredStream {
     }
 }
 
+/// The strict gate of a connection, without dialling anything.
+pub(crate) fn preflight(profile: &ConnectionProfile) -> Result<(), DbError> {
+    let policy = EgressTlsPolicy::from_profile(profile)?;
+    let config = extract_redshift_config(&profile.config)?;
+    if !config.use_uri {
+        let ssl_mode = RedshiftSslMode::parse(&config.ssl_mode);
+        return enforce_verified_tls(&policy, ssl_mode, &config.ssl_mode, &config.host)
+            .map_err(DbError::from);
+    }
+    let (postgres_config, ssl_mode) = build_uri_config(config.uri.as_deref().unwrap_or(""), None)?;
+    // The host only names the refusal; a URI that names several has none.
+    let host = single_tcp_target(&postgres_config)
+        .map(|(host, _)| host)
+        .unwrap_or_default();
+    enforce_verified_tls(&policy, ssl_mode, ssl_mode.name(), &host).map_err(DbError::from)
+}
+
 /// Connects `profile` through `dialer`.
 pub(crate) fn connect(
     profile: &ConnectionProfile,

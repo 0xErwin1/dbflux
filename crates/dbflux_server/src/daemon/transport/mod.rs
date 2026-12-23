@@ -28,6 +28,7 @@
 //! address, and a hop that cannot be recorded is refused. Credentials never
 //! reach the row.
 
+mod relaxed;
 #[cfg(test)]
 mod sshd_support;
 #[cfg(test)]
@@ -37,11 +38,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) use relaxed::RelaxedTransports;
+
+use dbflux_core::daemon_egress::listener_target;
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
 use dbflux_core::{
-    AccessKind, CarriedFileKind, ConnectionProfile, DbDriver, EgressFailure, EgressPlan,
-    EgressTransport, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, host_matches_no_proxy,
+    AccessKind, CarriedFileKind, ConnectionProfile, DaemonEgressMode, DbDriver, EgressFailure,
+    EgressPlan, EgressTransport, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer,
+    host_matches_no_proxy,
 };
 use dbflux_mcp_server::state::ServerState;
 use dbflux_proxy::dial::ProxyDialer;
@@ -52,7 +57,7 @@ use uuid::Uuid;
 
 use super::carried::local_path::{DaemonDirectories, read_server_proxy_ca};
 use super::carried::{CarriedContent, CarriedRoot, LeasedDialer};
-use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
+use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress_in};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
 use crate::store::{SecretStoreHandle, StoreError, secrets_locked_message};
 
@@ -121,8 +126,28 @@ impl DaemonTransports {
         &self.carried_root
     }
 
+    /// The one host the hop leads to. In relaxed mode, a driver that takes no
+    /// stream for this profile is forwarded to its configured address.
+    fn hop_host<'profile>(
+        &self,
+        profile: &'profile ConnectionProfile,
+        mode: DaemonEgressMode,
+    ) -> Option<&'profile str> {
+        let forwarded = mode == DaemonEgressMode::Relaxed
+            && self
+                .drivers
+                .get(&profile.driver_id())
+                .is_some_and(|driver| !driver.takes_provided_stream(profile));
+        if forwarded {
+            listener_target(&profile.config).map(|(host, _)| host)
+        } else {
+            profile.config.single_dial_host()
+        }
+    }
+
     fn plan_proxy(
         &self,
+        mode: DaemonEgressMode,
         profile: &ConnectionProfile,
         requester: &str,
         carried_ca: Option<&SecretString>,
@@ -133,7 +158,7 @@ impl DaemonTransports {
             )
         })?;
         let proxy = self.load_proxy(proxy_id)?;
-        let Some(target) = profile.config.single_dial_host() else {
+        let Some(target) = self.hop_host(profile, mode) else {
             return Err(EgressFailure::Unverifiable(
                 "the profile dials several hosts, and a proxy stream leads to one target; name \
                  the one host the proxy connects to"
@@ -232,6 +257,7 @@ impl DaemonTransports {
 
     fn plan_ssh(
         &self,
+        mode: DaemonEgressMode,
         profile: &ConnectionProfile,
         requester: &str,
         private_key: Option<&SecretString>,
@@ -243,9 +269,8 @@ impl DaemonTransports {
                     .to_string(),
             ));
         };
-        let target = profile
-            .config
-            .single_dial_host()
+        let target = self
+            .hop_host(profile, mode)
             .ok_or_else(|| {
                 EgressFailure::Unverifiable(
                     "the profile dials several hosts, and an SSH channel leads to one target; \
@@ -377,21 +402,24 @@ impl DaemonTransports {
     }
 }
 
-impl EgressTransport for DaemonTransports {
-    fn plan(
+impl DaemonTransports {
+    fn plan_in(
         &self,
+        mode: DaemonEgressMode,
         profile: &ConnectionProfile,
         requester: &str,
     ) -> Result<EgressPlan, EgressFailure> {
-        if let Err(refusal) = check_hop_egress(&self.drivers, profile) {
+        if let Err(refusal) = check_hop_egress_in(&self.drivers, profile, mode) {
             return Err(EgressFailure::Unverifiable(refusal.to_string()));
         }
         let content = CarriedContent::load(&self.store, profile)?;
         let (profile, files) = content.prepare(profile, &self.carried_root, &self.directories)?;
         let profile = &profile;
         let mut plan = match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
-            (true, _) => self.plan_proxy(profile, requester, content.proxy_ca.as_ref())?,
-            (false, true) => self.plan_ssh(profile, requester, content.ssh_private_key.as_ref())?,
+            (true, _) => self.plan_proxy(mode, profile, requester, content.proxy_ca.as_ref())?,
+            (false, true) => {
+                self.plan_ssh(mode, profile, requester, content.ssh_private_key.as_ref())?
+            }
             (false, false) => EgressPlan {
                 profile: profile.clone(),
                 dialer: None,
@@ -403,6 +431,16 @@ impl EgressTransport for DaemonTransports {
             plan.dialer = Some(Arc::new(LeasedDialer::new(plan.dialer.take(), files)));
         }
         Ok(plan)
+    }
+}
+
+impl EgressTransport for DaemonTransports {
+    fn plan(
+        &self,
+        profile: &ConnectionProfile,
+        requester: &str,
+    ) -> Result<EgressPlan, EgressFailure> {
+        self.plan_in(DaemonEgressMode::Strict, profile, requester)
     }
 }
 

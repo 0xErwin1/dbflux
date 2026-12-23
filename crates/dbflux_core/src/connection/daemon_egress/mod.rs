@@ -1,0 +1,200 @@
+//! What a daemon serves in each egress mode. The daemon applies these rules to
+//! its own refusals, and a desktop asks the same rules, through
+//! [`DbDriver::daemon_egress_refusal`], before it copies a connection.
+
+#[cfg(test)]
+mod tests;
+
+use crate::{ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues};
+
+/// The setting that turns on a driver's verified-TLS gate. Every driver that
+/// has a gate reads this key.
+pub const STRICT_EGRESS_TLS_SETTING: &str = "egress_tls";
+
+/// The setting that requests the bastion-loopback exception to verified TLS.
+pub const TUNNEL_LOOPBACK_EXCEPTION_SETTING: &str = "egress_tunnel_loopback";
+
+/// How much a daemon restricts where its connections go. Only the operator
+/// chooses it; nothing a profile carries changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DaemonEgressMode {
+    /// Verified TLS only, no local listener, gated drivers only.
+    #[default]
+    Strict,
+    /// Connections run as the profile names them, as on a desktop.
+    Relaxed,
+}
+
+impl DaemonEgressMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Relaxed => "relaxed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "strict" => Some(Self::Strict),
+            "relaxed" => Some(Self::Relaxed),
+            _ => None,
+        }
+    }
+}
+
+/// Why the hop a profile names cannot be given to its driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopViolation {
+    /// A proxy and an SSH tunnel: the daemon does not chain them.
+    Ambiguous,
+    /// Strict mode opens no listener, so the driver must take a stream.
+    NeedsProvidedStream { hop: &'static str },
+}
+
+/// The hop rule. `takes_stream` says whether the driver can run over a stream
+/// the daemon provides.
+pub fn hop_violation(
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+    takes_stream: bool,
+) -> Option<HopViolation> {
+    let proxy = profile.names_a_proxy();
+    let tunnel = profile.names_an_ssh_tunnel();
+    if proxy && tunnel {
+        return Some(HopViolation::Ambiguous);
+    }
+    if (proxy || tunnel) && !takes_stream && mode == DaemonEgressMode::Strict {
+        return Some(HopViolation::NeedsProvidedStream {
+            hop: if proxy { "a proxy" } else { "an SSH tunnel" },
+        });
+    }
+    None
+}
+
+/// Turns on the gate `key` names, and removes the bastion-loopback waiver a
+/// gated driver would otherwise read behind the same profile.
+pub fn require_verified_tls(profile: &mut ConnectionProfile, key: &str) {
+    let settings = profile
+        .connection_settings
+        .get_or_insert_with(FormValues::new);
+    settings.insert(key.to_string(), "true".to_string());
+    settings.remove(TUNNEL_LOOPBACK_EXCEPTION_SETTING);
+}
+
+/// Removes the strict gate from a profile, for relaxed mode: a copy made in
+/// strict mode kept it.
+pub fn lift_verified_tls(profile: &mut ConnectionProfile) {
+    if let Some(settings) = profile.connection_settings.as_mut() {
+        settings.remove(STRICT_EGRESS_TLS_SETTING);
+    }
+}
+
+/// Whether the profile asks for the bastion-loopback exception and is shaped
+/// for it: an SSH tunnel whose database target is the bastion's loopback.
+pub fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {
+    let requested = profile
+        .connection_settings
+        .as_ref()
+        .and_then(|settings| settings.get(TUNNEL_LOOPBACK_EXCEPTION_SETTING))
+        .is_some_and(|value| value == "true");
+    // A value ref on the host replaces it before the driver dials, so the
+    // host the profile names is not the one that is dialed.
+    let host_is_resolved = profile.value_refs.contains_key("host");
+    requested
+        && !host_is_resolved
+        && profile.config.ssh_tunnel().is_some()
+        && profile
+            .config
+            .single_dial_host()
+            .is_some_and(is_bastion_loopback)
+}
+
+/// The tunnel targets that leave no network hop after the SSH channel:
+/// `localhost` counts because the bastion resolves it on its own loopback.
+fn is_bastion_loopback(host: &str) -> bool {
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+/// The one host and port a local forwarding port stands in for, when the
+/// configuration's host and port are what the driver dials.
+pub fn listener_target(config: &DbConfig) -> Option<(&str, u16)> {
+    let (host, port) = config.host_port()?;
+    match config {
+        // A Cluster or Sentinel profile is reached through its configured
+        // address; the nodes it names are dialled by the driver itself.
+        DbConfig::Redis { use_uri: false, .. } => Some((host, port)),
+        _ => config.single_dial_host().map(|host| (host, port)),
+    }
+}
+
+/// The refusal of a driver with a verified-TLS gate: the hop rule, then in
+/// strict mode its own `gate`, run on the profile as the daemon would harden it.
+pub fn gated_refusal<D: DbDriver + ?Sized>(
+    driver: &D,
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+    gate: impl FnOnce(&ConnectionProfile) -> Result<(), DbError>,
+) -> Option<String> {
+    if let Some(reason) = hop_reason(driver, profile, mode) {
+        return Some(reason);
+    }
+    if mode == DaemonEgressMode::Relaxed {
+        return None;
+    }
+    let mut hardened = profile.clone();
+    require_verified_tls(&mut hardened, STRICT_EGRESS_TLS_SETTING);
+    gate(&hardened)
+        .err()
+        .map(|error| format!("refused in strict mode: {error}"))
+}
+
+/// The refusal of a driver that has no gate and is served in relaxed mode only.
+pub fn relaxed_only_refusal<D: DbDriver + ?Sized>(
+    driver: &D,
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+) -> Option<String> {
+    match mode {
+        DaemonEgressMode::Strict => ungated_refusal(driver, profile, mode),
+        DaemonEgressMode::Relaxed => hop_reason(driver, profile, mode),
+    }
+}
+
+/// The refusal of a driver that declares nothing: served in neither mode, save
+/// for the strict bastion-loopback exception.
+pub fn ungated_refusal<D: DbDriver + ?Sized>(
+    driver: &D,
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+) -> Option<String> {
+    if mode == DaemonEgressMode::Strict && loopback_exception_applies(profile) {
+        return hop_reason(driver, profile, mode);
+    }
+    Some(format!(
+        "a machine in {} mode does not serve the driver '{}'",
+        mode.as_str(),
+        profile.driver_id()
+    ))
+}
+
+fn hop_reason<D: DbDriver + ?Sized>(
+    driver: &D,
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+) -> Option<String> {
+    let takes_stream = driver
+        .metadata()
+        .capabilities
+        .contains(DriverCapabilities::PROVIDED_STREAM);
+    hop_violation(profile, mode, takes_stream).map(|violation| match violation {
+        HopViolation::Ambiguous => format!(
+            "a machine in {} mode does not chain a proxy and an SSH tunnel: keep one of them",
+            mode.as_str()
+        ),
+        HopViolation::NeedsProvidedStream { hop } => format!(
+            "a machine in strict mode cannot reach the driver '{}' through {hop}, because that \
+             would need a local port",
+            profile.driver_id()
+        ),
+    })
+}

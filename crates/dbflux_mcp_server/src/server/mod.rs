@@ -1362,6 +1362,21 @@ impl AccessManager for McpAccessManager {
     }
 }
 
+/// What a cached connection keeps alive besides itself.
+type Lease = Option<Box<dyn std::any::Any + Send + Sync>>;
+
+/// How a planned hop reaches the driver: as the stream it connects over, or,
+/// when a relaxed hop leaves the driver its own sockets, as what the cached
+/// connection keeps alive.
+fn hand_off(
+    dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
+) -> (Option<Arc<dyn dbflux_core::StreamDialer>>, Lease) {
+    match dialer {
+        Some(dialer) if dialer.driver_uses_own_sockets() => (None, Some(Box::new(dialer))),
+        dialer => (dialer, None),
+    }
+}
+
 struct McpConnectionFactory {
     state: ServerState,
     deadlines: ConnectDeadlines,
@@ -1549,6 +1564,8 @@ impl McpConnectionFactory {
         let driver_id_for_error = driver_id.clone();
         let connection_key_for_error = connection_key.clone();
 
+        let (dialer, lease) = hand_off(dialer);
+
         let mut connection = connect_with_deadline(
             move || {
                 match dialer {
@@ -1604,7 +1621,7 @@ impl McpConnectionFactory {
 
         Ok(Arc::new(CachedConnection::new(
             Arc::from(connection),
-            Some(Box::new(access_handle)),
+            Some(Box::new((access_handle, lease))),
         )))
     }
 
@@ -1623,6 +1640,8 @@ impl McpConnectionFactory {
         let connection_key_for_error = connection_key.clone();
         let driver_id_for_error = driver_id.clone();
         let hook_profile = profile.clone();
+
+        let (dialer, lease) = hand_off(dialer);
 
         let mut connection = connect_with_deadline(
             move || {
@@ -1680,7 +1699,10 @@ impl McpConnectionFactory {
             return Err(error);
         }
 
-        Ok(Arc::new(CachedConnection::new(Arc::from(connection), None)))
+        Ok(Arc::new(CachedConnection::new(
+            Arc::from(connection),
+            lease,
+        )))
     }
 
     async fn build_pipeline_input(
@@ -4478,6 +4500,86 @@ mod tests {
 
         assert_eq!(driver.transported.lock().expect("transported").len(), 1);
         assert!(driver.invocations().is_empty());
+    }
+
+    /// A relaxed hop behind a local port: the driver keeps its own sockets.
+    struct ForwardedHop(Arc<()>);
+
+    impl dbflux_core::StreamDialer for ForwardedHop {
+        fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+            Err(dbflux_core::DbError::connection_failed("never dialled"))
+        }
+
+        fn route(&self) -> dbflux_core::TransportRoute {
+            dbflux_core::TransportRoute {
+                kind: dbflux_core::TransportKind::Proxy,
+                via: format!("forwarded {}", Arc::strong_count(&self.0)),
+            }
+        }
+
+        fn driver_uses_own_sockets(&self) -> bool {
+            true
+        }
+    }
+
+    struct ForwardingEgress(Arc<()>);
+
+    impl dbflux_core::EgressTransport for ForwardingEgress {
+        fn plan(
+            &self,
+            profile: &ConnectionProfile,
+            _requester: &str,
+        ) -> Result<dbflux_core::EgressPlan, dbflux_core::EgressFailure> {
+            let mut direct = profile.clone();
+            direct.proxy_profile_id = None;
+            direct.access_kind = None;
+            Ok(dbflux_core::EgressPlan {
+                profile: direct,
+                dialer: Some(Arc::new(ForwardedHop(Arc::clone(&self.0)))),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_hop_leaves_the_driver_its_own_sockets_and_lives_with_the_connection() {
+        for pipeline in [false, true] {
+            let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+            let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+            let mut profile = proxied_profile();
+            if pipeline {
+                profile
+                    .value_refs
+                    .insert("password".to_string(), ValueRef::literal("secret"));
+            } else {
+                profile.proxy_profile_id = None;
+                profile.access_kind = None;
+                profile.save_password = false;
+            }
+            let connection_id = profile.id.to_string();
+            let mut state = test_state_with_driver("postgres", driver_handle, profile);
+            let held = Arc::new(());
+            state.egress = dbflux_core::EgressMode::Daemon(Some(Arc::new(ForwardingEgress(
+                Arc::clone(&held),
+            ))));
+
+            let connection = McpConnectionFactory::new(state)
+                .connect(&connection_id, None)
+                .await
+                .expect("connected");
+
+            assert!(driver.transported.lock().expect("transported").is_empty());
+            let while_connected = Arc::strong_count(&held);
+            drop(connection);
+            assert_eq!(
+                Arc::strong_count(&held),
+                while_connected - 1,
+                "the connection held the hop, pipeline: {pipeline}"
+            );
+        }
     }
 
     #[tokio::test]

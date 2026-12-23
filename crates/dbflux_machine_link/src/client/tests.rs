@@ -894,3 +894,30 @@ async fn a_driver_request_noticed_reaches_the_tunnel_with_its_notice() {
     }
     assert_eq!(notice.as_deref(), Some("not written"));
 }
+
+#[test]
+fn a_hello_reply_names_the_egress_mode_and_an_unknown_one_reads_as_none() {
+    use super::parse_hello_reply;
+    use dbflux_core::DaemonEgressMode;
+
+    let reply = |mode: &str| {
+        format!(
+            r#"{{"id":1,"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":[]{mode}}}"#
+        )
+    };
+    let parsed = |mode: &str| {
+        let (_, hello) = parse_hello_reply(reply(mode).as_bytes()).expect("parses");
+        hello.egress_mode
+    };
+
+    assert_eq!(parsed(""), None);
+    assert_eq!(
+        parsed(r#","egress_mode":"strict""#),
+        Some(DaemonEgressMode::Strict)
+    );
+    assert_eq!(
+        parsed(r#","egress_mode":"relaxed""#),
+        Some(DaemonEgressMode::Relaxed)
+    );
+    assert_eq!(parsed(r#","egress_mode":"open""#), None);
+}

@@ -2,6 +2,7 @@
 //! per-connection task (C2', C11).
 
 use crate::daemon::carried::local_path::DaemonDirectories;
+use dbflux_core::DaemonEgressMode;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -81,6 +82,9 @@ pub struct OperatorServer {
     /// This daemon's own id, handed out in every hello. `None` when the
     /// database could not give one: the hello then omits it.
     pub(super) server_id: Option<uuid::Uuid>,
+    /// The daemon's egress mode: what copies and sessions are held to, and
+    /// what the hello reports.
+    pub(super) egress_mode: DaemonEgressMode,
 }
 
 impl OperatorServer {
@@ -110,12 +114,19 @@ impl OperatorServer {
             removal_challenges: Arc::new(StdMutex::new(RemovalChallenges::default())),
             agent_sessions: None,
             server_id,
+            egress_mode: DaemonEgressMode::Strict,
         }
     }
 
     /// The same server, refusing copies that name a file in `directories`.
     pub(crate) fn with_daemon_directories(mut self, directories: DaemonDirectories) -> Self {
         self.directories = directories;
+        self
+    }
+
+    /// The same server under `egress_mode`.
+    pub(crate) fn with_egress_mode(mut self, egress_mode: DaemonEgressMode) -> Self {
+        self.egress_mode = egress_mode;
         self
     }
 
@@ -179,6 +190,7 @@ impl OperatorServer {
             removal_challenges: Arc::clone(&self.removal_challenges),
             agent_sessions: self.agent_sessions.clone(),
             server_id: self.server_id,
+            egress_mode: self.egress_mode,
         }
     }
 

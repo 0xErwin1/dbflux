@@ -110,6 +110,9 @@ dbflux_cli.workspace = true
 dbflux_ssh.workspace = true
 # The proxy hop the daemon dials without a local listener (C6).
 dbflux_proxy.workspace = true
+# Relaxed egress forwards a local port over that hop for a driver that takes no
+# provided stream.
+dbflux_tunnel_core = { path = "../dbflux_tunnel_core" }
 # The configured private certificate authority is checked at start and installed
 # for the drivers that verify TLS through this crate's connector (C1').
 dbflux_egress_http.workspace = true
@@ -123,6 +126,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 dbflux_telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Relaxed egress serves MongoDB, which its tests exercise through the driver.
+dbflux_driver_mongodb = { workspace = true }
 # A real certificate authority for the `egress_ca_file` tests.
 dbflux_egress_http = { workspace = true, features = ["test-support"] }
 # The agent-socket acceptance test drives the daemon binary with a real MCP

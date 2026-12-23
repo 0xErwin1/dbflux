@@ -111,7 +111,10 @@ impl OperatorServer {
                         protocol_version,
                         &client_name,
                         identity.connection_id,
-                        self.server_id.map(|server_id| server_id.to_string()),
+                        HelloAbout {
+                            server_id: self.server_id.map(|server_id| server_id.to_string()),
+                            egress_mode: self.egress_mode,
+                        },
                     )
                     .await;
                     if answered && let Some(subscription) = subscription {
@@ -550,6 +553,12 @@ pub(super) fn sanitize_for_log(text: &str) -> String {
         .collect()
 }
 
+/// What the daemon says about itself in a hello.
+struct HelloAbout {
+    server_id: Option<String>,
+    egress_mode: dbflux_core::DaemonEgressMode,
+}
+
 /// Answers the hello, or refuses a version this daemon does not speak.
 /// `false` ends the connection.
 async fn answer_hello(
@@ -559,7 +568,7 @@ async fn answer_hello(
     protocol_version: u32,
     client_name: &str,
     connection_id: u64,
-    server_id: Option<String>,
+    about: HelloAbout,
 ) -> bool {
     if protocol_version != OPERATOR_PROTOCOL_VERSION {
         send(
@@ -589,7 +598,8 @@ async fn answer_hello(
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 session_nonce: handshake.nonce().to_string(),
                 capabilities: ALL_CAPABILITIES.to_vec(),
-                server_id,
+                server_id: about.server_id,
+                egress_mode: Some(about.egress_mode.as_str().to_string()),
             },
         },
     )

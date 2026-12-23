@@ -863,6 +863,14 @@ impl Default for MssqlDriver {
 }
 
 impl DbDriver for MssqlDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, transport::preflight)
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::SqlServer
     }

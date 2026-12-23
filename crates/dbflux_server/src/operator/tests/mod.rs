@@ -29,6 +29,8 @@ mod profile_copy;
 #[cfg(feature = "postgres")]
 mod proxy;
 #[cfg(feature = "postgres")]
+mod relaxed;
+
 mod schema;
 #[cfg(feature = "postgres")]
 mod server_identity;

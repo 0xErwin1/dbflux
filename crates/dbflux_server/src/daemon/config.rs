@@ -18,6 +18,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use dbflux_core::DaemonEgressMode;
 use dbflux_ipc::daemon_socket::{
     AdoptedSocketSpec, DaemonSocketError, UidIdentityMap, current_uid, resolve_group_gid,
 };
@@ -128,6 +129,8 @@ pub struct DaemonSettings {
     proxy_ca_file: Option<PathBuf>,
     /// How much the daemon reports about itself to the project's collector.
     telemetry: crate::telemetry::TelemetryLevel,
+    /// Where the daemon's connections may go; only this file chooses it.
+    egress_mode: DaemonEgressMode,
 }
 
 impl DaemonSettings {
@@ -205,6 +208,15 @@ impl DaemonSettings {
                 }
             })?;
 
+        let egress_mode = match raw.egress.as_deref() {
+            None => DaemonEgressMode::default(),
+            Some(value) => DaemonEgressMode::parse(value).ok_or_else(|| {
+                DaemonStartupError::UnknownEgressMode {
+                    value: value.to_string(),
+                }
+            })?,
+        };
+
         let auto_unlock = raw
             .auto_unlock
             .as_deref()
@@ -225,7 +237,8 @@ impl DaemonSettings {
             .with_carried_directory(raw.carried_directory)
             .with_auto_unlock(auto_unlock)
             .with_proxy_ca_file(raw.proxy_ca_file)
-            .with_telemetry(telemetry))
+            .with_telemetry(telemetry)
+            .with_egress_mode(egress_mode))
     }
 
     /// The part of [`Self::load`] that has no filesystem in it: every uid-collapse
@@ -294,7 +307,17 @@ impl DaemonSettings {
             egress_authority_pem: None,
             proxy_ca_file: None,
             telemetry: crate::telemetry::TelemetryLevel::Basic,
+            egress_mode: DaemonEgressMode::Strict,
         })
+    }
+
+    fn with_egress_mode(mut self, egress_mode: DaemonEgressMode) -> Self {
+        self.egress_mode = egress_mode;
+        self
+    }
+
+    pub fn egress_mode(&self) -> DaemonEgressMode {
+        self.egress_mode
     }
 
     fn with_telemetry(mut self, telemetry: crate::telemetry::TelemetryLevel) -> Self {
@@ -489,8 +512,13 @@ pub enum DaemonStartupError {
     },
     /// `auto_unlock` names a value the daemon does not know (C9'): the only
     /// declaration is a physical TPM.
+    ///
     /// `telemetry` names a level the daemon does not have.
     UnknownTelemetryLevel {
+        value: String,
+    },
+    /// `egress` names a mode the daemon does not have.
+    UnknownEgressMode {
         value: String,
     },
     UnknownAutoUnlock {
@@ -545,6 +573,7 @@ impl fmt::Display for DaemonStartupError {
             | Self::ForbiddenValueSource { .. }
             | Self::UnknownAutoUnlock { .. }
             | Self::UnknownTelemetryLevel { .. }
+            | Self::UnknownEgressMode { .. }
             | Self::UndeclaredStoreCredential { .. }
             | Self::StoreProviderConflict { .. }
             | Self::ProxyCaFile { .. } => self.fmt_store(formatter),
@@ -682,6 +711,10 @@ impl DaemonStartupError {
                 formatter,
                 "telemetry = \"{value}\" is not a level the daemon knows; use \"basic\", \"minimal\" or \"off\""
             ),
+            Self::UnknownEgressMode { value } => write!(
+                formatter,
+                "egress = \"{value}\" is not a mode the daemon knows; use \"strict\" or \"relaxed\""
+            ),
             Self::UnknownAutoUnlock { value } => write!(
                 formatter,
                 "auto_unlock = \"{value}\" is not a declaration the daemon knows; the only one \
@@ -765,6 +798,8 @@ struct RawDaemonConfig {
     /// `"basic"` (default), `"minimal"` or `"off"`.
     #[serde(default = "default_telemetry")]
     telemetry: String,
+    /// `"strict"` (default) or `"relaxed"`.
+    egress: Option<String>,
     operator_uid: u32,
     /// The group the unit gave the agent socket, by name (`SocketGroup=`).
     agents_group: Option<String>,

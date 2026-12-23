@@ -214,6 +214,14 @@ struct FakeDriver {
 }
 
 impl DbDriver for FakeDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        self.real.daemon_egress_refusal(profile, mode)
+    }
+
     fn kind(&self) -> DbKind {
         self.real.kind()
     }
@@ -667,6 +675,8 @@ pub(super) struct ProfileSetup {
     /// Whether the daemon never installs its egress transport, as a wiring
     /// mistake would leave it.
     pub(super) without_egress_transport: bool,
+    /// The daemon's egress mode.
+    pub(super) egress_mode: dbflux_core::DaemonEgressMode,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -940,25 +950,30 @@ impl Harness {
             std::fs::set_permissions(&carried_directory, std::fs::Permissions::from_mode(0o700))
                 .expect("make it private");
         }
-        let transports = Arc::new(
-            crate::daemon::transport::DaemonTransports::new(
-                &state,
-                store.clone(),
-                carried_directory,
-            )
-            .with_proxy_ca_pem(
-                setup
-                    .proxy_row
-                    .as_ref()
-                    .and_then(|row| row.ca_pem.clone())
-                    .map(String::into_bytes),
-            ),
+        let transports = crate::daemon::transport::DaemonTransports::new(
+            &state,
+            store.clone(),
+            carried_directory,
+        )
+        .with_proxy_ca_pem(
+            setup
+                .proxy_row
+                .as_ref()
+                .and_then(|row| row.ca_pem.clone())
+                .map(String::into_bytes),
         );
+        let transports: Arc<dyn dbflux_core::EgressTransport> = match setup.egress_mode {
+            dbflux_core::DaemonEgressMode::Strict => Arc::new(transports),
+            dbflux_core::DaemonEgressMode::Relaxed => {
+                Arc::new(crate::daemon::transport::RelaxedTransports::new(transports))
+            }
+        };
         if !setup.without_egress_transport {
             state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
         }
         let mut server =
-            OperatorServer::new(state, store, DaemonLimits::new(8, Duration::from_secs(120)));
+            OperatorServer::new(state, store, DaemonLimits::new(8, Duration::from_secs(120)))
+                .with_egress_mode(setup.egress_mode);
         if let Some(ttl) = setup.cursor_ttl {
             server = server.with_cursor_ttl(ttl);
         }

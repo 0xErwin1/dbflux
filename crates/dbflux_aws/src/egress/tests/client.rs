@@ -214,3 +214,61 @@ impl dbflux_core::StreamDialer for RefusingDialer {
         }
     }
 }
+
+/// The hop of a daemon in relaxed mode: it connects to loopback and lets the
+/// profile decide about TLS.
+pub(super) struct RelaxedHop;
+
+impl dbflux_core::StreamDialer for RelaxedHop {
+    fn dial(
+        &self,
+        _host: &str,
+        port: u16,
+    ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+        std::net::TcpStream::connect(("127.0.0.1", port))
+            .map(dbflux_core::ProvidedStream::Tcp)
+            .map_err(|error| dbflux_core::DbError::connection_failed(error.to_string()))
+    }
+
+    fn route(&self) -> dbflux_core::TransportRoute {
+        dbflux_core::TransportRoute {
+            kind: dbflux_core::TransportKind::Proxy,
+            via: "test".to_string(),
+        }
+    }
+
+    fn requires_verified_tls(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relaxed_hop_takes_a_plain_http_loopback_endpoint() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buffer = [0_u8; 4096];
+            let _read = stream.read(&mut buffer).unwrap_or(0);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/xml\r\ncontent-length: {}\r\n\r\n{CALLER_IDENTITY}",
+                CALLER_IDENTITY.len()
+            );
+            let _written = stream.write_all(response.as_bytes());
+        }
+    });
+    let endpoint = format!("http://localhost:{port}");
+    let egress = AwsEgress::through(Arc::new(RelaxedHop));
+    egress
+        .check_endpoint(Some(&endpoint))
+        .expect("an http loopback endpoint is allowed");
+
+    let identity = sts_client(&egress, Some(&endpoint))
+        .get_caller_identity()
+        .send()
+        .await
+        .expect("through the hop, in plain http");
+
+    assert_eq!(identity.account(), Some("123456789012"));
+}

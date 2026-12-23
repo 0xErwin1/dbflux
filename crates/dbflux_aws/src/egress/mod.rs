@@ -64,6 +64,9 @@ pub enum CredentialSource {
 #[derive(Clone, Default)]
 pub struct AwsEgress {
     strict: bool,
+    /// A relaxed daemon's strict egress: `http://`, IP and local endpoints
+    /// are accepted, while the credential sources stay checked.
+    relaxed_endpoints: bool,
     dialer: Option<Arc<dyn StreamDialer>>,
     authorities: Vec<Vec<u8>>,
     #[cfg(feature = "test-support")]
@@ -113,12 +116,21 @@ impl AwsEgress {
 
     /// Strict egress through `dialer`, the hop the daemon opened for the
     /// profile. A connection that has a hop is always strict: it exists only
-    /// in daemon mode.
+    /// in daemon mode. A relaxed daemon's hop also accepts any endpoint.
     pub fn through(dialer: Arc<dyn StreamDialer>) -> Self {
         Self {
             strict: true,
+            relaxed_endpoints: !dialer.requires_verified_tls(),
             dialer: Some(dialer),
             ..Self::default()
+        }
+    }
+
+    /// Strict egress with the endpoint rule of this process's daemon mode.
+    fn process_strict() -> Self {
+        Self {
+            relaxed_endpoints: RELAXED_ENDPOINTS.load(Ordering::SeqCst),
+            ..Self::strict()
         }
     }
 
@@ -145,7 +157,7 @@ impl AwsEgress {
         // the profile says: the setting is data a copy or an older store can
         // carry, the daemon's own mode is not.
         if requested || is_daemon_mode() {
-            Ok(Self::strict())
+            Ok(Self::process_strict())
         } else {
             Ok(Self::desktop())
         }
@@ -173,7 +185,9 @@ impl AwsEgress {
     /// the desktop behavior every endpoint is accepted, as it always was.
     pub fn check_endpoint(&self, endpoint: Option<&str>) -> Result<(), DbError> {
         match endpoint {
-            Some(endpoint) if self.strict => check_endpoint(endpoint).map_err(refusal),
+            Some(endpoint) if self.strict && !self.relaxed_endpoints => {
+                check_endpoint(endpoint).map_err(refusal)
+            }
             _ => Ok(()),
         }
     }
@@ -193,8 +207,11 @@ impl AwsEgress {
             Some(dialer) => Route::Through(Arc::clone(dialer)),
             None => Route::Direct,
         };
-        let connector = ProvidedStreamConnector::new(route, tls)
+        let mut connector = ProvidedStreamConnector::new(route, tls)
             .map_err(|error| DbError::connection_failed(error.to_string()))?;
+        if self.relaxed_endpoints {
+            connector = connector.allow_plain_http();
+        }
         Ok(Some(SharedHttpClient::new(EgressHttpClient::new(
             connector,
         ))))
@@ -384,6 +401,16 @@ fn refusal(refusal: EgressRefusal) -> DbError {
 /// egress route.
 static DAEMON_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the daemon's operator chose relaxed egress.
+static RELAXED_ENDPOINTS: AtomicBool = AtomicBool::new(false);
+
+/// Declares that this daemon runs in relaxed egress mode: `http://`, IP and
+/// local endpoints are accepted. The bans on commands and interactive login
+/// stay. It cannot be undone.
+pub fn allow_relaxed_endpoints() {
+    RELAXED_ENDPOINTS.store(true, Ordering::SeqCst);
+}
+
 /// Declares this process a daemon: from now on every AWS call `dbflux_aws`
 /// makes (auth providers, value sources, SSO account listing, RDS IAM tokens)
 /// is strict egress, and what cannot work in a daemon (interactive SSO login)
@@ -402,7 +429,7 @@ pub fn is_daemon_mode() -> bool {
 /// SDK's own behavior on the desktop.
 pub fn process_egress() -> AwsEgress {
     if is_daemon_mode() {
-        AwsEgress::strict()
+        AwsEgress::process_strict()
     } else {
         AwsEgress::desktop()
     }

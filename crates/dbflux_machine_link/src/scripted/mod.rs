@@ -135,6 +135,7 @@ async fn serve(
                         session_nonce: "scripted-nonce".to_string(),
                         capabilities: inner.capabilities.clone(),
                         server_id: Some(SCRIPTED_SERVER_ID.to_string()),
+                        egress_mode: None,
                     },
                     op => {
                         locked(&inner.requests).push(op.clone());

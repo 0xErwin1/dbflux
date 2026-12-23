@@ -167,6 +167,19 @@ impl Default for InfluxDriver {
 // ---------------------------------------------------------------------------
 
 impl DbDriver for InfluxDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            match &hardened.config {
+                DbConfig::InfluxDB { url, .. } => EgressPolicy::strict().check_url(url),
+                _ => Ok(()),
+            }
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::InfluxDB
     }

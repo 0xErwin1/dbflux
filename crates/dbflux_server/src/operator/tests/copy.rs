@@ -1305,3 +1305,33 @@ fn a_client_that_did_not_declare_the_capability_keeps_the_old_refusals() {
         "{reason}"
     );
 }
+
+#[test]
+fn a_relaxed_copy_binds_a_pinned_key_to_the_tunnel_the_daemon_opens_for_any_driver() {
+    let mut mongodb = ConnectionProfile::new("docs", DbConfig::default_mongodb());
+    mongodb.config.assign_ssh_tunnel(
+        Some(dbflux_core::SshTunnelConfig {
+            host: "bastion.example.com".to_string(),
+            port: 22,
+            user: "ops".to_string(),
+            auth_method: dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
+            ssh_config_host: None,
+        }),
+        None,
+    );
+    let copy = |mode| {
+        crate::operator::copy::normalize_copy_in(
+            mode,
+            mongodb.clone(),
+            Vec::new(),
+            Some("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"),
+            Default::default(),
+            &Default::default(),
+        )
+    };
+
+    assert!(copy(dbflux_core::DaemonEgressMode::Strict).is_err());
+    let relaxed = copy(dbflux_core::DaemonEgressMode::Relaxed).expect("accepted");
+    let settings = relaxed.profile.connection_settings.expect("settings");
+    assert!(settings.contains_key("ssh_host_key_pin"));
+}

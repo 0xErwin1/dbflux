@@ -55,6 +55,19 @@ impl Default for PrestoDriver {
 }
 
 impl DbDriver for PrestoDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            match &hardened.config {
+                DbConfig::Presto { url, .. } => dbflux_driver_trino::check_strict_endpoint(url),
+                _ => Ok(()),
+            }
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::Presto
     }

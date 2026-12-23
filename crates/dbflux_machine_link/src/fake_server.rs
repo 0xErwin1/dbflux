@@ -258,6 +258,7 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
                 _ => ALL_CAPABILITIES.to_vec(),
             },
             server_id: Some(FAKE_SERVER_ID.to_string()),
+            egress_mode: Some("relaxed".to_string()),
         },
         (OperatorOp::ExecuteStatement { .. }, Script::NonFiniteRows) => {
             let result = dbflux_core::QueryResult::table(

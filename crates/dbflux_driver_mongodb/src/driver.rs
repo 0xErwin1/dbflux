@@ -262,6 +262,14 @@ impl Default for MongoDriver {
 }
 
 impl DbDriver for MongoDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::relaxed_only_refusal(self, profile, mode)
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::MongoDB
     }

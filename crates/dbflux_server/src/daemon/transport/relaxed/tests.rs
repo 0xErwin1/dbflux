@@ -1,0 +1,281 @@
+//! What the relaxed transport hands a driver for each kind of hop.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use dbflux_core::observability::{EventRecord, EventSink, EventSinkError};
+use dbflux_core::{
+    ConnectionProfile, DbConfig, DbDriver, EgressFailure, EgressTransport, ProxyKind, ProxyProfile,
+    own_listening_tcp_sockets,
+};
+use dbflux_mcp::McpRuntime;
+
+use super::super::sshd_support::hold_the_socket_lock;
+use super::super::{CarriedRoot, DaemonTransports};
+use super::RelaxedTransports;
+use crate::store::SecretStoreHandle;
+
+#[derive(Default)]
+struct RecordedRows(Mutex<Vec<EventRecord>>);
+
+impl EventSink for RecordedRows {
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "test sink: a poisoned mutex makes the recorded rows untrustworthy"
+    )]
+    fn record(&self, event: EventRecord) -> Result<EventRecord, EventSinkError> {
+        self.0.lock().expect("rows").push(event.clone());
+        Ok(event)
+    }
+}
+
+/// An HTTP CONNECT proxy that answers every tunnel by echoing what it reads.
+fn echo_proxy() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || echo(stream));
+        }
+    });
+    port
+}
+
+fn echo(stream: TcpStream) -> Option<()> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut writer = stream;
+    let mut line = String::new();
+    while line != "\r\n" {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+    }
+    writer
+        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .ok()?;
+    let mut buffer = [0_u8; 1024];
+    loop {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            return Some(());
+        }
+        writer.write_all(buffer.get(..read)?).ok()?;
+    }
+}
+
+struct Fixture {
+    transports: DaemonTransports,
+    rows: Arc<RecordedRows>,
+    proxy_id: uuid::Uuid,
+    _scratch: tempfile::TempDir,
+}
+
+fn fixture() -> Fixture {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let database = scratch.path().join("dbflux.db");
+    dbflux_storage::StorageRuntime::for_path(database.clone()).expect("profile database");
+    let mut proxy = ProxyProfile::new("corp-proxy", ProxyKind::Http);
+    proxy.host = "127.0.0.1".to_string();
+    proxy.port = echo_proxy();
+    dbflux_app::config_loader::save_proxy_profile_at(&database, &proxy).expect("save the proxy");
+
+    let audit = dbflux_audit::AuditService::new_sqlite(scratch.path().join("audit.sqlite"))
+        .expect("audit service");
+    let runtime = McpRuntime::new(
+        audit,
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+    );
+    let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
+    drivers.insert(
+        "postgres".to_string(),
+        Arc::new(dbflux_driver_postgres::PostgresDriver::new()),
+    );
+    drivers.insert(
+        "mongodb".to_string(),
+        Arc::new(dbflux_driver_mongodb::MongoDriver::new()),
+    );
+    #[cfg(feature = "redis")]
+    drivers.insert(
+        "redis".to_string(),
+        Arc::new(dbflux_driver_redis::RedisDriver::new()),
+    );
+    let rows = Arc::new(RecordedRows::default());
+    let sink: Arc<dyn EventSink> = rows.clone();
+    Fixture {
+        transports: DaemonTransports {
+            store: SecretStoreHandle::open(scratch.path().join("store.bin")),
+            profile_store_path: Some(database),
+            drivers: Arc::new(drivers),
+            runtime: Arc::new(tokio::sync::RwLock::new(runtime)),
+            known_hosts: Some(scratch.path().join("known_hosts")),
+            proxy_ca_pem: None,
+            carried_root: CarriedRoot::at(scratch.path().join("carried")),
+            directories: Default::default(),
+            audit_sink: Some(sink),
+        },
+        rows,
+        proxy_id: proxy.id,
+        _scratch: scratch,
+    }
+}
+
+fn proxied(config: DbConfig, proxy_id: uuid::Uuid) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("proxied", config);
+    profile.proxy_profile_id = Some(proxy_id);
+    profile
+}
+
+fn mongodb() -> DbConfig {
+    let mut config = DbConfig::default_mongodb();
+    if let DbConfig::MongoDB { host, .. } = &mut config {
+        *host = "db.internal".to_string();
+    }
+    config
+}
+
+fn round_trip(port: u16) {
+    let mut client = TcpStream::connect(("127.0.0.1", port)).expect("the forwarding port");
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("timeout");
+    client.write_all(b"ping").expect("write");
+    let mut answer = [0_u8; 4];
+    client.read_exact(&mut answer).expect("read");
+    assert_eq!(&answer, b"ping");
+}
+
+#[test]
+fn a_driver_without_streams_gets_an_audited_forwarding_port_for_the_life_of_the_hop() {
+    let _sockets = hold_the_socket_lock();
+    let fixture = fixture();
+    let profile = proxied(mongodb(), fixture.proxy_id);
+
+    let strict = fixture.transports.plan(&profile, "operator-uid-1");
+    assert!(
+        matches!(&strict, Err(EgressFailure::Unverifiable(reason)) if reason.contains("provided stream")),
+        "strict opens no port"
+    );
+
+    let relaxed = RelaxedTransports::new(fixture.transports);
+    let before = own_listening_tcp_sockets();
+    let plan = relaxed.plan(&profile, "operator-uid-1").expect("a plan");
+
+    assert_eq!(plan.profile.proxy_profile_id, None);
+    let (host, port) = plan.profile.config.host_port().expect("a target");
+    assert_eq!(host, "127.0.0.1");
+    let lease = plan.dialer.expect("the hop is held");
+    assert!(lease.driver_uses_own_sockets());
+    round_trip(port);
+    let rows = fixture.rows.0.lock().expect("rows");
+    assert_eq!(rows.len(), 1, "one row for the hop");
+    assert!(
+        rows[0].summary.contains("db.internal"),
+        "{}",
+        rows[0].summary
+    );
+    drop(rows);
+
+    drop(lease);
+    assert_eq!(own_listening_tcp_sockets(), before, "the port went with it");
+}
+
+#[test]
+fn a_driver_that_takes_a_stream_keeps_it_and_opens_no_port() {
+    let _sockets = hold_the_socket_lock();
+    let fixture = fixture();
+    let profile = proxied(DbConfig::default_postgres(), fixture.proxy_id);
+
+    let strict = fixture
+        .transports
+        .plan(&profile, "operator-uid-1")
+        .expect("strict plan");
+    assert!(strict.dialer.expect("a stream").requires_verified_tls());
+
+    let relaxed = RelaxedTransports::new(fixture.transports);
+    let before = own_listening_tcp_sockets();
+    let plan = relaxed.plan(&profile, "operator-uid-1").expect("a plan");
+
+    let dialer = plan.dialer.expect("a stream");
+    assert!(!dialer.requires_verified_tls());
+    assert!(!dialer.driver_uses_own_sockets());
+    assert_eq!(plan.profile.config, profile.config);
+    assert_eq!(own_listening_tcp_sockets(), before);
+}
+
+#[test]
+fn a_direct_profile_has_no_dialer_in_relaxed() {
+    let relaxed = RelaxedTransports::new(fixture().transports);
+    let profile = ConnectionProfile::new("direct", mongodb());
+
+    let plan = relaxed.plan(&profile, "operator-uid-1").expect("a plan");
+
+    assert!(plan.dialer.is_none());
+    assert_eq!(plan.profile.config, profile.config);
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_redis_shape_one_stream_cannot_carry_is_forwarded() {
+    let _sockets = hold_the_socket_lock();
+    let fixture = fixture();
+    let proxy_id = fixture.proxy_id;
+    let relaxed = RelaxedTransports::new(fixture.transports);
+
+    for (topology, ssl_mode) in [
+        (Some("cluster"), None),
+        (Some("sentinel"), None),
+        (None, Some("on")),
+    ] {
+        let mut config = DbConfig::default_redis();
+        if let DbConfig::Redis {
+            topology: declared,
+            ssl_mode: mode,
+            ..
+        } = &mut config
+        {
+            *declared = topology.map(str::to_string);
+            *mode = ssl_mode.map(str::to_string);
+        }
+
+        let plan = relaxed
+            .plan(&proxied(config, proxy_id), "operator-uid-1")
+            .expect("a plan");
+
+        let lease = plan.dialer.expect("the hop is held");
+        assert!(lease.driver_uses_own_sockets(), "{topology:?} {ssl_mode:?}");
+        round_trip(plan.profile.config.host_port().expect("a target").1);
+    }
+}
+
+#[test]
+#[ignore = "needs sshd and ssh-keygen on the machine"]
+fn a_relaxed_tunnel_still_refuses_a_bastion_key_nothing_recorded() {
+    use super::super::sshd_support::Sshd;
+
+    let _sockets = hold_the_socket_lock();
+    let sshd = Sshd::start();
+    let relaxed = RelaxedTransports::new(fixture().transports);
+    let mut profile = ConnectionProfile::new("tunnelled", mongodb());
+    profile.config.assign_ssh_tunnel(
+        Some(dbflux_core::SshTunnelConfig {
+            host: "127.0.0.1".to_string(),
+            port: sshd.port,
+            user: Sshd::user(),
+            auth_method: dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
+            ssh_config_host: None,
+        }),
+        None,
+    );
+    let before = own_listening_tcp_sockets();
+
+    let refusal = relaxed.plan(&profile, "operator-uid-1");
+
+    assert!(
+        matches!(&refusal, Err(EgressFailure::Failed(reason)) if reason.contains("host key")),
+        "never trusted on first use"
+    );
+    assert_eq!(own_listening_tcp_sockets(), before);
+}
