@@ -25,6 +25,9 @@ pub enum StorageError {
     #[error("migration {kind} verification failed: {details}")]
     Migration { kind: String, details: String },
 
+    #[error("change tracking is enabled for space {enabled}, not {requested}")]
+    TrackingSpaceMismatch { enabled: String, requested: String },
+
     /// A configuration list could not be read at startup. `list` names it
     /// (for example "connection profiles") so the report says what failed.
     #[error("could not read the {list} from storage: {source}")]
@@ -118,6 +121,9 @@ impl From<StorageError> for dbflux_core::DbError {
             StorageError::Migration { kind, details } => dbflux_core::DbError::InvalidProfile(
                 format!("migration {} failed: {}", kind, details),
             ),
+            mismatch @ StorageError::TrackingSpaceMismatch { .. } => {
+                dbflux_core::DbError::InvalidProfile(mismatch.to_string())
+            }
             config_read @ StorageError::ConfigRead { .. } => {
                 dbflux_core::DbError::InvalidProfile(config_read.to_string())
             }

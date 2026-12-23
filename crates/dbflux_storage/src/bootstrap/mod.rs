@@ -5,6 +5,7 @@ use std::sync::Arc;
 use log::info;
 
 use crate::artifacts::ArtifactStore;
+use crate::change_tracking::ChangeTracking;
 use crate::error::StorageError;
 use crate::migrations::MigrationRegistry;
 use crate::paths;
@@ -198,6 +199,7 @@ impl StorageRuntime {
         let registry = MigrationRegistry::new();
         registry.run_all(&dbflux_conn)?;
         crate::sqlite::set_foreign_keys(&dbflux_conn, true)?;
+        crate::change_tracking::restore_triggers(&dbflux_conn)?;
 
         // Sidecars created lazily on the first migration write; secure them now.
         paths::secure_db_sidecars(&dbflux_db_path)?;
@@ -459,6 +461,11 @@ impl StorageRuntime {
         use std::sync::Mutex;
         let conn = self.open_dbflux_db()?;
         Ok(SavedFiltersRepository::new(Arc::new(Mutex::new(conn))))
+    }
+
+    /// Creates the change tracking used by sync, over its own connection.
+    pub fn change_tracking(&self) -> Result<ChangeTracking, StorageError> {
+        Ok(ChangeTracking::new(self.open_dbflux_db()?))
     }
 
     /// Creates a shared `Arc<Mutex<Connection>>` for the viz repositories.

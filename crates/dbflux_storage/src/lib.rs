@@ -1,5 +1,6 @@
 pub mod artifacts;
 pub mod bootstrap;
+pub mod change_tracking;
 pub mod error;
 pub(crate) mod migrations;
 pub mod paths;
@@ -13,6 +14,7 @@ pub mod test_support;
 
 pub use artifacts::ArtifactStore;
 pub use bootstrap::{SharedRepositories, StorageRuntime};
+pub use change_tracking::{ChangeTracking, PendingChange};
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{
     AppendAuditEvent, AppendAuditEventExtended, AuditAggregateParams, AuditEventDto,
