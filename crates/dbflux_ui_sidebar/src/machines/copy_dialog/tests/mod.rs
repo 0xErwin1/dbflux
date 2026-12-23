@@ -867,3 +867,31 @@ fn a_refused_copy_counts_nothing(cx: &mut TestAppContext) {
             .is_none()
     );
 }
+
+/// A file named inside a sentence keeps the case the sentence needs: the
+/// refusal reads "cannot use the file for the proxy CA certificate", not
+/// "for the Proxy CA certificate", and every language names every kind.
+#[::core::prelude::v1::test]
+fn files_are_named_in_the_case_a_sentence_needs() {
+    use super::refusal_text::file_in_sentence_key;
+    use dbflux_core::CarriedFileKind;
+
+    assert_eq!(
+        dbflux_i18n::translate_in("en", file_in_sentence_key(CarriedFileKind::ProxyCa)),
+        "proxy CA certificate"
+    );
+    assert_eq!(
+        dbflux_i18n::translate_in("es", file_in_sentence_key(CarriedFileKind::SshPrivateKey)),
+        "clave privada SSH"
+    );
+
+    for kind in CarriedFileKind::ALL {
+        for locale in ["en", "es", "ko", "zh_Hans"] {
+            let name = dbflux_i18n::translate_in(locale, file_in_sentence_key(kind));
+            assert!(
+                !name.is_empty() && !name.starts_with("machines."),
+                "{locale} has no sentence name for {kind:?}: {name}"
+            );
+        }
+    }
+}

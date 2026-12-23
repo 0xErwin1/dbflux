@@ -87,16 +87,35 @@ pub(super) fn refusal_text(refusal: &Refusal) -> (String, String) {
     }
 }
 
-/// The title of a refused file: the row's label, so it can be found above.
+/// The title of a refused file, naming the file as its row does.
 fn file_refusal_title(field: &str) -> String {
     let file = dbflux_core::CarriedFileKind::ALL
         .into_iter()
         .find(|kind| dbflux_machine_link::field_of(*kind) == field)
         .map_or_else(
             || field.to_string(),
-            |kind| dbflux_i18n::t!(file_title_key(kind)),
+            |kind| dbflux_i18n::t!(file_in_sentence_key(kind)),
         );
     dbflux_i18n::t!("machines.copy.refusal.file_title", file = file)
+}
+
+/// How a file that travels is named inside a sentence: the row title in the
+/// case the sentence needs ("the proxy CA certificate", not "the Proxy CA
+/// certificate").
+pub(super) fn file_in_sentence_key(kind: dbflux_core::CarriedFileKind) -> &'static str {
+    match kind {
+        dbflux_core::CarriedFileKind::SshPrivateKey => {
+            "machines.copy.file_in_sentence.ssh_private_key"
+        }
+        dbflux_core::CarriedFileKind::TlsClientKey => {
+            "machines.copy.file_in_sentence.tls_client_key"
+        }
+        dbflux_core::CarriedFileKind::TlsClientCert => {
+            "machines.copy.file_in_sentence.tls_client_cert"
+        }
+        dbflux_core::CarriedFileKind::TlsRootCa => "machines.copy.file_in_sentence.tls_root_ca",
+        dbflux_core::CarriedFileKind::ProxyCa => "machines.copy.file_in_sentence.proxy_ca",
+    }
 }
 
 /// The row title of a file that travels, by what it is.

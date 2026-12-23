@@ -15,7 +15,7 @@ use gpui_component::ActiveTheme;
 
 use super::CopyConnectionDialog;
 use super::files::RowState;
-use super::refusal_text::file_title_key;
+use super::refusal_text::{file_in_sentence_key, file_title_key};
 use super::view::lead_sentence;
 
 const COPY_CHOICE: &str = "copy";
@@ -197,7 +197,7 @@ impl CopyConnectionDialog {
         let (danger, warning, muted) = (theme.danger, theme.warning, theme.muted_foreground);
         let label = dbflux_i18n::t!(
             "machines.copy.file.path_label",
-            file = dbflux_i18n::t!(file_title_key(kind)),
+            file = dbflux_i18n::t!(file_in_sentence_key(kind)),
             machine = machine
         );
         let input = div()
@@ -303,7 +303,7 @@ impl CopyConnectionDialog {
             Some(kind) => dbflux_i18n::t!(
                 "machines.copy.file.refused_title",
                 machine = machine,
-                file = dbflux_i18n::t!(file_title_key(kind))
+                file = dbflux_i18n::t!(file_in_sentence_key(kind))
             ),
             None => dbflux_i18n::t!(
                 "machines.copy.file.refused_title_unnamed",

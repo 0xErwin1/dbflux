@@ -7570,6 +7570,12 @@ machines:
       refused_body: "未复制任何内容。请修复 %{machine} 上的文件后重新复制、修改路径，或选择“复制此文件”。服务器服务看不到 /home、/root 或 /tmp 下的文件。"
       proxy_ca_unsupported_title: "%{machine} 无法接收代理 CA 证书"
       proxy_ca_unsupported_body: "未复制任何内容。%{machine} 运行的是较旧版本的 DBFlux 服务器。请更新服务器，或从代理中移除 CA 证书，或在服务器上设置 proxy_ca_file。"
+    file_in_sentence:
+      ssh_private_key: "SSH 私钥"
+      tls_client_key: "TLS 客户端密钥"
+      tls_client_cert: "TLS 客户端证书"
+      tls_root_ca: "TLS 根 CA"
+      proxy_ca: "代理 CA 证书"
     file_line: "%{path} · 文件内容绑定到此配置并存入机器的密钥存储，路径留在本机"
     tunnel_title: "已保存的 SSH 隧道"
     tunnel_line: "%{name} · %{endpoint} · 内嵌"
