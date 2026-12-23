@@ -696,6 +696,9 @@ impl MongoDriver {
             )
         };
         let mut options = options.map_err(|e| format_mongo_uri_error(&e, base_uri))?;
+        if let Some(credential) = options.credential.as_mut() {
+            crate::aws_iam::bind_daemon_credentials(credential);
+        }
         apply_default_app_name(&mut options);
 
         let client =

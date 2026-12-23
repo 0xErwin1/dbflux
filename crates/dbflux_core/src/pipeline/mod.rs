@@ -251,6 +251,57 @@ pub async fn run_pipeline_observed(
     state_tx: &StateSender,
     observer: Option<&ResolvedValueObserver>,
 ) -> Result<PipelineOutput, PipelineError> {
+    let (auth_session, resolved_profile, resolved_password) =
+        run_value_stages(&mut input, state_tx, observer).await?;
+    let cancel = &input.cancel;
+
+    // --- Stage 3: Open access ---
+    let access_kind = resolved_profile
+        .access_kind
+        .clone()
+        .unwrap_or(AccessKind::Direct);
+
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
+    let _ = state_tx.send(PipelineState::OpeningAccess {
+        method_label: access_kind_label(&access_kind),
+    });
+
+    let (remote_host, remote_port) = if let Some(auth) = input.generated_password {
+        auth.remote_endpoint(&resolved_profile)
+            .map_err(PipelineError::access)?
+    } else {
+        resolved_profile
+            .config
+            .host_port()
+            .map(|(h, p)| (h.to_string(), p))
+            .unwrap_or_else(|| ("localhost".to_string(), 0))
+    };
+
+    let access_handle = input
+        .access_manager
+        .open(&access_kind, &remote_host, remote_port)
+        .await
+        .map_err(PipelineError::access)?;
+
+    cancel.check_pipeline()?;
+
+    Ok(PipelineOutput {
+        resolved_profile,
+        resolved_password,
+        auth_session,
+        access_handle,
+    })
+}
+
+/// Runs authentication and value resolution, the stages before access.
+async fn run_value_stages(
+    input: &mut PipelineInput,
+    state_tx: &StateSender,
+    observer: Option<&ResolvedValueObserver>,
+) -> Result<(Option<AuthSession>, ConnectionProfile, Option<SecretString>), PipelineError> {
     let cancel = &input.cancel;
     if input.generated_password.is_some() {
         input.profile.value_refs.remove("password");
@@ -323,46 +374,25 @@ pub async fn run_pipeline_observed(
 
     cancel.check_pipeline()?;
 
-    // --- Stage 3: Open access ---
+    Ok((auth_session, resolved_profile, resolved_password))
+}
 
-    let access_kind = resolved_profile
-        .access_kind
-        .clone()
-        .unwrap_or(AccessKind::Direct);
-
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "legacy discard; handle the Result with ?, log_err or report_error"
-    )]
-    let _ = state_tx.send(PipelineState::OpeningAccess {
-        method_label: access_kind_label(&access_kind),
-    });
-
-    let (remote_host, remote_port) = if let Some(auth) = input.generated_password {
-        auth.remote_endpoint(&resolved_profile)
-            .map_err(PipelineError::access)?
-    } else {
-        resolved_profile
-            .config
-            .host_port()
-            .map(|(h, p)| (h.to_string(), p))
-            .unwrap_or_else(|| ("localhost".to_string(), 0))
-    };
-
-    let access_handle = input
-        .access_manager
-        .open(&access_kind, &remote_host, remote_port)
-        .await
-        .map_err(PipelineError::access)?;
-
-    cancel.check_pipeline()?;
-
-    Ok(PipelineOutput {
-        resolved_profile,
-        resolved_password,
-        auth_session,
-        access_handle,
-    })
+/// The profile with its value refs applied, for a caller that must know the
+/// resolved address before it decides how to reach it. The password ref is
+/// neither read nor removed: the pipeline run that follows resolves it.
+pub async fn resolve_pipeline_values(
+    mut input: PipelineInput,
+    state_tx: &StateSender,
+) -> Result<ConnectionProfile, PipelineError> {
+    let password_ref = input.profile.value_refs.remove("password");
+    let (_, mut resolved, _) = run_value_stages(&mut input, state_tx, None).await?;
+    resolved.value_refs.clear();
+    if let Some(value_ref) = password_ref {
+        resolved
+            .value_refs
+            .insert("password".to_string(), value_ref);
+    }
+    Ok(resolved)
 }
 
 // ---------------------------------------------------------------------------

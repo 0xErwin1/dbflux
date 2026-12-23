@@ -185,9 +185,10 @@ impl AwsEgress {
     /// the desktop behavior every endpoint is accepted, as it always was.
     pub fn check_endpoint(&self, endpoint: Option<&str>) -> Result<(), DbError> {
         match endpoint {
-            Some(endpoint) if self.strict && !self.relaxed_endpoints => {
-                check_endpoint(endpoint).map_err(refusal)
+            Some(endpoint) if self.relaxed_endpoints => {
+                guard::check_relaxed_endpoint(endpoint).map_err(refusal)
             }
+            Some(endpoint) if self.strict => check_endpoint(endpoint).map_err(refusal),
             _ => Ok(()),
         }
     }

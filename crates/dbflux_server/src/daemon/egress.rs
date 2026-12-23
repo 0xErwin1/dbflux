@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use dbflux_core::daemon_egress::{
     HopViolation, TUNNEL_LOOPBACK_EXCEPTION_SETTING, hop_violation, lift_verified_tls,
-    loopback_exception_applies, require_verified_tls,
+    loopback_exception_applies, mongodb_host_refusal, require_verified_tls,
 };
 use dbflux_core::{
     ConnectionProfile, DaemonEgressMode, DbDriver, DriverCapabilities, ProfileManager,
@@ -344,6 +344,9 @@ pub(crate) fn admit_profile(
     profile: &mut ConnectionProfile,
     mode: DaemonEgressMode,
 ) -> Result<(), String> {
+    if let Some(reason) = mongodb_host_refusal(&profile.config) {
+        return Err(reason);
+    }
     match mode {
         DaemonEgressMode::Strict => {
             harden_profile(profile).map_err(|refusal| refusal.routed_through(drivers).to_string())

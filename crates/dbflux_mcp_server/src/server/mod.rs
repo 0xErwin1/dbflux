@@ -1459,6 +1459,10 @@ impl McpConnectionFactory {
         )
         .await?;
 
+        let profile = self
+            .resolve_before_planning(profile, driver.as_ref())
+            .await?;
+
         // A daemon reaches the database through a stream it hands the driver,
         // never through a listener (C6): the hop is taken out of the profile
         // here, before the pipeline could try to open it.
@@ -1483,6 +1487,33 @@ impl McpConnectionFactory {
                 }
             }
         }
+    }
+
+    /// A daemon plans the hop for the address the profile resolves to, as the
+    /// operator path does: a ref resolved after the plan would replace the
+    /// address the hop was opened and audited for.
+    async fn resolve_before_planning(
+        &self,
+        profile: dbflux_core::ConnectionProfile,
+        driver: &dyn dbflux_core::DbDriver,
+    ) -> Result<dbflux_core::ConnectionProfile, String> {
+        let names_more_than_a_password = profile.value_refs.keys().any(|field| field != "password");
+        if !self.state.egress.is_daemon() || !names_more_than_a_password {
+            return Ok(profile);
+        }
+        let pipeline_input = self.build_pipeline_input(profile, driver).await?;
+        let cancel = pipeline_input.cancel.clone();
+        let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
+        run_with_stage_deadline(
+            async move {
+                dbflux_core::pipeline::resolve_pipeline_values(pipeline_input, &state_tx).await
+            },
+            state_rx,
+            &self.deadlines,
+            &cancel,
+        )
+        .await?
+        .map_err(|error| format!("Pipeline stage '{}': {}", error.stage, error.source))
     }
 
     /// Asks the daemon's egress transport how the profile reaches its
@@ -1538,6 +1569,7 @@ impl McpConnectionFactory {
         // with no password at all. The GUI applies the same fallback.
         let keyring_password =
             DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?.password;
+        let planned_address = dialer.as_ref().map(|_| dialled_address(&profile.config));
         let pipeline_input = self.build_pipeline_input(profile, driver.as_ref()).await?;
         let cancel = pipeline_input.cancel.clone();
         let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
@@ -1552,6 +1584,14 @@ impl McpConnectionFactory {
 
         let mut profile = pipeline_output.resolved_profile;
         let access_handle = pipeline_output.access_handle;
+
+        if planned_address.is_some_and(|planned| planned != dialled_address(&profile.config)) {
+            return Err(
+                "a value ref would replace the address the connection's hop was planned for, so \
+                 the connection is refused"
+                    .to_string(),
+            );
+        }
 
         if access_handle.is_tunneled() {
             driver.redirect_to_tunnel(&mut profile, access_handle.local_port());
@@ -1820,6 +1860,12 @@ impl McpConnectionFactory {
 pub(crate) struct DatabaseContext {
     pub(crate) current_database: Option<String>,
     pub(crate) databases: Vec<String>,
+}
+
+fn dialled_address(config: &dbflux_core::DbConfig) -> Option<(String, u16)> {
+    config
+        .host_port()
+        .map(|(host, port)| (host.to_string(), port))
 }
 
 /// Main DBFlux MCP Server
@@ -2551,6 +2597,7 @@ mod tests {
     mod client_isolation;
     mod daemon_hooks;
     mod execution_cancellation;
+    mod relaxed_refs;
     #[cfg(unix)]
     mod shutdown;
 
@@ -2587,6 +2634,8 @@ mod tests {
         inner: FakeDriver,
         invocations: Arc<Mutex<Vec<ConnectInvocation>>>,
         transported: Arc<Mutex<Vec<TransportedConnection>>>,
+        /// The profiles of the connections made without pipeline overrides.
+        direct: Arc<Mutex<Vec<ConnectionProfile>>>,
         event_trace: Option<std::path::PathBuf>,
         connect_delay: Option<Duration>,
         connect_gate: Option<ConnectGate>,
@@ -2633,6 +2682,7 @@ mod tests {
                 connect_delay: None,
                 connect_gate: None,
                 transported: Arc::default(),
+                direct: Arc::default(),
             }
         }
 
@@ -2718,6 +2768,9 @@ mod tests {
             ssh_secret: Option<&SecretString>,
         ) -> Result<Box<dyn Connection>, dbflux_core::DbError> {
             self.record_connection();
+            if let Ok(mut direct) = self.direct.lock() {
+                direct.push(profile.clone());
+            }
             self.inner
                 .connect_with_secrets(profile, password, ssh_secret)
         }

@@ -149,3 +149,94 @@ fn named_identity_is_required_at_connect_and_tunnels_fail_closed() {
     assert!(MongoIam.remote_endpoint(&profile).is_err());
     assert!(parse(uri, Some(&profile)).is_err());
 }
+
+#[cfg(feature = "aws")]
+const CHILD_PROCESS: &str = "DBFLUX_MONGODB_TEST_CHILD";
+
+/// Runs `test` again in a child process with `environment` and no other AWS
+/// variable, so that the process-wide daemon flag stays out of this one.
+#[cfg(feature = "aws")]
+fn in_a_child_process(test: &str, environment: &[(&str, &std::path::Path)]) {
+    let executable = std::env::current_exe().expect("this test binary");
+    let mut command = std::process::Command::new(executable);
+    command.args([test, "--exact", "--nocapture"]);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("AWS_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env(CHILD_PROCESS, "1")
+        .env("AWS_EC2_METADATA_DISABLED", "true");
+    command.envs(environment.iter().copied());
+    let output = command.output().expect("the child process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(feature = "aws")]
+#[test]
+fn a_daemon_never_leaves_mongodb_iam_to_the_sdk_default_loader() {
+    use aws_credential_types::provider::ProvideCredentials;
+
+    const NAME: &str =
+        "aws_iam::tests::a_daemon_never_leaves_mongodb_iam_to_the_sdk_default_loader";
+    if std::env::var_os(CHILD_PROCESS).is_none() {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let marker = scratch.path().join("ran");
+        let config = scratch.path().join("config");
+        std::fs::write(
+            &config,
+            format!(
+                "[default]\ncredential_process = touch {}\n",
+                marker.display()
+            ),
+        )
+        .expect("write the shared config");
+        let credentials = scratch.path().join("credentials");
+        in_a_child_process(
+            NAME,
+            &[
+                ("HOME", scratch.path()),
+                ("AWS_CONFIG_FILE", &config),
+                ("AWS_SHARED_CREDENTIALS_FILE", &credentials),
+            ],
+        );
+        assert!(!marker.exists(), "credential_process must never run");
+        return;
+    }
+
+    let driver = MongoDriver::new();
+    let profile = ConnectionProfile::new("iam", driver.build_config(&fields(SRV)).unwrap());
+    let desktop = parse(SRV, Some(&profile)).unwrap();
+    assert!(
+        desktop
+            .credential
+            .unwrap()
+            .aws_credential_provider
+            .is_none(),
+        "the desktop keeps the driver's default chain"
+    );
+
+    dbflux_aws::egress::enter_daemon_mode();
+    let parsed = parse(SRV, Some(&profile)).unwrap();
+    let provider = parsed
+        .credential
+        .unwrap()
+        .aws_credential_provider
+        .expect("no provider: the driver would call aws_config::load_defaults");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let error = runtime
+        .block_on(provider.provide_credentials())
+        .expect_err("a credential_process is refused in a daemon");
+    let chain = format!("{error:?}");
+    assert!(chain.contains("credential_process"), "{chain}");
+}

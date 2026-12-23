@@ -126,3 +126,54 @@ fn relaxed_still_refuses_a_file_path_driver() {
 
     assert!(reason.contains("sqlite"), "{reason}");
 }
+
+fn mongodb_with_host(value: &str) -> ConnectionProfile {
+    let mut config = DbConfig::default_mongodb();
+    if let DbConfig::MongoDB { host, .. } = &mut config {
+        *host = value.to_string();
+    }
+    ConnectionProfile::new("docs", config)
+}
+
+#[test]
+fn a_mongodb_host_that_would_end_the_uri_host_is_refused_on_arrival_in_both_modes() {
+    for host in [
+        "db.internal/?tlsCAFile=/etc/passwd&x=",
+        "db.internal?tls=false",
+        "a&b",
+        "user@db.internal",
+        "db.internal#x",
+        "db internal",
+        "db.internal\n",
+    ] {
+        for mode in [DaemonEgressMode::Strict, DaemonEgressMode::Relaxed] {
+            let reason = admit_profile(&drivers(), &mut mongodb_with_host(host), mode)
+                .expect_err("refused on arrival");
+            assert!(reason.contains("'host'"), "{host:?} {mode:?}: {reason}");
+        }
+    }
+    admit_profile(
+        &drivers(),
+        &mut mongodb_with_host("db-1.internal"),
+        DaemonEgressMode::Relaxed,
+    )
+    .expect("a host name");
+}
+
+#[test]
+fn the_real_sqlite_driver_is_refused_in_relaxed_on_arrival() {
+    let mut drivers = drivers();
+    drivers.insert(
+        "sqlite".to_string(),
+        Arc::new(dbflux_driver_sqlite::SqliteDriver::new()),
+    );
+    let mut sqlite = ConnectionProfile::new("file", DbConfig::default_sqlite());
+
+    let reason = admit_profile(&drivers, &mut sqlite, DaemonEgressMode::Relaxed)
+        .expect_err("a file path on the server is not served");
+
+    assert!(
+        reason.contains("does not serve the driver 'sqlite'"),
+        "{reason}"
+    );
+}

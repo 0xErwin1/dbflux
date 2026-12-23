@@ -51,6 +51,43 @@ pub enum HopViolation {
     NeedsProvidedStream { hop: &'static str },
 }
 
+/// The one host a proxy or tunnel leads to, `None` when the daemon cannot give
+/// the profile's hop one. The plan and the preflight both ask this. In relaxed
+/// mode, a driver that takes no stream for this profile is forwarded to its
+/// configured address.
+pub fn hop_target(
+    config: &DbConfig,
+    mode: DaemonEgressMode,
+    takes_this_profile: bool,
+) -> Option<&str> {
+    if mode == DaemonEgressMode::Relaxed && !takes_this_profile {
+        listener_target(config).map(|(host, _)| host)
+    } else {
+        config.single_dial_host()
+    }
+}
+
+/// Why a machine refuses the MongoDB `host` field, in either mode: the driver
+/// puts it unescaped into the connection URI, where these characters end the
+/// host part and start options such as `tlsCAFile`.
+pub fn mongodb_host_refusal(config: &DbConfig) -> Option<String> {
+    let DbConfig::MongoDB {
+        use_uri: false,
+        host,
+        ..
+    } = config
+    else {
+        return None;
+    };
+    host.chars()
+        .any(|character| "/?&@#".contains(character) || character.is_whitespace())
+        .then(|| {
+            "a machine refuses the MongoDB 'host' field: it holds '/', '?', '&', '@', '#' or \
+             whitespace, which end the host part of the connection URI; name only the host"
+                .to_string()
+        })
+}
+
 /// The hop rule. `takes_stream` says whether the driver can run over a stream
 /// the daemon provides.
 pub fn hop_violation(
@@ -156,7 +193,9 @@ pub fn relaxed_only_refusal<D: DbDriver + ?Sized>(
 ) -> Option<String> {
     match mode {
         DaemonEgressMode::Strict => ungated_refusal(driver, profile, mode),
-        DaemonEgressMode::Relaxed => hop_reason(driver, profile, mode),
+        DaemonEgressMode::Relaxed => {
+            mongodb_host_refusal(&profile.config).or_else(|| hop_reason(driver, profile, mode))
+        }
     }
 }
 
@@ -167,6 +206,9 @@ pub fn ungated_refusal<D: DbDriver + ?Sized>(
     profile: &ConnectionProfile,
     mode: DaemonEgressMode,
 ) -> Option<String> {
+    if let Some(reason) = mongodb_host_refusal(&profile.config) {
+        return Some(reason);
+    }
     if mode == DaemonEgressMode::Strict && loopback_exception_applies(profile) {
         return hop_reason(driver, profile, mode);
     }
@@ -186,7 +228,7 @@ fn hop_reason<D: DbDriver + ?Sized>(
         .metadata()
         .capabilities
         .contains(DriverCapabilities::PROVIDED_STREAM);
-    hop_violation(profile, mode, takes_stream).map(|violation| match violation {
+    let violation = hop_violation(profile, mode, takes_stream).map(|violation| match violation {
         HopViolation::Ambiguous => format!(
             "a machine in {} mode does not chain a proxy and an SSH tunnel: keep one of them",
             mode.as_str()
@@ -196,5 +238,19 @@ fn hop_reason<D: DbDriver + ?Sized>(
              would need a local port",
             profile.driver_id()
         ),
+    });
+    violation.or_else(|| {
+        let hop = profile.names_a_proxy() || profile.names_an_ssh_tunnel();
+        // A database profile naming a saved tunnel has a host: the copy inlines
+        // the tunnel. A configuration with no host has nowhere to put it.
+        let target = hop_target(&profile.config, mode, driver.takes_provided_stream(profile));
+        (hop && target.is_none()).then(|| {
+            format!(
+                "a machine in {} mode cannot reach the driver '{}' through a proxy or tunnel: it \
+                 leads to one host and port, and this profile names none",
+                mode.as_str(),
+                profile.driver_id()
+            )
+        })
     })
 }

@@ -195,3 +195,34 @@ fn a_relaxed_hop_speaks_plain_http_to_a_loopback_endpoint() {
         .expect("body");
     assert_eq!(body, "ok");
 }
+
+#[test]
+fn a_relaxed_daemon_still_refuses_metadata_addresses() {
+    let relaxed = EgressPolicy::through(Arc::new(RelaxedHop));
+
+    for endpoint in [
+        "http://169.254.169.254",
+        "https://169.254.170.2/",
+        "http://2852039166",
+        "http://0xA9FEA9FE",
+        "http://[fe80::1]:8123",
+        "http://[::ffff:169.254.169.254]",
+        "http://[fd00:ec2::254]",
+    ] {
+        relaxed.check_endpoint(&url(endpoint)).expect_err(endpoint);
+        relaxed.check_url(endpoint).expect_err(endpoint);
+    }
+    for endpoint in [
+        "http://localhost:8123",
+        "http://127.0.0.1:8123",
+        "https://10.0.0.5",
+        "http://169.253.0.1",
+    ] {
+        relaxed
+            .check_endpoint(&url(endpoint))
+            .unwrap_or_else(|error| panic!("{endpoint}: {error}"));
+    }
+    EgressPolicy::desktop()
+        .check_endpoint(&url("http://169.254.169.254"))
+        .expect("the desktop accepts what it always did");
+}

@@ -33,6 +33,8 @@ urlencoding.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+aws-credential-types = "1"
+tempfile = "3"
 dbflux_test_support.workspace = true
 
 [lints]

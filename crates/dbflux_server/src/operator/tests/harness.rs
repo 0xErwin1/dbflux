@@ -67,6 +67,10 @@ pub(super) struct FakeDatabase {
     pub(super) transported: Mutex<Vec<TransportedConnect>>,
     /// How many connections the driver opened on its own, without a stream.
     pub(super) own_connects: AtomicUsize,
+    /// Set to make a connection the driver opens on its own fail.
+    pub(super) refuse_own_connects: bool,
+    /// The port of each profile the driver was asked to connect on its own.
+    pub(super) own_ports: Mutex<Vec<u16>>,
 }
 
 /// One connection made over a provided stream.
@@ -94,6 +98,8 @@ impl FakeDatabase {
             enforcements: Mutex::new(Vec::new()),
             transported: Mutex::new(Vec::new()),
             own_connects: AtomicUsize::new(0),
+            refuse_own_connects: false,
+            own_ports: Mutex::new(Vec::new()),
         }
     }
 
@@ -208,7 +214,7 @@ pub(super) fn column(name: &str, type_name: &str, is_primary_key: bool) -> Colum
 }
 
 struct FakeDriver {
-    real: dbflux_driver_postgres::PostgresDriver,
+    real: Box<dyn DbDriver>,
     database: Arc<FakeDatabase>,
     metadata: DriverMetadata,
 }
@@ -248,11 +254,21 @@ impl DbDriver for FakeDriver {
 
     fn connect_with_secrets(
         &self,
-        _profile: &ConnectionProfile,
+        profile: &ConnectionProfile,
         _password: Option<&secrecy::SecretString>,
         _ssh_secret: Option<&secrecy::SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
         self.database.own_connects.fetch_add(1, Ordering::SeqCst);
+        if let (Some((_, port)), Ok(mut ports)) =
+            (profile.config.host_port(), self.database.own_ports.lock())
+        {
+            ports.push(port);
+        }
+        if self.database.refuse_own_connects {
+            return Err(DbError::connection_failed(
+                "the database said no".to_string(),
+            ));
+        }
         Ok(Box::new(FakeConnection {
             database: Arc::clone(&self.database),
         }))
@@ -677,6 +693,9 @@ pub(super) struct ProfileSetup {
     pub(super) without_egress_transport: bool,
     /// The daemon's egress mode.
     pub(super) egress_mode: dbflux_core::DaemonEgressMode,
+    /// Whether the profile is a MongoDB one, served by the fake with the
+    /// MongoDB driver's own declarations.
+    pub(super) mongodb: bool,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -760,10 +779,12 @@ impl Harness {
         let scratch = tempfile::tempdir().expect("scratch directory");
         let database = Arc::new(database);
 
-        let mut profile = ConnectionProfile::new(
-            setup.name.unwrap_or("prod-orders"),
-            DbConfig::default_postgres(),
-        );
+        let config = if setup.mongodb {
+            DbConfig::default_mongodb()
+        } else {
+            DbConfig::default_postgres()
+        };
+        let mut profile = ConnectionProfile::new(setup.name.unwrap_or("prod-orders"), config);
         profile.read_only_flag = setup.read_only;
         profile.environment_rule_override = setup.environment_rule;
         profile.environment = setup.environment;
@@ -873,13 +894,19 @@ impl Harness {
         );
 
         let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
+        let real: Box<dyn DbDriver> = if setup.mongodb {
+            Box::new(dbflux_driver_mongodb::MongoDriver::new())
+        } else {
+            Box::new(dbflux_driver_postgres::PostgresDriver::new())
+        };
+        let base_metadata = real.metadata().clone();
         drivers.insert(
             profile.driver_id(),
             Arc::new(FakeDriver {
-                real: dbflux_driver_postgres::PostgresDriver::new(),
+                real,
                 database: Arc::clone(&database),
                 metadata: {
-                    let mut metadata = dbflux_driver_postgres::METADATA.clone();
+                    let mut metadata = base_metadata;
                     if setup.driver_without_streams {
                         metadata
                             .capabilities

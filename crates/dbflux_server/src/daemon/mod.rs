@@ -94,6 +94,9 @@ fn apply_process_egress(
             }
         })?;
     }
+    if settings.egress_mode() == dbflux_core::DaemonEgressMode::Relaxed {
+        dbflux_egress_http::refuse_metadata_endpoints();
+    }
     #[cfg(any(
         feature = "aws",
         feature = "dynamodb",
