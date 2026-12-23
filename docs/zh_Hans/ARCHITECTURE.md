@@ -373,7 +373,7 @@ crates/
       proxy.rs               # 供 CreateTunnelFn 使用的 create_proxy_tunnel 回调
       config_loader.rs       # 基于 SQLite 的配置持久化
       rpc_services/          # 用于运行时引导的 RPC 服务发现/适配接缝（external_audit 等）
-      history_manager_sqlite.rs # 基于 SQLite 的查询历史
+      history_manager_sqlite/   # 基于 SQLite 的查询历史
       mcp_command.rs         # 运行 MCP 服务器与 `mcp approvals`（参数由 dbflux_cli 解析）
       keymap/                # 键盘系统（纯领域类型）
         mod.rs               # 从 dbflux_core::keymap_types 重新导出 Command/ContextId

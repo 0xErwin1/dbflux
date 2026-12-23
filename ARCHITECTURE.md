@@ -373,7 +373,7 @@ crates/
       proxy.rs               # create_proxy_tunnel callback for CreateTunnelFn
       config_loader.rs       # SQLite-backed configuration persistence
       rpc_services/          # RPC service discovery/adaptation seam for runtime bootstrap (external_audit, ...)
-      history_manager_sqlite.rs # SQLite-backed query history
+      history_manager_sqlite/   # SQLite-backed query history
       mcp_command.rs         # Runs the MCP server and `mcp approvals` (args parsed by dbflux_cli)
       keymap/                # Keyboard system (pure domain types)
         mod.rs               # Re-exports Command/ContextId from dbflux_core::keymap_types

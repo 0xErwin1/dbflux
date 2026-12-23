@@ -129,6 +129,9 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- Saved queries and recent files keep their real dates. After every restart they showed the start time as the moment they were created, last used or opened.
+
+
 * **The copy dialog names a file in the right case inside a sentence.** A refusal read "cannot use the file for the Proxy CA certificate" (and in Spanish "el archivo de Clave privada SSH"); refusals and path labels now use the name as a sentence needs it, while the rows keep their titles.
 * **DBFlux processes no longer overwrite each other's recorded SSH host keys** — Two processes that share a data directory, such as two `dbflux` commands, could each record or remove a host key at the same moment and lose one of the changes. They now take turns through a lock file, `ssh_known_hosts.lock`, beside the store. A connection to a host whose key is already recorded does not wait for it.
 * **Retrying an interrupted unlink removes the leftover key file** — When DBFlux stopped in the middle of unlinking a machine, the machine's pinned host key stayed on disk under a temporary name, even after unlinking it again. The second unlink now removes it.
