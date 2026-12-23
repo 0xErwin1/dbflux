@@ -114,11 +114,12 @@ impl ChangeTracking {
     }
 
     /// Stores `version` for a pushed change. The record stays pending if it
-    /// changed again after `change` was read.
+    /// changed again after `change` was read, and an older version never
+    /// replaces a newer one.
     pub fn mark_synced(&self, change: &PendingChange, version: i64) -> Result<(), StorageError> {
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE syn_records
-             SET synced_version = ?1,
+             SET synced_version = MAX(synced_version, ?1),
                  dirty = CASE WHEN change_counter = ?2 THEN 0 ELSE dirty END
              WHERE space_id = (SELECT space_id FROM syn_meta)
                AND collection = ?3 AND record_id = ?4",
@@ -129,6 +130,11 @@ impl ChangeTracking {
                 change.record_id
             ],
         )?;
+
+        if updated == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+
         Ok(())
     }
 

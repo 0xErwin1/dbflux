@@ -585,3 +585,58 @@ fn opening_with_tracking_off_creates_nothing() {
 
     assert_eq!(fixture.tracking_objects(), 0);
 }
+
+#[test]
+fn a_delete_made_during_a_push_stays_pending() {
+    let fixture = Fixture::enabled();
+    let query = fixture.query();
+    let pushed = fixture.pending();
+
+    fixture.queries.delete(&query.id).expect("delete");
+    fixture.tracking.mark_synced(&pushed[0], 3).expect("sync");
+
+    let pending = fixture.pending();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].deleted);
+    assert_eq!(pending[0].synced_version, 3);
+}
+
+#[test]
+fn an_older_acknowledgement_does_not_lower_the_synced_version() {
+    let fixture = Fixture::enabled();
+    let query = fixture.query();
+    let pushed = fixture.pending();
+    fixture.tracking.mark_synced(&pushed[0], 2).expect("sync");
+    fixture.tracking.mark_synced(&pushed[0], 1).expect("sync");
+
+    fixture.queries.delete(&query.id).expect("delete");
+    assert_eq!(fixture.pending()[0].synced_version, 2);
+}
+
+#[test]
+fn acknowledging_an_unknown_record_is_an_error() {
+    let fixture = Fixture::enabled();
+    fixture.query();
+    let mut unknown = fixture.pending().remove(0);
+    unknown.record_id = "unknown".to_string();
+    assert!(fixture.tracking.mark_synced(&unknown, 1).is_err());
+}
+
+#[test]
+fn inserting_a_built_in_snippet_is_not_recorded() {
+    let fixture = Fixture::enabled();
+    fixture.sql(
+        "INSERT INTO snp_snippets
+             (id, name, prefix, language, body, builtin_key, created_at, updated_at)
+         VALUES ('b', 'n', 'newp', 'sql', 'b', 'sql.new', 0, 0)",
+    );
+    assert_eq!(fixture.pending(), Vec::new());
+}
+
+#[test]
+fn opening_with_current_triggers_does_not_wait_for_a_writer() {
+    let fixture = Fixture::enabled();
+    let writer = fixture.runtime.open_dbflux_db().expect("writer");
+    writer.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    let _reopened = fixture.reopen();
+}
