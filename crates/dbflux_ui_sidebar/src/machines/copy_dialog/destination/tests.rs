@@ -6,7 +6,7 @@ use dbflux_machine_link::{
 };
 
 use super::{Destination, DestinationAction};
-use crate::machines::model::{MachineRow, RowTone, StoreFacet, StoreKind};
+use crate::machines::model::{EgressKind, MachineRow, RowTone, StoreFacet, StoreKind};
 
 fn record(enrollment: EnrollmentState) -> MachineRecord {
     let machine = NewMachine {
@@ -32,6 +32,7 @@ fn connected() -> MachineRow {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
         server_id: None,
+        egress_mode: None,
     }))
 }
 
@@ -223,4 +224,18 @@ fn each_destination_action_maps_to_its_machine_action() {
         DestinationAction::Connect.machine_action(),
         MachineAction::Connect
     );
+}
+
+#[test]
+fn a_destination_carries_the_mode_its_machine_reports() {
+    for mode in [None, Some(dbflux_core::DaemonEgressMode::Relaxed)] {
+        let destination = Destination::from_row(&row(Some(LinkState::Connected {
+            server_version: "1.0.0".to_string(),
+            capabilities: Vec::new(),
+            server_id: None,
+            egress_mode: mode,
+        })));
+
+        assert_eq!(destination.egress_mode, mode.map(EgressKind::from));
+    }
 }

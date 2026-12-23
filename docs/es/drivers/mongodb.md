@@ -128,6 +128,7 @@ Expone snapshots tabulares del estado del servidor en ejecución:
   sin batch, sin update masivo y sin delete masivo a nivel de capacidad
   (`supports_batch`, `supports_bulk_update`, `supports_bulk_delete` son todos
   `false`), aunque el generador pueda emitir texto `updateMany`/`deleteMany`.
+- Un servidor headless en modo de egress estricto no sirve MongoDB. En [modo relajado](../../HEADLESS_SERVER.md#egress-mode) sí; un perfil con URI detrás de un túnel SSH o un proxy se sigue rechazando, y un perfil de host y puerto detrás de uno usa un puerto local al que puede llegar cualquier usuario local del servidor.
 - La cobertura del parser está intencionalmente acotada al conjunto de métodos
   soportado arriba, no al lenguaje completo del shell interactivo; `distinct` no
   se expone como capacidad de query (`supports_distinct: false`).

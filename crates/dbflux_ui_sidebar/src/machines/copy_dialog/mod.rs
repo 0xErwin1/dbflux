@@ -8,6 +8,7 @@
 //! store, its audit) comes back as the answer. Nothing here names a driver.
 
 mod destination;
+mod egress;
 mod file_rows;
 mod files;
 mod refusal_text;
@@ -280,9 +281,9 @@ impl CopyConnectionDialog {
             && !self.sending
             && matches!(self.refusal, None | Some((_, Refusal::File { .. })))
             && !self.name_on_machine(cx).is_empty()
-            && self
-                .selected_destination(cx)
-                .is_some_and(|destination| destination.ready)
+            && self.selected_destination(cx).is_some_and(|destination| {
+                destination.ready && self.egress_refusal(&destination, cx).is_none()
+            })
     }
 
     /// Sends the copy. The machine's answer decides what the dialog shows.

@@ -5,8 +5,11 @@ use dbflux_machine_link::{
 };
 
 use dbflux_components::icons::AppIcon;
+use dbflux_core::DaemonEgressMode;
 
-use super::{MachineAction, MachineRow, RowState, RowTone, StoreFacet, StoreKind, age_unit};
+use super::{
+    EgressKind, MachineAction, MachineRow, RowState, RowTone, StoreFacet, StoreKind, age_unit,
+};
 
 fn record(enrollment: EnrollmentState) -> MachineRecord {
     let machine = NewMachine {
@@ -90,6 +93,7 @@ fn a_connected_link_shows_the_server_version_and_only_the_menu_acts() {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
         server_id: None,
+        egress_mode: None,
     }));
 
     assert_eq!(
@@ -276,6 +280,7 @@ fn only_a_row_with_something_to_say_or_do_has_a_block() {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
         server_id: None,
+        egress_mode: None,
     }));
     let connecting = row(Some(LinkState::Connecting { attempt: 1 }));
 
@@ -320,6 +325,7 @@ fn every_state_has_the_glyph_and_the_dimming_06_gives_it() {
             server_version: "1.0.0".to_string(),
             capabilities: Vec::new(),
             server_id: None,
+            egress_mode: None,
         })),
         None,
         "a connected machine draws the status diamond"
@@ -362,6 +368,7 @@ fn the_profiles_of_a_machine_are_offered_only_while_its_link_is_connected() {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
         server_id: None,
+        egress_mode: None,
     };
 
     assert_eq!(
@@ -389,6 +396,7 @@ fn connected_row() -> MachineRow {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
         server_id: None,
+        egress_mode: None,
     }))
 }
 
@@ -644,4 +652,31 @@ fn the_connections_of_a_machine_whose_store_is_not_open_are_dimmed() {
         }))
         .with_profiles(profiles);
     assert!(!open.dims_profile(first), "an open store dims nothing");
+}
+
+fn connected_in(egress_mode: Option<DaemonEgressMode>) -> LinkState {
+    LinkState::Connected {
+        server_version: "1.0.0".to_string(),
+        capabilities: Vec::new(),
+        server_id: None,
+        egress_mode,
+    }
+}
+
+#[test]
+fn a_connected_row_carries_the_mode_its_server_reports() {
+    for mode in [DaemonEgressMode::Strict, DaemonEgressMode::Relaxed] {
+        assert_eq!(
+            row(Some(connected_in(Some(mode)))).egress_mode,
+            Some(EgressKind::from(mode)),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_row_shows_no_mode_without_a_connected_server_that_reports_one() {
+    assert_eq!(row(Some(connected_in(None))).egress_mode, None);
+    assert_eq!(row(None).egress_mode, None);
+    assert_eq!(row(Some(LinkState::Stopped)).egress_mode, None);
 }

@@ -70,6 +70,7 @@ Exposes tabular snapshots of running server state:
 - `$currentOp` requires the `inprog` privilege or `clusterMonitor` role on Atlas clusters. Without sufficient privileges, `fetch_inspector_snapshot("mongo.current_op")` returns an empty result set.
 - Query cancellation is not supported (`QUERY_CANCELLATION` is not set).
 - `RETURNING` is not supported; mutation capabilities also report no batch, no bulk update, and no bulk delete at the capability level (`supports_batch`, `supports_bulk_update`, `supports_bulk_delete` are all `false`), even though the generator can emit `updateMany`/`deleteMany` text.
+- A headless server in strict egress mode does not serve MongoDB. In [relaxed mode](../../docs/HEADLESS_SERVER.md#egress-mode) it does; a URI profile behind an SSH tunnel or proxy is still refused, and a host and port profile behind one uses a local port that any local user of the server can reach.
 - Parser coverage is intentionally scoped to the supported method set above, not the full interactive shell language; `distinct` is not surfaced as a query capability (`supports_distinct: false`).
 - No joins, subqueries, unions, CTEs, window functions, or `EXPLAIN` at the query-capability level.
 - Transactions are advertised at the capability level (`supports_transactions: true`) but without isolation levels, savepoints, nested transactions, or deferrable support.

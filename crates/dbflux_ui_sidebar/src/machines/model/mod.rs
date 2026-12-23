@@ -3,6 +3,7 @@
 //! window; the row's text is the link's own message, never a UI paraphrase.
 
 use dbflux_components::icons::AppIcon;
+use dbflux_core::DaemonEgressMode;
 use dbflux_ipc::daemon_socket::StoreState;
 use dbflux_machine_link::{EnrollmentState, LinkState, MachineRecord, PinProblem, StoreView};
 
@@ -130,6 +131,31 @@ impl From<StoreState> for StoreKind {
     }
 }
 
+/// How a machine restricts its connections, as its row shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum EgressKind {
+    Strict,
+    Relaxed,
+}
+
+impl From<DaemonEgressMode> for EgressKind {
+    fn from(mode: DaemonEgressMode) -> Self {
+        match mode {
+            DaemonEgressMode::Strict => Self::Strict,
+            DaemonEgressMode::Relaxed => Self::Relaxed,
+        }
+    }
+}
+
+impl EgressKind {
+    pub(crate) fn mode(self) -> DaemonEgressMode {
+        match self {
+            Self::Strict => DaemonEgressMode::Strict,
+            Self::Relaxed => DaemonEgressMode::Relaxed,
+        }
+    }
+}
+
 /// What a machine reported about its store, as its row shows it (04).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct StoreFacet {
@@ -180,6 +206,8 @@ pub(crate) struct MachineRow {
     /// `user@host:port`.
     pub(crate) address: String,
     pub(crate) state: RowState,
+    /// How the machine restricts its connections, as its link reported it.
+    pub(crate) egress_mode: Option<EgressKind>,
     /// What the machine listed when its link connected, in the machine's own
     /// order. Shown only while the link is connected.
     pub(crate) profiles: Vec<RemoteProfileRow>,
@@ -199,6 +227,10 @@ impl MachineRow {
     /// A pinned machine with no link yet reads as disconnected: the host
     /// starts a link for each enrolled machine, so the gap is short.
     pub(crate) fn new(record: &MachineRecord, link: Option<LinkState>) -> Self {
+        let egress_mode = match &link {
+            Some(LinkState::Connected { egress_mode, .. }) => egress_mode.map(EgressKind::from),
+            _ => None,
+        };
         let state = match (record.enrollment(), link) {
             (EnrollmentState::Unenrolled, _) => RowState::NotEnrolled,
             (EnrollmentState::Pinned, None) => RowState::Disconnected,
@@ -210,6 +242,7 @@ impl MachineRow {
             name: record.display_name().to_string(),
             address: format!("{}@{}:{}", record.user(), record.host(), record.port()),
             state,
+            egress_mode,
             profiles: Vec::new(),
             listing_failure: None,
             store: None,

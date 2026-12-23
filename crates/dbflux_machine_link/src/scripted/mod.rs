@@ -44,6 +44,7 @@ struct Inner {
     requests: Mutex<Vec<OperatorOp>>,
     pushers: Mutex<Vec<mpsc::UnboundedSender<OperatorEvent>>>,
     capabilities: Vec<OperatorCapability>,
+    egress_mode: Mutex<Option<dbflux_core::DaemonEgressMode>>,
 }
 
 /// A machine whose answers a test controls.
@@ -73,6 +74,7 @@ impl ScriptedMachine {
                 requests: Mutex::new(Vec::new()),
                 pushers: Mutex::new(Vec::new()),
                 capabilities,
+                egress_mode: Mutex::new(None),
             }),
         }
     }
@@ -83,6 +85,11 @@ impl ScriptedMachine {
         responder: impl Fn(&OperatorOp) -> OperatorReply + Send + Sync + 'static,
     ) {
         *locked(&self.inner.responder) = Arc::new(responder);
+    }
+
+    /// Changes the egress mode the next hello reports.
+    pub fn report_egress_mode(&self, mode: Option<dbflux_core::DaemonEgressMode>) {
+        *locked(&self.inner.egress_mode) = mode;
     }
 
     /// Every request the machine received, in order, hello excluded.
@@ -135,7 +142,8 @@ async fn serve(
                         session_nonce: "scripted-nonce".to_string(),
                         capabilities: inner.capabilities.clone(),
                         server_id: Some(SCRIPTED_SERVER_ID.to_string()),
-                        egress_mode: None,
+                        egress_mode: locked(&inner.egress_mode)
+                            .map(|mode| mode.as_str().to_string()),
                     },
                     op => {
                         locked(&inner.requests).push(op.clone());

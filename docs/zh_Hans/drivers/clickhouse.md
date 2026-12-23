@@ -39,7 +39,7 @@
 - 实例指标与检查器（`INSTANCE_METRICS`/`INSTANCE_INSPECTOR`）：从 `system.metrics`、`system.events` 与 `system.asynchronous_metrics` 精选的一组度量与计数器（活动查询、已跟踪内存、TCP/HTTP 连接数、已选取/已插入行数、操作系统可用内存），外加一个基于 `system.processes` 的运行中查询检查器，带「终止查询」行操作。该终止操作由构建目录时执行一次的 `KILL QUERY` 权限探测把关；除非探测成功，否则该操作保持隐藏 —— 因此无论探测因何失败，界面里都只是少了这个破坏性控件，而不会提供一个该会话执行不了的操作。
 - 表视图（`TableViewFeatures`）：表的“列”视图从 `system.columns`、`system.tables` 与 `system.parts` 读取每列的编解码器、磁盘占用与未压缩大小、压缩比、在排序键中的位置以及分区键，并读取表的引擎、各类键、TTL、活动 part、行数与大小。“分区”视图从 `system.parts` 列出每个分区的活动 part、行数、大小与键范围，最新的在前。“数据”视图增加列选择器（查询中只列出所选的列），以及基于 `EXPLAIN ESTIMATE` 的读取量估算。含子查询或在 `IN` 后接表名的过滤条件不做估算，因为规划它就会读取该子查询或表。**分析前 1 000 000 行**按需计算空值数量、近似去重计数（`uniq`）与取值范围，并记录到审计日志。参见[列与分区](../TABLE_VIEWS.md)。
 - 共享 HTTP 客户端：所有路径上的请求都经过 `dbflux_egress_http` 的阻塞式客户端。在桌面端它同时支持 `http://` 和 `https://`（验证 TLS，内置 Web PKI 根证书），并遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY` 环境变量，以及 macOS 和 Windows 上的系统代理设置（HTTP、SOCKS5 和 `https://` 代理）；从不跟随重定向，并解码 gzip。
-- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会向它提供一条通往真实服务器主机的流，不会打开本地监听器；TLS 针对该主机名进行验证。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
+- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会向它提供一条通往真实服务器主机的流，不会打开本地监听器。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
 
 ### 类型处理
 
@@ -62,4 +62,4 @@
 - 只读强制：DBFlux 作为读取无人值守执行的请求（MCP `execute_script` 中分类为 `Read` 或 `Metadata` 的脚本、编辑器自动刷新）会带上按请求生效的设置 `readonly = 2` 发送，因此 ClickHouse 会拒绝写入、DDL 以及修改 `readonly` 的尝试。该设置不限制读取能访问的范围；真正的边界仍是最小权限的数据库凭据。
 - 读取量估算是上限：`LIMIT` 可能让读取更早停止。其字节数按读取所触及的 granule 比例缩放每个被读取列的磁盘大小，因此只是近似值。
 - **分析前 1 000 000 行**读取的是服务器最先返回的行，而不是随机样本。在 MergeTree 表上，这些行按排序键排列，因此排序键前导列的范围可能比整张表窄。
-- 在守护进程模式（`egress_tls = "true"`）下只接受 `https://` URL，没有回环地址或无密码的例外，也不会读取代理环境变量。桌面端会读取代理环境变量以及 macOS 和 Windows 的系统代理设置，支持 HTTP、SOCKS5 和 `https://` 代理（`https://` 代理需要 Unix 主机，在其他平台上会被拒绝，且绝不会以明文连接），并且从不跟随重定向。
+- 在处于严格出口模式（`egress_tls = "true"`）的无头服务器上只接受 `https://` URL，没有回环地址或无密码的例外，也不会读取代理环境变量；在宽松模式下适用桌面端规则，但链路本地地址会被拒绝。桌面端会读取代理环境变量以及 macOS 和 Windows 的系统代理设置，支持 HTTP、SOCKS5 和 `https://` 代理（`https://` 代理需要 Unix 主机，在其他平台上会被拒绝，且绝不会以明文连接），并且从不跟随重定向。

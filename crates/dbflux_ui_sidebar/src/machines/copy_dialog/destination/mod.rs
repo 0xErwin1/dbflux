@@ -4,7 +4,7 @@
 
 use dbflux_components::icons::AppIcon;
 
-use crate::machines::model::{MachineAction, MachineRow, RowState, RowTone, StoreKind};
+use crate::machines::model::{EgressKind, MachineAction, MachineRow, RowState, RowTone, StoreKind};
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +54,8 @@ pub(crate) struct Destination {
     pub(crate) name: String,
     /// The machine's host.
     pub(crate) address: String,
+    /// The mode the machine reported; `None` when it reports none.
+    pub(crate) egress_mode: Option<EgressKind>,
     /// The version of a machine that is ready, else the state's own word.
     pub(crate) badge: String,
     /// Why a copy cannot go there, in the link's own words where it has any.
@@ -81,6 +83,7 @@ impl Destination {
             id: row.id.clone(),
             name: row.name.clone(),
             address,
+            egress_mode: row.egress_mode,
             badge: dbflux_i18n::t!(row.state.label_key()),
             reason: None,
             tone: row.tone(),

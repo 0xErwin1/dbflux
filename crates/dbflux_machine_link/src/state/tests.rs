@@ -6,6 +6,7 @@ fn only_a_connected_state_is_connected() {
         server_version: "1.0".to_string(),
         capabilities: Vec::new(),
         server_id: None,
+        egress_mode: None,
     };
 
     assert!(connected.is_connected());

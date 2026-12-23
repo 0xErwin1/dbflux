@@ -7526,6 +7526,11 @@ machines:
     locked_detail: "%{ago}前重启 · %{waiting} 个在等待"
     no_store_title: "没有机密存储"
     no_store_detail: "在机器上运行 dbflux-server store init"
+  egress:
+    strict: "严格"
+    relaxed: "宽松"
+    strict_tooltip: "严格出口：此机器只通过已验证的 TLS 连接，并且不打开任何本地端口。"
+    relaxed_tooltip: "宽松出口：此机器按每个连接的设置进行连接（包括不使用 TLS），并可能打开本地端口。"
   copy:
     title: "将 %{name} 复制到机器"
     destination: "目标机器"
@@ -7541,6 +7546,7 @@ machines:
     tls_title: "机器上的 TLS"
     tls_verified: "sslmode=%{mode}，机器对 %{driver} 的要求"
     tls_unverified: "机器使用已验证的 TLS 连接；此连接在这里使用 sslmode=%{mode}，因此在机器上连接时会被拒绝并指明该模式。请设置 sslmode=verify-full 以复制可用的连接。"
+    tls_relaxed: "sslmode=%{mode}，按连接的设置使用；宽松模式的机器不强制 TLS"
     password_title: "密码"
     password_line: "写入机器的机密存储，并绑定到此配置"
     file:
@@ -7604,9 +7610,13 @@ machines:
     unlock: "解锁 %{machine}…"
     driver_title: "%{machine} 无法提供 %{driver}（driver_unavailable）"
     driver_body: "机器只通过已验证的 TLS 访问数据库，而 %{driver} 没有机器可以验证的模式。机器会拒绝此连接上的每个会话，因此不接收该副本。没有发送任何内容。"
-    driver_served: "目前通过已验证的 TLS 提供：%{drivers}。指向堡垒机自身回环的固定隧道是唯一的另一条途径。"
+    driver_body_relaxed: "此机器不提供 %{driver} 驱动服务，因此没有接收副本。未发送任何内容。"
+    egress_refused_title: "%{machine} 会拒绝此连接"
+    egress_refused_strict: "未发送任何内容。%{machine} 使用严格出口：%{reason}。请复制到宽松模式的机器，或在其 /etc/dbflux/daemon.toml 中设置 egress = \"relaxed\"。"
+    egress_refused: "未发送任何内容。%{machine} 使用 %{mode} 出口：%{reason}。"
     any_machine: "机器"
     footer_note: "副本只经由 SSH 传输；任何值都不会进入日志或审计详情。机器只通过已验证的 TLS（verify-full，或等效的证书链加主机名校验）或指向堡垒机自身回环的固定隧道提供数据库。SQLite、DuckDB、Parquet 和 CSV 连接无法复制：机器没有可读取的本地文件。"
+    footer_note_relaxed: "副本只经由 SSH 传输；任何值都不会进入日志或审计详情。此机器使用宽松出口：按连接指定的 TLS 设置（包括不使用 TLS）连接数据库。SQLite、DuckDB、Parquet 和 CSV 连接无法复制：机器上没有可读取的本地文件。"
     cancel: "取消"
     confirm: "复制连接"
     state:

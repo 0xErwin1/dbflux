@@ -81,7 +81,7 @@
 - **写入权限探测（仅 v2）** —— 连接后请求 `GET /api/v2/authorizations`，检查连接所用令牌自身的权限：`buckets` 上有任何 `write` 权限即判定为可写，只有 `read` 权限则判定为只读；请求失败或被拒绝时（令牌通常不具备 `read:authorizations`），解析出的变更策略保持不变。v1 没有等价的、按令牌作用域的 API，因此从不做探测。
 - **实例指标与检查器（仅 v2）** —— `InstanceCatalog` 的图表序列与表格快照来自服务器自身的 `GET /metrics` 端点（Prometheus 文本暴露格式），而不是 `_monitoring` 存储桶：`_monitoring` 存放的是由 Tasks 与 Checks 系统写入的告警检查/通知记录，在默认安装下是空的；`/metrics` 才是 InfluxDB 真正的遥测面。指标覆盖 Go 运行时内存、goroutine 与操作系统线程数、服务器运行时长与存储桶数量、BoltDB 的读写计数器，以及 HTTP API 的请求计数；跨标签组合拆分的 Prometheus 样本（例如按 handler/path/status 拆分的 `http_api_requests_total`）会被加总为每个指标的单一取值。对外提供两个检查器：`influx.health`（`GET /health` 的快照）与 `influx.metrics`（完整的 Prometheus 抓取结果，以名称/标签/取值构成的表格）。另有精选的 `DefaultInstanceDashboard` 把两者组合起来。
 - 共享 HTTP 客户端：所有路径上的请求都经过 `dbflux_egress_http` 的阻塞式客户端。在桌面端它同时支持 `http://` 和 `https://`（验证 TLS，内置 Web PKI 根证书），并遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY` 环境变量，以及 macOS 和 Windows 上的系统代理设置（HTTP、SOCKS5 和 `https://` 代理）；从不跟随重定向，并解码 gzip。
-- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会向它提供一条通往真实服务器主机的流，不会打开本地监听器；TLS 针对该主机名进行验证。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
+- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会向它提供一条通往真实服务器主机的流，不会打开本地监听器。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
 
 ## 限制
 
@@ -103,4 +103,4 @@
 - **浏览测量时忽略过滤输入** —— `browse_collection` 与 `count_collection` 不读取集合过滤条件，因此在数据网格过滤框中输入的内容不会缩小结果行。
 - **浏览测量没有时间窗口** —— 浏览会读取整个保留期内最新的行，并且图表的时间范围预设不会对测量提供。需要限定时间的查询请使用「查询测量」。
 - **结果中不区分标签与字段** —— 两者都作为普通列返回。图表按第一个文本列分组，它通常是一个标签，但也可能是字符串字段。
-- 在守护进程模式（`egress_tls = "true"`）下只接受 `https://` URL，没有回环地址或无密码的例外，也不会读取代理环境变量。桌面端会读取代理环境变量以及 macOS 和 Windows 的系统代理设置，支持 HTTP、SOCKS5 和 `https://` 代理（`https://` 代理需要 Unix 主机，在其他平台上会被拒绝，且绝不会以明文连接），并且从不跟随重定向。
+- 在处于严格出口模式（`egress_tls = "true"`）的无头服务器上只接受 `https://` URL，没有回环地址或无密码的例外，也不会读取代理环境变量；在宽松模式下适用桌面端规则，但链路本地地址会被拒绝。桌面端会读取代理环境变量以及 macOS 和 Windows 的系统代理设置，支持 HTTP、SOCKS5 和 `https://` 代理（`https://` 代理需要 Unix 主机，在其他平台上会被拒绝，且绝不会以明文连接），并且从不跟随重定向。

@@ -6886,6 +6886,7 @@ mod auto_refresh_tests {
             server_version: "0.13".to_string(),
             capabilities: Vec::new(),
             server_id: None,
+            egress_mode: None,
         }
     }
 

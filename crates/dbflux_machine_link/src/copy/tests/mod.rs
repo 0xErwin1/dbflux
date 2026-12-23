@@ -38,7 +38,6 @@ fn source(profile: ConnectionProfile) -> CopySource {
         profile,
         driver_label: "PostgreSQL 16".to_string(),
         server_version: None,
-        driver_support: DriverSupport::Served,
         auth_profile_name: None,
         ssh_tunnel: None,
         proxy: None,
@@ -757,37 +756,11 @@ fn a_reply_that_is_not_about_a_copy_is_a_refusal_not_a_success() {
 }
 
 #[test]
-fn a_driver_the_machine_cannot_serve_blocks_the_copy_and_names_what_it_serves() {
-    let mut unserved = source(postgres("db.example.test", Some("verify-full")));
-    unserved.driver_label = "SQLite".to_string();
-    unserved.driver_support = DriverSupport::Unserved {
-        served: vec!["PostgreSQL".to_string(), "MySQL".to_string()],
-    };
-
-    let preview = unserved.preview();
-
-    assert_eq!(
-        preview.driver_gap,
-        Some(DriverGap {
-            driver_label: "SQLite".to_string(),
-            served: vec!["PostgreSQL".to_string(), "MySQL".to_string()],
-        })
-    );
-    assert!(preview.refusals.is_empty(), "a driver gap is not a value");
-    assert!(!preview.can_copy());
-    assert_eq!(
-        build_copy_op(&unserved, "shop-eu", CopySecrets::default()).unwrap_err(),
-        CopyBuildError::Blocked
-    );
-}
-
-#[test]
-fn a_served_driver_has_no_gap_and_copies() {
+fn a_verified_connection_copies() {
     let served = source(postgres("db.example.test", Some("verify-full")));
 
     let preview = served.preview();
 
-    assert_eq!(preview.driver_gap, None);
     assert!(preview.can_copy());
     assert!(!preview.refused_at_connect());
 }

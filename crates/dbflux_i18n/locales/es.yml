@@ -7528,6 +7528,11 @@ machines:
     locked_detail: "reiniciada hace %{ago} · %{waiting} esperando"
     no_store_title: "sin almacén de secretos"
     no_store_detail: "ejecuta dbflux-server store init en la máquina"
+  egress:
+    strict: "estricto"
+    relaxed: "relajado"
+    strict_tooltip: "Egress estricto: esta máquina solo se conecta por TLS verificado y no abre ningún puerto local."
+    relaxed_tooltip: "Egress relajado: esta máquina se conecta como indica cada conexión, incluso sin TLS, y puede abrir un puerto local."
   copy:
     title: "Copiar %{name} a una máquina"
     destination: "Máquina de destino"
@@ -7543,6 +7548,7 @@ machines:
     tls_title: "TLS en la máquina"
     tls_verified: "sslmode=%{mode}, lo que la máquina exige para %{driver}"
     tls_unverified: "La máquina se conecta con TLS verificado; esta conexión usa sslmode=%{mode} aquí, así que allí se rechaza al conectar, nombrando el modo. Define sslmode=verify-full para copiar una conexión que funcione."
+    tls_relaxed: "sslmode=%{mode}, tal como lo indica la conexión; una máquina relajada no fuerza TLS"
     password_title: "Contraseña"
     password_line: "al almacén de secretos de la máquina, ligada a este perfil"
     file:
@@ -7606,9 +7612,13 @@ machines:
     unlock: "Desbloquear %{machine}…"
     driver_title: "%{machine} no puede servir %{driver} (driver_unavailable)"
     driver_body: "Una máquina solo llega a una base de datos con TLS verificado, y %{driver} no tiene ningún modo que la máquina pueda verificar. La máquina rechazaría todas las sesiones de esta conexión, así que no acepta la copia. No se envió nada."
-    driver_served: "Hoy se sirven con TLS verificado: %{drivers}. Un túnel fijado al loopback del propio bastión es la única otra vía."
+    driver_body_relaxed: "La máquina no sirve el driver %{driver}, así que no aceptó la copia. No se envió nada."
+    egress_refused_title: "%{machine} rechazaría esta conexión"
+    egress_refused_strict: "No se envió nada. %{machine} usa egress estricto: %{reason}. Cópiala a una máquina en modo relajado, o configura egress = \"relaxed\" en su /etc/dbflux/daemon.toml."
+    egress_refused: "No se envió nada. %{machine} usa egress %{mode}: %{reason}."
     any_machine: "una máquina"
     footer_note: "La copia viaja solo por SSH; ningún valor llega a un registro ni al detalle de una auditoría. Una máquina sirve una base de datos solo con TLS verificado (verify-full, o su equivalente de cadena más nombre de host), o mediante un túnel fijado al loopback del propio bastión. Las conexiones SQLite, DuckDB, Parquet y CSV no se pueden copiar: una máquina no tiene archivos locales que leer."
+    footer_note_relaxed: "La copia viaja solo por SSH; ningún valor llega a un log ni al detalle de una auditoría. Esta máquina usa egress relajado: se conecta a la base de datos con el ajuste de TLS que indica la conexión, incluso ninguno. Las conexiones SQLite, DuckDB, Parquet y CSV no se pueden copiar: una máquina no tiene archivos locales que leer."
     cancel: "Cancelar"
     confirm: "Copiar conexión"
     state:

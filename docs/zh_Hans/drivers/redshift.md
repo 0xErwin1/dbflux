@@ -25,7 +25,7 @@ AWS 托管的数据仓库，与 PostgreSQL 线协议兼容。只读。
 - 每次连接都上报 `application_name` 为 `dbflux/<version>`，除非连接 URI 自己设置了 `application_name` 查询参数。
 - 表视图（`TableViewFeatures`）：表的“列”视图从 `pg_attribute` 读取每列的编码（`format_encoding`）、在排序键中的位置（复合或交错）以及分布键，并从 `svv_table_info` 读取表的分布方式、行数、大小（按 1 MB 块计）和未排序比例。“数据”视图增加列选择器，查询中只列出所选的列。参见[列与分区](../TABLE_VIEWS.md)。
 - 报告服务器拒绝语句的位置：语法错误或未知名称会带有出错标记的位置（`ErrorPosition::Original`，从 1 开始的字符索引，驱动程序会将其转换为所发送 SQL 中的字节偏移量），编辑器会标出该标记。服务器生成的查询内部的位置（`ErrorPosition::Internal`）会被忽略。 只有发送的文本仍与编辑器中的文本一致时，编辑器才会标出该标记：错误返回前有编辑，或发送前文本发生变化，则不会有标记。
-- 无头守护进程，严格出口（C1'）：连接设置带有 `egress_tls = "true"` 的配置（守护进程会为其提供服务的每个 Redshift 配置设置它）只会以 `verify-full` 连接。其他任何模式都会在拨号之前被拒绝，并在消息中指明该模式：`disable`、`allow`、`prefer`、`require`、`verify-ca`、拼写错误的模式和未设置的模式（二者都按 `prefer` 读取），表单和 `redshift://`/`postgresql://` URI 都一样（没有 `sslmode` 的 URI 是 `prefer`）。仍然接受自定义根 CA，设置值既不是 `true` 也不是 `false` 时会拒绝连接。Redshift 没有堡垒机回环例外。
+- 无头守护进程，严格出口（C1'）：连接设置带有 `egress_tls = "true"` 的配置（默认的严格出口模式下，守护进程会为其提供服务的每个 Redshift 配置设置它；宽松模式下配置按其设置连接）只会以 `verify-full` 连接。其他任何模式都会在拨号之前被拒绝，并在消息中指明该模式：`disable`、`allow`、`prefer`、`require`、`verify-ca`、拼写错误的模式和未设置的模式（二者都按 `prefer` 读取），表单和 `redshift://`/`postgresql://` URI 都一样（没有 `sslmode` 的 URI 是 `prefer`）。仍然接受自定义根 CA，设置值既不是 `true` 也不是 `false` 时会拒绝连接。Redshift 没有堡垒机回环例外。
 - 无头守护进程，提供的流（C6）：驱动声明 `PROVIDED_STREAM` 并实现 `DbDriver::connect_with_transport`。通过代理或 SSH 隧道时，守护进程交给它一个已连接的流，驱动在其上运行协议，证书按真实的集群主机名验证（TLS ClientHello 将其作为服务器名称携带），不会在本地端口上监听。查询取消通过同一个 dialer 打开自己的流，会话使用了 TLS 时同样走 TLS。`ssh_host_key_pin`（`SHA256:<base64>`）为驱动自己打开的隧道固定堡垒机的主机密钥。
 
 ## 限制

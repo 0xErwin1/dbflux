@@ -55,6 +55,9 @@ pub enum LinkState {
         /// The server's random id from its hello; `None` for a server that
         /// sends none.
         server_id: Option<uuid::Uuid>,
+        /// How the server restricts its connections; `None` for a server
+        /// that reports no mode.
+        egress_mode: Option<dbflux_core::DaemonEgressMode>,
     },
     /// Not reachable; the next attempt starts in `retry_in`.
     Unreachable {

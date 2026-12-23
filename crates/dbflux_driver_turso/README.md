@@ -19,7 +19,7 @@ Remote Turso / libSQL database over HTTP.
 ## Features
 
 - Hrana-over-HTTP transport written for DBFlux (`hrana` module) on the blocking client of `dbflux_egress_http` on every path, the desktop's and the daemon's. It speaks the `/v3/pipeline` endpoint only: non-transactional batches (each statement runs only if the one before it succeeded), the autocommit flag in the same round trip, and `close`. A server stream is kept between requests with the baton the server returns, and a `base_url` the server names is followed only if it passes the same egress rules as the profile's URL. No `reqwest` and no async runtime are involved.
-- Daemon mode (`dbflux-server`): the driver advertises `PROVIDED_STREAM`, so a proxy or an SSH hop gives it a stream to the real server host and no local listener is opened; TLS is verified against that host name. `libsql://` and `turso://` mean `https://`. See `docs/HEADLESS_SERVER.md` § HTTP drivers.
+- Daemon mode (`dbflux-server`): the driver advertises `PROVIDED_STREAM`, so a proxy or an SSH hop gives it a stream to the real server host and no local listener is opened. A server in strict egress mode, the default, accepts only TLS verified against that host name. `libsql://` and `turso://` mean `https://`. See `docs/HEADLESS_SERVER.md` § HTTP drivers.
 - Native console (`NATIVE_CONSOLE`): tables dock a console, and a database's sidebar menu opens one in its own tab, that runs one SQL line at a time with the editor's validation, dangerous-query confirmation, audit rows and query history. It runs in its own isolated session, so a transaction opened by one command stays open for the next. The driver enforces `QueryRequest::limit` (`REQUEST_ROW_LIMIT`), so console commands carry the editor row limit.
 - Arbitrary SQL with bound parameters; multi-statement scripts run as one
   pipelined batch that stops at the first failing statement.
@@ -58,7 +58,7 @@ Remote Turso / libSQL database over HTTP.
 
 - No query cancellation. A request runs until the server answers or the connection fails.
 - No SSH tunnel on the desktop. It reads the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables and, on macOS and Windows, the system proxy settings (HTTP, SOCKS5 and `https://` proxies), as the other HTTP drivers do. No embedded replicas, local files, or sync; local `sqld` instances are reached over plain HTTP on the desktop only.
-- In daemon mode (`egress_tls = "true"`) only an `https://` URL is accepted, with no loopback exception, and the proxy environment variables are not read. No path follows an HTTP redirect: a 3xx is a connection error.
+- On a headless server in strict egress mode (`egress_tls = "true"`) only an `https://` URL is accepted, with no loopback exception, and the proxy environment variables are not read; in relaxed egress mode the desktop rules apply, except that a link-local address is refused. No path follows an HTTP redirect: a 3xx is a connection error.
 - In the editor, transaction control is one statement per run: `BEGIN`,
   `COMMIT`, and `ROLLBACK` each run on their own, and a script that mixes
   them with other statements is rejected before reaching the server.

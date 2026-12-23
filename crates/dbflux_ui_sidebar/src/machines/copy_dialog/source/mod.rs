@@ -11,13 +11,11 @@ use std::sync::{Arc, RwLock};
 use dbflux_app::AppState;
 use dbflux_core::secrecy::{ExposeSecret as _, SecretString};
 use dbflux_core::{
-    AccessKind, Connection, ConnectionProfile, DriverCapabilities, ExecutionClassification,
-    HookKind, QueryRequest, SecretStore, ValueRef,
+    AccessKind, Connection, ConnectionProfile, ExecutionClassification, HookKind, QueryRequest,
+    SecretStore, ValueRef,
 };
 use dbflux_ipc::daemon_socket::SecretValue;
-use dbflux_machine_link::{
-    CopySecrets, CopySource, DriverSupport, HookCounts, count_hooks, read_carried_files,
-};
+use dbflux_machine_link::{CopySecrets, CopySource, HookCounts, count_hooks, read_carried_files};
 use uuid::Uuid;
 
 /// The password field's name, as a value reference and as a store entry.
@@ -54,46 +52,6 @@ fn saved_proxy_id(profile: &ConnectionProfile) -> Option<Uuid> {
     }
 }
 
-/// Whether a machine can serve the profile's driver. A machine serves a
-/// database only over a transport it can verify end to end, which a driver
-/// declares with [`DriverCapabilities::PROVIDED_STREAM`]; one without it
-/// (an embedded engine, a driver with no verified-TLS mode) is refused when
-/// the machine connects. A driver this build does not register is left to the
-/// machine to judge.
-fn driver_support(state: &AppState, profile: &ConnectionProfile) -> DriverSupport {
-    support_of(
-        state
-            .driver_for_profile(profile)
-            .map(|driver| driver.metadata().capabilities),
-        state.drivers().values().map(|driver| {
-            let metadata = driver.metadata();
-            (metadata.capabilities, metadata.display_name.clone())
-        }),
-    )
-}
-
-/// [`driver_support`] over plain data: the capabilities of the profile's own
-/// driver (`None` when this build has none) and every registered driver's
-/// capabilities and name.
-fn support_of(
-    own: Option<DriverCapabilities>,
-    registered: impl Iterator<Item = (DriverCapabilities, String)>,
-) -> DriverSupport {
-    let serves = |capabilities: DriverCapabilities| {
-        capabilities.contains(DriverCapabilities::PROVIDED_STREAM)
-    };
-    if own.is_none_or(serves) {
-        return DriverSupport::Served;
-    }
-    let mut served: Vec<String> = registered
-        .filter(|(capabilities, _)| serves(*capabilities))
-        .map(|(_, name)| name)
-        .collect();
-    served.sort();
-    served.dedup();
-    DriverSupport::Unserved { served }
-}
-
 /// The connection to copy and everything it references, or `None` when it is
 /// not a profile of this computer.
 pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
@@ -117,7 +75,6 @@ pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
         .driver_for_profile(&profile)
         .map(|driver| driver.metadata().display_name.clone())
         .unwrap_or_else(|| profile.driver_id());
-    let driver_support = driver_support(state, &profile);
     let hooks: HookCounts = count_hooks(&profile, |binding| {
         state
             .hook_definitions()
@@ -153,7 +110,6 @@ pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
             profile,
             driver_label,
             server_version: None,
-            driver_support,
             auth_profile_name,
             ssh_tunnel: tunnel,
             proxy,

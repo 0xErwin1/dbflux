@@ -1,5 +1,6 @@
 use super::*;
 use crate::connection_failure::{ConnectionFailure, parse_failure_row_id};
+use crate::machines::egress_mode::egress_mode_mark;
 use crate::machines::model::{MachineAction, MachineRow, RowTone};
 use crate::machines::tree::{action_slice, detail_slices, parse_detail_row_id};
 use dbflux_components::controls::Button;
@@ -459,6 +460,8 @@ pub(super) fn render_tree_item(
             .map(|icon| (icon, machine_tone_color(row.tone(), theme))),
     });
 
+    let machine_egress = machine_row.and_then(|row| row.egress_mode);
+
     let is_being_renamed = is_row_renamed(params, &parsed_id);
 
     let code_gen = parsed_id
@@ -737,6 +740,15 @@ pub(super) fn render_tree_item(
                             .ml(TreeMetrics::GAP)
                             .text_size(TreeMetrics::META_FONT)
                             .child(indicator),
+                    )
+                })
+                .when_some(machine_egress, |el, kind| {
+                    let id = SharedString::from(format!("machine-egress-{item_id}"));
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .ml(TreeMetrics::GAP)
+                            .child(egress_mode_mark(id, kind, cx)),
                     )
                 })
                 .when_some(machine_badge, |el, badge| {

@@ -71,6 +71,7 @@ MongoDB `serverStatus` 명령에서 가져온 엄선된 실시간 서버 지표�
 - `$currentOp`는 Atlas 클러스터에서 `inprog` 권한이나 `clusterMonitor` 역할이 필요합니다. 권한이 충분하지 않으면 `fetch_inspector_snapshot("mongo.current_op")`는 빈 결과 집합을 반환합니다.
 - 쿼리 취소는 지원되지 않습니다(`QUERY_CANCELLATION`이 설정되지 않음).
 - `RETURNING`은 지원되지 않습니다. 변경 기능도 기능 수준에서는 배치, 벌크 업데이트, 벌크 삭제가 없다고 보고합니다(`supports_batch`, `supports_bulk_update`, `supports_bulk_delete`가 모두 `false`). 생성기가 `updateMany`/`deleteMany` 텍스트를 만들어 낼 수 있음에도 그렇습니다.
+- 엄격한 egress 모드의 헤드리스 서버는 MongoDB를 서비스하지 않습니다. [완화 모드](../../HEADLESS_SERVER.md#egress-mode)에서는 서비스합니다. SSH 터널이나 프록시 뒤의 URI 프로필은 여전히 거부되며, 그 뒤의 호스트·포트 프로필은 서버의 모든 로컬 사용자가 접근할 수 있는 로컬 포트를 사용합니다.
 - 파서 범위는 전체 대화형 셸 언어가 아니라 위에 나열된 지원 메서드 집합으로 의도적으로 한정됩니다. `distinct`는 쿼리 기능으로 노출되지 않습니다(`supports_distinct: false`).
 - 쿼리 기능 수준에서 조인, 서브쿼리, 유니온, CTE, 윈도우 함수, `EXPLAIN`이 없습니다.
 - 트랜잭션은 기능 수준에서 알려집니다(`supports_transactions: true`). 하지만 격리 수준, 저장점, 중첩 트랜잭션, deferrable 지원은 없습니다.

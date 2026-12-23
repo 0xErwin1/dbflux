@@ -94,6 +94,7 @@ fn rows() -> Vec<MachineRow> {
                 server_version: "1.0.0".to_string(),
                 capabilities: Vec::new(),
                 server_id: None,
+                egress_mode: None,
             }),
         ),
         MachineRow::new(

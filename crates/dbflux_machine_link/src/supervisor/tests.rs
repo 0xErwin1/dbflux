@@ -248,6 +248,7 @@ async fn a_machine_connects_and_serves_requests() {
             server_version: "9.9.9-test".to_string(),
             capabilities: ALL_CAPABILITIES.to_vec(),
             server_id: uuid::Uuid::parse_str(crate::fake_server::FAKE_SERVER_ID).ok(),
+            egress_mode: Some(dbflux_core::DaemonEgressMode::Relaxed),
         }
     );
     let reply = fixture
