@@ -127,6 +127,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **MongoDB read-only connections allow `findOne` and `count`, and refuse writes that mention a read** — `db.collection.findOne(...)` and `db.collection.count(...)` were rated as writes, so a read-only profile refused them. They now run. A write whose arguments contained text such as `.find(` was rated as a read; it is now rated as a write. `findOneAndUpdate`, `findOneAndReplace` and `findOneAndDelete` are still rated as writes.
 * **DBFlux processes no longer overwrite each other's recorded SSH host keys** — Two processes that share a data directory, such as two `dbflux` commands, could each record or remove a host key at the same moment and lose one of the changes. They now take turns through a lock file, `ssh_known_hosts.lock`, beside the store. A connection to a host whose key is already recorded does not wait for it.
 * **Retrying an interrupted unlink removes the leftover key file** — When DBFlux stopped in the middle of unlinking a machine, the machine's pinned host key stayed on disk under a temporary name, even after unlinking it again. The second unlink now removes it.
 * **The password field no longer says "via Auth Profile" for a typed password** — The PostgreSQL and Redshift connection forms showed "via Auth Profile · resolved at runtime, never persisted on disk" under the password whatever its source was. The text is gone.
