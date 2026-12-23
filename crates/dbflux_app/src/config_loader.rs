@@ -1248,6 +1248,7 @@ fn save_proxy_profile_to(
         no_proxy: profile.no_proxy.clone(),
         enabled: profile.enabled,
         save_secret: profile.save_secret,
+        ca_certificate_path: profile.ca_certificate_path.clone(),
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -2453,6 +2454,7 @@ fn proxy_from_dto(
         no_proxy: dto.no_proxy,
         enabled: dto.enabled,
         save_secret: dto.save_secret,
+        ca_certificate_path: dto.ca_certificate_path,
     }))
 }
 
@@ -4372,6 +4374,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let with_auth = proxy(
             "with auth",
@@ -4719,6 +4722,7 @@ mod tests {
                 no_proxy: no_proxy.map(str::to_string),
                 enabled,
                 save_secret: true,
+                ca_certificate_path: None,
             }
         }
 
@@ -5484,6 +5488,22 @@ mod tests {
             )
             .expect("read the invalid row");
             assert_eq!(invalid.len(), 1, "a row with an invalid id is left alone");
+        }
+
+        #[test]
+        fn https_proxy_ca_path_round_trips_and_clears() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let mut with_ca = proxy(ProxyKind::Https, ProxyAuth::None, None, true);
+            with_ca.ca_certificate_path = Some("~/certs/corp-ca.crt".to_string());
+
+            save_proxy_profile(&writer, &with_ca).expect("save");
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.proxy_profiles, vec![with_ca.clone()]);
+
+            with_ca.ca_certificate_path = None;
+            save_proxy_profile(&writer, &with_ca).expect("save without the CA");
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.proxy_profiles, vec![with_ca]);
         }
 
         #[test]

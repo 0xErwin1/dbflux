@@ -544,6 +544,7 @@ pub fn apply(
             no_proxy: proxy_entry.no_proxy.clone(),
             enabled: true,
             save_secret: false,
+            ca_certificate_path: proxy_entry.ca_certificate_path.clone(),
         });
     }
 
@@ -1118,6 +1119,7 @@ mod tests {
             port: 8080,
             username: None,
             no_proxy: None,
+            ca_certificate_path: None,
             has_secret: false,
             required_refs: vec![],
         }
@@ -1197,6 +1199,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         }
     }
 

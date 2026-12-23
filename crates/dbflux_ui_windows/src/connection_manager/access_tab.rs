@@ -1737,6 +1737,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: true,
+            ca_certificate_path: None,
         };
 
         let label = super::proxy_auth_label(&profile.auth);

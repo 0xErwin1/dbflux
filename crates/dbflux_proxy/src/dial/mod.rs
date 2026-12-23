@@ -53,6 +53,8 @@ use rustls::{ClientConfig, RootCertStore};
 #[cfg(unix)]
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::ca_certificate::ProxyCaFile;
+
 /// How long the whole dial may take: connecting to the proxy plus its
 /// handshake.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -280,13 +282,21 @@ impl ProxyDialer {
                 })
             }
         };
+        let mut roots = public_roots();
+        if let Some(file) = ProxyCaFile::from_profile(profile) {
+            for certificate in file.load()? {
+                roots
+                    .add(certificate)
+                    .map_err(|error| file.unusable(&error))?;
+            }
+        }
         Self {
             protocol,
             host: profile.host.clone(),
             port: profile.port,
             login,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
-            roots: public_roots(),
+            roots,
             tls: None,
         }
         .with_tls_config()

@@ -5304,6 +5304,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: true,
+            ca_certificate_path: None,
         });
         let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
         *state.secret_store().write().expect("secret store lock") =
@@ -6150,6 +6151,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let tunnel = SshTunnelProfile {
             id: Uuid::new_v4(),

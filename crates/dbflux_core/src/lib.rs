@@ -339,7 +339,7 @@ pub use pipeline::{
 pub use values::{
     CachedValue, CompositeValueResolver, DynParameterProvider, DynSecretProvider, FieldValue,
     ParameterProvider, ProviderError, ResolveContext, ResolvedValue, SecretProvider, ValueCache,
-    ValueCacheKey, ValueOrigin, ValueRef,
+    ValueCacheKey, ValueOrigin, ValueRef, expand_home_path,
 };
 
 pub use chrono;

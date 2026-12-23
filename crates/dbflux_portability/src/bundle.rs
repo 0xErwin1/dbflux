@@ -266,6 +266,10 @@ pub struct ProxyEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_proxy: Option<String>,
 
+    /// CA file of an HTTPS proxy: a path on the exporting computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_certificate_path: Option<String>,
+
     /// Whether proxy credentials are staged in `[secrets]`.
     #[serde(default)]
     pub has_secret: bool,

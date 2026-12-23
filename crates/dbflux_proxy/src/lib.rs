@@ -21,7 +21,10 @@ use dbflux_tunnel_core::{
 };
 use native_tls::{TlsConnector, TlsStream};
 
+pub mod ca_certificate;
 pub mod dial;
+
+use ca_certificate::ProxyCaFile;
 
 /// Proxy protocol to use for tunneling.
 #[derive(Debug, Clone)]
@@ -143,6 +146,8 @@ pub struct ProxyTunnelConfig {
     pub proxy_host: String,
     pub proxy_port: u16,
     pub credentials: Option<ProxyCredentials>,
+    /// Trusted besides the system store for the TLS hop to an HTTPS proxy.
+    pub ca_certificate: Option<ProxyCaFile>,
 }
 
 impl Debug for ProxyTunnelConfig {
@@ -152,6 +157,7 @@ impl Debug for ProxyTunnelConfig {
             .field("proxy_host", &self.proxy_host)
             .field("proxy_port", &self.proxy_port)
             .field("credentials", &self.credentials)
+            .field("ca_certificate", &self.ca_certificate)
             .finish()
     }
 }
@@ -179,6 +185,7 @@ impl ProxyTunnelConfig {
             proxy_host: profile.host.clone(),
             proxy_port: profile.port,
             credentials,
+            ca_certificate: ProxyCaFile::from_profile(profile),
         }
     }
 }
@@ -306,9 +313,7 @@ fn open_https_connect_stream(
 
     stream.set_nodelay(true).ok();
 
-    let connector = TlsConnector::new().map_err(|e| {
-        DbError::connection_failed(format!("Failed to initialize TLS connector: {}", e))
-    })?;
+    let connector = tls_connector(config.ca_certificate.as_ref())?;
 
     let tls_stream = connector.connect(&config.proxy_host, stream).map_err(|e| {
         DbError::connection_failed(format!(
@@ -319,6 +324,21 @@ fn open_https_connect_stream(
 
     let tls_stream = perform_connect_handshake(tls_stream, config, remote_host, remote_port)?;
     Ok(ProxiedStream::Tls(Box::new(tls_stream)))
+}
+
+/// A connector that trusts the system store plus the proxy's own CA file.
+fn tls_connector(ca_certificate: Option<&ProxyCaFile>) -> Result<TlsConnector, DbError> {
+    let mut builder = TlsConnector::builder();
+    if let Some(file) = ca_certificate {
+        for certificate in file.load()? {
+            let certificate = native_tls::Certificate::from_der(&certificate)
+                .map_err(|error| file.unusable(&error))?;
+            builder.add_root_certificate(certificate);
+        }
+    }
+    builder.build().map_err(|e| {
+        DbError::connection_failed(format!("Failed to initialize TLS connector: {}", e))
+    })
 }
 
 // `write!` into a `String` is infallible, so the expect below cannot fire; keep
@@ -612,6 +632,7 @@ mod tests {
             proxy_host: "proxy.local".to_string(),
             proxy_port: 1080,
             credentials: None,
+            ca_certificate: None,
         };
         let debug = format!("{:?}", config);
         assert!(debug.contains("Socks5"));
@@ -643,6 +664,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
 
         let config = ProxyTunnelConfig::from_profile(&profile, None);
@@ -663,6 +685,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
 
         let config = ProxyTunnelConfig::from_profile(&profile, None);

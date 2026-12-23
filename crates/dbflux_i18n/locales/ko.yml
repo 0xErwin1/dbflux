@@ -6200,6 +6200,8 @@ settings:
     placeholder_name: 프록시 이름
     placeholder_username: 사용자 이름
     placeholder_password: 비밀번호
+    placeholder_ca_certificate: "CA 인증서 경로"
+    select_ca_certificate_title: "CA 인증서 선택"
     section_title: "프록시"
     section_description: "HTTP 및 SOCKS 프록시. 연결은 액세스 탭에서 하나를 선택합니다."
     empty: 저장된 프록시 없음
@@ -6219,9 +6221,11 @@ settings:
       host: 호스트
       port: 포트
       no_proxy: "우회 대상"
+      ca_certificate: "CA 인증서"
       enabled: "사용"
     hint:
       no_proxy_list: "프록시를 거치지 않는 호스트와 CIDR(쉼표로 구분)."
+      ca_certificate: "조직에서 프록시 인증서를 발급한 경우에만 필요합니다. 시스템 인증서에 추가됩니다."
     auth:
       none: 없음
       basic: Basic
@@ -6230,6 +6234,8 @@ settings:
     error:
       save_failed: "프록시 프로필을 저장하지 못했습니다: %{error}"
       delete_failed: "프록시 프로필을 삭제하지 못했습니다: %{error}"
+      ca_no_certificate: "이 파일에는 인증서가 없습니다. PEM 파일(.pem 또는 .crt)을 선택하거나 필드를 비운 후 저장하세요."
+      ca_unreadable: "이 파일을 읽을 수 없습니다: %{reason}. 다른 파일을 선택하거나 필드를 비운 후 저장하세요."
     action:
       save: 저장
       import: "가져오기"
@@ -6237,6 +6243,8 @@ settings:
       delete: 삭제
       update: 업데이트
       create: 만들기
+      browse_ca_certificate: "찾아보기"
+      clear_ca_certificate: "지우기"
     delete_dialog_title: 프록시 삭제
     delete_dialog:
       body_none: '"%{name}"을(를) 삭제하시겠습니까?'

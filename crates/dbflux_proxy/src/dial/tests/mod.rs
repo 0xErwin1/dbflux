@@ -76,6 +76,7 @@ fn profile(kind: ProxyKind, port: u16, auth: ProxyAuth) -> ProxyProfile {
         no_proxy: None,
         enabled: true,
         save_secret: false,
+        ca_certificate_path: None,
     }
 }
 

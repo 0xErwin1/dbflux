@@ -134,6 +134,7 @@ fn socks5_tunnel_connects_to_postgres() {
         proxy_host: "127.0.0.1".to_string(),
         proxy_port,
         credentials: None,
+        ca_certificate: None,
     };
 
     // The proxy container needs to reach PostgreSQL. From inside the proxy
@@ -185,6 +186,7 @@ fn socks5_tunnel_with_auth_connects_to_postgres() {
             username: "testuser".to_string(),
             password: "testpass".to_string(),
         }),
+        ca_certificate: None,
     };
 
     let tunnel = ProxyTunnel::start(config, DOCKER_GATEWAY.to_string(), pg_port)
@@ -230,6 +232,7 @@ fn socks5_tunnel_wrong_auth_fails() {
             username: "wrong".to_string(),
             password: "creds".to_string(),
         }),
+        ca_certificate: None,
     };
 
     let result = ProxyTunnel::start(config, DOCKER_GATEWAY.to_string(), pg_port);
@@ -252,6 +255,7 @@ fn socks5_tunnel_unreachable_target_fails() {
         proxy_host: "127.0.0.1".to_string(),
         proxy_port,
         credentials: None,
+        ca_certificate: None,
     };
 
     // Port 1 is unlikely to have anything listening
@@ -276,6 +280,7 @@ fn socks5_tunnel_multiple_connections() {
         proxy_host: "127.0.0.1".to_string(),
         proxy_port,
         credentials: None,
+        ca_certificate: None,
     };
 
     let tunnel = ProxyTunnel::start(config, DOCKER_GATEWAY.to_string(), pg_port)
@@ -323,6 +328,7 @@ fn socks5_tunnel_drops_cleanly() {
         proxy_host: "127.0.0.1".to_string(),
         proxy_port,
         credentials: None,
+        ca_certificate: None,
     };
 
     let tunnel = ProxyTunnel::start(config, DOCKER_GATEWAY.to_string(), pg_port)
@@ -383,6 +389,7 @@ fn http_connect_tunnel_to_postgres() {
         proxy_host: "127.0.0.1".to_string(),
         proxy_port,
         credentials: None,
+        ca_certificate: None,
     };
 
     let tunnel = ProxyTunnel::start(config, DOCKER_GATEWAY.to_string(), pg_port)
@@ -426,6 +433,7 @@ fn from_profile_socks5_no_auth() {
         no_proxy: None,
         enabled: true,
         save_secret: false,
+        ca_certificate_path: None,
     };
 
     let config = ProxyTunnelConfig::from_profile(&profile, None);
@@ -452,6 +460,7 @@ fn from_profile_http_with_auth() {
         no_proxy: None,
         enabled: true,
         save_secret: false,
+        ca_certificate_path: None,
     };
 
     let config = ProxyTunnelConfig::from_profile(&profile, Some("s3cret"));
@@ -479,6 +488,7 @@ fn from_profile_https_maps_to_https_connect() {
         no_proxy: None,
         enabled: true,
         save_secret: false,
+        ca_certificate_path: None,
     };
 
     let config = ProxyTunnelConfig::from_profile(&profile, None);

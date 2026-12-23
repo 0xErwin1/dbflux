@@ -267,6 +267,14 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
         ("hook-enabled", KeyboardPath::Command(Command::Execute)),
         ("hook-inherit-env", KeyboardPath::Command(Command::Execute)),
         ("proxy-enabled", KeyboardPath::Command(Command::Execute)),
+        (
+            "browse-proxy-ca-certificate",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "clear-proxy-ca-certificate",
+            KeyboardPath::Command(Command::Execute),
+        ),
         ("add-arg", KeyboardPath::Command(Command::Execute)),
         ("add-env", KeyboardPath::Command(Command::Execute)),
         ("svc-enabled", KeyboardPath::Command(Command::Execute)),

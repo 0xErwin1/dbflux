@@ -57,6 +57,7 @@ fn proxy_profile_with_basic_auth_round_trips() {
         no_proxy: Some("localhost,*.internal".to_string()),
         enabled: false,
         save_secret: true,
+        ca_certificate_path: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -99,6 +100,7 @@ fn proxy_profile_with_ntlm_auth_round_trips() {
         no_proxy: Some("10.0.0.0/8".to_string()),
         enabled: true,
         save_secret: true,
+        ca_certificate_path: Some("~/certs/corp-ca.crt".to_string()),
         created_at: String::new(),
         updated_at: String::new(),
     };

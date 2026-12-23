@@ -1065,6 +1065,26 @@ fn a_saved_proxy_is_kept_with_the_copy_under_a_fresh_id() {
 }
 
 #[test]
+fn a_desktop_ca_path_is_not_kept_with_the_copied_proxy() {
+    let mut saved = saved_proxy();
+    saved.kind = dbflux_core::ProxyKind::Https;
+    saved.ca_certificate_path = Some("/home/jon/certs/corp-ca.crt".to_string());
+    let profile = profile_through_proxy(&saved);
+
+    let normalized = normalize_with_inline_access(
+        profile,
+        vec![],
+        None,
+        declared(None, Some(saved)),
+        &Default::default(),
+    )
+    .expect("the proxy is carried");
+
+    let kept = normalized.proxy.expect("the proxy travels with the copy");
+    assert_eq!(kept.ca_certificate_path, None);
+}
+
+#[test]
 fn a_saved_proxys_password_goes_to_the_store_and_is_never_a_value_ref() {
     let mut saved = saved_proxy();
     saved.kind = dbflux_core::ProxyKind::Https;

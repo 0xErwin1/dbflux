@@ -54,6 +54,7 @@ fn proxy(name: &str) -> ProxyProfile {
         no_proxy: None,
         enabled: true,
         save_secret: true,
+        ca_certificate_path: None,
     }
 }
 

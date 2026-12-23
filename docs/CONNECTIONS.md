@@ -214,6 +214,7 @@ Settings.
 | **Host** / **Port** | The proxy endpoint. |
 | **Auth** | `None`, or `Basic` with a username (the password is stored in the keyring). |
 | **No Proxy** | Comma-separated hosts/patterns to bypass. Supports `*` (all), exact hosts, and suffix matches (with or without a leading dot), case-insensitive. **CIDR ranges are not supported.** |
+| **CA certificate** | `HTTPS` only, optional. The path of a PEM file (`.pem` or `.crt`, one or more certificates) for a proxy whose certificate your organization issued. The certificates are added to the system's certificates for the connection to that proxy; verification is never turned off. A file that cannot be read or holds no certificate blocks saving, and fails the connection if it breaks later. Exported bundles carry the path, not the file. |
 | **Enabled** | When a proxy profile is disabled, the connection falls back to a **direct** connection (with a warning) instead of failing. |
 
 > **Heads-up:** a disabled proxy, or a remote host that matches **No Proxy**,

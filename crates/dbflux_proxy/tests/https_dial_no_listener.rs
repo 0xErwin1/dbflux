@@ -30,6 +30,7 @@ fn https_profile(port: u16) -> ProxyProfile {
         no_proxy: None,
         enabled: true,
         save_secret: false,
+        ca_certificate_path: None,
     }
 }
 

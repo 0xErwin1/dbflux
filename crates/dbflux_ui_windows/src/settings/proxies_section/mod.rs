@@ -7,7 +7,7 @@ use super::section_trait::{SectionFocusEvent, SectionPortabilityEvent};
 use crate::connection_manager::ExportTarget;
 use crate::labels::proxies_delete_body;
 use crate::tokens::{FormMetrics, SettingsMetrics};
-use dbflux_components::controls::{Button, Checkbox, Input, InputEvent, InputState};
+use dbflux_components::controls::{Button, Checkbox, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{ConfirmOutcome, ConfirmRequest, ModalConfirm, ModalVariant};
 use dbflux_components::primitives::{Badge, BadgeTone, SegmentedControl, SegmentedItem};
@@ -17,6 +17,8 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
 use uuid::Uuid;
+
+pub(super) use ca_certificate::CaCertificateRow;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ProxyAuthSelection {
@@ -38,6 +40,9 @@ pub(super) enum ProxyFormField {
     KindSocks5,
     Host,
     Port,
+    CaCertificate,
+    BrowseCaCertificate,
+    ClearCaCertificate,
     AuthNone,
     AuthBasic,
     Username,
@@ -65,6 +70,14 @@ pub(super) struct ProxiesSection {
     pub(super) input_proxy_username: Entity<InputState>,
     pub(super) input_proxy_password: Entity<InputState>,
     pub(super) input_proxy_no_proxy: Entity<InputState>,
+    pub(super) input_proxy_ca_certificate: Entity<InputState>,
+    /// Why the CA file in the form cannot be used.
+    pub(super) ca_certificate_problem: Option<String>,
+    /// Mirrors the CA input, for the keyboard rows that are built without a context.
+    pub(super) ca_certificate_filled: bool,
+    /// Holds the running file check; a newer one replaces it.
+    pub(super) ca_certificate_check: Option<Task<()>>,
+    pub(super) save_after_ca_check: bool,
     pub(super) proxy_kind: ProxyKind,
     pub(super) proxy_auth_selection: ProxyAuthSelection,
     pub(super) proxy_save_secret: bool,
@@ -140,6 +153,9 @@ impl ProxiesSection {
         });
         let input_proxy_no_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("localhost, 127.0.0.1, .internal"));
+
+        let (input_proxy_ca_certificate, ca_certificate_events) =
+            ca_certificate::new_input(window, cx);
 
         let delete_confirm = cx.new(ModalConfirm::new);
         let discard_confirm = cx.new(ModalConfirm::new);
@@ -231,6 +247,11 @@ impl ProxiesSection {
             input_proxy_username,
             input_proxy_password,
             input_proxy_no_proxy,
+            input_proxy_ca_certificate,
+            ca_certificate_problem: None,
+            ca_certificate_filled: false,
+            ca_certificate_check: None,
+            save_after_ca_check: false,
             proxy_kind: ProxyKind::Http,
             proxy_auth_selection: ProxyAuthSelection::None,
             proxy_save_secret: false,
@@ -259,6 +280,7 @@ impl ProxiesSection {
                 blur_username,
                 blur_password,
                 blur_no_proxy,
+                ca_certificate_events,
             ],
         }
     }
@@ -268,41 +290,6 @@ impl ProxiesSection {
             && self.proxy_focus == ProxyFocus::Form
             && self.proxy_form_field == field
             && !self.proxy_editing_field
-    }
-
-    /// Text field of the detail form, framed for the keyboard cursor.
-    #[allow(clippy::too_many_arguments)]
-    fn render_proxy_input(
-        &self,
-        input: &Entity<InputState>,
-        field: ProxyFormField,
-        label: String,
-        width: Option<Rems>,
-        mono: bool,
-        suffix: Option<AnyElement>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let element_id = format!("proxy-{}", proxy_field_id(field));
-
-        let mut control = Input::new(input)
-            .id(SharedString::from(element_id))
-            .aria_label(label)
-            .secret(field == ProxyFormField::Password);
-
-        if let Some(suffix) = suffix {
-            control = control.suffix(suffix);
-        }
-
-        layout::field_frame(self.is_cursor_on(field), width, mono, control, cx).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                this.switching_input = true;
-                this.proxy_focus = ProxyFocus::Form;
-                this.proxy_form_field = field;
-                this.proxy_focus_current_field(window, cx);
-                cx.notify();
-            }),
-        )
     }
 
     fn render_proxy_kind_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -638,6 +625,10 @@ impl ProxiesSection {
                     host_port,
                     None,
                 ))
+                .when(
+                    self.ca_certificate_row() != CaCertificateRow::Hidden,
+                    |form| form.child(self.render_ca_certificate_row(cx)),
+                )
                 .child(layout::form_row(
                     dbflux_i18n::t!("settings.proxies.field.no_proxy"),
                     self.render_proxy_input(
@@ -725,19 +716,6 @@ impl ProxiesSection {
     }
 }
 
-/// Element-id suffix of a detail form field.
-fn proxy_field_id(field: ProxyFormField) -> &'static str {
-    match field {
-        ProxyFormField::Name => "name",
-        ProxyFormField::Host => "host",
-        ProxyFormField::Port => "port",
-        ProxyFormField::Username => "username",
-        ProxyFormField::Password => "password",
-        ProxyFormField::NoProxy => "no-proxy",
-        _ => "control",
-    }
-}
-
 impl FormSection for ProxiesSection {
     type Focus = ProxyFocus;
     type FormField = ProxyFormField;
@@ -793,6 +771,7 @@ impl FormSection for ProxiesSection {
     fn form_rows(&self) -> Vec<Vec<Self::FormField>> {
         ProxyFormNav::new(
             self.proxy_auth_selection,
+            self.ca_certificate_row(),
             self.editing_proxy_id,
             self.proxy_form_field,
         )
@@ -814,6 +793,7 @@ impl FormSection for ProxiesSection {
     fn validate_form_field(&mut self) {
         let mut nav = ProxyFormNav::new(
             self.proxy_auth_selection,
+            self.ca_certificate_row(),
             self.editing_proxy_id,
             self.proxy_form_field,
         );
@@ -1083,5 +1063,7 @@ mod tests {
     }
 }
 
+mod ca_certificate;
 #[cfg(test)]
 mod confirm_tests;
+mod field_input;

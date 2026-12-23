@@ -1129,6 +1129,7 @@ fn unresolvable_proxy(enabled: bool, no_proxy: Option<&str>) -> dbflux_core::Pro
         no_proxy: no_proxy.map(str::to_string),
         enabled,
         save_secret: false,
+        ca_certificate_path: None,
     }
 }
 

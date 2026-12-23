@@ -565,7 +565,12 @@ pub fn build_copy_op(
     let proxy_profile = source
         .proxy
         .as_ref()
-        .map(serde_json::to_value)
+        .map(|proxy| {
+            let mut carried = proxy.clone();
+            // It names a file of this computer.
+            carried.ca_certificate_path = None;
+            serde_json::to_value(carried)
+        })
         .transpose()
         .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
 
