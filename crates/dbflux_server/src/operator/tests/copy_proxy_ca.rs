@@ -213,3 +213,66 @@ fn a_path_left_on_a_proxy_without_a_tls_hop_is_dropped() {
     let kept = normalized.proxy.expect("the proxy travels with the copy");
     assert_eq!(kept.ca_certificate_path, None);
 }
+
+#[test]
+fn a_second_entry_of_one_name_is_refused_naming_it() {
+    for (first, second) in [
+        (certificate(), "not a certificate".to_string()),
+        (certificate(), certificate()),
+    ] {
+        let refusal = refusal(copy(
+            Some(proxy(ProxyKind::Https, None)),
+            vec![ca_entry(&first), ca_entry(&second)],
+            &DaemonDirectories::default(),
+        ));
+
+        assert!(refusal.reason.contains("'proxy_ca'"), "{}", refusal.reason);
+        assert!(refusal.reason.contains("twice"), "{}", refusal.reason);
+    }
+}
+
+#[test]
+fn a_malformed_entry_is_refused_without_the_parsers_copy_of_it() {
+    let refusal = refusal(copy(
+        Some(proxy(ProxyKind::Https, None)),
+        vec![ca_entry("-----BEGIN planted\n-----END planted-----\n")],
+        &DaemonDirectories::default(),
+    ));
+
+    assert_eq!(refusal.file_kind, Some(CarriedFileKind::ProxyCa));
+    assert!(!refusal.reason.contains("planted"), "{}", refusal.reason);
+    // The parser prints the line it could not read as a list of bytes.
+    assert!(
+        !refusal.reason.contains("112, 108, 97"),
+        "{}",
+        refusal.reason
+    );
+}
+
+#[test]
+fn a_server_file_without_a_usable_certificate_is_refused_on_arrival() {
+    let oversized = format!("{}{}", certificate(), "x".repeat(64 * 1024));
+    for (content, needle) in [
+        ("nothing here", "certificate"),
+        ("-----BEGIN planted\n-----END planted-----\n", "certificate"),
+        (oversized.as_str(), "65536"),
+    ] {
+        let (_directory, path) = server_file(0o644);
+        std::fs::write(&path, content).expect("rewrite the file");
+
+        let refusal = refusal(copy(
+            Some(proxy(ProxyKind::Https, Some(&path))),
+            vec![],
+            &DaemonDirectories::default(),
+        ));
+
+        assert_eq!(refusal.file_kind, Some(CarriedFileKind::ProxyCa));
+        assert!(refusal.reason.contains("proxy_ca"), "{}", refusal.reason);
+        assert!(refusal.reason.contains(needle), "{}", refusal.reason);
+        assert!(
+            !refusal.reason.contains("112, 108, 97"),
+            "{}",
+            refusal.reason
+        );
+    }
+}

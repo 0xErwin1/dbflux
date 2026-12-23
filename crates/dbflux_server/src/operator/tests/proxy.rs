@@ -585,6 +585,45 @@ async fn a_server_ca_file_without_a_certificate_is_refused_naming_it() {
 }
 
 #[tokio::test]
+async fn a_server_ca_file_larger_than_a_carried_file_is_refused_at_connect() {
+    let proxy = FakeProxy::established();
+    let content = format!(
+        "{}{}",
+        proxy.ca_pem.as_deref().expect("CA"),
+        "x".repeat(64 * 1024)
+    );
+    let (_directory, path) = server_ca_file(&content, 0o644);
+
+    let answer = answer_through(ProxyRow {
+        ca_path: Some(path),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("proxy_ca"), "{answer}");
+    assert!(message.contains("65536"), "{answer}");
+    assert!(proxy.saw_nothing(), "nothing was dialled");
+}
+
+#[tokio::test]
+async fn a_malformed_server_ca_file_is_not_quoted_at_connect() {
+    let proxy = FakeProxy::established();
+    let (_directory, path) = server_ca_file("-----BEGIN planted\n-----END planted-----\n", 0o644);
+
+    let answer = answer_through(ProxyRow {
+        ca_path: Some(path),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("proxy_ca"), "{answer}");
+    assert!(!message.contains("112, 108, 97"), "{answer}");
+    assert!(proxy.saw_nothing(), "nothing was dialled");
+}
+
+#[tokio::test]
 async fn a_proxy_the_daemon_has_no_row_for_is_refused() {
     let harness = Harness::start_with(
         FakeDatabase::new(),

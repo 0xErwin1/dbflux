@@ -665,7 +665,7 @@ after its kind:
   empty and at most 64 KiB, the store's limit for one entry; anything else refuses
   the copy, naming the secret and never quoting it. A secret for a file the profile
   has no place for (a key for a password tunnel, a CA for a driver without TLS
-  files) is refused too.
+  files) is refused too, and so is a copy that sends one secret name twice.
 - **The stored profile.** The path is removed and the profile keeps a store
   reference under the secret's name, like every other secret of the copy, bound to
   the new profile id. `store_status` counts such a profile in `unavailable_profiles`
@@ -694,8 +694,10 @@ after its kind:
   **Proxy CA certificate** only for an HTTPS proxy that names one. The content must
   hold at least one certificate the daemon can use as a trust anchor, and arrives
   only with an HTTPS `proxy_profile`. A path on the server is sent as that proxy's
-  `ca_certificate_path` and kept on the daemon's proxy. Both refusals carry
-  `file_kind: "proxy_ca"`.
+  `ca_certificate_path` and kept on the daemon's proxy; that file meets the same
+  limits as the content (at most 64 KiB, with a usable certificate), checked when the
+  copy arrives and at each connect. Both refusals carry `file_kind: "proxy_ca"` and
+  never quote the content.
 - **Older servers.** A daemon that does not advertise the `proxy_ca` capability
   would drop the certificate, so the desktop sends it nothing and says why: update
   the server, remove the CA certificate from the proxy, or set `proxy_ca_file` on

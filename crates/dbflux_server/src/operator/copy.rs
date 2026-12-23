@@ -221,6 +221,13 @@ fn collect_store_entries(secrets: Vec<OperatorSecret>) -> Result<Vec<StoreEntry>
                 secret.field
             ));
         }
+        // Only one of them would be checked and only one kept.
+        if store_entries.iter().any(|entry| entry.name == secret.field) {
+            return Err(format!(
+                "the secret '{}' arrived twice; send each one once",
+                secret.field
+            ));
+        }
         store_entries.push(StoreEntry {
             name: secret.field,
             value: secret.value,

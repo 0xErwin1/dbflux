@@ -50,7 +50,7 @@ use dbflux_ssh::dial::SshStreamDialer;
 use secrecy::SecretString;
 use uuid::Uuid;
 
-use super::carried::local_path::{DaemonDirectories, validate_server_local};
+use super::carried::local_path::{DaemonDirectories, read_server_proxy_ca};
 use super::carried::{CarriedContent, CarriedRoot, LeasedDialer};
 use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
@@ -219,18 +219,15 @@ impl DaemonTransports {
         let pem = match (carried_ca, proxy.ca_certificate_file()) {
             (Some(content), _) => secrecy::ExposeSecret::expose_secret(content).as_bytes(),
             (None, Some(path)) => {
-                let resolved =
-                    validate_server_local(&self.directories, CarriedFileKind::ProxyCa, path)
-                        .map_err(refused)?;
-                server_file = std::fs::read(resolved)
-                    .map_err(|error| refused(format!("'{path}' cannot be read: {error}")))?;
+                server_file = read_server_proxy_ca(&self.directories, path).map_err(refused)?;
                 &server_file
             }
             (None, None) => return Ok(dialer),
         };
+        // The parser's error quotes the file, so it is not passed on.
         dialer
             .with_extra_root_certificates_pem(pem)
-            .map_err(|error| refused(format!("cannot be used: {error}")))
+            .map_err(|_| refused(format!("cannot be used: it {NO_USABLE_CERTIFICATE}")))
     }
 
     fn plan_ssh(
@@ -429,6 +426,9 @@ fn pinned_fingerprint(profile: &ConnectionProfile) -> Result<Option<String>, Egr
         .map(Some)
         .map_err(|error| EgressFailure::Failed(error.to_string()))
 }
+
+/// What a refusal says of content no certificate can be taken from.
+pub(crate) const NO_USABLE_CERTIFICATE: &str = "holds no certificate the daemon can read and trust";
 
 /// Whether `pem` holds at least one usable CA certificate.
 pub(crate) fn check_proxy_ca_pem(pem: &[u8]) -> Result<(), String> {

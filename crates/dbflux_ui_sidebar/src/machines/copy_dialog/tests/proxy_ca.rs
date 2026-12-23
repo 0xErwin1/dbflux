@@ -110,12 +110,37 @@ fn a_machine_that_does_not_take_a_proxy_ca_is_sent_nothing_and_the_dialog_says_w
         opened.dialog.read_with(window, |dialog, _| !dialog.sending)
     });
 
-    let ids = ids(window, &capture);
+    assert_unsupported_is_shown(window, &opened, &capture);
+
+    focus_name(window, &opened);
+    window.simulate_keystrokes("enter");
+    let_the_cursor_blink(window);
+
+    assert_unsupported_is_shown(window, &opened, &capture);
+
+    window.simulate_input("-eu");
+    let remaining = ids(window, &capture);
+
     assert!(
-        ids.iter()
-            .any(|id| id == "copy-machine-proxy-ca-unsupported"),
-        "{ids:?}"
+        !remaining.iter().any(|id| id == UNSUPPORTED),
+        "{remaining:?}"
     );
+    assert!(
+        opened
+            .dialog
+            .read_with(window, |dialog, cx| dialog.can_copy(cx))
+    );
+}
+
+const UNSUPPORTED: &str = "copy-machine-proxy-ca-unsupported";
+
+fn assert_unsupported_is_shown(
+    window: &mut VisualTestContext,
+    opened: &Opened,
+    capture: &FrameCapture,
+) {
+    let ids = ids(window, capture);
+    assert!(ids.iter().any(|id| id == UNSUPPORTED), "{ids:?}");
     assert_eq!(sent_copy(&opened.machine), None);
     let (visible, can_copy) = opened.dialog.read_with(window, |dialog, cx| {
         (dialog.is_visible(), dialog.can_copy(cx))

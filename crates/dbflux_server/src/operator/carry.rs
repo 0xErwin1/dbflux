@@ -14,8 +14,10 @@ use dbflux_core::{
 
 use super::copy::StoreEntry;
 use super::inline_access::CopyRefusal;
-use crate::daemon::carried::local_path::{DaemonDirectories, validate_server_local};
-use crate::daemon::transport::check_proxy_ca_pem;
+use crate::daemon::carried::local_path::{
+    DaemonDirectories, read_server_proxy_ca, validate_server_local,
+};
+use crate::daemon::transport::{NO_USABLE_CERTIFICATE, check_proxy_ca_pem};
 
 fn field_label(kind: CarriedFileKind) -> &'static str {
     match kind {
@@ -97,9 +99,10 @@ pub(super) fn carry_proxy_ca(
         };
         let content = entry.value.expose();
         check_content(name, label, content).map_err(refused)?;
-        check_proxy_ca_pem(content.as_bytes()).map_err(|reason| {
+        // The parser's error quotes the content, so it is not passed on.
+        check_proxy_ca_pem(content.as_bytes()).map_err(|_| {
             refused(format!(
-                "the '{name}' secret for {label} is not a usable certificate: {reason}"
+                "the '{name}' secret for {label} {NO_USABLE_CERTIFICATE}"
             ))
         })?;
         proxy.ca_certificate_path = None;
@@ -111,7 +114,12 @@ pub(super) fn carry_proxy_ca(
     };
     proxy.ca_certificate_path = proxy.ca_certificate_file().map(str::to_string);
     if let Some(path) = &proxy.ca_certificate_path {
-        check_server_file(directories, kind, path)?;
+        read_server_proxy_ca(directories, path)
+            .and_then(|content| {
+                check_proxy_ca_pem(&content)
+                    .map_err(|_| format!("'{path}' {NO_USABLE_CERTIFICATE}"))
+            })
+            .map_err(|reason| unusable_server_file(kind, &reason))?;
     }
     Ok(())
 }
@@ -122,16 +130,20 @@ fn check_server_file(
     kind: CarriedFileKind,
     path: &str,
 ) -> Result<(), CopyRefusal> {
-    let name = kind.secret_name();
-    let label = field_label(kind);
     validate_server_local(directories, kind, path)
         .map(drop)
-        .map_err(|reason| CopyRefusal {
-            file_kind: Some(kind),
-            ..CopyRefusal::from(format!(
-                "the field '{name}' ({label}) names a file the daemon cannot use: {reason}"
-            ))
-        })
+        .map_err(|reason| unusable_server_file(kind, &reason))
+}
+
+fn unusable_server_file(kind: CarriedFileKind, reason: &str) -> CopyRefusal {
+    let name = kind.secret_name();
+    let label = field_label(kind);
+    CopyRefusal {
+        file_kind: Some(kind),
+        ..CopyRefusal::from(format!(
+            "the field '{name}' ({label}) names a file the daemon cannot use: {reason}"
+        ))
+    }
 }
 
 /// What the store may hold for a carried file. The reasons name the secret and

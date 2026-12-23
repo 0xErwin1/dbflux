@@ -113,16 +113,11 @@ impl CopyConnectionDialog {
     ) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx));
         let mut subscriptions = vec![
-            cx.observe(&name, |this, _, cx| {
-                // A refused file stays until it, or the name, is edited.
-                if !matches!(this.refusal, Some((_, Refusal::File { .. }))) {
-                    this.refusal = None;
-                }
-                cx.notify();
-            }),
             cx.observe(&panel, |_, _, cx| cx.notify()),
             cx.subscribe(&name, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { .. } => this.copy(cx),
+                // Only an edit drops the machine's answer: a focused input
+                // also notifies on every cursor blink.
                 InputEvent::Change => {
                     this.refusal = None;
                     cx.notify();

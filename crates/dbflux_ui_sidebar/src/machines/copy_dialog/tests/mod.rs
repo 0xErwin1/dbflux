@@ -184,6 +184,24 @@ fn open_dialog_on(
     )
 }
 
+fn focus_name(window: &mut VisualTestContext, opened: &Opened) {
+    let name = opened
+        .dialog
+        .read_with(window, |dialog, _| dialog.name.clone());
+    name.update_in(window, |input, window, cx| input.focus(window, cx));
+    window.run_until_parked();
+}
+
+/// Lets a focused input's cursor blink for a few seconds.
+fn let_the_cursor_blink(window: &mut VisualTestContext) {
+    for _ in 0..8 {
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        window.run_until_parked();
+    }
+}
+
 fn sent_copy(machine: &ScriptedMachine) -> Option<serde_json::Value> {
     machine.requests().into_iter().find_map(|op| match op {
         OperatorOp::CopyProfile {
@@ -344,12 +362,8 @@ fn driver_unavailable_names_the_machines_words_and_clears_when_the_name_changes(
         );
     });
 
-    let name = opened
-        .dialog
-        .read_with(window, |dialog, _| dialog.name.clone());
-    name.update_in(window, |input, window, cx| {
-        input.set_value("shop-eu", window, cx)
-    });
+    focus_name(window, &opened);
+    window.simulate_input("-eu");
     window.run_until_parked();
 
     opened.dialog.read_with(window, |dialog, cx| {
