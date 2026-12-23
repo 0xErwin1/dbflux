@@ -51,20 +51,50 @@ pub enum HopViolation {
     NeedsProvidedStream { hop: &'static str },
 }
 
-/// The one host a proxy or tunnel leads to, `None` when the daemon cannot give
-/// the profile's hop one. The plan and the preflight both ask this. In relaxed
-/// mode, a driver that takes no stream for this profile is forwarded to its
-/// configured address.
+/// Where a proxy or tunnel leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopTarget<'profile> {
+    /// The one database host the profile names.
+    Host(&'profile str),
+    /// The configuration names a URL or a service: the driver asks the hop for
+    /// every host it dials, and each is decided then.
+    PerRequest,
+}
+
+/// Where the profile's hop leads, `None` when the daemon cannot give it a
+/// target. The plan and the preflight both ask this. In relaxed mode, a driver
+/// that takes no stream for this profile is forwarded to its configured
+/// address.
 pub fn hop_target(
     config: &DbConfig,
     mode: DaemonEgressMode,
     takes_this_profile: bool,
-) -> Option<&str> {
-    if mode == DaemonEgressMode::Relaxed && !takes_this_profile {
+) -> Option<HopTarget<'_>> {
+    if dials_by_request(config) {
+        return Some(HopTarget::PerRequest);
+    }
+    let host = if mode == DaemonEgressMode::Relaxed && !takes_this_profile {
         listener_target(config).map(|(host, _)| host)
     } else {
         config.single_dial_host()
-    }
+    };
+    host.map(HopTarget::Host)
+}
+
+/// The HTTP and AWS configurations. None of them has a place for an SSH tunnel.
+fn dials_by_request(config: &DbConfig) -> bool {
+    matches!(
+        config,
+        DbConfig::InfluxDB { .. }
+            | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
+            | DbConfig::Turso { .. }
+            | DbConfig::DynamoDB { .. }
+            | DbConfig::CloudWatchLogs { .. }
+            | DbConfig::S3 { .. }
+            | DbConfig::AwsSecrets { .. }
+    )
 }
 
 /// Why a machine refuses the MongoDB `host` field, in either mode: the driver
@@ -240,17 +270,25 @@ fn hop_reason<D: DbDriver + ?Sized>(
         ),
     });
     violation.or_else(|| {
-        let hop = profile.names_a_proxy() || profile.names_an_ssh_tunnel();
+        let tunnel = profile.names_an_ssh_tunnel();
+        if !tunnel && !profile.names_a_proxy() {
+            return None;
+        }
         // A database profile naming a saved tunnel has a host: the copy inlines
-        // the tunnel. A configuration with no host has nowhere to put it.
-        let target = hop_target(&profile.config, mode, driver.takes_provided_stream(profile));
-        (hop && target.is_none()).then(|| {
-            format!(
-                "a machine in {} mode cannot reach the driver '{}' through a proxy or tunnel: it \
-                 leads to one host and port, and this profile names none",
-                mode.as_str(),
-                profile.driver_id()
-            )
-        })
+        // the tunnel. A URL or service configuration has nowhere to keep one.
+        let reason = match hop_target(&profile.config, mode, driver.takes_provided_stream(profile))
+        {
+            Some(HopTarget::Host(_)) => return None,
+            Some(HopTarget::PerRequest) if !tunnel => return None,
+            Some(HopTarget::PerRequest) => {
+                "an SSH tunnel: its configuration has nowhere to keep one"
+            }
+            None => "a proxy or tunnel: it leads to one host and port, and this profile names none",
+        };
+        Some(format!(
+            "a machine in {} mode cannot reach the driver '{}' through {reason}",
+            mode.as_str(),
+            profile.driver_id()
+        ))
     })
 }

@@ -7,7 +7,7 @@
 //! desktop. Any local user can connect to such a port.
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
