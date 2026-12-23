@@ -12,10 +12,11 @@
 //! in between.
 
 use std::fs::File;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use dbflux_core::CarriedFileKind;
+use dbflux_core::{CarriedFileKind, MAX_CARRIED_FILE_BYTES};
 
 const GROUP_OR_OTHERS_WRITE: u32 = 0o022;
 const GROUP_OR_OTHERS_ACCESS: u32 = 0o077;
@@ -175,6 +176,28 @@ pub(crate) fn validate_server_local_as(
         format!("'{path}' cannot be read by the daemon (uid {daemon_uid}): {error}")
     })?;
     Ok(resolved)
+}
+
+/// The content of a server-local proxy CA, checked like any server-local file
+/// and read no further than a carried file may be long.
+pub(crate) fn read_server_proxy_ca(
+    directories: &DaemonDirectories,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    let resolved = validate_server_local(directories, CarriedFileKind::ProxyCa, path)?;
+    let unreadable = |error: std::io::Error| format!("'{path}' cannot be read: {error}");
+    let mut content = Vec::new();
+    File::open(resolved)
+        .map_err(unreadable)?
+        .take(MAX_CARRIED_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut content)
+        .map_err(unreadable)?;
+    if content.len() > MAX_CARRIED_FILE_BYTES {
+        return Err(format!(
+            "'{path}' is longer than the {MAX_CARRIED_FILE_BYTES} bytes a CA file may hold"
+        ));
+    }
+    Ok(content)
 }
 
 fn nearest_existing(named: &Path) -> PathBuf {

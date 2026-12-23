@@ -27,7 +27,8 @@
 //!   secret named after its kind, goes into the store, and the stored profile
 //!   keeps a store reference and no path of the desktop ([`super::carry`]). A
 //!   path with no content beside it is a file on the server itself, kept only
-//!   when the server can trust it.
+//!   when the server can trust it. The CA of a carried HTTPS proxy travels the
+//!   same two ways.
 //! - A pinned bastion host key is carried as the connection setting
 //!   `ssh_host_key_pin`, which the PostgreSQL, MySQL/MariaDB, Redshift, SQL Server and Redis drivers hand
 //!   to the SSH layer: the tunnel connects only to a bastion presenting that
@@ -46,7 +47,7 @@ use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
 
 use dbflux_ssh::parse_host_key_pin;
 
-use super::carry::carry_files;
+use super::carry::{carry_files, carry_proxy_ca};
 use super::inline_access::{
     CopyRefusal, InlineAccess, inline_carried_tunnel, is_connect_parameter, match_carried_access,
     refuse_cross_profile_references, take_carried_proxy,
@@ -124,11 +125,12 @@ pub(crate) fn normalize_with_inline_access(
     refuse_outside_value_refs(&profile)?;
 
     let mut store_entries = collect_store_entries(secrets)?;
-    let proxy = take_carried_proxy(&carried, &store_entries, declared)?;
+    let mut proxy = take_carried_proxy(&carried, &store_entries, declared)?;
     inline_carried_tunnel(&mut profile, &carried)?;
     validate_tunnel(&profile, &store_entries, bastion_host_key)?;
     carry_host_key_pin(&mut profile, bastion_host_key)?;
     carry_files(&mut profile, &store_entries, directories)?;
+    carry_proxy_ca(proxy.as_mut(), &store_entries, directories)?;
 
     // A literal password never reaches the profile database: the desktop's
     // config loader would persist it in the clear. It moves into the store
@@ -216,6 +218,13 @@ fn collect_store_entries(secrets: Vec<OperatorSecret>) -> Result<Vec<StoreEntry>
             return Err(format!(
                 "the copied secret's field name '{}' must not contain '/'; it becomes the \
                  store entry's name",
+                secret.field
+            ));
+        }
+        // Only one of them would be checked and only one kept.
+        if store_entries.iter().any(|entry| entry.name == secret.field) {
+            return Err(format!(
+                "the secret '{}' arrived twice; send each one once",
                 secret.field
             ));
         }

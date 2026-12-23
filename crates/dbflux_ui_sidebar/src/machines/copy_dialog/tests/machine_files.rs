@@ -8,6 +8,23 @@ const ROOT_CA: CarriedFileKind = CarriedFileKind::TlsRootCa;
 const ROOT_CA_ROW: &str = "copy-machine-file-tls_root_ca";
 const MACHINE_PATH: &str = "/etc/dbflux/demo/root-authority";
 
+pub(super) fn choose_machine_file(
+    window: &mut VisualTestContext,
+    opened: &Opened,
+    kind: CarriedFileKind,
+) {
+    use_machine_file(window, opened, kind);
+}
+
+pub(super) fn type_machine_path(
+    window: &mut VisualTestContext,
+    opened: &Opened,
+    kind: CarriedFileKind,
+    path: &str,
+) {
+    type_path(window, opened, kind, path);
+}
+
 /// Operates the row's choice from its tab stop.
 fn use_machine_file(window: &mut VisualTestContext, opened: &Opened, kind: CarriedFileKind) {
     press_on_choice(window, opened, kind, "right");

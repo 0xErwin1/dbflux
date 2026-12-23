@@ -255,8 +255,6 @@ pub(crate) fn take_carried_proxy(
     let mut proxy = saved.clone();
     proxy.id = Uuid::new_v4();
     proxy.save_secret = false;
-    // A path of the desktop's computer means nothing on this one.
-    proxy.ca_certificate_path = None;
     Ok(Some(proxy))
 }
 

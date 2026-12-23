@@ -12,7 +12,8 @@
 //!   password from the encrypted store (a locked store refuses with the
 //!   unlock guidance). `no_proxy` is honoured: a target it matches connects
 //!   direct, with the proxy taken out of the profile. An HTTPS proxy is dialled
-//!   with verified TLS (public roots plus the configuration's `proxy_ca_file`);
+//!   with verified TLS (public roots, plus the configuration's `proxy_ca_file`
+//!   and the CA a copy brought for that proxy, stored or named on the server);
 //!   a login is refused unless the proxy is HTTPS, and NTLM authentication is
 //!   refused with its reason.
 //! - **SSH tunnel.** The bastion's key is pinned when the profile carries a
@@ -39,8 +40,8 @@ use std::sync::Arc;
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
 use dbflux_core::{
-    AccessKind, ConnectionProfile, DbDriver, EgressFailure, EgressPlan, EgressTransport, ProxyAuth,
-    ProxyKind, ProxyProfile, StreamDialer, host_matches_no_proxy,
+    AccessKind, CarriedFileKind, ConnectionProfile, DbDriver, EgressFailure, EgressPlan,
+    EgressTransport, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, host_matches_no_proxy,
 };
 use dbflux_mcp_server::state::ServerState;
 use dbflux_proxy::dial::ProxyDialer;
@@ -49,7 +50,7 @@ use dbflux_ssh::dial::SshStreamDialer;
 use secrecy::SecretString;
 use uuid::Uuid;
 
-use super::carried::local_path::DaemonDirectories;
+use super::carried::local_path::{DaemonDirectories, read_server_proxy_ca};
 use super::carried::{CarriedContent, CarriedRoot, LeasedDialer};
 use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
@@ -124,6 +125,7 @@ impl DaemonTransports {
         &self,
         profile: &ConnectionProfile,
         requester: &str,
+        carried_ca: Option<&SecretString>,
     ) -> Result<EgressPlan, EgressFailure> {
         let proxy_id = proxy_id_of(profile).ok_or_else(|| {
             EgressFailure::Unverifiable(
@@ -179,19 +181,53 @@ impl DaemonTransports {
                 Some(self.read_secret(profile, PROXY_SECRET_ENTRY, "the proxy's password")?)
             }
         };
-        let mut dialer = ProxyDialer::from_profile(&proxy, password.as_ref())
-            .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
-        if let (Some(pem), ProxyKind::Https) = (&self.proxy_ca_pem, proxy.kind) {
-            dialer = dialer
-                .with_extra_root_certificates_pem(pem)
-                .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
-        }
+        let dialer = self.proxy_dialer(&proxy, password.as_ref(), carried_ca)?;
         let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
         self.audit(requester, profile, target, Some(&dialer), "")?;
         Ok(EgressPlan {
             profile: direct,
             dialer: Some(dialer),
         })
+    }
+
+    /// The dialer of the hop. An HTTPS proxy is verified against the public
+    /// roots, the operator's `proxy_ca_file` and the CA the copy brought.
+    fn proxy_dialer(
+        &self,
+        proxy: &ProxyProfile,
+        password: Option<&SecretString>,
+        carried_ca: Option<&SecretString>,
+    ) -> Result<ProxyDialer, EgressFailure> {
+        // The dialer would read the row's path unchecked.
+        let mut hop = proxy.clone();
+        hop.ca_certificate_path = None;
+        let mut dialer = ProxyDialer::from_profile(&hop, password)
+            .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
+        if proxy.kind != ProxyKind::Https {
+            return Ok(dialer);
+        }
+        if let Some(pem) = &self.proxy_ca_pem {
+            dialer = dialer
+                .with_extra_root_certificates_pem(pem)
+                .map_err(|error| EgressFailure::Unverifiable(error.to_string()))?;
+        }
+
+        let name = CarriedFileKind::ProxyCa.secret_name();
+        let refused =
+            |reason: String| EgressFailure::Unverifiable(format!("the profile's {name} {reason}"));
+        let server_file;
+        let pem = match (carried_ca, proxy.ca_certificate_file()) {
+            (Some(content), _) => secrecy::ExposeSecret::expose_secret(content).as_bytes(),
+            (None, Some(path)) => {
+                server_file = read_server_proxy_ca(&self.directories, path).map_err(refused)?;
+                &server_file
+            }
+            (None, None) => return Ok(dialer),
+        };
+        // The parser's error quotes the file, so it is not passed on.
+        dialer
+            .with_extra_root_certificates_pem(pem)
+            .map_err(|_| refused(format!("cannot be used: it {NO_USABLE_CERTIFICATE}")))
     }
 
     fn plan_ssh(
@@ -354,7 +390,7 @@ impl EgressTransport for DaemonTransports {
         let (profile, files) = content.prepare(profile, &self.carried_root, &self.directories)?;
         let profile = &profile;
         let mut plan = match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
-            (true, _) => self.plan_proxy(profile, requester)?,
+            (true, _) => self.plan_proxy(profile, requester, content.proxy_ca.as_ref())?,
             (false, true) => self.plan_ssh(profile, requester, content.ssh_private_key.as_ref())?,
             (false, false) => EgressPlan {
                 profile: profile.clone(),
@@ -390,6 +426,9 @@ fn pinned_fingerprint(profile: &ConnectionProfile) -> Result<Option<String>, Egr
         .map(Some)
         .map_err(|error| EgressFailure::Failed(error.to_string()))
 }
+
+/// What a refusal says of content no certificate can be taken from.
+pub(crate) const NO_USABLE_CERTIFICATE: &str = "holds no certificate the daemon can read and trust";
 
 /// Whether `pem` holds at least one usable CA certificate.
 pub(crate) fn check_proxy_ca_pem(pem: &[u8]) -> Result<(), String> {

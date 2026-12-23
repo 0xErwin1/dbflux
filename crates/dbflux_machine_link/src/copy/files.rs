@@ -8,7 +8,7 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use dbflux_core::{CarriedFileKind, MAX_CARRIED_FILE_BYTES};
+use dbflux_core::{CarriedFileKind, MAX_CARRIED_FILE_BYTES, ProxyProfile};
 use dbflux_ipc::daemon_socket::SecretValue;
 use zeroize::Zeroize as _;
 
@@ -74,6 +74,13 @@ impl CopySource {
                 .private_key_path()
                 .and_then(Path::to_str)
                 .map(str::to_string);
+        }
+        if kind == CarriedFileKind::ProxyCa {
+            return self
+                .proxy
+                .as_ref()
+                .and_then(ProxyProfile::ca_certificate_file)
+                .map(|path| path.trim().to_string());
         }
         self.profile.config.carried_file_path(kind)
     }

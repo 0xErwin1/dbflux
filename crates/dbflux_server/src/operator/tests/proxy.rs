@@ -457,6 +457,172 @@ async fn an_https_proxy_the_daemon_does_not_trust_is_refused_before_any_login_is
     assert!(proxy.saw_nothing(), "no CONNECT reached the proxy");
 }
 
+/// Runs one statement through `row` and returns the daemon's answer.
+async fn answer_through(row: ProxyRow) -> serde_json::Value {
+    let harness = through(row, ProfileSetup::default()).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+    peer.execute(&session, "SELECT 1").await
+}
+
+fn server_ca_file(pem: &str, mode: u32) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("scratch");
+    let path = directory.path().join("corp-ca.pem");
+    std::fs::write(&path, pem).expect("write the CA");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
+    let path = path.to_str().expect("utf-8").to_string();
+    (directory, path)
+}
+
+fn unrelated_ca() -> String {
+    tls_server_config().1
+}
+
+#[tokio::test]
+async fn the_ca_a_copy_stored_is_trusted_for_the_proxy_hop() {
+    let proxy = FakeProxy::established();
+
+    let answer = answer_through(ProxyRow {
+        ca_pem: None,
+        stored_ca: proxy.ca_pem.clone(),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    assert_ne!(answer["type"], "error", "{answer}");
+    assert!(proxy.request().starts_with("CONNECT localhost:5432"));
+}
+
+#[tokio::test]
+async fn a_ca_file_on_the_server_is_trusted_for_the_proxy_hop() {
+    let proxy = FakeProxy::established();
+    let (_directory, path) = server_ca_file(proxy.ca_pem.as_deref().expect("CA"), 0o644);
+
+    let answer = answer_through(ProxyRow {
+        ca_pem: None,
+        ca_path: Some(path),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    assert_ne!(answer["type"], "error", "{answer}");
+    assert!(proxy.request().starts_with("CONNECT localhost:5432"));
+}
+
+#[tokio::test]
+async fn the_operators_proxy_ca_file_still_applies_beside_the_carried_one() {
+    for operator_is_right in [true, false] {
+        let proxy = FakeProxy::established();
+        let (right, wrong) = (proxy.ca_pem.clone(), Some(unrelated_ca()));
+        let (ca_pem, stored_ca) = if operator_is_right {
+            (right, wrong)
+        } else {
+            (wrong, right)
+        };
+
+        let answer = answer_through(ProxyRow {
+            ca_pem,
+            stored_ca,
+            ..basic_row(&proxy)
+        })
+        .await;
+
+        assert_ne!(answer["type"], "error", "{operator_is_right}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_stored_proxy_ca_needs_the_store_unlocked() {
+    let proxy = FakeProxy::established();
+
+    let answer = answer_through(ProxyRow {
+        ca_pem: None,
+        stored_ca: proxy.ca_pem.clone(),
+        store_locked: true,
+        username: None,
+        password: None,
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    assert_eq!(answer["code"], "secrets_locked", "{answer}");
+    assert!(proxy.saw_nothing());
+}
+
+#[tokio::test]
+async fn a_server_ca_file_that_is_not_trusted_is_refused_at_connect() {
+    let proxy = FakeProxy::established();
+    let (_directory, path) = server_ca_file(proxy.ca_pem.as_deref().expect("CA"), 0o666);
+
+    let answer = answer_through(ProxyRow {
+        ca_path: Some(path),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("proxy_ca"), "{answer}");
+    assert!(message.contains("writable"), "{answer}");
+    assert!(proxy.saw_nothing(), "nothing was dialled");
+}
+
+#[tokio::test]
+async fn a_server_ca_file_without_a_certificate_is_refused_naming_it() {
+    let proxy = FakeProxy::established();
+    let (_directory, path) = server_ca_file("nothing here", 0o644);
+
+    let answer = answer_through(ProxyRow {
+        ca_path: Some(path),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("proxy_ca"), "{answer}");
+    assert!(proxy.saw_nothing(), "nothing was dialled");
+}
+
+#[tokio::test]
+async fn a_server_ca_file_larger_than_a_carried_file_is_refused_at_connect() {
+    let proxy = FakeProxy::established();
+    let content = format!(
+        "{}{}",
+        proxy.ca_pem.as_deref().expect("CA"),
+        "x".repeat(64 * 1024)
+    );
+    let (_directory, path) = server_ca_file(&content, 0o644);
+
+    let answer = answer_through(ProxyRow {
+        ca_path: Some(path),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("proxy_ca"), "{answer}");
+    assert!(message.contains("65536"), "{answer}");
+    assert!(proxy.saw_nothing(), "nothing was dialled");
+}
+
+#[tokio::test]
+async fn a_malformed_server_ca_file_is_not_quoted_at_connect() {
+    let proxy = FakeProxy::established();
+    let (_directory, path) = server_ca_file("-----BEGIN planted\n-----END planted-----\n", 0o644);
+
+    let answer = answer_through(ProxyRow {
+        ca_path: Some(path),
+        ..basic_row(&proxy)
+    })
+    .await;
+
+    let message = answer["message"].as_str().expect("a message");
+    assert!(message.contains("proxy_ca"), "{answer}");
+    assert!(!message.contains("112, 108, 97"), "{answer}");
+    assert!(proxy.saw_nothing(), "nothing was dialled");
+}
+
 #[tokio::test]
 async fn a_proxy_the_daemon_has_no_row_for_is_refused() {
     let harness = Harness::start_with(

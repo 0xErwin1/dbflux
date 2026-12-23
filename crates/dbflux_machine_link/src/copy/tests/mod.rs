@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use super::*;
 
+mod proxy_ca;
+
 const PIN: &str = "SHA256:q3n7Wc2vJm8pLxT4bR6sYd1kHf5aEgUoZ9rPiNv0XwQ";
 
 fn postgres(host: &str, ssl_mode: Option<&str>) -> ConnectionProfile {
@@ -634,24 +636,6 @@ fn the_request_carries_the_tunnel_the_proxy_and_the_pin() {
     assert_eq!(parts["has_tunnel"], true);
     assert_eq!(parts["has_proxy"], true);
     assert_eq!(parts["bastion_host_key"], PIN);
-}
-
-#[test]
-fn the_request_does_not_carry_the_proxys_ca_path() {
-    let mut copy = source(postgres("db.example.com", Some("verify-full")));
-    let mut proxy = proxy_profile(ProxyAuth::None);
-    proxy.ca_certificate_path = Some("/home/jon/certs/corp-ca.crt".to_string());
-    copy.profile.proxy_profile_id = Some(proxy.id);
-    copy.proxy = Some(proxy);
-
-    let op = build_copy_op(&copy, "shop-eu", secrets()).expect("build");
-    let OperatorOp::CopyProfile { proxy_profile, .. } = op else {
-        panic!("not a copy_profile op");
-    };
-
-    let sent = proxy_profile.expect("the proxy travels");
-    assert_eq!(sent["host"], "proxy.corp");
-    assert_eq!(sent.get("ca_certificate_path"), None);
 }
 
 #[test]

@@ -21,6 +21,7 @@ use crate::table_loading::object_tree_adapter_tests::test_app_state;
 use dbflux_machine_link::ProfileLine;
 
 mod machine_files;
+mod proxy_ca;
 
 const COPY_DIALOG: SurfaceRegistry = SurfaceRegistry {
     name: "copy a connection to a machine dialog",
@@ -127,6 +128,16 @@ fn open_dialog_through(
     store: StoreState,
     reply: OperatorReply,
 ) -> (Opened, &mut VisualTestContext) {
+    let machine = ScriptedMachine::new(answers(store, reply));
+    open_dialog_on(cx, profile, proxy, machine)
+}
+
+fn open_dialog_on(
+    cx: &mut TestAppContext,
+    profile: ConnectionProfile,
+    proxy: Option<dbflux_core::ProxyProfile>,
+    machine: ScriptedMachine,
+) -> (Opened, &mut VisualTestContext) {
     let profile_id = profile.id;
     let state = test_app_state(cx);
     state.update(cx, |state, _| {
@@ -135,7 +146,6 @@ fn open_dialog_through(
         }
         let _save = state.add_profile_in_folder(profile, None);
     });
-    let machine = ScriptedMachine::new(answers(store, reply));
     let (host, directory, _keyring) = test_host_with_connector(machine.connector());
     let panel_host = host.clone();
     let panel_state = state.clone();
@@ -172,6 +182,24 @@ fn open_dialog_through(
         },
         window,
     )
+}
+
+fn focus_name(window: &mut VisualTestContext, opened: &Opened) {
+    let name = opened
+        .dialog
+        .read_with(window, |dialog, _| dialog.name.clone());
+    name.update_in(window, |input, window, cx| input.focus(window, cx));
+    window.run_until_parked();
+}
+
+/// Lets a focused input's cursor blink for a few seconds.
+fn let_the_cursor_blink(window: &mut VisualTestContext) {
+    for _ in 0..8 {
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        window.run_until_parked();
+    }
 }
 
 fn sent_copy(machine: &ScriptedMachine) -> Option<serde_json::Value> {
@@ -334,12 +362,8 @@ fn driver_unavailable_names_the_machines_words_and_clears_when_the_name_changes(
         );
     });
 
-    let name = opened
-        .dialog
-        .read_with(window, |dialog, _| dialog.name.clone());
-    name.update_in(window, |input, window, cx| {
-        input.set_value("shop-eu", window, cx)
-    });
+    focus_name(window, &opened);
+    window.simulate_input("-eu");
     window.run_until_parked();
 
     opened.dialog.read_with(window, |dialog, cx| {

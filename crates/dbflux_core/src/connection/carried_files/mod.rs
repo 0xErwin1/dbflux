@@ -37,14 +37,18 @@ pub enum CarriedFileKind {
     TlsClientCert,
     /// The root CA the server's certificate chains to.
     TlsRootCa,
+    /// The CA an HTTPS proxy's certificate chains to. The proxy names it, not
+    /// the connection config, so no `DbConfig` accessor has a place for it.
+    ProxyCa,
 }
 
 impl CarriedFileKind {
-    pub const ALL: [CarriedFileKind; 4] = [
+    pub const ALL: [CarriedFileKind; 5] = [
         Self::SshPrivateKey,
         Self::TlsClientKey,
         Self::TlsClientCert,
         Self::TlsRootCa,
+        Self::ProxyCa,
     ];
 
     /// The name the content travels under as a copy secret and is kept under
@@ -55,6 +59,7 @@ impl CarriedFileKind {
             Self::TlsClientKey => "tls_client_key",
             Self::TlsClientCert => "tls_client_cert",
             Self::TlsRootCa => "tls_root_ca",
+            Self::ProxyCa => "proxy_ca",
         }
     }
 
@@ -205,7 +210,7 @@ impl DbConfig {
             CarriedFileKind::TlsRootCa => root,
             CarriedFileKind::TlsClientCert => cert,
             CarriedFileKind::TlsClientKey => key,
-            CarriedFileKind::SshPrivateKey => None,
+            CarriedFileKind::SshPrivateKey | CarriedFileKind::ProxyCa => None,
         }
     }
 
@@ -215,7 +220,7 @@ impl DbConfig {
             CarriedFileKind::TlsRootCa => root,
             CarriedFileKind::TlsClientCert => cert,
             CarriedFileKind::TlsClientKey => key,
-            CarriedFileKind::SshPrivateKey => None,
+            CarriedFileKind::SshPrivateKey | CarriedFileKind::ProxyCa => None,
         }
     }
 
