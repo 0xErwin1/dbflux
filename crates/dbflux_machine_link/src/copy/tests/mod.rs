@@ -335,63 +335,64 @@ fn a_literal_value_is_not_a_reference() {
     assert!(source(profile).preview().can_copy());
 }
 
-#[test]
-fn a_loopback_host_without_a_tunnel_is_this_computer_not_the_machine() {
-    for host in ["127.0.0.1", "localhost", "::1"] {
-        let preview = source(postgres(host, Some("verify-full"))).preview();
-
-        assert_eq!(
-            reasons(&preview),
-            vec![(ReferenceKind::LoopbackHost, "host".to_string())],
-            "{host}"
-        );
-        assert_eq!(preview.refusals[0].subject, host);
+fn redis_on(host: &str) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+    if let DbConfig::Redis { host: slot, .. } = &mut profile.config {
+        *slot = host.to_string();
     }
+    profile
+}
+
+fn mongo_on(host: &str) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("docs", DbConfig::default_mongodb());
+    if let DbConfig::MongoDB { host: slot, .. } = &mut profile.config {
+        *slot = host.to_string();
+    }
+    profile
 }
 
 #[test]
-fn a_standalone_redis_loopback_host_without_a_tunnel_is_this_computer_not_the_machine() {
+fn a_loopback_host_without_a_tunnel_copies_and_is_reported() {
     for host in ["127.0.0.1", "localhost", "::1"] {
-        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
-        if let DbConfig::Redis { host: slot, .. } = &mut profile.config {
-            *slot = host.to_string();
+        for profile in [
+            postgres(host, Some("verify-full")),
+            redis_on(host),
+            mongo_on(host),
+        ] {
+            let driver = profile.driver_id();
+            let preview = source(profile).preview();
+
+            assert!(preview.can_copy(), "{driver} {host}");
+            assert_eq!(preview.refusals, Vec::new(), "{driver} {host}");
+            assert_eq!(preview.loopback_host.as_deref(), Some(host), "{driver}");
         }
-
-        let preview = source(profile).preview();
-
-        assert_eq!(
-            reasons(&preview),
-            vec![(ReferenceKind::LoopbackHost, "host".to_string())],
-            "{host}"
-        );
-        assert_eq!(preview.refusals[0].subject, host);
     }
 }
 
 #[test]
-fn a_cluster_or_sentinel_redis_profile_names_no_single_host_so_the_loopback_rule_skips_it() {
+fn a_network_host_is_not_reported_as_loopback() {
+    let preview = source(postgres("db.example.com", Some("verify-full"))).preview();
+
+    assert_eq!(preview.loopback_host, None);
+}
+
+#[test]
+fn a_cluster_or_sentinel_redis_profile_names_no_single_host_so_nothing_is_reported() {
     for topology in ["cluster", "sentinel"] {
-        let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+        let mut profile = redis_on("127.0.0.1");
         if let DbConfig::Redis {
-            host,
             topology: slot,
             sentinel_master_name,
             ..
         } = &mut profile.config
         {
-            *host = "127.0.0.1".to_string();
             *slot = Some(topology.to_string());
             *sentinel_master_name = Some("mymaster".to_string());
         }
 
         let preview = source(profile).preview();
 
-        assert!(
-            !reasons(&preview)
-                .iter()
-                .any(|(kind, _)| *kind == ReferenceKind::LoopbackHost),
-            "{topology}: the rule reads a single host, and this profile names several"
-        );
+        assert_eq!(preview.loopback_host, None, "{topology}");
     }
 }
 
@@ -403,6 +404,7 @@ fn a_loopback_host_behind_a_tunnel_is_the_bastions_own_loopback() {
     );
 
     assert!(copy.preview().can_copy());
+    assert_eq!(copy.preview().loopback_host, None);
 }
 
 #[test]
@@ -649,7 +651,14 @@ fn a_secret_the_profile_does_not_use_is_not_sent() {
 
 #[test]
 fn a_blocked_preview_builds_nothing() {
-    let copy = source(postgres("127.0.0.1", Some("verify-full")));
+    let mut profile = postgres("db.example.com", Some("verify-full"));
+    profile.value_refs = HashMap::from([(
+        "password".to_string(),
+        ValueRef::Env {
+            key: "PGPASSWORD".to_string(),
+        },
+    )]);
+    let copy = source(profile);
 
     let result = build_copy_op(&copy, "shop-eu", secrets());
 

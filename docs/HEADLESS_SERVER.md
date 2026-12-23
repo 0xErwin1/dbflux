@@ -327,6 +327,23 @@ In both modes:
   bastion keys, HTTPS for a proxy login, one hop per profile, and the `egress_hop`
   audit row.
 
+#### A database on the server itself
+
+To reach PostgreSQL, Redis or MongoDB that listens on the server's `localhost`:
+
+1. On the desktop, create the connection with host `localhost` and no tunnel.
+2. Use **Copy to machine…**. The dialog warns that `localhost` is the server itself once
+   copied, not your computer.
+3. Set TLS by the server's mode:
+
+| Database | `strict` | `relaxed` |
+|---|---|---|
+| PostgreSQL | `sslmode=verify-full`, with a certificate that names `localhost`. | No TLS needed. |
+| Redis, standalone | `ssl_mode = verify`, with a certificate that names `localhost`. | No TLS needed. |
+| MongoDB | Not served. | No TLS needed. |
+
+The certificate must name the host you typed: for `127.0.0.1`, it must name that address.
+
 The sections below describe `strict` in detail.
 
 ### Strict egress
@@ -2025,9 +2042,10 @@ TLS file the connection names by path (its content goes into the store; see
 and the bastion's host key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
 never carries them. A connection that reads an environment variable, a dotenv file,
 a file, a secret or parameter provider, an auth profile, managed access or an SSH
-config alias, or whose host is this computer's loopback without a tunnel, is blocked,
-and each refusal names the field and where it reads from; **Open connection settings**
-fixes it. The name on the machine can differ from the local one; the local connection
+config alias is blocked, and each refusal names the field and where it reads from;
+**Open connection settings** fixes it. A loopback host without a tunnel is not blocked:
+the dialog warns that it means the machine itself (see
+[A database on the server itself](#a-database-on-the-server-itself)). The name on the machine can differ from the local one; the local connection
 is never renamed or moved.
 
 What only the machine can know comes back as its answer: `secrets_locked` (the dialog

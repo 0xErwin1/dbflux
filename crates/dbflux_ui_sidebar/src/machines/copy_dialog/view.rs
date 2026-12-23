@@ -379,6 +379,9 @@ impl CopyConnectionDialog {
             let driver = &preview.profile.driver_label;
             lines.push(Self::tls_line(tls, driver, mode, cx));
         }
+        if !would && let Some(host) = &preview.loopback_host {
+            lines.push(Self::loopback_line(host, machine, cx));
+        }
         if preview.password {
             lines.push(info_line(
                 AppIcon::Check,
@@ -482,6 +485,24 @@ impl CopyConnectionDialog {
         };
         let title = dbflux_i18n::t!("machines.copy.tls_title");
         info_line(icon, color, title, text, cx)
+    }
+
+    fn loopback_line(host: &str, machine: &str, cx: &gpui::App) -> AnyElement {
+        let line = info_line(
+            AppIcon::TriangleAlert,
+            cx.theme().warning,
+            dbflux_i18n::t!("machines.copy.host_title"),
+            dbflux_i18n::t!(
+                "machines.copy.host_loopback",
+                host = host,
+                machine = machine
+            ),
+            cx,
+        );
+        div()
+            .id("copy-machine-loopback-host")
+            .child(line)
+            .into_any_element()
     }
 
     fn stays(preview: &CopyPreview, cx: &gpui::App) -> Option<Div> {

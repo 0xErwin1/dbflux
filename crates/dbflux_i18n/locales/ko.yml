@@ -7548,6 +7548,8 @@ machines:
     tls_verified: "sslmode=%{mode}, %{driver}에 머신이 요구하는 값"
     tls_unverified: "머신은 검증된 TLS로 연결합니다. 이 연결은 여기서 sslmode=%{mode}를 사용하므로 머신에서 연결할 때 모드 이름과 함께 거부됩니다. 작동하는 연결을 복사하려면 sslmode=verify-full로 설정하세요."
     tls_relaxed: "sslmode=%{mode}, 연결에 지정된 그대로 사용합니다. 완화 모드의 머신은 TLS를 강제하지 않습니다"
+    host_title: "호스트"
+    host_loopback: "복사한 뒤 %{host}은(는) 이 컴퓨터가 아니라 %{machine} 자체입니다."
     password_title: "비밀번호"
     password_line: "머신의 시크릿 저장소로, 이 프로필에 묶여 저장"
     file:
@@ -7661,9 +7663,6 @@ machines:
       proxy_login:
         title: "프록시 %{name}."
         body: "이 프록시에는 로그인이 있고 스킴이 %{scheme}이라 비밀번호가 평문으로 전송됩니다. 머신은 HTTPS 프록시로만 로그인을 보냅니다. 프록시를 HTTPS로 바꾸거나, 로그인을 제거하거나, 프록시 없는 연결을 복사하세요."
-      loopback:
-        title: "호스트 %{host}."
-        body: "그 주소는 머신이 아니라 이 컴퓨터입니다. 네트워크로 데이터베이스에 접근하는 연결을 복사하세요."
       file_title: "%{file}의 파일."
       file_unreadable:
         body: "%{path}을(를) 이 컴퓨터에서 읽을 수 없습니다 (%{reason}). 읽을 수 있게 하거나 머신의 파일 사용을 선택하세요."

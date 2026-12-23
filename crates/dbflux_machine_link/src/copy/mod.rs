@@ -175,8 +175,6 @@ pub enum ReferenceKind {
     AuthProfile,
     ManagedAccess,
     SshConfigAlias,
-    /// The host is this computer, which is not the machine.
-    LoopbackHost,
     /// The saved proxy has a login and its scheme is `http` or `socks5`: the
     /// password would cross the hop to the proxy in clear.
     ClearProxyLogin,
@@ -215,6 +213,9 @@ pub struct CopyPreview {
     pub hooks: usize,
     pub lua: usize,
     pub refusals: Vec<Refusal>,
+    /// The loopback address the connection names without a tunnel: once
+    /// copied it means the machine itself.
+    pub loopback_host: Option<String>,
 }
 
 impl CopyPreview {
@@ -291,6 +292,7 @@ impl CopySource {
             hooks: self.hooks.hooks,
             lua: self.hooks.lua,
             refusals: self.refusals(),
+            loopback_host: self.loopback_host(),
         }
     }
 
@@ -373,21 +375,20 @@ impl CopySource {
                 detail,
             });
         }
-
-        let reaches_through_tunnel =
-            self.ssh_tunnel.is_some() || profile.config.ssh_tunnel().is_some();
-        if !reaches_through_tunnel
-            && let Some(host) = profile.config.single_dial_host()
-            && is_loopback(host)
-        {
-            found.push(Refusal {
-                kind: ReferenceKind::LoopbackHost,
-                field: "host".to_string(),
-                subject: host.to_string(),
-                detail: None,
-            });
-        }
         found
+    }
+
+    /// The loopback host the connection dials directly. Behind a tunnel it is
+    /// the bastion's own, which is what the profile already means.
+    fn loopback_host(&self) -> Option<String> {
+        if self.ssh_tunnel.is_some() || self.profile.config.ssh_tunnel().is_some() {
+            return None;
+        }
+        self.profile
+            .config
+            .single_dial_host()
+            .filter(|host| is_loopback(host))
+            .map(str::to_string)
     }
 }
 

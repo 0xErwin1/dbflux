@@ -498,7 +498,7 @@ fn cancelling_sends_nothing_and_closes(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn every_clickable_element_has_a_keyboard_path_in_each_state(cx: &mut TestAppContext) {
-    let (opened, window) = open_dialog(cx, postgres("127.0.0.1"), StoreState::Locked, copied());
+    let (opened, window) = open_dialog(cx, reading_the_environment(), StoreState::Locked, copied());
     let capture = FrameCapture::observe(window);
     let coverage = || Coverage::new(COPY_DIALOG).with_surface(MODAL_CHROME);
 
@@ -683,6 +683,91 @@ fn the_dialog_claims_verified_tls_only_where_the_mode_forces_it() {
     assert!(!text.contains("refused"), "{text}");
     let (_, strict_text) = tls_text(&unverified, "PostgreSQL", None);
     assert!(strict_text.contains("refused"), "{strict_text}");
+}
+
+fn reading_the_environment() -> ConnectionProfile {
+    let mut profile = postgres("db.example.com");
+    profile.value_refs = HashMap::from([(
+        "password".to_string(),
+        ValueRef::Env {
+            key: "PGPASSWORD".to_string(),
+        },
+    )]);
+    profile
+}
+
+fn localhost_postgres(ssl_mode: &str) -> ConnectionProfile {
+    let mut profile = postgres("localhost");
+    if let DbConfig::Postgres { ssl_mode: slot, .. } = &mut profile.config {
+        *slot = Some(ssl_mode.to_string());
+    }
+    profile
+}
+
+fn localhost_redis() -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+    if let DbConfig::Redis { host, .. } = &mut profile.config {
+        *host = "localhost".to_string();
+    }
+    profile.save_password = false;
+    profile
+}
+
+fn localhost_mongodb() -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("docs", DbConfig::default_mongodb());
+    if let DbConfig::MongoDB { host, .. } = &mut profile.config {
+        *host = "localhost".to_string();
+    }
+    profile.save_password = false;
+    profile
+}
+
+#[gpui::test]
+fn strict_refuses_an_unverified_localhost_connection_by_the_egress_rule(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog_in(
+        cx,
+        localhost_postgres("disable"),
+        Some(DaemonEgressMode::Strict),
+    );
+    let capture = FrameCapture::observe(window);
+    window.run_until_parked();
+
+    let ids = node_ids(&capture.frame(window));
+    assert!(
+        ids.contains(&"copy-machine-egress-refusal".to_string()),
+        "{ids:?}"
+    );
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert!(!dialog.can_copy(cx));
+    });
+}
+
+#[gpui::test]
+fn a_localhost_connection_copies_with_a_warning_that_it_means_the_machine(cx: &mut TestAppContext) {
+    let strict = Some(DaemonEgressMode::Strict);
+    let relaxed = Some(DaemonEgressMode::Relaxed);
+    for (profile, mode) in [
+        (localhost_postgres("verify-full"), strict),
+        (localhost_postgres("disable"), relaxed),
+        (localhost_redis(), relaxed),
+        (localhost_mongodb(), relaxed),
+    ] {
+        let driver = profile.driver_id();
+        let (opened, window) = open_dialog_in(cx, profile, mode);
+        let capture = FrameCapture::observe(window);
+        window.run_until_parked();
+
+        let ids = node_ids(&capture.frame(window));
+        assert!(
+            ids.contains(&"copy-machine-loopback-host".to_string()),
+            "{driver} {mode:?}: {ids:?}"
+        );
+        opened.dialog.read_with(window, |dialog, cx| {
+            assert!(dialog.can_copy(cx), "{driver} {mode:?}");
+        });
+        opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+        wait_until(window, |_| sent_copy(&opened.machine).is_some());
+    }
 }
 
 fn verify_full() -> TlsLine {

@@ -7549,6 +7549,8 @@ machines:
     tls_verified: "sslmode=%{mode}, what the machine requires for %{driver}"
     tls_unverified: "The machine connects with verified TLS; this connection uses sslmode=%{mode} here, so it is refused there when it connects, naming the mode. Set sslmode=verify-full to copy a connection that works."
     tls_relaxed: "sslmode=%{mode}, used as the connection names it; a relaxed machine does not force TLS"
+    host_title: "Host"
+    host_loopback: "%{host} is %{machine} itself once copied, not this computer."
     password_title: "Password"
     password_line: "into the machine's secret store, bound to this profile"
     file:
@@ -7662,9 +7664,6 @@ machines:
       proxy_login:
         title: "Proxy %{name}."
         body: "This proxy has a login and its scheme is %{scheme}, which would send the password in clear. A machine only sends a login over an HTTPS proxy: change the proxy to HTTPS, remove its login, or copy a connection without it."
-      loopback:
-        title: "Host %{host}."
-        body: "That address is this computer, not the machine. Copy a connection that reaches the database over the network."
       file_title: "File for the %{file}."
       file_unreadable:
         body: "%{path} cannot be read on this computer (%{reason}). Make it readable, or choose Use a file on the machine for it."

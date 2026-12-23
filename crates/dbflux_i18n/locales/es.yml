@@ -7549,6 +7549,8 @@ machines:
     tls_verified: "sslmode=%{mode}, lo que la máquina exige para %{driver}"
     tls_unverified: "La máquina se conecta con TLS verificado; esta conexión usa sslmode=%{mode} aquí, así que allí se rechaza al conectar, nombrando el modo. Define sslmode=verify-full para copiar una conexión que funcione."
     tls_relaxed: "sslmode=%{mode}, tal como lo indica la conexión; una máquina relajada no fuerza TLS"
+    host_title: "Host"
+    host_loopback: "Una vez copiada, %{host} es %{machine} y no este equipo."
     password_title: "Contraseña"
     password_line: "al almacén de secretos de la máquina, ligada a este perfil"
     file:
@@ -7662,9 +7664,6 @@ machines:
       proxy_login:
         title: "Proxy %{name}."
         body: "Este proxy tiene un login y su esquema es %{scheme}, que enviaría la contraseña en claro. Una máquina solo envía un login por un proxy HTTPS: cambia el proxy a HTTPS, quítale el login o copia una conexión sin él."
-      loopback:
-        title: "Host %{host}."
-        body: "Esa dirección es este equipo, no la máquina. Copia una conexión que llegue a la base de datos por la red."
       file_title: "Archivo para %{file}."
       file_unreadable:
         body: "%{path} no se puede leer en este equipo (%{reason}). Hazlo legible, o elige Usar un archivo de la máquina."
