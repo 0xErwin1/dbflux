@@ -18,9 +18,12 @@ on:
 permissions:
   contents: read
 
+# A newer pull request push replaces the older run. On main and on the weekly
+# schedule every run finishes: the Rust analysis takes about 90 minutes, so
+# cancelling on each merge would rarely let it complete.
 concurrency:
   group: codeql-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
