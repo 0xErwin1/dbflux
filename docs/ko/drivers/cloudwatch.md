@@ -30,7 +30,7 @@
 - 지표 카탈로그는 연결 사이드바 트리(Metrics > Namespace > Metric)에서 탐색할 수 있습니다. 지표 리프를 클릭하면 기본값(Average / 5분 주기 / 모든 차원에 걸친 집계)으로 미리 채워진 차트가 열리고 즉시 실행됩니다. 차트 문서의 피커 레일에서 차원, 주기, 통계를 다듬을 수 있습니다.
 - 클라이언트 식별: 모든 요청은 AWS SDK 앱 이름으로 `dbflux-<version>`을 전달하며, CloudTrail의 `userAgent` 필드에서 확인할 수 있습니다.
 - `CloudWatchLanguageService`(`language_service.rs`)는 세 가지 쿼리 표면이 모두 읽기 전용임을 정직하게 반영합니다: Logs Insights QL / PPL / OpenSearch SQL 텍스트에 SQL 위험 쿼리 휴리스틱이나 SQL 문법을 적용하는 대신, `detect_dangerous`는 항상 `None`을 반환하고 `classify_execution`은 항상 `Read`를 보고합니다(이 방언들 중 어느 것도 쿼리 형태의 변경·삭제 표면이 없으며, 로그 그룹/스트림 삭제는 쿼리가 아니라 관리 API 작업입니다).
-- 데몬 모드(`dbflux-server`): 드라이버는 `PROVIDED_STREAM`을 선언하므로 프록시나 SSH 홉이 실제 서비스 호스트로 향하는 스트림을 제공하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요.
+- 데몬 모드(`dbflux-server`): 드라이버는 `PROVIDED_STREAM`을 선언하므로 프록시가(이 드라이버는 서버에서 SSH 터널을 쓸 수 없음) 실제 서비스 호스트로 향하는 스트림을 제공하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요.
 
 ## 제한 사항
 

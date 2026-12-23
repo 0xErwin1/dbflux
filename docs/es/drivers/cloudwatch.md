@@ -80,7 +80,7 @@ Driver de AWS CloudWatch Logs para DBFlux, construido sobre el SDK
   texto de Logs Insights QL / PPL / OpenSearch SQL (ninguno de estos dialectos
   tiene una superficie de mutación o borrado en forma de query; borrar un log
   group/stream es una acción de la API de administración, no una query).
-- Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy o un salto SSH le entrega un stream hacia el host real del servicio y no se abre ningún listener local. Un servidor en modo de egress estricto, el predeterminado, solo acepta TLS verificado contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § AWS drivers.
+- Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy (un túnel SSH no está disponible para este driver ahí) le entrega un stream hacia el host real del servicio y no se abre ningún listener local. Un servidor en modo de egress estricto, el predeterminado, solo acepta TLS verificado contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § AWS drivers.
 
 ## Limitaciones
 

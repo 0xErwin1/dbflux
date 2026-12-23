@@ -26,7 +26,7 @@ AWS 托管的 NoSQL 键值与文档数据库。
 - DDL：删除表（`supports_drop_table: true`）。
 - 通过分页令牌分页（`PaginationStyle::PageToken`）。
 - 客户端身份：每个请求都以 `dbflux-<version>` 作为 AWS SDK 应用名，可在 CloudTrail 的 `userAgent` 字段中看到。
-- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会提供一条通往真实服务主机的流，不会打开任何本地监听端口。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
+- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理（该驱动在服务器上不能使用 SSH 隧道）会提供一条通往真实服务主机的流，不会打开任何本地监听端口。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
 
 ## 限制
 

@@ -31,7 +31,7 @@ AWS CloudWatch Logs Insights 查询，源上下文由编辑器管理。
 - 指标目录可从连接的侧边栏树中浏览（指标 > 命名空间 > 指标）。点击某个指标叶子会打开一个已预填默认值的图表（平均值 / 5 分钟周期 / 跨所有维度聚合），并立即执行。图表文档中的选择器侧栏可用于细化维度、周期与统计方式。
 - 客户端身份：每个请求都以 `dbflux-<version>` 作为 AWS SDK 应用名，可在 CloudTrail 的 `userAgent` 字段中看到。
 - `CloudWatchLanguageService`（`language_service.rs`）如实反映了这三种查询面都是只读的：`detect_dangerous` 始终返回 `None`，`classify_execution` 始终报告 `Read`，而不会对 Logs Insights QL / PPL / OpenSearch SQL 文本套用 SQL 的危险查询启发式规则或 SQL 语法（这些方言都没有查询形状的变更或删除面；删除日志组/日志流属于管理 API 动作，而非查询）。
-- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会提供一条通往真实服务主机的流，不会打开任何本地监听端口。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
+- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理（该驱动在服务器上不能使用 SSH 隧道）会提供一条通往真实服务主机的流，不会打开任何本地监听端口。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
 
 ## 限制
 

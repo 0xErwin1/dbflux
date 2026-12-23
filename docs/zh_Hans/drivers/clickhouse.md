@@ -39,7 +39,7 @@
 - 实例指标与检查器（`INSTANCE_METRICS`/`INSTANCE_INSPECTOR`）：从 `system.metrics`、`system.events` 与 `system.asynchronous_metrics` 精选的一组度量与计数器（活动查询、已跟踪内存、TCP/HTTP 连接数、已选取/已插入行数、操作系统可用内存），外加一个基于 `system.processes` 的运行中查询检查器，带「终止查询」行操作。该终止操作由构建目录时执行一次的 `KILL QUERY` 权限探测把关；除非探测成功，否则该操作保持隐藏 —— 因此无论探测因何失败，界面里都只是少了这个破坏性控件，而不会提供一个该会话执行不了的操作。
 - 表视图（`TableViewFeatures`）：表的“列”视图从 `system.columns`、`system.tables` 与 `system.parts` 读取每列的编解码器、磁盘占用与未压缩大小、压缩比、在排序键中的位置以及分区键，并读取表的引擎、各类键、TTL、活动 part、行数与大小。“分区”视图从 `system.parts` 列出每个分区的活动 part、行数、大小与键范围，最新的在前。“数据”视图增加列选择器（查询中只列出所选的列），以及基于 `EXPLAIN ESTIMATE` 的读取量估算。含子查询或在 `IN` 后接表名的过滤条件不做估算，因为规划它就会读取该子查询或表。**分析前 1 000 000 行**按需计算空值数量、近似去重计数（`uniq`）与取值范围，并记录到审计日志。参见[列与分区](../TABLE_VIEWS.md)。
 - 共享 HTTP 客户端：所有路径上的请求都经过 `dbflux_egress_http` 的阻塞式客户端。在桌面端它同时支持 `http://` 和 `https://`（验证 TLS，内置 Web PKI 根证书），并遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY` 环境变量，以及 macOS 和 Windows 上的系统代理设置（HTTP、SOCKS5 和 `https://` 代理）；从不跟随重定向，并解码 gzip。
-- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理或 SSH 跳转会向它提供一条通往真实服务器主机的流，不会打开本地监听器。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
+- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理（该驱动在服务器上不能使用 SSH 隧道）会向它提供一条通往真实服务器主机的流，不会打开本地监听器。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
 
 ### 类型处理
 

@@ -90,7 +90,7 @@ así que el endpoint es una URL y no un par host/port.
   (`uniq`) y los rangos, y queda registrado en el log de auditoría. Ver [Columnas y
   particiones](../TABLE_VIEWS.md).
 - Cliente HTTP compartido: las peticiones pasan por el cliente bloqueante de `dbflux_egress_http` en todas las rutas. En el escritorio habla `http://` y `https://` (TLS verificado, raíces web PKI incluidas) y respeta las variables de entorno `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` y `NO_PROXY` y, en macOS y Windows, la configuración de proxy del sistema (proxies HTTP, SOCKS5 y `https://`); nunca sigue una redirección y decodifica gzip.
-- Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy o un salto SSH le entrega un stream hacia el host real del servidor y no se abre ningún listener local. Un servidor en modo de egress estricto, el predeterminado, solo acepta TLS verificado contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § HTTP drivers.
+- Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy (un túnel SSH no está disponible para este driver ahí) le entrega un stream hacia el host real del servidor y no se abre ningún listener local. Un servidor en modo de egress estricto, el predeterminado, solo acepta TLS verificado contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § HTTP drivers.
 
 ### Manejo de tipos
 

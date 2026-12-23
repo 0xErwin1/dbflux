@@ -26,7 +26,7 @@ AWS 관리형 NoSQL 키-값 및 문서 데이터베이스입니다.
 - DDL: 테이블 삭제(`supports_drop_table: true`).
 - 페이지 토큰 기반 페이지 나누기(`PaginationStyle::PageToken`).
 - 클라이언트 식별: 모든 요청은 AWS SDK 앱 이름으로 `dbflux-<version>`을 전송하며, CloudTrail의 `userAgent` 필드에 표시됩니다.
-- 데몬 모드(`dbflux-server`): 드라이버는 `PROVIDED_STREAM`을 선언하므로 프록시나 SSH 홉이 실제 서비스 호스트로 향하는 스트림을 제공하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요.
+- 데몬 모드(`dbflux-server`): 드라이버는 `PROVIDED_STREAM`을 선언하므로 프록시가(이 드라이버는 서버에서 SSH 터널을 쓸 수 없음) 실제 서비스 호스트로 향하는 스트림을 제공하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요.
 
 ## 제한 사항
 

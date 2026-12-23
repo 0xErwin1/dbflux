@@ -18,7 +18,7 @@ HTTP를 통한 원격 Turso / libSQL 데이터베이스입니다.
 ## 기능
 
 - DBFlux를 위해 작성한 Hrana-over-HTTP 전송(`hrana` 모듈)으로, 모든 경로(데스크톱과 데몬)에서 `dbflux_egress_http`의 블로킹 클라이언트를 사용합니다. `/v3/pipeline` 엔드포인트만 사용합니다. 비트랜잭션 배치(각 문은 앞선 문이 성공했을 때만 실행됨), 같은 왕복에 담긴 autocommit 플래그, `close`입니다. 서버 스트림은 서버가 돌려주는 baton으로 요청 사이에 유지되며, 서버가 지정하는 `base_url`은 프로필 URL과 같은 egress 규칙을 통과할 때만 따라갑니다. `reqwest`도 비동기 런타임도 사용하지 않습니다.
-- 데몬 모드(`dbflux-server`): 드라이버가 `PROVIDED_STREAM`을 선언하므로 프록시나 SSH 홉이 실제 서버 호스트로 향하는 스트림을 전달하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `libsql://`과 `turso://`는 `https://`를 뜻합니다. `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
+- 데몬 모드(`dbflux-server`): 드라이버가 `PROVIDED_STREAM`을 선언하므로 프록시가(이 드라이버는 서버에서 SSH 터널을 쓸 수 없음) 실제 서버 호스트로 향하는 스트림을 전달하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `libsql://`과 `turso://`는 `https://`를 뜻합니다. `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
 - 네이티브 콘솔(`NATIVE_CONSOLE`): 테이블에는 콘솔이 붙고, 사이드바의 데이터베이스 메뉴에서는 콘솔을 별도 탭으로 열 수 있습니다. 콘솔은 SQL을 한 줄씩 실행하며, 편집기의 검증, 위험 쿼리 확인, 감사 행, 쿼리 기록을 사용합니다. 콘솔은 자체 격리 세션에서 실행되므로 한 명령이 연 트랜잭션은 다음 명령까지 열린 채로 유지됩니다. 이 드라이버는 `QueryRequest::limit`(`REQUEST_ROW_LIMIT`)을 적용하므로 콘솔 명령에도 편집기의 행 제한이 적용됩니다.
 - 바인드 매개변수가 있는 임의의 SQL. 다중 문 스크립트는 하나의
   파이프라인 배치로 실행되며 첫 번째 실패한 문에서 중단됩니다.

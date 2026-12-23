@@ -61,7 +61,7 @@ the endpoint is a URL and not a host/port pair.
   approximate distinct counts (`uniq`) and ranges on request, and is recorded
   in the audit log. See [Columns and Partitions](../../docs/TABLE_VIEWS.md).
 - Shared HTTP client: requests go through the blocking client of `dbflux_egress_http` on every path. On the desktop it talks `http://` and `https://` (verified TLS, bundled web PKI roots) and honours the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables and, on macOS and Windows, the system proxy settings (HTTP, SOCKS5 and `https://` proxies); it never follows a redirect and it decodes gzip.
-- Daemon mode (`dbflux-server`): the driver advertises `PROVIDED_STREAM`, so a proxy or an SSH hop gives it a stream to the real server host and no local listener is opened. A server in strict egress mode, the default, accepts only TLS verified against that host name. See `docs/HEADLESS_SERVER.md` § HTTP drivers.
+- Daemon mode (`dbflux-server`): the driver advertises `PROVIDED_STREAM`, so a proxy gives it a stream (an SSH tunnel is not available to this driver there) to the real server host and no local listener is opened. A server in strict egress mode, the default, accepts only TLS verified against that host name. See `docs/HEADLESS_SERVER.md` § HTTP drivers.
 
 ### Type handling
 

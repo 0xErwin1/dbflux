@@ -438,7 +438,8 @@ the hop only relays bytes.
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
   PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3, AWS Secrets
-  Manager, Trino, Presto, InfluxDB, ClickHouse and Turso. Every other driver is refused with
+  Manager, Trino, Presto, InfluxDB, ClickHouse and Turso. The AWS and HTTP ones take a proxy
+  only: their connections name a service or a URL and cannot hold an SSH tunnel. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -532,7 +533,7 @@ is given a different HTTP client instead, the same one for the service calls and
 the credential, SSO and STS calls the SDK makes while it resolves credentials:
 
 - **Connection.** The client asks the profile's hop for a stream to the service's
-  real `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS
+  real `host:port` (a proxy's CONNECT) and runs TLS
   over it with the service's host name as the server name, so the hop only relays
   bytes and no local port is bound. A profile with no hop connects directly with the
   same client. Certificates are verified against the bundled web PKI roots; there is
@@ -608,7 +609,7 @@ on every path, the desktop's included, and in a [strict](#egress-mode) daemon it
 under strict egress:
 
 - **Connection.** The client asks the profile's hop for a stream to the URL's real
-  `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS over it with
+  `host:port` (a proxy's CONNECT) and runs TLS over it with
   that host name as the server name, so the hop only relays bytes and no local port is
   bound. A profile with no hop connects directly with the same client. Certificates are
   verified against the bundled web PKI roots and the daemon's
