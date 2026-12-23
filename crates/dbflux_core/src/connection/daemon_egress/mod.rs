@@ -210,9 +210,12 @@ pub fn gated_refusal<D: DbDriver + ?Sized>(
     }
     let mut hardened = profile.clone();
     require_verified_tls(&mut hardened, STRICT_EGRESS_TLS_SETTING);
-    gate(&hardened)
-        .err()
-        .map(|error| format!("refused in strict mode: {error}"))
+    gate(&hardened).err().map(|error| {
+        let cause = error
+            .formatted()
+            .map_or_else(|| error.to_string(), |formatted| formatted.message.clone());
+        format!("refused in strict mode: {cause}")
+    })
 }
 
 /// The refusal of a driver that has no gate and is served in relaxed mode only.

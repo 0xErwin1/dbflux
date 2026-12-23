@@ -682,7 +682,10 @@ fn the_dialog_claims_verified_tls_only_where_the_mode_forces_it() {
     assert!(!verified);
     assert!(!text.contains("refused"), "{text}");
     let (_, strict_text) = tls_text(&unverified, "PostgreSQL", None);
-    assert!(strict_text.contains("refused"), "{strict_text}");
+    assert!(
+        strict_text.contains("only over verified TLS"),
+        "{strict_text}"
+    );
 }
 
 fn reading_the_environment() -> ConnectionProfile {

@@ -80,7 +80,6 @@ impl CopyConnectionDialog {
             dbflux_i18n::t!(
                 "machines.copy.egress_refused",
                 machine = destination.name.clone(),
-                mode = mode.as_str(),
                 reason = reason
             )
         })
