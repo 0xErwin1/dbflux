@@ -43,7 +43,8 @@ fn every_kind_has_one_secret_name_and_it_round_trips() {
             "ssh_private_key",
             "tls_client_key",
             "tls_client_cert",
-            "tls_root_ca"
+            "tls_root_ca",
+            "proxy_ca"
         ]
     );
     for kind in CarriedFileKind::ALL {
@@ -53,6 +54,17 @@ fn every_kind_has_one_secret_name_and_it_round_trips() {
         );
     }
     assert_eq!(CarriedFileKind::from_secret_name("password"), None);
+}
+
+#[test]
+fn the_proxy_ca_belongs_to_the_proxy_so_no_config_has_a_place_for_it() {
+    let mut config = postgres_with_files();
+    let before = config.clone();
+
+    assert!(!config.supports_carried_file(CarriedFileKind::ProxyCa));
+    assert_eq!(config.carried_file_path(CarriedFileKind::ProxyCa), None);
+    assert!(!config.set_carried_file_path(CarriedFileKind::ProxyCa, Some("/etc/ca".to_string())));
+    assert_eq!(config, before);
 }
 
 #[test]

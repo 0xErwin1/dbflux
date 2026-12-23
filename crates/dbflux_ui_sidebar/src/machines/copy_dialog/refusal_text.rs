@@ -106,5 +106,6 @@ pub(super) fn file_title_key(kind: dbflux_core::CarriedFileKind) -> &'static str
         dbflux_core::CarriedFileKind::TlsClientKey => "machines.copy.file.tls_client_key",
         dbflux_core::CarriedFileKind::TlsClientCert => "machines.copy.file.tls_client_cert",
         dbflux_core::CarriedFileKind::TlsRootCa => "machines.copy.file.tls_root_ca",
+        dbflux_core::CarriedFileKind::ProxyCa => "machines.copy.file.proxy_ca",
     }
 }

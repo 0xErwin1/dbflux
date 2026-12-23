@@ -117,6 +117,10 @@ pub enum OperatorCapability {
     /// one stored credential. The daemon pushes `profile_removed` and
     /// `secret_replaced` events for them.
     ProfileAdmin,
+    /// A proxy CA certificate travels with `copy_profile`: its content as the
+    /// `proxy_ca` secret, or the server path on the inline proxy. A daemon
+    /// without it would drop the certificate, so none is sent to it.
+    ProxyCa,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -126,7 +130,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 14] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 15] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -141,6 +145,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 14] = [
     OperatorCapability::PushEvents,
     OperatorCapability::ApprovalDetail,
     OperatorCapability::ProfileAdmin,
+    OperatorCapability::ProxyCa,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -812,6 +817,14 @@ impl OperatorOp {
             | Self::RemoveProfile { .. }
             | Self::ReplaceSecret { .. } => Some(OperatorCapability::ProfileAdmin),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
+            // Named before the inline access every daemon with it also has.
+            Self::CopyProfile {
+                secrets,
+                proxy_profile,
+                ..
+            } if carries_proxy_ca(secrets, proxy_profile.as_ref()) => {
+                Some(OperatorCapability::ProxyCa)
+            }
             Self::CopyProfile {
                 ssh_tunnel_profile,
                 proxy_profile,
@@ -826,6 +839,15 @@ impl OperatorOp {
             _ => None,
         }
     }
+}
+
+/// Whether a copy carries a proxy CA, as content or as a path on the server.
+fn carries_proxy_ca(secrets: &[OperatorSecret], proxy_profile: Option<&serde_json::Value>) -> bool {
+    let name = dbflux_core::CarriedFileKind::ProxyCa.secret_name();
+    secrets.iter().any(|secret| secret.field == name)
+        || proxy_profile
+            .and_then(|proxy| proxy.get("ca_certificate_path"))
+            .is_some_and(|path| !path.is_null())
 }
 
 /// One request frame: the correlation id, the replay sequence, the session
@@ -1679,6 +1701,45 @@ mod tests {
             copy_op(true, false),
             copy_op(false, true),
             copy_op(true, true),
+        ] {
+            assert_eq!(
+                op.required_capability(),
+                Some(OperatorCapability::CopyInlineAccess)
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_carries_a_proxy_ca_needs_the_proxy_ca_capability() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::ProxyCa));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::ProxyCa).expect("name"),
+            r#""proxy_ca""#
+        );
+
+        let copy = |fields: &[&str], proxy: serde_json::Value| OperatorOp::CopyProfile {
+            profile: serde_json::json!({}),
+            secrets: fields
+                .iter()
+                .map(|field| OperatorSecret {
+                    field: field.to_string(),
+                    value: SecretValue::new("value"),
+                })
+                .collect(),
+            bastion_host_key: None,
+            ssh_tunnel_profile: None,
+            proxy_profile: Some(proxy),
+        };
+
+        for op in [
+            copy(&["proxy_ca"], serde_json::json!({"name": "p"})),
+            copy(&[], serde_json::json!({"ca_certificate_path": "/etc/ca"})),
+        ] {
+            assert_eq!(op.required_capability(), Some(OperatorCapability::ProxyCa));
+        }
+        for op in [
+            copy(&["password"], serde_json::json!({"name": "p"})),
+            copy(&[], serde_json::json!({"ca_certificate_path": null})),
         ] {
             assert_eq!(
                 op.required_capability(),

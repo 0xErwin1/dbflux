@@ -143,7 +143,8 @@ fn public_roots() -> RootCertStore {
 /// Certificate authorities of the platform trust store, for an HTTPS proxy the
 /// desktop reaches: `reqwest` trusted that store, so a corporate proxy with a
 /// private CA installed in the system verifies. The daemon never uses them: it
-/// trusts the web roots and the operator's `proxy_ca_file` only.
+/// trusts the web roots, the operator's `proxy_ca_file` and the CA a copy
+/// brought for that proxy.
 #[derive(Debug, Clone)]
 pub struct PlatformRoots {
     source: RootsSource,

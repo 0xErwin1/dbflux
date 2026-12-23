@@ -7,6 +7,7 @@
 //! | Field | How the consumer receives it |
 //! |---|---|
 //! | SSH private key | in memory: `userauth_pubkey_memory`, never a file |
+//! | Proxy CA certificate | in memory: a trust anchor of the proxy hop's TLS |
 //! | TLS root CA, client certificate, client key | a path: the PostgreSQL, MySQL and SQL Server drivers take file paths, so the content is written to a private directory ([`files`]) for the life of the connection |
 //!
 //! A file the operator named on the server itself is opened by its resolved
@@ -38,6 +39,8 @@ const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(crate) struct CarriedContent {
     pub(crate) ssh_private_key: Option<SecretString>,
+    /// Trusted in memory for the proxy hop, never written to a file.
+    pub(crate) proxy_ca: Option<SecretString>,
     tls: Vec<(CarriedFileKind, SecretString)>,
 }
 
@@ -70,6 +73,7 @@ impl CarriedContent {
                 })?;
             match kind {
                 CarriedFileKind::SshPrivateKey => content.ssh_private_key = Some(value),
+                CarriedFileKind::ProxyCa => content.proxy_ca = Some(value),
                 tls => content.tls.push((tls, value)),
             }
         }

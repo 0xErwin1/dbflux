@@ -22,7 +22,7 @@ use dbflux_components::modals::ModalFocus;
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_machine_link::{
     CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, build_copy_op,
-    interpret_copy_reply,
+    interpret_copy_failure, interpret_copy_reply,
 };
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::toast::Toast;
@@ -68,6 +68,8 @@ enum Load {
 pub(crate) enum Refusal {
     /// The destination's store is locked.
     SecretsLocked,
+    /// The destination's server does not take a proxy CA; nothing was sent.
+    ProxyCaUnsupported,
     /// The destination cannot serve this connection's driver; the machine's
     /// own words say which drivers it serves.
     DriverUnavailable { message: String },
@@ -322,11 +324,7 @@ impl CopyConnectionDialog {
             let answer = cx.background_executor().spawn(request).await;
             let outcome = match answer {
                 Ok(Ok(reply)) => interpret_copy_reply(&reply),
-                Ok(Err(error)) => CopyOutcome::Refused {
-                    code: "link".to_string(),
-                    message: error.to_string(),
-                    file_kind: None,
-                },
+                Ok(Err(error)) => interpret_copy_failure(&error),
                 Err(error) => CopyOutcome::Refused {
                     code: "link".to_string(),
                     message: error.to_string(),
@@ -388,6 +386,10 @@ impl CopyConnectionDialog {
                     .with_cause(dbflux_i18n::t!("machines.copy.reason.no_store")),
                     cx,
                 );
+            }
+            CopyOutcome::ProxyCaUnsupported => {
+                self.refusal = Some((destination.id.clone(), Refusal::ProxyCaUnsupported));
+                self.files.pending_scroll = Some(ScrollTarget::RefusedBox);
             }
             CopyOutcome::DriverUnavailable { message } => {
                 self.refusal = Some((

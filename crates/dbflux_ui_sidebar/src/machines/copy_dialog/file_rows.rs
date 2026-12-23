@@ -264,6 +264,32 @@ impl CopyConnectionDialog {
         vec![input, status, rules]
     }
 
+    /// Why a connection with a proxy CA was not sent to an older server.
+    pub(super) fn proxy_ca_unsupported_box(&self, machine: &str, cx: &gpui::App) -> AnyElement {
+        let banner = BannerBlock::new(
+            BannerVariant::Danger,
+            dbflux_i18n::t!(
+                "machines.copy.file.proxy_ca_unsupported_title",
+                machine = machine
+            ),
+        )
+        .id("copy-machine-proxy-ca-unsupported")
+        .with_icon(
+            Icon::new(AppIcon::CircleX)
+                .size(Heights::ICON_SM)
+                .color(cx.theme().danger),
+        )
+        .with_body(dbflux_i18n::t!(
+            "machines.copy.file.proxy_ca_unsupported_body",
+            machine = machine
+        ));
+        div()
+            .id("copy-machine-proxy-ca-unsupported-box")
+            .anchor_scroll(Some(self.files.box_anchor.clone()))
+            .child(banner)
+            .into_any_element()
+    }
+
     /// The machine's refusal of a file, with its own words.
     pub(super) fn refused_file_box(
         &self,

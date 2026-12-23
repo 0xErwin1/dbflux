@@ -12,6 +12,7 @@ mod audit_trail_gaps;
 mod confirmation;
 mod copy;
 mod copy_files;
+mod copy_proxy_ca;
 #[cfg(feature = "postgres")]
 mod copy_secrets;
 #[cfg(feature = "postgres")]

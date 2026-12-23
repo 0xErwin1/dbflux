@@ -373,7 +373,9 @@ the hop only relays bytes.
   - **HTTPS proxies.** The hop to the proxy is TLS verified like any other: the
     public web roots plus the CA bundle named by `proxy_ca_file` in the daemon's
     configuration (a PEM file, read at start; a file that is unreadable or holds no
-    certificate stops the daemon), the proxy's host name as the server name, and no
+    certificate stops the daemon) plus the CA a copy brought for that proxy (see
+    [Copying the files a connection names by path](#copying-the-files-a-connection-names-by-path)),
+    the proxy's host name as the server name, and no
     way to switch verification off. The CONNECT request, with its Basic login, is
     sent only after that handshake, and the database's own TLS (verified against the
     database host name, as for every proxy) runs inside the tunnel, so the proxy
@@ -623,9 +625,11 @@ each naming its field.
   on a driver that can take a provided stream; a profile of another driver
   answers `egress_unverifiable` on its first statement, and the agent socket
   refuses it the same way, instead of connecting directly and skipping the hop.
-  A CA certificate path saved with the proxy on the desktop names a file of that
-  computer, so it is not sent, and the daemon drops one that arrives. The daemon
-  trusts its own `proxy_ca_file` for an HTTPS proxy with a private CA.
+  The CA certificate of an HTTPS proxy travels like the other files a connection
+  names by path (see
+  [Copying the files a connection names by path](#copying-the-files-a-connection-names-by-path)):
+  as content, or as the path of a file on the server. The desktop's own path is
+  never sent. The daemon drops a CA path on a proxy that is not HTTPS.
 
 A client that did not declare the capability and sends either field gets
 `not_supported`; its copy of a profile that references a saved profile gets the
@@ -634,8 +638,9 @@ written (the proxy row included), and its values are zeroized like any other.
 
 ### Copying the files a connection names by path
 
-A connection can name files by path: the private key of an SSH tunnel, and the root
-CA, client certificate and client key of a PostgreSQL or MySQL/MariaDB connection.
+A connection can name files by path: the private key of an SSH tunnel, the root
+CA, client certificate and client key of a PostgreSQL or MySQL/MariaDB connection,
+and the CA certificate of the HTTPS proxy it goes through.
 On the desktop those are paths on the desktop, which mean nothing on the machine,
 so the copy carries the **content** and the machine never keeps a path of the
 desktop.
@@ -649,6 +654,7 @@ after its kind:
 | `tls_root_ca` | `ssl_root_cert_path` |
 | `tls_client_cert` | `ssl_client_cert_path` |
 | `tls_client_key` | `ssl_client_key_path` |
+| `proxy_ca` | the `ca_certificate_path` of the HTTPS proxy in `proxy_profile` |
 
 ```json
 {"op": "copy_profile", "profile": {…},
@@ -684,6 +690,16 @@ after its kind:
   the copy is refused, and so is a connect of a stored profile that has one; copy the
   connection in host and port mode.
 - **SQL Server** has one such file, the root CA (`tls_root_ca`).
+- **The proxy CA.** It belongs to the proxy, not to the connection: the desktop lists
+  **Proxy CA certificate** only for an HTTPS proxy that names one. The content must
+  hold at least one certificate the daemon can use as a trust anchor, and arrives
+  only with an HTTPS `proxy_profile`. A path on the server is sent as that proxy's
+  `ca_certificate_path` and kept on the daemon's proxy. Both refusals carry
+  `file_kind: "proxy_ca"`.
+- **Older servers.** A daemon that does not advertise the `proxy_ca` capability
+  would drop the certificate, so the desktop sends it nothing and says why: update
+  the server, remove the CA certificate from the proxy, or set `proxy_ca_file` on
+  the server.
 
 #### Where to put the file
 
@@ -717,6 +733,7 @@ references it, so a locked store refuses only the profiles that need it
 | Content | Consumer | Delivered |
 |---|---|---|
 | `ssh_private_key` | the SSH layer, `userauth_pubkey_memory` | in memory; no file is ever written, and nothing else is offered (no agent, no default key files) |
+| `proxy_ca`, or the proxy's server file | the TLS session to the HTTPS proxy | in memory, as a trust anchor for that hop only, besides the public roots and `proxy_ca_file` |
 | `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL, MySQL and SQL Server drivers (SQL Server takes the root CA only) | as a path to a `.pem` file: the drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
 
 A key tunnel copied with neither a key's content nor a path uses what the daemon's own user
@@ -1063,6 +1080,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 | `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
+| `proxy_ca` | `copy_profile` takes the CA certificate of the HTTPS proxy, as the `proxy_ca` secret or as `ca_certificate_path` in `proxy_profile`. |
 
 ### Administering a connection
 

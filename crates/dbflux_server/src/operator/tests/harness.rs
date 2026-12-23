@@ -683,6 +683,10 @@ pub(super) struct ProxyRow {
     /// The CA the daemon trusts for an HTTPS proxy, as its configuration's
     /// `proxy_ca_file` would.
     pub(super) ca_pem: Option<String>,
+    /// The CA a copy carried into the store for this profile's proxy.
+    pub(super) stored_ca: Option<String>,
+    /// The CA file on the server the proxy row names.
+    pub(super) ca_path: Option<String>,
 }
 
 impl Default for ProxyRow {
@@ -696,6 +700,8 @@ impl Default for ProxyRow {
             enabled: true,
             store_locked: false,
             ca_pem: None,
+            stored_ca: None,
+            ca_path: None,
         }
     }
 }
@@ -800,13 +806,21 @@ impl Harness {
             };
             proxy.no_proxy = row.no_proxy.map(str::to_string);
             proxy.enabled = row.enabled;
+            proxy.ca_certificate_path = row.ca_path.clone();
             dbflux_app::config_loader::save_proxy_profile_at(database, &proxy)
                 .expect("save the proxy row");
             profile.proxy_profile_id = Some(proxy.id);
             profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
                 proxy_profile_id: proxy.id,
             });
-            if let Some(password) = row.password {
+            let entries = [
+                (
+                    crate::operator::PROXY_SECRET_ENTRY,
+                    row.password.map(str::to_string),
+                ),
+                ("proxy_ca", row.stored_ca.clone()),
+            ];
+            if entries.iter().any(|(_, value)| value.is_some()) {
                 let passphrase = crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec());
                 crate::store::Store::init(
                     &store_path,
@@ -816,13 +830,26 @@ impl Harness {
                 .expect("initialize the store");
                 let writer = SecretStoreHandle::open(&store_path);
                 writer.unlock(&passphrase).expect("unlock the store");
-                writer
-                    .set(
-                        &profile.id.to_string(),
-                        crate::operator::PROXY_SECRET_ENTRY,
-                        &secrecy::SecretString::from(password.to_string()),
-                    )
-                    .expect("keep the proxy's password");
+                for (entry, value) in entries {
+                    let Some(value) = value else { continue };
+                    writer
+                        .set(
+                            &profile.id.to_string(),
+                            entry,
+                            &secrecy::SecretString::from(value),
+                        )
+                        .expect("keep the proxy's entry");
+                }
+            }
+            if row.stored_ca.is_some() {
+                profile.value_refs.insert(
+                    "proxy_ca".to_string(),
+                    dbflux_core::ValueRef::Secret {
+                        provider: crate::store::STORE_PROVIDER_ID.to_string(),
+                        locator: format!("{}/proxy_ca", profile.id),
+                        json_key: None,
+                    },
+                );
             }
         }
         let profile_id = profile.id.to_string();
@@ -891,7 +918,7 @@ impl Harness {
         let proxy_password_kept = setup
             .proxy_row
             .as_ref()
-            .is_some_and(|row| row.password.is_some());
+            .is_some_and(|row| row.password.is_some() || row.stored_ca.is_some());
         if setup.unlocked_store && !proxy_password_kept {
             crate::store::Store::init(
                 &store_path,

@@ -17,8 +17,11 @@ use dbflux_core::{
     SshTunnelProfile, ValueRef, ssl_mode_id_verifies_server_identity,
 };
 use dbflux_ipc::daemon_socket::{
-    OperatorOp, OperatorReply, OperatorSecret, SecretValue, error_code,
+    OperatorCapability, OperatorOp, OperatorReply, OperatorSecret, SecretValue, error_code,
 };
+
+use crate::client::ClientError;
+use crate::supervisor::LinkError;
 
 mod files;
 
@@ -428,6 +431,7 @@ pub fn field_of(kind: CarriedFileKind) -> &'static str {
         CarriedFileKind::TlsClientKey => "ssl_client_key_path",
         CarriedFileKind::TlsClientCert => "ssl_client_cert_path",
         CarriedFileKind::TlsRootCa => "ssl_root_cert_path",
+        CarriedFileKind::ProxyCa => "ca_certificate_path",
     }
 }
 
@@ -562,15 +566,8 @@ pub fn build_copy_op(
         .map(serde_json::to_value)
         .transpose()
         .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
-    let proxy_profile = source
-        .proxy
-        .as_ref()
-        .map(|proxy| {
-            let mut carried = proxy.clone();
-            // It names a file of this computer.
-            carried.ca_certificate_path = None;
-            serde_json::to_value(carried)
-        })
+    let proxy_profile = carried_proxy(source)
+        .map(serde_json::to_value)
         .transpose()
         .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
 
@@ -620,6 +617,17 @@ pub fn build_copy_op(
     })
 }
 
+/// The saved proxy as it travels. The desktop's CA path never leaves it: only
+/// the machine's own file is named, and only where the desktop names one.
+fn carried_proxy(source: &CopySource) -> Option<ProxyProfile> {
+    let mut carried = source.proxy.clone()?;
+    carried.ca_certificate_path = carried
+        .ca_certificate_file()
+        .and_then(|_| source.machine_path(CarriedFileKind::ProxyCa))
+        .map(|path| path.trim().to_string());
+    Some(carried)
+}
+
 /// Whether `path` can name a file on a machine. Machines run Linux, so this
 /// does not depend on what this computer calls an absolute path.
 pub fn is_machine_path(path: &str) -> bool {
@@ -639,6 +647,9 @@ pub enum CopyOutcome {
     SecretsLocked,
     /// The machine has no store.
     StoreNotInitialized,
+    /// The machine runs a server that does not take a proxy CA; nothing was
+    /// sent.
+    ProxyCaUnsupported,
     /// The machine cannot serve this connection's driver.
     DriverUnavailable { message: String },
     /// The machine could not write the audit row, so it undid the copy.
@@ -650,6 +661,20 @@ pub enum CopyOutcome {
         /// The file the machine refused, when it named one.
         file_kind: Option<CarriedFileKind>,
     },
+}
+
+/// What a copy that got no reply says.
+pub fn interpret_copy_failure(error: &LinkError) -> CopyOutcome {
+    match error {
+        LinkError::Client(ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::ProxyCa,
+        }) => CopyOutcome::ProxyCaUnsupported,
+        _ => CopyOutcome::Refused {
+            code: "link".to_string(),
+            message: error.to_string(),
+            file_kind: None,
+        },
+    }
 }
 
 pub fn interpret_copy_reply(reply: &OperatorReply) -> CopyOutcome {

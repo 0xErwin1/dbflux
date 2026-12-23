@@ -21,6 +21,7 @@ use crate::table_loading::object_tree_adapter_tests::test_app_state;
 use dbflux_machine_link::ProfileLine;
 
 mod machine_files;
+mod proxy_ca;
 
 const COPY_DIALOG: SurfaceRegistry = SurfaceRegistry {
     name: "copy a connection to a machine dialog",
@@ -127,6 +128,16 @@ fn open_dialog_through(
     store: StoreState,
     reply: OperatorReply,
 ) -> (Opened, &mut VisualTestContext) {
+    let machine = ScriptedMachine::new(answers(store, reply));
+    open_dialog_on(cx, profile, proxy, machine)
+}
+
+fn open_dialog_on(
+    cx: &mut TestAppContext,
+    profile: ConnectionProfile,
+    proxy: Option<dbflux_core::ProxyProfile>,
+    machine: ScriptedMachine,
+) -> (Opened, &mut VisualTestContext) {
     let profile_id = profile.id;
     let state = test_app_state(cx);
     state.update(cx, |state, _| {
@@ -135,7 +146,6 @@ fn open_dialog_through(
         }
         let _save = state.add_profile_in_folder(profile, None);
     });
-    let machine = ScriptedMachine::new(answers(store, reply));
     let (host, directory, _keyring) = test_host_with_connector(machine.connector());
     let panel_host = host.clone();
     let panel_state = state.clone();

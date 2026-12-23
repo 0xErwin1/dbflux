@@ -714,6 +714,10 @@ impl CopyConnectionDialog {
                 boxes.push(self.refused_file_box(*kind, code, message, &destination.name, cx));
                 return boxes;
             }
+            Some(Refusal::ProxyCaUnsupported) => {
+                boxes.push(self.proxy_ca_unsupported_box(&destination.name, cx));
+                return boxes;
+            }
             Some(Refusal::SecretsLocked) => {
                 boxes.push(self.locked_box(destination, cx));
                 return boxes;
