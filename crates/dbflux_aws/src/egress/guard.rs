@@ -17,12 +17,18 @@ use std::collections::HashSet;
 use std::fmt;
 
 use aws_config::profile::ProfileSet;
+use dbflux_egress_http::client::Url;
+use dbflux_egress_http::is_metadata_endpoint;
 
 /// A setting the daemon refuses to serve under strict egress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgressRefusal {
     /// The endpoint is not a URI with an https scheme and a host.
     EndpointNotHttps { endpoint: String },
+    /// Relaxed egress: the endpoint is not an http or https URL with a host.
+    EndpointNotUrl,
+    /// Relaxed egress: the host is a link-local or instance-metadata address.
+    EndpointIsMetadata { host: String },
     /// The endpoint carries credentials in its authority.
     EndpointHasUserInfo,
     /// The host is an IP literal, in any notation, or names the local machine.
@@ -44,6 +50,15 @@ impl fmt::Display for EgressRefusal {
                 formatter,
                 "the endpoint '{endpoint}' is refused in daemon mode: it must be an https URL, \
                  because the daemon only talks to a service over verified TLS"
+            ),
+            Self::EndpointNotUrl => formatter.write_str(
+                "the endpoint is refused in daemon mode: it must be an http or https URL with a \
+                 host",
+            ),
+            Self::EndpointIsMetadata { host } => write!(
+                formatter,
+                "the endpoint host '{host}' is refused in daemon mode: it is a link-local or \
+                 instance-metadata address"
             ),
             Self::EndpointHasUserInfo => formatter.write_str(
                 "the endpoint is refused in daemon mode: it must not carry a user name or \
@@ -100,6 +115,37 @@ pub fn check_endpoint(endpoint: &str) -> Result<(), EgressRefusal> {
     let host = uri.host().ok_or_else(not_https)?;
     if host_is_local(host) {
         return Err(EgressRefusal::EndpointHostIsLocal {
+            host: host.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Checks an endpoint override under relaxed egress: `http://`, addresses and
+/// this machine are accepted, credentials and metadata addresses are not.
+pub(super) fn check_relaxed_endpoint(endpoint: &str) -> Result<(), EgressRefusal> {
+    let uri: http::Uri = endpoint
+        .trim()
+        .parse()
+        .map_err(|_| EgressRefusal::EndpointNotUrl)?;
+    if uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Err(EgressRefusal::EndpointHasUserInfo);
+    }
+    // The URL parser normalizes the spellings of an IPv4 address a resolver
+    // accepts, which `http::Uri` keeps as written.
+    let url = Url::parse(endpoint.trim()).map_err(|_| EgressRefusal::EndpointNotUrl)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(EgressRefusal::EndpointNotUrl);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(EgressRefusal::EndpointHasUserInfo);
+    }
+    let host = url.host_str().ok_or(EgressRefusal::EndpointNotUrl)?;
+    if is_metadata_endpoint(&url) {
+        return Err(EgressRefusal::EndpointIsMetadata {
             host: host.to_string(),
         });
     }

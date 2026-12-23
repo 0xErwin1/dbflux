@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 pub(crate) use relaxed::RelaxedTransports;
 
-use dbflux_core::daemon_egress::listener_target;
+use dbflux_core::daemon_egress::{hop_target, mongodb_host_refusal};
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
 use dbflux_core::{
@@ -126,23 +126,16 @@ impl DaemonTransports {
         &self.carried_root
     }
 
-    /// The one host the hop leads to. In relaxed mode, a driver that takes no
-    /// stream for this profile is forwarded to its configured address.
     fn hop_host<'profile>(
         &self,
         profile: &'profile ConnectionProfile,
         mode: DaemonEgressMode,
     ) -> Option<&'profile str> {
-        let forwarded = mode == DaemonEgressMode::Relaxed
-            && self
-                .drivers
-                .get(&profile.driver_id())
-                .is_some_and(|driver| !driver.takes_provided_stream(profile));
-        if forwarded {
-            listener_target(&profile.config).map(|(host, _)| host)
-        } else {
-            profile.config.single_dial_host()
-        }
+        let takes_this_profile = self
+            .drivers
+            .get(&profile.driver_id())
+            .is_some_and(|driver| driver.takes_provided_stream(profile));
+        hop_target(&profile.config, mode, takes_this_profile)
     }
 
     fn plan_proxy(
@@ -409,6 +402,9 @@ impl DaemonTransports {
         profile: &ConnectionProfile,
         requester: &str,
     ) -> Result<EgressPlan, EgressFailure> {
+        if let Some(reason) = mongodb_host_refusal(&profile.config) {
+            return Err(EgressFailure::Unverifiable(reason));
+        }
         if let Err(refusal) = check_hop_egress_in(&self.drivers, profile, mode) {
             return Err(EgressFailure::Unverifiable(refusal.to_string()));
         }

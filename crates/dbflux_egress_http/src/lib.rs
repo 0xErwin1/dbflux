@@ -31,5 +31,8 @@ mod tests;
 pub use connector::{EgressConnection, ProvidedStreamConnector, Route};
 pub use environment::EnvironmentProxy;
 pub use error::EgressHttpError;
-pub use policy::{EgressPolicy, STRICT_EGRESS_TLS_SETTING, StrictEndpointRefusal};
+pub use policy::{
+    EgressPolicy, STRICT_EGRESS_TLS_SETTING, StrictEndpointRefusal, is_metadata_endpoint,
+    refuse_metadata_endpoints,
+};
 pub use tls::{TlsSettings, check_authorities, install_process_authorities};

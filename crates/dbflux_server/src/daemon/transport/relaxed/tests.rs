@@ -168,6 +168,8 @@ fn a_driver_without_streams_gets_an_audited_forwarding_port_for_the_life_of_the_
     assert_eq!(host, "127.0.0.1");
     let lease = plan.dialer.expect("the hop is held");
     assert!(lease.driver_uses_own_sockets());
+    #[cfg(target_os = "linux")]
+    assert_eq!(listening_addresses(port), ["0100007F"], "loopback only");
     round_trip(port);
     let rows = fixture.rows.0.lock().expect("rows");
     assert_eq!(rows.len(), 1, "one row for the hop");
@@ -278,4 +280,246 @@ fn a_relaxed_tunnel_still_refuses_a_bastion_key_nothing_recorded() {
         "never trusted on first use"
     );
     assert_eq!(own_listening_tcp_sockets(), before);
+}
+
+#[test]
+fn a_mongodb_host_that_would_end_the_uri_host_is_refused_at_connect_in_both_modes() {
+    let fixture = fixture();
+    let mut config = DbConfig::default_mongodb();
+    if let DbConfig::MongoDB { host, .. } = &mut config {
+        *host = "db.internal/?tlsCAFile=x".to_string();
+    }
+    let profile = ConnectionProfile::new("docs", config);
+
+    let strict = fixture.transports.plan(&profile, "operator-uid-1");
+    let relaxed = RelaxedTransports::new(fixture.transports).plan(&profile, "operator-uid-1");
+
+    for refused in [strict, relaxed] {
+        assert!(
+            matches!(&refused, Err(EgressFailure::Unverifiable(reason)) if reason.contains("'host'")),
+            "{:?}",
+            refused.map(|_| ())
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hop {
+    Direct,
+    Proxy,
+    SavedTunnel,
+}
+
+/// What a desktop asks before copying must be what the daemon then does with
+/// the hop. A database profile naming a saved SSH tunnel is left out: the copy
+/// inlines the tunnel, so the daemon never receives that shape.
+#[cfg(all(feature = "redis", feature = "clickhouse", feature = "dynamodb"))]
+#[test]
+fn the_preflight_and_the_plan_agree_on_every_driver_hop_and_mode() {
+    use dbflux_core::DaemonEgressMode;
+
+    let _sockets = hold_the_socket_lock();
+    let mut fixture = fixture();
+    let mut drivers = (*fixture.transports.drivers).clone();
+    drivers.insert(
+        "clickhouse".to_string(),
+        Arc::new(dbflux_driver_clickhouse::ClickHouseDriver::new()),
+    );
+    drivers.insert(
+        "dynamodb".to_string(),
+        Arc::new(dbflux_driver_dynamodb::DynamoDriver::new()),
+    );
+    fixture.transports.drivers = Arc::new(drivers.clone());
+    let proxy_id = fixture.proxy_id;
+
+    let mut postgres = DbConfig::default_postgres();
+    if let DbConfig::Postgres { ssl_mode, .. } = &mut postgres {
+        *ssl_mode = Some("verify-full".to_string());
+    }
+    let mut mongodb_uri = DbConfig::default_mongodb();
+    if let DbConfig::MongoDB { use_uri, uri, .. } = &mut mongodb_uri {
+        *use_uri = true;
+        *uri = Some("mongodb://db.internal/".to_string());
+    }
+    let mut redis = DbConfig::default_redis();
+    if let DbConfig::Redis { ssl_mode, .. } = &mut redis {
+        *ssl_mode = Some("verify".to_string());
+    }
+    let clickhouse = DbConfig::ClickHouse {
+        url: "https://db.example.com:8443".to_string(),
+        user: "u".to_string(),
+        database: "d".to_string(),
+        request_timeout_seconds: None,
+    };
+    let dynamodb = DbConfig::DynamoDB {
+        region: "us-east-1".to_string(),
+        profile: None,
+        endpoint: None,
+        table: None,
+    };
+    let cases = [
+        ("postgres", postgres),
+        ("mongodb", mongodb()),
+        ("mongodb uri", mongodb_uri),
+        ("redis", redis),
+        ("clickhouse", clickhouse),
+        ("dynamodb", dynamodb),
+    ];
+    let relaxed = RelaxedTransports::new(fixture.transports);
+    let mut disagreements = Vec::new();
+
+    for (name, config) in cases {
+        for hop in [Hop::Direct, Hop::Proxy, Hop::SavedTunnel] {
+            if hop == Hop::SavedTunnel && !matches!(name, "clickhouse" | "dynamodb") {
+                continue;
+            }
+            for mode in [DaemonEgressMode::Strict, DaemonEgressMode::Relaxed] {
+                let mut profile = ConnectionProfile::new(name, config.clone());
+                match hop {
+                    Hop::Direct => {}
+                    Hop::Proxy => profile.proxy_profile_id = Some(proxy_id),
+                    Hop::SavedTunnel => {
+                        profile.access_kind = Some(dbflux_core::AccessKind::Ssh {
+                            ssh_tunnel_profile_id: uuid::Uuid::new_v4(),
+                        });
+                    }
+                }
+                let driver = drivers.get(&profile.driver_id()).expect("a driver");
+                let refusal = driver.daemon_egress_refusal(&profile, mode);
+                // Strict refuses an ungated driver before any plan.
+                if mode == DaemonEgressMode::Strict && name.starts_with("mongodb") {
+                    continue;
+                }
+                let plan = match mode {
+                    DaemonEgressMode::Strict => relaxed.0.plan(&profile, "operator-uid-1"),
+                    DaemonEgressMode::Relaxed => relaxed.plan(&profile, "operator-uid-1"),
+                };
+                if refusal.is_none() != plan.is_ok() {
+                    disagreements.push(format!(
+                        "{name} {hop:?} {mode:?}: preflight {refusal:?}, plan {:?}",
+                        plan.map(|_| ()).map_err(|failure| failure.to_string())
+                    ));
+                }
+            }
+        }
+    }
+    assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
+}
+
+/// The local addresses, as the kernel writes them, that listen on `port`.
+#[cfg(target_os = "linux")]
+fn listening_addresses(port: u16) -> Vec<String> {
+    let suffix = format!(":{port:04X}");
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .flat_map(|table| {
+            std::fs::read_to_string(table)
+                .expect("the socket table")
+                .lines()
+                .skip(1)
+                .filter_map(|line| {
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    let address = fields.get(1)?.strip_suffix(&suffix)?;
+                    (fields.get(3) == Some(&"0A")).then(|| address.to_string())
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn a_target_on_the_no_proxy_list_has_no_hop_and_no_port_in_relaxed() {
+    let _sockets = hold_the_socket_lock();
+    let fixture = fixture();
+    let database = fixture
+        .transports
+        .profile_store_path
+        .clone()
+        .expect("a profile database");
+    let mut bypassing = ProxyProfile::new("bypassing", ProxyKind::Http);
+    bypassing.host = "127.0.0.1".to_string();
+    bypassing.port = 1;
+    bypassing.no_proxy = Some("db.internal".to_string());
+    dbflux_app::config_loader::save_proxy_profile_at(&database, &bypassing).expect("save");
+    let relaxed = RelaxedTransports::new(fixture.transports);
+    let profile = proxied(mongodb(), bypassing.id);
+    let before = own_listening_tcp_sockets();
+
+    let plan = relaxed.plan(&profile, "operator-uid-1").expect("a plan");
+
+    assert!(plan.dialer.is_none());
+    assert_eq!(plan.profile.proxy_profile_id, None);
+    assert_eq!(plan.profile.config, profile.config);
+    assert_eq!(own_listening_tcp_sockets(), before);
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn carried_files_without_a_hop_live_with_the_connection_and_open_no_port() {
+    let _sockets = hold_the_socket_lock();
+    let fixture = fixture();
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let store_path = scratch.path().join("store.bin");
+    let passphrase = crate::store::Passphrase::new(b"a passphrase for the test".to_vec());
+    crate::store::Store::init(
+        &store_path,
+        &passphrase,
+        &crate::store::Argon2Params::new(8, 1, 1),
+    )
+    .expect("initialize the store");
+    let store = SecretStoreHandle::open(&store_path);
+    store.unlock(&passphrase).expect("unlock");
+
+    let mut config = DbConfig::default_redis();
+    if let DbConfig::Redis { topology, .. } = &mut config {
+        *topology = Some("cluster".to_string());
+    }
+    let mut profile = ConnectionProfile::new("files", config);
+    let name = dbflux_core::CarriedFileKind::TlsRootCa.secret_name();
+    store
+        .set(
+            &profile.id.to_string(),
+            name,
+            &secrecy::SecretString::from("certificate".to_string()),
+        )
+        .expect("keep the file");
+    profile.value_refs.insert(
+        name.to_string(),
+        dbflux_core::ValueRef::Secret {
+            provider: crate::store::STORE_PROVIDER_ID.to_string(),
+            locator: format!("{}/{name}", profile.id),
+            json_key: None,
+        },
+    );
+    let carried = scratch.path().join("carried");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(&carried).expect("carried directory");
+        std::fs::set_permissions(&carried, std::fs::Permissions::from_mode(0o700))
+            .expect("make it private");
+    }
+    let mut transports = fixture.transports;
+    transports.store = store;
+    transports.carried_root = CarriedRoot::at(carried);
+    let before = own_listening_tcp_sockets();
+
+    let plan = RelaxedTransports::new(transports)
+        .plan(&profile, "operator-uid-1")
+        .expect("a plan");
+
+    let lease = plan.dialer.expect("the files are held");
+    assert!(lease.driver_uses_own_sockets());
+    let DbConfig::Redis {
+        ssl_root_cert_path: Some(path),
+        ..
+    } = &plan.profile.config
+    else {
+        panic!("the profile names the materialized file");
+    };
+    assert!(std::path::Path::new(path).is_file());
+    assert_eq!(plan.profile.config.host_port(), profile.config.host_port());
+    assert_eq!(own_listening_tcp_sockets(), before);
+    let path = path.clone();
+    drop(lease);
+    assert!(!std::path::Path::new(&path).exists());
 }

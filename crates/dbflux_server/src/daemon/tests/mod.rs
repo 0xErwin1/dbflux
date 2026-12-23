@@ -1045,3 +1045,18 @@ fn a_relative_egress_ca_file_is_refused() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Runs `test` again in a child process with `variables` added.
+pub(super) fn run_in_a_child_process(test: &str, variables: &[(&str, &str)]) {
+    let executable = std::env::current_exe().expect("this test binary");
+    let mut command = std::process::Command::new(executable);
+    command.args([test, "--exact", "--nocapture"]);
+    command.envs(variables.iter().copied());
+    let output = command.output().expect("the child process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

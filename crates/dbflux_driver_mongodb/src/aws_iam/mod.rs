@@ -2,7 +2,7 @@
 use dbflux_core::{
     AccessKind, AuthProfile, ConnectionProfile, DbConfig, DbError, GeneratedPassword,
 };
-use mongodb::options::{ConnectionString, HostInfo, ServerAddress, Tls};
+use mongodb::options::{ConnectionString, Credential, HostInfo, ServerAddress, Tls};
 
 pub(super) struct MongoIam;
 
@@ -44,6 +44,26 @@ fn require_direct(profile: &ConnectionProfile) -> Result<(), DbError> {
         ));
     }
     Ok(())
+}
+
+/// Without a provider and without keys of its own, the MongoDB driver loads the
+/// SDK's default chain itself, which can run `credential_process` and ignores
+/// the daemon's egress rules. A daemon gives it the checked chain instead; the
+/// desktop keeps the driver's behavior.
+pub(super) fn bind_daemon_credentials(credential: &mut Credential) {
+    #[cfg(feature = "aws")]
+    if dbflux_aws::egress::is_daemon_mode()
+        && credential
+            .mechanism
+            .as_ref()
+            .is_some_and(|mechanism| mechanism.as_str() == "MONGODB-AWS")
+        && credential.aws_credential_provider.is_none()
+        && credential.username.is_none()
+    {
+        credential.aws_credential_provider = Some(dbflux_aws::default_chain_credentials());
+    }
+    #[cfg(not(feature = "aws"))]
+    let _unused = credential;
 }
 
 /// Validate before saving; at connect time also enforce the access method and attach the
@@ -106,6 +126,7 @@ pub(super) fn parse(
             params.get("region").map(String::as_str),
         ));
     }
+    bind_daemon_credentials(credential);
     // Set this before SRV discovery so a DNS TXT authSource cannot override it.
     credential.source = Some("$external".into());
     match &parsed.tls {

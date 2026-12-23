@@ -395,6 +395,7 @@ jobs:
         run: |
           sudo apt-get install -y openssh-server
           cargo test -p dbflux_ssh --locked --lib dial:: -- --ignored
+          cargo test -p dbflux_server --locked --lib daemon::transport:: -- --ignored
 
       - name: Run MySQL live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
