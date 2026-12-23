@@ -1,0 +1,64 @@
+# CodeQL code scanning (advanced setup).
+#
+# Rust is analyzed on every push to main and weekly, not on pull requests: a
+# CodeQL Rust scan extracts and analyzes the whole workspace every time (about
+# 90 minutes here), because incremental analysis is not available for Rust yet
+# (github/codeql-action#4366). The other languages are analyzed on pull
+# requests too; their PR scans are incremental and take minutes.
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 5 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python, rust]
+    steps:
+      - name: Skip Rust on pull requests
+        id: scope
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ matrix.language }}" = "rust" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Rust is analyzed on pushes to main and weekly, not on pull requests."
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.scope.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Initialize CodeQL
+        if: steps.scope.outputs.run == 'true'
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Analyze
+        if: steps.scope.outputs.run == 'true'
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
