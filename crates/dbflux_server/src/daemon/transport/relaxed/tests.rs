@@ -18,7 +18,9 @@ use super::RelaxedTransports;
 use crate::store::SecretStoreHandle;
 
 #[derive(Default)]
-struct RecordedRows(Mutex<Vec<EventRecord>>);
+pub(in crate::daemon::transport) struct RecordedRows(
+    pub(in crate::daemon::transport) Mutex<Vec<EventRecord>>,
+);
 
 impl EventSink for RecordedRows {
     #[expect(
@@ -66,14 +68,14 @@ fn echo(stream: TcpStream) -> Option<()> {
     }
 }
 
-struct Fixture {
-    transports: DaemonTransports,
-    rows: Arc<RecordedRows>,
+pub(in crate::daemon::transport) struct Fixture {
+    pub(in crate::daemon::transport) transports: DaemonTransports,
+    pub(in crate::daemon::transport) rows: Arc<RecordedRows>,
     proxy_id: uuid::Uuid,
     _scratch: tempfile::TempDir,
 }
 
-fn fixture() -> Fixture {
+pub(in crate::daemon::transport) fn fixture() -> Fixture {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let database = scratch.path().join("dbflux.db");
     dbflux_storage::StorageRuntime::for_path(database.clone()).expect("profile database");
@@ -101,6 +103,21 @@ fn fixture() -> Fixture {
     drivers.insert(
         "redis".to_string(),
         Arc::new(dbflux_driver_redis::RedisDriver::new()),
+    );
+    #[cfg(feature = "clickhouse")]
+    drivers.insert(
+        "clickhouse".to_string(),
+        Arc::new(dbflux_driver_clickhouse::ClickHouseDriver::new()),
+    );
+    #[cfg(feature = "dynamodb")]
+    drivers.insert(
+        "dynamodb".to_string(),
+        Arc::new(dbflux_driver_dynamodb::DynamoDriver::new()),
+    );
+    #[cfg(feature = "trino")]
+    drivers.insert(
+        "trino".to_string(),
+        Arc::new(dbflux_driver_trino::TrinoDriver::new()),
     );
     let rows = Arc::new(RecordedRows::default());
     let sink: Arc<dyn EventSink> = rows.clone();
@@ -319,17 +336,8 @@ fn the_preflight_and_the_plan_agree_on_every_driver_hop_and_mode() {
     use dbflux_core::DaemonEgressMode;
 
     let _sockets = hold_the_socket_lock();
-    let mut fixture = fixture();
-    let mut drivers = (*fixture.transports.drivers).clone();
-    drivers.insert(
-        "clickhouse".to_string(),
-        Arc::new(dbflux_driver_clickhouse::ClickHouseDriver::new()),
-    );
-    drivers.insert(
-        "dynamodb".to_string(),
-        Arc::new(dbflux_driver_dynamodb::DynamoDriver::new()),
-    );
-    fixture.transports.drivers = Arc::new(drivers.clone());
+    let fixture = fixture();
+    let drivers = Arc::clone(&fixture.transports.drivers);
     let proxy_id = fixture.proxy_id;
 
     let mut postgres = DbConfig::default_postgres();
@@ -394,9 +402,13 @@ fn the_preflight_and_the_plan_agree_on_every_driver_hop_and_mode() {
                     DaemonEgressMode::Strict => relaxed.0.plan(&profile, "operator-uid-1"),
                     DaemonEgressMode::Relaxed => relaxed.plan(&profile, "operator-uid-1"),
                 };
-                if refusal.is_none() != plan.is_ok() {
+                // A saved tunnel has nowhere to live in a URL or service
+                // configuration, and a MongoDB URI names no one host.
+                let served =
+                    hop != Hop::SavedTunnel && !(name == "mongodb uri" && hop == Hop::Proxy);
+                if refusal.is_none() != served || plan.is_ok() != served {
                     disagreements.push(format!(
-                        "{name} {hop:?} {mode:?}: preflight {refusal:?}, plan {:?}",
+                        "{name} {hop:?} {mode:?}: expected served = {served}, preflight {refusal:?}, plan {:?}",
                         plan.map(|_| ()).map_err(|failure| failure.to_string())
                     ));
                 }
