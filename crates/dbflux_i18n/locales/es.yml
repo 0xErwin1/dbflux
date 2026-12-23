@@ -7572,6 +7572,12 @@ machines:
       refused_body: "No se copió nada. Corrige el archivo en %{machine} y copia de nuevo, cambia la ruta o elige Copiar este archivo. El servicio del servidor no ve los archivos de /home, /root ni /tmp."
       proxy_ca_unsupported_title: "%{machine} no admite el certificado CA del proxy"
       proxy_ca_unsupported_body: "No se copió nada. %{machine} ejecuta un servidor DBFlux más antiguo. Actualízalo, quita el certificado CA del proxy o define proxy_ca_file en el servidor."
+    file_in_sentence:
+      ssh_private_key: "clave privada SSH"
+      tls_client_key: "clave de cliente TLS"
+      tls_client_cert: "certificado de cliente TLS"
+      tls_root_ca: "CA raíz TLS"
+      proxy_ca: "certificado CA del proxy"
     file_line: "%{path} · el contenido del archivo va al almacén de secretos de la máquina, ligado a este perfil; la ruta se queda aquí"
     tunnel_title: "Túnel SSH guardado"
     tunnel_line: "%{name} · %{endpoint} · incluido"

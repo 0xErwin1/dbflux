@@ -7571,6 +7571,12 @@ machines:
       refused_body: "아무것도 복사되지 않았습니다. %{machine}의 파일을 고친 뒤 다시 복사하거나, 경로를 바꾸거나, 이 파일 복사를 선택하세요. 서버 서비스는 /home, /root, /tmp 아래의 파일을 볼 수 없습니다."
       proxy_ca_unsupported_title: "%{machine}은(는) 프록시 CA 인증서를 받을 수 없습니다"
       proxy_ca_unsupported_body: "아무것도 복사되지 않았습니다. %{machine}에서 이전 버전의 DBFlux 서버가 실행 중입니다. 서버를 업데이트하거나, 프록시에서 CA 인증서를 제거하거나, 서버에 proxy_ca_file을 설정하세요."
+    file_in_sentence:
+      ssh_private_key: "SSH 개인 키"
+      tls_client_key: "TLS 클라이언트 키"
+      tls_client_cert: "TLS 클라이언트 인증서"
+      tls_root_ca: "TLS 루트 CA"
+      proxy_ca: "프록시 CA 인증서"
     file_line: "%{path} · 파일 내용이 이 프로필에 묶여 머신의 비밀 저장소로 들어가고, 경로는 여기에 남습니다"
     tunnel_title: "저장된 SSH 터널"
     tunnel_line: "%{name} · %{endpoint} · 포함됨"
