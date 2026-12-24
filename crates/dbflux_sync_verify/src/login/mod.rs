@@ -1,6 +1,6 @@
 //! A server's check of a login (README "Login").
 
-use dbflux_sync_protocol::{DeviceId, Login, Origin, Signer};
+use dbflux_sync_protocol::{DeviceId, Login, Origin, PublicKey, Signer};
 
 use crate::{IdentityChain, crypto, error::Error};
 
@@ -10,7 +10,28 @@ pub enum LoginSigner {
     ActiveDevice(DeviceId),
     /// May only read the identity chain of its account.
     RevokedDevice(DeviceId),
-    Recovery,
+    /// With the recovery key that was newest at the login.
+    Recovery(PublicKey),
+}
+
+impl LoginSigner {
+    /// What a session of this signer allows by `chain`, the server's newest:
+    /// `None` if it allows nothing any more. A server keeps the signer of a
+    /// session, not the login, and asks on every request, so that a revocation or
+    /// a new recovery key takes effect at once.
+    pub fn now(self, chain: &IdentityChain) -> Option<Self> {
+        match self {
+            Self::ActiveDevice(device_id) | Self::RevokedDevice(device_id) => {
+                chain.sign_public(&device_id)?;
+
+                Some(match chain.revocation(&device_id) {
+                    Some(_) => Self::RevokedDevice(device_id),
+                    None => Self::ActiveDevice(device_id),
+                })
+            }
+            Self::Recovery(public) => (public == chain.recovery_sign_public()).then_some(self),
+        }
+    }
 }
 
 /// Checks the signature of `login` against the server's newest `chain` of the
@@ -18,8 +39,7 @@ pub enum LoginSigner {
 /// challenge is one the server gave out for the account, unused and not expired,
 /// is the server's state and its own check.
 ///
-/// Rights are checked on every request: a server keeps the login and asks again,
-/// so that a revocation or a new recovery key takes effect at once.
+/// The result holds for this moment; [`LoginSigner::now`] gives it later.
 pub fn verify_login(
     login: &Login,
     origin: &Origin,
@@ -34,16 +54,17 @@ pub fn verify_login(
 
     let (signer, public) = match login.signer {
         Signer::Device { device_id } => {
-            let public = chain
-                .sign_public(&device_id)
-                .ok_or(Error::UnknownLoginDevice { device_id })?;
-            let signer = match chain.revocation(&device_id) {
-                Some(_) => LoginSigner::RevokedDevice(device_id),
-                None => LoginSigner::ActiveDevice(device_id),
-            };
+            let unknown = Error::UnknownLoginDevice { device_id };
+            let public = chain.sign_public(&device_id).ok_or(unknown.clone())?;
+            let signer = LoginSigner::ActiveDevice(device_id)
+                .now(chain)
+                .ok_or(unknown)?;
             (signer, public)
         }
-        Signer::Recovery => (LoginSigner::Recovery, chain.recovery_sign_public()),
+        Signer::Recovery => {
+            let public = chain.recovery_sign_public();
+            (LoginSigner::Recovery(public), public)
+        }
     };
 
     let input = login

@@ -7,8 +7,8 @@ use super::{LoginSigner, verify_login};
 use crate::{
     error::Error,
     test_support::{
-        By, LAPTOP, PHONE, RECOVERY_SEED, TABLET, World, account, append, key, set_recovery, sign,
-        two_device_chain, uuid,
+        By, LAPTOP, PHONE, RECOVERY_SEED, TABLET, World, account, append, key, public,
+        set_recovery, sign, two_device_chain, uuid,
     },
 };
 
@@ -57,7 +57,7 @@ fn a_login_tells_an_active_device_a_revoked_one_and_recovery_apart() {
     );
     assert_eq!(
         check(Signer::Recovery, &key(RECOVERY_SEED)),
-        Ok(LoginSigner::Recovery)
+        Ok(LoginSigner::Recovery(public(&key(RECOVERY_SEED))))
     );
 }
 
@@ -102,7 +102,36 @@ fn a_login_is_rejected_for_another_key_origin_account_or_device() {
     );
 
     let old_phrase = login(account(), Signer::Recovery, &key(RECOVERY_SEED), &here());
-    assert_eq!(check(&old_phrase, &chain), Ok(LoginSigner::Recovery));
+    assert_eq!(
+        check(&old_phrase, &chain),
+        Ok(LoginSigner::Recovery(public(&key(RECOVERY_SEED))))
+    );
     append(&mut chain, By::Device(LAPTOP), set_recovery(91));
     assert_eq!(check(&old_phrase, &chain), Err(Error::BadLoginSignature));
+}
+
+/// README "Login": what a session allows is checked again on every request.
+#[test]
+fn the_rights_of_a_signer_follow_the_chain() {
+    let mut world = World::new();
+    let laptop = LoginSigner::ActiveDevice(LAPTOP.id());
+    let phone = LoginSigner::ActiveDevice(PHONE.id());
+    let phrase = LoginSigner::Recovery(public(&key(RECOVERY_SEED)));
+
+    for signer in [laptop, phone, phrase] {
+        assert_eq!(signer.now(&world.identity), Some(signer));
+    }
+    assert_eq!(
+        LoginSigner::ActiveDevice(TABLET.id()).now(&world.identity),
+        None
+    );
+
+    world.revoke_phone();
+    append(&mut world.identity, By::Device(LAPTOP), set_recovery(91));
+
+    let revoked = LoginSigner::RevokedDevice(PHONE.id());
+    assert_eq!(laptop.now(&world.identity), Some(laptop));
+    assert_eq!(phone.now(&world.identity), Some(revoked));
+    assert_eq!(revoked.now(&world.identity), Some(revoked));
+    assert_eq!(phrase.now(&world.identity), None);
 }
