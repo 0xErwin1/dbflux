@@ -1,0 +1,174 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# This file replaces the settings in the CodeRabbit web app; they are not merged.
+# On pull requests to `main`, CI already enforces formatting, clippy and the contracts in `scripts/lint.py`.
+# Instructions here cover only what those checks cannot judge.
+language: "en-US"
+
+reviews:
+  profile: "assertive"
+  high_level_summary: true
+  poem: false
+  # Lists the guidelines and path instructions that did not fit in a review.
+  review_details: true
+
+  auto_review:
+    base_branches:
+      - "^release/.*$"
+    ignore_title_keywords:
+      - "chore: sync release metadata"
+
+  path_filters:
+    - "!vendor/**"
+    - "!web/dist/**"
+    - "!design/**"
+    - "!docs/images/**"
+    - "!**/Cargo.lock"
+    - "!**/pnpm-lock.yaml"
+
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: |-
+        On pull requests to `main`, CI enforces rustfmt, clippy (`unwrap_used`, `expect_used`,
+        `indexing_slicing`, `let_underscore_must_use`, `too_many_lines`,
+        `self_named_module_files`), file size and test placement. Do not
+        comment on those there, except for the clippy lints in
+        `crates/dbflux_telemetry`, which does not inherit them.
+        Never ask to split or move code that the pull request only extends.
+        Review for:
+        - Errors that never reach the caller, the user or the audit trail,
+          including failures inside detached tasks.
+        - Races, cancellation, and locks held across blocking work or await
+          points. State the interleaving that fails.
+        - Blocking I/O or driver calls on the GPUI foreground thread, and
+          allocation or formatting on every render.
+        - State changes without `cx.notify()`.
+        - Tests that would still pass if the changed behavior were removed,
+          and rejected input whose lack of side effects is not asserted.
+        - Comments that restate the code or reference tickets or PRs.
+    - path: "crates/{dbflux_ui*,dbflux_components}/**/*.rs"
+      instructions: |-
+        - Flag any branch on a concrete driver id or name. UI must use
+          DriverMetadata, capabilities and core seams.
+        - User-triggered failures must go through `report_error` /
+          `report_error_async`. Only the first catch site reports; flag
+          re-reporting. `dbflux_components` cannot call them; there, errors
+          must be returned or emitted to the caller.
+        - New interactive elements need a stable `.id(...)` and a keyboard
+          path registered in their surface's coverage registry. For
+          `dbflux_components`, the surface that draws the element registers it.
+        - Secret inputs must use `controls::Input::secret(true)` or
+          `form_renderer::is_secret_field`.
+        - Interface text sizes use `tokens::ui`; the grid and the editor use
+          the `fonts::grid_*` and `fonts::editor_*` helpers.
+    - path: "crates/dbflux_driver_*/**"
+      instructions: |-
+        - Every column must set `ColumnMeta::kind`.
+        - Declared capabilities must match what the driver implements.
+          Capability or limitation changes must update the crate's README.md.
+        - Generated queries must quote identifiers and bind or escape values
+          with the driver's own dialect.
+        - Cancellation and timeouts must target the statement that started
+          them, not a later one on the same connection.
+        - When a fix applies to a pattern copied from another driver, name the
+          other drivers that share it instead of asking to fix them here.
+    - path: "crates/{dbflux_mcp,dbflux_mcp_server,dbflux_policy,dbflux_approval,dbflux_audit}/**/*.rs"
+      instructions: |-
+        Governance boundary. Tool input is untrusted.
+        - Every tool must be classified, and evaluated by the policy engine
+          before it has any side effect. Flag a classification lower than
+          the worst effect of the operation.
+        - `preview_mutation` must never execute the mutation.
+        - Never build `JoinOn::RawExpression` from tool input.
+        - Denied and failed operations must be audited, without secrets or
+          full query text by default.
+        - Unknown or unparseable input must fail closed.
+    - path: "crates/{dbflux_server,dbflux_agent,dbflux_machine_link,dbflux_ipc,dbflux_sync_protocol,dbflux_sync_verify,dbflux_egress_http,dbflux_ssh,dbflux_proxy,dbflux_tunnel_core}/**/*.rs"
+      instructions: |-
+        Network and trust boundary.
+        - Data from a peer must be authenticated and size-bounded before it
+          is used or stored.
+        - Flag any path that skips or downgrades TLS or host key verification
+          without an explicit user choice.
+        - Secrets must not reach logs, error messages or `Debug` output.
+        - Check state left behind by partial failure, restart and replay.
+    - path: "crates/dbflux_storage/**/*.rs"
+      instructions: |-
+        - Flag edits to a migration that has already been released; schema
+          changes need a new migration and a test that upgrades existing data.
+        - Multi-statement writes that must succeed together need a
+          transaction.
+        - Stable and RC builds share a database, and nightly can opt in; flag
+          changes that make it unreadable to an older build unless the
+          documentation says so.
+    - path: "docs/**/*.md"
+      instructions: |-
+        On pull requests to `main`, CI checks that translations change with
+        their English page and keep its structure. Do not comment on that
+        there, and never on prose style.
+        - Check that commands, settings, defaults and limits match the code.
+        - In translations, flag a changed meaning, not wording preferences.
+        - Diagrams must use mermaid fences, not ASCII art.
+    - path: "CHANGELOG.md"
+      instructions: |-
+        - Check that each entry matches the shipped behavior and states its
+          limits. Do not comment on wording.
+    - path: ".github/workflows/**"
+      instructions: |-
+        - Require the minimum token permissions for each job.
+        - Flag untrusted `${{ }}` expressions inside `run:` scripts, and
+          pull request code that runs with secrets or write tokens.
+    - path: "web/**/*.{ts,astro}"
+      instructions: |-
+        - Flag hardcoded site or docs URLs. Pages must link through
+          `docsUrl()` and `siteUrl()` so `DOCS_MODE` keeps working.
+        - Colors, spacing and type must come from the tokens in
+          `web/src/styles/tokens.css` and follow `web/DESIGN.md`.
+          Flag raw hex values in components.
+        - A moved page must answer with a 301 through
+          `web/src/integrations/host-redirects.ts`, never a 200 with a
+          meta refresh.
+        - New test files must be added to the explicit `test` script in
+          `web/package.json`, otherwise they never run.
+        - Every page must render correctly in light and dark themes.
+    - path: "web/versions.json"
+      instructions: |-
+        - Entries are git refs at minor-series granularity.
+          The entry with `"current": true` is the current release, served
+          unprefixed. Order only sets the version selector.
+
+  auto_approvals:
+    enabled: true
+    min_blocking_severity: "major"
+
+  pre_merge_checks:
+    custom_checks:
+      - name: "Regression test for behavior changes"
+        mode: "warning"
+        instructions: |-
+          Pass if the pull request changes no runtime behavior, or if it adds
+          or updates a test that exercises the changed behavior.
+          Fail if Rust or TypeScript logic changes behavior and no test in the
+          pull request touches it. Name the untested behavior.
+      - name: "Approved design for visual changes"
+        mode: "warning"
+        uses_linked_issues: false
+        instructions: |-
+          Pass if the pull request adds no new screen, document, dialog,
+          wizard step or section, no new or moved control, no layout change
+          and no new empty, loading or error state, or if its description
+          names the approved artboard under `design/`. A defect fix that does
+          not alter what the user sees, or one more entry in an existing menu
+          or dropdown, passes.
+          Fail otherwise, and name the new UI.
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    # AGENTS.md is detected by default.
+    filePatterns:
+      - "CONTRIBUTING.md"
+      - files: "ARCHITECTURE.md"
+        applyTo: "crates/**"
+      - files: "web/DESIGN.md"
+        applyTo: "web/**"

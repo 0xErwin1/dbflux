@@ -781,8 +781,8 @@ second copy, so a behaviour change and the paragraph describing it belong in the
 editing a document is all that is needed to change the site.
 
 **It publishes several versions.** `web/versions.json` lists them; each entry is a git ref, and the
-product version shown for it is read from that ref's `Cargo.toml` rather than typed. The first
-entry is the current release and is served unprefixed at `/docs/`; the rest are served under their
+product version shown for it is read from that ref's `Cargo.toml` rather than typed. The
+entry marked `"current": true` is the current release and is served unprefixed at `/docs/`; the rest are served under their
 id (`/v0.6/docs/`, `/nightly/docs/`) and keep those URLs. Granularity is the minor series, not the
 patch, because a release branch takes cherry-picked fixes only.
 
