@@ -650,16 +650,24 @@ fn created_at_ms_must_be_strictly_between_minus_and_plus_2_pow_53() {
 
 #[test]
 fn author_and_space_pointer_are_required_wire_fields() {
-    for member in [
-        "\"identity_head\":\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk=\"",
-        "\"space_seq\":4,",
-        "\"space_head\":\"q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=\",",
+    for (field, member) in [
+        (
+            "identity_head",
+            ",\"identity_head\":\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk=\"",
+        ),
+        ("space_seq", "\"space_seq\":4,"),
+        (
+            "space_head",
+            "\"space_head\":\"q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=\",",
+        ),
     ] {
         let missing = COMMIT_JSON.replacen(member, "", 1);
-        assert_ne!(missing, COMMIT_JSON);
+        let error = serde_json::from_str::<Commit>(&missing)
+            .unwrap_err()
+            .to_string();
         assert!(
-            serde_json::from_str::<Commit>(&missing).is_err(),
-            "{member}"
+            error.contains(&format!("missing field `{field}`")),
+            "{error}"
         );
     }
 }
