@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use dbflux_core::{
-    ConnectProfileParams, ConnectionProfile, DbKind, DriverMetadata, PrepareConnectError,
+    ConnectProfileParams, Connection, ConnectionProfile, DbKind, DriverMetadata,
+    PrepareConnectError,
 };
 use dbflux_driver_remote::{AuditNoticeSink, ConfirmationPrompter, RemoteDriver};
 use dbflux_ipc::daemon_socket::ProfileSummary;
@@ -49,6 +50,40 @@ impl AppState {
                 let _teardown = self.disconnect(profile_id);
             }
         }
+    }
+
+    /// The open connections of a machine's profiles, with their handles.
+    pub fn machine_connections(&self, machine_id: &str) -> Vec<(Uuid, Arc<dyn Connection>)> {
+        self.connections()
+            .iter()
+            .filter(|(_, connected)| {
+                connected
+                    .profile
+                    .runtime
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.machine_id == machine_id)
+            })
+            .map(|(profile_id, connected)| (*profile_id, connected.connection.clone()))
+            .collect()
+    }
+
+    /// Disconnects a profile whose machine no longer holds the session of
+    /// `lost`, unless another connection has taken its place since it was
+    /// asked. Returns whether it disconnected.
+    pub fn disconnect_lost_session(
+        &mut self,
+        profile_id: Uuid,
+        lost: &Arc<dyn Connection>,
+    ) -> bool {
+        let current = self
+            .connections()
+            .get(&profile_id)
+            .is_some_and(|connected| Arc::ptr_eq(&connected.connection, lost));
+        if current {
+            let _teardown = self.disconnect(profile_id);
+        }
+        current
     }
 
     /// The in-memory profiles of every listed remote profile whose driver

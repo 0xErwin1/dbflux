@@ -2848,3 +2848,46 @@ fn a_cloned_passphrase_is_its_own_locked_copy() {
     assert_ne!(first.as_bytes().as_ptr(), second.as_bytes().as_ptr());
     assert_eq!(first.is_locked(), second.is_locked());
 }
+
+/// The notice `store init` prints for a daemon configuration holding `text`.
+fn notice_for(text: Option<&str>) -> String {
+    let directory = tempfile::tempdir().expect("create a directory");
+    let path = directory.path().join("daemon.toml");
+    if let Some(text) = text {
+        std::fs::write(&path, text).expect("write the configuration");
+    }
+    super::cli::telemetry_notice(&path)
+}
+
+#[test]
+fn store_init_announces_the_telemetry_level_the_daemon_configuration_names() {
+    for level in ["basic", "minimal", "off"] {
+        let notice = notice_for(Some(&format!(
+            "operator_uid = 990\ntelemetry = \"{level}\"\n"
+        )));
+
+        assert!(
+            notice.contains(&format!("at level \"{level}\"")),
+            "{notice}"
+        );
+    }
+}
+
+#[test]
+fn store_init_announces_the_default_level_without_a_configuration_or_a_key() {
+    for text in [None, Some("operator_uid = 990\n")] {
+        let notice = notice_for(text);
+
+        assert!(notice.contains("at level \"basic\""), "{notice}");
+    }
+}
+
+#[test]
+fn store_init_names_no_level_for_a_configuration_it_cannot_read() {
+    for text in ["telemetry = \"loud\"\n", "not toml ["] {
+        let notice = notice_for(Some(text));
+
+        assert!(!notice.contains("at level"), "{notice}");
+        assert!(notice.contains("daemon.toml"), "{notice}");
+    }
+}

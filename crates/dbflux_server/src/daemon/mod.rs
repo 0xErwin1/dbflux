@@ -41,6 +41,7 @@ use dbflux_ipc::daemon_socket::{
 use dbflux_mcp_server::daemon::{DaemonLimits, DaemonServer};
 use dbflux_mcp_server::state::ServerState;
 
+pub(crate) use config::configured_telemetry;
 pub use config::{AutoUnlock, DaemonMode, DaemonSettings, DaemonStartupError};
 
 use crate::args::DaemonArgs;

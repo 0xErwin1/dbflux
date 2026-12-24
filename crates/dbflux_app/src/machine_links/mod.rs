@@ -36,7 +36,7 @@ pub use dbflux_driver_remote::{AuditNoticeSink, AuditUnavailable};
 pub use dbflux_machine_link::{LinkEvent, PinProblem, StoreView, UnreachableReason};
 pub use health::{MachineHealth, MachineHealthWatch};
 pub use remote::{RemoteProfileEntry, RemoteProfiles};
-pub use transport::MachineTransport;
+pub use transport::{MachineTransport, session_ended};
 pub use usage::{MachineFeature, MachineUsage, SeenServers, ServerTracker, links_settled};
 
 #[cfg(test)]

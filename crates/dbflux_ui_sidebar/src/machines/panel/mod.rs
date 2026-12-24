@@ -10,12 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry};
+use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry, session_ended};
 use dbflux_driver_remote::sanitize_machine_text;
 use dbflux_ipc::daemon_socket::OperatorEvent;
 use dbflux_ipc::daemon_socket::{OperatorCapability, OperatorOp, OperatorReply, ProfileSummary};
 use dbflux_machine_link::{LinkEvent, LinkState, LinksError, MachineRecord};
-use dbflux_ui_base::app_state_entity::AppStateEntity;
+use dbflux_ui_base::app_state_entity::{AppStateChanged, AppStateEntity};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::{Context, Entity, EventEmitter, Task};
 
@@ -370,8 +370,38 @@ impl MachinesPanel {
             return;
         }
         if self.listed_for_link.insert(machine_id.to_string()) {
+            self.drop_lost_sessions(machine_id, cx);
             self.load_profiles(machine_id.to_string(), cx);
             self.follow_events(machine_id, cx);
+        }
+    }
+
+    /// A link that connected again may no longer hold the sessions of the
+    /// open connections: asks the machine about each, off the UI thread, and
+    /// disconnects the ones it says are gone.
+    fn drop_lost_sessions(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        let Some(app_state) = self.app_state.clone() else {
+            return;
+        };
+        for (profile_id, connection) in app_state.read(cx).machine_connections(machine_id) {
+            let app_state = app_state.clone();
+            cx.spawn(async move |_, cx| {
+                let asked = connection.clone();
+                let ended = cx
+                    .background_executor()
+                    .spawn(async move { session_ended(asked.as_ref()) })
+                    .await;
+                if !ended {
+                    return;
+                }
+                app_state.update(cx, |state, cx| {
+                    if state.disconnect_lost_session(profile_id, &connection) {
+                        cx.emit(AppStateChanged);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 

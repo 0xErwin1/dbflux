@@ -816,6 +816,28 @@ struct RawDaemonConfig {
     agents: Vec<RawAgent>,
 }
 
+/// The telemetry level a daemon configured by `path` runs with, for a command
+/// that announces it without loading the whole configuration. No file yet
+/// means the default.
+pub(crate) fn configured_telemetry(
+    path: &Path,
+) -> Result<crate::telemetry::TelemetryLevel, String> {
+    #[derive(Deserialize)]
+    struct TelemetryKey {
+        #[serde(default = "default_telemetry")]
+        telemetry: String,
+    }
+
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let key: TelemetryKey = toml::from_str(&text).map_err(|error| error.to_string())?;
+    crate::telemetry::TelemetryLevel::parse(&key.telemetry)
+        .ok_or_else(|| format!("telemetry = \"{}\" is not a level", key.telemetry))
+}
+
 fn default_telemetry() -> String {
     crate::telemetry::TelemetryLevel::Basic.as_str().to_string()
 }

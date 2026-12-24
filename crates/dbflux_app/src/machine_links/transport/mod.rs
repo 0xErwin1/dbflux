@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use dbflux_core::{Connection, DbError};
 use dbflux_driver_remote::{RemoteTransport, TransportError};
-use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
+use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, error_code};
 use dbflux_machine_link::{ClientError, LinkError};
 
 use super::MachinesHost;
@@ -40,6 +41,18 @@ impl RemoteTransport for MachineTransport {
             self.host.request_noticed(&self.machine_id, op),
         ))
     }
+}
+
+/// Asks the machine whether it still holds the session of a remote
+/// connection. A session belongs to the link connection that opened it, so it
+/// does not survive a reconnect, and the machine answers so; any other answer,
+/// or none, is not proof that it ended. Blocks until the machine answers.
+pub fn session_ended(connection: &dyn Connection) -> bool {
+    matches!(
+        connection.ping(),
+        Err(DbError::ConnectionFailed(error))
+            if error.code.as_deref() == Some(error_code::SESSION_NOT_FOUND)
+    )
 }
 
 /// What a request on the host's runtime came back with, as the connection
