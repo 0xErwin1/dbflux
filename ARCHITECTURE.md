@@ -590,6 +590,7 @@ crates/
     src/dbml.rs             # DBML export (3 scopes: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL export: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (same 3 scopes)
   dbflux_sync_protocol/      # Wire contract of the experimental sync feature (messages, canonical encoding, test vectors); not used by the application yet
+  dbflux_sync_verify/        # Verification of the multi-message rules of that contract (chains, feed, key wraps) with its hashes and signatures; not used by the application yet
   dbflux_test_support/       # Docker containers and fixtures for integration tests
     src/containers.rs       # Docker container lifecycle (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # Test fixture helpers

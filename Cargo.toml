@@ -63,6 +63,7 @@ members = [
     "crates/dbflux_driver_aws_secrets",
     "crates/dbflux_i18n",
     "crates/dbflux_sync_protocol",
+    "crates/dbflux_sync_verify",
     # Upstream themixednuts/gpui-mcp crates for UI automation; see vendor/gpui-mcp/VENDOR.md.
     "vendor/gpui-mcp/crates/gpui-mcp",
     "vendor/gpui-mcp/crates/gpui-mcp-protocol",
@@ -138,6 +139,7 @@ dbflux_mcp = { path = "crates/dbflux_mcp" }
 dbflux_mcp_server = { path = "crates/dbflux_mcp_server" }
 dbflux_policy = { path = "crates/dbflux_policy" }
 dbflux_sync_protocol = { path = "crates/dbflux_sync_protocol" }
+dbflux_sync_verify = { path = "crates/dbflux_sync_verify" }
 dbflux_approval = { path = "crates/dbflux_approval" }
 dbflux_audit = { path = "crates/dbflux_audit" }
 dbflux_storage = { path = "crates/dbflux_storage" }
@@ -241,6 +243,7 @@ url = "2"
 base64 = "0.22"
 hex = "0.4"
 sha2 = "0.11"
+ed25519-dalek = { version = "3", default-features = false }
 interprocess = "2.4"
 mlua = "0.11"
 rquickjs = "0.13"
