@@ -652,7 +652,7 @@ fn the_refusal_offers_relaxed_mode_only_when_relaxed_would_take_it(cx: &mut Test
                 .expect("a destination");
             dialog.egress_refusal(&destination, cx).expect("refused")
         });
-        assert!(body.starts_with("Nothing was sent."), "{body}");
+        assert!(body.starts_with("Nothing was sent to "), "{body}");
         assert_eq!(body.contains("/etc/dbflux/daemon.toml"), offers, "{body}");
     }
 }
