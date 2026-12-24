@@ -12,6 +12,7 @@ printed, and with DBFLUX_REQUIRE_USER_NAMESPACES set (CI does) they fail
 instead, so a runner that cannot run them never passes by skipping silently.
 """
 
+import hashlib
 import os
 import pty
 import re
@@ -932,12 +933,136 @@ class SetupScript(unittest.TestCase):
         self.assertIn("enabled dbflux-server-agent.socket", result.stdout)
         self.assertNotIn("NOT enabled", result.stdout)
 
-    def test_the_completion_message_says_to_restart_only_when_a_registration_changed(self):
+    def run_setup(self, scratch, *, active=True, restart_fails=False, snippet=""):
+        """`main` with the real binary and unit installation, on a scratch root.
+
+        Every step that needs real root is stubbed, as is systemctl, whose
+        calls are returned.
+        """
+        scratch = Path(scratch)
+        log = scratch / "systemctl.log"
+        log.unlink(missing_ok=True)
+        for directory in ("config", "install", "units"):
+            (scratch / directory).mkdir(exist_ok=True)
+        server = scratch / "dbflux-server"
+        agent = scratch / "dbflux-agent"
+        if not server.exists():
+            server.write_bytes(b"server")
+            agent.write_bytes(b"agent")
+        digests = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (server, agent)}
+        stubs = f"""
+for step in require_root validate_arguments verify_binary choose_egress_mode ensure_users \
+    write_daemon_config register_agents register_operator check_agent_configuration init_store \
+    enable_units; do
+    eval "$step() {{ :; }}"
+done
+chown() {{ :; }}
+systemd-tmpfiles() {{ :; }}
+install() {{
+    local target="${{@: -1}}"
+    [[ "$1" != -d && "$target" == "{scratch}"/* ]] || return 0
+    cp -- "${{@: -2:1}}" "$target"
+}}
+systemctl() {{
+    printf "%s\\n" "$*" >>"{log}"
+    case "$1" in
+        is-active) return {0 if active else 3} ;;
+        restart) return {1 if restart_fails else 0} ;;
+    esac
+}}
+{snippet}
+main --server-binary "{server}" --server-sha256 {digests[server]} \
+    --agent-binary "{agent}" --agent-sha256 {digests[agent]}
+"""
+        environment = {
+            "DBFLUX_INSTALL_DIR": str(scratch / "install"),
+            "DBFLUX_UNIT_DIR": str(scratch / "units"),
+        }
+        result = self.source_and_run(stubs, scratch / "config", environment)
+        calls = log.read_text().splitlines() if log.exists() else []
+        return result, [call for call in calls if call.startswith("restart ")]
+
+    def test_a_first_run_over_a_running_daemon_restarts_it(self):
         with tempfile.TemporaryDirectory() as scratch:
-            changed = self.source_and_run("registration_changed=true\nreport_done", scratch)
-            unchanged = self.source_and_run("report_done", scratch)
-        self.assertIn("systemctl restart dbflux-server.service", changed.stdout)
-        self.assertNotIn("systemctl restart", unchanged.stdout)
+            result, restarts = self.run_setup(scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            restarts,
+            ["restart dbflux-server.service dbflux-server-agent.socket dbflux-server-operator.socket"],
+        )
+
+    def test_a_new_server_binary_restarts_the_running_daemon_and_says_the_store_is_locked(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.run_setup(scratch)
+            Path(scratch, "dbflux-server").write_bytes(b"newer server")
+            result, restarts = self.run_setup(scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(restarts, ["restart dbflux-server.service"])
+        self.assertIn("restarted dbflux-server.service", result.stdout)
+        self.assertIn("locked again", result.stdout)
+        self.assertIn("unlock it from the desktop", result.stdout)
+        self.assertNotIn("systemctl restart", result.stdout)
+
+    def test_an_unchanged_rerun_does_not_restart(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.run_setup(scratch)
+            result, restarts = self.run_setup(scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(restarts, [])
+        self.assertNotIn("restart", result.stdout)
+
+    def test_a_new_agent_binary_alone_does_not_restart(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.run_setup(scratch)
+            Path(scratch, "dbflux-agent").write_bytes(b"newer agent")
+            result, restarts = self.run_setup(scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(restarts, [])
+
+    def test_a_changed_service_unit_restarts_the_service(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.run_setup(scratch)
+            Path(scratch, "units", "dbflux-server.service").write_text("older unit\n")
+            result, restarts = self.run_setup(scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(restarts, ["restart dbflux-server.service"])
+
+    def test_a_changed_socket_unit_restarts_the_sockets_with_the_service(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.run_setup(scratch)
+            Path(scratch, "units", "dbflux-server-agent.socket").write_text("older unit\n")
+            result, restarts = self.run_setup(scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            restarts,
+            ["restart dbflux-server.service dbflux-server-agent.socket dbflux-server-operator.socket"],
+        )
+
+    def test_a_changed_registration_restarts_the_running_daemon(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.run_setup(scratch)
+            result, restarts = self.run_setup(
+                scratch, snippet="register_agents() { registration_changed=true; }"
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(restarts, ["restart dbflux-server.service"])
+        self.assertIn("restarted dbflux-server.service", result.stdout)
+        self.assertNotIn("systemctl restart", result.stdout)
+
+    def test_a_daemon_that_is_not_running_is_not_restarted(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, restarts = self.run_setup(scratch, active=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(restarts, [])
+        self.assertNotIn("restarted", result.stdout)
+
+    def test_a_failed_restart_fails_the_run_and_is_reported(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, restarts = self.run_setup(scratch, restart_fails=True)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(len(restarts), 1)
+        self.assertIn("could not restart dbflux-server.service", result.stderr)
+        self.assertNotIn("done.", result.stdout)
 
     def test_shellcheck_is_clean(self):
         shellcheck = shutil.which("shellcheck")

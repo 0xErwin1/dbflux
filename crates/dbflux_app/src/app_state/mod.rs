@@ -1438,6 +1438,12 @@ impl AppState {
             .map(crate::machine_links::MachineHealthWatch::new)
     }
 
+    /// Makes `host` the machines host, instead of the production one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_machines_host(&mut self, host: Arc<crate::machine_links::MachinesHost>) {
+        self.machines_host = std::sync::OnceLock::from(Ok(host));
+    }
+
     /// Pins the link state the machine health reads, and wakes its watchers.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pin_machine_link_state(

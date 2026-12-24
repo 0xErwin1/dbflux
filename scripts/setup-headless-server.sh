@@ -9,7 +9,8 @@
 # encrypted store and enables the sockets once a store exists. It is safe to run
 # again: every step checks what already exists and leaves it alone. It never
 # overwrites the configuration file except to replace the uid of a recreated
-# agent, a key file or a store.
+# agent, a key file or a store. A run that changes the server binary, a unit or
+# the agent registrations restarts a running daemon.
 #
 # Usage (as root), from a published release. The release signs SHA256SUMS with
 # a dedicated GPG signing subkey; the script verifies that signature with gpgv
@@ -44,9 +45,10 @@ readonly OPERATOR_GROUP="dbflux-operator"
 readonly OPERATOR_USER="dbflux-operator"
 readonly AGENT_USER_PREFIX="dbflux-agent-"
 
-# DBFLUX_CONFIG_DIR, DBFLUX_STATE_ROOT and DBFLUX_SSH_HOME_ROOT exist so the tests
-# can point those roots at a scratch directory; a real setup never sets them.
-readonly INSTALL_DIR="/usr/lib/dbflux"
+# DBFLUX_CONFIG_DIR, DBFLUX_STATE_ROOT, DBFLUX_SSH_HOME_ROOT, DBFLUX_INSTALL_DIR
+# and DBFLUX_UNIT_DIR exist so the tests can point those roots at a scratch
+# directory; a real setup never sets them.
+readonly INSTALL_DIR="${DBFLUX_INSTALL_DIR:-/usr/lib/dbflux}"
 readonly CONFIG_DIR="${DBFLUX_CONFIG_DIR:-/etc/dbflux}"
 readonly CONFIG_FILE="${CONFIG_DIR}/daemon.toml"
 readonly DIGEST_FILE="${CONFIG_DIR}/dbflux.sha256"
@@ -56,7 +58,7 @@ readonly STATE_ROOT="${DBFLUX_STATE_ROOT:-/var/lib}"
 readonly STATE_DIR="${STATE_ROOT}/dbflux"
 readonly STORE_FILE="${STATE_DIR}/store.db"
 readonly SSH_HOME_ROOT="${DBFLUX_SSH_HOME_ROOT:-/var/lib/dbflux-ssh}"
-readonly UNIT_DIR="/etc/systemd/system"
+readonly UNIT_DIR="${DBFLUX_UNIT_DIR:-/etc/systemd/system}"
 readonly TMPFILES_DIR="/etc/tmpfiles.d"
 # The release signing public key, armored, committed by the maintainer. The
 # script never fetches it: a key downloaded next to the artifacts would vouch
@@ -89,8 +91,11 @@ public_key_file=""
 signing_fingerprint=""
 verify_only=false
 scratch_directory=""
-# Set when a run changes which agents the daemon must know: a running daemon
-# reads them once, at start.
+# What a running daemon or its sockets only take up when they are restarted:
+# the daemon reads its binary, unit and agents once, at start.
+binary_changed=false
+service_unit_changed=false
+socket_unit_changed=false
 registration_changed=false
 enable_sockets=true
 # Set when the sockets were left disabled because no store exists yet.
@@ -519,6 +524,7 @@ ensure_users() {
 
 install_binaries() {
     install -d -m 0755 -o root -g root "$INSTALL_DIR" "$CONFIG_DIR"
+    cmp -s -- "$server_binary" "${INSTALL_DIR}/dbflux-server" || binary_changed=true
     install -m 0755 -o root -g root "$server_binary" "${INSTALL_DIR}/dbflux-server"
     install -m 0755 -o root -g root "$agent_binary" "${INSTALL_DIR}/dbflux-agent"
     local temporary
@@ -537,6 +543,12 @@ install_binaries() {
 install_units() {
     local unit
     for unit in dbflux-server.service dbflux-server-agent.socket dbflux-server-operator.socket; do
+        if ! cmp -s -- "${PACKAGING_DIRECTORY}/systemd/${unit}" "${UNIT_DIR}/${unit}"; then
+            case "$unit" in
+                *.socket) socket_unit_changed=true ;;
+                *) service_unit_changed=true ;;
+            esac
+        fi
         install -m 0644 -o root -g root "${PACKAGING_DIRECTORY}/systemd/${unit}" "${UNIT_DIR}/${unit}"
     done
     note "installed systemd units in $UNIT_DIR"
@@ -761,12 +773,23 @@ check_agent_configuration() {
     fi
 }
 
-report_done() {
-    if [[ "$registration_changed" == true ]]; then
-        note "a registration changed: a running daemon reads its agents once, so restart it"
-        note "  systemctl restart dbflux-server.service"
-        note "then unlock the store again."
+# A daemon that is not running needs nothing: its next start reads the new files.
+restart_running_daemon() {
+    [[ "$binary_changed" == true || "$service_unit_changed" == true \
+        || "$socket_unit_changed" == true || "$registration_changed" == true ]] || return 0
+    systemctl is-active --quiet dbflux-server.service || return 0
+    local -a units=(dbflux-server.service)
+    # systemd refuses to restart a socket on its own while its service runs.
+    if [[ "$socket_unit_changed" == true ]]; then
+        units+=(dbflux-server-agent.socket dbflux-server-operator.socket)
     fi
+    systemctl daemon-reload
+    systemctl restart "${units[@]}" \
+        || die "could not restart dbflux-server.service: the change is installed but not running (see journalctl -u dbflux-server.service)"
+    note "restarted dbflux-server.service to apply the change: its store is locked again, so unlock it from the desktop"
+}
+
+report_done() {
     if [[ "$sockets_deferred" == true ]]; then
         note "done, but the daemon is not reachable yet: create the store and enable the sockets as printed above"
         return 0
@@ -800,6 +823,7 @@ main() {
     check_agent_configuration
     init_store
     enable_units
+    restart_running_daemon
     report_done
 }
 

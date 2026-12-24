@@ -202,7 +202,7 @@ is the policy, this section is how it behaves.
   event already do, and no profile, query, host, user, agent or path ever enters an
   event. A server never sends `account_id` or a server list.
 - **Where it is announced.** The setup script and `dbflux-server store init` print a
-  notice naming the level and how to turn it off, and the daemon logs one line at every
+  notice naming the level in `/etc/dbflux/daemon.toml` and how to turn it off, and the daemon logs one line at every
   start (`telemetry level is basic: … To turn it off set telemetry = "off" in
   daemon.toml, or start the daemon with DBFLUX_TELEMETRY=off`, or `telemetry is off`
   when it is). A build without the `telemetry` feature logs that it is not compiled in.
@@ -1692,12 +1692,14 @@ daemon from starting.
 Running it again is safe: it never overwrites `daemon.toml` or a store, replaces a
 key file only when the key changed, and creates users, groups and directories only
 when they are missing. To add an agent, run it again with one more `--agent`; to
-update, run it again with the new release's binaries and `SHA256SUMS` (or digests), then
-`systemctl restart dbflux-server.service`. A running daemon reads its agents and
-trusted clients once, at start, so after a run that adds or changes an agent,
-restart the unit and unlock the store again; the script says so when a
-registration changed and stays quiet on an unchanged rerun. It does not remove an agent: delete the
-user and its `[[agents]]` entry by hand.
+update, run it again with the new release's binaries and `SHA256SUMS` (or
+digests). A running daemon reads its binary, unit, agents and trusted clients
+once, at start, so when a run changes the server binary, a unit or an agent
+registration and `dbflux-server.service` is active, the script restarts it (with
+its sockets when a socket unit changed) and says so. **The store is then locked
+again: unlock it from the desktop.** An unchanged rerun, or a daemon that is not
+running, is not restarted, and a restart that fails makes the run fail. It does
+not remove an agent: delete the user and its `[[agents]]` entry by hand.
 
 An agent name is at most 19 lowercase letters, digits and hyphens, so that
 `dbflux-agent-NAME` stays within the 32-byte login limit of `useradd`. Each public
@@ -2236,6 +2238,11 @@ Once a request has been sent, a reply that does not arrive within 5 minutes fail
 with a timeout while the connection stays open; time spent waiting to send the
 request is not part of those 5 minutes. The server is not told to cancel it, so it may still run, and
 its late reply is discarded: before retrying a write, check whether it took effect.
+
+An operator session belongs to the connection that opened it, so it ends when that
+connection does, whether the daemon restarted or only the link dropped. When a link
+connects again the desktop asks about each open connection of the machine and marks
+the ones whose session is gone as disconnected; connect them again as usual.
 
 The state the UI subscribes to is one of:
 

@@ -382,3 +382,246 @@ fn a_machine_text_with_control_characters_cannot_reach_the_row(cx: &mut TestAppC
     let failure = panel.update(window, |panel, _| panel.rows()[0].listing_failure.clone());
     assert_eq!(failure.as_deref(), Some("bad [31m text"));
 }
+
+mod sessions {
+    //! What happens to a machine's open connections when its link comes back.
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use dbflux_core::Connection;
+    use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, ProfileSummary, error_code};
+    use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
+    use dbflux_machine_link::scripted::{ScriptedMachine, unscripted};
+    use dbflux_storage::bootstrap::StorageRuntime;
+    use dbflux_ui_base::app_state_entity::AppStateEntity;
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use uuid::Uuid;
+
+    use super::super::MachinesPanel;
+    use crate::machines::test_support::{enrolled_machine, test_host_with_connector, wait_until};
+
+    fn metadata() -> dbflux_core::DriverMetadata {
+        dbflux_core::DriverMetadataBuilder::new(
+            "postgres",
+            "PostgreSQL",
+            dbflux_core::DatabaseCategory::Relational,
+            dbflux_core::QueryLanguage::Sql,
+        )
+        .build()
+    }
+
+    fn tunnelled(body: DriverResponseBody) -> OperatorReply {
+        OperatorReply::DriverResponse {
+            body: Box::new(body),
+            classification: "Metadata".to_string(),
+            environment: "allow".to_string(),
+            page: None,
+        }
+    }
+
+    fn answer_driver(body: &DriverRequestBody, session_lost: bool) -> OperatorReply {
+        match body {
+            DriverRequestBody::Hello(_) => {
+                tunnelled(DriverResponseBody::Hello(DriverHelloResponse {
+                    server_name: "dbflux-server".to_string(),
+                    server_version: "9.9.9".to_string(),
+                    selected_version: dbflux_ipc::DRIVER_RPC_VERSION,
+                    capabilities: Vec::new(),
+                    driver_kind: dbflux_core::DbKind::Postgres,
+                    driver_metadata: metadata(),
+                    form_definition: dbflux_core::DriverFormDef { tabs: Vec::new() },
+                    settings_schema: None,
+                }))
+            }
+            DriverRequestBody::OpenSession { .. } => tunnelled(DriverResponseBody::SessionOpened {
+                session_id: Uuid::from_u128(7),
+                kind: dbflux_core::DbKind::Postgres,
+                metadata: metadata(),
+                schema_loading_strategy: dbflux_core::SchemaLoadingStrategy::SingleDatabase,
+                schema_features: dbflux_core::SchemaFeatures::empty(),
+                code_gen_capabilities: dbflux_core::CodeGenCapabilities::empty(),
+            }),
+            DriverRequestBody::Ping if session_lost => OperatorReply::Error {
+                code: error_code::SESSION_NOT_FOUND.to_string(),
+                message: "no session 's-1' on this connection".to_string(),
+                confirmation: None,
+                file_kind: None,
+            },
+            _ => tunnelled(DriverResponseBody::Pong),
+        }
+    }
+
+    fn machine(session_lost: Arc<AtomicBool>) -> ScriptedMachine {
+        ScriptedMachine::new(move |op| match op {
+            OperatorOp::ListProfiles => OperatorReply::Profiles {
+                profiles: vec![ProfileSummary {
+                    id: "remote-1".to_string(),
+                    name: "shop-eu".to_string(),
+                    driver: "postgres".to_string(),
+                    environment: None,
+                    read_only: false,
+                    secret_source: "store".to_string(),
+                    driver_metadata: Some(metadata()),
+                }],
+            },
+            OperatorOp::OpenSession { .. } => OperatorReply::SessionOpened {
+                session_id: "s-1".to_string(),
+            },
+            OperatorOp::CloseSession { session_id } => OperatorReply::SessionClosed {
+                session_id: session_id.clone(),
+            },
+            OperatorOp::DriverRequest { body, .. } => {
+                answer_driver(body, session_lost.load(Ordering::SeqCst))
+            }
+            other => unscripted(other),
+        })
+    }
+
+    struct Linked {
+        machine: ScriptedMachine,
+        app_state: Entity<AppStateEntity>,
+        profile_id: Uuid,
+        _panel: Entity<MachinesPanel>,
+        _directory: tempfile::TempDir,
+    }
+
+    fn connect(linked: &Linked, window: &mut VisualTestContext) -> Arc<dyn Connection> {
+        let params = linked
+            .app_state
+            .read_with(window, |state, _| {
+                state.prepare_connect_remote_profile(linked.profile_id)
+            })
+            .expect("the profile can be opened");
+        let connection: Arc<dyn Connection> = Arc::from(
+            params
+                .driver
+                .connect_with_secrets(&params.profile, None, None)
+                .expect("the machine opens the session"),
+        );
+        linked.app_state.update(window, |state, _| {
+            state.apply_connect_profile(
+                params.profile,
+                connection.clone(),
+                None,
+                None,
+                false,
+                dbflux_core::WritePrivilege::Unknown,
+            );
+        });
+        connection
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        session_lost: Arc<AtomicBool>,
+    ) -> (Linked, &mut VisualTestContext) {
+        cx.update(|cx| {
+            let host = cx.new(|_| dbflux_ui_base::toast::ToastHost::new());
+            cx.set_global(dbflux_ui_base::toast::ToastGlobal { host });
+        });
+        let machine = machine(session_lost);
+        let (host, directory, _keyring) = test_host_with_connector(machine.connector());
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                let runtime = StorageRuntime::in_memory().expect("storage");
+                let mut state =
+                    AppStateEntity::new_with_storage_runtime(runtime).expect("app state");
+                state.use_machines_host(host.clone());
+                state
+            })
+        });
+        let (_, window) = cx.add_window_view(|_, _| gpui::Empty);
+        let record = enrolled_machine(&host, window);
+        let panel = window.update(|_, cx| {
+            let (panel_host, state) = (host.clone(), app_state.clone());
+            cx.new(|cx| MachinesPanel::with_host_and_state(Ok(panel_host), Some(state), cx))
+        });
+        host.connect(record.id()).expect("the link starts");
+        panel.update(window, |panel, cx| panel.watch(record.id(), cx));
+        wait_until(window, |window| {
+            app_state.read_with(window, |state, _| {
+                !state.remote_profiles().for_machine(record.id()).is_empty()
+            })
+        });
+        let profile_id = app_state.read_with(window, |state, _| {
+            state.remote_profiles().for_machine(record.id())[0].local_id
+        });
+        (
+            Linked {
+                machine,
+                app_state,
+                profile_id,
+                _panel: panel,
+                _directory: directory,
+            },
+            window,
+        )
+    }
+
+    fn is_connected(linked: &Linked, window: &mut VisualTestContext) -> bool {
+        linked.app_state.read_with(window, |state, _| {
+            state.connections().contains_key(&linked.profile_id)
+        })
+    }
+
+    fn pings(linked: &Linked) -> usize {
+        linked
+            .machine
+            .requests()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    OperatorOp::DriverRequest { body, .. }
+                        if matches!(**body, DriverRequestBody::Ping)
+                )
+            })
+            .count()
+    }
+
+    #[gpui::test]
+    fn a_link_that_comes_back_without_the_session_disconnects_it(cx: &mut TestAppContext) {
+        let session_lost = Arc::new(AtomicBool::new(false));
+        let (linked, window) = open(cx, session_lost.clone());
+        connect(&linked, window);
+        assert!(is_connected(&linked, window));
+
+        session_lost.store(true, Ordering::SeqCst);
+        linked.machine.drop_connections();
+
+        wait_until(window, |window| !is_connected(&linked, window));
+        connect(&linked, window);
+        assert!(is_connected(&linked, window), "it reconnects as any other");
+    }
+
+    #[gpui::test]
+    fn a_session_the_machine_still_holds_stays_connected(cx: &mut TestAppContext) {
+        let (linked, window) = open(cx, Arc::new(AtomicBool::new(false)));
+        connect(&linked, window);
+        let before = pings(&linked);
+
+        linked.machine.drop_connections();
+
+        wait_until(window, |_| pings(&linked) > before);
+        window.run_until_parked();
+        assert!(is_connected(&linked, window));
+    }
+
+    #[gpui::test]
+    fn the_answer_about_a_replaced_connection_leaves_the_new_one(cx: &mut TestAppContext) {
+        let (linked, window) = open(cx, Arc::new(AtomicBool::new(false)));
+        let replaced = connect(&linked, window);
+        linked.app_state.update(window, |state, _| {
+            let _teardown = state.disconnect(linked.profile_id);
+        });
+        connect(&linked, window);
+
+        let disconnected = linked.app_state.update(window, |state, _| {
+            state.disconnect_lost_session(linked.profile_id, &replaced)
+        });
+
+        assert!(!disconnected);
+        assert!(is_connected(&linked, window));
+    }
+}

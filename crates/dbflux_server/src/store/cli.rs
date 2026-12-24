@@ -8,6 +8,8 @@
 //! named file descriptor, and there is no flag that accepts either as an
 //! argument.
 
+use std::path::Path;
+
 use secrecy::SecretString;
 
 use super::file::Store;
@@ -64,9 +66,21 @@ fn init(arguments: &StoreInitArgs) -> Result<(), StoreError> {
     )?;
     eprintln!(
         "{}",
-        crate::telemetry::notice(crate::telemetry::TelemetryLevel::Basic)
+        telemetry_notice(Path::new(crate::args::DEFAULT_DAEMON_CONFIG))
     );
     Ok(())
+}
+
+/// What `store init` announces about the daemon that `config` configures.
+pub(super) fn telemetry_notice(config: &Path) -> String {
+    match crate::daemon::configured_telemetry(config) {
+        Ok(level) => crate::telemetry::notice(level),
+        Err(reason) => format!(
+            "Telemetry: the daemon reports at the level telemetry names in {}, which could not \
+             be read here ({reason}). Details: PRIVACY.md.",
+            config.display()
+        ),
+    }
 }
 
 /// Adds or replaces one named entry bound to a profile, reading the secret from

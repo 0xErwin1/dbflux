@@ -102,6 +102,12 @@ impl ScriptedMachine {
         locked(&self.inner.pushers).retain(|pusher| pusher.send(event.clone()).is_ok());
     }
 
+    /// Ends every open connection, as a dropped link or a restarted daemon
+    /// does. The machine keeps accepting new ones.
+    pub fn drop_connections(&self) {
+        locked(&self.inner.pushers).clear();
+    }
+
     pub fn connector(&self) -> Arc<ScriptedConnector> {
         Arc::new(ScriptedConnector {
             machine: self.clone(),
