@@ -5,26 +5,26 @@
     clippy::panic
 )]
 
-use super::{RecordEnvelope, UnsignedRecordEnvelope};
+use super::{RecordEnvelope, RecordHeader, UnsignedRecordEnvelope};
 use crate::{
-    Ciphertext, CollectionName, DeviceId, Error, KeyId, Nonce, RecordId, Suite,
+    AccountId, Ciphertext, CollectionName, DeviceId, Error, KeyId, LocalId, Nonce, RecordId,
+    SpaceId, Suite,
     encoding::labels,
     limits::MAX_CIPHERTEXT_BYTES,
     test_support::{
-        account, be32, be64, bytes, cat, device, hex_of, key_id, nonce, positional, record_id,
-        signature, string, uuid, uuid_bytes, wire,
+        account, be64, bytes, cat, device, hex_of, key_id, nonce, positional, record_id, signature,
+        space, string, uuid, uuid_bytes, wire,
     },
 };
 
 fn envelope() -> RecordEnvelope {
     RecordEnvelope {
         suite: Suite::V1,
-        collection: CollectionName::new("connection_profile").unwrap(),
         record_id: record_id(),
         version: 3,
-        format: 2,
         key_id: key_id(),
         deleted: false,
+        account_id: account(),
         device_id: device(),
         nonce: nonce(),
         ciphertext: Ciphertext::new(vec![0xaa; 272]),
@@ -36,41 +36,43 @@ fn unsigned() -> UnsignedRecordEnvelope {
     let signed = envelope();
     UnsignedRecordEnvelope {
         suite: signed.suite,
-        collection: signed.collection,
         record_id: signed.record_id,
         version: signed.version,
-        format: signed.format,
         key_id: signed.key_id,
         deleted: signed.deleted,
+        account_id: signed.account_id,
         device_id: signed.device_id,
         nonce: signed.nonce,
         ciphertext: signed.ciphertext,
     }
 }
 
-/// suite, account_id, collection, record_id, version, format, key_id, deleted
-/// of the fixture, assembled from the README "Records" table.
+/// suite, space_id, record_id, version, key_id, deleted of the fixture,
+/// assembled from the README "Records" section.
 fn aad_fields() -> Vec<u8> {
     cat(vec![
         vec![1],
         uuid_bytes(0x11),
-        string("connection_profile"),
         uuid_bytes(0x22),
         be64(3),
-        be32(2),
         uuid_bytes(0x33),
         vec![0],
     ])
 }
 
 fn signed_tail() -> Vec<u8> {
-    cat(vec![uuid_bytes(0x44), vec![0x55; 24], bytes(&[0xaa; 272])])
+    cat(vec![
+        uuid_bytes(0x1a),
+        uuid_bytes(0x44),
+        vec![0x55; 24],
+        bytes(&[0xaa; 272]),
+    ])
 }
 
 #[test]
 fn associated_data_vector() {
     let expected = cat(vec![string("dbflux-sync/v1/record-aad"), aad_fields()]);
-    let actual = envelope().associated_data(&account()).unwrap();
+    let actual = envelope().associated_data(&space()).unwrap();
     assert_eq!(hex_of(&actual), hex_of(&expected));
 }
 
@@ -81,7 +83,7 @@ fn signature_input_vector() {
         aad_fields(),
         signed_tail(),
     ]);
-    let actual = envelope().signature_input(&account()).unwrap();
+    let actual = envelope().signature_input(&space()).unwrap();
     assert_eq!(hex_of(&actual), hex_of(&expected));
 }
 
@@ -93,45 +95,44 @@ fn hash_input_vector() {
         signed_tail(),
         vec![0x66; 64],
     ]);
-    let actual = envelope().hash_input(&account()).unwrap();
+    let actual = envelope().hash_input(&space()).unwrap();
     assert_eq!(hex_of(&actual), hex_of(&expected));
 }
 
 #[test]
 fn readme_worked_example() {
-    let mut example = envelope();
-    example.version = 3;
-    let aad = example.associated_data(&account()).unwrap();
+    let aad = envelope().associated_data(&space()).unwrap();
+    assert_eq!(aad.len(), 87);
     assert_eq!(
         hex_of(&aad),
-        "000000196462666c75782d73796e632f76312f7265636f72642d616164011111111111111111111111111111111100000012636f6e6e656374696f6e5f70726f66696c65222222222222222222222222222222220000000000000003000000023333333333333333333333333333333300"
+        "000000196462666c75782d73796e632f76312f7265636f72642d61616401111111111111111111111111111111112222222222222222222222222222222200000000000000033333333333333333333333333333333300"
     );
 }
 
 #[test]
 fn unsigned_and_signed_forms_agree() {
-    let account = account();
+    let space = space();
     let signed = envelope();
     let unsigned = unsigned();
 
     assert_eq!(
-        unsigned.associated_data(&account).unwrap(),
-        signed.associated_data(&account).unwrap()
+        unsigned.associated_data(&space).unwrap(),
+        signed.associated_data(&space).unwrap()
     );
     assert_eq!(
-        unsigned.signature_input(&account).unwrap(),
-        signed.signature_input(&account).unwrap()
+        unsigned.signature_input(&space).unwrap(),
+        signed.signature_input(&space).unwrap()
     );
     assert_eq!(unsigned.with_signature(signature()), signed);
 }
 
 #[test]
 fn message_types_never_share_leading_bytes() {
-    let account = account();
+    let space = space();
     let signed = envelope();
-    let aad = signed.associated_data(&account).unwrap();
-    let signature_input = signed.signature_input(&account).unwrap();
-    let hash_input = signed.hash_input(&account).unwrap();
+    let aad = signed.associated_data(&space).unwrap();
+    let signature_input = signed.signature_input(&space).unwrap();
+    let hash_input = signed.hash_input(&space).unwrap();
 
     for (label, encoded_bytes) in [
         (labels::RECORD_AAD, &aad),
@@ -152,26 +153,20 @@ fn message_types_never_share_leading_bytes() {
 
 #[test]
 fn changing_any_single_field_changes_the_associated_data() {
-    let account = account();
-    let base = envelope().associated_data(&account).unwrap();
+    let space = space();
+    let base = envelope().associated_data(&space).unwrap();
 
-    let other_account = crate::AccountId::new(uuid(0x12));
-    assert_ne!(envelope().associated_data(&other_account).unwrap(), base);
+    let other_space = SpaceId::new(uuid(0x12));
+    assert_ne!(envelope().associated_data(&other_space).unwrap(), base);
 
     let mut changed = Vec::new();
 
-    let mut other_collection = envelope();
-    other_collection.collection = CollectionName::new("connection_profilf").unwrap();
-    changed.push(("collection", other_collection));
     let mut other_record_id = envelope();
     other_record_id.record_id = RecordId::new(uuid(0x23));
     changed.push(("record_id", other_record_id));
     let mut other_version = envelope();
     other_version.version = 4;
     changed.push(("version", other_version));
-    let mut other_format = envelope();
-    other_format.format = 3;
-    changed.push(("format", other_format));
     let mut other_key_id = envelope();
     other_key_id.key_id = KeyId::new(uuid(0x34));
     changed.push(("key_id", other_key_id));
@@ -180,62 +175,69 @@ fn changing_any_single_field_changes_the_associated_data() {
     changed.push(("deleted", deleted));
 
     for (field, envelope) in changed {
-        assert_ne!(envelope.associated_data(&account).unwrap(), base, "{field}");
+        assert_ne!(envelope.associated_data(&space).unwrap(), base, "{field}");
     }
 }
 
 #[test]
 fn fields_outside_the_associated_data_change_the_signature_input_and_hash_input() {
-    let account = account();
+    let space = space();
     let base = envelope();
 
+    let mut other_account = envelope();
+    other_account.account_id = AccountId::new(uuid(0x1b));
     let mut other_device = envelope();
     other_device.device_id = DeviceId::new(uuid(0x45));
-    assert_eq!(
-        other_device.associated_data(&account).unwrap(),
-        base.associated_data(&account).unwrap()
-    );
-    assert_ne!(
-        other_device.signature_input(&account).unwrap(),
-        base.signature_input(&account).unwrap()
-    );
-
     let mut other_nonce = envelope();
     other_nonce.nonce = Nonce::new([0x56; 24]);
-    assert_ne!(
-        other_nonce.signature_input(&account).unwrap(),
-        base.signature_input(&account).unwrap()
-    );
-
     let mut other_ciphertext = envelope();
     other_ciphertext.ciphertext = Ciphertext::new(vec![0xab; 5]);
-    assert_ne!(
-        other_ciphertext.signature_input(&account).unwrap(),
-        base.signature_input(&account).unwrap()
-    );
+
+    for (field, changed) in [
+        ("account_id", other_account),
+        ("device_id", other_device),
+        ("nonce", other_nonce),
+        ("ciphertext", other_ciphertext),
+    ] {
+        assert_eq!(
+            changed.associated_data(&space).unwrap(),
+            base.associated_data(&space).unwrap(),
+            "{field}"
+        );
+        assert_ne!(
+            changed.signature_input(&space).unwrap(),
+            base.signature_input(&space).unwrap(),
+            "{field}"
+        );
+        assert_ne!(
+            changed.hash_input(&space).unwrap(),
+            base.hash_input(&space).unwrap(),
+            "{field}"
+        );
+    }
 
     let mut other_signature = envelope();
     other_signature.signature = crate::Signature::new([0x67; 64]);
     assert_eq!(
-        other_signature.signature_input(&account).unwrap(),
-        base.signature_input(&account).unwrap()
+        other_signature.signature_input(&space).unwrap(),
+        base.signature_input(&space).unwrap()
     );
     assert_ne!(
-        other_signature.hash_input(&account).unwrap(),
-        base.hash_input(&account).unwrap()
+        other_signature.hash_input(&space).unwrap(),
+        base.hash_input(&space).unwrap()
     );
 }
 
 #[test]
-fn the_account_id_changes_every_canonical_string() {
-    let other = crate::AccountId::new(uuid(0x12));
+fn the_space_id_changes_every_canonical_string() {
+    let other = SpaceId::new(uuid(0x12));
     let value = envelope();
     assert_ne!(
-        value.signature_input(&account()).unwrap(),
+        value.signature_input(&space()).unwrap(),
         value.signature_input(&other).unwrap()
     );
     assert_ne!(
-        value.hash_input(&account()).unwrap(),
+        value.hash_input(&space()).unwrap(),
         value.hash_input(&other).unwrap()
     );
 }
@@ -328,7 +330,7 @@ fn ciphertext_over_one_mebibyte_is_rejected() {
     );
 }
 
-const ENVELOPE_JSON: &str = "{\"suite\":1,\"collection\":\"connection_profile\",\"record_id\":\"22222222-2222-2222-2222-222222222222\",\"version\":3,\"format\":2,\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"deleted\":false,\"device_id\":\"44444444-4444-4444-4444-444444444444\",\"nonce\":\"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV\",\"ciphertext\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\",\"signature\":\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZg==\"}";
+const ENVELOPE_JSON: &str = "{\"suite\":1,\"record_id\":\"22222222-2222-2222-2222-222222222222\",\"version\":3,\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"deleted\":false,\"account_id\":\"1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a\",\"device_id\":\"44444444-4444-4444-4444-444444444444\",\"nonce\":\"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV\",\"ciphertext\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\",\"signature\":\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZg==\"}";
 
 #[test]
 fn json_wire_shape_is_pinned() {
@@ -344,12 +346,11 @@ fn json_rejects_a_positional_array() {
     let value = envelope();
     let array = positional(vec![
         wire(&value.suite),
-        wire(&value.collection),
         wire(&value.record_id),
         value.version.to_string(),
-        value.format.to_string(),
         wire(&value.key_id),
         value.deleted.to_string(),
+        wire(&value.account_id),
         wire(&value.device_id),
         wire(&value.nonce),
         wire(&value.ciphertext),
@@ -370,9 +371,6 @@ fn json_rejects_unknown_fields_bad_types_and_unknown_suites() {
     let unknown_suite = ENVELOPE_JSON.replacen("\"suite\":1", "\"suite\":2", 1);
     assert!(serde_json::from_str::<RecordEnvelope>(&unknown_suite).is_err());
 
-    let bad_collection = ENVELOPE_JSON.replacen("connection_profile", "Connection", 1);
-    assert!(serde_json::from_str::<RecordEnvelope>(&bad_collection).is_err());
-
     let bad_bool = ENVELOPE_JSON.replacen("\"deleted\":false", "\"deleted\":\"no\"", 1);
     assert!(serde_json::from_str::<RecordEnvelope>(&bad_bool).is_err());
 
@@ -383,8 +381,26 @@ fn json_rejects_unknown_fields_bad_types_and_unknown_suites() {
     );
     assert!(serde_json::from_str::<RecordEnvelope>(&short_nonce).is_err());
 
-    let missing = ENVELOPE_JSON.replacen("\"format\":2,", "", 1);
+    let missing = ENVELOPE_JSON.replacen("\"version\":3,", "", 1);
+    assert_ne!(missing, ENVELOPE_JSON);
     assert!(serde_json::from_str::<RecordEnvelope>(&missing).is_err());
+}
+
+#[test]
+fn json_rejects_the_record_type_in_the_envelope() {
+    for (field, member) in [
+        ("collection", "\"collection\":\"snippet\""),
+        ("format", "\"format\":2"),
+    ] {
+        let json = ENVELOPE_JSON.replacen('{', &format!("{{{member},"), 1);
+        let error = serde_json::from_str::<RecordEnvelope>(&json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unknown field `{field}`")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -392,4 +408,84 @@ fn version_zero_survives_parsing_and_is_caught_by_validate() {
     let zero = ENVELOPE_JSON.replacen("\"version\":3", "\"version\":0", 1);
     let parsed: RecordEnvelope = serde_json::from_str(&zero).unwrap();
     assert_eq!(parsed.validate(), Err(Error::VersionZero));
+}
+
+fn header(collection: &str, local_id: &str, format: u32) -> RecordHeader {
+    RecordHeader {
+        collection: CollectionName::new(collection).unwrap(),
+        local_id: LocalId::new(local_id).unwrap(),
+        format,
+    }
+}
+
+fn record_id_input(collection: &str, local_id: &str) -> Vec<u8> {
+    header(collection, local_id, 1)
+        .record_id_input(&space())
+        .unwrap()
+}
+
+#[test]
+fn record_id_input_vector() {
+    let expected = cat(vec![
+        string("dbflux-sync/v1/record-id"),
+        uuid_bytes(0x11),
+        string("snippet"),
+        string("local-1"),
+    ]);
+    assert_eq!(
+        hex_of(&record_id_input("snippet", "local-1")),
+        hex_of(&expected)
+    );
+}
+
+#[test]
+fn record_id_input_depends_on_space_collection_and_local_id_but_not_format() {
+    let base = record_id_input("snippet", "ab");
+
+    let other_space = header("snippet", "ab", 1)
+        .record_id_input(&SpaceId::new(uuid(0x12)))
+        .unwrap();
+    assert_ne!(other_space, base);
+    assert_ne!(record_id_input("secret", "ab"), base);
+    assert_ne!(record_id_input("snippet", "ac"), base);
+    assert_eq!(
+        header("snippet", "ab", 2)
+            .record_id_input(&space())
+            .unwrap(),
+        base
+    );
+    assert_ne!(record_id_input("snippeta", "b"), base);
+}
+
+const HEADER_JSON: &str = "{\"collection\":\"snippet\",\"local_id\":\"local-1\",\"format\":2}";
+
+#[test]
+fn record_header_json_wire_shape_is_pinned() {
+    let value = header("snippet", "local-1", 2);
+    assert_eq!(wire(&value), HEADER_JSON);
+    assert_eq!(
+        serde_json::from_str::<RecordHeader>(HEADER_JSON).unwrap(),
+        value
+    );
+}
+
+#[test]
+fn record_header_json_is_strict() {
+    let long_local_id = "a".repeat(129);
+    let rejected = [
+        HEADER_JSON.replacen('{', "{\"x\":1,", 1),
+        HEADER_JSON.replacen(",\"format\":2", "", 1),
+        HEADER_JSON.replacen("snippet", "Snippet", 1),
+        HEADER_JSON.replacen("local-1", "", 1),
+        HEADER_JSON.replacen("local-1", &long_local_id, 1),
+        positional(vec![wire("snippet"), wire("local-1"), "2".to_owned()]),
+    ];
+
+    for json in rejected {
+        assert_ne!(json, HEADER_JSON);
+        assert!(
+            serde_json::from_str::<RecordHeader>(&json).is_err(),
+            "{json}"
+        );
+    }
 }

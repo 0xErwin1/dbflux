@@ -8,7 +8,7 @@
 use uuid::Uuid;
 
 use super::collections;
-use crate::{AccountId, CollectionName, DeviceId, Error, KeyId, RecordId};
+use crate::{AccountId, CollectionName, DeviceId, Error, KeyId, LocalId, RecordId, SpaceId};
 
 #[test]
 fn ids_serialize_as_lowercase_hyphenated_strings() {
@@ -29,6 +29,14 @@ fn ids_serialize_as_lowercase_hyphenated_strings() {
     );
     assert_eq!(serde_json::to_string(&KeyId::new(uuid)).unwrap(), expected);
     assert_eq!(
+        serde_json::to_string(&SpaceId::new(uuid)).unwrap(),
+        expected
+    );
+    assert_eq!(
+        serde_json::from_str::<SpaceId>(expected).unwrap().as_uuid(),
+        &uuid
+    );
+    assert_eq!(
         serde_json::from_str::<KeyId>(expected).unwrap().as_uuid(),
         &uuid
     );
@@ -46,6 +54,7 @@ fn ids_reject_every_other_uuid_spelling() {
         "5",
     ] {
         assert!(serde_json::from_str::<AccountId>(text).is_err(), "{text}");
+        assert!(serde_json::from_str::<SpaceId>(text).is_err(), "{text}");
     }
 }
 
@@ -113,4 +122,34 @@ fn every_listed_collection_name_is_valid_and_the_list_is_the_readme_list() {
     assert_eq!(unique.len(), 17);
     assert_eq!(collections::CONNECTION_PROFILE, "connection_profile");
     assert_eq!(collections::DEVICE_INFO, "device_info");
+}
+
+#[test]
+fn local_id_is_one_to_128_bytes() {
+    // "é" is two bytes, so 64 of them fill the limit and 65 exceed it.
+    for id in ["a".to_owned(), "a".repeat(128), "é".repeat(64)] {
+        assert_eq!(LocalId::new(id.clone()).unwrap().as_str(), id);
+    }
+
+    for (id, len) in [
+        (String::new(), 0),
+        ("a".repeat(129), 129),
+        ("é".repeat(65), 130),
+    ] {
+        assert_eq!(
+            LocalId::new(id),
+            Err(Error::InvalidLocalId { len, limit: 128 })
+        );
+    }
+}
+
+#[test]
+fn local_id_is_validated_on_deserialize() {
+    let id: LocalId = serde_json::from_str("\"a\"").unwrap();
+    assert_eq!(serde_json::to_string(&id).unwrap(), "\"a\"");
+
+    let too_long = format!("\"{}\"", "a".repeat(129));
+    for text in ["\"\"", too_long.as_str(), "3"] {
+        assert!(serde_json::from_str::<LocalId>(text).is_err(), "{text}");
+    }
 }

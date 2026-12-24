@@ -11,11 +11,20 @@ pub mod labels {
     pub const RECORD_AAD: &str = "dbflux-sync/v1/record-aad";
     pub const RECORD_SIG: &str = "dbflux-sync/v1/record-sig";
     pub const RECORD_HASH: &str = "dbflux-sync/v1/record-hash";
+    pub const RECORD_ID: &str = "dbflux-sync/v1/record-id";
     pub const COMMIT_SIG: &str = "dbflux-sync/v1/commit-sig";
     pub const COMMIT_HASH: &str = "dbflux-sync/v1/commit-hash";
     pub const IDENTITY_SIG: &str = "dbflux-sync/v1/identity-sig";
     pub const IDENTITY_HASH: &str = "dbflux-sync/v1/identity-hash";
+    pub const RECOVERY_ACCEPT_SIG: &str = "dbflux-sync/v1/recovery-accept-sig";
+    pub const SPACE_SIG: &str = "dbflux-sync/v1/space-sig";
+    pub const SPACE_HASH: &str = "dbflux-sync/v1/space-hash";
+    pub const KEY_WRAP_INFO: &str = "dbflux-sync/v1/key-wrap-info";
     pub const KEY_WRAP_SIG: &str = "dbflux-sync/v1/key-wrap-sig";
+    pub const LOGIN_SIG: &str = "dbflux-sync/v1/login-sig";
+    pub const ENROLL_ID: &str = "dbflux-sync/v1/enroll-id";
+    pub const ENROLL_REQUEST: &str = "dbflux-sync/v1/enroll-request";
+    pub const ENROLL_REPLY: &str = "dbflux-sync/v1/enroll-reply";
 }
 
 /// Builds one canonical byte string. It starts with the label as a `string`.

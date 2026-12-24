@@ -5,7 +5,9 @@
 
 use uuid::Uuid;
 
-use crate::{AccountId, DeviceId, Hash, KeyId, Nonce, PublicKey, RecordId, Signature};
+use crate::{
+    AccountId, Author, DeviceId, Hash, KeyId, Nonce, PublicKey, RecordId, Signature, SpaceId,
+};
 
 /// A uuid whose 16 bytes are all `byte`.
 pub(crate) fn uuid(byte: u8) -> Uuid {
@@ -45,7 +47,30 @@ pub(crate) fn string(value: &str) -> Vec<u8> {
 }
 
 pub(crate) fn account() -> AccountId {
-    AccountId::new(uuid(0x11))
+    AccountId::new(uuid(0x1a))
+}
+
+pub(crate) fn space() -> SpaceId {
+    SpaceId::new(uuid(0x11))
+}
+
+pub(crate) fn author() -> Author {
+    Author {
+        account_id: account(),
+        device_id: device(),
+        identity_seq: 5,
+        identity_head: hash(0x99),
+    }
+}
+
+/// `author()` assembled from the README "Authors" table.
+pub(crate) fn author_bytes() -> Vec<u8> {
+    cat(vec![
+        uuid_bytes(0x1a),
+        uuid_bytes(0x44),
+        be64(5),
+        vec![0x99; 32],
+    ])
 }
 
 pub(crate) fn record_id() -> RecordId {

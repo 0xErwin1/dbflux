@@ -18,11 +18,23 @@ fn label_constants_match_the_readme_table() {
     assert_eq!(labels::RECORD_AAD, "dbflux-sync/v1/record-aad");
     assert_eq!(labels::RECORD_SIG, "dbflux-sync/v1/record-sig");
     assert_eq!(labels::RECORD_HASH, "dbflux-sync/v1/record-hash");
+    assert_eq!(labels::RECORD_ID, "dbflux-sync/v1/record-id");
     assert_eq!(labels::COMMIT_SIG, "dbflux-sync/v1/commit-sig");
     assert_eq!(labels::COMMIT_HASH, "dbflux-sync/v1/commit-hash");
     assert_eq!(labels::IDENTITY_SIG, "dbflux-sync/v1/identity-sig");
     assert_eq!(labels::IDENTITY_HASH, "dbflux-sync/v1/identity-hash");
+    assert_eq!(
+        labels::RECOVERY_ACCEPT_SIG,
+        "dbflux-sync/v1/recovery-accept-sig"
+    );
+    assert_eq!(labels::SPACE_SIG, "dbflux-sync/v1/space-sig");
+    assert_eq!(labels::SPACE_HASH, "dbflux-sync/v1/space-hash");
+    assert_eq!(labels::KEY_WRAP_INFO, "dbflux-sync/v1/key-wrap-info");
     assert_eq!(labels::KEY_WRAP_SIG, "dbflux-sync/v1/key-wrap-sig");
+    assert_eq!(labels::LOGIN_SIG, "dbflux-sync/v1/login-sig");
+    assert_eq!(labels::ENROLL_ID, "dbflux-sync/v1/enroll-id");
+    assert_eq!(labels::ENROLL_REQUEST, "dbflux-sync/v1/enroll-request");
+    assert_eq!(labels::ENROLL_REPLY, "dbflux-sync/v1/enroll-reply");
 }
 
 #[test]
@@ -37,11 +49,20 @@ fn every_label_starts_with_its_length_and_text() {
         labels::RECORD_AAD,
         labels::RECORD_SIG,
         labels::RECORD_HASH,
+        labels::RECORD_ID,
         labels::COMMIT_SIG,
         labels::COMMIT_HASH,
         labels::IDENTITY_SIG,
         labels::IDENTITY_HASH,
+        labels::RECOVERY_ACCEPT_SIG,
+        labels::SPACE_SIG,
+        labels::SPACE_HASH,
+        labels::KEY_WRAP_INFO,
         labels::KEY_WRAP_SIG,
+        labels::LOGIN_SIG,
+        labels::ENROLL_ID,
+        labels::ENROLL_REQUEST,
+        labels::ENROLL_REPLY,
     ];
 
     for label in all {
@@ -59,11 +80,20 @@ fn labels_are_distinct_and_none_encodes_as_a_prefix_of_another() {
         labels::RECORD_AAD,
         labels::RECORD_SIG,
         labels::RECORD_HASH,
+        labels::RECORD_ID,
         labels::COMMIT_SIG,
         labels::COMMIT_HASH,
         labels::IDENTITY_SIG,
         labels::IDENTITY_HASH,
+        labels::RECOVERY_ACCEPT_SIG,
+        labels::SPACE_SIG,
+        labels::SPACE_HASH,
+        labels::KEY_WRAP_INFO,
         labels::KEY_WRAP_SIG,
+        labels::LOGIN_SIG,
+        labels::ENROLL_ID,
+        labels::ENROLL_REQUEST,
+        labels::ENROLL_REPLY,
     ];
 
     for (i, a) in all.iter().enumerate() {

@@ -1,13 +1,16 @@
 //! The identity chain (README "Identity chain").
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     bytes::{Hash, PublicKey, Signature},
     encoding::{Writer, labels},
     error::Error,
-    ids::{AccountId, DeviceId, KeyId},
-    validate::{check_timestamp, check_wire_integer, validate_chain_link},
+    ids::{AccountId, DeviceId, SpaceId},
+    limits::MAX_CUTOFFS_PER_REVOCATION,
+    validate::{check_space_seq, check_timestamp, check_wire_integer, validate_chain_link},
 };
 
 numeric_enum! {
@@ -15,14 +18,6 @@ numeric_enum! {
     DeviceRole, UnknownDeviceRole, {
         /// A full device.
         Full = 1,
-    }
-}
-
-numeric_enum! {
-    /// What a symmetric key is for.
-    KeyPurpose, UnknownKeyPurpose, {
-        Records = 1,
-        Audit = 2,
     }
 }
 
@@ -79,31 +74,50 @@ impl From<Signer> for SignerWire {
     }
 }
 
+object_struct! {
+    /// The last point of one space at which a revoked device's writes count.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SpaceCutoff {
+        pub space_id: SpaceId,
+        /// Seq of the space chain head the revoking device knew.
+        pub last_space_seq: u64,
+        /// Hash of the space entry at `last_space_seq`.
+        pub last_space_head: Hash,
+        /// Seq of the feed head the revoking device knew, or 0 for an empty feed.
+        pub last_feed_seq: u64,
+        /// Hash of the commit at `last_feed_seq`, or zero for an empty feed.
+        pub last_feed_head: Hash,
+    }
+}
+
 object_enum! {
-    /// An operation on the chain. Tags 1 to 6 in declaration order.
+    /// An operation on the chain. Tags 1 to 4 in declaration order.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum IdentityOp {
         Genesis {
             first_device: DeviceEntry,
             recovery_sign_public: PublicKey,
+            /// The X25519 key that wraps to recovery are sealed to.
+            recovery_kem_public: PublicKey,
+            /// By the signing key above: see [`IdentityEntry::acceptance_input`].
+            recovery_acceptance: Signature,
         },
         AddDevice {
             device: DeviceEntry,
         },
         RevokeDevice {
             device_id: DeviceId,
-            /// Seq of the feed head the revoking device knew, or 0 for an empty feed.
-            last_feed_seq: u64,
+            /// The device deletes its synced data and keys when it learns of this.
+            wipe: bool,
+            /// One per space the account can write to.
+            cutoffs: Vec<SpaceCutoff>,
         },
         SetRecovery {
             recovery_sign_public: PublicKey,
-        },
-        IntroduceKey {
-            key_id: KeyId,
-            purpose: KeyPurpose,
-        },
-        RetireKey {
-            key_id: KeyId,
+            /// The X25519 key that wraps to recovery are sealed to.
+            recovery_kem_public: PublicKey,
+            /// By the signing key above: see [`IdentityEntry::acceptance_input`].
+            recovery_acceptance: Signature,
         },
     }
 }
@@ -131,8 +145,99 @@ pub struct UnsignedIdentityEntry {
     pub op: IdentityOp,
 }
 
+/// An operation that names a recovery key, before that key has accepted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnacceptedOp {
+    Genesis {
+        first_device: DeviceEntry,
+        recovery_sign_public: PublicKey,
+        recovery_kem_public: PublicKey,
+    },
+    SetRecovery {
+        recovery_sign_public: PublicKey,
+        recovery_kem_public: PublicKey,
+    },
+}
+
+/// An entry whose recovery key has not signed yet. It has no signature input:
+/// [`UnacceptedIdentityEntry::with_acceptance`] comes first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnacceptedIdentityEntry {
+    pub seq: u64,
+    pub prev: Hash,
+    pub signer: Signer,
+    pub created_at_ms: i64,
+    pub op: UnacceptedOp,
+}
+
+impl UnacceptedIdentityEntry {
+    /// The bytes the recovery key named in `op` signs to accept this account.
+    pub fn acceptance_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
+        let mut writer = Writer::new(labels::RECOVERY_ACCEPT_SIG)?;
+        write_entry_start(
+            &mut writer,
+            account_id,
+            self.seq,
+            &self.prev,
+            &self.signer,
+            self.created_at_ms,
+        );
+
+        match &self.op {
+            UnacceptedOp::Genesis {
+                first_device,
+                recovery_sign_public,
+                recovery_kem_public,
+            } => write_genesis(
+                &mut writer,
+                first_device,
+                recovery_sign_public,
+                recovery_kem_public,
+            ),
+            UnacceptedOp::SetRecovery {
+                recovery_sign_public,
+                recovery_kem_public,
+            } => write_set_recovery(&mut writer, recovery_sign_public, recovery_kem_public),
+        }
+
+        Ok(writer.finish())
+    }
+
+    /// Attaches the recovery key's signature over `acceptance_input`.
+    pub fn with_acceptance(self, recovery_acceptance: Signature) -> UnsignedIdentityEntry {
+        let op = match self.op {
+            UnacceptedOp::Genesis {
+                first_device,
+                recovery_sign_public,
+                recovery_kem_public,
+            } => IdentityOp::Genesis {
+                first_device,
+                recovery_sign_public,
+                recovery_kem_public,
+                recovery_acceptance,
+            },
+            UnacceptedOp::SetRecovery {
+                recovery_sign_public,
+                recovery_kem_public,
+            } => IdentityOp::SetRecovery {
+                recovery_sign_public,
+                recovery_kem_public,
+                recovery_acceptance,
+            },
+        };
+
+        UnsignedIdentityEntry {
+            seq: self.seq,
+            prev: self.prev,
+            signer: self.signer,
+            created_at_ms: self.created_at_ms,
+            op,
+        }
+    }
+}
+
 impl Signer {
-    fn write(&self, writer: &mut Writer) {
+    pub(crate) fn write(&self, writer: &mut Writer) {
         match self {
             Signer::Device { device_id } => {
                 writer.tag(1);
@@ -159,50 +264,144 @@ impl IdentityOp {
             IdentityOp::AddDevice { .. } => "add_device",
             IdentityOp::RevokeDevice { .. } => "revoke_device",
             IdentityOp::SetRecovery { .. } => "set_recovery",
-            IdentityOp::IntroduceKey { .. } => "introduce_key",
-            IdentityOp::RetireKey { .. } => "retire_key",
         }
     }
 
-    fn write(&self, writer: &mut Writer) {
+    fn recovery_acceptance(&self) -> Option<&Signature> {
+        match self {
+            IdentityOp::Genesis {
+                recovery_acceptance,
+                ..
+            }
+            | IdentityOp::SetRecovery {
+                recovery_acceptance,
+                ..
+            } => Some(recovery_acceptance),
+            IdentityOp::AddDevice { .. } | IdentityOp::RevokeDevice { .. } => None,
+        }
+    }
+
+    /// The canonical `op` up to, and without, `recovery_acceptance`.
+    fn write_accepted_part(&self, writer: &mut Writer) -> Result<(), Error> {
         match self {
             IdentityOp::Genesis {
                 first_device,
                 recovery_sign_public,
-            } => {
-                writer.tag(1);
-                first_device.write(writer);
-                writer.fixed(recovery_sign_public.as_bytes());
-            }
+                recovery_kem_public,
+                ..
+            } => write_genesis(
+                writer,
+                first_device,
+                recovery_sign_public,
+                recovery_kem_public,
+            ),
             IdentityOp::AddDevice { device } => {
                 writer.tag(2);
                 device.write(writer);
             }
             IdentityOp::RevokeDevice {
                 device_id,
-                last_feed_seq,
+                wipe,
+                cutoffs,
             } => {
                 writer.tag(3);
                 writer.uuid(device_id.as_uuid());
-                writer.u64(*last_feed_seq);
+                writer.bool(*wipe);
+                writer.list_count(cutoffs.len())?;
+
+                for cutoff in cutoffs {
+                    writer.uuid(cutoff.space_id.as_uuid());
+                    writer.u64(cutoff.last_space_seq);
+                    writer.fixed(cutoff.last_space_head.as_bytes());
+                    writer.u64(cutoff.last_feed_seq);
+                    writer.fixed(cutoff.last_feed_head.as_bytes());
+                }
             }
             IdentityOp::SetRecovery {
                 recovery_sign_public,
-            } => {
-                writer.tag(4);
-                writer.fixed(recovery_sign_public.as_bytes());
-            }
-            IdentityOp::IntroduceKey { key_id, purpose } => {
-                writer.tag(5);
-                writer.uuid(key_id.as_uuid());
-                writer.u8(purpose.id());
-            }
-            IdentityOp::RetireKey { key_id } => {
-                writer.tag(6);
-                writer.uuid(key_id.as_uuid());
-            }
+                recovery_kem_public,
+                ..
+            } => write_set_recovery(writer, recovery_sign_public, recovery_kem_public),
+        }
+
+        Ok(())
+    }
+
+    fn write(&self, writer: &mut Writer) -> Result<(), Error> {
+        self.write_accepted_part(writer)?;
+
+        if let Some(recovery_acceptance) = self.recovery_acceptance() {
+            writer.fixed(recovery_acceptance.as_bytes());
+        }
+
+        Ok(())
+    }
+}
+
+fn write_genesis(
+    writer: &mut Writer,
+    first_device: &DeviceEntry,
+    recovery_sign_public: &PublicKey,
+    recovery_kem_public: &PublicKey,
+) {
+    writer.tag(1);
+    first_device.write(writer);
+    writer.fixed(recovery_sign_public.as_bytes());
+    writer.fixed(recovery_kem_public.as_bytes());
+}
+
+fn write_set_recovery(
+    writer: &mut Writer,
+    recovery_sign_public: &PublicKey,
+    recovery_kem_public: &PublicKey,
+) {
+    writer.tag(4);
+    writer.fixed(recovery_sign_public.as_bytes());
+    writer.fixed(recovery_kem_public.as_bytes());
+}
+
+/// The fields of an entry that come before `op`.
+fn write_entry_start(
+    writer: &mut Writer,
+    account_id: &AccountId,
+    seq: u64,
+    prev: &Hash,
+    signer: &Signer,
+    created_at_ms: i64,
+) {
+    writer.uuid(account_id.as_uuid());
+    writer.u64(seq);
+    writer.fixed(prev.as_bytes());
+    signer.write(writer);
+    writer.i64(created_at_ms);
+}
+
+fn validate_cutoffs(cutoffs: &[SpaceCutoff]) -> Result<(), Error> {
+    if cutoffs.len() > MAX_CUTOFFS_PER_REVOCATION {
+        return Err(Error::TooManyCutoffs {
+            count: cutoffs.len(),
+            limit: MAX_CUTOFFS_PER_REVOCATION,
+        });
+    }
+
+    let mut seen = HashSet::new();
+
+    for cutoff in cutoffs {
+        check_space_seq("last_space_seq", cutoff.last_space_seq)?;
+        check_wire_integer("last_feed_seq", cutoff.last_feed_seq)?;
+
+        if cutoff.last_feed_seq == 0 && !cutoff.last_feed_head.is_zero() {
+            return Err(Error::EmptyFeedHeadHashNotZero);
+        }
+
+        if !seen.insert(cutoff.space_id) {
+            return Err(Error::DuplicateSpaceCutoff {
+                space_id: *cutoff.space_id.as_uuid(),
+            });
         }
     }
+
+    Ok(())
 }
 
 /// Everything in an entry except the signature.
@@ -219,8 +418,8 @@ impl Fields<'_> {
         validate_chain_link(self.seq, self.prev)?;
         check_timestamp("created_at_ms", self.created_at_ms)?;
 
-        if let IdentityOp::RevokeDevice { last_feed_seq, .. } = self.op {
-            check_wire_integer("last_feed_seq", *last_feed_seq)?;
+        if let IdentityOp::RevokeDevice { cutoffs, .. } = self.op {
+            validate_cutoffs(cutoffs)?;
         }
 
         match self.op {
@@ -246,18 +445,36 @@ impl Fields<'_> {
         Ok(())
     }
 
-    fn write(&self, writer: &mut Writer, account_id: &AccountId) {
-        writer.uuid(account_id.as_uuid());
-        writer.u64(self.seq);
-        writer.fixed(self.prev.as_bytes());
-        self.signer.write(writer);
-        writer.i64(self.created_at_ms);
-        self.op.write(writer);
+    fn write_start(&self, writer: &mut Writer, account_id: &AccountId) {
+        write_entry_start(
+            writer,
+            account_id,
+            self.seq,
+            self.prev,
+            self.signer,
+            self.created_at_ms,
+        );
+    }
+
+    fn write(&self, writer: &mut Writer, account_id: &AccountId) -> Result<(), Error> {
+        self.write_start(writer, account_id);
+        self.op.write(writer)
+    }
+
+    fn acceptance_input(&self, account_id: &AccountId) -> Result<Option<Vec<u8>>, Error> {
+        if self.op.recovery_acceptance().is_none() {
+            return Ok(None);
+        }
+
+        let mut writer = Writer::new(labels::RECOVERY_ACCEPT_SIG)?;
+        self.write_start(&mut writer, account_id);
+        self.op.write_accepted_part(&mut writer)?;
+        Ok(Some(writer.finish()))
     }
 
     fn signature_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
         let mut writer = Writer::new(labels::IDENTITY_SIG)?;
-        self.write(&mut writer, account_id);
+        self.write(&mut writer, account_id)?;
         Ok(writer.finish())
     }
 }
@@ -283,10 +500,16 @@ impl IdentityEntry {
         self.fields().signature_input(account_id)
     }
 
+    /// The bytes `recovery_acceptance` covers; `None` for an operation that names
+    /// no recovery key.
+    pub fn acceptance_input(&self, account_id: &AccountId) -> Result<Option<Vec<u8>>, Error> {
+        self.fields().acceptance_input(account_id)
+    }
+
     /// The bytes hashed into the next entry's `prev`.
     pub fn hash_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
         let mut writer = Writer::new(labels::IDENTITY_HASH)?;
-        self.fields().write(&mut writer, account_id);
+        self.fields().write(&mut writer, account_id)?;
         writer.fixed(self.signature.as_bytes());
         Ok(writer.finish())
     }
@@ -309,6 +532,10 @@ impl UnsignedIdentityEntry {
 
     pub fn signature_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
         self.fields().signature_input(account_id)
+    }
+
+    pub fn acceptance_input(&self, account_id: &AccountId) -> Result<Option<Vec<u8>>, Error> {
+        self.fields().acceptance_input(account_id)
     }
 
     /// Attaches the signature computed over `signature_input`.

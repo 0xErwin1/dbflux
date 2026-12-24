@@ -144,9 +144,14 @@ fixed_bytes!(
     Hash,
     32
 );
+fixed_bytes!(
+    /// 32 random bytes a server gives out for one login.
+    Challenge,
+    32
+);
 
 variable_bytes!(
-    /// Sealed record body including its 16-byte tag.
+    /// Sealed bytes including their 16-byte tag.
     Ciphertext
 );
 variable_bytes!(
