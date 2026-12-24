@@ -5,6 +5,10 @@
     "noindex": true
   },
   {
+    "id": "v0.13",
+    "ref": "release/v0.13"
+  },
+  {
     "id": "v0.12",
     "ref": "release/v0.12",
     "current": true
