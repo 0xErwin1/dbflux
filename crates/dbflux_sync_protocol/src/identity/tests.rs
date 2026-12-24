@@ -6,12 +6,13 @@
 )]
 
 use super::{
-    DeviceEntry, DeviceRole, IdentityEntry, IdentityOp, KeyPurpose, Signer, UnsignedIdentityEntry,
+    DeviceEntry, DeviceRole, IdentityEntry, IdentityOp, Signer, SpaceCutoff,
+    UnacceptedIdentityEntry, UnacceptedOp, UnsignedIdentityEntry,
 };
 use crate::{
-    DeviceId, Error, Hash, KeyId,
+    AccountId, DeviceId, Error, Hash, PublicKey, Signature, SpaceId,
     test_support::{
-        account, be64, bei64, cat, device, hash, hex_of, key_id, positional, public_key, signature,
+        account, be32, be64, bei64, cat, device, hash, hex_of, positional, public_key, signature,
         string, uuid, uuid_bytes, wire,
     },
 };
@@ -53,10 +54,16 @@ fn entry(seq: u64, signer: Signer, op: IdentityOp) -> IdentityEntry {
     }
 }
 
+fn acceptance() -> Signature {
+    Signature::new([0x77; 64])
+}
+
 fn genesis_op() -> IdentityOp {
     IdentityOp::Genesis {
         first_device: device_entry(),
         recovery_sign_public: public_key(0xcc),
+        recovery_kem_public: public_key(0xce),
+        recovery_acceptance: acceptance(),
     }
 }
 
@@ -64,9 +71,39 @@ fn genesis() -> IdentityEntry {
     entry(1, signer_device(), genesis_op())
 }
 
+fn cutoff(space_byte: u8, last_space_seq: u64, last_feed_seq: u64) -> SpaceCutoff {
+    SpaceCutoff {
+        space_id: SpaceId::new(uuid(space_byte)),
+        last_space_seq,
+        last_space_head: hash(0x71),
+        last_feed_seq,
+        last_feed_head: if last_feed_seq == 0 {
+            Hash::ZERO
+        } else {
+            hash(0x72)
+        },
+    }
+}
+
+fn revoke_op(device_byte: u8, wipe: bool, cutoffs: Vec<SpaceCutoff>) -> IdentityOp {
+    IdentityOp::RevokeDevice {
+        device_id: DeviceId::new(uuid(device_byte)),
+        wipe,
+        cutoffs,
+    }
+}
+
+fn set_recovery_op() -> IdentityOp {
+    IdentityOp::SetRecovery {
+        recovery_sign_public: public_key(0xcc),
+        recovery_kem_public: public_key(0xce),
+        recovery_acceptance: acceptance(),
+    }
+}
+
 fn prefix_for(seq: u64, prev: u8, signer: Vec<u8>) -> Vec<u8> {
     cat(vec![
-        uuid_bytes(0x11),
+        uuid_bytes(0x1a),
         be64(seq),
         vec![prev; 32],
         signer,
@@ -89,6 +126,8 @@ fn genesis_vector() {
         vec![1],
         device_entry_bytes(0x44),
         vec![0xcc; 32],
+        vec![0xce; 32],
+        vec![0x77; 64],
     ]);
     let actual = genesis().signature_input(&account()).unwrap();
     assert_eq!(hex_of(&actual), hex_of(&sig_input(body.clone())));
@@ -123,82 +162,58 @@ fn add_device_vector() {
 }
 
 #[test]
-fn revoke_device_vector() {
-    let e = entry(
-        2,
-        Signer::Recovery,
-        IdentityOp::RevokeDevice {
-            device_id: DeviceId::new(uuid(0x55)),
-            last_feed_seq: 7,
-        },
-    );
-    let body = cat(vec![
-        prefix_for(2, 0x88, vec![2]),
-        vec![3],
-        uuid_bytes(0x55),
+fn revoke_device_vectors_with_and_without_wipe_and_cutoffs() {
+    let one = cat(vec![
+        uuid_bytes(0x61),
+        be64(3),
+        vec![0x71; 32],
         be64(7),
+        vec![0x72; 32],
     ]);
-    assert_eq!(
-        hex_of(&e.signature_input(&account()).unwrap()),
-        hex_of(&sig_input(body))
-    );
-}
-
-#[test]
-fn set_recovery_vector() {
-    let e = entry(
-        3,
-        signer_device(),
-        IdentityOp::SetRecovery {
-            recovery_sign_public: public_key(0xcc),
-        },
-    );
-    let body = cat(vec![
-        prefix_for(3, 0x88, signer_device_bytes()),
-        vec![4],
-        vec![0xcc; 32],
+    let two = cat(vec![
+        one.clone(),
+        uuid_bytes(0x62),
+        be64(4),
+        vec![0x71; 32],
+        be64(0),
+        vec![0; 32],
     ]);
-    assert_eq!(
-        hex_of(&e.signature_input(&account()).unwrap()),
-        hex_of(&sig_input(body))
-    );
-}
+    let cases = [
+        (vec![], cat(vec![be32(0)])),
+        (vec![cutoff(0x61, 3, 7)], cat(vec![be32(1), one])),
+        (
+            vec![cutoff(0x61, 3, 7), cutoff(0x62, 4, 0)],
+            cat(vec![be32(2), two]),
+        ),
+    ];
 
-#[test]
-fn introduce_key_vector_for_both_purposes() {
-    for (purpose, byte) in [(KeyPurpose::Records, 1u8), (KeyPurpose::Audit, 2u8)] {
-        let e = entry(
-            2,
-            signer_device(),
-            IdentityOp::IntroduceKey {
-                key_id: key_id(),
-                purpose,
-            },
-        );
-        let body = cat(vec![
-            prefix_for(2, 0x88, signer_device_bytes()),
-            vec![5],
-            uuid_bytes(0x33),
-            vec![byte],
-        ]);
-        assert_eq!(
-            hex_of(&e.signature_input(&account()).unwrap()),
-            hex_of(&sig_input(body))
-        );
+    for (cutoffs, cutoff_bytes) in cases {
+        for (wipe, wipe_byte) in [(false, 0u8), (true, 1)] {
+            let value = entry(2, Signer::Recovery, revoke_op(0x55, wipe, cutoffs.clone()));
+            let body = cat(vec![
+                prefix_for(2, 0x88, vec![2]),
+                vec![3],
+                uuid_bytes(0x55),
+                vec![wipe_byte],
+                cutoff_bytes.clone(),
+            ]);
+            assert_eq!(
+                hex_of(&value.signature_input(&account()).unwrap()),
+                hex_of(&sig_input(body))
+            );
+        }
     }
 }
 
 #[test]
-fn retire_key_vector() {
-    let e = entry(
-        2,
-        signer_device(),
-        IdentityOp::RetireKey { key_id: key_id() },
-    );
+fn set_recovery_vector() {
+    let e = entry(3, signer_device(), set_recovery_op());
     let body = cat(vec![
-        prefix_for(2, 0x88, signer_device_bytes()),
-        vec![6],
-        uuid_bytes(0x33),
+        prefix_for(3, 0x88, signer_device_bytes()),
+        vec![4],
+        vec![0xcc; 32],
+        vec![0xce; 32],
+        vec![0x77; 64],
     ]);
     assert_eq!(
         hex_of(&e.signature_input(&account()).unwrap()),
@@ -245,6 +260,8 @@ fn changing_any_field_changes_the_signature_input() {
                 ..device_entry()
             },
             recovery_sign_public: public_key(0xcc),
+            recovery_kem_public: public_key(0xce),
+            recovery_acceptance: acceptance(),
         },
     ));
     variants.push(entry(
@@ -253,6 +270,18 @@ fn changing_any_field_changes_the_signature_input() {
         IdentityOp::Genesis {
             first_device: device_entry(),
             recovery_sign_public: public_key(0xcd),
+            recovery_kem_public: public_key(0xce),
+            recovery_acceptance: acceptance(),
+        },
+    ));
+    variants.push(entry(
+        1,
+        signer_device(),
+        IdentityOp::Genesis {
+            first_device: device_entry(),
+            recovery_sign_public: public_key(0xcc),
+            recovery_kem_public: public_key(0xcf),
+            recovery_acceptance: acceptance(),
         },
     ));
 
@@ -263,29 +292,6 @@ fn changing_any_field_changes_the_signature_input() {
             "variant {index}"
         );
     }
-}
-
-#[test]
-fn operations_with_the_same_fields_have_different_tags() {
-    let revoke = entry(
-        2,
-        signer_device(),
-        IdentityOp::RevokeDevice {
-            device_id: device(),
-            last_feed_seq: 7,
-        },
-    );
-    let retire = entry(
-        2,
-        signer_device(),
-        IdentityOp::RetireKey {
-            key_id: KeyId::new(uuid(0x44)),
-        },
-    );
-    assert_ne!(
-        revoke.signature_input(&account()).unwrap(),
-        retire.signature_input(&account()).unwrap()
-    );
 }
 
 #[test]
@@ -313,18 +319,8 @@ fn valid_entries_validate() {
         IdentityOp::AddDevice {
             device: device_entry(),
         },
-        IdentityOp::RevokeDevice {
-            device_id: device(),
-            last_feed_seq: 7,
-        },
-        IdentityOp::SetRecovery {
-            recovery_sign_public: public_key(1),
-        },
-        IdentityOp::IntroduceKey {
-            key_id: key_id(),
-            purpose: KeyPurpose::Audit,
-        },
-        IdentityOp::RetireKey { key_id: key_id() },
+        revoke_op(0x44, true, vec![cutoff(0x61, 1, 0)]),
+        set_recovery_op(),
     ];
     for op in all {
         assert_eq!(entry(2, signer_device(), op).validate(), Ok(()));
@@ -350,11 +346,7 @@ fn prev_must_be_zero_exactly_when_seq_is_one() {
 
     let e = IdentityEntry {
         prev: Hash::ZERO,
-        ..entry(
-            2,
-            signer_device(),
-            IdentityOp::RetireKey { key_id: key_id() },
-        )
+        ..entry(2, signer_device(), set_recovery_op())
     };
     assert_eq!(e.validate(), Err(Error::PrevZeroAfterFirst));
 }
@@ -398,46 +390,21 @@ fn recovery_may_sign_add_and_revoke_only() {
         IdentityOp::AddDevice {
             device: device_entry(),
         },
-        IdentityOp::RevokeDevice {
-            device_id: device(),
-            last_feed_seq: 7,
-        },
+        revoke_op(0x44, true, vec![cutoff(0x61, 1, 0)]),
     ];
     for op in allowed {
         assert_eq!(entry(2, Signer::Recovery, op).validate(), Ok(()));
     }
 
-    let denied = [
-        (
-            IdentityOp::SetRecovery {
-                recovery_sign_public: public_key(1),
-            },
-            "set_recovery",
-        ),
-        (
-            IdentityOp::IntroduceKey {
-                key_id: key_id(),
-                purpose: KeyPurpose::Records,
-            },
-            "introduce_key",
-        ),
-        (IdentityOp::RetireKey { key_id: key_id() }, "retire_key"),
-    ];
-    for (op, name) in denied {
-        assert_eq!(
-            entry(2, Signer::Recovery, op).validate(),
-            Err(Error::RecoverySignerNotAllowed { op: name })
-        );
-    }
+    assert_eq!(
+        entry(2, Signer::Recovery, set_recovery_op()).validate(),
+        Err(Error::RecoverySignerNotAllowed { op: "set_recovery" })
+    );
 }
 
 #[test]
 fn sequence_numbers_at_or_above_2_pow_53_are_rejected() {
-    let e = entry(
-        1 << 53,
-        signer_device(),
-        IdentityOp::RetireKey { key_id: key_id() },
-    );
+    let e = entry(1 << 53, signer_device(), set_recovery_op());
     assert_eq!(
         e.validate(),
         Err(Error::IntegerOutOfRange {
@@ -471,7 +438,8 @@ fn assert_pinned(value: &IdentityEntry, json: &str) {
 #[test]
 fn genesis_json_wire_shape_is_pinned() {
     let op = format!(
-        "{{\"type\":\"genesis\",\"first_device\":{DEVICE_JSON},\"recovery_sign_public\":\"zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw=\"}}"
+        "{{\"type\":\"genesis\",\"first_device\":{DEVICE_JSON},\"recovery_sign_public\":\"zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw=\",\"recovery_kem_public\":\"zs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs4=\",\"recovery_acceptance\":\"{}\"}}",
+        acceptance_json()
     );
     assert_pinned(
         &genesis(),
@@ -492,84 +460,120 @@ fn add_device_json_wire_shape_is_pinned() {
     assert_pinned(&value, &entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, &op));
 }
 
+const REVOKE_OP_JSON: &str = "{\"type\":\"revoke_device\",\"device_id\":\"55555555-5555-5555-5555-555555555555\",\"wipe\":true,\"cutoffs\":[{\"space_id\":\"61616161-6161-6161-6161-616161616161\",\"last_space_seq\":3,\"last_space_head\":\"cXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXE=\",\"last_feed_seq\":7,\"last_feed_head\":\"cnJycnJycnJycnJycnJycnJycnJycnJycnJycnJycnI=\"}]}";
+
 #[test]
 fn revoke_device_json_wire_shape_is_pinned() {
-    let op = "{\"type\":\"revoke_device\",\"device_id\":\"55555555-5555-5555-5555-555555555555\",\"last_feed_seq\":7}";
     let value = entry(
         2,
         Signer::Recovery,
-        IdentityOp::RevokeDevice {
-            device_id: DeviceId::new(uuid(0x55)),
-            last_feed_seq: 7,
-        },
+        revoke_op(0x55, true, vec![cutoff(0x61, 3, 7)]),
     );
-    assert_pinned(&value, &entry_json(2, PREV_JSON, SIGNER_RECOVERY_JSON, op));
+    assert_pinned(
+        &value,
+        &entry_json(2, PREV_JSON, SIGNER_RECOVERY_JSON, REVOKE_OP_JSON),
+    );
+}
+
+#[test]
+fn revoke_device_json_is_strict_and_rejects_the_old_top_level_last_feed_seq() {
+    let old = "{\"type\":\"revoke_device\",\"device_id\":\"55555555-5555-5555-5555-555555555555\",\"last_feed_seq\":7}";
+    let both = REVOKE_OP_JSON.replacen("\"wipe\":true", "\"wipe\":true,\"last_feed_seq\":7", 1);
+    for json in [old, both.as_str()] {
+        let error = serde_json::from_str::<IdentityOp>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field `last_feed_seq`"), "{error}");
+    }
+
+    let rejected = [
+        REVOKE_OP_JSON.replacen("\"wipe\":true,", "", 1),
+        REVOKE_OP_JSON.replacen("\"wipe\":true", "\"wipe\":1", 1),
+        REVOKE_OP_JSON.replacen("\"last_space_seq\":3,", "", 1),
+        REVOKE_OP_JSON.replacen(
+            "\"last_space_head\":\"cXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXE=\",",
+            "",
+            1,
+        ),
+        REVOKE_OP_JSON.replacen(
+            ",\"last_feed_head\":\"cnJycnJycnJycnJycnJycnJycnJycnJycnJycnJycnI=\"",
+            "",
+            1,
+        ),
+        REVOKE_OP_JSON.replacen("{\"space_id\"", "{\"x\":1,\"space_id\"", 1),
+    ];
+    for json in rejected {
+        assert_ne!(json, REVOKE_OP_JSON);
+        assert!(serde_json::from_str::<IdentityOp>(&json).is_err(), "{json}");
+    }
+}
+
+/// 64 bytes of 0x77: 21 whole groups and one byte.
+fn acceptance_json() -> String {
+    format!("{}dw==", "d3d3".repeat(21))
+}
+
+fn set_recovery_op_json() -> String {
+    format!(
+        "{{\"type\":\"set_recovery\",\"recovery_sign_public\":\"zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw=\",\"recovery_kem_public\":\"zs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs4=\",\"recovery_acceptance\":\"{}\"}}",
+        acceptance_json()
+    )
 }
 
 #[test]
 fn set_recovery_json_wire_shape_is_pinned() {
-    let op = "{\"type\":\"set_recovery\",\"recovery_sign_public\":\"zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw=\"}";
-    let value = entry(
-        2,
-        signer_device(),
-        IdentityOp::SetRecovery {
-            recovery_sign_public: public_key(0xcc),
-        },
+    let value = entry(2, signer_device(), set_recovery_op());
+    assert_pinned(
+        &value,
+        &entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, &set_recovery_op_json()),
     );
-    assert_pinned(&value, &entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, op));
 }
 
 #[test]
-fn introduce_and_retire_key_json_wire_shapes_are_pinned() {
-    let op = "{\"type\":\"introduce_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"purpose\":2}";
-    let value = entry(
-        2,
-        signer_device(),
-        IdentityOp::IntroduceKey {
-            key_id: key_id(),
-            purpose: KeyPurpose::Audit,
-        },
-    );
-    assert_pinned(&value, &entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, op));
-
-    let op = "{\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\"}";
-    let value = entry(
-        2,
-        signer_device(),
-        IdentityOp::RetireKey { key_id: key_id() },
-    );
-    assert_pinned(&value, &entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, op));
-}
-
-#[test]
-fn json_rejects_unknown_types_fields_roles_and_purposes() {
-    let retire = "{\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\"}";
-    let ok = entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, retire);
+fn json_rejects_unknown_types_fields_and_roles() {
+    let ok = entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, &set_recovery_op_json());
     assert!(serde_json::from_str::<IdentityEntry>(&ok).is_ok());
 
-    let unknown_op = ok.replacen("retire_key", "destroy_everything", 1);
+    let unknown_op = ok.replacen("set_recovery", "destroy_everything", 1);
     assert!(serde_json::from_str::<IdentityEntry>(&unknown_op).is_err());
 
     let unknown_signer = ok.replacen("\"device\"", "\"server\"", 1);
     assert!(serde_json::from_str::<IdentityEntry>(&unknown_signer).is_err());
 
-    let extra_in_op = ok.replacen("\"retire_key\"", "\"retire_key\",\"x\":1", 1);
+    let extra_in_op = ok.replacen("\"set_recovery\"", "\"set_recovery\",\"x\":1", 1);
     assert!(serde_json::from_str::<IdentityEntry>(&extra_in_op).is_err());
 
     let extra_in_entry = ok.replacen('{', "{\"x\":1,", 1);
     assert!(serde_json::from_str::<IdentityEntry>(&extra_in_entry).is_err());
 
-    let missing_type = ok.replacen("\"type\":\"retire_key\",", "", 1);
+    let missing_type = ok.replacen("\"type\":\"set_recovery\",", "", 1);
     assert!(serde_json::from_str::<IdentityEntry>(&missing_type).is_err());
 
     let bad_role = DEVICE_JSON.replacen("\"role\":1", "\"role\":2", 1);
     assert!(serde_json::from_str::<DeviceEntry>(&bad_role).is_err());
     assert_eq!(DeviceRole::try_from(2), Err(Error::UnknownDeviceRole(2)));
+}
 
-    let bad_purpose = "{\"type\":\"introduce_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"purpose\":3}";
-    assert!(serde_json::from_str::<IdentityOp>(bad_purpose).is_err());
-    assert_eq!(KeyPurpose::try_from(0), Err(Error::UnknownKeyPurpose(0)));
-    assert_eq!(KeyPurpose::try_from(3), Err(Error::UnknownKeyPurpose(3)));
+#[test]
+fn space_key_operations_are_unknown_identity_operations() {
+    for (name, json) in [
+        (
+            "introduce_key",
+            "{\"type\":\"introduce_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"purpose\":1}",
+        ),
+        (
+            "retire_key",
+            "{\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\"}",
+        ),
+    ] {
+        let error = serde_json::from_str::<IdentityOp>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unknown variant `{name}`")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -616,46 +620,127 @@ fn identity_messages_reject_positional_json_arrays() {
     ]);
     assert!(serde_json::from_str::<IdentityEntry>(&entry_array).is_err());
 
-    let retire = "{\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\"}";
-    let retire_array = positional(vec![wire("retire_key"), wire(&key_id())]);
-    let op_in_entry = entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, &retire_array);
+    let set_recovery_array = positional(vec![
+        wire("set_recovery"),
+        wire(&public_key(0xcc)),
+        wire(&public_key(0xce)),
+        wire(&acceptance()),
+    ]);
+    let op_in_entry = entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, &set_recovery_array);
     assert!(serde_json::from_str::<IdentityEntry>(&op_in_entry).is_err());
 
-    let signer_in_entry = entry_json(2, PREV_JSON, &signer_array, retire);
+    let signer_in_entry = entry_json(2, PREV_JSON, &signer_array, &set_recovery_op_json());
     assert!(serde_json::from_str::<IdentityEntry>(&signer_in_entry).is_err());
+
+    let cutoff_array = positional(vec![
+        wire(&SpaceId::new(uuid(0x61))),
+        "3".to_owned(),
+        wire(&hash(0x71)),
+        "7".to_owned(),
+        wire(&hash(0x72)),
+    ]);
+    assert!(serde_json::from_str::<SpaceCutoff>(&cutoff_array).is_err());
 }
 
-fn revoke(last_feed_seq: u64) -> IdentityEntry {
-    entry(
-        2,
-        signer_device(),
-        IdentityOp::RevokeDevice {
-            device_id: device(),
-            last_feed_seq,
-        },
-    )
+fn revoke(cutoffs: Vec<SpaceCutoff>) -> IdentityEntry {
+    entry(2, signer_device(), revoke_op(0x44, false, cutoffs))
 }
 
 #[test]
-fn last_feed_seq_is_zero_valid_and_below_2_pow_53() {
-    for value in [0, 1, (1 << 53) - 1] {
-        assert_eq!(revoke(value).validate(), Ok(()), "{value}");
+fn cutoff_integers_are_bounded() {
+    for (space_seq, feed_seq) in [(1, 0), ((1 << 53) - 1, (1 << 53) - 1)] {
+        let value = revoke(vec![cutoff(0x61, space_seq, feed_seq)]);
+        assert_eq!(value.validate(), Ok(()), "{space_seq} {feed_seq}");
     }
+
+    let out_of_range = |field| Error::IntegerOutOfRange {
+        field,
+        value: 1 << 53,
+    };
+    for (last_space_seq, last_feed_seq, error) in [
+        (
+            0,
+            0,
+            Error::SpaceSeqZero {
+                field: "last_space_seq",
+            },
+        ),
+        (1 << 53, 0, out_of_range("last_space_seq")),
+        (1, 1 << 53, out_of_range("last_feed_seq")),
+    ] {
+        let value = revoke(vec![cutoff(0x61, last_space_seq, last_feed_seq)]);
+        assert_eq!(value.validate(), Err(error));
+    }
+}
+
+#[test]
+fn a_cutoff_at_an_empty_feed_carries_the_zero_hash() {
+    let value = revoke(vec![SpaceCutoff {
+        last_feed_head: hash(0x72),
+        ..cutoff(0x61, 1, 0)
+    }]);
+    assert_eq!(value.validate(), Err(Error::EmptyFeedHeadHashNotZero));
+}
+
+#[test]
+fn two_cutoffs_for_one_space_are_rejected() {
+    let value = revoke(vec![cutoff(0x61, 1, 0), cutoff(0x61, 2, 3)]);
     assert_eq!(
-        revoke(1 << 53).validate(),
-        Err(Error::IntegerOutOfRange {
-            field: "last_feed_seq",
-            value: 1 << 53
+        value.validate(),
+        Err(Error::DuplicateSpaceCutoff {
+            space_id: uuid(0x61)
         })
     );
 }
 
 #[test]
-fn last_feed_seq_changes_the_signature_input() {
-    assert_ne!(
-        revoke(0).signature_input(&account()).unwrap(),
-        revoke(1).signature_input(&account()).unwrap()
+fn more_than_256_cutoffs_are_rejected_and_256_are_accepted() {
+    let many = |count: u128| -> Vec<SpaceCutoff> {
+        (1..=count)
+            .map(|index| SpaceCutoff {
+                space_id: SpaceId::new(uuid::Uuid::from_u128(index)),
+                last_space_seq: 1,
+                last_space_head: hash(0x71),
+                last_feed_seq: 0,
+                last_feed_head: Hash::ZERO,
+            })
+            .collect()
+    };
+
+    assert_eq!(revoke(many(256)).validate(), Ok(()));
+    assert_eq!(
+        revoke(many(257)).validate(),
+        Err(Error::TooManyCutoffs {
+            count: 257,
+            limit: 256
+        })
     );
+}
+
+#[test]
+fn wipe_and_every_cutoff_field_change_the_signature_input() {
+    let input = |wipe, cutoffs| {
+        entry(2, signer_device(), revoke_op(0x44, wipe, cutoffs))
+            .signature_input(&account())
+            .unwrap()
+    };
+    let base = input(false, vec![cutoff(0x61, 3, 7)]);
+
+    assert_ne!(input(true, vec![cutoff(0x61, 3, 7)]), base);
+    assert_ne!(input(false, vec![cutoff(0x62, 3, 7)]), base);
+    assert_ne!(input(false, vec![cutoff(0x61, 4, 7)]), base);
+    assert_ne!(input(false, vec![cutoff(0x61, 3, 8)]), base);
+
+    let other_space_head = SpaceCutoff {
+        last_space_head: hash(0x73),
+        ..cutoff(0x61, 3, 7)
+    };
+    assert_ne!(input(false, vec![other_space_head]), base);
+    let other_feed_head = SpaceCutoff {
+        last_feed_head: hash(0x73),
+        ..cutoff(0x61, 3, 7)
+    };
+    assert_ne!(input(false, vec![other_feed_head]), base);
 }
 
 #[test]
@@ -683,27 +768,30 @@ fn created_at_ms_must_be_strictly_between_minus_and_plus_2_pow_53() {
 
 #[test]
 fn integers_must_be_plain_json_numbers() {
-    let revoke_json = |seq: &str, last: &str, created: &str| {
+    let revoke_json = |seq: &str, space_seq: &str, feed_seq: &str, created: &str| {
         format!(
-            "{{\"seq\":{seq},\"prev\":\"{PREV_JSON}\",\"signer\":{SIGNER_DEVICE_JSON},\"created_at_ms\":{created},\"op\":{{\"type\":\"revoke_device\",\"device_id\":\"44444444-4444-4444-4444-444444444444\",\"last_feed_seq\":{last}}},\"signature\":\"{SIGNATURE_JSON}\"}}"
+            "{{\"seq\":{seq},\"prev\":\"{PREV_JSON}\",\"signer\":{SIGNER_DEVICE_JSON},\"created_at_ms\":{created},\"op\":{{\"type\":\"revoke_device\",\"device_id\":\"44444444-4444-4444-4444-444444444444\",\"wipe\":false,\"cutoffs\":[{{\"space_id\":\"61616161-6161-6161-6161-616161616161\",\"last_space_seq\":{space_seq},\"last_space_head\":\"{PREV_JSON}\",\"last_feed_seq\":{feed_seq},\"last_feed_head\":\"{PREV_JSON}\"}}]}},\"signature\":\"{SIGNATURE_JSON}\"}}"
         )
     };
-    assert!(serde_json::from_str::<IdentityEntry>(&revoke_json("2", "0", "5")).is_ok());
+    let parses = |json: String| serde_json::from_str::<IdentityEntry>(&json).is_ok();
+    assert!(parses(revoke_json("2", "1", "0", "5")));
 
     for bad in ["1.0", "1e0", "\"1\"", "-0", "-0.0"] {
-        assert!(serde_json::from_str::<IdentityEntry>(&revoke_json(bad, "0", "5")).is_err());
-        assert!(serde_json::from_str::<IdentityEntry>(&revoke_json("2", bad, "5")).is_err());
-        assert!(serde_json::from_str::<IdentityEntry>(&revoke_json("2", "0", bad)).is_err());
+        assert!(!parses(revoke_json(bad, "1", "0", "5")), "seq {bad}");
+        assert!(!parses(revoke_json("2", bad, "0", "5")), "space seq {bad}");
+        assert!(!parses(revoke_json("2", "1", bad, "5")), "feed seq {bad}");
+        assert!(!parses(revoke_json("2", "1", "0", bad)), "created {bad}");
     }
 }
 
 #[test]
 fn a_duplicate_type_or_role_key_is_rejected() {
-    let duplicate_type = "{\"type\":\"retire_key\",\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\"}";
-    assert!(serde_json::from_str::<IdentityOp>(duplicate_type).is_err());
+    let op = set_recovery_op_json();
+    let duplicate_type = op.replacen('{', "{\"type\":\"set_recovery\",", 1);
+    assert!(serde_json::from_str::<IdentityOp>(&duplicate_type).is_err());
 
-    let conflicting_type = "{\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"type\":\"introduce_key\"}";
-    assert!(serde_json::from_str::<IdentityOp>(conflicting_type).is_err());
+    let conflicting_type = op.replacen('}', ",\"type\":\"add_device\"}", 1);
+    assert!(serde_json::from_str::<IdentityOp>(&conflicting_type).is_err());
 
     let duplicate_role = DEVICE_JSON.replacen("\"role\":1", "\"role\":1,\"role\":1", 1);
     let error = serde_json::from_str::<DeviceEntry>(&duplicate_role)
@@ -723,7 +811,18 @@ fn distinct_byte_revoke_device_signature_input_vector() {
             device_id: DeviceId::new(
                 uuid::Uuid::from_slice(&(0x70..0x80).collect::<Vec<u8>>()).unwrap(),
             ),
-            last_feed_seq: 0x0010_0000_0000_0007,
+            wipe: true,
+            cutoffs: vec![SpaceCutoff {
+                space_id: SpaceId::new(
+                    uuid::Uuid::from_slice(&(0x80..0x90).collect::<Vec<u8>>()).unwrap(),
+                ),
+                last_space_seq: 0x0001_0203_0405_0607,
+                last_space_head: Hash::try_from((0xb0..0xd0).collect::<Vec<u8>>().as_slice())
+                    .unwrap(),
+                last_feed_seq: 0x0010_0000_0000_0007,
+                last_feed_head: Hash::try_from((0xd0..0xf0).collect::<Vec<u8>>().as_slice())
+                    .unwrap(),
+            }],
         },
         signature: signature(),
     };
@@ -731,7 +830,17 @@ fn distinct_byte_revoke_device_signature_input_vector() {
 
     let account =
         crate::AccountId::new(uuid::Uuid::from_slice(&(0xa0..0xb0).collect::<Vec<u8>>()).unwrap());
-    let op_portion = concat!("03", "707172737475767778797a7b7c7d7e7f", "0010000000000007");
+    let op_portion = concat!(
+        "03",
+        "707172737475767778797a7b7c7d7e7f",
+        "01",
+        "00000001",
+        "808182838485868788898a8b8c8d8e8f",
+        "0001020304050607",
+        "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+        "0010000000000007",
+        "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef",
+    );
     let expected = [
         concat!(
             "0000001b6462666c75782d73796e632f76312f6964656e746974792d736967",
@@ -747,4 +856,296 @@ fn distinct_byte_revoke_device_signature_input_vector() {
     let actual = hex_of(&value.signature_input(&account).unwrap());
     assert_eq!(actual, expected);
     assert!(actual.ends_with(op_portion));
+}
+
+fn accept_input(body: Vec<u8>) -> Vec<u8> {
+    cat(vec![string("dbflux-sync/v1/recovery-accept-sig"), body])
+}
+
+#[test]
+fn acceptance_input_vectors_stop_before_the_acceptance() {
+    let genesis_body = cat(vec![
+        prefix_for(1, 0, signer_device_bytes()),
+        vec![1],
+        device_entry_bytes(0x44),
+        vec![0xcc; 32],
+        vec![0xce; 32],
+    ]);
+    let set_recovery_body = cat(vec![
+        prefix_for(3, 0x88, signer_device_bytes()),
+        vec![4],
+        vec![0xcc; 32],
+        vec![0xce; 32],
+    ]);
+    let cases = [
+        (genesis(), genesis_body),
+        (
+            entry(3, signer_device(), set_recovery_op()),
+            set_recovery_body,
+        ),
+    ];
+
+    for (value, body) in cases {
+        let actual = value.acceptance_input(&account()).unwrap().unwrap();
+        assert_eq!(hex_of(&actual), hex_of(&accept_input(body)));
+    }
+}
+
+#[test]
+fn only_operations_that_name_a_recovery_key_have_an_acceptance_input() {
+    let others = [
+        IdentityOp::AddDevice {
+            device: device_entry(),
+        },
+        revoke_op(0x44, true, vec![cutoff(0x61, 1, 0)]),
+    ];
+
+    for op in others {
+        let value = entry(2, signer_device(), op);
+        assert_eq!(value.acceptance_input(&account()), Ok(None));
+        assert_eq!(unsigned_of(&value).acceptance_input(&account()), Ok(None));
+    }
+}
+
+fn unsigned_of(value: &IdentityEntry) -> UnsignedIdentityEntry {
+    UnsignedIdentityEntry {
+        seq: value.seq,
+        prev: value.prev,
+        signer: value.signer.clone(),
+        created_at_ms: value.created_at_ms,
+        op: value.op.clone(),
+    }
+}
+
+#[test]
+fn the_unaccepted_form_leads_to_the_signed_entry() {
+    let cases = [
+        (
+            genesis(),
+            UnacceptedOp::Genesis {
+                first_device: device_entry(),
+                recovery_sign_public: public_key(0xcc),
+                recovery_kem_public: public_key(0xce),
+            },
+        ),
+        (
+            entry(2, signer_device(), set_recovery_op()),
+            UnacceptedOp::SetRecovery {
+                recovery_sign_public: public_key(0xcc),
+                recovery_kem_public: public_key(0xce),
+            },
+        ),
+    ];
+
+    for (signed, op) in cases {
+        let unaccepted = UnacceptedIdentityEntry {
+            seq: signed.seq,
+            prev: signed.prev,
+            signer: signed.signer.clone(),
+            created_at_ms: signed.created_at_ms,
+            op,
+        };
+        let input = unaccepted.acceptance_input(&account()).unwrap();
+        assert_eq!(signed.acceptance_input(&account()), Ok(Some(input.clone())));
+
+        let unsigned = unaccepted.with_acceptance(acceptance());
+        assert_eq!(unsigned.acceptance_input(&account()), Ok(Some(input)));
+        assert_eq!(unsigned.with_signature(signature()), signed);
+    }
+}
+
+#[test]
+fn the_acceptance_is_signed_and_hashed_but_is_not_its_own_input() {
+    let other = Signature::new([0x78; 64]);
+    let cases = [
+        (
+            genesis(),
+            IdentityOp::Genesis {
+                first_device: device_entry(),
+                recovery_sign_public: public_key(0xcc),
+                recovery_kem_public: public_key(0xce),
+                recovery_acceptance: other,
+            },
+        ),
+        (
+            entry(2, signer_device(), set_recovery_op()),
+            IdentityOp::SetRecovery {
+                recovery_sign_public: public_key(0xcc),
+                recovery_kem_public: public_key(0xce),
+                recovery_acceptance: other,
+            },
+        ),
+    ];
+
+    for (base, op) in cases {
+        let changed = IdentityEntry { op, ..base.clone() };
+        assert_ne!(
+            changed.signature_input(&account()).unwrap(),
+            base.signature_input(&account()).unwrap()
+        );
+        assert_ne!(
+            changed.hash_input(&account()).unwrap(),
+            base.hash_input(&account()).unwrap()
+        );
+        assert_eq!(
+            changed.acceptance_input(&account()),
+            base.acceptance_input(&account())
+        );
+    }
+}
+
+#[test]
+fn json_without_a_recovery_acceptance_is_rejected() {
+    let field = format!(",\"recovery_acceptance\":\"{}\"", acceptance_json());
+
+    for value in [genesis(), entry(2, signer_device(), set_recovery_op())] {
+        let json = wire(&value);
+        assert!(json.contains(&field), "{json}");
+
+        let without = json.replacen(&field, "", 1);
+        let error = serde_json::from_str::<IdentityEntry>(&without)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("missing field `recovery_acceptance`"),
+            "{error}"
+        );
+    }
+}
+
+/// `count` consecutive byte values from `first`.
+fn run(first: u8, count: u8) -> Vec<u8> {
+    (first..first + count).collect()
+}
+
+fn array<const N: usize>(first: u8) -> [u8; N] {
+    <[u8; N]>::try_from(run(first, u8::try_from(N).unwrap())).unwrap()
+}
+
+#[test]
+fn distinct_byte_genesis_and_set_recovery_vectors() {
+    let account = AccountId::new(uuid::Uuid::from_bytes(array(0x00)));
+    let device_id = DeviceId::new(uuid::Uuid::from_bytes(array(0x10)));
+    let first_device = DeviceEntry {
+        device_id,
+        sign_public: PublicKey::new(array(0x20)),
+        kem_public: PublicKey::new(array(0x40)),
+        role: DeviceRole::Full,
+    };
+    let recovery_sign_public = PublicKey::new(array(0x60));
+    let recovery_kem_public = PublicKey::new(array(0x90));
+    let recovery_acceptance = Signature::new(array(0x80));
+
+    let genesis_op_bytes = cat(vec![
+        vec![1],
+        run(0x10, 16),
+        run(0x20, 32),
+        run(0x40, 32),
+        vec![1],
+        run(0x60, 32),
+        run(0x90, 32),
+    ]);
+    let set_recovery_op_bytes = cat(vec![vec![4], run(0x60, 32), run(0x90, 32)]);
+    let cases = [
+        (
+            1,
+            Hash::ZERO,
+            vec![0; 32],
+            IdentityOp::Genesis {
+                first_device,
+                recovery_sign_public,
+                recovery_kem_public,
+                recovery_acceptance,
+            },
+            genesis_op_bytes,
+        ),
+        (
+            0x0102,
+            Hash::new(array(0xc0)),
+            run(0xc0, 32),
+            IdentityOp::SetRecovery {
+                recovery_sign_public,
+                recovery_kem_public,
+                recovery_acceptance,
+            },
+            set_recovery_op_bytes,
+        ),
+    ];
+
+    for (seq, prev, prev_bytes, op, op_bytes) in cases {
+        let value = IdentityEntry {
+            seq,
+            prev,
+            signer: Signer::Device { device_id },
+            created_at_ms: 1_700_000_000_123,
+            op,
+            signature: signature(),
+        };
+        let accepted = cat(vec![
+            run(0x00, 16),
+            be64(seq),
+            prev_bytes,
+            vec![1],
+            run(0x10, 16),
+            bei64(1_700_000_000_123),
+            op_bytes,
+        ]);
+        let signed = cat(vec![accepted.clone(), run(0x80, 64)]);
+
+        assert_eq!(value.validate(), Ok(()));
+        assert_eq!(
+            hex_of(&value.acceptance_input(&account).unwrap().unwrap()),
+            hex_of(&accept_input(accepted))
+        );
+        assert_eq!(
+            hex_of(&value.signature_input(&account).unwrap()),
+            hex_of(&sig_input(signed.clone()))
+        );
+        assert_eq!(
+            hex_of(&value.hash_input(&account).unwrap()),
+            hex_of(&cat(vec![
+                string("dbflux-sync/v1/identity-hash"),
+                signed,
+                vec![0x66; 64],
+            ]))
+        );
+    }
+}
+
+#[test]
+fn json_without_a_recovery_kem_public_is_rejected_and_it_is_covered_by_the_acceptance() {
+    let field = format!(
+        ",\"recovery_kem_public\":\"{}\"",
+        "zs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs4="
+    );
+
+    for value in [genesis(), entry(2, signer_device(), set_recovery_op())] {
+        let json = wire(&value);
+        assert!(json.contains(&field), "{json}");
+
+        let error = serde_json::from_str::<IdentityEntry>(&json.replacen(&field, "", 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("missing field `recovery_kem_public`"),
+            "{error}"
+        );
+
+        let mut changed = value.clone();
+        if let IdentityOp::Genesis {
+            recovery_kem_public,
+            ..
+        }
+        | IdentityOp::SetRecovery {
+            recovery_kem_public,
+            ..
+        } = &mut changed.op
+        {
+            *recovery_kem_public = public_key(0xcf);
+        }
+        assert_ne!(
+            changed.acceptance_input(&account()),
+            value.acceptance_input(&account())
+        );
+    }
 }

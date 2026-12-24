@@ -5,7 +5,10 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use uuid::Uuid;
 
-use crate::{error::Error, limits::MAX_COLLECTION_NAME_BYTES};
+use crate::{
+    error::Error,
+    limits::{MAX_COLLECTION_NAME_BYTES, MAX_LOCAL_ID_BYTES},
+};
 
 macro_rules! uuid_id {
     ($(#[$meta:meta])* $name:ident) => {
@@ -57,20 +60,28 @@ macro_rules! uuid_id {
 }
 
 uuid_id!(
-    /// One user's data.
+    /// One person, with their devices and recovery key.
     AccountId
+);
+uuid_id!(
+    /// One set of records with its own feed and keys.
+    SpaceId
 );
 uuid_id!(
     /// One installation of a client on one machine and release channel.
     DeviceId
 );
 uuid_id!(
-    /// One record in a collection.
+    /// One record in a space, as the server sees it (README "Record ids").
     RecordId
 );
 uuid_id!(
     /// One symmetric key.
     KeyId
+);
+uuid_id!(
+    /// One enrollment attempt, derived from its code (README "Enrollment").
+    RequestId
 );
 
 fn parse_lowercase_hyphenated(text: &str) -> Result<Uuid, Error> {
@@ -136,6 +147,51 @@ impl fmt::Debug for CollectionName {
 impl fmt::Display for CollectionName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
+    }
+}
+
+/// The id a client gives a record inside its collection, 1 to 128 bytes. Only
+/// ever sent inside a sealed record.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LocalId(String);
+
+impl LocalId {
+    pub fn new(id: impl Into<String>) -> Result<Self, Error> {
+        let id = id.into();
+
+        if id.is_empty() || id.len() > MAX_LOCAL_ID_BYTES {
+            return Err(Error::InvalidLocalId {
+                len: id.len(),
+                limit: MAX_LOCAL_ID_BYTES,
+            });
+        }
+
+        Ok(Self(id))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for LocalId {
+    type Error = Error;
+
+    fn try_from(id: String) -> Result<Self, Error> {
+        Self::new(id)
+    }
+}
+
+impl From<LocalId> for String {
+    fn from(id: LocalId) -> String {
+        id.0
+    }
+}
+
+impl fmt::Debug for LocalId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "LocalId({})", self.0)
     }
 }
 

@@ -1,0 +1,172 @@
+//! Enrollment (README "Enrollment").
+
+mod code;
+
+pub use code::EnrollmentCode;
+
+use std::collections::HashSet;
+
+use crate::{
+    bytes::{Ciphertext, Nonce},
+    encoding::{Writer, labels},
+    error::Error,
+    feed::Head,
+    identity::DeviceEntry,
+    ids::{AccountId, RequestId, SpaceId},
+    limits::{
+        CIPHERTEXT_TAG_BYTES, MAX_ENROLLMENT_REPLY_CIPHERTEXT_BYTES,
+        MAX_ENROLLMENT_REQUEST_CIPHERTEXT_BYTES, MAX_SPACES_PER_ENROLLMENT_REPLY,
+    },
+    suite::Suite,
+};
+
+/// Which of the two messages of an enrollment: each has its own key and label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollmentKind {
+    Request,
+    Reply,
+}
+
+impl EnrollmentKind {
+    fn label(self) -> &'static str {
+        match self {
+            EnrollmentKind::Request => labels::ENROLL_REQUEST,
+            EnrollmentKind::Reply => labels::ENROLL_REPLY,
+        }
+    }
+
+    fn max_ciphertext_bytes(self) -> usize {
+        match self {
+            EnrollmentKind::Request => MAX_ENROLLMENT_REQUEST_CIPHERTEXT_BYTES,
+            EnrollmentKind::Reply => MAX_ENROLLMENT_REPLY_CIPHERTEXT_BYTES,
+        }
+    }
+
+    /// The HKDF `info` of the key that seals this message.
+    pub fn key_info(self) -> Result<Vec<u8>, Error> {
+        Ok(Writer::new(self.label())?.finish())
+    }
+
+    /// The associated data this message is sealed with.
+    pub fn associated_data(self, suite: Suite, request_id: &RequestId) -> Result<Vec<u8>, Error> {
+        let mut writer = Writer::new(self.label())?;
+        writer.u8(suite.id());
+        writer.uuid(request_id.as_uuid());
+        Ok(writer.finish())
+    }
+}
+
+/// The HKDF `info` of the request id.
+pub fn request_id_info() -> Result<Vec<u8>, Error> {
+    Ok(Writer::new(labels::ENROLL_ID)?.finish())
+}
+
+object_struct! {
+    /// A request or a reply as the server holds it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SealedEnrollment {
+        pub suite: Suite,
+        pub request_id: RequestId,
+        pub nonce: Nonce,
+        pub ciphertext: Ciphertext,
+    }
+}
+
+impl SealedEnrollment {
+    /// A ciphertext longer than its tag and within the limit of `kind`, which
+    /// the reader knows from where it fetched the message.
+    pub fn validate(&self, kind: EnrollmentKind) -> Result<(), Error> {
+        let len = self.ciphertext.len();
+        let limit = kind.max_ciphertext_bytes();
+
+        if len > limit {
+            return Err(Error::CiphertextTooLarge { len, limit });
+        }
+
+        if len <= CIPHERTEXT_TAG_BYTES {
+            return Err(Error::EnrollmentCiphertextTooShort { len });
+        }
+
+        Ok(())
+    }
+
+    pub fn associated_data(&self, kind: EnrollmentKind) -> Result<Vec<u8>, Error> {
+        kind.associated_data(self.suite, &self.request_id)
+    }
+}
+
+object_struct! {
+    /// The plaintext of a request.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EnrollmentRequest {
+        pub device: DeviceEntry,
+    }
+}
+
+object_struct! {
+    /// The heads of one space.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SpaceHeads {
+        pub space_id: SpaceId,
+        pub space_head: Head,
+        pub feed_head: Head,
+    }
+}
+
+impl SpaceHeads {
+    /// The space exists, so its chain has an entry; its feed may be empty.
+    pub fn validate(&self) -> Result<(), Error> {
+        check_chain_head("space_head", &self.space_head)?;
+        self.feed_head.validate()
+    }
+}
+
+object_struct! {
+    /// The plaintext of a reply.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EnrollmentReply {
+        pub account_id: AccountId,
+        pub identity_head: Head,
+        pub spaces: Vec<SpaceHeads>,
+    }
+}
+
+impl EnrollmentReply {
+    /// Shape only; whether the heads match what the server shows needs the chains.
+    pub fn validate(&self) -> Result<(), Error> {
+        check_chain_head("identity_head", &self.identity_head)?;
+
+        if self.spaces.len() > MAX_SPACES_PER_ENROLLMENT_REPLY {
+            return Err(Error::TooManySpaces {
+                count: self.spaces.len(),
+                limit: MAX_SPACES_PER_ENROLLMENT_REPLY,
+            });
+        }
+
+        let mut seen = HashSet::new();
+
+        for space in &self.spaces {
+            space.validate()?;
+
+            if !seen.insert(space.space_id) {
+                return Err(Error::DuplicateSpaceHeads {
+                    space_id: *space.space_id.as_uuid(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// The head of a chain that has at least one entry.
+fn check_chain_head(field: &'static str, head: &Head) -> Result<(), Error> {
+    if head.seq == 0 {
+        return Err(Error::HeadSeqZero { field });
+    }
+
+    head.validate()
+}
+
+#[cfg(test)]
+mod tests;
