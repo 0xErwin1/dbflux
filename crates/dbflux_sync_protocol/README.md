@@ -664,8 +664,8 @@ password. The first device needs no login: it creates the account by sending the
 account id and its genesis entry, and how a server admits that is its own policy.
 A server refuses an account id or a space id that exists.
 
-The server gives out a challenge of 32 random bytes that works once and expires
-within a minute. The client answers with a login:
+The server gives out a challenge of 32 bytes that nobody can predict. It works
+once and expires within a minute. The client treats it as opaque. The client answers with a login:
 
 | Field | Type | Meaning |
 |---|---|---|

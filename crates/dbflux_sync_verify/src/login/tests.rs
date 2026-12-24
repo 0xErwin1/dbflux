@@ -3,7 +3,7 @@
 use dbflux_sync_protocol::{AccountId, Challenge, Login, Origin, Signer, UnsignedLogin};
 use ed25519_dalek::SigningKey;
 
-use super::{LoginSigner, verify_login};
+use super::{LoginSigner, verify_login, verify_login_signature};
 use crate::{
     error::Error,
     test_support::{
@@ -134,4 +134,31 @@ fn the_rights_of_a_signer_follow_the_chain() {
     assert_eq!(phone.now(&world.identity), Some(revoked));
     assert_eq!(revoked.now(&world.identity), Some(revoked));
     assert_eq!(phrase.now(&world.identity), None);
+}
+
+#[test]
+fn a_login_signature_is_checked_against_one_key() {
+    let public = |dev: crate::test_support::Dev| dev.entry().sign_public;
+    let signed = login(
+        account(),
+        device(LAPTOP.id()),
+        &LAPTOP.signing_key(),
+        &here(),
+    );
+    let bad = Err(Error::BadLoginSignature);
+    let mut other_challenge = signed.clone();
+    other_challenge.challenge = Challenge::new([6; 32]);
+
+    let check = verify_login_signature;
+    assert_eq!(check(&signed, &here(), &public(LAPTOP)), Ok(()));
+    assert_eq!(check(&signed, &here(), &public(PHONE)), bad);
+    assert_eq!(check(&other_challenge, &here(), &public(LAPTOP)), bad);
+    assert_eq!(
+        check(
+            &signed,
+            &origin("https://evil.example.com"),
+            &public(LAPTOP)
+        ),
+        bad
+    );
 }
