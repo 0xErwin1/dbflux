@@ -31,5 +31,5 @@ pub use feed::{AppliedCommit, Feed, RecordState};
 pub use identity::{IdentityChain, Revocation};
 pub use join::verify_join;
 pub use key_wrap::{Reader, verify_key_wrap};
-pub use login::{LoginSigner, verify_login};
+pub use login::{LoginSigner, verify_login, verify_login_signature};
 pub use space::SpaceChain;

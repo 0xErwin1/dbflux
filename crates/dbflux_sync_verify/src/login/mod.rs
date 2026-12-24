@@ -67,15 +67,31 @@ pub fn verify_login(
         }
     };
 
+    verify_login_signature(login, origin, &public)?;
+
+    Ok(signer)
+}
+
+/// Whether `public` signed `login` for `origin`. It does not accept the login:
+/// only [`verify_login`] says whether the key belongs to the account.
+///
+/// A server that keeps the keys of an account asks this first. A failed login then
+/// costs the same whatever the length of the chain, and whether the account
+/// exists.
+pub fn verify_login_signature(
+    login: &Login,
+    origin: &Origin,
+    public: &PublicKey,
+) -> Result<(), Error> {
     let input = login
         .signature_input(origin)
         .map_err(|source| Error::MalformedLogin { source })?;
 
-    if !crypto::verify(&public, &input, &login.signature) {
+    if !crypto::verify(public, &input, &login.signature) {
         return Err(Error::BadLoginSignature);
     }
 
-    Ok(signer)
+    Ok(())
 }
 
 #[cfg(test)]
