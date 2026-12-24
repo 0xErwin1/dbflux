@@ -33,8 +33,8 @@ reviews:
         `indexing_slicing`, `let_underscore_must_use`, `too_many_lines`,
         `self_named_module_files`), file size and test placement. Do not
         comment on those there, except for the clippy lints in
-        `crates/dbflux_telemetry`, which does not inherit them. Never ask to split or move code that the pull
-        request only extends.
+        `crates/dbflux_telemetry`, which does not inherit them.
+        Never ask to split or move code that the pull request only extends.
         Review for:
         - Errors that never reach the caller, the user or the audit trail,
           including failures inside detached tasks.
@@ -52,9 +52,11 @@ reviews:
           DriverMetadata, capabilities and core seams.
         - User-triggered failures must go through `report_error` /
           `report_error_async`. Only the first catch site reports; flag
-          re-reporting.
+          re-reporting. `dbflux_components` cannot call them; there, errors
+          must be returned or emitted to the caller.
         - New interactive elements need a stable `.id(...)` and a keyboard
-          path registered in their surface's coverage registry.
+          path registered in their surface's coverage registry. For
+          `dbflux_components`, the surface that draws the element registers it.
         - Secret inputs must use `controls::Input::secret(true)` or
           `form_renderer::is_secret_field`.
         - Interface text sizes use `tokens::ui`; the grid and the editor use
