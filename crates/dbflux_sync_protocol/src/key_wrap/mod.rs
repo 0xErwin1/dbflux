@@ -1,56 +1,30 @@
 //! Key wraps (README "Key wraps").
 
-use serde::{Deserialize, Serialize};
-
 use crate::{
-    bytes::{Hash, Signature, WrappedKey},
+    author::Author,
+    bytes::{Hash, PublicKey, Signature, WrappedKey},
     encoding::{Writer, labels},
     error::Error,
-    identity::KeyPurpose,
-    ids::{AccountId, DeviceId, KeyId},
+    ids::{AccountId, DeviceId, KeyId, SpaceId},
     limits::MAX_WRAPPED_KEY_BYTES,
-    validate::check_wire_integer,
+    space::KeyPurpose,
+    suite::Suite,
+    validate::check_space_seq,
 };
 
-/// Who a key is wrapped to.
-///
-/// On the wire this is `{"type":"device","device_id":...}` or `{"type":"recovery"}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "RecipientWire", into = "RecipientWire")]
-pub enum KeyRecipient {
-    /// Tag 1.
-    Device { device_id: DeviceId },
-    /// Tag 2.
-    Recovery,
-}
-
-// The wire form has no unit variant: serde ignores unknown fields on a unit
-// variant of an internally tagged enum, and a struct variant rejects them.
 object_enum! {
-    #[derive(Clone)]
-    enum RecipientWire {
+    /// Who a key is wrapped to. Tags 1 and 2 in declaration order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum KeyRecipient {
         Device {
+            account_id: AccountId,
             device_id: DeviceId,
         },
-        Recovery {},
-    }
-}
-
-impl From<RecipientWire> for KeyRecipient {
-    fn from(wire: RecipientWire) -> Self {
-        match wire {
-            RecipientWire::Device { device_id } => KeyRecipient::Device { device_id },
-            RecipientWire::Recovery {} => KeyRecipient::Recovery,
-        }
-    }
-}
-
-impl From<KeyRecipient> for RecipientWire {
-    fn from(recipient: KeyRecipient) -> Self {
-        match recipient {
-            KeyRecipient::Device { device_id } => RecipientWire::Device { device_id },
-            KeyRecipient::Recovery => RecipientWire::Recovery {},
-        }
+        Recovery {
+            account_id: AccountId,
+            /// The recovery KEM key the account's chain named.
+            recovery_kem_public: PublicKey,
+        },
     }
 }
 
@@ -58,12 +32,14 @@ object_struct! {
     /// A signed key wrap.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct KeyWrap {
+        pub suite: Suite,
         pub key_id: KeyId,
         pub purpose: KeyPurpose,
         pub recipient: KeyRecipient,
-        pub identity_seq: u64,
-        pub identity_head: Hash,
-        pub sender: DeviceId,
+        pub sender: Author,
+        pub space_seq: u64,
+        /// Hash of the space entry at `space_seq`.
+        pub space_head: Hash,
         pub wrapped: WrappedKey,
         pub signature: Signature,
     }
@@ -72,32 +48,121 @@ object_struct! {
 /// A key wrap before its signature exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedKeyWrap {
+    pub suite: Suite,
     pub key_id: KeyId,
     pub purpose: KeyPurpose,
     pub recipient: KeyRecipient,
-    pub identity_seq: u64,
-    pub identity_head: Hash,
-    pub sender: DeviceId,
+    pub sender: Author,
+    pub space_seq: u64,
+    /// Hash of the space entry at `space_seq`.
+    pub space_head: Hash,
     pub wrapped: WrappedKey,
 }
 
-struct Fields<'a> {
+/// A key wrap before its key is sealed: what the HPKE `info` covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsealedKeyWrap {
+    pub suite: Suite,
+    pub key_id: KeyId,
+    pub purpose: KeyPurpose,
+    pub recipient: KeyRecipient,
+    pub sender: Author,
+    pub space_seq: u64,
+    /// Hash of the space entry at `space_seq`.
+    pub space_head: Hash,
+}
+
+impl UnsealedKeyWrap {
+    fn header(&self) -> Header<'_> {
+        Header {
+            suite: self.suite,
+            key_id: &self.key_id,
+            purpose: self.purpose,
+            recipient: &self.recipient,
+            sender: &self.sender,
+            space_seq: self.space_seq,
+            space_head: &self.space_head,
+        }
+    }
+
+    /// The HPKE `info` the key is sealed with.
+    pub fn hpke_info(&self, space_id: &SpaceId) -> Result<Vec<u8>, Error> {
+        self.header().hpke_info(space_id)
+    }
+
+    /// Attaches the key sealed with `hpke_info`.
+    pub fn with_wrapped(self, wrapped: WrappedKey) -> UnsignedKeyWrap {
+        UnsignedKeyWrap {
+            suite: self.suite,
+            key_id: self.key_id,
+            purpose: self.purpose,
+            recipient: self.recipient,
+            sender: self.sender,
+            space_seq: self.space_seq,
+            space_head: self.space_head,
+            wrapped,
+        }
+    }
+}
+
+/// The fields before `wrapped`.
+struct Header<'a> {
+    suite: Suite,
     key_id: &'a KeyId,
     purpose: KeyPurpose,
     recipient: &'a KeyRecipient,
-    identity_seq: u64,
-    identity_head: &'a Hash,
-    sender: &'a DeviceId,
+    sender: &'a Author,
+    space_seq: u64,
+    space_head: &'a Hash,
+}
+
+impl Header<'_> {
+    fn write(&self, writer: &mut Writer, space_id: &SpaceId) {
+        writer.uuid(space_id.as_uuid());
+        writer.u8(self.suite.id());
+        writer.uuid(self.key_id.as_uuid());
+        writer.u8(self.purpose.id());
+
+        match self.recipient {
+            KeyRecipient::Device {
+                account_id,
+                device_id,
+            } => {
+                writer.tag(1);
+                writer.uuid(account_id.as_uuid());
+                writer.uuid(device_id.as_uuid());
+            }
+            KeyRecipient::Recovery {
+                account_id,
+                recovery_kem_public,
+            } => {
+                writer.tag(2);
+                writer.uuid(account_id.as_uuid());
+                writer.fixed(recovery_kem_public.as_bytes());
+            }
+        }
+
+        self.sender.write(writer);
+        writer.u64(self.space_seq);
+        writer.fixed(self.space_head.as_bytes());
+    }
+
+    fn hpke_info(&self, space_id: &SpaceId) -> Result<Vec<u8>, Error> {
+        let mut writer = Writer::new(labels::KEY_WRAP_INFO)?;
+        self.write(&mut writer, space_id);
+        Ok(writer.finish())
+    }
+}
+
+struct Fields<'a> {
+    header: Header<'a>,
     wrapped: &'a WrappedKey,
 }
 
 impl Fields<'_> {
     fn validate(&self) -> Result<(), Error> {
-        if self.identity_seq == 0 {
-            return Err(Error::IdentitySeqZero);
-        }
-
-        check_wire_integer("identity_seq", self.identity_seq)?;
+        self.header.sender.validate()?;
+        check_space_seq("space_seq", self.header.space_seq)?;
 
         if self.wrapped.is_empty() {
             return Err(Error::WrappedKeyEmpty);
@@ -113,23 +178,9 @@ impl Fields<'_> {
         Ok(())
     }
 
-    fn signature_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
+    fn signature_input(&self, space_id: &SpaceId) -> Result<Vec<u8>, Error> {
         let mut writer = Writer::new(labels::KEY_WRAP_SIG)?;
-        writer.uuid(account_id.as_uuid());
-        writer.uuid(self.key_id.as_uuid());
-        writer.u8(self.purpose.id());
-
-        match self.recipient {
-            KeyRecipient::Device { device_id } => {
-                writer.tag(1);
-                writer.uuid(device_id.as_uuid());
-            }
-            KeyRecipient::Recovery => writer.tag(2),
-        }
-
-        writer.u64(self.identity_seq);
-        writer.fixed(self.identity_head.as_bytes());
-        writer.uuid(self.sender.as_uuid());
+        self.header.write(&mut writer, space_id);
         writer.bytes(self.wrapped.as_bytes())?;
         Ok(writer.finish())
     }
@@ -138,38 +189,49 @@ impl Fields<'_> {
 impl KeyWrap {
     fn fields(&self) -> Fields<'_> {
         Fields {
-            key_id: &self.key_id,
-            purpose: self.purpose,
-            recipient: &self.recipient,
-            identity_seq: self.identity_seq,
-            identity_head: &self.identity_head,
-            sender: &self.sender,
+            header: Header {
+                suite: self.suite,
+                key_id: &self.key_id,
+                purpose: self.purpose,
+                recipient: &self.recipient,
+                sender: &self.sender,
+                space_seq: self.space_seq,
+                space_head: &self.space_head,
+            },
             wrapped: &self.wrapped,
         }
     }
 
     /// Shape only: a success says nothing about sender authorization. A
-    /// recipient must separately verify `identity_head`, that `sender` is an
-    /// active device at `identity_seq`, that `key_id` was introduced with this
-    /// `purpose` and is not retired, and the signature.
+    /// recipient must separately verify both heads, that `sender` is an active
+    /// device that has not been revoked since, that `key_id` was introduced with
+    /// this `purpose` and is not retired, and the signature.
     pub fn validate(&self) -> Result<(), Error> {
         self.fields().validate()
     }
 
-    pub fn signature_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
-        self.fields().signature_input(account_id)
+    pub fn signature_input(&self, space_id: &SpaceId) -> Result<Vec<u8>, Error> {
+        self.fields().signature_input(space_id)
+    }
+
+    /// The HPKE `info` `wrapped` was sealed with; a reader opens with it.
+    pub fn hpke_info(&self, space_id: &SpaceId) -> Result<Vec<u8>, Error> {
+        self.fields().header.hpke_info(space_id)
     }
 }
 
 impl UnsignedKeyWrap {
     fn fields(&self) -> Fields<'_> {
         Fields {
-            key_id: &self.key_id,
-            purpose: self.purpose,
-            recipient: &self.recipient,
-            identity_seq: self.identity_seq,
-            identity_head: &self.identity_head,
-            sender: &self.sender,
+            header: Header {
+                suite: self.suite,
+                key_id: &self.key_id,
+                purpose: self.purpose,
+                recipient: &self.recipient,
+                sender: &self.sender,
+                space_seq: self.space_seq,
+                space_head: &self.space_head,
+            },
             wrapped: &self.wrapped,
         }
     }
@@ -178,19 +240,20 @@ impl UnsignedKeyWrap {
         self.fields().validate()
     }
 
-    pub fn signature_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
-        self.fields().signature_input(account_id)
+    pub fn signature_input(&self, space_id: &SpaceId) -> Result<Vec<u8>, Error> {
+        self.fields().signature_input(space_id)
     }
 
     /// Attaches the signature computed over `signature_input`.
     pub fn with_signature(self, signature: Signature) -> KeyWrap {
         KeyWrap {
+            suite: self.suite,
             key_id: self.key_id,
             purpose: self.purpose,
             recipient: self.recipient,
-            identity_seq: self.identity_seq,
-            identity_head: self.identity_head,
             sender: self.sender,
+            space_seq: self.space_seq,
+            space_head: self.space_head,
             wrapped: self.wrapped,
             signature,
         }

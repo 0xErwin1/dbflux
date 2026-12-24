@@ -17,6 +17,9 @@ pub enum Error {
     #[error("invalid collection name {name:?}: it must match [a-z][a-z0-9_]{{0,63}}")]
     InvalidCollectionName { name: String },
 
+    #[error("a local id must be 1 to {limit} bytes, got {len}")]
+    InvalidLocalId { len: usize, limit: usize },
+
     #[error("{what} must be {expected} bytes, got {actual}")]
     WrongLength {
         what: &'static str,
@@ -54,6 +57,9 @@ pub enum Error {
     #[error("identity_seq must be at least 1")]
     IdentitySeqZero,
 
+    #[error("{field} must be at least 1")]
+    SpaceSeqZero { field: &'static str },
+
     #[error("a wrapped key must not be empty")]
     WrappedKeyEmpty,
 
@@ -63,8 +69,8 @@ pub enum Error {
     #[error("a commit carries {count} records, the limit is {limit}")]
     TooManyRecords { count: usize, limit: usize },
 
-    #[error("record {collection}/{record_id} appears twice in one commit")]
-    DuplicateRecordRef { collection: String, record_id: Uuid },
+    #[error("record {record_id} appears twice in one commit")]
+    DuplicateRecordRef { record_id: Uuid },
 
     #[error("a record version must be at least 1")]
     VersionZero,
@@ -81,22 +87,29 @@ pub enum Error {
     #[error("push carries {envelopes} record envelopes for {refs} record refs")]
     PushRecordCountMismatch { envelopes: usize, refs: usize },
 
-    #[error("push has no record envelope for ref {collection}/{record_id}")]
-    PushMissingEnvelope { collection: String, record_id: Uuid },
+    #[error("push has no record envelope for ref {record_id}")]
+    PushMissingEnvelope { record_id: Uuid },
 
-    #[error("record {collection}/{record_id} has version {envelope} but its ref says {reference}")]
+    #[error("record {record_id} has version {envelope} but its ref says {reference}")]
     PushVersionMismatch {
-        collection: String,
         record_id: Uuid,
         envelope: u64,
         reference: u64,
     },
 
     #[error(
-        "record {collection}/{record_id} was written by device {envelope} but the commit's device is {commit}"
+        "record {record_id} was written by account {envelope} but the commit's account is {commit}"
+    )]
+    PushAccountMismatch {
+        record_id: Uuid,
+        envelope: Uuid,
+        commit: Uuid,
+    },
+
+    #[error(
+        "record {record_id} was written by device {envelope} but the commit's device is {commit}"
     )]
     PushDeviceMismatch {
-        collection: String,
         record_id: Uuid,
         envelope: Uuid,
         commit: Uuid,
@@ -111,6 +124,47 @@ pub enum Error {
     #[error("a genesis entry must be signed by the device it introduces")]
     GenesisSignerMismatch,
 
+    #[error("the first entry of a space must be a create entry")]
+    FirstSpaceEntryNotCreate,
+
+    #[error("a create entry is only allowed at seq 1, found at seq {seq}")]
+    SpaceCreateNotFirst { seq: u64 },
+
+    #[error("a revocation carries {count} space cutoffs, the limit is {limit}")]
+    TooManyCutoffs { count: usize, limit: usize },
+
+    #[error("space {space_id} appears twice in one revocation")]
+    DuplicateSpaceCutoff { space_id: Uuid },
+
     #[error("the recovery signer is not allowed for {op}")]
     RecoverySignerNotAllowed { op: &'static str },
+
+    #[error("an origin of {len} bytes exceeds the limit of {limit}")]
+    OriginTooLong { len: usize, limit: usize },
+
+    /// The rejected text is not carried: it can hold user info.
+    #[error("invalid origin: {reason}")]
+    InvalidOrigin { reason: &'static str },
+
+    /// No enrollment code error carries any part of the code.
+    #[error("an enrollment code holds only Crockford base32 characters, hyphens and spaces")]
+    EnrollmentCodeCharacter,
+
+    #[error("an enrollment code has 26 characters, got {len}")]
+    EnrollmentCodeLength { len: usize },
+
+    #[error("the last two bits of an enrollment code must be zero")]
+    EnrollmentCodeTrailingBits,
+
+    #[error("enrollment ciphertext of {len} bytes holds nothing besides the 16-byte tag")]
+    EnrollmentCiphertextTooShort { len: usize },
+
+    #[error("{field} must have a seq of at least 1")]
+    HeadSeqZero { field: &'static str },
+
+    #[error("an enrollment reply names {count} spaces, the limit is {limit}")]
+    TooManySpaces { count: usize, limit: usize },
+
+    #[error("space {space_id} appears twice in one enrollment reply")]
+    DuplicateSpaceHeads { space_id: Uuid },
 }

@@ -1,4 +1,4 @@
-//! Checks shared by the record feed and the identity chain.
+//! Checks shared by the record feed and the chains.
 
 use crate::{bytes::Hash, error::Error, limits::WIRE_INTEGER_LIMIT};
 
@@ -15,6 +15,15 @@ pub(crate) fn validate_chain_link(seq: u64, prev: &Hash) -> Result<(), Error> {
         (false, true) => Err(Error::PrevZeroAfterFirst),
         _ => Ok(()),
     }
+}
+
+/// A pointer into a space chain: at least 1 and below 2^53.
+pub(crate) fn check_space_seq(field: &'static str, value: u64) -> Result<(), Error> {
+    if value == 0 {
+        return Err(Error::SpaceSeqZero { field });
+    }
+
+    check_wire_integer(field, value)
 }
 
 /// `created_at_ms` lies strictly between -2^53 and 2^53.

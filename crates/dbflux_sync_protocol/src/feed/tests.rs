@@ -7,18 +7,17 @@
 
 use super::{Commit, CommitPush, Head, RecordRef, UnsignedCommit};
 use crate::{
-    Ciphertext, CollectionName, Error, Hash, RecordEnvelope, RecordId, Suite,
+    AccountId, Author, Ciphertext, DeviceId, Error, Hash, RecordEnvelope, RecordId, SpaceId, Suite,
     encoding::labels,
     limits::MAX_RECORDS_PER_COMMIT,
     test_support::{
-        account, be32, be64, bei64, cat, device, hash, hex_of, key_id, nonce, positional,
-        signature, string, uuid, uuid_bytes, wire,
+        account, author, author_bytes, be32, be64, bei64, cat, device, hash, hex_of, key_id, nonce,
+        positional, signature, space, string, uuid, uuid_bytes, wire,
     },
 };
 
-fn record_ref(collection: &str, record_id_byte: u8, version: u64) -> RecordRef {
+fn record_ref(record_id_byte: u8, version: u64) -> RecordRef {
     RecordRef {
-        collection: CollectionName::new(collection).unwrap(),
         record_id: RecordId::new(uuid(record_id_byte)),
         version,
         envelope_hash: hash(0x77),
@@ -29,14 +28,11 @@ fn commit() -> Commit {
     Commit {
         seq: 2,
         prev: hash(0x88),
-        identity_seq: 5,
-        identity_head: hash(0x99),
-        device_id: device(),
+        author: author(),
+        space_seq: 4,
+        space_head: hash(0xab),
         created_at_ms: -7,
-        records: vec![
-            record_ref("snippet", 0x22, 3),
-            record_ref("secret", 0x23, 1),
-        ],
+        records: vec![record_ref(0x22, 3), record_ref(0x23, 1)],
         signature: signature(),
     }
 }
@@ -53,9 +49,9 @@ fn unsigned_of(commit: Commit) -> UnsignedCommit {
     UnsignedCommit {
         seq: commit.seq,
         prev: commit.prev,
-        identity_seq: commit.identity_seq,
-        identity_head: commit.identity_head,
-        device_id: commit.device_id,
+        author: commit.author,
+        space_seq: commit.space_seq,
+        space_head: commit.space_head,
         created_at_ms: commit.created_at_ms,
         records: commit.records,
     }
@@ -67,16 +63,14 @@ fn fields() -> Vec<u8> {
         uuid_bytes(0x11),
         be64(2),
         vec![0x88; 32],
-        be64(5),
-        vec![0x99; 32],
-        uuid_bytes(0x44),
+        author_bytes(),
+        be64(4),
+        vec![0xab; 32],
         bei64(-7),
         be32(2),
-        string("snippet"),
         uuid_bytes(0x22),
         be64(3),
         vec![0x77; 32],
-        string("secret"),
         uuid_bytes(0x23),
         be64(1),
         vec![0x77; 32],
@@ -87,7 +81,7 @@ fn fields() -> Vec<u8> {
 fn commit_signature_input_vector() {
     let expected = cat(vec![string("dbflux-sync/v1/commit-sig"), fields()]);
     assert_eq!(
-        hex_of(&commit().signature_input(&account()).unwrap()),
+        hex_of(&commit().signature_input(&space()).unwrap()),
         hex_of(&expected)
     );
 }
@@ -100,15 +94,15 @@ fn commit_hash_input_vector() {
         vec![0x66; 64],
     ]);
     assert_eq!(
-        hex_of(&commit().hash_input(&account()).unwrap()),
+        hex_of(&commit().hash_input(&space()).unwrap()),
         hex_of(&expected)
     );
 }
 
 #[test]
 fn commit_labels_differ_from_record_labels() {
-    let signature_input = commit().signature_input(&account()).unwrap();
-    let hash_input = commit().hash_input(&account()).unwrap();
+    let signature_input = commit().signature_input(&space()).unwrap();
+    let hash_input = commit().hash_input(&space()).unwrap();
     assert!(signature_input.starts_with(&string(labels::COMMIT_SIG)));
     assert!(hash_input.starts_with(&string(labels::COMMIT_HASH)));
     assert_ne!(signature_input[..29], hash_input[..29]);
@@ -118,15 +112,15 @@ fn commit_labels_differ_from_record_labels() {
 fn unsigned_form_agrees_with_the_signed_form() {
     let unsigned = unsigned_of(commit());
     assert_eq!(
-        unsigned.signature_input(&account()).unwrap(),
-        commit().signature_input(&account()).unwrap()
+        unsigned.signature_input(&space()).unwrap(),
+        commit().signature_input(&space()).unwrap()
     );
     assert_eq!(unsigned.with_signature(signature()), commit());
 }
 
 #[test]
 fn changing_any_field_changes_the_signature_input() {
-    let base = commit().signature_input(&account()).unwrap();
+    let base = commit().signature_input(&space()).unwrap();
     let mut variants = Vec::new();
 
     let mut other_seq = commit();
@@ -135,15 +129,27 @@ fn changing_any_field_changes_the_signature_input() {
     let mut other_prev = commit();
     other_prev.prev = hash(0x89);
     variants.push(other_prev);
+    let mut other_account = commit();
+    other_account.author.account_id = AccountId::new(uuid(0x1b));
+    variants.push(other_account);
+    let mut other_device = commit();
+    other_device.author.device_id = DeviceId::new(uuid(0x45));
+    variants.push(other_device);
     let mut other_identity_seq = commit();
-    other_identity_seq.identity_seq = 6;
+    other_identity_seq.author.identity_seq = 6;
     variants.push(other_identity_seq);
     let mut other_identity_head = commit();
-    other_identity_head.identity_head = hash(0x9a);
+    other_identity_head.author.identity_head = hash(0x9a);
     variants.push(other_identity_head);
-    let mut other_device = commit();
-    other_device.device_id = crate::DeviceId::new(uuid(0x45));
-    variants.push(other_device);
+    let mut other_space_seq = commit();
+    other_space_seq.space_seq = 5;
+    variants.push(other_space_seq);
+    let mut other_space_head = commit();
+    other_space_head.space_head = hash(0xac);
+    variants.push(other_space_head);
+    let mut other_record_id = commit();
+    other_record_id.records[0].record_id = RecordId::new(uuid(0x24));
+    variants.push(other_record_id);
     let mut other_time = commit();
     other_time.created_at_ms = 0;
     variants.push(other_time);
@@ -157,9 +163,14 @@ fn changing_any_field_changes_the_signature_input() {
     reordered_records.records.reverse();
     variants.push(reordered_records);
 
+    assert_ne!(
+        commit().signature_input(&SpaceId::new(uuid(0x12))).unwrap(),
+        base
+    );
+
     for (index, variant) in variants.iter().enumerate() {
         assert_ne!(
-            variant.signature_input(&account()).unwrap(),
+            variant.signature_input(&space()).unwrap(),
             base,
             "variant {index}"
         );
@@ -213,7 +224,6 @@ fn more_than_256_records_are_rejected_and_256_are_accepted() {
     let many = |count: usize| -> Vec<RecordRef> {
         (0..count)
             .map(|index| RecordRef {
-                collection: CollectionName::new("snippet").unwrap(),
                 record_id: RecordId::new(uuid::Uuid::from_u128(index as u128 + 1)),
                 version: 1,
                 envelope_hash: hash(1),
@@ -241,39 +251,48 @@ fn more_than_256_records_are_rejected_and_256_are_accepted() {
 }
 
 #[test]
-fn a_duplicate_collection_and_record_id_is_rejected() {
+fn a_duplicate_record_id_is_rejected() {
     let duplicate = Commit {
-        records: vec![
-            record_ref("snippet", 0x22, 1),
-            record_ref("snippet", 0x22, 2),
-        ],
+        records: vec![record_ref(0x22, 1), record_ref(0x22, 2)],
         ..commit()
     };
     assert_eq!(
         duplicate.validate(),
         Err(Error::DuplicateRecordRef {
-            collection: "snippet".to_owned(),
             record_id: uuid(0x22)
         })
     );
 }
 
 #[test]
-fn the_same_record_id_in_two_collections_is_not_a_duplicate() {
-    let two_collections = Commit {
-        records: vec![
-            record_ref("snippet", 0x22, 1),
-            record_ref("secret", 0x22, 1),
-        ],
+fn space_seq_is_at_least_one_and_below_2_pow_53() {
+    let with = |space_seq| Commit {
+        space_seq,
         ..commit()
     };
-    assert_eq!(two_collections.validate(), Ok(()));
+    for space_seq in [1, (1 << 53) - 1] {
+        assert_eq!(with(space_seq).validate(), Ok(()), "{space_seq}");
+    }
+
+    for (space_seq, error) in [
+        (0, Error::SpaceSeqZero { field: "space_seq" }),
+        (
+            1 << 53,
+            Error::IntegerOutOfRange {
+                field: "space_seq",
+                value: 1 << 53,
+            },
+        ),
+    ] {
+        assert_eq!(with(space_seq).validate(), Err(error.clone()));
+        assert_eq!(unsigned_of(with(space_seq)).validate(), Err(error));
+    }
 }
 
 #[test]
 fn a_record_version_of_zero_is_rejected() {
     let zero_version = Commit {
-        records: vec![record_ref("snippet", 0x22, 0)],
+        records: vec![record_ref(0x22, 0)],
         ..commit()
     };
     assert_eq!(zero_version.validate(), Err(Error::VersionZero));
@@ -294,7 +313,10 @@ fn integers_at_or_above_2_pow_53_are_rejected() {
     );
 
     let out_of_range_identity_seq = Commit {
-        identity_seq: 1 << 53,
+        author: Author {
+            identity_seq: 1 << 53,
+            ..author()
+        },
         ..commit()
     };
     assert_eq!(
@@ -306,7 +328,7 @@ fn integers_at_or_above_2_pow_53_are_rejected() {
     );
 
     let out_of_range_version = Commit {
-        records: vec![record_ref("snippet", 0x22, 1 << 53)],
+        records: vec![record_ref(0x22, 1 << 53)],
         ..commit()
     };
     assert_eq!(
@@ -318,11 +340,11 @@ fn integers_at_or_above_2_pow_53_are_rejected() {
     );
 }
 
-const RECORD_REF_JSON: &str = "{\"collection\":\"snippet\",\"record_id\":\"22222222-2222-2222-2222-222222222222\",\"version\":3,\"envelope_hash\":\"d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c=\"}";
+const RECORD_REF_JSON: &str = "{\"record_id\":\"22222222-2222-2222-2222-222222222222\",\"version\":3,\"envelope_hash\":\"d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c=\"}";
 
 #[test]
 fn record_ref_json_wire_shape_is_pinned() {
-    let value = record_ref("snippet", 0x22, 3);
+    let value = record_ref(0x22, 3);
     assert_eq!(serde_json::to_string(&value).unwrap(), RECORD_REF_JSON);
     assert_eq!(
         serde_json::from_str::<RecordRef>(RECORD_REF_JSON).unwrap(),
@@ -330,11 +352,11 @@ fn record_ref_json_wire_shape_is_pinned() {
     );
 }
 
-const COMMIT_JSON: &str = "{\"seq\":1,\"prev\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"identity_seq\":5,\"identity_head\":\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk=\",\"device_id\":\"44444444-4444-4444-4444-444444444444\",\"created_at_ms\":-7,\"records\":[{\"collection\":\"snippet\",\"record_id\":\"22222222-2222-2222-2222-222222222222\",\"version\":3,\"envelope_hash\":\"d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c=\"}],\"signature\":\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZg==\"}";
+const COMMIT_JSON: &str = "{\"seq\":1,\"prev\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"author\":{\"account_id\":\"1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a\",\"device_id\":\"44444444-4444-4444-4444-444444444444\",\"identity_seq\":5,\"identity_head\":\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk=\"},\"space_seq\":4,\"space_head\":\"q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=\",\"created_at_ms\":-7,\"records\":[{\"record_id\":\"22222222-2222-2222-2222-222222222222\",\"version\":3,\"envelope_hash\":\"d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c=\"}],\"signature\":\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZg==\"}";
 
 fn pinned_commit() -> Commit {
     Commit {
-        records: vec![record_ref("snippet", 0x22, 3)],
+        records: vec![record_ref(0x22, 3)],
         ..first_commit()
     }
 }
@@ -381,9 +403,8 @@ fn head_json_wire_shape_is_pinned() {
 
 #[test]
 fn feed_messages_reject_positional_json_arrays() {
-    let value = record_ref("snippet", 0x22, 3);
+    let value = record_ref(0x22, 3);
     let record_ref_array = positional(vec![
-        wire(&value.collection),
         wire(&value.record_id),
         value.version.to_string(),
         wire(&value.envelope_hash),
@@ -398,9 +419,9 @@ fn feed_messages_reject_positional_json_arrays() {
     let commit_array = positional(vec![
         commit.seq.to_string(),
         wire(&commit.prev),
-        commit.identity_seq.to_string(),
-        wire(&commit.identity_head),
-        wire(&commit.device_id),
+        wire(&commit.author),
+        commit.space_seq.to_string(),
+        wire(&commit.space_head),
         commit.created_at_ms.to_string(),
         positional(vec![record_ref_array]),
         wire(&commit.signature),
@@ -422,12 +443,11 @@ fn feed_messages_reject_positional_json_arrays() {
 fn envelope_for(record_ref: &RecordRef) -> RecordEnvelope {
     RecordEnvelope {
         suite: Suite::V1,
-        collection: record_ref.collection.clone(),
         record_id: record_ref.record_id,
         version: record_ref.version,
-        format: 1,
         key_id: key_id(),
         deleted: false,
+        account_id: account(),
         device_id: device(),
         nonce: nonce(),
         ciphertext: Ciphertext::new(vec![0xaa; 272]),
@@ -463,9 +483,7 @@ fn a_push_with_a_missing_or_extra_envelope_is_rejected() {
     );
 
     let mut extra = push();
-    extra
-        .records
-        .push(envelope_for(&record_ref("snippet", 0x30, 1)));
+    extra.records.push(envelope_for(&record_ref(0x30, 1)));
     assert_eq!(
         extra.validate(),
         Err(Error::PushRecordCountMismatch {
@@ -478,21 +496,10 @@ fn a_push_with_a_missing_or_extra_envelope_is_rejected() {
 #[test]
 fn a_push_with_an_envelope_for_another_record_is_rejected() {
     let mut other = push();
-    other.records[1] = envelope_for(&record_ref("secret", 0x99, 1));
+    other.records[1] = envelope_for(&record_ref(0x99, 1));
     assert_eq!(
         other.validate(),
         Err(Error::PushMissingEnvelope {
-            collection: "secret".to_owned(),
-            record_id: uuid(0x23)
-        })
-    );
-
-    let mut other_collection = push();
-    other_collection.records[1] = envelope_for(&record_ref("snippet", 0x23, 1));
-    assert_eq!(
-        other_collection.validate(),
-        Err(Error::PushMissingEnvelope {
-            collection: "secret".to_owned(),
             record_id: uuid(0x23)
         })
     );
@@ -505,7 +512,6 @@ fn a_push_with_a_different_version_is_rejected() {
     assert_eq!(
         wrong.validate(),
         Err(Error::PushVersionMismatch {
-            collection: "snippet".to_owned(),
             record_id: uuid(0x22),
             envelope: 4,
             reference: 3,
@@ -514,13 +520,26 @@ fn a_push_with_a_different_version_is_rejected() {
 }
 
 #[test]
+fn a_push_with_an_envelope_from_another_account_is_rejected() {
+    let mut other = push();
+    other.records[1].account_id = AccountId::new(uuid(0x1b));
+    assert_eq!(
+        other.validate(),
+        Err(Error::PushAccountMismatch {
+            record_id: uuid(0x23),
+            envelope: uuid(0x1b),
+            commit: uuid(0x1a),
+        })
+    );
+}
+
+#[test]
 fn a_push_with_an_envelope_from_another_device_is_rejected() {
     let mut other = push();
-    other.records[1].device_id = crate::DeviceId::new(uuid(0x45));
+    other.records[1].device_id = DeviceId::new(uuid(0x45));
     assert_eq!(
         other.validate(),
         Err(Error::PushDeviceMismatch {
-            collection: "secret".to_owned(),
             record_id: uuid(0x23),
             envelope: uuid(0x45),
             commit: uuid(0x44),
@@ -630,13 +649,19 @@ fn created_at_ms_must_be_strictly_between_minus_and_plus_2_pow_53() {
 }
 
 #[test]
-fn identity_head_is_a_32_byte_wire_field() {
-    let missing = COMMIT_JSON.replacen(
-        "\"identity_head\":\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk=\",",
-        "",
-        1,
-    );
-    assert!(serde_json::from_str::<Commit>(&missing).is_err());
+fn author_and_space_pointer_are_required_wire_fields() {
+    for member in [
+        "\"identity_head\":\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk=\"",
+        "\"space_seq\":4,",
+        "\"space_head\":\"q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=\",",
+    ] {
+        let missing = COMMIT_JSON.replacen(member, "", 1);
+        assert_ne!(missing, COMMIT_JSON);
+        assert!(
+            serde_json::from_str::<Commit>(&missing).is_err(),
+            "{member}"
+        );
+    }
 }
 
 fn commit_with(field: &str, value: &str) -> String {
@@ -681,52 +706,54 @@ fn a_duplicate_key_is_rejected() {
 
 #[test]
 fn identity_seq_must_be_at_least_one() {
-    for identity_seq in [1, 2] {
-        let candidate = Commit {
+    let with = |identity_seq| Commit {
+        author: Author {
             identity_seq,
-            ..commit()
-        };
-        assert_eq!(candidate.validate(), Ok(()), "{identity_seq}");
-    }
-    let zero_identity_seq = Commit {
-        identity_seq: 0,
+            ..author()
+        },
         ..commit()
     };
-    assert_eq!(zero_identity_seq.validate(), Err(Error::IdentitySeqZero));
-    assert_eq!(
-        unsigned_of(zero_identity_seq).validate(),
-        Err(Error::IdentitySeqZero)
-    );
+    for identity_seq in [1, 2] {
+        assert_eq!(with(identity_seq).validate(), Ok(()), "{identity_seq}");
+    }
+    assert_eq!(with(0).validate(), Err(Error::IdentitySeqZero));
+    assert_eq!(unsigned_of(with(0)).validate(), Err(Error::IdentitySeqZero));
+}
+
+fn distinct(start: u8, len: u8) -> Vec<u8> {
+    (start..start + len).collect()
 }
 
 #[test]
 fn distinct_byte_commit_signature_input_vector() {
+    let id = |start| uuid::Uuid::from_slice(&distinct(start, 16)).unwrap();
     let value = Commit {
         seq: 0x000F_EDCB_A987_6543,
         prev: Hash::try_from(
-            (0..32)
-                .map(|index| 0xe0 + index)
+            distinct(0xe0, 31)
+                .into_iter()
+                .chain([0xff])
                 .collect::<Vec<u8>>()
                 .as_slice(),
         )
         .unwrap(),
-        identity_seq: 0x0001_0000_0002_0003,
-        identity_head: Hash::try_from(
-            (0..32u32)
-                .map(|index| ((1 + 3 * index) % 256) as u8)
-                .collect::<Vec<u8>>()
-                .as_slice(),
-        )
-        .unwrap(),
-        device_id: crate::DeviceId::new(
-            uuid::Uuid::from_slice(&(0x40..0x50).collect::<Vec<u8>>()).unwrap(),
-        ),
+        author: Author {
+            account_id: AccountId::new(id(0x60)),
+            device_id: DeviceId::new(id(0x40)),
+            identity_seq: 0x0001_0000_0002_0003,
+            identity_head: Hash::try_from(
+                (0..32u32)
+                    .map(|index| ((1 + 3 * index) % 256) as u8)
+                    .collect::<Vec<u8>>()
+                    .as_slice(),
+            )
+            .unwrap(),
+        },
+        space_seq: 0x0002_0000_0004_0006,
+        space_head: Hash::try_from(distinct(0x70, 32).as_slice()).unwrap(),
         created_at_ms: -((1 << 53) - 1),
         records: vec![RecordRef {
-            collection: CollectionName::new("secret").unwrap(),
-            record_id: RecordId::new(
-                uuid::Uuid::from_slice(&(0xb0..0xc0).collect::<Vec<u8>>()).unwrap(),
-            ),
+            record_id: RecordId::new(id(0xb0)),
             version: 0x1_0000_0005,
             envelope_hash: Hash::try_from(
                 hex::decode("051c334a61788fa6bdd4eb021930475e758ca3bad1e8ff162d445b7289a0b7ce")
@@ -739,22 +766,23 @@ fn distinct_byte_commit_signature_input_vector() {
     };
     assert_eq!(value.validate(), Ok(()));
 
-    let account =
-        crate::AccountId::new(uuid::Uuid::from_slice(&(0x90..0xa0).collect::<Vec<u8>>()).unwrap());
     let expected = concat!(
         "000000196462666c75782d73796e632f76312f636f6d6d69742d736967",
         "909192939495969798999a9b9c9d9e9f",
         "000fedcba9876543",
         "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "606162636465666768696a6b6c6d6e6f",
+        "404142434445464748494a4b4c4d4e4f",
         "0001000000020003",
         "0104070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e",
-        "404142434445464748494a4b4c4d4e4f",
+        "0002000000040006",
+        "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
         "ffe0000000000001",
         "00000001",
-        "00000006736563726574",
         "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
         "0000000100000005",
         "051c334a61788fa6bdd4eb021930475e758ca3bad1e8ff162d445b7289a0b7ce",
     );
-    assert_eq!(hex_of(&value.signature_input(&account).unwrap()), expected);
+    let actual = value.signature_input(&SpaceId::new(id(0x90))).unwrap();
+    assert_eq!(hex_of(&actual), expected);
 }

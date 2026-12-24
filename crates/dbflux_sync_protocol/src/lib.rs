@@ -8,11 +8,11 @@
 //! no randomness and no I/O: it produces the bytes another crate signs or hashes.
 //!
 //! ```
-//! use dbflux_sync_protocol::{encoding::{labels, Writer}, AccountId};
+//! use dbflux_sync_protocol::{encoding::{labels, Writer}, SpaceId};
 //!
 //! # fn main() -> Result<(), dbflux_sync_protocol::Error> {
 //! let mut writer = Writer::new(labels::RECORD_AAD)?;
-//! writer.uuid(AccountId::new(uuid::Uuid::nil()).as_uuid());
+//! writer.uuid(SpaceId::new(uuid::Uuid::nil()).as_uuid());
 //! assert!(writer.finish().starts_with(&[0, 0, 0, 25]));
 //! # Ok(())
 //! # }
@@ -25,27 +25,39 @@ mod wire;
 mod numeric;
 mod validate;
 
+pub mod author;
 pub mod bytes;
 pub mod encoding;
+pub mod enrollment;
 pub mod error;
 pub mod feed;
 pub mod identity;
 pub mod ids;
 pub mod key_wrap;
 pub mod limits;
+pub mod login;
 pub mod record;
+pub mod space;
 pub mod suite;
 
 #[cfg(test)]
 mod test_support;
 
-pub use bytes::{Ciphertext, Hash, Nonce, PublicKey, Signature, WrappedKey};
+pub use author::Author;
+pub use bytes::{Challenge, Ciphertext, Hash, Nonce, PublicKey, Signature, WrappedKey};
+pub use enrollment::{
+    EnrollmentCode, EnrollmentKind, EnrollmentReply, EnrollmentRequest, SealedEnrollment,
+    SpaceHeads,
+};
 pub use error::Error;
 pub use feed::{Commit, CommitPush, Head, RecordRef, UnsignedCommit};
 pub use identity::{
-    DeviceEntry, DeviceRole, IdentityEntry, IdentityOp, KeyPurpose, Signer, UnsignedIdentityEntry,
+    DeviceEntry, DeviceRole, IdentityEntry, IdentityOp, Signer, SpaceCutoff,
+    UnacceptedIdentityEntry, UnacceptedOp, UnsignedIdentityEntry,
 };
-pub use ids::{AccountId, CollectionName, DeviceId, KeyId, RecordId};
-pub use key_wrap::{KeyRecipient, KeyWrap, UnsignedKeyWrap};
-pub use record::{RecordEnvelope, UnsignedRecordEnvelope};
+pub use ids::{AccountId, CollectionName, DeviceId, KeyId, LocalId, RecordId, RequestId, SpaceId};
+pub use key_wrap::{KeyRecipient, KeyWrap, UnsealedKeyWrap, UnsignedKeyWrap};
+pub use login::{Login, Origin, UnsignedLogin};
+pub use record::{RecordEnvelope, RecordHeader, UnsignedRecordEnvelope};
+pub use space::{KeyPurpose, SpaceEntry, SpaceOp, UnsignedSpaceEntry};
 pub use suite::Suite;
