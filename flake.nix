@@ -45,7 +45,7 @@
           # Import default.nix with crane support
           dbflux = import ./default.nix {
             inherit pkgs craneLib;
-            version = "0.13.0-dev.0";
+            version = "0.13.0-rc.0";
           };
 
           # Source build (current behavior, compiles locally via crane).
@@ -55,7 +55,7 @@
           # display inputs the desktop build does; see nix/server.nix.
           dbfluxServer = pkgs.callPackage ./nix/server.nix {
             inherit craneLib;
-            version = "0.13.0-dev.0";
+            version = "0.13.0-rc.0";
             src = dbflux.fullSrc;
           };
 
@@ -63,7 +63,7 @@
           # nothing but tokio and the linker; see nix/agent.nix.
           dbfluxAgent = pkgs.callPackage ./nix/agent.nix {
             inherit craneLib;
-            version = "0.13.0-dev.0";
+            version = "0.13.0-rc.0";
             src = dbflux.fullSrc;
           };
 
