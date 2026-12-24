@@ -582,6 +582,7 @@ crates/
     src/dbml.rs             # DBML 내보내기 (3가지 범위: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL 내보내기: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (같은 3가지 범위)
   dbflux_sync_protocol/      # 실험적 동기화 기능의 와이어 계약(메시지, 정규 인코딩, 테스트 벡터). 애플리케이션은 아직 사용하지 않음
+  dbflux_sync_verify/        # 해당 계약의 여러 메시지에 걸친 규칙(체인, 피드, 키 래핑)을 해시 및 서명과 함께 검증. 애플리케이션은 아직 사용하지 않음
   dbflux_test_support/       # 통합 테스트용 Docker 컨테이너 및 픽스처
     src/containers.rs       # Docker 컨테이너 수명 주기 (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # 테스트 픽스처 헬퍼

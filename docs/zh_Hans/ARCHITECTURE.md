@@ -590,6 +590,7 @@ crates/
     src/dbml.rs             # DBML 导出（3 种范围：FocalTable、Subgraph、FullSchema）
     src/sql.rs              # SQL DDL 导出：CREATE TABLE + ALTER TABLE ADD CONSTRAINT（同样 3 种范围）
   dbflux_sync_protocol/      # 实验性同步功能的线路契约（消息、规范编码、测试向量）；应用程序暂未使用
+  dbflux_sync_verify/        # 校验该契约中涉及多条消息的规则（链、记录流、密钥封装）及其哈希与签名；应用程序暂未使用
   dbflux_test_support/       # 用于集成测试的 Docker 容器与固件（Fixture）
     src/containers.rs       # Docker 容器生命周期（Postgres、MySQL、MongoDB、Redis、DynamoDB Local）
     src/fixtures.rs         # 固件辅助函数
