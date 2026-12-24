@@ -4,6 +4,8 @@ All notable changes to DBFlux will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
 ### Added
 
 * **Headless server** — `dbflux-server` runs DBFlux on a Linux machine with no desktop: the headless `query`, `run`, `export` and `mcp` commands, and a `daemon` that keeps its own connections, encrypted store and audit log. AI agents on the server reach the daemon through `dbflux-agent`, and your desktop links to it over SSH. The binary contains no UI, display-server or font code, and applies the same policy and redaction as `dbflux`. See `docs/HEADLESS_SERVER.md` (#1521).
