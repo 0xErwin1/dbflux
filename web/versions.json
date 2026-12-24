@@ -6,12 +6,12 @@
   },
   {
     "id": "v0.13",
-    "ref": "release/v0.13"
+    "ref": "release/v0.13",
+    "current": true
   },
   {
     "id": "v0.12",
-    "ref": "release/v0.12",
-    "current": true
+    "ref": "release/v0.12"
   },
   {
     "id": "v0.11",
