@@ -46,8 +46,8 @@ mod test_support;
 pub use author::Author;
 pub use bytes::{Challenge, Ciphertext, Hash, Nonce, PublicKey, Signature, WrappedKey};
 pub use enrollment::{
-    EnrollmentCode, EnrollmentKind, EnrollmentReply, EnrollmentRequest, SealedEnrollment,
-    SpaceHeads,
+    DeviceName, DeviceSystem, EnrollmentCode, EnrollmentKind, EnrollmentReply, EnrollmentRequest,
+    SealedEnrollment, SpaceHeads,
 };
 pub use error::Error;
 pub use feed::{Commit, CommitPush, Head, RecordRef, UnsignedCommit};

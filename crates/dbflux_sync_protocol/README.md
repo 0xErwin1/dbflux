@@ -748,15 +748,38 @@ Both messages travel as a sealed enrollment:
 Each message has its own key and label, so a server cannot return a request as
 its reply.
 
-**Request.** A JSON object with one field, `device` (`DeviceEntry`). The new device leaves it with
-the server, without a login. The server stores at most one request and one reply
+**Request.** A JSON object:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `device` | `DeviceEntry` | |
+| `name` | `string` | Name the device gives itself, 1 to 64 bytes |
+| `system` | `string` | `linux`, `macos`, `windows` or `other` |
+
+The sealed plaintext is `u32` JSON length, the JSON, then zero bytes up to 512
+bytes, so the ciphertext of every request has 528 bytes and the server does not
+learn the length of the name. A receiver rejects any other length before it
+tries to open it, and then a plaintext whose padding is not zero or whose
+length field does not fit.
+
+The name must not contain control characters, start or end with white space, or
+contain U+00AD, U+061C, U+180E, U+200B to U+200F, U+2028 to U+202E, U+2060 to
+U+206F, U+FEFF, U+FFF9 to U+FFFB or U+E0000 to U+E007F. Those are invisible or
+change how the text around them reads, and an app shows the name where a person
+decides whether to trust the device. A receiver rejects a request that breaks
+these rules.
+
+The new device leaves its request with the server, without a login. The server stores at most one request and one reply
 per `request_id`, does not replace either, and deletes both after 10 minutes.
 
 **Approval.** On an active device the user enters the code. The device derives
 the id and the keys, fetches the request and opens it. If it does not open, the
-code was mistyped or the server changed the request, and nothing is added. Then
-the device appends `add_device` with that `DeviceEntry`, wraps the keys of every
-space of the account to it, and leaves the reply. An approval that was
+code was mistyped or the server changed the request, and nothing is added. The
+device shows the name, the system and the `device_id`, and the user confirms.
+The name and the system are only what the other side says: the user compares the
+`device_id` with the one the new device shows. Then the device appends
+`add_device` with that `DeviceEntry`, wraps the keys of every space of the
+account to it, and leaves the reply. An approval that was
 interrupted is repeated with the same code: a device that is already active with
 exactly that `DeviceEntry` is not added again, and a stored reply that opens and
 names this account with heads of its own chains is the device's own, so the
@@ -822,7 +845,8 @@ to it again.
 | Spaces of one account | 256 |
 | Wrapped key | 1 KiB |
 | Origin of a login | 255 bytes |
-| Ciphertext of an enrollment request | 17 bytes to 1 KiB |
+| Ciphertext of an enrollment request | exactly 528 bytes |
+| Device name | 64 bytes |
 | Ciphertext of an enrollment reply | 17 bytes to 64 KiB |
 | Spaces in an enrollment reply | 256 |
 

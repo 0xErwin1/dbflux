@@ -6,8 +6,8 @@
 )]
 
 use super::{
-    EnrollmentCode, EnrollmentKind, EnrollmentReply, EnrollmentRequest, SealedEnrollment,
-    SpaceHeads, request_id_info,
+    DeviceName, DeviceSystem, EnrollmentCode, EnrollmentKind, EnrollmentReply, EnrollmentRequest,
+    SealedEnrollment, SpaceHeads, request_id_info,
 };
 use crate::{
     Ciphertext, DeviceEntry, DeviceRole, Error, Hash, Head, RequestId, SpaceId, Suite,
@@ -174,35 +174,41 @@ fn associated_data_vectors() {
     }
 }
 
-const KINDS: [EnrollmentKind; 2] = [EnrollmentKind::Request, EnrollmentKind::Reply];
-
 #[test]
-fn a_sealed_ciphertext_holds_more_than_the_tag() {
-    for kind in KINDS {
-        for len in [0, 15, 16] {
-            assert_eq!(
-                sealed(len).validate(kind),
-                Err(Error::EnrollmentCiphertextTooShort { len })
-            );
-        }
-        assert_eq!(sealed(17).validate(kind), Ok(()));
+fn a_sealed_reply_holds_more_than_the_tag_and_at_most_64_kib() {
+    let kind = EnrollmentKind::Reply;
+
+    for len in [0, 15, 16] {
+        assert_eq!(
+            sealed(len).validate(kind),
+            Err(Error::EnrollmentCiphertextTooShort { len })
+        );
     }
+
+    assert_eq!(sealed(17).validate(kind), Ok(()));
+    assert_eq!(sealed(65_536).validate(kind), Ok(()));
+    assert_eq!(
+        sealed(65_537).validate(kind),
+        Err(Error::CiphertextTooLarge {
+            len: 65_537,
+            limit: 65_536
+        })
+    );
 }
 
+/// One size for every request, so the server learns nothing about the name.
 #[test]
-fn the_ciphertext_limit_depends_on_the_kind() {
-    let cases = [
-        (EnrollmentKind::Request, 1024),
-        (EnrollmentKind::Reply, 65_536),
-    ];
+fn a_sealed_request_has_one_size() {
+    let kind = EnrollmentKind::Request;
+    assert_eq!(sealed(528).validate(kind), Ok(()));
 
-    for (kind, limit) in cases {
-        assert_eq!(sealed(limit).validate(kind), Ok(()));
+    for actual in [0, 16, 17, 272, 527, 529, 784, 1024] {
         assert_eq!(
-            sealed(limit + 1).validate(kind),
-            Err(Error::CiphertextTooLarge {
-                len: limit + 1,
-                limit
+            sealed(actual).validate(kind),
+            Err(Error::WrongLength {
+                what: "enrollment request ciphertext",
+                expected: 528,
+                actual,
             })
         );
     }
@@ -406,22 +412,165 @@ fn sealed_enrollment_json_is_pinned_and_strict() {
     );
 }
 
-#[test]
-fn request_json_is_pinned_and_strict() {
-    let value = EnrollmentRequest {
+fn request(name: &str, system: DeviceSystem) -> EnrollmentRequest {
+    EnrollmentRequest {
         device: DeviceEntry {
             device_id: device(),
             sign_public: public_key(0),
             kem_public: public_key(0),
             role: DeviceRole::Full,
         },
-    };
+        name: DeviceName::new(name).unwrap(),
+        system,
+    }
+}
+
+#[test]
+fn request_json_is_pinned_and_strict() {
     let entry = format!(
         r#"{{"device_id":"44444444-4444-4444-4444-444444444444","sign_public":"{key}","kem_public":"{key}","role":1}}"#,
         key = zero_base64()
     );
 
-    assert_strict(&value, &[("device", entry)]);
+    assert_strict(
+        &request("thinkpad", DeviceSystem::Linux),
+        &[
+            ("device", entry),
+            ("name", r#""thinkpad""#.to_owned()),
+            ("system", r#""linux""#.to_owned()),
+        ],
+    );
+}
+
+/// The longest request, with every character of the name escaped as `\uXXXX`,
+/// fits the padded plaintext after its 4-byte length.
+#[test]
+fn the_longest_request_fits_its_padded_plaintext() {
+    let name = "\u{e9}".repeat(32);
+    let json = wire(&request(&name, DeviceSystem::Windows)).replace('\u{e9}', "\\u00e9");
+    assert_eq!(
+        serde_json::from_str::<EnrollmentRequest>(&json).unwrap(),
+        request(&name, DeviceSystem::Windows)
+    );
+    assert!(4 + json.len() <= 528 - 16, "{}", json.len());
+}
+
+#[test]
+fn a_device_name_is_1_to_64_bytes() {
+    for name in ["a", &"a".repeat(64), &"\u{e9}".repeat(32)] {
+        assert_eq!(DeviceName::new(name).unwrap().as_str(), name);
+    }
+
+    for (name, len) in [("", 0), (&*"a".repeat(65), 65), (&*"\u{e9}".repeat(33), 66)] {
+        assert_eq!(
+            DeviceName::new(name),
+            Err(Error::DeviceNameLength { len, limit: 64 })
+        );
+    }
+}
+
+/// The name is shown where a person approves the device, so it cannot hide,
+/// reorder or break the text around it.
+#[test]
+fn a_device_name_holds_only_visible_characters() {
+    for name in [
+        "Ana's MacBook (2)",
+        "port\u{e1}til",
+        "\u{5de5}\u{4f5c}",
+        "\u{1f4bb}",
+    ] {
+        assert_eq!(DeviceName::new(name).unwrap().as_str(), name);
+    }
+
+    let rejected = [
+        '\0',
+        '\t',
+        '\n',
+        '\r',
+        '\u{1b}',
+        '\u{7f}',
+        '\u{85}',
+        '\u{ad}',
+        '\u{61c}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200d}',
+        '\u{200f}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202a}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{206f}',
+        '\u{feff}',
+        '\u{fff9}',
+        '\u{fffb}',
+        '\u{e0001}',
+        '\u{e007f}',
+    ];
+
+    for character in rejected {
+        assert_eq!(
+            DeviceName::new(format!("a{character}b")),
+            Err(Error::DeviceNameCharacter),
+            "{character:?}"
+        );
+    }
+}
+
+#[test]
+fn a_device_name_has_no_space_at_its_ends() {
+    assert!(DeviceName::new("a b").is_ok());
+
+    for name in [" ", " a", "a ", "\u{a0}a", "a\u{3000}"] {
+        assert_eq!(
+            DeviceName::new(name),
+            Err(Error::DeviceNameOuterSpace),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn a_device_name_is_checked_when_it_is_read() {
+    assert_eq!(
+        serde_json::from_str::<DeviceName>(r#""desk-pc""#).unwrap(),
+        DeviceName::new("desk-pc").unwrap()
+    );
+
+    for text in [r#""""#, r#""a\u202eb""#, r#"" a""#, "1", "null"] {
+        assert!(serde_json::from_str::<DeviceName>(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_device_system_is_one_of_four_words() {
+    let cases = [
+        (DeviceSystem::Linux, r#""linux""#),
+        (DeviceSystem::Macos, r#""macos""#),
+        (DeviceSystem::Windows, r#""windows""#),
+        (DeviceSystem::Other, r#""other""#),
+    ];
+
+    for (system, json) in cases {
+        assert_eq!(wire(&system), json);
+        assert_eq!(serde_json::from_str::<DeviceSystem>(json).unwrap(), system);
+    }
+
+    for text in [
+        r#""Linux""#,
+        r#""""#,
+        r#""freebsd""#,
+        r#"{"linux":null}"#,
+        "0",
+    ] {
+        assert!(
+            serde_json::from_str::<DeviceSystem>(text).is_err(),
+            "{text}"
+        );
+    }
 }
 
 #[test]

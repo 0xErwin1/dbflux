@@ -159,6 +159,19 @@ pub enum Error {
     #[error("enrollment ciphertext of {len} bytes holds nothing besides the 16-byte tag")]
     EnrollmentCiphertextTooShort { len: usize },
 
+    /// No device name error carries the name: only the sealed request may.
+    #[error("a device name must be 1 to {limit} bytes, got {len}")]
+    DeviceNameLength { len: usize, limit: usize },
+
+    #[error("a device name cannot hold control, line separator or invisible format characters")]
+    DeviceNameCharacter,
+
+    #[error("a device name cannot start or end with a space")]
+    DeviceNameOuterSpace,
+
+    #[error("a device system must be linux, macos, windows or other")]
+    UnknownDeviceSystem,
+
     #[error("{field} must have a seq of at least 1")]
     HeadSeqZero { field: &'static str },
 

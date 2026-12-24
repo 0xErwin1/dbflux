@@ -27,8 +27,12 @@ pub const MAX_WRAPPED_KEY_BYTES: usize = 1024;
 /// Origin of a login, in bytes.
 pub const MAX_ORIGIN_BYTES: usize = 255;
 
-/// Ciphertext of an enrollment request: 1 KiB.
-pub const MAX_ENROLLMENT_REQUEST_CIPHERTEXT_BYTES: usize = 1024;
+/// Ciphertext of every enrollment request: two padding blocks and the tag.
+pub const ENROLLMENT_REQUEST_CIPHERTEXT_BYTES: usize =
+    2 * PADDING_BLOCK_BYTES + CIPHERTEXT_TAG_BYTES;
+
+/// Name a device gives itself, in bytes.
+pub const MAX_DEVICE_NAME_BYTES: usize = 64;
 
 /// Ciphertext of an enrollment reply: 64 KiB.
 pub const MAX_ENROLLMENT_REPLY_CIPHERTEXT_BYTES: usize = 64 * 1024;

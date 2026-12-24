@@ -1,8 +1,10 @@
 //! Enrollment (README "Enrollment").
 
 mod code;
+mod device;
 
 pub use code::EnrollmentCode;
+pub use device::{DeviceName, DeviceSystem};
 
 use std::collections::HashSet;
 
@@ -14,8 +16,8 @@ use crate::{
     identity::DeviceEntry,
     ids::{AccountId, RequestId, SpaceId},
     limits::{
-        CIPHERTEXT_TAG_BYTES, MAX_ENROLLMENT_REPLY_CIPHERTEXT_BYTES,
-        MAX_ENROLLMENT_REQUEST_CIPHERTEXT_BYTES, MAX_SPACES_PER_ENROLLMENT_REPLY,
+        CIPHERTEXT_TAG_BYTES, ENROLLMENT_REQUEST_CIPHERTEXT_BYTES,
+        MAX_ENROLLMENT_REPLY_CIPHERTEXT_BYTES, MAX_SPACES_PER_ENROLLMENT_REPLY,
     },
     suite::Suite,
 };
@@ -32,13 +34,6 @@ impl EnrollmentKind {
         match self {
             EnrollmentKind::Request => labels::ENROLL_REQUEST,
             EnrollmentKind::Reply => labels::ENROLL_REPLY,
-        }
-    }
-
-    fn max_ciphertext_bytes(self) -> usize {
-        match self {
-            EnrollmentKind::Request => MAX_ENROLLMENT_REQUEST_CIPHERTEXT_BYTES,
-            EnrollmentKind::Reply => MAX_ENROLLMENT_REPLY_CIPHERTEXT_BYTES,
         }
     }
 
@@ -73,21 +68,15 @@ object_struct! {
 }
 
 impl SealedEnrollment {
-    /// A ciphertext longer than its tag and within the limit of `kind`, which
-    /// the reader knows from where it fetched the message.
+    /// The length of the ciphertext follows the rule of `kind`, which the
+    /// reader knows from where it fetched the message.
     pub fn validate(&self, kind: EnrollmentKind) -> Result<(), Error> {
         let len = self.ciphertext.len();
-        let limit = kind.max_ciphertext_bytes();
 
-        if len > limit {
-            return Err(Error::CiphertextTooLarge { len, limit });
+        match kind {
+            EnrollmentKind::Request => check_request_length(len),
+            EnrollmentKind::Reply => check_reply_length(len),
         }
-
-        if len <= CIPHERTEXT_TAG_BYTES {
-            return Err(Error::EnrollmentCiphertextTooShort { len });
-        }
-
-        Ok(())
     }
 
     pub fn associated_data(&self, kind: EnrollmentKind) -> Result<Vec<u8>, Error> {
@@ -95,11 +84,40 @@ impl SealedEnrollment {
     }
 }
 
+/// A request is padded to one size, so its length says nothing about the name.
+fn check_request_length(len: usize) -> Result<(), Error> {
+    if len != ENROLLMENT_REQUEST_CIPHERTEXT_BYTES {
+        return Err(Error::WrongLength {
+            what: "enrollment request ciphertext",
+            expected: ENROLLMENT_REQUEST_CIPHERTEXT_BYTES,
+            actual: len,
+        });
+    }
+
+    Ok(())
+}
+
+fn check_reply_length(len: usize) -> Result<(), Error> {
+    let limit = MAX_ENROLLMENT_REPLY_CIPHERTEXT_BYTES;
+
+    if len > limit {
+        return Err(Error::CiphertextTooLarge { len, limit });
+    }
+
+    if len <= CIPHERTEXT_TAG_BYTES {
+        return Err(Error::EnrollmentCiphertextTooShort { len });
+    }
+
+    Ok(())
+}
+
 object_struct! {
-    /// The plaintext of a request.
+    /// The JSON of a request. Its name and system are claims of the device.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct EnrollmentRequest {
         pub device: DeviceEntry,
+        pub name: DeviceName,
+        pub system: DeviceSystem,
     }
 }
 
