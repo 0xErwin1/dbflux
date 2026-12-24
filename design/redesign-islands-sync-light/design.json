@@ -49,7 +49,7 @@
       "title": "Settings › Sync, on",
       "tradeoff": "Everything on one page, drawn taller than the other window; in the app it scrolls.",
       "width": 1320,
-      "height": 1080
+      "height": 1110
     },
     {
       "file": "08-isl-light-section-states.html",
@@ -99,6 +99,13 @@
       "tradeoff": "Only your snippets carry a lock; built-ins look and behave as today.",
       "width": 1920,
       "height": 1040
+    },
+    {
+      "file": "15-isl-light-sync-kinds.html",
+      "title": "Choose what is synced",
+      "tradeoff": "Turning off asks first; turning on asks only when the devices differ.",
+      "width": 1360,
+      "height": 2252
     }
   ]
 }
