@@ -1,13 +1,13 @@
 {
-  version = "0.12.1";
+  version = "0.13.0-rc.0";
   artifacts = {
     "x86_64-linux" = {
-      url = "https://github.com/0xErwin1/dbflux/releases/download/v0.12.1/dbflux-linux-amd64.tar.gz";
-      hash = "sha256-yWpSpAdode0m4z20NYOE7C0M9feP1yI+qjugl3vOenI=";
+      url = "https://github.com/0xErwin1/dbflux/releases/download/v0.13.0-rc.0/dbflux-linux-amd64.tar.gz";
+      hash = "sha256-9CEoli6ZDpXiuejrJgEbuu2BP3AHRx/64mR4GIR7F30=";
     };
     "aarch64-linux" = {
-      url = "https://github.com/0xErwin1/dbflux/releases/download/v0.12.1/dbflux-linux-arm64.tar.gz";
-      hash = "sha256-g94PLXlty9/k1Zcx/a4QIoewZmbc3U5efawSunMG3uA=";
+      url = "https://github.com/0xErwin1/dbflux/releases/download/v0.13.0-rc.0/dbflux-linux-arm64.tar.gz";
+      hash = "sha256-AKCNKuA0xw/dogFUq48x4PLaK12Z7yQmsPWzVe9C1CI=";
     };
   };
 }
