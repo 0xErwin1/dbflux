@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 #
 # This file replaces the settings in the CodeRabbit web app; they are not merged.
-# CI already enforces formatting, clippy and the contracts in `scripts/lint.py`.
+# On pull requests to `main`, CI already enforces formatting, clippy and the contracts in `scripts/lint.py`.
 # Instructions here cover only what those checks cannot judge.
 language: "en-US"
 
@@ -29,10 +29,10 @@ reviews:
   path_instructions:
     - path: "crates/**/*.rs"
       instructions: |-
-        CI enforces rustfmt, clippy (`unwrap_used`, `expect_used`,
+        On pull requests to `main`, CI enforces rustfmt, clippy (`unwrap_used`, `expect_used`,
         `indexing_slicing`, `let_underscore_must_use`, `too_many_lines`,
         `self_named_module_files`), file size and test placement. Do not
-        comment on those, and do not ask to split or move code that the pull
+        comment on those there. Never ask to split or move code that the pull
         request only extends.
         Review for:
         - Errors that never reach the caller, the user or the audit trail,
@@ -95,12 +95,14 @@ reviews:
           changes need a new migration and a test that upgrades existing data.
         - Multi-statement writes that must succeed together need a
           transaction.
-        - Stable, RC and nightly builds can open the same database; flag
-          changes that make it unreadable to an older build.
+        - Stable and RC builds share a database, and nightly can opt in; flag
+          changes that make it unreadable to an older build unless the
+          documentation says so.
     - path: "docs/**/*.md"
       instructions: |-
-        CI checks that translations change with their English page and keep
-        its structure. Do not comment on that or on prose style.
+        On pull requests to `main`, CI checks that translations change with
+        their English page and keep its structure. Do not comment on that
+        there, and never on prose style.
         - Check that commands, settings, defaults and limits match the code.
         - In translations, flag a changed meaning, not wording preferences.
         - Diagrams must use mermaid fences, not ASCII art.
@@ -113,7 +115,7 @@ reviews:
         - Require the minimum token permissions for each job.
         - Flag untrusted `${{ }}` expressions inside `run:` scripts, and
           pull request code that runs with secrets or write tokens.
-    - path: "web/**/*.{ts,astro,mjs}"
+    - path: "web/**/*.{ts,astro}"
       instructions: |-
         - Flag hardcoded site or docs URLs. Pages must link through
           `docsUrl()` and `siteUrl()` so `DOCS_MODE` keeps working.
@@ -129,15 +131,14 @@ reviews:
     - path: "web/versions.json"
       instructions: |-
         - Entries are git refs at minor-series granularity.
-          The first entry is the current release, served unprefixed.
+          The entry with `"current": true` is the current release, served
+          unprefixed. Order only sets the version selector.
 
   auto_approvals:
     enabled: true
     min_blocking_severity: "major"
 
   pre_merge_checks:
-    docstrings:
-      mode: "off"
     custom_checks:
       - name: "Regression test for behavior changes"
         mode: "warning"
@@ -150,10 +151,12 @@ reviews:
         mode: "warning"
         uses_linked_issues: false
         instructions: |-
-          Pass if the pull request adds no new screen, dialog, section, control
-          or layout, or if its description names the approved artboard under
-          `design/`. A defect fix, or one more entry in an existing menu or
-          dropdown, passes.
+          Pass if the pull request adds no new screen, document, dialog,
+          wizard step or section, no new or moved control, no layout change
+          and no new empty, loading or error state, or if its description
+          names the approved artboard under `design/`. A defect fix that does
+          not alter what the user sees, or one more entry in an existing menu
+          or dropdown, passes.
           Fail otherwise, and name the new UI.
 
 knowledge_base:
