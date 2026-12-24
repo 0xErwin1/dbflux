@@ -3,6 +3,7 @@
 //! reported by the statement that reached for it, never by the call that
 //! created the session.
 
+use dbflux_core::{DaemonEgressMode, StreamDialer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -26,6 +27,9 @@ pub(super) struct OperatorSession {
     /// The operator uid that opened it, for the per-uid session cap.
     pub(super) uid: u32,
     pub(super) connection: tokio::sync::Mutex<Option<Arc<dyn Connection>>>,
+    /// What the connection needs alive besides itself: the forwarding port of
+    /// a relaxed hop. It goes with the session.
+    pub(super) lease: std::sync::Mutex<Option<Arc<dyn StreamDialer>>>,
     /// How many of this session's statements are in flight: a cancel reports
     /// the statement's own state — idle, starting, dispatched — instead of
     /// inferring it from the connection slot's population.
@@ -92,7 +96,7 @@ impl OperatorServer {
                 format!("no profile with id {profile_id}"),
             ));
         };
-        refuse_unavailable_egress(&self.state, &profile)?;
+        refuse_unavailable_egress(&self.state, &profile, self.egress_mode)?;
 
         let session_id = Uuid::new_v4().to_string();
         let session = Arc::new(OperatorSession {
@@ -100,6 +104,7 @@ impl OperatorServer {
             owner: identity.connection_id,
             uid: identity.uid,
             connection: tokio::sync::Mutex::new(None),
+            lease: std::sync::Mutex::new(None),
             in_flight: AtomicUsize::new(0),
             cursors: std::sync::Mutex::new(Default::default()),
             challenges: std::sync::Mutex::new(Default::default()),
@@ -278,10 +283,15 @@ impl OperatorServer {
         if let Some(connection) = slot.as_ref() {
             return Ok(Arc::clone(connection));
         }
-        refuse_unavailable_egress(&self.state, profile)?;
-        refuse_hop_egress(&self.state, profile)?;
+        refuse_unavailable_egress(&self.state, profile, self.egress_mode)?;
+        refuse_hop_egress(&self.state, profile, self.egress_mode)?;
         let requester = super::audit::operator_actor(session.uid);
-        let connection = connect_profile(&self.state, &self.store, profile, &requester).await?;
+        let (connection, lease) =
+            connect_profile(&self.state, &self.store, profile, &requester).await?;
+        *session
+            .lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = lease;
         *slot = Some(Arc::clone(&connection));
         Ok(connection)
     }
@@ -328,21 +338,22 @@ fn refuse_session_over_cap(
 fn refuse_unavailable_egress(
     state: &ServerState,
     profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
 ) -> Result<(), ChannelError> {
-    crate::daemon::egress::check_available(profile).map_err(|refusal| {
-        ChannelError::new(
-            error_code::DRIVER_UNAVAILABLE,
-            refusal.routed_through(&state.driver_registry).to_string(),
-        )
-    })
+    crate::daemon::egress::check_served(&state.driver_registry, profile, mode)
+        .map_err(|reason| ChannelError::new(error_code::DRIVER_UNAVAILABLE, reason))
 }
 
 /// A profile that goes through a proxy or an SSH tunnel is served only when
 /// the daemon can hand its driver a stream for the hop: a listener on a local
 /// port is never opened (C6), and a direct connection would skip the hop the
 /// profile asked for.
-fn refuse_hop_egress(state: &ServerState, profile: &ConnectionProfile) -> Result<(), ChannelError> {
-    crate::daemon::egress::check_hop_egress(&state.driver_registry, profile)
+fn refuse_hop_egress(
+    state: &ServerState,
+    profile: &ConnectionProfile,
+    mode: DaemonEgressMode,
+) -> Result<(), ChannelError> {
+    crate::daemon::egress::check_hop_egress_in(&state.driver_registry, profile, mode)
         .map_err(|refusal| ChannelError::new(error_code::EGRESS_UNVERIFIABLE, refusal.to_string()))
 }
 

@@ -96,6 +96,7 @@ embedded_icons! {
     Laptop => "icons/ui/laptop.svg",
     Link => "icons/ui/link.svg",
     Shield => "icons/ui/shield.svg",
+    ShieldOff => "icons/ui/shield-off.svg",
     Terminal => "icons/ui/terminal.svg",
     Trash2 => "icons/ui/trash-2.svg",
     ArrowRight => "icons/ui/arrow-right.svg",

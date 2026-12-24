@@ -70,6 +70,7 @@
 - `$currentOp` 需要 `inprog` 权限，在 Atlas 集群上则需要 `clusterMonitor` 角色。权限不足时，`fetch_inspector_snapshot("mongo.current_op")` 会返回空结果集。
 - 不支持查询取消（未设置 `QUERY_CANCELLATION`）。
 - 不支持 `RETURNING`；变更能力在能力层面也报告不支持批量插入、批量更新与批量删除（`supports_batch`、`supports_bulk_update`、`supports_bulk_delete` 均为 `false`），即便生成器能生成 `updateMany`/`deleteMany` 文本。
+- 处于严格出口模式的无头服务器不提供 MongoDB 服务。[宽松模式](../../HEADLESS_SERVER.md#egress-mode)下则提供；位于 SSH 隧道或代理之后的 URI 配置仍会被拒绝，位于其后的主机加端口配置使用一个本地端口，服务器上的任何本地用户都能访问它。
 - 解析器的覆盖范围有意限定在上面列出的受支持方法集，而非完整的交互式 shell 语言；`distinct` 未作为查询能力呈现（`supports_distinct: false`）。
 - 在查询能力层面不支持 join、子查询、union、CTE、窗口函数与 `EXPLAIN`。
 - 事务在能力层面被声明为支持（`supports_transactions: true`），但不支持隔离级别、保存点、嵌套事务与可延迟（deferrable）事务。

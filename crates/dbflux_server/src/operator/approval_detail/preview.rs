@@ -199,8 +199,8 @@ impl OperatorServer {
             profile,
             "operator-approval-preview",
         );
-        let connection = match tokio::time::timeout(PREVIEW_TIMEOUT, connect).await {
-            Ok(Ok(connection)) => connection,
+        let (connection, lease) = match tokio::time::timeout(PREVIEW_TIMEOUT, connect).await {
+            Ok(Ok(opened)) => opened,
             Ok(Err(failure)) => {
                 return Preview::unavailable(format!(
                     "the daemon could not connect to run the preview ({}): {}",
@@ -220,6 +220,7 @@ impl OperatorServer {
         let outcome = tokio::time::timeout(
             PREVIEW_TIMEOUT,
             tokio::task::spawn_blocking(move || {
+                let _lease = lease;
                 run_preview(worker.as_ref(), kind, &real, &shown, &payload_for_text)
             }),
         )
@@ -238,13 +239,17 @@ impl OperatorServer {
 
     /// The reasons the daemon will not run any read for this profile at all.
     fn refuse_preview(&self, profile: &ConnectionProfile) -> Result<(), String> {
-        crate::daemon::egress::check_available(profile).map_err(|refusal| {
-            refusal
-                .routed_through(&self.state.driver_registry)
-                .to_string()
-        })?;
-        crate::daemon::egress::check_hop_egress(&self.state.driver_registry, profile)
-            .map_err(|refusal| format!("{}: {refusal}", error_code::EGRESS_UNVERIFIABLE))?;
+        crate::daemon::egress::check_served(
+            &self.state.driver_registry,
+            profile,
+            self.egress_mode,
+        )?;
+        crate::daemon::egress::check_hop_egress_in(
+            &self.state.driver_registry,
+            profile,
+            self.egress_mode,
+        )
+        .map_err(|refusal| format!("{}: {refusal}", error_code::EGRESS_UNVERIFIABLE))?;
         let driver = self
             .state
             .driver_registry

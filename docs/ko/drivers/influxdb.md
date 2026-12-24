@@ -81,7 +81,7 @@ DBFlux용 InfluxDB 드라이버입니다.
 - **쓰기 권한 프로브(v2 전용)** — 연결 후 `GET /api/v2/authorizations`를 가져와 연결 토큰 자체의 권한을 검사합니다. `buckets`에 대한 `write` 권한이 있으면 쓰기 가능으로 판정되고, `read` 권한만 있으면 읽기 전용으로 판정되며, 요청이 실패하거나 금지되면(토큰에는 대개 `read:authorizations`가 없음) 판정된 변경 정책이 그대로 유지됩니다. v1에는 동등한 토큰 범위 API가 없으므로 절대 프로브하지 않습니다.
 - **인스턴스 지표와 검사기(v2 전용)** — `InstanceCatalog`는 `_monitoring` 버킷이 아니라 서버 자체의 `GET /metrics` 엔드포인트(Prometheus 텍스트 노출 형식)에서 차트 가능한 시계열과 표 형태 스냅샷을 가져옵니다. `_monitoring`은 Tasks 및 Checks 시스템이 쓰는 알림 검사/알림 레코드를 담고 있으며 기본 설치에서는 비어 있고, `/metrics`가 InfluxDB의 실제 텔레메트리 표면입니다. 지표는 Go 런타임 메모리, 고루틴과 OS 스레드, 서버 가동 시간과 버킷 수, BoltDB 읽기/쓰기 카운터, HTTP API 요청 수를 다룹니다. 레이블 조합으로 분할된 Prometheus 샘플(예: 핸들러/경로/상태별 `http_api_requests_total`)은 지표별로 하나의 값으로 합산됩니다. 두 개의 검사기가 노출됩니다. `influx.health`(`GET /health`의 스냅샷)와 `influx.metrics`(이름/레이블/값 표로 된 전체 Prometheus 스크랩)입니다. 엄선된 `DefaultInstanceDashboard`가 둘을 결합합니다.
 - 공유 HTTP 클라이언트: 모든 경로에서 요청은 `dbflux_egress_http`의 블로킹 클라이언트를 통과합니다. 데스크톱에서는 `http://`와 `https://`(검증된 TLS, 내장 웹 PKI 루트)를 사용하며 `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` 환경 변수와, macOS와 Windows에서는 시스템 프록시 설정(HTTP, SOCKS5, `https://` 프록시)을 따릅니다. 리다이렉트는 절대 따라가지 않고 gzip을 디코딩합니다.
-- 데몬 모드(`dbflux-server`): 드라이버가 `PROVIDED_STREAM`을 선언하므로 프록시나 SSH 홉이 실제 서버 호스트로 향하는 스트림을 전달하며 로컬 리스너는 열리지 않습니다. TLS는 해당 호스트 이름에 대해 검증됩니다. `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
+- 데몬 모드(`dbflux-server`): 드라이버가 `PROVIDED_STREAM`을 선언하므로 프록시가(이 드라이버는 서버에서 SSH 터널을 쓸 수 없음) 실제 서버 호스트로 향하는 스트림을 전달하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
 
 ## 제한 사항
 
@@ -103,4 +103,4 @@ DBFlux용 InfluxDB 드라이버입니다.
 - **measurement 조회는 필터 입력을 무시합니다** — `browse_collection`과 `count_collection`은 컬렉션 필터를 읽지 않으므로 데이터 그리드의 필터 상자에 입력한 텍스트는 행을 줄이지 않습니다.
 - **measurement 조회에는 시간 창이 없습니다** — 조회는 전체 보존 기간에서 가장 최근 행을 읽으며, 차트의 시간 범위 프리셋은 measurement에 제공되지 않습니다. 시간 범위가 있는 쿼리에는 "Query Measurement"를 사용하세요.
 - **결과에서 태그와 필드를 구분하지 않습니다** — 둘 다 일반 열로 전달됩니다. 차트는 첫 번째 텍스트 열로 그룹화하며, 이는 보통 태그이지만 문자열 필드일 수도 있습니다.
-- 데몬 모드(`egress_tls = "true"`)에서는 `https://` URL만 허용되며 루프백이나 비밀번호 없음 예외가 없고 프록시 환경 변수도 읽지 않습니다. 데스크톱은 프록시 환경 변수와 macOS 및 Windows 시스템 프록시 설정을 읽으며, HTTP, SOCKS5, `https://` 프록시를 지원합니다(`https://` 프록시는 Unix 호스트가 필요하며 그 밖에서는 거부되고 평문으로 접속하지 않습니다). 리다이렉트는 절대 따라가지 않습니다.
+- 엄격한 egress 모드(`egress_tls = "true"`)의 헤드리스 서버에서는 `https://` URL만 허용되며 루프백이나 비밀번호 없음 예외가 없고 프록시 환경 변수도 읽지 않습니다. 완화 모드에서는 데스크톱 규칙이 적용되지만 링크 로컬 주소는 거부됩니다. 데스크톱은 프록시 환경 변수와 macOS 및 Windows 시스템 프록시 설정을 읽으며, HTTP, SOCKS5, `https://` 프록시를 지원합니다(`https://` 프록시는 Unix 호스트가 필요하며 그 밖에서는 거부되고 평문으로 접속하지 않습니다). 리다이렉트는 절대 따라가지 않습니다.

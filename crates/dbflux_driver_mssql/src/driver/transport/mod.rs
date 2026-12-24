@@ -132,6 +132,23 @@ impl AsyncWrite for SessionStream {
     }
 }
 
+/// The strict gate of a connection, without dialling anything.
+pub(crate) fn preflight(profile: &ConnectionProfile) -> Result<(), DbError> {
+    let policy = EgressTlsPolicy::from_profile(profile)?;
+    let config = extract_mssql_config(&profile.config)?;
+    if config.use_uri {
+        enforce_verified_uri(&policy, config.uri.as_deref().unwrap_or(""))
+    } else {
+        enforce_verified_form(
+            &policy,
+            &config.ssl_mode,
+            config.trust_server_certificate,
+            &config.host,
+        )
+    }
+    .map_err(DbError::from)
+}
+
 /// Connects `profile` through `dialer`.
 pub(crate) fn connect(
     profile: &ConnectionProfile,

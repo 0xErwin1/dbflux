@@ -1169,6 +1169,31 @@ fn a_copied_profile_of_a_driver_without_a_strict_gate_is_refused_naming_the_driv
     assert_eq!(refused.len(), 1, "the refused copy is audited");
 }
 
+#[test]
+fn a_daemon_started_relaxed_admits_a_copied_mongodb_profile_and_a_strict_one_refuses_it() {
+    for (mode, expected) in [("strict", "error"), ("relaxed", "profile_copied")] {
+        let scratch = tempfile::tempdir().expect("the store's directory");
+        let store_path = empty_store_file(scratch.path());
+        let daemon = start_operator(
+            |_| {},
+            &format!(
+                "store_path = \"{}\"\negress = \"{mode}\"\n",
+                store_path.display()
+            ),
+        );
+        let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+        let (answer, raw) = client.request(json!({
+            "op": "unlock_store",
+            "passphrase": String::from_utf8_lossy(PASSPHRASE),
+        }));
+        assert_eq!(answer["type"], "store_unlocked", "{raw}");
+
+        let (answer, raw) = copy(&mut client, &desktop_mongodb());
+
+        assert_eq!(answer["type"], expected, "{mode}: {raw}");
+    }
+}
+
 // The exception key is the PostgreSQL driver's own constant.
 #[cfg(feature = "postgres")]
 #[test]

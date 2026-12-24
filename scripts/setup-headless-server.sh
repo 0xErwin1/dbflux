@@ -82,6 +82,7 @@ operator_from=""
 agent_from=""
 skip_store_init=false
 telemetry_level=basic
+egress_mode=""
 sums_file=""
 sums_signature=""
 public_key_file=""
@@ -130,6 +131,13 @@ Operator and agents (each needs a source address, never "anywhere"):
   --agent NAME=FILE        an agent: creates dbflux-agent-NAME and registers
                            its public key; repeatable
   --agent-from PATTERN     sshd from= pattern for every --agent key
+
+Egress mode of a new installation (daemon.toml: egress; asked on a terminal):
+  --egress MODE            strict: verified TLS only, no local port, and only
+                           drivers that can enforce both. relaxed: connections
+                           run as the profile names them (any TLS mode, local
+                           tunnel ports, http and localhost endpoints). Required
+                           without a terminal; an existing daemon.toml is kept
 
 Telemetry (the server reports a count of itself; see PRIVACY.md):
   --telemetry LEVEL        basic (default), minimal or off, written to daemon.toml
@@ -184,6 +192,13 @@ parse_arguments() {
                 case "$2" in
                     basic | minimal | off) telemetry_level="$2" ;;
                     *) die "--telemetry takes basic, minimal or off, not \"$2\"" ;;
+                esac
+                shift 2 ;;
+            --egress)
+                require_value "$@"
+                case "$2" in
+                    strict | relaxed) egress_mode="$2" ;;
+                    *) die "--egress takes strict or relaxed, not \"$2\"" ;;
                 esac
                 shift 2 ;;
             --skip-store-init) skip_store_init=true; shift ;;
@@ -538,9 +553,27 @@ operator_uid() {
     id -u "$OPERATOR_USER"
 }
 
+# The egress mode of a new installation: the flag, else the operator's answer.
+# An existing configuration keeps whatever it says.
+choose_egress_mode() {
+    [[ ! -e "$CONFIG_FILE" && -z "$egress_mode" ]] || return 0
+    local needs_flag="a new installation needs an egress mode: pass --egress strict or --egress relaxed"
+    [[ -t 0 ]] || die "$needs_flag"
+    note "choose the egress mode of this server (daemon.toml: egress):"
+    note "  strict: verified TLS only, no local port, and only drivers that can enforce both"
+    note "  relaxed: connections run as the profile names them: any TLS mode, local tunnel ports, http and localhost endpoints"
+    local answer
+    while true; do
+        read -r -p "setup-headless-server: strict or relaxed? " answer || die "$needs_flag"
+        case "$answer" in
+            strict | relaxed) egress_mode="$answer"; return 0 ;;
+        esac
+    done
+}
+
 write_daemon_config() {
     if [[ -e "$CONFIG_FILE" ]]; then
-        note "$CONFIG_FILE exists; leaving it as it is (its telemetry setting applies, not --telemetry)"
+        note "$CONFIG_FILE exists; leaving it as it is (its telemetry and egress settings apply, not --telemetry or --egress)"
         return 0
     fi
     local temporary
@@ -553,6 +586,10 @@ store_path = "${STORE_FILE}"
 agents_group = "${AGENTS_GROUP}"
 operator_group = "${OPERATOR_GROUP}"
 operator_uid = $(operator_uid)
+
+# "strict" (default): verified TLS only, no local port, gated drivers only.
+# "relaxed": connections run as the profile names them.
+egress = "${egress_mode:-strict}"
 
 # What the server reports about itself: "basic" (default), "minimal" or "off".
 # DBFLUX_TELEMETRY=off in the daemon's environment also turns it off.
@@ -753,6 +790,7 @@ main() {
         note "verified; nothing was installed (--verify-only)"
         return 0
     fi
+    choose_egress_mode
     ensure_users
     install_binaries
     install_units

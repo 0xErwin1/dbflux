@@ -60,10 +60,6 @@ pub(super) fn refusal_text(refusal: &Refusal) -> (String, String) {
             dbflux_i18n::t!("machines.copy.refusal.proxy_login.title", name = subject),
             dbflux_i18n::t!("machines.copy.refusal.proxy_login.body", scheme = detail),
         ),
-        ReferenceKind::LoopbackHost => (
-            dbflux_i18n::t!("machines.copy.refusal.loopback.title", host = subject),
-            dbflux_i18n::t!("machines.copy.refusal.loopback.body"),
-        ),
         ReferenceKind::UnreadableFile => (
             file_refusal_title(&field),
             dbflux_i18n::t!(

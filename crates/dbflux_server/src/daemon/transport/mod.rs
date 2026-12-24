@@ -28,6 +28,8 @@
 //! address, and a hop that cannot be recorded is refused. Credentials never
 //! reach the row.
 
+mod per_request;
+mod relaxed;
 #[cfg(test)]
 mod sshd_support;
 #[cfg(test)]
@@ -37,11 +39,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) use relaxed::RelaxedTransports;
+
+use dbflux_core::daemon_egress::{HopTarget, hop_target, mongodb_host_refusal};
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
 use dbflux_core::{
-    AccessKind, CarriedFileKind, ConnectionProfile, DbDriver, EgressFailure, EgressPlan,
-    EgressTransport, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer, host_matches_no_proxy,
+    AccessKind, CarriedFileKind, ConnectionProfile, DaemonEgressMode, DbDriver, EgressFailure,
+    EgressPlan, EgressTransport, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer,
+    host_matches_no_proxy,
 };
 use dbflux_mcp_server::state::ServerState;
 use dbflux_proxy::dial::ProxyDialer;
@@ -50,9 +56,10 @@ use dbflux_ssh::dial::SshStreamDialer;
 use secrecy::SecretString;
 use uuid::Uuid;
 
+use self::per_request::PerRequestHop;
 use super::carried::local_path::{DaemonDirectories, read_server_proxy_ca};
 use super::carried::{CarriedContent, CarriedRoot, LeasedDialer};
-use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress};
+use super::egress::{HOST_KEY_PIN_SETTING, check_hop_egress_in};
 use crate::operator::{PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY};
 use crate::store::{SecretStoreHandle, StoreError, secrets_locked_message};
 
@@ -121,8 +128,21 @@ impl DaemonTransports {
         &self.carried_root
     }
 
+    fn hop_target<'profile>(
+        &self,
+        profile: &'profile ConnectionProfile,
+        mode: DaemonEgressMode,
+    ) -> Option<HopTarget<'profile>> {
+        let takes_this_profile = self
+            .drivers
+            .get(&profile.driver_id())
+            .is_some_and(|driver| driver.takes_provided_stream(profile));
+        hop_target(&profile.config, mode, takes_this_profile)
+    }
+
     fn plan_proxy(
         &self,
+        mode: DaemonEgressMode,
         profile: &ConnectionProfile,
         requester: &str,
         carried_ca: Option<&SecretString>,
@@ -133,7 +153,7 @@ impl DaemonTransports {
             )
         })?;
         let proxy = self.load_proxy(proxy_id)?;
-        let Some(target) = profile.config.single_dial_host() else {
+        let Some(target) = self.hop_target(profile, mode) else {
             return Err(EgressFailure::Unverifiable(
                 "the profile dials several hosts, and a proxy stream leads to one target; name \
                  the one host the proxy connects to"
@@ -152,10 +172,11 @@ impl DaemonTransports {
                 proxy.name
             )));
         }
-        if proxy
-            .no_proxy
-            .as_deref()
-            .is_some_and(|patterns| host_matches_no_proxy(target, patterns))
+        if let HopTarget::Host(target) = target
+            && proxy
+                .no_proxy
+                .as_deref()
+                .is_some_and(|patterns| host_matches_no_proxy(target, patterns))
         {
             self.audit(
                 requester,
@@ -183,7 +204,21 @@ impl DaemonTransports {
         };
         let dialer = self.proxy_dialer(&proxy, password.as_ref(), carried_ca)?;
         let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
-        self.audit(requester, profile, target, Some(&dialer), "")?;
+        let dialer = match target {
+            HopTarget::Host(target) => {
+                self.audit(requester, profile, target, Some(&dialer), "")?;
+                dialer
+            }
+            // No host is known yet: the hop audits each one before it dials it.
+            HopTarget::PerRequest => Arc::new(PerRequestHop {
+                proxy: dialer,
+                no_proxy: proxy.no_proxy.clone(),
+                requester: requester.to_string(),
+                profile: profile.clone(),
+                sink: self.audit_sink(),
+                recorded: Default::default(),
+            }),
+        };
         Ok(EgressPlan {
             profile: direct,
             dialer: Some(dialer),
@@ -232,6 +267,7 @@ impl DaemonTransports {
 
     fn plan_ssh(
         &self,
+        mode: DaemonEgressMode,
         profile: &ConnectionProfile,
         requester: &str,
         private_key: Option<&SecretString>,
@@ -243,17 +279,14 @@ impl DaemonTransports {
                     .to_string(),
             ));
         };
-        let target = profile
-            .config
-            .single_dial_host()
-            .ok_or_else(|| {
-                EgressFailure::Unverifiable(
-                    "the profile dials several hosts, and an SSH channel leads to one target; \
-                     name the one host the bastion connects to"
-                        .to_string(),
-                )
-            })?
-            .to_string();
+        let Some(HopTarget::Host(target)) = self.hop_target(profile, mode) else {
+            return Err(EgressFailure::Unverifiable(
+                "the profile dials several hosts, and an SSH channel leads to one target; name \
+                 the one host the bastion connects to"
+                    .to_string(),
+            ));
+        };
+        let target = target.to_string();
         let pin = pinned_fingerprint(profile)?;
         let secret = self.ssh_secret(profile, &tunnel)?;
 
@@ -348,19 +381,15 @@ impl DaemonTransports {
         let via = dialer
             .map(|dialer| dialer.route().via)
             .unwrap_or_else(|| "no proxy".to_string());
-        let event = hop_event(requester, profile, target, &via, note);
-        let sink = self.audit_sink();
-        sink.record(event).map(drop).map_err(|error| {
-            log::warn!(
-                "unable to record the egress hop of '{}': {error}",
-                profile.name
-            );
-            EgressFailure::Failed(format!(
-                "the hop of '{}' could not be recorded in the audit trail, so the connection is \
-                 refused: {error}",
-                profile.name
-            ))
-        })
+        write_hop_row(
+            self.audit_sink().as_ref(),
+            requester,
+            profile,
+            target,
+            &via,
+            note,
+        )
+        .map_err(EgressFailure::Failed)
     }
 
     fn audit_sink(&self) -> Arc<dyn EventSink> {
@@ -377,21 +406,27 @@ impl DaemonTransports {
     }
 }
 
-impl EgressTransport for DaemonTransports {
-    fn plan(
+impl DaemonTransports {
+    fn plan_in(
         &self,
+        mode: DaemonEgressMode,
         profile: &ConnectionProfile,
         requester: &str,
     ) -> Result<EgressPlan, EgressFailure> {
-        if let Err(refusal) = check_hop_egress(&self.drivers, profile) {
+        if let Some(reason) = mongodb_host_refusal(&profile.config) {
+            return Err(EgressFailure::Unverifiable(reason));
+        }
+        if let Err(refusal) = check_hop_egress_in(&self.drivers, profile, mode) {
             return Err(EgressFailure::Unverifiable(refusal.to_string()));
         }
         let content = CarriedContent::load(&self.store, profile)?;
         let (profile, files) = content.prepare(profile, &self.carried_root, &self.directories)?;
         let profile = &profile;
         let mut plan = match (profile.names_a_proxy(), profile.names_an_ssh_tunnel()) {
-            (true, _) => self.plan_proxy(profile, requester, content.proxy_ca.as_ref())?,
-            (false, true) => self.plan_ssh(profile, requester, content.ssh_private_key.as_ref())?,
+            (true, _) => self.plan_proxy(mode, profile, requester, content.proxy_ca.as_ref())?,
+            (false, true) => {
+                self.plan_ssh(mode, profile, requester, content.ssh_private_key.as_ref())?
+            }
             (false, false) => EgressPlan {
                 profile: profile.clone(),
                 dialer: None,
@@ -404,6 +439,40 @@ impl EgressTransport for DaemonTransports {
         }
         Ok(plan)
     }
+}
+
+impl EgressTransport for DaemonTransports {
+    fn plan(
+        &self,
+        profile: &ConnectionProfile,
+        requester: &str,
+    ) -> Result<EgressPlan, EgressFailure> {
+        self.plan_in(DaemonEgressMode::Strict, profile, requester)
+    }
+}
+
+/// Writes the row of one hop, or says why the connection is refused for want
+/// of it.
+fn write_hop_row(
+    sink: &dyn EventSink,
+    requester: &str,
+    profile: &ConnectionProfile,
+    target: &str,
+    via: &str,
+    note: &str,
+) -> Result<(), String> {
+    let event = hop_event(requester, profile, target, via, note);
+    sink.record(event).map(drop).map_err(|error| {
+        log::warn!(
+            "unable to record the egress hop of '{}': {error}",
+            profile.name
+        );
+        format!(
+            "the hop of '{}' could not be recorded in the audit trail, so the connection is \
+             refused: {error}",
+            profile.name
+        )
+    })
 }
 
 fn proxy_id_of(profile: &ConnectionProfile) -> Option<Uuid> {

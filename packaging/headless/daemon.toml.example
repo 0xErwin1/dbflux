@@ -32,6 +32,16 @@ operator_group = "dbflux-operator"
 # admits. It must differ from the daemon's uid, from every agent uid and from 0.
 operator_uid = 990
 
+# Where the daemon's connections may go. "strict" (default, also when the key is
+# absent): databases are reached over verified TLS only, tunnels and proxies
+# open no local port, only drivers that can enforce both are served, and AWS and
+# HTTP endpoints must be https:// with a public host name. "relaxed": connections
+# run as the profile names them, including no TLS; MongoDB and Redis Cluster and
+# Sentinel are served; a driver that cannot take a provided stream gets a local
+# port for its tunnel or proxy, which any local user can connect to; endpoints
+# may be http://, an IP address or localhost.
+egress = "strict"
+
 # What the server reports about itself: a random server id, its version and its
 # platform, once per build and once a week. "basic" (default), "minimal" or
 # "off"; DBFLUX_TELEMETRY=off in the daemon's environment also turns it off.

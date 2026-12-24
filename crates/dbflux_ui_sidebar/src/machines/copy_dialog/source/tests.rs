@@ -2,11 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use dbflux_core::secrecy::SecretString;
-use dbflux_core::{
-    ConnectionProfile, DbConfig, DbError, DriverCapabilities, SecretStore, ValueRef,
-};
+use dbflux_core::{ConnectionProfile, DbConfig, DbError, SecretStore, ValueRef};
 use dbflux_ipc::daemon_socket::OperatorOp;
-use dbflux_machine_link::{DriverSupport, build_copy_op};
+use dbflux_machine_link::build_copy_op;
 
 use super::*;
 
@@ -79,7 +77,6 @@ fn gathered(profile: ConnectionProfile, keyring: Keyring, saved: bool) -> Gather
             profile,
             driver_label: "PostgreSQL".to_string(),
             server_version: None,
-            driver_support: DriverSupport::Served,
             auth_profile_name: None,
             ssh_tunnel: None,
             proxy: None,
@@ -176,41 +173,6 @@ fn a_literal_password_value_travels_without_the_keyring() {
         sent_fields(&source, secrets),
         [("password".to_string(), "literal-value".to_string())]
     );
-}
-
-#[test]
-fn a_driver_without_a_provided_stream_is_unserved_and_names_the_drivers_that_are() {
-    let plain = DriverCapabilities::empty();
-    let streamed = DriverCapabilities::PROVIDED_STREAM;
-
-    let support = support_of(
-        Some(plain),
-        [
-            (streamed, "PostgreSQL".to_string()),
-            (plain, "SQLite".to_string()),
-            (streamed, "MySQL".to_string()),
-            (streamed, "PostgreSQL".to_string()),
-        ]
-        .into_iter(),
-    );
-
-    assert_eq!(
-        support,
-        DriverSupport::Unserved {
-            served: vec!["MySQL".to_string(), "PostgreSQL".to_string()],
-        }
-    );
-}
-
-#[test]
-fn a_driver_with_a_provided_stream_or_unknown_to_this_build_is_left_to_the_machine() {
-    let streamed = DriverCapabilities::PROVIDED_STREAM;
-
-    assert_eq!(
-        support_of(Some(streamed), std::iter::empty()),
-        DriverSupport::Served
-    );
-    assert_eq!(support_of(None, std::iter::empty()), DriverSupport::Served);
 }
 
 #[test]

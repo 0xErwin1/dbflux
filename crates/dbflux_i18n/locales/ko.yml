@@ -7527,6 +7527,11 @@ machines:
     locked_detail: "%{ago} 전에 재시작됨 · %{waiting}개 대기 중"
     no_store_title: "시크릿 저장소 없음"
     no_store_detail: "머신에서 dbflux-server store init를 실행하세요"
+  egress:
+    strict: "엄격"
+    relaxed: "완화"
+    strict_tooltip: "엄격한 egress: 이 머신은 검증된 TLS로만 연결하며 로컬 포트를 열지 않습니다."
+    relaxed_tooltip: "완화된 egress: 이 머신은 TLS를 사용하지 않는 경우를 포함해 연결에 지정된 대로 접속하며 로컬 포트를 열 수 있습니다."
   copy:
     title: "%{name}을(를) 머신으로 복사"
     destination: "대상 머신"
@@ -7541,7 +7546,10 @@ machines:
     profile_title: "연결 프로필"
     tls_title: "머신의 TLS"
     tls_verified: "sslmode=%{mode}, %{driver}에 머신이 요구하는 값"
-    tls_unverified: "머신은 검증된 TLS로 연결합니다. 이 연결은 여기서 sslmode=%{mode}를 사용하므로 머신에서 연결할 때 모드 이름과 함께 거부됩니다. 작동하는 연결을 복사하려면 sslmode=verify-full로 설정하세요."
+    tls_unverified: "이 연결은 서버를 검증하지 않습니다(%{mode}). 엄격 모드의 머신은 검증된 TLS로만 연결합니다"
+    tls_relaxed: "TLS 모드 %{mode}, 연결에 지정된 그대로 사용합니다. 완화 모드의 머신은 TLS를 강제하지 않습니다"
+    host_title: "호스트"
+    host_loopback: "복사한 뒤 %{host}은(는) 이 컴퓨터가 아니라 %{machine} 자체입니다."
     password_title: "비밀번호"
     password_line: "머신의 시크릿 저장소로, 이 프로필에 묶여 저장"
     file:
@@ -7605,9 +7613,13 @@ machines:
     unlock: "%{machine} 잠금 해제…"
     driver_title: "%{machine}은(는) %{driver}을(를) 제공할 수 없습니다 (driver_unavailable)"
     driver_body: "머신은 검증된 TLS로만 데이터베이스에 접근하며, %{driver}에는 머신이 검증할 수 있는 모드가 없습니다. 머신은 이 연결의 모든 세션을 거부하게 되므로 복사본을 받지 않습니다. 아무것도 전송되지 않았습니다."
-    driver_served: "현재 검증된 TLS로 제공되는 드라이버: %{drivers}. 배스천 자신의 루프백으로 고정된 터널이 유일한 다른 경로입니다."
+    driver_body_relaxed: "이 머신은 %{driver} 드라이버를 서비스하지 않아 복사본을 받지 않았습니다. 아무것도 전송되지 않았습니다."
+    egress_refused_title: "%{machine}에서 이 연결을 거부합니다"
+    egress_refused_strict: "%{machine}(으)로 아무것도 보내지 않았습니다: %{reason}. 완화 모드의 머신으로 복사하거나 해당 머신의 /etc/dbflux/daemon.toml에서 egress = \"relaxed\"로 설정하세요."
+    egress_refused: "%{machine}(으)로 아무것도 보내지 않았습니다: %{reason}."
     any_machine: "머신"
     footer_note: "복사는 SSH로만 전송되며, 어떤 값도 로그나 감사 세부 정보에 남지 않습니다. 머신은 검증된 TLS(verify-full 또는 체인과 호스트 이름을 함께 확인하는 동등한 모드) 또는 배스천 자신의 루프백으로 고정된 터널을 통해서만 데이터베이스를 제공합니다. SQLite, DuckDB, Parquet, CSV 연결은 복사할 수 없습니다: 머신에는 읽을 로컬 파일이 없습니다."
+    footer_note_relaxed: "복사본은 SSH로만 전송되며, 어떤 값도 로그나 감사 상세에 남지 않습니다. 이 머신은 완화된 egress를 사용합니다. 연결에 지정된 TLS 설정(없음 포함)으로 데이터베이스에 접속합니다. SQLite, DuckDB, Parquet, CSV 연결은 복사할 수 없습니다. 머신에는 읽을 로컬 파일이 없습니다."
     cancel: "취소"
     confirm: "연결 복사"
     state:
@@ -7651,9 +7663,6 @@ machines:
       proxy_login:
         title: "프록시 %{name}."
         body: "이 프록시에는 로그인이 있고 스킴이 %{scheme}이라 비밀번호가 평문으로 전송됩니다. 머신은 HTTPS 프록시로만 로그인을 보냅니다. 프록시를 HTTPS로 바꾸거나, 로그인을 제거하거나, 프록시 없는 연결을 복사하세요."
-      loopback:
-        title: "호스트 %{host}."
-        body: "그 주소는 머신이 아니라 이 컴퓨터입니다. 네트워크로 데이터베이스에 접근하는 연결을 복사하세요."
       file_title: "%{file}의 파일."
       file_unreadable:
         body: "%{path}을(를) 이 컴퓨터에서 읽을 수 없습니다 (%{reason}). 읽을 수 있게 하거나 머신의 파일 사용을 선택하세요."

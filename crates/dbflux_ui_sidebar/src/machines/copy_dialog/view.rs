@@ -6,7 +6,8 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_hint};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Spinner, Text};
 use dbflux_components::tokens::{ChromeColors, Heights, ModalMetrics, ShellMetrics, Spacing, ui};
-use dbflux_machine_link::{BastionLine, CopyPreview, DriverGap, ProfileLine, TlsLine};
+use dbflux_core::DaemonEgressMode;
+use dbflux_machine_link::{BastionLine, CopyPreview, ProfileLine, TlsLine};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent,
@@ -16,8 +17,10 @@ use gpui_component::ActiveTheme;
 use gpui_component::scroll::ScrollableElement as _;
 
 use super::destination::Destination;
+use super::egress::{footer_note, machine_mode, tls_text};
 use super::refusal_text::refusal_text;
 use super::{CopyConnectionDialog, Load, Loaded, Refusal};
+use crate::machines::egress_mode::egress_mode_mark;
 use crate::machines::model::RowTone;
 use crate::machines::{escape_hint, execute_hint};
 
@@ -223,6 +226,10 @@ impl CopyConnectionDialog {
                     .child(destination.address.clone()),
             )
             .child(div().flex_1())
+            .when_some(destination.egress_mode, |head, kind| {
+                let mark_id = SharedString::from(format!("copy-machine-egress-{id}"));
+                head.child(egress_mode_mark(mark_id, kind, cx))
+            })
             .child(badge)
             .when(selected, |head| {
                 head.child(
@@ -352,6 +359,7 @@ impl CopyConnectionDialog {
         preview: &CopyPreview,
         would: bool,
         machine: &str,
+        mode: DaemonEgressMode,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -368,7 +376,11 @@ impl CopyConnectionDialog {
         ));
 
         if !would && let Some(tls) = &preview.tls {
-            lines.push(Self::tls_line(tls, &preview.profile.driver_label, cx));
+            let driver = &preview.profile.driver_label;
+            lines.push(Self::tls_line(tls, driver, mode, cx));
+        }
+        if !would && let Some(host) = &preview.loopback_host {
+            lines.push(Self::loopback_line(host, machine, cx));
         }
         if preview.password {
             lines.push(info_line(
@@ -463,29 +475,34 @@ impl CopyConnectionDialog {
             .children(lines)
     }
 
-    fn tls_line(tls: &TlsLine, driver: &str, cx: &gpui::App) -> AnyElement {
+    fn tls_line(tls: &TlsLine, driver: &str, mode: DaemonEgressMode, cx: &gpui::App) -> AnyElement {
         let theme = cx.theme();
-        if tls.verified {
-            info_line(
-                AppIcon::Check,
-                theme.success,
-                dbflux_i18n::t!("machines.copy.tls_title"),
-                dbflux_i18n::t!(
-                    "machines.copy.tls_verified",
-                    mode = tls.mode.clone(),
-                    driver = driver
-                ),
-                cx,
-            )
+        let (verified, text) = tls_text(tls, driver, Some(mode));
+        let (icon, color) = if verified {
+            (AppIcon::Check, theme.success)
         } else {
-            info_line(
-                AppIcon::TriangleAlert,
-                theme.warning,
-                dbflux_i18n::t!("machines.copy.tls_title"),
-                dbflux_i18n::t!("machines.copy.tls_unverified", mode = tls.mode.clone()),
-                cx,
-            )
-        }
+            (AppIcon::TriangleAlert, theme.warning)
+        };
+        let title = dbflux_i18n::t!("machines.copy.tls_title");
+        info_line(icon, color, title, text, cx)
+    }
+
+    fn loopback_line(host: &str, machine: &str, cx: &gpui::App) -> AnyElement {
+        let line = info_line(
+            AppIcon::TriangleAlert,
+            cx.theme().warning,
+            dbflux_i18n::t!("machines.copy.host_title"),
+            dbflux_i18n::t!(
+                "machines.copy.host_loopback",
+                host = host,
+                machine = machine
+            ),
+            cx,
+        );
+        div()
+            .id("copy-machine-loopback-host")
+            .child(line)
+            .into_any_element()
     }
 
     fn stays(preview: &CopyPreview, cx: &gpui::App) -> Option<Div> {
@@ -607,56 +624,6 @@ impl CopyConnectionDialog {
             .into_any_element()
     }
 
-    /// The machine cannot serve the connection's driver: the copy is refused
-    /// at connect, so it is not offered.
-    fn driver_gap(
-        &self,
-        gap: &DriverGap,
-        destination: Option<&Destination>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let danger = cx.theme().danger;
-        let machine = destination.map_or_else(
-            || dbflux_i18n::t!("machines.copy.any_machine"),
-            |destination| destination.name.clone(),
-        );
-        let mut body = dbflux_i18n::t!(
-            "machines.copy.driver_body",
-            driver = gap.driver_label.clone()
-        );
-        if !gap.served.is_empty() {
-            body.push('\n');
-            body.push_str(&dbflux_i18n::t!(
-                "machines.copy.driver_served",
-                drivers = gap.served.join(", ")
-            ));
-        }
-        BannerBlock::new(
-            BannerVariant::Danger,
-            dbflux_i18n::t!(
-                "machines.copy.driver_title",
-                machine = machine,
-                driver = gap.driver_label.clone()
-            ),
-        )
-        .id("copy-machine-driver-gap")
-        .with_icon(
-            Icon::new(AppIcon::CircleSlash)
-                .size(Heights::ICON_SM)
-                .color(danger),
-        )
-        .with_body(body)
-        .with_actions(
-            Button::new(
-                "copy-machine-driver-gap-settings",
-                dbflux_i18n::t!("machines.copy.open_settings"),
-            )
-            .icon(AppIcon::Pencil)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(cx))),
-        )
-        .into_any_element()
-    }
-
     /// The boxes under the lists: whether the copy can go, and if not why.
     fn verdict(
         &self,
@@ -666,9 +633,6 @@ impl CopyConnectionDialog {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut boxes = Vec::new();
-        if let Some(gap) = &loaded.preview.driver_gap {
-            boxes.push(self.driver_gap(gap, destination, cx));
-        }
         if !loaded.preview.refusals.is_empty() {
             boxes.push(self.blocked(&loaded.preview, window, cx));
         }
@@ -677,6 +641,16 @@ impl CopyConnectionDialog {
         }
         let Some(destination) = destination else {
             return boxes;
+        };
+        if let Some(body) = self.egress_refusal(destination, cx) {
+            boxes.push(self.egress_refusal_box(destination, body, cx));
+            return boxes;
+        }
+        let relaxed = machine_mode(Some(destination)) == DaemonEgressMode::Relaxed;
+        let driver_body = if relaxed {
+            "machines.copy.driver_body_relaxed"
+        } else {
+            "machines.copy.driver_body"
         };
         let theme = cx.theme();
         let (danger, success) = (theme.danger, theme.success);
@@ -698,7 +672,7 @@ impl CopyConnectionDialog {
                             .color(danger),
                     )
                     .with_body(dbflux_i18n::t!(
-                        "machines.copy.driver_body",
+                        driver_body,
                         driver = loaded.preview.profile.driver_label.clone()
                     ))
                     .with_pre(message.clone())
@@ -735,7 +709,8 @@ impl CopyConnectionDialog {
         // banner contradicts it.
         // The same goes for a file on the machine whose path is missing or not
         // absolute: its row says what to fix.
-        if !destination.ready || !loaded.preview.can_copy() || loaded.preview.refused_at_connect() {
+        let refused_at_connect = !relaxed && loaded.preview.refused_at_connect();
+        if !destination.ready || !loaded.preview.can_copy() || refused_at_connect {
             return boxes;
         }
         boxes.push(
@@ -817,17 +792,17 @@ impl CopyConnectionDialog {
                 .id("copy-machine-missing"),
             ),
             Load::Ready(loaded) => {
-                let would = loaded.preview.driver_gap.is_some()
-                    || matches!(
-                        self.refusal_for_selection(),
-                        Some(Refusal::DriverUnavailable { .. })
-                    );
+                let would = matches!(
+                    self.refusal_for_selection(),
+                    Some(Refusal::DriverUnavailable { .. })
+                );
                 let machine = destination.as_ref().map_or_else(
                     || dbflux_i18n::t!("machines.copy.any_machine"),
                     |destination| destination.name.clone(),
                 );
                 self.files.name_machine(&machine, window, cx);
-                let travels = self.travels(&loaded.preview, would, &machine, window, cx);
+                let mode = machine_mode(destination.as_ref());
+                let travels = self.travels(&loaded.preview, would, &machine, mode, window, cx);
                 let stays = Self::stays(&loaded.preview, cx);
                 let verdict = self.verdict(loaded, destination.as_ref(), window, cx);
                 body.child(travels)
@@ -897,6 +872,7 @@ impl Render for CopyConnectionDialog {
             _ => String::new(),
         };
         let body = self.body(window, cx);
+        let mode = machine_mode(self.selected_destination(cx).as_ref());
         let note = div()
             .flex()
             .items_start()
@@ -912,7 +888,7 @@ impl Render for CopyConnectionDialog {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(modal_hint(dbflux_i18n::t!("machines.copy.footer_note"), cx)),
+                    .child(modal_hint(footer_note(Some(mode)), cx)),
             );
         let footer = self.footer(cx);
 

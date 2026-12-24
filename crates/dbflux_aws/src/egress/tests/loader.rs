@@ -6,7 +6,7 @@ use aws_credential_types::provider::ProvideCredentials;
 use aws_types::os_shim_internal::{Env, Fs};
 use dbflux_egress_http::testing::{Authority, FakeServer, PairDialer};
 
-use super::client::xml;
+use super::client::{RelaxedHop, xml};
 use crate::egress::{AwsEgress, CredentialSource};
 
 const ASSUMED_ROLE: &str = r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><AssumedRoleUser><AssumedRoleId>AROATEST:session</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/target/session</Arn></AssumedRoleUser><Credentials><AccessKeyId>ASIAASSUMED</AccessKeyId><SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult><ResponseMetadata><RequestId>request-2</RequestId></ResponseMetadata></AssumeRoleResponse>"#;
@@ -217,4 +217,17 @@ async fn credentials_the_caller_supplies_skip_the_credential_source_check_only()
         )
         .await
         .expect_err("an endpoint from the environment is refused too");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relaxed_egress_still_refuses_a_credential_process() {
+    let egress = AwsEgress::through(Arc::new(RelaxedHop));
+    let home = Home::new("[profile runs]\ncredential_process = /usr/bin/true\n", &[]);
+
+    let error = home
+        .load(&egress, &[], Some("runs"))
+        .await
+        .expect_err("a command is refused in both modes");
+
+    assert!(error.contains("credential_process"), "{error}");
 }

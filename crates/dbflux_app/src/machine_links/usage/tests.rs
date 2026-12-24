@@ -12,6 +12,7 @@ fn connected(server_id: Option<Uuid>) -> LinkState {
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
         server_id,
+        egress_mode: None,
     }
 }
 

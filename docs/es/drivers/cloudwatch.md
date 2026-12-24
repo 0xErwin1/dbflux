@@ -80,7 +80,7 @@ Driver de AWS CloudWatch Logs para DBFlux, construido sobre el SDK
   texto de Logs Insights QL / PPL / OpenSearch SQL (ninguno de estos dialectos
   tiene una superficie de mutación o borrado en forma de query; borrar un log
   group/stream es una acción de la API de administración, no una query).
-- Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy o un salto SSH le entrega un stream hacia el host real del servicio y no se abre ningún listener local; el TLS se verifica contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § AWS drivers.
+- Modo daemon (`dbflux-server`): el driver declara `PROVIDED_STREAM`, así que un proxy (un túnel SSH no está disponible para este driver ahí) le entrega un stream hacia el host real del servicio y no se abre ningún listener local. Un servidor en modo de egress estricto, el predeterminado, solo acepta TLS verificado contra ese nombre de host. Ver `docs/HEADLESS_SERVER.md` § AWS drivers.
 
 ## Limitaciones
 
@@ -142,4 +142,4 @@ Driver de AWS CloudWatch Logs para DBFlux, construido sobre el SDK
   por defecto del trait (`None`). Logs Insights QL, PPL y OpenSearch SQL son
   superficies de query de solo lectura sin forma de mutation/DDL que
   previsualizar.
-- En modo daemon (`egress_tls = "true"`) un endpoint personalizado debe ser una URL `https://` con un nombre de host DNS (sin dirección IP, `localhost` ni información de usuario); se rechaza una variable `AWS_ENDPOINT_URL*` o una entrada `endpoint_url`/`services` en el perfil de `~/.aws` en uso; se rechaza `credential_process`; y los endpoints de credenciales del servicio de metadatos de EC2 y del contenedor de ECS no están disponibles porque usan http sin cifrar. Una autoridad certificadora privada solo es de confianza cuando el `egress_ca_file` del daemon la nombra.
+- En un servidor headless en modo de egress estricto (`egress_tls = "true"`) un endpoint personalizado debe ser una URL `https://` con un nombre de host DNS (sin dirección IP, `localhost` ni información de usuario); se rechaza una variable `AWS_ENDPOINT_URL*` o una entrada `endpoint_url`/`services` en el perfil de `~/.aws` en uso; se rechaza `credential_process`; y los endpoints de credenciales del servicio de metadatos de EC2 y del contenedor de ECS no están disponibles porque usan http sin cifrar. Una autoridad certificadora privada solo es de confianza cuando el `egress_ca_file` del daemon la nombra. En modo relajado, el endpoint personalizado también puede usar `http://`, una dirección IP o `localhost`, pero nunca una dirección link-local; se mantienen los rechazos de las variables de endpoint, de los endpoints de `~/.aws` y de `credential_process`.

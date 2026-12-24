@@ -263,6 +263,89 @@ when it cannot be written. After 3 wrong passphrases in a row from
 one uid, the next attempt is not checked and answers `unlock_throttled`; the wait
 starts at 2 s, doubles with each further failure and is capped at 300 s.
 
+### Egress mode
+
+A server runs in one egress mode, chosen by its operator. It decides where and how
+the daemon connects to databases. Nothing in a profile or a copy changes it.
+
+| Mode | Use it when | What you get |
+|---|---|---|
+| `strict` (default) | The server is shared, or AI agents run on it. | Verified TLS only, no local port, and only drivers that can enforce both. |
+| `relaxed` | You need what strict refuses: no TLS, MongoDB, Redis Cluster or Sentinel, plain `http://` or local endpoints. | Connections run as the profile names them, as on a desktop. |
+
+**Choose it** in one of three ways:
+
+- `scripts/setup-headless-server.sh` asks on a new installation that has a terminal.
+- `--egress strict` or `--egress relaxed` for the script without a terminal.
+- `egress = "strict"` or `egress = "relaxed"` in `/etc/dbflux/daemon.toml`. A file
+  without the key means `strict`; any other value stops the daemon.
+
+The script never changes an existing `daemon.toml`. After you edit the file, restart
+the daemon (`systemctl restart dbflux-server`); the mode is read at start.
+
+The desktop shows each linked machine's mode on its row, and the copy dialog says
+before sending when a connection would be refused there.
+
+> **The risk of relaxed mode.** When the daemon opens a local port, **any local user
+> of the server, including the account an AI agent runs as, can reach the database
+> through it without DBFlux's policies, approvals or audit.**
+
+A local port is opened only for these profiles, and only when they go through an SSH
+tunnel or a proxy:
+
+- MongoDB (host and port);
+- Redis Cluster and Sentinel;
+- standalone Redis with host and port fields whose TLS trusts any certificate
+  (`ssl_mode = on`, or the legacy `tls` flag with no `ssl_mode`). Redis with no TLS,
+  verified TLS or a URI takes the stream instead.
+
+Every other profile in relaxed mode takes the hop's stream, as in strict, or connects
+directly with no port of the daemon's own.
+
+#### What each mode allows
+
+| Driver | `strict` | `relaxed` |
+|---|---|---|
+| PostgreSQL, Redshift | `sslmode=verify-full` only. | Any `sslmode` the profile names, including `disable`. |
+| MySQL, MariaDB | `VERIFY_IDENTITY` only. | Any SSL mode the profile names. |
+| SQL Server | Encryption required, certificate and host name verified. | Any encryption setting. Through a tunnel or proxy, named instances and ADO.NET or JDBC strings are still refused. |
+| Redis, standalone | `ssl_mode = verify`, or `rediss://` without `#insecure`. | Any TLS setting, including none. |
+| Redis Cluster, Sentinel | Refused. | Served. Through a tunnel or proxy, **nodes found at run time are dialled directly, bypassing it**. |
+| MongoDB | Refused. | Served. Through a tunnel or proxy, host and port profiles use a local port (with `directConnection=true`, so no replica members are discovered); a URI profile is refused. |
+| DynamoDB, CloudWatch Logs, S3, Secrets Manager | `https://` endpoint with a DNS host name; no IP address or `localhost`. | `http://`, IP address and `localhost` endpoints. |
+| Trino, Presto, InfluxDB, Turso | `https://` only. | `http://` too. With no tunnel or proxy, they follow the daemon's `HTTP_PROXY` variables. |
+| ClickHouse | `https://` only. | `http://` too, but not with a password to a host that is not local. With no tunnel or proxy, it follows the daemon's `HTTP_PROXY` variables. |
+| SQLite, DuckDB, Parquet, CSV | Refused. | Refused. |
+
+In both modes:
+
+- The link-local and metadata range (`169.254.0.0/16`, `fe80::/10`) is refused as an
+  endpoint.
+- AWS endpoints from the environment or `~/.aws`, `credential_process` and interactive
+  SSO login are refused.
+- Proxy and SSH tunnel rules that are not about TLS still apply: pinned or recorded
+  bastion keys, HTTPS for a proxy login, one hop per profile, and the `egress_hop`
+  audit row.
+
+#### A database on the server itself
+
+To reach PostgreSQL, Redis or MongoDB that listens on the server's `localhost`:
+
+1. On the desktop, create the connection with host `localhost` and no tunnel.
+2. Use **Copy to machine…**. The dialog warns that `localhost` is the server itself once
+   copied, not your computer.
+3. Set TLS by the server's mode:
+
+| Database | `strict` | `relaxed` |
+|---|---|---|
+| PostgreSQL | `sslmode=verify-full`, with a certificate that names `localhost`. | No TLS needed. |
+| Redis, standalone | `ssl_mode = verify`, with a certificate that names `localhost`. | No TLS needed. |
+| MongoDB | Not served. | No TLS needed. |
+
+The certificate must name the host you typed: for `127.0.0.1`, it must name that address.
+
+The sections below describe `strict` in detail.
+
 ### Strict egress
 
 > **The telemetry egress is outside these rules.** Everything below governs the
@@ -279,8 +362,8 @@ starts at 2 s, doubles with each further failure and is capped at 300 s.
 > same either way. An attacker who controls an agent or a profile can neither choose
 > that destination nor read the payload through it.
 
-Every profile the daemon loads at startup or receives through a copy reaches its
-database over verified TLS, or is not served, except a profile admitted by the
+In strict mode, every profile the daemon loads at startup or receives through a copy
+reaches its database over verified TLS, or is not served, except a profile admitted by the
 loopback exception below.
 
 - PostgreSQL, MySQL, MariaDB, Redshift, SQL Server and Redis profiles get
@@ -343,7 +426,7 @@ loopback exception below.
 
 ### Proxies and SSH tunnels without a local listener
 
-The daemon opens no TCP listener for an SSH tunnel or a proxy (the C6 row of the
+In [strict mode](#egress-mode) the daemon opens no TCP listener for an SSH tunnel or a proxy (the C6 row of the
 threat model, now enforced for SSH as well as for proxies). On a shared host a
 port on `127.0.0.1` is a door any local uid, an agent's included, could use to
 reach the database past the read-only flag, the environment rules, typed
@@ -355,7 +438,8 @@ the hop only relays bytes.
 - **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
   a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
   PostgreSQL, MySQL, MariaDB, Redshift, SQL Server, Redis, DynamoDB, CloudWatch Logs, S3, AWS Secrets
-  Manager, Trino, Presto, InfluxDB, ClickHouse and Turso. Every other driver is refused with
+  Manager, Trino, Presto, InfluxDB, ClickHouse and Turso. The AWS and HTTP ones take a proxy
+  only: their connections name a service or a URL and cannot hold an SSH tunnel. Every other driver is refused with
   `egress_unverifiable` naming the driver and the drivers that are served, instead of
   opening a listener. A profile that names both a proxy and a tunnel is refused as
   ambiguous: which hop applies first and which one verifies the other is not
@@ -414,6 +498,8 @@ the hop only relays bytes.
   compare it before and after a connect through a proxy, a tunnel and a cancel.
 - **The desktop is unchanged.** Its connections keep opening the loopback tunnel
   and proxy listener they always did; this applies to the daemon only.
+- **Relaxed mode** opens a local port for the drivers listed under
+  [Egress mode](#egress-mode).
 
 PostgreSQL, Redshift and MySQL/MariaDB run over a provided stream through patched
 copies of the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and
@@ -437,6 +523,9 @@ the real `host:port` and runs rustls over it (see the next section).
 
 ### AWS drivers
 
+This section describes [strict mode](#egress-mode). Relaxed mode also accepts `http://`,
+IP address and `localhost` endpoints; the credential rules stay.
+
 DynamoDB, CloudWatch Logs, S3 and AWS Secrets Manager (with its Systems Manager and
 EC2 clients) reach AWS through the AWS SDK, which opens its own sockets, honours
 proxy environment variables and accepts `http://` endpoints. In daemon mode the SDK
@@ -444,13 +533,13 @@ is given a different HTTP client instead, the same one for the service calls and
 the credential, SSO and STS calls the SDK makes while it resolves credentials:
 
 - **Connection.** The client asks the profile's hop for a stream to the service's
-  real `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS
+  real `host:port` (a proxy's CONNECT) and runs TLS
   over it with the service's host name as the server name, so the hop only relays
   bytes and no local port is bound. A profile with no hop connects directly with the
   same client. Certificates are verified against the bundled web PKI roots; there is
   no setting that skips verification, and `http://` is refused with no connection
   attempt.
-- **Endpoint override.** In daemon mode a profile's endpoint must be an `https://`
+- **Endpoint override.** In strict mode a profile's endpoint must be an `https://`
   URL whose host is a DNS name. An IP address in any notation (`127.0.0.1`,
   `169.254.169.254`, `[::1]`, `2130706433`, `0x7f.1`), `localhost` and `*.localhost`,
   and user information in the URL are refused, naming the endpoint. To reach an
@@ -516,10 +605,11 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
 
 Trino, Presto, InfluxDB, ClickHouse and Turso speak HTTP. They share one blocking HTTP client
 (`dbflux_egress_http::client`, built on hyper and the same connector as the AWS drivers)
-on every path, the desktop's included, and in daemon mode it runs under strict egress:
+on every path, the desktop's included, and in a [strict](#egress-mode) daemon it runs
+under strict egress:
 
 - **Connection.** The client asks the profile's hop for a stream to the URL's real
-  `host:port` (a proxy's CONNECT, an SSH `direct-tcpip` channel) and runs TLS over it with
+  `host:port` (a proxy's CONNECT) and runs TLS over it with
   that host name as the server name, so the hop only relays bytes and no local port is
   bound. A profile with no hop connects directly with the same client. Certificates are
   verified against the bundled web PKI roots and the daemon's
@@ -534,9 +624,10 @@ on every path, the desktop's included, and in daemon mode it runs under strict e
 - **`https://` only.** Under `egress_tls = "true"` a URL that is not `https://` is refused
   before anything is dialled, naming the host. The desktop's exceptions do not exist here:
   Trino, Presto and ClickHouse accept `http://` on the desktop for a loopback address or
-  without a password, and InfluxDB accepts it unconditionally; a daemon refuses all of them.
+  without a password, and InfluxDB accepts it unconditionally; a strict daemon refuses all of them.
   A flag that is neither `true` nor `false` refuses the connection instead of leaving it
-  open. Handing a driver a hop always means strict, whatever the profile says.
+  open. In a strict daemon, handing a driver a hop always means strict, whatever the
+  profile says.
 - **Redirects.** None are followed on any path: a 3xx is returned as the response, so a
   token or a password cannot be replayed to another host. (InfluxDB used to follow up to
   ten redirects on the desktop.)
@@ -552,7 +643,8 @@ on every path, the desktop's included, and in daemon mode it runs under strict e
 - **Turso.** The driver speaks the Hrana-over-HTTP pipeline protocol with a client of its own on
   the shared HTTP client (the `turso_serverless` SDK, which carried its own `reqwest`, is gone).
   `libsql://` and `turso://` mean `https://`, and `https://` is the only scheme strict egress
-  accepts: `http://`, including a local `sqld`, is refused before anything is dialled. The server
+  accepts: `http://`, including a local `sqld`, is refused before anything is dialled
+  ([relaxed mode](#egress-mode) accepts it). The server
   keeps one stream per connection and names it with a baton; the daemon sends the auth token as
   a bearer token only over the verified TLS session, and closes the stream when the session
   ends. A `base_url` that the server asks the client to use for the next requests is followed
@@ -613,14 +705,14 @@ each naming its field.
   an inline tunnel meets: an alias into the desktop's SSH config is refused, a
   password tunnel needs its password as the `ssh_secret` entry (kept in the
   encrypted store, never a value ref), `bastion_host_key` is checked by the SSH
-  layer's parser, and the copy goes through strict egress like any other. A driver
+  layer's parser, and the copy goes through the machine's [egress mode](#egress-mode) like any other. A driver
   with no tunnel slot refuses it.
 - **Proxy.** It is validated (a usable host, a port, enabled — a proxy that is
   disabled on the desktop means "connect directly", so it is refused — and a
   well-formed user name and no-proxy list) and stored in the daemon's own proxy
   profiles under a fresh id that the copy references. A proxy that authenticates
   needs its password as the `proxy_secret` entry, kept in the store. The copy
-  completes. The daemon dials through it without a local listener (see
+  completes. A strict daemon dials through it without a local listener (see
   [Proxies and SSH tunnels without a local listener](#proxies-and-ssh-tunnels-without-a-local-listener)),
   on a driver that can take a provided stream; a profile of another driver
   answers `egress_unverifiable` on its first statement, and the agent socket
@@ -762,8 +854,8 @@ dialer that owns them: the files are overwritten and removed when the connection
 closes or a connect fails, and the daemon removes everything under the directory
 when it starts, before it serves anything, never following a link. Such a connection
 dials its database itself and hands the driver the stream (`direct` in the hop's
-route) so that the dialer lives as long as the connection; the driver still verifies
-TLS against the real host.
+route) so that the dialer lives as long as the connection; in strict mode the driver
+still verifies TLS against the real host.
 
 The content is a `SecretString`/`SecretValue`: it is zeroized, never in a log record,
 an audit row, an error or a `Debug` rendering.
@@ -1340,7 +1432,7 @@ that produced the rows was audited, and it draws on the same request rate limit.
 |---|---|
 | `confirmation_required` | The statement needs a typed confirmation (the error carries a challenge for a client that declared `typed_confirmation`), or needs an approval, which no confirmation replaces. |
 | `confirmation_refused` | The confirmation sent was refused and the statement did not run; its token is spent. |
-| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. The message names only the routes that serve that driver: the bastion-loopback SSH tunnel only for a driver that can run over a provided stream, and otherwise that no route serves it in this build. |
+| `driver_unavailable` | In strict mode, the driver has no verified-TLS gate and no exception applies; in either mode, it is not built in or (relaxed) not served. The message names only the routes that serve that driver: the bastion-loopback SSH tunnel only for a driver that can run over a provided stream, and otherwise that no route serves it in this build. |
 | `protocol_violation` | The frame broke the protocol (see [The hello](#the-hello)); the connection closes and the refusal is audited. |
 | `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
 | `too_many_statements` | 32 statements already in flight on the connection. |
@@ -1550,6 +1642,9 @@ scripts/setup-headless-server.sh \
   --agent claude=./claude.pub --agent-from 198.51.100.0/24
 ```
 
+On a new installation the script asks for the [egress mode](#egress-mode); without a
+terminal, add `--egress strict` or `--egress relaxed`.
+
 The script copies `SHA256SUMS` and `SHA256SUMS.asc` to a private scratch
 directory, checks the signature with `gpgv` against the public key (converted
 into a throwaway keyring: your own GnuPG home is never touched), then runs
@@ -1576,6 +1671,8 @@ scripts/setup-headless-server.sh \
   --operator-key ./operator.pub --operator-from 203.0.113.7 \
   --agent claude=./claude.pub --agent-from 198.51.100.0/24
 ```
+
+`--egress` works here too.
 
 There is no signature on this path: the digest is the one you computed yourself.
 
@@ -1937,7 +2034,8 @@ store is unlocked and offers **Unlock**. A server that does not advertise
 
 The preview is computed on this computer from the connection and what it references.
 **What travels** lists the connection, its TLS mode (a mode that does not verify the
-server warns, because the machine refuses it when it connects), the password, a saved
+server warns, because a [strict](#egress-mode) machine refuses it; a relaxed one uses
+it as named), the password, a saved
 SSH tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords
 as the `ssh_secret` and `proxy_secret` entries of the store), one row per SSH key or
 TLS file the connection names by path (its content goes into the store; see
@@ -1945,9 +2043,10 @@ TLS file the connection names by path (its content goes into the store; see
 and the bastion's host key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
 never carries them. A connection that reads an environment variable, a dotenv file,
 a file, a secret or parameter provider, an auth profile, managed access or an SSH
-config alias, or whose host is this computer's loopback without a tunnel, is blocked,
-and each refusal names the field and where it reads from; **Open connection settings**
-fixes it. The name on the machine can differ from the local one; the local connection
+config alias is blocked, and each refusal names the field and where it reads from;
+**Open connection settings** fixes it. A loopback host without a tunnel is not blocked:
+the dialog warns that it means the machine itself (see
+[A database on the server itself](#a-database-on-the-server-itself)). The name on the machine can differ from the local one; the local connection
 is never renamed or moved.
 
 What only the machine can know comes back as its answer: `secrets_locked` (the dialog

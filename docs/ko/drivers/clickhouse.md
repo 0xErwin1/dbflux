@@ -38,7 +38,7 @@ HTTP를 통한 열 지향 분석 데이터베이스입니다.
 - 쓰기 권한 검사: 연결 후 현재 사용자와 활성 세션 역할에 대해 `readonly` 서버 설정과 `system.grants`를 확인하여 읽기 전용 세션이나 `INSERT`/`ALTER UPDATE`/`ALTER DELETE` 권한이 없는 사용자를 감지하고, 서버가 어차피 쓰기를 거부할 경우 확인된 변경 정책을 읽기 전용으로 강화합니다(부작용 없음; 역할의 역할을 통해서만 도달 가능한 권한은 확인하지 않으며 정책을 변경하지 않습니다).
 - 인스턴스 지표와 검사기(`INSTANCE_METRICS`/`INSTANCE_INSPECTOR`): `system.metrics`, `system.events`, `system.asynchronous_metrics`에서 가져온 게이지와 카운터의 엄선된 집합(활성 쿼리, 추적 중인 메모리, TCP/HTTP 연결, 선택/삽입된 행, 사용 가능한 OS 메모리)과 "Kill query" 행 작업이 있는 `system.processes` 실행 중인 쿼리 검사기. 이 kill 작업은 카탈로그를 만들 때 한 번 실행되는 `KILL QUERY` 권한 검사로 게이트되며, 해당 검사가 성공하지 않으면 작업이 숨겨집니다. 따라서 어떤 이유로든 검사가 실패하면 세션이 실행할 수 없는 파괴적 컨트롤을 UI에 제공하는 대신 노출하지 않습니다.
 - 공유 HTTP 클라이언트: 모든 경로에서 요청은 `dbflux_egress_http`의 블로킹 클라이언트를 통과합니다. 데스크톱에서는 `http://`와 `https://`(검증된 TLS, 내장 웹 PKI 루트)를 사용하며 `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` 환경 변수와, macOS와 Windows에서는 시스템 프록시 설정(HTTP, SOCKS5, `https://` 프록시)을 따릅니다. 리다이렉트는 절대 따라가지 않고 gzip을 디코딩합니다.
-- 데몬 모드(`dbflux-server`): 드라이버가 `PROVIDED_STREAM`을 선언하므로 프록시나 SSH 홉이 실제 서버 호스트로 향하는 스트림을 전달하며 로컬 리스너는 열리지 않습니다. TLS는 해당 호스트 이름에 대해 검증됩니다. `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
+- 데몬 모드(`dbflux-server`): 드라이버가 `PROVIDED_STREAM`을 선언하므로 프록시가(이 드라이버는 서버에서 SSH 터널을 쓸 수 없음) 실제 서버 호스트로 향하는 스트림을 전달하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
 
 ### 타입 처리
 
@@ -60,4 +60,4 @@ HTTP를 통한 열 지향 분석 데이터베이스입니다.
 - HTTP 응답 본문은 128 MiB로 제한됩니다. 이 상한은 행 제한이 없는 쿼리에 적용되며, 행 제한이 있는 쿼리에는 유지된 행만으로 상한을 넘을 때만 적용됩니다.
 - 이름이 지정된 ClickHouse 표준 시간대는 클라이언트 측에서 해석되지 않습니다. 오프셋이 있는 ISO 타임스탬프는 정확하게 처리되며, 오프셋이 없는 타임스탬프는 UTC로 취급됩니다.
 - 읽기 전용 강제: DBFlux가 읽기로 무인 실행하는 요청(MCP `execute_script`에서 `Read` 또는 `Metadata`로 분류된 스크립트, 편집기 자동 새로 고침)은 요청별 설정 `readonly = 2`와 함께 전송되므로, ClickHouse는 쓰기, DDL, `readonly` 변경 시도를 거부합니다. 이 설정은 읽기가 접근할 수 있는 범위를 제한하지 않습니다. 실제 경계는 여전히 최소 권한 데이터베이스 자격 증명입니다.
-- 데몬 모드(`egress_tls = "true"`)에서는 `https://` URL만 허용되며 루프백이나 비밀번호 없음 예외가 없고 프록시 환경 변수도 읽지 않습니다. 데스크톱은 프록시 환경 변수와 macOS 및 Windows 시스템 프록시 설정을 읽으며, HTTP, SOCKS5, `https://` 프록시를 지원합니다(`https://` 프록시는 Unix 호스트가 필요하며 그 밖에서는 거부되고 평문으로 접속하지 않습니다). 리다이렉트는 절대 따라가지 않습니다.
+- 엄격한 egress 모드(`egress_tls = "true"`)의 헤드리스 서버에서는 `https://` URL만 허용되며 루프백이나 비밀번호 없음 예외가 없고 프록시 환경 변수도 읽지 않습니다. 완화 모드에서는 데스크톱 규칙이 적용되지만 링크 로컬 주소는 거부됩니다. 데스크톱은 프록시 환경 변수와 macOS 및 Windows 시스템 프록시 설정을 읽으며, HTTP, SOCKS5, `https://` 프록시를 지원합니다(`https://` 프록시는 Unix 호스트가 필요하며 그 밖에서는 거부되고 평문으로 접속하지 않습니다). 리다이렉트는 절대 따라가지 않습니다.

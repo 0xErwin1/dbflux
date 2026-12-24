@@ -80,20 +80,6 @@ pub fn count_hooks(
     counts
 }
 
-/// Whether a machine can serve the connection's driver, from the drivers this
-/// build knows to run over verified TLS. The machine still decides when the
-/// copy arrives; this only keeps a copy that is certain to be refused from
-/// looking ready.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum DriverSupport {
-    /// Served, or not known to be refused: the machine decides.
-    #[default]
-    Served,
-    /// The driver has no verified-TLS mode a machine accepts; `served` names
-    /// the drivers that do.
-    Unserved { served: Vec<String> },
-}
-
 /// Everything the desktop knows about the connection to copy.
 #[derive(Debug, Clone)]
 pub struct CopySource {
@@ -102,7 +88,6 @@ pub struct CopySource {
     pub driver_label: String,
     /// The server's version, when the connection is open and told it.
     pub server_version: Option<String>,
-    pub driver_support: DriverSupport,
     /// The name of the auth profile the connection references, when it does.
     pub auth_profile_name: Option<String>,
     /// The saved SSH tunnel profile the connection references.
@@ -190,8 +175,6 @@ pub enum ReferenceKind {
     AuthProfile,
     ManagedAccess,
     SshConfigAlias,
-    /// The host is this computer, which is not the machine.
-    LoopbackHost,
     /// The saved proxy has a login and its scheme is `http` or `socks5`: the
     /// password would cross the hop to the proxy in clear.
     ClearProxyLogin,
@@ -216,15 +199,6 @@ pub struct Refusal {
     pub detail: Option<String>,
 }
 
-/// The machine cannot serve the connection's driver, so the copy is refused
-/// at connect and is not worth sending.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DriverGap {
-    pub driver_label: String,
-    /// The drivers a machine serves, by name.
-    pub served: Vec<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyPreview {
     pub profile: ProfileLine,
@@ -239,13 +213,14 @@ pub struct CopyPreview {
     pub hooks: usize,
     pub lua: usize,
     pub refusals: Vec<Refusal>,
-    pub driver_gap: Option<DriverGap>,
+    /// The loopback address the connection names without a tunnel: once
+    /// copied it means the machine itself.
+    pub loopback_host: Option<String>,
 }
 
 impl CopyPreview {
     pub fn can_copy(&self) -> bool {
         self.refusals.is_empty()
-            && self.driver_gap.is_none()
             && self
                 .files
                 .iter()
@@ -317,13 +292,7 @@ impl CopySource {
             hooks: self.hooks.hooks,
             lua: self.hooks.lua,
             refusals: self.refusals(),
-            driver_gap: match &self.driver_support {
-                DriverSupport::Served => None,
-                DriverSupport::Unserved { served } => Some(DriverGap {
-                    driver_label: self.driver_label.clone(),
-                    served: served.clone(),
-                }),
-            },
+            loopback_host: self.loopback_host(),
         }
     }
 
@@ -406,21 +375,20 @@ impl CopySource {
                 detail,
             });
         }
-
-        let reaches_through_tunnel =
-            self.ssh_tunnel.is_some() || profile.config.ssh_tunnel().is_some();
-        if !reaches_through_tunnel
-            && let Some(host) = profile.config.single_dial_host()
-            && is_loopback(host)
-        {
-            found.push(Refusal {
-                kind: ReferenceKind::LoopbackHost,
-                field: "host".to_string(),
-                subject: host.to_string(),
-                detail: None,
-            });
-        }
         found
+    }
+
+    /// The loopback host the connection dials directly. Behind a tunnel it is
+    /// the bastion's own, which is what the profile already means.
+    fn loopback_host(&self) -> Option<String> {
+        if self.ssh_tunnel.is_some() || self.profile.config.ssh_tunnel().is_some() {
+            return None;
+        }
+        self.profile
+            .config
+            .single_dial_host()
+            .filter(|host| is_loopback(host))
+            .map(str::to_string)
     }
 }
 

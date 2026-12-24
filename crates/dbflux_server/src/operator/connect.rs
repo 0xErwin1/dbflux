@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dbflux_core::{
     CompositeValueResolver, Connection, ConnectionProfile, DbError, EgressFailure, EgressPlan,
-    ResolveContext, ValueCache, resolve_profile_values,
+    ResolveContext, StreamDialer, ValueCache, resolve_profile_values,
 };
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_mcp_server::state::ServerState;
@@ -16,6 +16,9 @@ use secrecy::SecretString;
 use super::ChannelError;
 use super::copy::SSH_SECRET_ENTRY;
 use crate::store::{SecretStoreHandle, StoreError, StoreSecretProvider};
+
+/// An open connection and what it needs alive besides itself.
+pub(super) type OpenedConnection = (Arc<dyn Connection>, Option<Arc<dyn StreamDialer>>);
 
 /// Why a connection did not open: the hop could not be given a stream, or the
 /// driver failed once it had one.
@@ -31,7 +34,7 @@ pub(super) async fn connect_profile(
     store: &SecretStoreHandle,
     profile: &ConnectionProfile,
     requester: &str,
-) -> Result<Arc<dyn Connection>, ChannelError> {
+) -> Result<OpenedConnection, ChannelError> {
     let driver = state.driver_registry.get(&profile.driver_id()).cloned();
     let Some(driver) = driver else {
         let available: Vec<String> = state.driver_registry.keys().cloned().collect();
@@ -68,7 +71,14 @@ pub(super) async fn connect_profile(
                 dialer: None,
             },
         };
-        match plan.dialer {
+        // A relaxed hop may hand the driver a local port instead of a stream;
+        // the dialer is then what keeps that port open.
+        let lease = plan
+            .dialer
+            .as_ref()
+            .filter(|dialer| dialer.driver_uses_own_sockets())
+            .cloned();
+        match plan.dialer.filter(|_| lease.is_none()) {
             Some(dialer) => {
                 driver.connect_with_transport(&plan.profile, password.as_ref(), None, dialer)
             }
@@ -76,6 +86,7 @@ pub(super) async fn connect_profile(
                 driver.connect_with_secrets(&plan.profile, password.as_ref(), ssh_secret.as_ref())
             }
         }
+        .map(|connection| (connection, lease))
         .map_err(|error| ConnectFailure::Driver(Box::new(error)))
     })
     .await
@@ -95,7 +106,8 @@ pub(super) async fn connect_profile(
         }
     })?;
 
-    Ok(Arc::from(connect))
+    let (connection, lease) = connect;
+    Ok((Arc::from(connection), lease))
 }
 
 /// The profile's value refs, resolved through the same registry the MCP layer

@@ -59,7 +59,7 @@ impl ProvidedStreamConnector {
 
     /// Also connects to `http://` targets, without TLS. The strict default
     /// refuses them; this is the desktop's choice for a database it reaches
-    /// on a trusted network, never a daemon's.
+    /// on a trusted network, and a relaxed daemon's.
     pub fn allow_plain_http(mut self) -> Self {
         self.plain_http = true;
         self

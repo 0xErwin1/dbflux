@@ -1,4 +1,5 @@
 mod copy_dialog;
+pub(crate) mod egress_mode;
 mod failure;
 mod link_dialog;
 mod menu;

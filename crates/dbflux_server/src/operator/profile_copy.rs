@@ -6,7 +6,7 @@ use dbflux_ipc::daemon_socket::OperatorSecret;
 use dbflux_ipc::daemon_socket::error_code;
 use secrecy::SecretString;
 
-use super::copy::{NormalizedCopy, normalize_with_inline_access};
+use super::copy::{NormalizedCopy, normalize_copy_in};
 use super::inline_access::InlineAccess;
 use super::tasks::run_to_completion;
 use super::{ChannelError, OperatorServer, audit};
@@ -94,7 +94,8 @@ impl OperatorServer {
             }
         };
 
-        let mut normalized = match normalize_with_inline_access(
+        let mut normalized = match normalize_copy_in(
+            self.egress_mode,
             profile,
             secrets,
             bastion_host_key.as_deref(),
@@ -110,18 +111,15 @@ impl OperatorServer {
             }
         };
 
-        // C1': a copy reaches its database over verified TLS like every
-        // profile the daemon serves, or the daemon does not take it.
-        if let Err(refusal) = crate::daemon::egress::harden_profile(&mut normalized.profile) {
+        // A copy enters like every profile the daemon serves: over verified
+        // TLS in strict mode, as it names in relaxed, or not at all.
+        if let Err(reason) = crate::daemon::egress::admit_profile(
+            &self.state.driver_registry,
+            &mut normalized.profile,
+            self.egress_mode,
+        ) {
             return Err(self
-                .refuse_copy(
-                    uid,
-                    &source_id,
-                    error_code::DRIVER_UNAVAILABLE,
-                    refusal
-                        .routed_through(&self.state.driver_registry)
-                        .to_string(),
-                )
+                .refuse_copy(uid, &source_id, error_code::DRIVER_UNAVAILABLE, reason)
                 .await);
         }
 
@@ -196,9 +194,10 @@ impl OperatorServer {
             ));
         }
         let mut manager = self.state.profile_manager.write().await;
-        match crate::daemon::egress::check_hop_egress(
+        match crate::daemon::egress::check_hop_egress_in(
             &self.state.driver_registry,
             &normalized.profile,
+            self.egress_mode,
         ) {
             // The agent socket connects through the same manager and reads
             // the load error, so a profile whose hop the daemon cannot give a

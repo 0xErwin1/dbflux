@@ -13,6 +13,7 @@ instead, so a runner that cannot run them never passes by skipping silently.
 """
 
 import os
+import pty
 import re
 import shutil
 import subprocess
@@ -747,6 +748,70 @@ class SetupScript(unittest.TestCase):
     def test_the_example_configuration_documents_telemetry(self):
         text = (HEADLESS / "daemon.toml.example").read_text()
         self.assertEqual(tomllib.loads(text)["telemetry"], "basic")
+
+    def test_the_egress_flag_is_written_to_the_new_configuration(self):
+        for mode in ("strict", "relaxed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as scratch:
+                _, config = self.written_config(
+                    scratch, f"parse_arguments --egress {mode}\nchoose_egress_mode </dev/null"
+                )
+            self.assertEqual(config["egress"], mode)
+
+    def test_an_unknown_egress_mode_is_refused_before_anything_changes(self):
+        for value in ("loose", "Strict", ""):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as scratch:
+                result = self.run_script(
+                    *self.fixtures(scratch), "--egress", value, as_root=True,
+                    environment={"DBFLUX_CONFIG_DIR": str(Path(scratch, "etc"))},
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("--egress", result.stderr)
+                self.assertFalse(Path(scratch, "etc").exists())
+
+    def test_a_new_installation_without_a_flag_or_a_terminal_is_refused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.source_and_run("choose_egress_mode </dev/null", scratch)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--egress strict", result.stderr)
+        self.assertIn("--egress relaxed", result.stderr)
+
+    def test_a_terminal_is_asked_until_it_names_a_mode(self):
+        for mode in ("strict", "relaxed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as scratch:
+                controller, terminal = pty.openpty()
+                try:
+                    os.write(controller, f"maybe\n{mode}\n".encode())
+                    script = f'source "{SETUP_SCRIPT}"\nchoose_egress_mode\necho "chose $egress_mode"\n'
+                    result = subprocess.run(
+                        ["bash", "-c", script], stdin=terminal, capture_output=True, text=True,
+                        timeout=30, env={**os.environ, "DBFLUX_CONFIG_DIR": scratch},
+                    )
+                finally:
+                    os.close(terminal)
+                    os.close(controller)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"chose {mode}", result.stdout)
+            self.assertIn("strict:", result.stdout)
+            self.assertIn("relaxed:", result.stdout)
+            self.assertNotIn("recommend", result.stdout)
+
+    def test_an_existing_configuration_is_left_alone_and_not_asked_about(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            Path(scratch, "daemon.toml").write_text('operator_uid = 900\n')
+            result = self.source_and_run(
+                "choose_egress_mode </dev/null\nparse_arguments --egress relaxed\nwrite_daemon_config", scratch
+            )
+            kept = Path(scratch, "daemon.toml").read_text()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kept, 'operator_uid = 900\n')
+
+    def test_help_and_the_example_configuration_document_the_egress_mode(self):
+        result = subprocess.run(
+            ["bash", str(SETUP_SCRIPT), "--help"], capture_output=True, text=True, timeout=30
+        )
+        self.assertIn("--egress MODE", result.stdout)
+        text = (HEADLESS / "daemon.toml.example").read_text()
+        self.assertEqual(tomllib.loads(text)["egress"], "strict")
 
     def test_a_recreated_agent_user_replaces_its_stale_uid_entry(self):
         with tempfile.TemporaryDirectory() as scratch:

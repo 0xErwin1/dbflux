@@ -49,6 +49,7 @@ fn rows_in_every_state() -> Vec<MachineRow> {
             server_version: "1.0.0".to_string(),
             capabilities: Vec::new(),
             server_id: None,
+            egress_mode: None,
         }),
         Some(LinkState::Stopped),
         Some(LinkState::Unreachable {
@@ -271,6 +272,7 @@ fn a_machine_whose_link_leaves_connected_is_asked_again_for_its_profiles_when_it
         server_version: "1.0.0".to_string(),
         capabilities: Vec::new(),
         server_id: None,
+        egress_mode: None,
     };
 
     panel.update(window, |panel, cx| {

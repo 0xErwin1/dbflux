@@ -138,6 +138,21 @@ pub trait StreamDialer: Send + Sync {
     fn dial(&self, host: &str, port: u16) -> Result<ProvidedStream, DbError>;
 
     fn route(&self) -> TransportRoute;
+
+    /// Whether a driver handed this dialer must verify TLS whatever its
+    /// profile says. Only a daemon in relaxed egress mode answers `false`.
+    fn requires_verified_tls(&self) -> bool {
+        true
+    }
+
+    /// Whether the driver connects with its own sockets to the profile it was
+    /// given, instead of over [`Self::dial`]. The dialer is then only what the
+    /// connection keeps alive for as long as it lives, such as the local port
+    /// the profile points at. Only a daemon in relaxed egress mode answers
+    /// `true`.
+    fn driver_uses_own_sockets(&self) -> bool {
+        false
+    }
 }
 
 impl fmt::Debug for dyn StreamDialer {

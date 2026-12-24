@@ -223,6 +223,22 @@ impl TursoDriver {
 }
 
 impl DbDriver for TursoDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            match &hardened.config {
+                // Building the client checks the URL; nothing is sent.
+                DbConfig::Turso { url } => {
+                    Database::new(url, None, &EgressPolicy::strict()).map(drop)
+                }
+                _ => Ok(()),
+            }
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::Turso
     }

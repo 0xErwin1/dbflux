@@ -1362,6 +1362,21 @@ impl AccessManager for McpAccessManager {
     }
 }
 
+/// What a cached connection keeps alive besides itself.
+type Lease = Option<Box<dyn std::any::Any + Send + Sync>>;
+
+/// How a planned hop reaches the driver: as the stream it connects over, or,
+/// when a relaxed hop leaves the driver its own sockets, as what the cached
+/// connection keeps alive.
+fn hand_off(
+    dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
+) -> (Option<Arc<dyn dbflux_core::StreamDialer>>, Lease) {
+    match dialer {
+        Some(dialer) if dialer.driver_uses_own_sockets() => (None, Some(Box::new(dialer))),
+        dialer => (dialer, None),
+    }
+}
+
 struct McpConnectionFactory {
     state: ServerState,
     deadlines: ConnectDeadlines,
@@ -1444,6 +1459,10 @@ impl McpConnectionFactory {
         )
         .await?;
 
+        let profile = self
+            .resolve_before_planning(profile, driver.as_ref())
+            .await?;
+
         // A daemon reaches the database through a stream it hands the driver,
         // never through a listener (C6): the hop is taken out of the profile
         // here, before the pipeline could try to open it.
@@ -1468,6 +1487,33 @@ impl McpConnectionFactory {
                 }
             }
         }
+    }
+
+    /// A daemon plans the hop for the address the profile resolves to, as the
+    /// operator path does: a ref resolved after the plan would replace the
+    /// address the hop was opened and audited for.
+    async fn resolve_before_planning(
+        &self,
+        profile: dbflux_core::ConnectionProfile,
+        driver: &dyn dbflux_core::DbDriver,
+    ) -> Result<dbflux_core::ConnectionProfile, String> {
+        let names_more_than_a_password = profile.value_refs.keys().any(|field| field != "password");
+        if !self.state.egress.is_daemon() || !names_more_than_a_password {
+            return Ok(profile);
+        }
+        let pipeline_input = self.build_pipeline_input(profile, driver).await?;
+        let cancel = pipeline_input.cancel.clone();
+        let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
+        run_with_stage_deadline(
+            async move {
+                dbflux_core::pipeline::resolve_pipeline_values(pipeline_input, &state_tx).await
+            },
+            state_rx,
+            &self.deadlines,
+            &cancel,
+        )
+        .await?
+        .map_err(|error| format!("Pipeline stage '{}': {}", error.stage, error.source))
     }
 
     /// Asks the daemon's egress transport how the profile reaches its
@@ -1523,6 +1569,7 @@ impl McpConnectionFactory {
         // with no password at all. The GUI applies the same fallback.
         let keyring_password =
             DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?.password;
+        let planned_address = dialer.as_ref().map(|_| dialled_address(&profile.config));
         let pipeline_input = self.build_pipeline_input(profile, driver.as_ref()).await?;
         let cancel = pipeline_input.cancel.clone();
         let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
@@ -1538,6 +1585,14 @@ impl McpConnectionFactory {
         let mut profile = pipeline_output.resolved_profile;
         let access_handle = pipeline_output.access_handle;
 
+        if planned_address.is_some_and(|planned| planned != dialled_address(&profile.config)) {
+            return Err(
+                "a value ref would replace the address the connection's hop was planned for, so \
+                 the connection is refused"
+                    .to_string(),
+            );
+        }
+
         if access_handle.is_tunneled() {
             driver.redirect_to_tunnel(&mut profile, access_handle.local_port());
         }
@@ -1548,6 +1603,8 @@ impl McpConnectionFactory {
             ConnectionOverrides::new(pipeline_output.resolved_password.or(keyring_password));
         let driver_id_for_error = driver_id.clone();
         let connection_key_for_error = connection_key.clone();
+
+        let (dialer, lease) = hand_off(dialer);
 
         let mut connection = connect_with_deadline(
             move || {
@@ -1604,7 +1661,7 @@ impl McpConnectionFactory {
 
         Ok(Arc::new(CachedConnection::new(
             Arc::from(connection),
-            Some(Box::new(access_handle)),
+            Some(Box::new((access_handle, lease))),
         )))
     }
 
@@ -1623,6 +1680,8 @@ impl McpConnectionFactory {
         let connection_key_for_error = connection_key.clone();
         let driver_id_for_error = driver_id.clone();
         let hook_profile = profile.clone();
+
+        let (dialer, lease) = hand_off(dialer);
 
         let mut connection = connect_with_deadline(
             move || {
@@ -1680,7 +1739,10 @@ impl McpConnectionFactory {
             return Err(error);
         }
 
-        Ok(Arc::new(CachedConnection::new(Arc::from(connection), None)))
+        Ok(Arc::new(CachedConnection::new(
+            Arc::from(connection),
+            lease,
+        )))
     }
 
     async fn build_pipeline_input(
@@ -1798,6 +1860,12 @@ impl McpConnectionFactory {
 pub(crate) struct DatabaseContext {
     pub(crate) current_database: Option<String>,
     pub(crate) databases: Vec<String>,
+}
+
+fn dialled_address(config: &dbflux_core::DbConfig) -> Option<(String, u16)> {
+    config
+        .host_port()
+        .map(|(host, port)| (host.to_string(), port))
 }
 
 /// Main DBFlux MCP Server
@@ -2529,6 +2597,7 @@ mod tests {
     mod client_isolation;
     mod daemon_hooks;
     mod execution_cancellation;
+    mod relaxed_refs;
     #[cfg(unix)]
     mod shutdown;
 
@@ -2565,6 +2634,8 @@ mod tests {
         inner: FakeDriver,
         invocations: Arc<Mutex<Vec<ConnectInvocation>>>,
         transported: Arc<Mutex<Vec<TransportedConnection>>>,
+        /// The profiles of the connections made without pipeline overrides.
+        direct: Arc<Mutex<Vec<ConnectionProfile>>>,
         event_trace: Option<std::path::PathBuf>,
         connect_delay: Option<Duration>,
         connect_gate: Option<ConnectGate>,
@@ -2611,6 +2682,7 @@ mod tests {
                 connect_delay: None,
                 connect_gate: None,
                 transported: Arc::default(),
+                direct: Arc::default(),
             }
         }
 
@@ -2696,6 +2768,9 @@ mod tests {
             ssh_secret: Option<&SecretString>,
         ) -> Result<Box<dyn Connection>, dbflux_core::DbError> {
             self.record_connection();
+            if let Ok(mut direct) = self.direct.lock() {
+                direct.push(profile.clone());
+            }
             self.inner
                 .connect_with_secrets(profile, password, ssh_secret)
         }
@@ -4478,6 +4553,86 @@ mod tests {
 
         assert_eq!(driver.transported.lock().expect("transported").len(), 1);
         assert!(driver.invocations().is_empty());
+    }
+
+    /// A relaxed hop behind a local port: the driver keeps its own sockets.
+    struct ForwardedHop(Arc<()>);
+
+    impl dbflux_core::StreamDialer for ForwardedHop {
+        fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+            Err(dbflux_core::DbError::connection_failed("never dialled"))
+        }
+
+        fn route(&self) -> dbflux_core::TransportRoute {
+            dbflux_core::TransportRoute {
+                kind: dbflux_core::TransportKind::Proxy,
+                via: format!("forwarded {}", Arc::strong_count(&self.0)),
+            }
+        }
+
+        fn driver_uses_own_sockets(&self) -> bool {
+            true
+        }
+    }
+
+    struct ForwardingEgress(Arc<()>);
+
+    impl dbflux_core::EgressTransport for ForwardingEgress {
+        fn plan(
+            &self,
+            profile: &ConnectionProfile,
+            _requester: &str,
+        ) -> Result<dbflux_core::EgressPlan, dbflux_core::EgressFailure> {
+            let mut direct = profile.clone();
+            direct.proxy_profile_id = None;
+            direct.access_kind = None;
+            Ok(dbflux_core::EgressPlan {
+                profile: direct,
+                dialer: Some(Arc::new(ForwardedHop(Arc::clone(&self.0)))),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_hop_leaves_the_driver_its_own_sockets_and_lives_with_the_connection() {
+        for pipeline in [false, true] {
+            let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+            let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+            let mut profile = proxied_profile();
+            if pipeline {
+                profile
+                    .value_refs
+                    .insert("password".to_string(), ValueRef::literal("secret"));
+            } else {
+                profile.proxy_profile_id = None;
+                profile.access_kind = None;
+                profile.save_password = false;
+            }
+            let connection_id = profile.id.to_string();
+            let mut state = test_state_with_driver("postgres", driver_handle, profile);
+            let held = Arc::new(());
+            state.egress = dbflux_core::EgressMode::Daemon(Some(Arc::new(ForwardingEgress(
+                Arc::clone(&held),
+            ))));
+
+            let connection = McpConnectionFactory::new(state)
+                .connect(&connection_id, None)
+                .await
+                .expect("connected");
+
+            assert!(driver.transported.lock().expect("transported").is_empty());
+            let while_connected = Arc::strong_count(&held);
+            drop(connection);
+            assert_eq!(
+                Arc::strong_count(&held),
+                while_connected - 1,
+                "the connection held the hop, pipeline: {pipeline}"
+            );
+        }
     }
 
     #[tokio::test]

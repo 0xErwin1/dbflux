@@ -1,5 +1,6 @@
 pub(crate) mod carried_files;
 pub(crate) mod context;
+pub mod daemon_egress;
 pub(crate) mod dashboard_import;
 pub(crate) mod dashboard_source;
 pub(crate) mod diagnostics;
@@ -47,6 +48,7 @@ pub trait TreeStore {
 }
 
 pub use context::{ExecutionContext, ExecutionSourceContext, MetricQuerySeries};
+pub use daemon_egress::DaemonEgressMode;
 pub use diagnostics::{
     CheckOutcome, CheckResult, CheckSummary, DiagnosticGroup, DiagnosticProbe, DiagnosticReport,
     DiagnosticStep, DiagnosticVerdict, EnglishReportText, OutcomeCounts, PrivilegeObservation,

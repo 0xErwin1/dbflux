@@ -564,6 +564,25 @@ pub trait DbDriver: Send + Sync {
         ))
     }
 
+    /// Why a daemon in `mode` would not serve `profile`, in words a user can
+    /// read, or `None` when it would. The default is the answer for a driver
+    /// that has no egress gate and no relaxed allowance.
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: crate::DaemonEgressMode,
+    ) -> Option<String> {
+        crate::daemon_egress::ungated_refusal(self, profile, mode)
+    }
+
+    /// Whether [`Self::connect_with_transport`] can serve this profile. A
+    /// driver narrows it for the shapes a single stream cannot carry.
+    fn takes_provided_stream(&self, _profile: &ConnectionProfile) -> bool {
+        self.metadata()
+            .capabilities
+            .contains(DriverCapabilities::PROVIDED_STREAM)
+    }
+
     /// Create a connection using pipeline-resolved overrides.
     ///
     /// Called by the connect pipeline after value resolution. The overrides

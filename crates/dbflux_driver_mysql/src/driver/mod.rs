@@ -864,6 +864,14 @@ impl MysqlDriver {
 }
 
 impl DbDriver for MysqlDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, preflight)
+    }
+
     fn kind(&self) -> DbKind {
         self.kind
     }
@@ -1455,6 +1463,25 @@ fn normalize_mysql_tcp_host(host: &str) -> &str {
     } else {
         host
     }
+}
+
+/// The strict gate of a connection, without dialling anything.
+fn preflight(profile: &ConnectionProfile) -> Result<(), DbError> {
+    let config = extract_mysql_config(&profile.config)?;
+    let egress_policy = egress_tls::EgressTlsPolicy::from_profile(profile)?;
+    if config.use_uri {
+        return Err(egress_tls::MysqlStrictRefusal::UriProfilesCarryNoTls {
+            host: mysql_uri_host(config.uri.as_deref().unwrap_or("")),
+        }
+        .into());
+    }
+    egress_tls::enforce_verified_tls_over_stream(
+        &egress_policy,
+        &config.ssl_mode,
+        &config.host,
+        profile.names_an_ssh_tunnel(),
+    )
+    .map_err(DbError::from)
 }
 
 impl MysqlDriver {

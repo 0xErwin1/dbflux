@@ -135,6 +135,7 @@ impl Runner {
             server_version: hello.server_version,
             capabilities: hello.capabilities,
             server_id: hello.server_id,
+            egress_mode: hello.egress_mode,
         });
 
         let since = self.deps.clock.now();

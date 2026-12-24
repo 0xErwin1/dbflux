@@ -658,6 +658,21 @@ impl Default for RedisDriver {
 }
 
 impl DbDriver for RedisDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            let policy = EgressTlsPolicy::from_profile(hardened)?;
+            enforce_strict(&policy, &hardened.config).map_err(DbError::from)
+        })
+    }
+
+    fn takes_provided_stream(&self, profile: &ConnectionProfile) -> bool {
+        provided::takes_stream(&profile.config)
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::Redis
     }

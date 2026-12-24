@@ -139,6 +139,30 @@ pub(super) fn connect_within(
     }))
 }
 
+/// Whether one provided stream can carry this profile: a standalone server,
+/// over plain TCP or verified TLS.
+pub(super) fn takes_stream(config: &dbflux_core::DbConfig) -> bool {
+    // Read as declared, not through `extract_redis_config`: a configuration it
+    // rejects must reach the connect that names why.
+    let dbflux_core::DbConfig::Redis {
+        use_uri,
+        tls,
+        ssl_mode,
+        topology,
+        ..
+    } = config
+    else {
+        return true;
+    };
+    let standalone = matches!(
+        topology.as_deref().map(str::trim),
+        None | Some("") | Some("standalone")
+    );
+    // The legacy flag means TLS that trusts any certificate.
+    let insecure = ssl_mode.as_deref().map_or(*tls, |mode| mode == "on");
+    standalone && (*use_uri || !insecure)
+}
+
 fn topology_not_served() -> DbError {
     DbError::NotSupported(
         "a Redis Cluster or Sentinel topology cannot go through a provided stream: its other \

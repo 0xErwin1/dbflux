@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dbflux_app::keymap::{Command, ContextId};
-use dbflux_core::{ConnectionProfile, DbConfig, ValueRef};
+use dbflux_core::{ConnectionProfile, DaemonEgressMode, DbConfig, ValueRef};
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, StoreState, error_code};
 use dbflux_machine_link::scripted::{ScriptedMachine, unscripted};
 use dbflux_ui_base::keyboard_coverage::{
@@ -12,13 +12,15 @@ use dbflux_ui_base::modals::test_host::host_modal;
 use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use uuid::Uuid;
 
+use super::egress::{footer_note, tls_text};
 use super::result::Travelled;
 use super::view::profile_text;
 use super::{CopyConnectionDialog, CopyMachineEvent, Load, Refusal};
+use crate::machines::model::EgressKind;
 use crate::machines::panel::MachinesPanel;
 use crate::machines::test_support::{enrolled_machine, test_host_with_connector, wait_until};
 use crate::table_loading::object_tree_adapter_tests::test_app_state;
-use dbflux_machine_link::ProfileLine;
+use dbflux_machine_link::{ProfileLine, TlsLine};
 
 mod machine_files;
 mod proxy_ca;
@@ -36,7 +38,6 @@ const COPY_DIALOG: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::Execute),
         ),
         ("copy-machine-open-settings", KeyboardPath::TabStop),
-        ("copy-machine-driver-gap-settings", KeyboardPath::TabStop),
         ("copy-machine-unlock", KeyboardPath::TabStop),
         ("copy-machine-dest-*", KeyboardPath::TabStop),
     ],
@@ -497,7 +498,7 @@ fn cancelling_sends_nothing_and_closes(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn every_clickable_element_has_a_keyboard_path_in_each_state(cx: &mut TestAppContext) {
-    let (opened, window) = open_dialog(cx, postgres("127.0.0.1"), StoreState::Locked, copied());
+    let (opened, window) = open_dialog(cx, reading_the_environment(), StoreState::Locked, copied());
     let capture = FrameCapture::observe(window);
     let coverage = || Coverage::new(COPY_DIALOG).with_surface(MODAL_CHROME);
 
@@ -546,71 +547,237 @@ fn a_verified_connection_to_a_ready_machine_says_ready_to_copy(cx: &mut TestAppC
     drop(opened);
 }
 
+fn redis_cluster() -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("orders-cache", DbConfig::default_redis());
+    if let DbConfig::Redis {
+        topology, ssl_mode, ..
+    } = &mut profile.config
+    {
+        *topology = Some("cluster".to_string());
+        *ssl_mode = Some("verify".to_string());
+    }
+    profile.save_password = false;
+    profile
+}
+
+/// Opens the dialog on a machine whose hello reports `mode`.
+fn open_dialog_in(
+    cx: &mut TestAppContext,
+    profile: ConnectionProfile,
+    mode: Option<DaemonEgressMode>,
+) -> (Opened, &mut VisualTestContext) {
+    let machine = ScriptedMachine::new(answers(StoreState::Unlocked, copied()));
+    machine.report_egress_mode(mode);
+    open_dialog_on(cx, profile, None, machine)
+}
+
 #[gpui::test]
-fn an_unverified_tls_mode_warns_instead_of_saying_ready_and_still_copies(cx: &mut TestAppContext) {
-    let (opened, window) =
-        open_dialog(cx, prefer("db.example.com"), StoreState::Unlocked, copied());
-    let capture = FrameCapture::observe(window);
-    window.run_until_parked();
+fn a_connection_the_machines_mode_refuses_shows_why_and_sends_nothing(cx: &mut TestAppContext) {
+    for (profile, mode) in [
+        (redis_cluster(), Some(DaemonEgressMode::Strict)),
+        // A server that reports no mode is older, and older servers are strict.
+        (redis_cluster(), None),
+        (prefer("db.example.com"), Some(DaemonEgressMode::Strict)),
+    ] {
+        let (opened, window) = open_dialog_in(cx, profile, mode);
+        let capture = FrameCapture::observe(window);
+        window.run_until_parked();
 
-    let ids = node_ids(&capture.frame(window));
+        let ids = node_ids(&capture.frame(window));
+        assert!(
+            ids.contains(&"copy-machine-egress-refusal".to_string()),
+            "{mode:?}: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"copy-machine-ready".to_string()),
+            "{mode:?}: {ids:?}"
+        );
+        opened.dialog.read_with(window, |dialog, cx| {
+            assert!(!dialog.can_copy(cx), "{mode:?}: Copy is disabled");
+        });
+        opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+        window.run_until_parked();
+        assert!(sent_copy(&opened.machine).is_none(), "{mode:?}");
+    }
+}
 
-    assert!(
-        !ids.contains(&"copy-machine-ready".to_string()),
-        "a copy the machine refuses at connect is not ready: {ids:?}"
-    );
+#[gpui::test]
+fn a_relaxed_machine_takes_what_strict_would_refuse(cx: &mut TestAppContext) {
+    for profile in [redis_cluster(), prefer("db.example.com")] {
+        let (opened, window) = open_dialog_in(cx, profile, Some(DaemonEgressMode::Relaxed));
+        let capture = FrameCapture::observe(window);
+        window.run_until_parked();
+
+        let ids = node_ids(&capture.frame(window));
+        assert!(
+            !ids.contains(&"copy-machine-egress-refusal".to_string()),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&"copy-machine-ready".to_string()), "{ids:?}");
+        opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+        wait_until(window, |_| sent_copy(&opened.machine).is_some());
+    }
+}
+
+#[gpui::test]
+fn the_preflight_follows_the_destinations_mode(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog_in(cx, redis_cluster(), Some(DaemonEgressMode::Strict));
     opened.dialog.read_with(window, |dialog, cx| {
-        let Load::Ready(loaded) = &dialog.load else {
-            panic!("not loaded");
-        };
-        assert!(loaded.preview.refused_at_connect());
-        assert!(dialog.can_copy(cx), "the machine still takes the copy");
+        assert!(!dialog.can_copy(cx));
+    });
+
+    let destination = opened.dialog.read_with(window, |dialog, cx| {
+        dialog.selected_destination(cx).expect("a destination")
+    });
+    let relaxed = super::destination::Destination {
+        egress_mode: Some(EgressKind::Relaxed),
+        ..destination.clone()
+    };
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert!(dialog.egress_refusal(&destination, cx).is_some());
+        assert_eq!(dialog.egress_refusal(&relaxed, cx), None);
     });
 }
 
 #[gpui::test]
-fn a_driver_the_machine_cannot_serve_is_blocked_in_the_preview_and_sends_nothing(
-    cx: &mut TestAppContext,
-) {
-    let (opened, window) = open_dialog(
+fn the_refusal_offers_relaxed_mode_only_when_relaxed_would_take_it(cx: &mut TestAppContext) {
+    let sqlite = ConnectionProfile::new("notes", DbConfig::default_sqlite());
+    for (profile, offers) in [(redis_cluster(), true), (sqlite, false)] {
+        let (opened, window) = open_dialog_in(cx, profile, Some(DaemonEgressMode::Strict));
+        let body = opened.dialog.read_with(window, |dialog, cx| {
+            let destination = dialog
+                .destinations(cx)
+                .into_iter()
+                .next()
+                .expect("a destination");
+            dialog.egress_refusal(&destination, cx).expect("refused")
+        });
+        assert!(body.starts_with("Nothing was sent to "), "{body}");
+        assert_eq!(body.contains("/etc/dbflux/daemon.toml"), offers, "{body}");
+    }
+}
+
+#[test]
+fn the_dialog_claims_verified_tls_only_where_the_mode_forces_it() {
+    for mode in [None, Some(DaemonEgressMode::Strict)] {
+        assert!(
+            footer_note(mode).contains("only over verified TLS"),
+            "{mode:?}"
+        );
+        let (verified, text) = tls_text(&verify_full(), "PostgreSQL", mode);
+        assert!(verified);
+        assert!(text.contains("what the machine requires"), "{text}");
+    }
+    let relaxed = Some(DaemonEgressMode::Relaxed);
+    let footer = footer_note(relaxed);
+    assert!(!footer.contains("verified TLS"), "{footer}");
+    let (verified, text) = tls_text(&verify_full(), "PostgreSQL", relaxed);
+    assert!(verified);
+    assert!(!text.contains("requires"), "{text}");
+    let unverified = TlsLine {
+        mode: "disable".to_string(),
+        verified: false,
+    };
+    let (verified, text) = tls_text(&unverified, "PostgreSQL", relaxed);
+    assert!(!verified);
+    assert!(!text.contains("refused"), "{text}");
+    let (_, strict_text) = tls_text(&unverified, "PostgreSQL", None);
+    assert!(
+        strict_text.contains("only over verified TLS"),
+        "{strict_text}"
+    );
+}
+
+fn reading_the_environment() -> ConnectionProfile {
+    let mut profile = postgres("db.example.com");
+    profile.value_refs = HashMap::from([(
+        "password".to_string(),
+        ValueRef::Env {
+            key: "PGPASSWORD".to_string(),
+        },
+    )]);
+    profile
+}
+
+fn localhost_postgres(ssl_mode: &str) -> ConnectionProfile {
+    let mut profile = postgres("localhost");
+    if let DbConfig::Postgres { ssl_mode: slot, .. } = &mut profile.config {
+        *slot = Some(ssl_mode.to_string());
+    }
+    profile
+}
+
+fn localhost_redis() -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("cache", DbConfig::default_redis());
+    if let DbConfig::Redis { host, .. } = &mut profile.config {
+        *host = "localhost".to_string();
+    }
+    profile.save_password = false;
+    profile
+}
+
+fn localhost_mongodb() -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new("docs", DbConfig::default_mongodb());
+    if let DbConfig::MongoDB { host, .. } = &mut profile.config {
+        *host = "localhost".to_string();
+    }
+    profile.save_password = false;
+    profile
+}
+
+#[gpui::test]
+fn strict_refuses_an_unverified_localhost_connection_by_the_egress_rule(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog_in(
         cx,
-        postgres("db.example.com"),
-        StoreState::Unlocked,
-        copied(),
+        localhost_postgres("disable"),
+        Some(DaemonEgressMode::Strict),
     );
     let capture = FrameCapture::observe(window);
-    let (source, loaded_values) = opened.dialog.read_with(window, |dialog, _| {
-        let Load::Ready(loaded) = &dialog.load else {
-            panic!("not loaded");
-        };
-        let mut source = loaded.source.clone();
-        source.driver_label = "SQLite".to_string();
-        source.driver_support = dbflux_machine_link::DriverSupport::Unserved {
-            served: vec!["PostgreSQL".to_string()],
-        };
-        (source, loaded.secrets.clone())
-    });
-    opened.dialog.update(window, |dialog, cx| {
-        dialog.finish_load(source, loaded_values, cx)
-    });
     window.run_until_parked();
 
     let ids = node_ids(&capture.frame(window));
     assert!(
-        ids.contains(&"copy-machine-driver-gap".to_string()),
+        ids.contains(&"copy-machine-egress-refusal".to_string()),
         "{ids:?}"
     );
-    assert!(
-        ids.contains(&"copy-machine-driver-gap-settings".to_string()),
-        "the driver gap offers the connection settings: {ids:?}"
-    );
-    assert!(!ids.contains(&"copy-machine-ready".to_string()));
     opened.dialog.read_with(window, |dialog, cx| {
-        assert!(!dialog.can_copy(cx), "Copy is disabled");
+        assert!(!dialog.can_copy(cx));
     });
-    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
-    window.run_until_parked();
-    assert!(sent_copy(&opened.machine).is_none(), "nothing is sent");
+}
+
+#[gpui::test]
+fn a_localhost_connection_copies_with_a_warning_that_it_means_the_machine(cx: &mut TestAppContext) {
+    let strict = Some(DaemonEgressMode::Strict);
+    let relaxed = Some(DaemonEgressMode::Relaxed);
+    for (profile, mode) in [
+        (localhost_postgres("verify-full"), strict),
+        (localhost_postgres("disable"), relaxed),
+        (localhost_redis(), relaxed),
+        (localhost_mongodb(), relaxed),
+    ] {
+        let driver = profile.driver_id();
+        let (opened, window) = open_dialog_in(cx, profile, mode);
+        let capture = FrameCapture::observe(window);
+        window.run_until_parked();
+
+        let ids = node_ids(&capture.frame(window));
+        assert!(
+            ids.contains(&"copy-machine-loopback-host".to_string()),
+            "{driver} {mode:?}: {ids:?}"
+        );
+        opened.dialog.read_with(window, |dialog, cx| {
+            assert!(dialog.can_copy(cx), "{driver} {mode:?}");
+        });
+        opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+        wait_until(window, |_| sent_copy(&opened.machine).is_some());
+    }
+}
+
+fn verify_full() -> TlsLine {
+    TlsLine {
+        mode: "verify-full".to_string(),
+        verified: true,
+    }
 }
 
 #[gpui::test]

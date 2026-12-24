@@ -84,3 +84,64 @@ fn strict_egress_checks_the_profile_endpoint() {
         .expect_err("plain http to localhost");
     assert!(error.to_string().contains("https"), "{error}");
 }
+
+/// The hop of a daemon in relaxed mode, never dialled here.
+struct RelaxedHop;
+
+impl dbflux_core::StreamDialer for RelaxedHop {
+    fn dial(
+        &self,
+        _host: &str,
+        _port: u16,
+    ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+        Err(dbflux_core::DbError::connection_failed("never dialled"))
+    }
+
+    fn route(&self) -> dbflux_core::TransportRoute {
+        dbflux_core::TransportRoute {
+            kind: dbflux_core::TransportKind::Proxy,
+            via: "test".to_string(),
+        }
+    }
+
+    fn requires_verified_tls(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_relaxed_daemon_still_refuses_metadata_addresses_and_userinfo() {
+    let relaxed = AwsEgress::through(std::sync::Arc::new(RelaxedHop));
+
+    for endpoint in [
+        "http://169.254.169.254",
+        "https://169.254.170.2/v2/credentials",
+        "http://2852039166",
+        "http://0xA9FEA9FE",
+        "http://0251.0376.0251.0376",
+        "http://169.254.43518",
+        "http://169.254.169.254.:80",
+        "http://[fe80::1]:4566",
+        "http://[febf::1]",
+        "http://[::ffff:169.254.169.254]",
+        "http://[fd00:ec2::254]",
+        "http://user:secret@localhost:4566",
+        "https://user@service.example.com",
+    ] {
+        let error = relaxed.check_endpoint(Some(endpoint)).expect_err(endpoint);
+        assert!(!error.to_string().contains("secret"), "{error}");
+    }
+    for endpoint in [
+        "http://localhost:4566",
+        "http://127.0.0.1:8000",
+        "https://10.0.0.5",
+        "http://[::1]:9000",
+        "http://169.253.0.1",
+        "http://[fec0::1]",
+        "http://minio.internal:9000",
+    ] {
+        relaxed
+            .check_endpoint(Some(endpoint))
+            .unwrap_or_else(|error| panic!("{endpoint}: {error}"));
+    }
+}

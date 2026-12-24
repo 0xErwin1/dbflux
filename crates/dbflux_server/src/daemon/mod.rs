@@ -94,6 +94,9 @@ fn apply_process_egress(
             }
         })?;
     }
+    if settings.egress_mode() == dbflux_core::DaemonEgressMode::Relaxed {
+        dbflux_egress_http::refuse_metadata_endpoints();
+    }
     #[cfg(any(
         feature = "aws",
         feature = "dynamodb",
@@ -101,7 +104,12 @@ fn apply_process_egress(
         feature = "s3",
         feature = "aws_secrets"
     ))]
-    dbflux_aws::egress::enter_daemon_mode();
+    {
+        dbflux_aws::egress::enter_daemon_mode();
+        if settings.egress_mode() == dbflux_core::DaemonEgressMode::Relaxed {
+            dbflux_aws::egress::allow_relaxed_endpoints();
+        }
+    }
     Ok(())
 }
 
@@ -262,9 +270,10 @@ async fn start_serving(
 
     let mut state = open_state(settings)?;
     let database = state.profile_store_path.clone();
-    // C1': every profile the daemon loaded reaches its database over verified
-    // TLS, or is not served.
-    egress::harden_loaded_profiles(&state).await;
+    // C1': in strict mode every profile the daemon loaded reaches its database
+    // over verified TLS, or is not served.
+    let egress_mode = settings.egress_mode();
+    egress::admit_loaded_profiles(&state, egress_mode).await;
     let store = unlock_store_at_startup(settings)?;
 
     // C5: daemon mode resolves values only through the encrypted store and
@@ -286,7 +295,7 @@ async fn start_serving(
         })
     })?;
 
-    // C6: a proxy or an SSH tunnel is never a listener on this host. Every
+    // C6: in strict mode a proxy or an SSH tunnel is never a listener here. Every
     // connect path, the agents' and the operator's, asks this transport how a
     // profile reaches its database and hands the driver a stream.
     let proxy_ca = read_proxy_ca(settings)?;
@@ -295,15 +304,13 @@ async fn start_serving(
         settings.carried_directory(),
         credentials_directory.as_deref(),
     );
-    let transports = std::sync::Arc::new(
-        transport::DaemonTransports::new(
-            &state,
-            store.clone(),
-            settings.carried_directory().to_path_buf(),
-        )
-        .with_proxy_ca_pem(proxy_ca)
-        .with_daemon_directories(directories.clone()),
-    );
+    let transports = transport::DaemonTransports::new(
+        &state,
+        store.clone(),
+        settings.carried_directory().to_path_buf(),
+    )
+    .with_proxy_ca_pem(proxy_ca)
+    .with_daemon_directories(directories.clone());
     // Files an earlier run materialized for its connections are gone with
     // those connections; whatever is left is stale and holds key material. A
     // directory the daemon cannot trust does not stop it: a connection that
@@ -318,6 +325,12 @@ async fn start_serving(
             log::warn!("connections that need carried TLS files will be refused: {reason}")
         }
     }
+    let transports: std::sync::Arc<dyn dbflux_core::EgressTransport> = match egress_mode {
+        dbflux_core::DaemonEgressMode::Strict => std::sync::Arc::new(transports),
+        dbflux_core::DaemonEgressMode::Relaxed => {
+            std::sync::Arc::new(transport::RelaxedTransports::new(transports))
+        }
+    };
     state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
 
     let agent_policy = PeerPolicy::from_identity_map(settings.identities());
@@ -325,6 +338,7 @@ async fn start_serving(
     let server = DaemonServer::new(state.clone(), limits.clone());
     let operator_server = crate::operator::OperatorServer::new(state, store, limits)
         .with_daemon_directories(directories)
+        .with_egress_mode(egress_mode)
         .with_agent_sessions(std::sync::Arc::new(server.clone()));
     Ok(Running {
         agent_socket,

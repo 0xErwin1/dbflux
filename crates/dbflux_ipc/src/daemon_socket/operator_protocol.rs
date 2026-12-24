@@ -888,6 +888,10 @@ pub enum OperatorReply {
         /// an older client ignores it, so the version does not change.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_id: Option<String>,
+        /// The daemon's egress mode, `strict` or `relaxed`. Additive within
+        /// protocol v2, like `server_id`; an older daemon sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        egress_mode: Option<String>,
     },
     Profiles {
         profiles: Vec<ProfileSummary>,
@@ -2458,7 +2462,22 @@ mod tests {
             session_nonce: "n".to_string(),
             capabilities: vec![OperatorCapability::Sessions],
             server_id: server_id.map(str::to_string),
+            egress_mode: None,
         }
+    }
+
+    #[test]
+    fn a_hello_reply_with_an_egress_mode_round_trips_and_an_older_client_still_parses_it() {
+        let line = r#"{"type":"hello","protocol_version":2,"server_version":"9","session_nonce":"n","capabilities":["sessions"],"egress_mode":"relaxed"}"#;
+
+        let parsed: OperatorReply = serde_json::from_str(line).expect("a new client parses it");
+        assert_eq!(serde_json::to_string(&parsed).expect("serialize"), line);
+        let OperatorReply::Hello { egress_mode, .. } = parsed else {
+            panic!("not a hello");
+        };
+        assert_eq!(egress_mode.as_deref(), Some("relaxed"));
+
+        serde_json::from_str::<HelloReplyBeforeServerId>(line).expect("an older client parses it");
     }
 
     #[test]

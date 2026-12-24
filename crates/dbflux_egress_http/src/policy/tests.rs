@@ -139,3 +139,90 @@ fn the_desktop_builder_talks_plain_http_and_the_strict_one_never_does() {
     assert!(refused.to_string().contains("plain http"), "{refused}");
     assert_eq!(body, "ok");
 }
+
+/// The hop of a daemon in relaxed mode: it connects to loopback and lets the
+/// profile decide about TLS.
+struct RelaxedHop;
+
+impl dbflux_core::StreamDialer for RelaxedHop {
+    fn dial(
+        &self,
+        _host: &str,
+        port: u16,
+    ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+        std::net::TcpStream::connect(("127.0.0.1", port))
+            .map(dbflux_core::ProvidedStream::Tcp)
+            .map_err(|error| DbError::connection_failed(error.to_string()))
+    }
+
+    fn route(&self) -> dbflux_core::TransportRoute {
+        dbflux_core::TransportRoute {
+            kind: dbflux_core::TransportKind::Proxy,
+            via: "test".to_string(),
+        }
+    }
+
+    fn requires_verified_tls(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_relaxed_hop_speaks_plain_http_to_a_loopback_endpoint() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buffer = [0_u8; 1024];
+            let _read = stream.read(&mut buffer).unwrap_or(0);
+            let _written = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let policy = EgressPolicy::through(Arc::new(RelaxedHop));
+
+    assert!(!policy.is_strict());
+    let endpoint = format!("http://localhost:{port}/");
+    policy.check_endpoint(&url(&endpoint)).expect("http");
+    let body = policy
+        .client_builder()
+        .build()
+        .expect("client")
+        .get(endpoint)
+        .send()
+        .expect("through the hop")
+        .text()
+        .expect("body");
+    assert_eq!(body, "ok");
+}
+
+#[test]
+fn a_relaxed_daemon_still_refuses_metadata_addresses() {
+    let relaxed = EgressPolicy::through(Arc::new(RelaxedHop));
+
+    for endpoint in [
+        "http://169.254.169.254",
+        "https://169.254.170.2/",
+        "http://2852039166",
+        "http://0xA9FEA9FE",
+        "http://[fe80::1]:8123",
+        "http://[::ffff:169.254.169.254]",
+        "http://[fd00:ec2::254]",
+    ] {
+        relaxed.check_endpoint(&url(endpoint)).expect_err(endpoint);
+        relaxed.check_url(endpoint).expect_err(endpoint);
+    }
+    for endpoint in [
+        "http://localhost:8123",
+        "http://127.0.0.1:8123",
+        "https://10.0.0.5",
+        "http://169.253.0.1",
+    ] {
+        relaxed
+            .check_endpoint(&url(endpoint))
+            .unwrap_or_else(|error| panic!("{endpoint}: {error}"));
+    }
+    EgressPolicy::desktop()
+        .check_endpoint(&url("http://169.254.169.254"))
+        .expect("the desktop accepts what it always did");
+}

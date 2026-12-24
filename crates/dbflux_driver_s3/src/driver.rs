@@ -152,6 +152,17 @@ impl S3ProfileConfig {
 }
 
 impl DbDriver for S3Driver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            let config = profile_config(&hardened.config)?;
+            AwsEgress::strict().check_endpoint(config.endpoint.as_deref())
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::S3
     }

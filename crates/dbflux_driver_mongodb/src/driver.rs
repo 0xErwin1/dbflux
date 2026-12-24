@@ -262,6 +262,14 @@ impl Default for MongoDriver {
 }
 
 impl DbDriver for MongoDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::relaxed_only_refusal(self, profile, mode)
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::MongoDB
     }
@@ -688,6 +696,9 @@ impl MongoDriver {
             )
         };
         let mut options = options.map_err(|e| format_mongo_uri_error(&e, base_uri))?;
+        if let Some(credential) = options.credential.as_mut() {
+            crate::aws_iam::bind_daemon_credentials(credential);
+        }
         apply_default_app_name(&mut options);
 
         let client =

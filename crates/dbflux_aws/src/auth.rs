@@ -1061,6 +1061,29 @@ fn sdk_region_provider(
     region_provider(configured, default_chain.build())
 }
 
+/// The SDK's default chain, loaded through this process's egress for each
+/// handshake, so a daemon refuses what it refuses for every other AWS call.
+pub fn default_chain_credentials() -> aws_sdk_sts::config::SharedCredentialsProvider {
+    use aws_credential_types::provider::error::CredentialsError;
+    use aws_credential_types::{
+        credential_fn::provide_credentials_fn,
+        provider::{ProvideCredentials, SharedCredentialsProvider},
+    };
+
+    SharedCredentialsProvider::new(provide_credentials_fn(|| async {
+        let loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+        let config = crate::egress::process_egress()
+            .load_configured(loader, None)
+            .await
+            .map_err(CredentialsError::provider_error)?;
+        config
+            .credentials_provider()
+            .ok_or_else(|| CredentialsError::not_loaded("no credential provider configured"))?
+            .provide_credentials()
+            .await
+    }))
+}
+
 /// Resolve the selected SDK profile anew for each database authentication handshake.
 pub fn named_profile_credentials(
     name: &str,
