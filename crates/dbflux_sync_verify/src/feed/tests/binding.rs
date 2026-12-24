@@ -125,6 +125,13 @@ fn any_successful_use_of_a_longer_chain_is_remembered() {
     feed.check_cutoffs(&longer).unwrap();
     assert_eq!(feed.check_cutoffs(&older), stale);
 
+    let mut written = world.clone();
+    written.commit(LAPTOP, 1, 1);
+    let mut feed = written.feed.clone();
+    let held = &written.log[0].records[0];
+    feed.verify_envelope(held, &world.space, &longer).unwrap();
+    assert_eq!(feed.verify_envelope(held, &world.space, &older), stale);
+
     let mut space = world.space.clone();
     space.extend(&[], &longer).unwrap();
     assert_eq!(space.extend(&[], &older), stale);
@@ -132,6 +139,29 @@ fn any_successful_use_of_a_longer_chain_is_remembered() {
     let mut space = world.space.clone();
     space.check_cutoffs(&longer).unwrap();
     assert_eq!(space.check_cutoffs(&older), stale);
+}
+
+#[test]
+fn an_accepted_envelope_makes_the_feed_remember_the_space_chain() {
+    let mut world = World::new();
+    world.commit(LAPTOP, 1, 1);
+    let held = world.log[0].records[0].clone();
+    let shorter = world.space.clone();
+    world.space_op(LAPTOP, introduce(NEW_KEY, KeyPurpose::Records));
+
+    let mut feed = world.feed.clone();
+    let mut other = held.clone();
+    other.version = 2;
+    feed.verify_envelope(&other, &world.space, &world.identity)
+        .unwrap_err();
+    assert_eq!(feed, world.feed);
+
+    feed.verify_envelope(&held, &world.space, &world.identity)
+        .unwrap();
+    assert_eq!(
+        feed.verify_envelope(&held, &shorter, &world.identity),
+        Err(Error::StaleSpaceChain { seq: 4 })
+    );
 }
 
 #[test]

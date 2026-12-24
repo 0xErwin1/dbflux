@@ -31,9 +31,8 @@ fn resigned(mut envelope: RecordEnvelope) -> RecordEnvelope {
 }
 
 fn check(world: &World, envelope: &RecordEnvelope) -> Result<(), Error> {
-    world
-        .feed
-        .verify_envelope(envelope, &world.space, &world.identity)
+    let mut feed = world.feed.clone();
+    feed.verify_envelope(envelope, &world.space, &world.identity)
 }
 
 fn assert_push_rejected(world: &World, push: &CommitPush, expected: Error) {

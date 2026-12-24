@@ -53,7 +53,7 @@ pub fn verify_join(
             .ok_or(Error::JoinSpaceMissing { space_id })?;
 
         check_account(reply.account_id, space.member())?;
-        feed.check_space(space_id)?;
+        feed.check_space(space)?;
         check_named(
             Subject::SpaceEntry,
             heads.space_head,

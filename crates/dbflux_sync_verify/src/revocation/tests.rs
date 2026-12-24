@@ -206,6 +206,13 @@ fn chains_that_do_not_belong_together_are_refused() {
         })
     );
     assert_eq!(
+        check(&world.space, &their_feed),
+        Err(Error::OtherAccount {
+            expected: account(),
+            found: other_account,
+        })
+    );
+    assert_eq!(
         check(&their_space, &their_feed),
         Err(Error::OtherAccount {
             expected: account(),

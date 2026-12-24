@@ -198,6 +198,19 @@ fn chains_of_another_account_or_space_are_refused() {
             found: other_account,
         })
     );
+    // Under the same space id, and both feeds are empty where the reply says so.
+    let mut at_empty_feed = told.clone();
+    at_empty_feed.spaces[0].feed_head = Head {
+        seq: 0,
+        hash: Hash::ZERO,
+    };
+    assert_eq!(
+        check(&at_empty_feed, &world.space, &their_feed),
+        Err(Error::OtherAccount {
+            expected: account(),
+            found: other_account,
+        })
+    );
     assert_eq!(
         check(&told, &world.space, &other_feed),
         Err(Error::OtherSpace {

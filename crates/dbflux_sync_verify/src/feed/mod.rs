@@ -203,6 +203,11 @@ impl Feed {
     fn keep(&mut self, staged: Staged, space: &SpaceChain, identity: &IdentityChain) {
         self.applied.extend(staged.commits);
         self.records.extend(staged.records);
+        self.rely_on(space, identity);
+    }
+
+    /// Only after `check_against_cutoffs` accepted both chains.
+    fn rely_on(&mut self, space: &SpaceChain, identity: &IdentityChain) {
         self.relied_identity = identity.head();
         self.relied_space = space.head();
     }
@@ -373,12 +378,20 @@ impl Feed {
         )
     }
 
-    /// Rejects a feed paired with the chain of another space.
-    pub(crate) fn check_space(&self, space_id: SpaceId) -> Result<(), Error> {
-        if self.space_id != space_id {
+    /// Rejects a feed paired with the chain of another space, or of a space of
+    /// another account under the same id.
+    pub(crate) fn check_space(&self, space: &SpaceChain) -> Result<(), Error> {
+        if self.space_id != space.space_id() {
             return Err(Error::OtherSpace {
-                expected: space_id,
+                expected: space.space_id(),
                 found: self.space_id,
+            });
+        }
+
+        if self.member != space.member() {
+            return Err(Error::OtherAccount {
+                expected: space.member(),
+                found: self.member,
             });
         }
 

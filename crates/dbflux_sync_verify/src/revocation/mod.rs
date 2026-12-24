@@ -37,7 +37,7 @@ impl IdentityChain {
                     found: space.member(),
                 });
             }
-            feed.check_space(space.space_id())?;
+            feed.check_space(space)?;
         }
 
         for cutoff in cutoffs {

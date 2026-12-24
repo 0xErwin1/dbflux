@@ -9,14 +9,14 @@ use crate::{
 };
 
 impl Feed {
-    /// Whether `envelope` is the version this feed knows of its record. It
-    /// changes nothing: after a rejection, or while the envelope is withheld, the
-    /// state is as usable as before.
+    /// Whether `envelope` is the version this feed knows of its record. An
+    /// accepted one only makes the feed remember the chains it relied on; after a
+    /// rejection, or while the envelope is withheld, the state is as before.
     ///
     /// The applied commits must still satisfy every cutoff `identity` knows, and
     /// reach it. Errors name the `seq` of the commit that wrote the record.
     pub fn verify_envelope(
-        &self,
+        &mut self,
         envelope: &RecordEnvelope,
         space: &SpaceChain,
         identity: &IdentityChain,
@@ -29,7 +29,10 @@ impl Feed {
         let state = self.record(&record_id).ok_or(unknown.clone())?;
         let commit = self.commit_at(state.commit_seq, &[]).ok_or(unknown)?;
 
-        self.check_envelope(envelope, state, commit, space, identity)
+        self.check_envelope(envelope, state, commit, space, identity)?;
+        self.rely_on(space, identity);
+
+        Ok(())
     }
 
     pub(super) fn check_envelope(
