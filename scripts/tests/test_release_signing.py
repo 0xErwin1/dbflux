@@ -330,5 +330,17 @@ class CommittedPublicKey(unittest.TestCase):
         self.assertIn("never", readme.lower())
 
 
+class AwkPortability(unittest.TestCase):
+    def test_no_awk_program_repeats_with_braces(self):
+        programs = re.findall(r"(?:\bawk\b[^'\n]*|_AWK=)'([^']*)'", SETUP_SCRIPT.read_text())
+        self.assertGreaterEqual(len(programs), 2, "no awk program found: update the pattern above")
+        for program in programs:
+            self.assertNotRegex(
+                program, r"\{[0-9]",
+                "Debian 12's awk (mawk 1.3.4-20200120) never matches a repetition such as [0-9]{64}, "
+                "so every signed binary was refused there. Use + and check RLENGTH instead.",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
