@@ -379,11 +379,12 @@ verify_binary() {
 
 # The digest the signed SHA256SUMS lists for exactly this file name. A name that
 # is missing, or listed twice, is an error: `sha256sum --check --ignore-missing`
-# alone would pass when neither binary is named in the file.
+# alone would pass when neither binary is named in the file. The length is
+# checked apart because the awk of Debian 12 does not match {64}.
 signed_digest_for() {
     local name="$1" sums="$2" matches
     matches="$(awk -v name="$name" '
-        match($0, /^[0-9a-fA-F]{64} [ *]/) { if (substr($0, RSTART + 66) == name) { print substr($0, 1, 64) } }
+        match($0, /^[0-9a-fA-F]+ [ *]/) && RLENGTH == 66 && substr($0, 67) == name { print substr($0, 1, 64) }
     ' "$sums")"
     [[ -n "$matches" ]] || return 1
     [[ "$(grep -c . <<<"$matches")" -eq 1 ]] || return 1
