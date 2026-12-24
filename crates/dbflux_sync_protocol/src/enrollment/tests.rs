@@ -442,17 +442,15 @@ fn request_json_is_pinned_and_strict() {
     );
 }
 
-/// The longest request, with every character of the name escaped as `\uXXXX`,
-/// fits the padded plaintext after its 4-byte length.
+/// The longest request a sender writes, with every character of the name
+/// escaped, fits the padded plaintext after its 4-byte length.
 #[test]
 fn the_longest_request_fits_its_padded_plaintext() {
-    let name = "\u{e9}".repeat(32);
-    let json = wire(&request(&name, DeviceSystem::Windows)).replace('\u{e9}', "\\u00e9");
-    assert_eq!(
-        serde_json::from_str::<EnrollmentRequest>(&json).unwrap(),
-        request(&name, DeviceSystem::Windows)
-    );
-    assert!(4 + json.len() <= 528 - 16, "{}", json.len());
+    for character in ["\"", "\\"] {
+        let json = wire(&request(&character.repeat(64), DeviceSystem::Windows));
+        assert!(json.contains(&format!("\\{character}").repeat(64)));
+        assert!(4 + json.len() <= 528 - 16, "{}", json.len());
+    }
 }
 
 #[test]

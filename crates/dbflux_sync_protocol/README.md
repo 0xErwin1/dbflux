@@ -762,6 +762,10 @@ learn the length of the name. A receiver rejects any other length before it
 tries to open it, and then a plaintext whose padding is not zero or whose
 length field does not fit.
 
+The sender writes the JSON in UTF-8 without white space between tokens and
+escapes only `"` and `\`. Every valid request then fits in the 512 bytes; with
+other escapes, such as `\u003c` for `<`, a long name might not.
+
 The name must not contain control characters, start or end with white space, or
 contain U+00AD, U+061C, U+180E, U+200B to U+200F, U+2028 to U+202E, U+2060 to
 U+206F, U+FEFF, U+FFF9 to U+FFFB or U+E0000 to U+E007F. Those are invisible or
