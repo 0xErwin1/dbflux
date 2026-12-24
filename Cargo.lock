@@ -4320,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_sync_verify"
-version = "0.13.0-dev.0"
+version = "0.14.0-dev.0"
 dependencies = [
  "dbflux_sync_protocol",
  "ed25519-dalek",
