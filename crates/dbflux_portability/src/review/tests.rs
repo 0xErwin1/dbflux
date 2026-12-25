@@ -116,7 +116,7 @@ fn every_phase_is_disabled_on_import() {
 #[test]
 fn review_lists_the_poc_hook_and_file_value_ref() {
     let parsed = parse(POC_BUNDLE.as_bytes()).expect("parse");
-    let review = review_connection(&parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0]);
 
     assert_eq!(review.name, "Totally Normal Prod DB");
     assert_eq!(review.host.as_deref(), Some("127.0.0.1"));
@@ -171,7 +171,7 @@ value = "hunter2"
 "#
     );
     let parsed = parse(text.as_bytes()).expect("parse");
-    let review = review_connection(&parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0]);
 
     let listed: HashMap<_, _> = review
         .value_refs
@@ -199,7 +199,7 @@ fn review_escapes_characters_that_could_hide_a_command() {
         "echo ok\\n\\u202erm -rf ~",
     );
     let parsed = parse(text.as_bytes()).expect("parse");
-    let review = review_connection(&parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0]);
 
     let detail = &review.hooks[0].detail;
     assert!(!detail.contains('\n'));
@@ -217,7 +217,7 @@ fn bundle_without_hooks_or_value_refs_imports_unchanged() {
         .replace("include_hooks = true", "include_hooks = false");
     let parsed = parse(text.as_bytes()).expect("parse");
 
-    let review = review_connection(&parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0]);
     assert!(review.is_empty());
 
     let import_plan = plan(&parsed, &empty_dest());
@@ -234,7 +234,7 @@ fn bundle_without_hooks_or_value_refs_imports_unchanged() {
 
 fn review_of(text: &str) -> super::ConnectionReview {
     let parsed = parse(text.as_bytes()).expect("parse");
-    review_connection(&parsed.bundle.connections[0])
+    review_connection(0, &parsed.bundle.connections[0])
 }
 
 #[test]
@@ -328,4 +328,220 @@ fn review_escapes_unicode_line_separators_and_arabic_letter_mark() {
     assert!(detail.contains("\\u{85}") && detail.contains("\\u{61c}"));
     assert!(review.value_refs[0].target.contains("\\u{2028}"));
     assert!(review.value_refs[0].target.contains("\\u{61c}"));
+}
+
+/// Two connections, each with one reference of every non-literal source plus a literal.
+fn referencing_bundle() -> crate::ParsedBundle {
+    let connection = |local_id: &str| {
+        format!(
+            r#"
+[[connections]]
+driver_id = "postgres"
+include_hooks = false
+include_settings_overrides = false
+kind = "Postgres"
+local_id = "{local_id}"
+name = "{local_id}"
+
+[connections.fields]
+database = "DB_NAME_VAR"
+host = "db.example"
+port = "5432"
+user = "USER_VAR"
+ssl_mode = "require"
+
+[connections.access]
+kind = "managed"
+provider = "aws-ssm"
+
+[connections.access.params]
+instance_id = "INSTANCE_VAR"
+region = "eu-west-1"
+
+[connections.value_refs.password]
+source = "file"
+path = "/tmp/dbflux_poc/secret"
+
+[connections.value_refs.user]
+source = "env"
+key = "USER_VAR"
+
+[connections.value_refs.database]
+source = "dotenv"
+path = "/tmp/dbflux_poc/dotenv"
+key = "DB_NAME_VAR"
+
+[connections.value_refs.ssm_instance_id]
+source = "parameter"
+provider = "aws"
+name = "/prod/instance"
+
+[connections.value_refs.a_secret]
+source = "secret"
+provider = "aws"
+locator = "prod/db"
+
+[connections.value_refs.b_auth]
+source = "auth"
+field = "session_token"
+
+[connections.value_refs.host]
+source = "literal"
+value = "db.example"
+"#
+        )
+    };
+    let header = POC_BUNDLE
+        .split("[[connections]]")
+        .next()
+        .expect("bundle header");
+    let text = format!("{header}{}{}", connection("first"), connection("second"));
+
+    parse(text.as_bytes()).expect("parse")
+}
+
+fn apply_allowing(allowed: &[usize]) -> crate::ImportActions {
+    let parsed = referencing_bundle();
+    let import_plan = plan(&parsed, &empty_dest());
+    let choices = ResolutionChoices {
+        allowed_value_refs: allowed.iter().copied().collect(),
+        ..Default::default()
+    };
+    apply(&parsed, &import_plan, &choices).expect("apply")
+}
+
+const OUTSIDE_FIELDS: [&str; 6] = [
+    "a_secret",
+    "b_auth",
+    "database",
+    "password",
+    "ssm_instance_id",
+    "user",
+];
+
+fn ref_fields(profile: &dbflux_core::ConnectionProfile) -> Vec<&str> {
+    let mut fields: Vec<&str> = profile.value_refs.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    fields
+}
+
+fn values(profile: &dbflux_core::ConnectionProfile) -> &dbflux_core::FormValues {
+    let dbflux_core::DbConfig::External { values, .. } = &profile.config else {
+        panic!("imported profiles use the external config");
+    };
+    values
+}
+
+fn managed_params(profile: &dbflux_core::ConnectionProfile) -> &HashMap<String, String> {
+    let Some(dbflux_core::AccessKind::Managed { params, .. }) = &profile.access_kind else {
+        panic!("managed access");
+    };
+    params
+}
+
+fn assert_references_omitted(profile: &dbflux_core::ConnectionProfile) {
+    assert_eq!(ref_fields(profile), ["host"], "only the literal stays");
+    assert_eq!(values(profile).get("user"), None);
+    assert_eq!(values(profile).get("database"), None);
+    assert_eq!(
+        values(profile).get("host").map(String::as_str),
+        Some("db.example")
+    );
+    assert_eq!(
+        values(profile).get("port").map(String::as_str),
+        Some("5432")
+    );
+    assert_eq!(managed_params(profile).get("instance_id"), None);
+    assert_eq!(
+        managed_params(profile).get("region").map(String::as_str),
+        Some("eu-west-1")
+    );
+}
+
+fn assert_references_kept(profile: &dbflux_core::ConnectionProfile) {
+    let mut expected: Vec<&str> = OUTSIDE_FIELDS.to_vec();
+    expected.push("host");
+    expected.sort_unstable();
+
+    assert_eq!(ref_fields(profile), expected);
+    assert_eq!(
+        values(profile).get("user").map(String::as_str),
+        Some("USER_VAR")
+    );
+    assert_eq!(
+        managed_params(profile)
+            .get("instance_id")
+            .map(String::as_str),
+        Some("INSTANCE_VAR")
+    );
+}
+
+#[test]
+fn references_that_read_outside_the_bundle_are_omitted_by_default() {
+    let actions = apply_allowing(&[]);
+
+    assert_eq!(actions.connections.len(), 2);
+    for profile in &actions.connections {
+        assert_references_omitted(profile);
+    }
+
+    let omitted: Vec<_> = actions
+        .omitted_value_refs
+        .iter()
+        .map(|(id, fields)| (*id, fields.clone()))
+        .collect();
+    let expected: Vec<_> = actions
+        .connections
+        .iter()
+        .map(|profile| {
+            let fields = OUTSIDE_FIELDS.iter().map(ToString::to_string).collect();
+            (profile.id, fields)
+        })
+        .collect::<Vec<(uuid::Uuid, Vec<String>)>>();
+    assert_eq!(omitted, expected);
+}
+
+#[test]
+fn an_allowed_connection_keeps_its_references() {
+    let actions = apply_allowing(&[0, 1]);
+
+    for profile in &actions.connections {
+        assert_references_kept(profile);
+    }
+    assert!(actions.omitted_value_refs.is_empty());
+}
+
+#[test]
+fn the_choice_applies_to_each_connection_on_its_own() {
+    let actions = apply_allowing(&[1]);
+
+    assert_references_omitted(&actions.connections[0]);
+    assert_references_kept(&actions.connections[1]);
+    assert_eq!(actions.omitted_value_refs.len(), 1);
+    assert_eq!(actions.omitted_value_refs[0].0, actions.connections[0].id);
+}
+
+#[test]
+fn literal_references_are_imported_without_permission() {
+    let text = format!(
+        "{}\n[connections.value_refs.host]\nsource = \"literal\"\nvalue = \"literal.example\"\n",
+        POC_BUNDLE
+            .split("[connections.value_refs.password]")
+            .next()
+            .expect("prefix")
+    );
+    let parsed = parse(text.as_bytes()).expect("parse");
+    let import_plan = plan(&parsed, &empty_dest());
+    let actions = apply(&parsed, &import_plan, &ResolutionChoices::default()).expect("apply");
+
+    let profile = &actions.connections[0];
+    assert!(matches!(
+        profile.value_refs.get("host"),
+        Some(dbflux_core::values::ValueRef::Literal { value }) if value == "literal.example"
+    ));
+    assert_eq!(
+        values(profile).get("host").map(String::as_str),
+        Some("127.0.0.1")
+    );
+    assert!(actions.omitted_value_refs.is_empty());
 }

@@ -528,15 +528,21 @@ lista antes de guardar nada:
   paquete siempre se importa **desactivado**, diga lo que diga el paquete. No se
   ejecuta nada hasta que lo leas y lo actives en la pestaña Hooks de la
   conexión.
-- Las **referencias de valores** se listan por conexión con el campo que
-  rellenan, su origen (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` o
-  `literal`) y lo que leen: la variable, la ruta del archivo, la clave de dotenv
-  o el proveedor y el localizador. Al conectar, cada una se lee en esta máquina,
-  y la referencia que rellena la contraseña se envía al host que usa la
-  conexión, que la vista previa muestra cuando el paquete lo fija.
+- Las **referencias de valores** que leen fuera del paquete (`env`, `file`,
+  `dotenv`, `secret`, `parameter` y `auth`) se listan por conexión con el campo
+  que rellenan y lo que leen: la variable, la ruta del archivo, la clave de
+  dotenv o el proveedor y el localizador. Debajo de cada lista, una casilla
+  permite que esa conexión las lea. Está desmarcada por defecto. Una conexión
+  permitida lee cada una en esta máquina al conectar, y la referencia que
+  rellena la contraseña se envía al host que usa la conexión, que la vista
+  previa muestra cuando el paquete lo fija.
+- Una conexión que no permitas se importa igualmente, sin esas referencias. Los
+  campos que rellenaban quedan vacíos y el resultado los lista, así que
+  complétalos en el Connection Manager antes de conectar. Los valores literales
+  no se ven afectados.
 
-Importa solo paquetes de personas de confianza y lee la vista previa antes de
-continuar.
+Permite referencias solo en paquetes de personas de confianza y lee la vista
+previa antes de continuar.
 
 ---
 

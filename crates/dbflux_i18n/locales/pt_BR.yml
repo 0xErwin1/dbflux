@@ -596,8 +596,6 @@ connection_manager:
       hide_passphrase: Ocultar frase secreta
     hint:
       no_native_picker: Este sistema não tem um seletor de arquivos nativo — digite ou cole o caminho do pacote acima.
-      external_refs: As referências de valor listadas são lidas nesta máquina
-      external_refs_body: "Ao conectar, cada referência listada acima (variável de ambiente, arquivo, dotenv, SSM ou Secrets Manager) é lida nesta máquina, e a que preenche a senha é enviada ao host que a conexão usa. Importe apenas pacotes de confiança."
       leave_empty_skip: Deixe vazio para ignorar.
       select_profile_or_skip: "Selecione um perfil ou ignore:"
     modal_title: Importar
@@ -626,8 +624,10 @@ connection_manager:
       hooks_disabled_banner: "Os hooks importados ficam desativados"
       hooks_disabled_body: "Os hooks de um pacote não são executados até você ativá-los na aba Hooks da conexão. Leia cada um antes."
       hooks_title: "Hooks de “%{name}”"
-      value_refs_title_host: "“%{name}” lê isto nesta máquina e se conecta a %{host}"
-      value_refs_title: "“%{name}” lê isto nesta máquina"
+      value_refs_title_host: "“%{name}” pede para ler isto nesta máquina e se conecta a %{host}"
+      value_refs_title: "“%{name}” pede para ler isto nesta máquina"
+      value_refs_hint: "Conexões não marcadas são importadas sem estas referências, e você preenche esses campos. O que uma referência lê pode ser enviado ao host da conexão, então permita apenas pacotes de confiança."
+      allow_value_refs: "Permitir que “%{name}” leia isto ao se conectar"
     conflict_kind:
       auth_profile: Perfil de autenticação
       ssh_tunnel: Túnel SSH
@@ -661,6 +661,10 @@ connection_manager:
       config_failures:
         one: "%{count} conexão não pôde ser configurada."
         many: "%{count} conexões não puderam ser configuradas."
+      omitted_refs:
+        one: "%{count} conexão foi importada sem suas referências externas"
+        many: "%{count} conexões foram importadas sem suas referências externas"
+        fill_fields: "Preencha esses campos no gerenciador de conexões antes de se conectar."
       unresolved_refs:
         one: "%{count} conexão tinha referências não resolvíveis e não foi importada."
         many: "%{count} conexões tinham referências não resolvíveis e não foram importadas."

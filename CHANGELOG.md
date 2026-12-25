@@ -8,6 +8,10 @@ All notable changes to DBFlux will be documented in this file.
 
 - The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
 
+### Security
+
+* **An imported connection reads nothing on your machine unless you allow it** — A connection bundle could carry references to a local file, a dotenv entry, an environment variable or a secret manager, and send what they read to its own host. The import preview now has one checkbox per connection, unchecked by default. Without it the connection is imported with those fields empty, and the result lists them. Literal values are unaffected. See `docs/CONNECTIONS.md` § Importing a connection bundle.
+
 ## [0.13.0] - 2026-12-24
 
 ### Added

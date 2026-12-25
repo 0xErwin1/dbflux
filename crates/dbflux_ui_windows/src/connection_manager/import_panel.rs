@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dbflux_app::portability::{
     ConfirmSummary, ExternalPersistOutcome, ImportOutcome, ImportPersistence, OwnedDestSnapshot,
-    confirm_summary, default_candidate_includes, mapto_candidates, persist_external_candidate,
-    toggle_candidate_include,
+    build_imported_config, confirm_summary, default_candidate_includes, mapto_candidates,
+    persist_external_candidate, toggle_candidate_include,
 };
 use dbflux_components::controls::{Button, Checkbox, Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
@@ -18,6 +18,7 @@ use dbflux_portability::external::{
     ExternalImportCandidate, ExternalImportOutcome, ExternalImportSkip, ImportInput, ImportSource,
     importers,
 };
+use dbflux_portability::review::ConnectionReview;
 use dbflux_portability::{
     ConflictChoice, ImportPlan, ParsedBundle, RequiredResolutionKind, ResolutionChoices,
 };
@@ -112,6 +113,7 @@ impl ImportPersistence for AppStatePersistence<'_> {
     fn add_connection(
         &mut self,
         profile: ConnectionProfile,
+        left_empty: &[String],
     ) -> dbflux_app::portability::ConnectionInsertResult {
         use dbflux_app::portability::ConnectionInsertResult;
 
@@ -125,7 +127,7 @@ impl ImportPersistence for AppStatePersistence<'_> {
         };
 
         if let dbflux_core::DbConfig::External { values, .. } = &profile.config {
-            match driver.build_config(values) {
+            match build_imported_config(driver.as_ref(), values, left_empty) {
                 Ok(config) => {
                     let values = values.clone();
                     let mut rebuilt = profile;
@@ -134,7 +136,7 @@ impl ImportPersistence for AppStatePersistence<'_> {
                     self.state.add_profile_in_folder(rebuilt, None);
                     ConnectionInsertResult::Ok
                 }
-                Err(e) => ConnectionInsertResult::ConfigFailed(e.to_string()),
+                Err(reason) => ConnectionInsertResult::ConfigFailed(reason),
             }
         } else {
             self.state.add_profile_in_folder(profile, None);
@@ -231,6 +233,9 @@ pub struct ImportConnectionsPanel {
     pending_provision_secrets: bool,
     // Auth-profile picks for AwsReference / AuthProfileRef resolutions.
     auth_profile_choices: HashMap<(String, String), Uuid>,
+    /// Positions of the bundle connections the user allowed to keep references
+    /// that read outside the bundle.
+    allowed_value_refs: HashSet<usize>,
 
     // Apply.
     is_applying: bool,
@@ -310,6 +315,7 @@ impl ImportConnectionsPanel {
             secret_values: HashMap::new(),
             pending_provision_secrets: false,
             auth_profile_choices: HashMap::new(),
+            allowed_value_refs: HashSet::new(),
             is_applying: false,
             run_result: None,
             dest_auth_profiles,
@@ -347,6 +353,7 @@ impl ImportConnectionsPanel {
         self.secret_values.clear();
         self.pending_provision_secrets = false;
         self.auth_profile_choices.clear();
+        self.allowed_value_refs.clear();
         self.is_applying = false;
         self.run_result = None;
         self.dest_auth_profiles = self.app_state.read(cx).list_auth_profiles();
@@ -810,6 +817,7 @@ impl ImportConnectionsPanel {
                                 .collect::<std::collections::HashSet<_>>();
                             this.confirm_summary =
                                 Some(confirm_summary(&parsed, &plan, &registered));
+                            this.allowed_value_refs.clear();
 
                             this.parsed_bundle = Some(parsed);
                             this.import_plan = Some(plan);
@@ -935,6 +943,7 @@ impl ImportConnectionsPanel {
             conflict_choices: self.conflict_choices.clone(),
             secret_values,
             auth_profile_choices: self.auth_profile_choices.clone(),
+            allowed_value_refs: self.allowed_value_refs.clone(),
         }
     }
 
@@ -1551,16 +1560,19 @@ impl ImportConnectionsPanel {
             ));
         }
 
-        col = Self::render_review_banners(col, &summary.reviews);
+        col = self.render_review_banners(col, &summary.reviews, cx);
 
         col.into_any_element()
     }
 
-    /// Names every hook and value reference the bundle carries, per connection,
-    /// so nothing that runs or reads local data on connect is imported unseen.
+    /// Names every hook and outside value reference the bundle carries, per
+    /// connection, so nothing that runs or reads local data on connect is
+    /// imported unseen, and offers each connection's opt-in under its list.
     fn render_review_banners(
+        &self,
         mut col: gpui::Div,
-        reviews: &[dbflux_portability::review::ConnectionReview],
+        reviews: &[ConnectionReview],
+        cx: &Context<Self>,
     ) -> gpui::Div {
         if reviews.iter().any(|review| !review.hooks.is_empty()) {
             col = col.child(
@@ -1571,6 +1583,19 @@ impl ImportConnectionsPanel {
                 .with_body(dbflux_i18n::t!(
                     "connection_manager.import.preview.hooks_disabled_body"
                 )),
+            );
+        }
+
+        if reviews
+            .iter()
+            .flat_map(|review| &review.value_refs)
+            .any(|value_ref| value_ref.reads_outside_bundle)
+        {
+            col = col.child(
+                Text::caption(dbflux_i18n::t!(
+                    "connection_manager.import.preview.value_refs_hint"
+                ))
+                .font_size(FontSizes::XS),
             );
         }
 
@@ -1595,52 +1620,64 @@ impl ImportConnectionsPanel {
                 );
             }
 
-            if !review.value_refs.is_empty() {
-                let lines = review
-                    .value_refs
-                    .iter()
-                    .map(|value_ref| {
-                        if value_ref.target.is_empty() {
-                            format!("{} ← {}", value_ref.key, value_ref.source)
-                        } else {
-                            format!(
-                                "{} ← {}: {}",
-                                value_ref.key, value_ref.source, value_ref.target
-                            )
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                let title = match review.host.as_deref() {
-                    Some(host) => dbflux_i18n::t!(
-                        "connection_manager.import.preview.value_refs_title_host",
-                        name = review.name.as_str(),
-                        host = host
-                    ),
-                    None => dbflux_i18n::t!(
-                        "connection_manager.import.preview.value_refs_title",
-                        name = review.name.as_str()
-                    ),
-                };
-
-                col = col.child(BannerBlock::new(BannerVariant::Warning, title).with_pre(lines));
-            }
-        }
-
-        if reviews.iter().any(|review| !review.value_refs.is_empty()) {
-            col = col.child(
-                BannerBlock::new(
-                    BannerVariant::Warning,
-                    dbflux_i18n::t!("connection_manager.import.hint.external_refs"),
-                )
-                .with_body(dbflux_i18n::t!(
-                    "connection_manager.import.hint.external_refs_body"
-                )),
-            );
+            col = self.render_value_ref_choice(col, review, cx);
         }
 
         col
+    }
+
+    fn render_value_ref_choice(
+        &self,
+        col: gpui::Div,
+        review: &ConnectionReview,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let lines = review
+            .value_refs
+            .iter()
+            .filter(|value_ref| value_ref.reads_outside_bundle)
+            .map(|value_ref| {
+                format!(
+                    "{} ← {}: {}",
+                    value_ref.key, value_ref.source, value_ref.target
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if lines.is_empty() {
+            return col;
+        }
+
+        let title = match review.host.as_deref() {
+            Some(host) => dbflux_i18n::t!(
+                "connection_manager.import.preview.value_refs_title_host",
+                name = review.name.as_str(),
+                host = host
+            ),
+            None => dbflux_i18n::t!(
+                "connection_manager.import.preview.value_refs_title",
+                name = review.name.as_str()
+            ),
+        };
+        let index = review.connection_index;
+
+        col.child(BannerBlock::new(BannerVariant::Warning, title).with_pre(lines))
+            .child(
+                Checkbox::new(SharedString::from(format!("import-allow-refs-{index}")))
+                    .checked(self.allowed_value_refs.contains(&index))
+                    .label(dbflux_i18n::t!(
+                        "connection_manager.import.preview.allow_value_refs",
+                        name = review.name.as_str()
+                    ))
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        if *checked {
+                            this.allowed_value_refs.insert(index);
+                        } else {
+                            this.allowed_value_refs.remove(&index);
+                        }
+                        cx.notify();
+                    })),
+            )
     }
 
     fn render_conflicts(&self, cx: &Context<Self>) -> AnyElement {
@@ -1957,6 +1994,10 @@ impl ImportConnectionsPanel {
                     ));
                 }
 
+                if !outcome.omitted_value_refs.is_empty() {
+                    col = col.child(omitted_value_refs_banner(&outcome.omitted_value_refs));
+                }
+
                 if !outcome.needs_driver.is_empty() {
                     let body = outcome
                         .needs_driver
@@ -2201,6 +2242,32 @@ impl ImportConnectionsPanel {
     }
 }
 
+/// Names the connections imported without their references, and the fields left empty.
+fn omitted_value_refs_banner(omitted: &[(String, Vec<String>)]) -> BannerBlock {
+    let count = omitted.len();
+    let title = if count == 1 {
+        dbflux_i18n::t!(
+            "connection_manager.import.outcome.omitted_refs.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "connection_manager.import.outcome.omitted_refs.many",
+            count = count
+        )
+    };
+
+    let mut lines: Vec<String> = omitted
+        .iter()
+        .map(|(name, fields)| format!("\"{name}\": {}", fields.join(", ")))
+        .collect();
+    lines.push(dbflux_i18n::t!(
+        "connection_manager.import.outcome.omitted_refs.fill_fields"
+    ));
+
+    BannerBlock::new(BannerVariant::Info, title).with_body(lines.join("\n"))
+}
+
 /// Parse a conflict-choice segment id back into a `ConflictChoice`.
 fn parse_conflict_choice(id: &str) -> Option<ConflictChoice> {
     if id == CHOICE_REUSE {
@@ -2253,8 +2320,13 @@ mod tests {
         "connection_manager.import.field.show_passphrase",
         "connection_manager.import.field.hide_passphrase",
         "connection_manager.import.hint.no_native_picker",
-        "connection_manager.import.hint.external_refs",
-        "connection_manager.import.hint.external_refs_body",
+        "connection_manager.import.preview.value_refs_title",
+        "connection_manager.import.preview.value_refs_title_host",
+        "connection_manager.import.preview.value_refs_hint",
+        "connection_manager.import.preview.allow_value_refs",
+        "connection_manager.import.outcome.omitted_refs.one",
+        "connection_manager.import.outcome.omitted_refs.many",
+        "connection_manager.import.outcome.omitted_refs.fill_fields",
         "connection_manager.import.hint.leave_empty_skip",
         "connection_manager.import.hint.select_profile_or_skip",
         "connection_manager.import.modal_title",
@@ -2526,5 +2598,286 @@ mod keyboard_tests {
         click_backdrop(window);
 
         assert!(events.borrow().is_empty());
+    }
+}
+
+/// The per-connection opt-in for bundle references that read this machine.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod value_ref_choice {
+    // Explicit imports rather than a parent glob: combining `use super::*` with
+    // `#[gpui::test]` sends the gpui_macros expansion into unbounded recursion.
+    use super::{ImportConnectionsPanel, ImportRunResult, Step};
+    use crate::connection_manager::ConnectionManagerWindow;
+    use crate::keyboard_coverage::CONNECTION_MANAGER;
+    use dbflux_components::accessibility::accessible_name;
+    use dbflux_core::{ConnectionProfile, DbConfig};
+    use dbflux_storage::bootstrap::StorageRuntime;
+    use dbflux_ui_base::AppStateEntity;
+    use dbflux_ui_base::keyboard_coverage::{
+        Coverage, FrameCapture, KeyboardPath, MODAL_CHROME, SurfaceRegistry,
+    };
+    use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use std::cell::OnceCell;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    const IMPORT_PREVIEW: SurfaceRegistry = SurfaceRegistry {
+        name: "import preview",
+        contexts: &[dbflux_app::keymap::ContextId::Modal],
+        entries: &[
+            ("import-allow-refs-*", KeyboardPath::TabStop),
+            ("import-back", KeyboardPath::TabStop),
+            (
+                "import-preview-next",
+                KeyboardPath::Command(dbflux_app::keymap::Command::Execute),
+            ),
+        ],
+    };
+
+    /// A bundle file in its own temporary directory, removed when dropped.
+    struct BundleFile {
+        directory: PathBuf,
+    }
+
+    impl BundleFile {
+        fn new() -> Self {
+            let connection = |name: &str, extra: &str| {
+                format!(
+                    r#"
+    [[connections]]
+    driver_id = "postgres"
+    include_hooks = false
+    include_settings_overrides = false
+    kind = "Postgres"
+    local_id = "{name}"
+    name = "{name}"
+
+    [connections.fields]
+    database = "app"
+    host = "HOST_VAR"
+    port = "5432"
+    user = "USER_VAR"
+
+    [connections.value_refs.password]
+    source = "file"
+    path = "/nonexistent/dbflux-import-test"
+    {extra}"#
+                )
+            };
+            let host_ref =
+                "\n[connections.value_refs.host]\nsource = \"env\"\nkey = \"HOST_VAR\"\n";
+            let text = format!(
+                "[bundle]\ncreated_at = \"2026-11-03T00:00:00Z\"\ndbflux_version = \"test\"\n\
+                 encryption = \"none\"\nformat_version = 1\n{}{}",
+                connection("first", host_ref),
+                connection("second", ""),
+            );
+
+            let directory =
+                std::env::temp_dir().join(format!("dbflux-import-refs-{}", Uuid::new_v4()));
+            std::fs::create_dir(&directory).expect("temp directory");
+            std::fs::write(directory.join("bundle.toml"), text).expect("write bundle");
+
+            Self { directory }
+        }
+
+        fn path(&self) -> String {
+            self.directory.join("bundle.toml").display().to_string()
+        }
+    }
+
+    impl Drop for BundleFile {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.directory) {
+                log::warn!("could not remove the test bundle directory: {error}");
+            }
+        }
+    }
+
+    /// The connection manager under the component `Root`, as the app opens it:
+    /// `Root` is what answers Tab.
+    fn open_manager(
+        cx: &mut TestAppContext,
+    ) -> (Entity<ConnectionManagerWindow>, &mut VisualTestContext) {
+        cx.update(gpui_component::init);
+        cx.update(dbflux_components::theme::init);
+        cx.update(dbflux_ui_base::keymap::init_keymap);
+        cx.update(|cx| {
+            let host = cx.new(|_| ToastHost::new());
+            cx.set_global(ToastGlobal { host });
+        });
+        let app_state = cx.new(|_| {
+            AppStateEntity::new_with_storage_runtime(
+                StorageRuntime::in_memory().expect("in-memory storage"),
+            )
+            .expect("app state")
+        });
+
+        let opened = OnceCell::new();
+        let (_root, window) = cx.add_window_view(|window, cx| {
+            let manager = cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx));
+            assert!(opened.set(manager.clone()).is_ok(), "one window");
+            gpui_component::Root::new(manager, window, cx)
+        });
+        let manager = opened.get().expect("manager").clone();
+        window.update(|window, cx| {
+            let handle = manager.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+        });
+        window.run_until_parked();
+
+        (manager, window)
+    }
+
+    /// A whole key press: GPUI activates a focused control when the key is released.
+    fn press_space(window: &mut VisualTestContext) {
+        let keystroke = gpui::Keystroke::parse("space").expect("keystroke");
+        window.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        window.simulate_event(gpui::KeyUpEvent { keystroke });
+        window.run_until_parked();
+    }
+
+    fn preview<'a>(
+        cx: &'a mut TestAppContext,
+        bundle: &BundleFile,
+    ) -> (
+        Entity<ConnectionManagerWindow>,
+        Entity<ImportConnectionsPanel>,
+        &'a mut VisualTestContext,
+    ) {
+        let (manager, window) = open_manager(cx);
+        window.simulate_keystrokes("i");
+        window.run_until_parked();
+
+        let panel = window.update(|_, cx| manager.read(cx).import_panel.clone());
+        let path = bundle.path();
+        window.update(|window, cx| {
+            let input = panel.read(cx).file_input.clone();
+            input.update(cx, |state, cx| state.set_value(path, window, cx));
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        assert!(window.update(|_, cx| panel.read(cx).step == Step::Preview));
+
+        (manager, panel, window)
+    }
+
+    fn imported(
+        panel: &Entity<ImportConnectionsPanel>,
+        window: &mut VisualTestContext,
+    ) -> Vec<ConnectionProfile> {
+        let mut profiles =
+            window.update(|_, cx| panel.read(cx).app_state.read(cx).profiles().to_vec());
+        profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        profiles
+    }
+
+    fn host(profile: &ConnectionProfile) -> &str {
+        let DbConfig::Postgres { host, .. } = &profile.config else {
+            panic!("a postgres profile, got {:?}", profile.config);
+        };
+        host
+    }
+
+    fn continue_import(panel: &Entity<ImportConnectionsPanel>, window: &mut VisualTestContext) {
+        window.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.advance(window, cx));
+        });
+        window.run_until_parked();
+        assert!(window.update(|_, cx| panel.read(cx).step == Step::Outcome));
+    }
+
+    #[gpui::test]
+    fn without_a_choice_the_connections_import_with_those_fields_empty(cx: &mut TestAppContext) {
+        let bundle = BundleFile::new();
+        let (_manager, panel, window) = preview(cx, &bundle);
+        assert!(window.update(|_, cx| panel.read(cx).allowed_value_refs.is_empty()));
+
+        continue_import(&panel, window);
+
+        let omitted = window.update(|_, cx| match &panel.read(cx).run_result {
+            Some(ImportRunResult::Outcome(outcome)) => outcome.omitted_value_refs.clone(),
+            _ => panic!("a bundle import outcome"),
+        });
+        assert_eq!(
+            omitted,
+            [
+                (
+                    "first".to_string(),
+                    vec!["host".to_string(), "password".to_string()]
+                ),
+                ("second".to_string(), vec!["password".to_string()]),
+            ]
+        );
+
+        let profiles = imported(&panel, window);
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles.iter().all(|profile| profile.value_refs.is_empty()));
+        assert_eq!(host(&profiles[0]), "", "the host reference was not allowed");
+        assert_eq!(
+            host(&profiles[1]),
+            "HOST_VAR",
+            "a plain field is unaffected"
+        );
+    }
+
+    #[gpui::test]
+    fn each_checkbox_is_named_and_toggles_from_the_keyboard(cx: &mut TestAppContext) {
+        let bundle = BundleFile::new();
+        let (_manager, panel, window) = preview(cx, &bundle);
+        let capture = FrameCapture::observe(window);
+        let frame = capture.frame(window);
+
+        for (index, name) in ["first", "second"].into_iter().enumerate() {
+            assert_eq!(
+                accessible_name(&frame, &format!("import-allow-refs-{index}")),
+                Some(dbflux_i18n::t!(
+                    "connection_manager.import.preview.allow_value_refs",
+                    name = name
+                )),
+            );
+        }
+        // The driver list stays drawn behind the dialog.
+        Coverage::new(IMPORT_PREVIEW)
+            .with_surface(MODAL_CHROME)
+            .with_surface(CONNECTION_MANAGER)
+            .assert_covered(&frame);
+
+        let allowed = |window: &mut VisualTestContext| {
+            window.update(|_, cx| {
+                let mut allowed: Vec<usize> =
+                    panel.read(cx).allowed_value_refs.iter().copied().collect();
+                allowed.sort_unstable();
+                allowed
+            })
+        };
+
+        // Focus order: the close button in the header, then the list top to bottom.
+        window.simulate_keystrokes("tab");
+        window.simulate_keystrokes("tab");
+        press_space(window);
+        assert_eq!(allowed(window), [0]);
+
+        window.simulate_keystrokes("tab");
+        press_space(window);
+        assert_eq!(allowed(window), [0, 1]);
+
+        press_space(window);
+        assert_eq!(allowed(window), [0]);
+
+        continue_import(&panel, window);
+
+        let profiles = imported(&panel, window);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].value_refs.len(), 2);
+        assert_eq!(host(&profiles[0]), "HOST_VAR");
+        assert!(profiles[1].value_refs.is_empty());
     }
 }

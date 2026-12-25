@@ -502,15 +502,20 @@ saved:
   contents: open that file and read it before you enable the hook. A hook from a
   bundle is always imported **disabled**, whatever the bundle says. Nothing runs
   until you read it and enable it in the connection's Hooks tab.
-- **Value references** are listed per connection with the field they fill, their
-  source (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` or `literal`)
-  and what they read: the variable, the file path, the dotenv key, or the
-  provider and locator. When you connect, each one is read on this machine, and
-  the reference that fills the password is sent to the host the connection uses,
-  which the preview shows when the bundle fixes it.
+- **Value references** that read outside the bundle (`env`, `file`, `dotenv`,
+  `secret`, `parameter` and `auth`) are listed per connection with the field
+  they fill and what they read: the variable, the file path, the dotenv key, or
+  the provider and locator. Under each list, a checkbox allows that connection
+  to read them. It is unchecked by default. An allowed connection reads each
+  one on this machine when it connects, and the reference that fills the
+  password is sent to the host the connection uses, which the preview shows
+  when the bundle fixes it.
+- A connection you do not allow is still imported, without those references.
+  The fields they filled are left empty and the result lists them, so fill them
+  in the Connection Manager before you connect. Literal values are not affected.
 
-Import only bundles from people you trust, and read the preview before you
-continue.
+Allow references only in bundles from people you trust, and read the preview
+before you continue.
 
 ---
 

@@ -8,7 +8,7 @@ use dbflux_core::values::ValueRef;
 use dbflux_core::{ConnectionHook, HookKind, HookPhase, ScriptSource};
 
 use crate::bundle::ConnectionEntry;
-use crate::import::{restore_hooks, restore_value_refs};
+use crate::import::{reads_outside_bundle, restore_hooks, restore_value_refs};
 
 /// One hook a connection carries, with the text a user needs to judge it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +33,17 @@ pub struct ValueRefReview {
     /// What the source reads: the variable, file path and key, or the
     /// provider and locator. Empty for a literal.
     pub target: String,
+    /// Whether resolving it reads something on this machine or through its
+    /// providers; such a reference is imported only when the user allows it.
+    pub reads_outside_bundle: bool,
 }
 
 /// Hooks and value references of one bundle connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionReview {
+    /// Position in `Bundle::connections`, the key of
+    /// `ResolutionChoices::allowed_value_refs`.
+    pub connection_index: usize,
     pub name: String,
     /// The host the connect pipeline will use, escaped for display: a literal
     /// `host` reference wins over a `host` field, and `local_path_fields` wins
@@ -56,7 +62,7 @@ impl ConnectionReview {
 
 /// Lists everything `apply` would restore for `entry` that runs code or reads
 /// local data. The review is empty when the connection carries neither.
-pub fn review_connection(entry: &ConnectionEntry) -> ConnectionReview {
+pub fn review_connection(connection_index: usize, entry: &ConnectionEntry) -> ConnectionReview {
     let mut hooks = Vec::new();
 
     if entry.include_hooks
@@ -89,6 +95,7 @@ pub fn review_connection(entry: &ConnectionEntry) -> ConnectionReview {
     value_refs.sort_by(|a, b| a.key.cmp(&b.key));
 
     ConnectionReview {
+        connection_index,
         name: escape(&entry.name),
         host,
         hooks,
@@ -192,6 +199,7 @@ fn review_value_ref(key: &str, value_ref: &ValueRef) -> ValueRefReview {
         key: escape(key),
         source,
         target,
+        reads_outside_bundle: reads_outside_bundle(value_ref),
     }
 }
 

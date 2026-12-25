@@ -395,6 +395,7 @@ pub fn apply(
     let mut secret_writes: Vec<(String, SecretString)> = Vec::new();
     let mut kind_failures: Vec<(String, String)> = Vec::new();
     let mut unresolved_ref_connections: Vec<String> = Vec::new();
+    let mut omitted_value_refs: Vec<(Uuid, Vec<String>)> = Vec::new();
 
     // Auth profiles.
     for auth_entry in &parsed.bundle.auth_profiles {
@@ -549,7 +550,7 @@ pub fn apply(
     }
 
     // Connections.
-    for conn_entry in &parsed.bundle.connections {
+    for (index, conn_entry) in parsed.bundle.connections.iter().enumerate() {
         let new_conn_id = id_map.get(&conn_entry.local_id).copied().ok_or_else(|| {
             PortabilityError::InvalidChoices {
                 reason: format!("connection '{}' missing from id_map", conn_entry.local_id),
@@ -634,10 +635,21 @@ pub fn apply(
             }
         }
 
+        // A conversion failure skips that one reference: it must not block the import.
+        let mut value_refs = restore_value_refs(conn_entry);
+        let omitted = if choices.allowed_value_refs.contains(&index) {
+            Vec::new()
+        } else {
+            remove_outside_refs(&mut value_refs)
+        };
+
+        // What the bundle stored beside an omitted reference is its variable name,
+        // path or locator, so the field is left empty instead.
         let values: dbflux_core::FormValues = conn_entry
             .fields
             .iter()
             .chain(conn_entry.local_path_fields.iter())
+            .filter(|(field, _)| !omitted.contains(field))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
@@ -648,16 +660,17 @@ pub fn apply(
         profile.set_kind(kind);
         profile.auth_profile_id = auth_profile_id;
         profile.access_kind = access_kind;
+        clear_managed_params(&mut profile, &omitted);
 
         // proxy_profile_id is a legacy field; keep it in sync with access_kind when applicable.
         if let Some(dbflux_core::AccessKind::Proxy { proxy_profile_id }) = &profile.access_kind {
             profile.proxy_profile_id = Some(*proxy_profile_id);
         }
 
-        // Restore value_refs: deserialize from toml::Value -> serde_json::Value -> ValueRef.
-        // Conversion failures are silently skipped — a single unresolvable ref must not
-        // block the entire import; the user can add missing refs manually after import.
-        profile.value_refs = restore_value_refs(conn_entry);
+        profile.value_refs = value_refs;
+        if !omitted.is_empty() {
+            omitted_value_refs.push((new_conn_id, omitted));
+        }
 
         // Restore hooks when the bundle included them. Imported hooks are always
         // disabled, whatever the bundle says: it comes from someone else and a
@@ -692,6 +705,7 @@ pub fn apply(
         secret_writes,
         kind_failures,
         unresolved_ref_connections,
+        omitted_value_refs,
     })
 }
 
@@ -731,6 +745,41 @@ pub(crate) fn restore_value_refs(
             Some((field.clone(), vref))
         })
         .collect()
+}
+
+/// Whether resolving `value_ref` reads something the bundle does not carry: the
+/// environment, a file, a secret or parameter provider, or auth credentials.
+pub(crate) fn reads_outside_bundle(value_ref: &dbflux_core::values::ValueRef) -> bool {
+    !matches!(value_ref, dbflux_core::values::ValueRef::Literal { .. })
+}
+
+/// Removes every reference that reads outside the bundle and returns the fields
+/// they filled, sorted.
+fn remove_outside_refs(
+    value_refs: &mut HashMap<String, dbflux_core::values::ValueRef>,
+) -> Vec<String> {
+    let mut removed: Vec<String> = value_refs
+        .iter()
+        .filter(|(_, value_ref)| reads_outside_bundle(value_ref))
+        .map(|(field, _)| field.clone())
+        .collect();
+    removed.sort_unstable();
+
+    value_refs.retain(|_, value_ref| !reads_outside_bundle(value_ref));
+    removed
+}
+
+/// Empties the managed-access parameters whose reference was omitted. A reference
+/// for parameter `<name>` is stored under the field `ssm_<name>`.
+fn clear_managed_params(profile: &mut dbflux_core::ConnectionProfile, omitted: &[String]) {
+    if let Some(dbflux_core::AccessKind::Managed { params, .. }) = &mut profile.access_kind {
+        for name in omitted
+            .iter()
+            .filter_map(|field| field.strip_prefix("ssm_"))
+        {
+            params.remove(name);
+        }
+    }
 }
 
 /// Deserialize the `hooks_payload` toml::Value into `ConnectionHooks` and
@@ -2254,8 +2303,8 @@ encryption = "none"
     // apply() — value_refs preserved on import (#1)
     // -----------------------------------------------------------------------
 
-    /// When a bundle's ConnectionEntry carries value_refs, the imported profile must
-    /// have those value_refs set — they must not be silently dropped.
+    /// When the user allowed the connection, the imported profile must carry the
+    /// bundle's value_refs — they must not be silently dropped.
     #[test]
     fn apply_connection_value_refs_are_preserved() {
         use crate::bundle::EncryptionMode;
@@ -2284,7 +2333,10 @@ encryption = "none"
         };
 
         let import_plan = plan(&parsed, &empty_dest());
-        let choices = ResolutionChoices::default();
+        let choices = ResolutionChoices {
+            allowed_value_refs: [0].into_iter().collect(),
+            ..Default::default()
+        };
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
 
         let conn = actions.connections.first().expect("one connection");

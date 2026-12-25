@@ -337,6 +337,12 @@ pub struct ResolutionChoices {
     /// Auth profile IDs chosen for required auth-profile resolutions,
     /// keyed by `(owner_local_id, field)`. The UUID is the destination ID.
     pub auth_profile_choices: HashMap<(String, String), uuid::Uuid>,
+
+    /// Connections allowed to keep references that read outside the bundle
+    /// (environment variable, file, dotenv, secret or parameter provider, auth
+    /// field), keyed by position in `Bundle::connections`. Empty by default, so
+    /// a caller that passes no choice imports none of them.
+    pub allowed_value_refs: std::collections::HashSet<usize>,
 }
 
 /// How a conflict should be resolved.
@@ -381,4 +387,8 @@ pub struct ImportActions {
     /// silent topology degradation (e.g. bastion-routed → direct-connect). The app layer
     /// records them in `ImportOutcome::unresolved_refs` (R-INT-3 / M3 / ADR-8).
     pub unresolved_ref_connections: Vec<String>,
+
+    /// `(connection_id, fields)` for every imported connection whose references
+    /// were left out because it was not in `allowed_value_refs`.
+    pub omitted_value_refs: Vec<(uuid::Uuid, Vec<String>)>,
 }

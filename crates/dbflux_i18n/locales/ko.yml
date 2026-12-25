@@ -599,8 +599,6 @@ connection_manager:
       hide_passphrase: 암호 문구 숨기기
     hint:
       no_native_picker: 이 시스템에는 기본 파일 선택기가 없습니다 — 위에 번들 경로를 입력하거나 붙여넣으세요.
-      external_refs: 나열된 값 참조는 이 머신에서 읽힙니다
-      external_refs_body: "연결할 때 위에 나열된 각 참조(환경 변수, 파일, dotenv, SSM 또는 Secrets Manager)가 이 머신에서 읽히며, 비밀번호를 채우는 참조의 값은 연결이 사용하는 호스트로 전송됩니다. 신뢰하는 번들만 가져오세요."
       leave_empty_skip: 건너뛰려면 비워 두세요.
       select_profile_or_skip: "프로필을 선택하거나 건너뛰세요:"
     modal_title: 가져오기
@@ -629,8 +627,10 @@ connection_manager:
       hooks_disabled_banner: "가져온 훅은 비활성화됩니다"
       hooks_disabled_body: "번들의 훅은 연결의 훅 탭에서 직접 활성화하기 전에는 실행되지 않습니다. 아래 각 훅을 먼저 확인하세요."
       hooks_title: "“%{name}”의 훅"
-      value_refs_title_host: "“%{name}”은(는) 이 머신에서 아래 값을 읽고 %{host}에 연결합니다"
-      value_refs_title: "“%{name}”은(는) 이 머신에서 아래 값을 읽습니다"
+      value_refs_title_host: "“%{name}”이(가) 이 컴퓨터에서 다음 항목을 읽도록 요청하며 %{host}에 연결합니다"
+      value_refs_title: "“%{name}”이(가) 이 컴퓨터에서 다음 항목을 읽도록 요청합니다"
+      value_refs_hint: "선택하지 않은 연결은 이 참조 없이 가져오며, 해당 필드는 직접 입력해야 합니다. 참조가 읽은 값은 연결의 호스트로 전송될 수 있으므로 신뢰하는 번들만 허용하세요."
+      allow_value_refs: "“%{name}”이(가) 연결할 때 이 항목을 읽도록 허용"
     conflict_kind:
       auth_profile: 인증 프로필
       ssh_tunnel: SSH 터널
@@ -664,6 +664,10 @@ connection_manager:
       config_failures:
         one: "연결 %{count}개를 구성하지 못했습니다."
         many: "연결 %{count}개를 구성하지 못했습니다."
+      omitted_refs:
+        one: "연결 %{count}개를 외부 참조 없이 가져왔습니다"
+        many: "연결 %{count}개를 외부 참조 없이 가져왔습니다"
+        fill_fields: "연결하기 전에 연결 관리자에서 이 필드를 입력하세요."
       unresolved_refs:
         one: "연결 %{count}개는 확인할 수 없는 참조가 있어 가져오지 않았습니다."
         many: "연결 %{count}개는 확인할 수 없는 참조가 있어 가져오지 않았습니다."
