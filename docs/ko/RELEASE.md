@@ -116,6 +116,21 @@ git push origin vX.Y.Z[-suffix.N]
 | `.app`의 macOS 코드 서명 | 키체인과 Gatekeeper가 보는 애플리케이션 식별 | `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD` | 번들은 경고와 함께 애드혹 서명됩니다. |
 | Windows Authenticode (stable 및 RC) | 포터블 ZIP과 설치 관리자 안의 `dbflux.exe`, 그리고 설치 실행 파일 자체 | `SIGNPATH_API_TOKEN` | stable 및 RC Windows 빌드가 실패합니다. nightly는 Authenticode 서명을 요청하지 않습니다. |
 
+### GPG 서명
+
+릴리스 GPG 키는 `build.yml`의 `sign` 작업 하나만 사용합니다. 세 빌드 작업은
+컴파일과 패키징만 하고 `GPG_PRIVATE_KEY`나 `GPG_PASSPHRASE`를 받지 않으며,
+`unsigned-<platform>` 아티팩트를 업로드합니다. `sign`은 이 파일들을 내려받아
+누락되거나 추가된 파일이 있으면 거부하고, 서명한 뒤 `release.yml`과
+`nightly.yml`이 게시하는 `<platform>` 아티팩트로 업로드합니다. 아무것도
+컴파일하지 않으며, Linux에서는 배포판의 `rpm`과 `debsigs`만 설치합니다.
+
+`.deb`와 `.rpm` 패키지에는 파일을 다시 쓰는 내장 서명도 들어가므로, 작업은
+`.sha256` 파일과 고정 이름 사본을 서명 후에 만듭니다. 업로드 전에 모든 `.asc`와
+내장 서명을 공개 키만으로 검증하며, 정식 저장소에서는 서명자가
+`scripts/install.sh`에 고정된 키여야 합니다. 따라서 릴리스 키를 교체하면 그
+지문도 함께 갱신해야 합니다.
+
 ### Windows 코드 서명
 
 stable 및 RC Windows 빌드는 [SignPath](https://docs.signpath.io/trusted-build-systems/github)를

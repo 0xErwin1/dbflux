@@ -115,6 +115,19 @@ git push origin vX.Y.Z[-suffix.N]
 | `.app` 上的 macOS 代码签名 | 钥匙串和 Gatekeeper 所看到的应用身份 | `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD` | bundle 以 ad-hoc 方式签名并给出警告。 |
 | Windows Authenticode（稳定版和 RC） | 便携 ZIP 和安装程序中的 `dbflux.exe`，以及安装程序可执行文件 | `SIGNPATH_API_TOKEN` | 稳定版和 RC 的 Windows 构建失败；nightly 不请求 Authenticode 签名。 |
 
+### GPG 签名
+
+release GPG 密钥只由一个作业使用：`build.yml` 中的 `sign`。三个构建作业只负责
+编译和打包，永远拿不到 `GPG_PRIVATE_KEY` 或 `GPG_PASSPHRASE`，并上传
+`unsigned-<platform>` 制品。`sign` 下载这些文件，缺少或多出任何文件都会拒绝，
+然后签名，并以 `<platform>` 上传，即 `release.yml` 和 `nightly.yml` 发布的制品。
+它不编译任何东西；在 Linux 上只安装发行版自带的 `rpm` 和 `debsigs`。
+
+`.deb` 和 `.rpm` 包还带有会改写文件的内嵌签名，因此该作业在签名之后才生成它们的
+`.sha256` 文件和固定名称副本。上传之前，它仅用公钥验证每个 `.asc` 和内嵌签名；
+在官方仓库中，签名者还必须是 `scripts/install.sh` 中固定的密钥。因此更换
+release 密钥时也要同步更新该指纹。
+
 ### Windows 代码签名
 
 稳定版和 RC 的 Windows 构建使用 [SignPath](https://docs.signpath.io/trusted-build-systems/github)，
