@@ -155,13 +155,23 @@ impl Token {
 /// functions or a function reached through a view. Enforcing read-only
 /// execution at the database is tracked separately.
 pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
-    DIALECT_RULES
-        .iter()
-        .map(|rules| classify_with_rules(sql, rules))
-        .fold(
-            ExecutionClassification::Metadata,
-            ExecutionClassification::max,
-        )
+    let rate = |sql: &str| {
+        DIALECT_RULES
+            .iter()
+            .map(|rules| classify_with_rules(sql, rules))
+            .fold(
+                ExecutionClassification::Metadata,
+                ExecutionClassification::max,
+            )
+    };
+
+    // PostgreSQL and others end a line comment at a carriage return, MySQL and
+    // others do not, so a statement counts when either reading shows it.
+    if sql.contains('\r') {
+        rate(sql).max(rate(&sql.replace('\r', "\n")))
+    } else {
+        rate(sql)
+    }
 }
 
 /// Classify a query's execution impact for MCP/policy governance.
