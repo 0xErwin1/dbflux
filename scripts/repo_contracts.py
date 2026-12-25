@@ -17,6 +17,8 @@ Checks:
                            Dev-dependencies are test fixtures and stay allowed.
     live-integration       Every `crates/dbflux_driver_*/tests/live_integration.rs` suite
                            is run by `.github/workflows/tests.yml`.
+    workflow-actions       Every workflow action is pinned to a full commit SHA; a tag can
+                           be moved to other code by whoever controls the action.
     driver-readmes         Every driver crate has a `README.md` with `## Features` and
                            `## Limitations` sections.
     docs-images            Every file under `docs/images/` is a `.webp` named
@@ -47,6 +49,9 @@ ROOT = Path(__file__).resolve().parent.parent
 APP_MANIFEST = "crates/dbflux_app/Cargo.toml"
 BINARY_MANIFEST = "crates/dbflux/Cargo.toml"
 TESTS_WORKFLOW = ".github/workflows/tests.yml"
+WORKFLOWS_DIRECTORY = ".github/workflows"
+ACTION_REFERENCE = re.compile(r"^\s*(?:-\s+)?uses:\s*[\"']?([^\s\"'#]+)")
+PINNED_ACTION = re.compile(r"@[0-9a-f]{40}$")
 DRIVER_PREFIX = "dbflux_driver_"
 
 UI_CRATE_PATTERNS = ("dbflux_ui*", "dbflux_components")
@@ -207,6 +212,21 @@ def check_live_integration(root: Path) -> list[str]:
     return violations
 
 
+def check_workflow_actions(root: Path) -> list[str]:
+    violations = []
+    directory = root / WORKFLOWS_DIRECTORY
+    for path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
+        for number, line in enumerate(path.read_text().splitlines(), start=1):
+            match = ACTION_REFERENCE.match(line)
+            if not match or match.group(1).startswith("./") or PINNED_ACTION.search(match.group(1)):
+                continue
+            violations.append(
+                f"{relative(root, path)}:{number}: {match.group(1)} is not pinned; use the full commit SHA "
+                "and keep the version in a trailing comment"
+            )
+    return violations
+
+
 def check_driver_readmes(root: Path) -> list[str]:
     violations = []
     for crate_dir in sorted((root / "crates").glob(f"{DRIVER_PREFIX}*")):
@@ -351,6 +371,7 @@ CHECKS: dict[str, Callable[[Path], list[str]]] = {
     "ui-automation-default": check_ui_automation_default,
     "ui-driver-deps": check_ui_driver_dependencies,
     "live-integration": check_live_integration,
+    "workflow-actions": check_workflow_actions,
     "driver-readmes": check_driver_readmes,
     "docs-images": check_docs_images,
     "docs-repo-links": check_docs_repo_links,
