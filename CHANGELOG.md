@@ -14,6 +14,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- Importing connections now applies the auth profile you pick for a required reference. A disabled or missing profile is reported and nothing is bound
 - MCP: `execute_script` rates a script by the query language of the connection that runs it, so a file extension such as `.cql` or `.redis` can no longer lower the rating. A connection that cannot be opened is still held to the policy and approvals, rated by the profile's language, and recorded in the audit log; its error reaches only a client allowed to run the script, and nothing runs. A script runs on the same connection that rated it
 - MCP: a MongoDB script that calls `createCollection` is rated `admin`, so it runs once approved
 - MCP: a PostgreSQL call through a `U&"..."` name, any such name followed by `UESCAPE`, and functions that run SQL held in a string such as `query_to_xml`, `ts_stat`, `crosstab` or `connectby` now need admin approval instead of passing as reads

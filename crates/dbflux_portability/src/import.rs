@@ -13,9 +13,9 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::{
-    ConflictChoice, ConflictKind, DestSnapshot, EntryKey, ImportActions, ImportPlan, ParsedBundle,
-    PortabilityError, ProfileConflict, RequiredResolution, RequiredResolutionKind,
-    ResolutionChoices,
+    AuthProfileRow, ConflictChoice, ConflictKind, DestSnapshot, EntryKey, ImportActions,
+    ImportPlan, ParsedBundle, PortabilityError, ProfileConflict, RequiredResolution,
+    RequiredResolutionKind, ResolutionChoices,
     bundle::{EncryptionMode, SecretsSection},
     conflict::{auth_conflict, conn_conflict, proxy_conflict, ssh_conflict},
 };
@@ -342,6 +342,7 @@ pub fn apply(
     let mut omitted_value_refs: Vec<(Uuid, Vec<String>)> = Vec::new();
     let mut malformed_value_refs: Vec<(Uuid, Vec<String>)> = Vec::new();
     let mut allowed_connections = std::collections::HashSet::new();
+    let mut auth_profile_rows = HashMap::new();
 
     // Auth profiles.
     for auth_entry in &parsed.bundle.auth_profiles {
@@ -547,6 +548,11 @@ pub fn apply(
             continue;
         };
 
+        let rows = picked_auth_profile_rows(&key, plan, choices);
+        if !rows.is_empty() {
+            auth_profile_rows.insert(new_conn_id, rows);
+        }
+
         stage_connection_secrets(
             conn_entry,
             new_conn_id,
@@ -578,6 +584,7 @@ pub fn apply(
         omitted_value_refs,
         malformed_value_refs,
         allowed_connections,
+        auth_profile_rows,
     })
 }
 
@@ -922,10 +929,10 @@ fn malformed_refs(conn: &crate::bundle::ConnectionEntry) -> Vec<String> {
 }
 
 /// Binding of a connection to the auth profile it signs in with.
-pub(crate) const AUTH_PROFILE: &str = "auth_profile";
+pub const AUTH_PROFILE: &str = "auth_profile";
 
 /// Managed-access parameter naming the auth profile to sign in with.
-pub(crate) const MANAGED_AUTH_PROFILE: &str = "auth_profile_id";
+pub const MANAGED_AUTH_PROFILE: &str = "auth_profile_id";
 
 fn brings_auth_profile(bundle: &crate::bundle::Bundle, local_id: &str) -> bool {
     bundle
@@ -1197,6 +1204,33 @@ fn build_proxy_auth(
             }
         }
     }
+}
+
+/// The connection's auth-profile rows, or none when the user picked in none.
+fn picked_auth_profile_rows(
+    owner: &EntryKey,
+    plan: &ImportPlan,
+    choices: &ResolutionChoices,
+) -> Vec<AuthProfileRow> {
+    let rows: Vec<AuthProfileRow> = plan
+        .required_resolutions
+        .iter()
+        .filter(|resolution| {
+            resolution.owner == *owner && resolution.kind != RequiredResolutionKind::Secret
+        })
+        .map(|resolution| {
+            let slot = (owner.clone(), resolution.field.clone());
+            AuthProfileRow {
+                field: resolution.field.clone(),
+                picked: choices.auth_profile_choices.get(&slot).copied(),
+            }
+        })
+        .collect();
+
+    if rows.iter().all(|row| row.picked.is_none()) {
+        return Vec::new();
+    }
+    rows
 }
 
 /// Resolve the destination auth profile id for a connection entry.

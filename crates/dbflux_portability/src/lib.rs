@@ -440,4 +440,17 @@ pub struct ImportActions {
     /// machine depends on the driver, so the app layer drops those from every
     /// connection that is not listed here.
     pub allowed_connections: std::collections::HashSet<uuid::Uuid>,
+
+    /// By connection id, its auth-profile rows of the required-references step
+    /// when the user picked at least one. The app layer binds them, since it
+    /// takes the driver and the local profiles to do so.
+    pub auth_profile_rows: HashMap<uuid::Uuid, Vec<AuthProfileRow>>,
+}
+
+/// One auth-profile row of the required-references step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthProfileRow {
+    /// The field of the required resolution.
+    pub field: String,
+    pub picked: Option<uuid::Uuid>,
 }

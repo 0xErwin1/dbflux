@@ -1222,3 +1222,496 @@ fn a_mongodb_host_is_listed_only_for_what_it_holds() {
     assert_eq!(previewed_keys(&summary), dropped);
     assert_eq!(values_of(&state, "n")["host"], "h:x");
 }
+
+/// What the exporter writes for a filled or empty `AuthProfileRef` form field.
+const REQUIRED_PROFILE: &str =
+    "[[connections.required_refs]]\nfield = \"profile\"\nkind = \"auth_profile\"\n";
+
+fn required_binding(field: &str) -> String {
+    format!("[[connections.required_refs]]\nfield = {field:?}\nkind = \"auth_profile\"\n")
+}
+
+fn local_profile(state: &mut AppState) -> AuthProfile {
+    let profile = AuthProfile::new(
+        "Work",
+        "team-sso",
+        HashMap::from([("profile_name".to_string(), "work-sso".to_string())]),
+    );
+    state.add_auth_profile(profile.clone());
+    profile
+}
+
+/// Imports `bundle` with `picks` made in the required-references step, as
+/// `(connection local id, field, profile)`.
+fn run_picking(
+    state: &mut AppState,
+    bundle: &str,
+    allowed: &[usize],
+    picks: &[(&str, &str, uuid::Uuid)],
+) -> ImportOutcome {
+    let text = format!("{HEAD}{bundle}");
+    let parsed = import::parse(text.as_bytes()).expect("parse");
+    let local = state.list_auth_profiles();
+    let destination = DestSnapshot {
+        auth_profiles: local.iter().collect(),
+        ssh_tunnels: vec![],
+        proxies: vec![],
+        connections: vec![],
+    };
+    let plan = import::plan(&parsed, &destination);
+    let mut choices = allowing(&parsed, allowed);
+    for (local_id, field, id) in picks {
+        let key = (EntryKey::connection(*local_id), field.to_string());
+        choices.auth_profile_choices.insert(key, *id);
+    }
+    apply_import(&parsed, &plan, &choices, state).expect("apply")
+}
+
+fn managed_auth_param(state: &AppState, name: &str) -> Option<String> {
+    match &profile(state, name).access_kind {
+        Some(AccessKind::Managed { params, .. }) => params.get("auth_profile_id").cloned(),
+        _ => panic!("{name}: managed access is kept"),
+    }
+}
+
+/// S33: the picked profile is bound where the connection reads it, without the
+/// permission, whatever the bundle carried for that field, and stays bound.
+#[test]
+fn a_picked_auth_profile_is_bound_and_survives_a_restart() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let database = directory.path().join("dbflux.db");
+    let mut state = state_at(&database);
+    if !state.drivers().contains_key("dynamodb") {
+        return;
+    }
+    let local = local_profile(&mut state);
+    let region = [("region", "us-east-1")];
+    let named = [("region", "us-east-1"), ("profile", "bundle-named")];
+    let referenced = REQUIRED_PROFILE.to_string() + &env_ref("profile");
+    let aws_ref = "[connections.auth_ref]\nkind = \"aws_reference\"\n\
+                   provider_id = \"aws-shared-credentials\"\nname = \"absent\"\n";
+    let cases: [(&str, &Fields, String, &str); 4] = [
+        (
+            "empty",
+            &region.to_vec(),
+            REQUIRED_PROFILE.into(),
+            "profile",
+        ),
+        ("named", &named.to_vec(), REQUIRED_PROFILE.into(), "profile"),
+        ("referenced", &region.to_vec(), referenced, "profile"),
+        (
+            "aws",
+            &region.to_vec(),
+            REQUIRED_PROFILE.to_string() + aws_ref,
+            "auth_profile",
+        ),
+    ];
+
+    for (name, fields, extra, asked) in &cases {
+        for allowed in [&[][..], &[0][..]] {
+            let name = format!("{name}-{}", allowed.len());
+            let bundle = connection("c", &name, "dynamodb", "DynamoDB", fields, extra);
+
+            let outcome = run_picking(&mut state, &bundle, allowed, &[("c", asked, local.id)]);
+
+            assert_eq!(
+                profile(&state, &name).auth_profile_id,
+                Some(local.id),
+                "{name}"
+            );
+            assert_eq!(values_of(&state, &name)["profile"], "work-sso", "{name}");
+            assert!(profile(&state, &name).value_refs.is_empty(), "{name}");
+            assert!(outcome.omitted_value_refs.is_empty(), "{name}: {outcome:?}");
+        }
+    }
+
+    let saved = filled_values(&state);
+    drop(state);
+    let reloaded = state_at(&database);
+    assert_eq!(filled_values(&reloaded), saved);
+    for stored in reloaded.profiles() {
+        assert_eq!(stored.auth_profile_id, Some(local.id), "{}", stored.name);
+    }
+}
+
+/// S33: a connection behind managed access signs in with the pick there too.
+#[test]
+fn a_picked_auth_profile_reaches_managed_access() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let database = directory.path().join("dbflux.db");
+    let mut state = state_at(&database);
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
+    let local = local_profile(&mut state);
+    let other = uuid::Uuid::new_v4();
+    let managed = "[connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
+                   [connections.access.params]\ninstance_id = \"i-1\"\n";
+    let named = format!("{managed}auth_profile_id = \"{other}\"\n");
+
+    for (name, access) in [("unnamed", managed), ("named", named.as_str())] {
+        let extra = required_binding("auth_profile_id") + access;
+        let server = [
+            ("host", "h"),
+            ("port", "5432"),
+            ("user", "u"),
+            ("database", "d"),
+        ];
+        let bundle = connection("c", name, "postgres", "Postgres", &server, &extra);
+
+        let outcome = run_picking(
+            &mut state,
+            &bundle,
+            &[],
+            &[("c", "auth_profile_id", local.id)],
+        );
+
+        assert_eq!(managed_auth_param(&state, name), Some(local.id.to_string()));
+        assert_eq!(profile(&state, name).auth_profile_id, Some(local.id));
+        assert!(outcome.omitted_value_refs.is_empty(), "{name}: {outcome:?}");
+    }
+
+    drop(state);
+    let reloaded = state_at(&database);
+    assert_eq!(
+        managed_auth_param(&reloaded, "named"),
+        Some(local.id.to_string())
+    );
+}
+
+/// S33: a pick binds one connection only, also when the bundle repeats ids.
+#[test]
+fn a_picked_auth_profile_binds_no_other_connection() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("dynamodb") {
+        return;
+    }
+    let local = local_profile(&mut state);
+    let fields = [("region", "us-east-1"), ("profile", "bundle-named")];
+    let entry = |name: &str| {
+        connection(
+            "same",
+            name,
+            "dynamodb",
+            "DynamoDB",
+            &fields,
+            REQUIRED_PROFILE,
+        )
+    };
+
+    let outcome = run_picking(
+        &mut state,
+        &(entry("picked") + &entry("other")),
+        &[],
+        &[("same", "profile", local.id)],
+    );
+
+    assert_eq!(profile(&state, "picked").auth_profile_id, Some(local.id));
+    assert_eq!(profile(&state, "other").auth_profile_id, None);
+    assert!(values_of(&state, "other")["profile"].is_empty());
+    assert_eq!(
+        outcome.omitted_value_refs,
+        [("other".to_string(), vec!["profile".to_string()])]
+    );
+}
+
+/// S33: a pick that names no profile of this machine is reported.
+#[test]
+fn a_picked_auth_profile_that_is_gone_is_reported() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("dynamodb") {
+        return;
+    }
+    let aws_ref = "[connections.auth_ref]\nkind = \"aws_reference\"\n\
+                   provider_id = \"aws-shared-credentials\"\nname = \"absent\"\n";
+    let region = [("region", "us-east-1")];
+
+    for (name, extra, asked) in [("field", "", "profile"), ("aws", aws_ref, "auth_profile")] {
+        let extra = REQUIRED_PROFILE.to_string() + extra;
+        let bundle = connection("c", name, "dynamodb", "DynamoDB", &region, &extra);
+
+        let outcome = run_picking(
+            &mut state,
+            &bundle,
+            &[],
+            &[("c", asked, uuid::Uuid::new_v4())],
+        );
+
+        assert_eq!(profile(&state, name).auth_profile_id, None, "{name}");
+        assert!(values_of(&state, name)["profile"].is_empty(), "{name}");
+        assert_eq!(
+            outcome.omitted_value_refs,
+            [(name.to_string(), vec![asked.to_string()])]
+        );
+    }
+}
+
+/// S22, S30: a pick beside an access key, which excludes a profile, keeps the
+/// connection and says that the field stayed empty.
+#[test]
+fn a_picked_auth_profile_never_loses_the_connection() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("s3") {
+        return;
+    }
+    let local = local_profile(&mut state);
+    let fields = [("region", "us-east-1"), ("access_key_id", "AKIA")];
+    let bundle = connection("c", "s3", "s3", "S3", &fields, REQUIRED_PROFILE);
+
+    let outcome = run_picking(&mut state, &bundle, &[], &[("c", "profile", local.id)]);
+
+    assert!(outcome.config_failures.is_empty(), "{outcome:?}");
+    assert_eq!(values_of(&state, "s3")["access_key_id"], "AKIA");
+    assert!(values_of(&state, "s3")["profile"].is_empty());
+    assert_eq!(profile(&state, "s3").auth_profile_id, None);
+    assert_eq!(
+        outcome.omitted_value_refs,
+        [("s3".to_string(), vec!["profile".to_string()])]
+    );
+}
+
+const MANAGED_SSM: &str = "[connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
+                           [connections.access.params]\ninstance_id = \"i-1\"\n";
+
+fn postgres_bundle(name: &str, extra: &str) -> String {
+    let server = [
+        ("host", "h"),
+        ("port", "5432"),
+        ("user", "u"),
+        ("database", "d"),
+    ];
+    connection("c", name, "postgres", "Postgres", &server, extra)
+}
+
+fn stored_profile(state: &mut AppState, name: &str, provider: &str, enabled: bool) -> AuthProfile {
+    let mut profile = AuthProfile::new(
+        name,
+        provider,
+        HashMap::from([("profile_name".to_string(), format!("{name}-sso"))]),
+    );
+    profile.enabled = enabled;
+    state.add_auth_profile(profile.clone());
+    profile
+}
+
+fn left_empty(name: &str, fields: &[&str]) -> [(String, Vec<String>); 1] {
+    let fields = fields.iter().map(|field| field.to_string()).collect();
+    [(name.to_string(), fields)]
+}
+
+/// S33: each pick is honoured where it was made, and none is dropped silently.
+#[test]
+fn two_picks_on_one_connection_each_go_where_they_were_made() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
+    let alpha = stored_profile(&mut state, "alpha", "team-sso", true);
+    let beta = stored_profile(&mut state, "beta", "team-sso", true);
+    let rows = required_binding("db") + &required_binding("auth_profile_id");
+    let both = [("c", "db", alpha.id), ("c", "auth_profile_id", beta.id)];
+
+    let managed = rows.clone() + MANAGED_SSM;
+    let outcome = run_picking(
+        &mut state,
+        &postgres_bundle("managed", &managed),
+        &[],
+        &both,
+    );
+    assert_eq!(profile(&state, "managed").auth_profile_id, Some(alpha.id));
+    assert_eq!(
+        managed_auth_param(&state, "managed"),
+        Some(beta.id.to_string())
+    );
+    assert!(outcome.omitted_value_refs.is_empty(), "{outcome:?}");
+
+    // Without managed access both picks want the connection itself.
+    let outcome = run_picking(&mut state, &postgres_bundle("direct", &rows), &[], &both);
+    assert_eq!(profile(&state, "direct").auth_profile_id, Some(alpha.id));
+    assert_eq!(
+        outcome.omitted_value_refs,
+        left_empty("direct", &["auth_profile_id"])
+    );
+
+    let two_rows = required_binding("db") + &required_binding("other");
+    let outcome = run_picking(
+        &mut state,
+        &postgres_bundle("rows", &two_rows),
+        &[],
+        &[("c", "db", alpha.id), ("c", "other", beta.id)],
+    );
+    assert_eq!(profile(&state, "rows").auth_profile_id, Some(alpha.id));
+    assert_eq!(outcome.omitted_value_refs, left_empty("rows", &["other"]));
+
+    // An unpicked managed row is reported: connecting falls back to the other pick.
+    let outcome = run_picking(
+        &mut state,
+        &postgres_bundle("unpicked", &managed),
+        &[],
+        &[("c", "db", alpha.id)],
+    );
+    assert_eq!(profile(&state, "unpicked").auth_profile_id, Some(alpha.id));
+    assert_eq!(managed_auth_param(&state, "unpicked"), None);
+    assert_eq!(
+        outcome.omitted_value_refs,
+        left_empty("unpicked", &["auth_profile_id"])
+    );
+
+    // The managed pick does not stand in for an unpicked connection row.
+    let outcome = run_picking(
+        &mut state,
+        &postgres_bundle("ssm-only", &managed),
+        &[],
+        &[("c", "auth_profile_id", beta.id)],
+    );
+    assert_eq!(profile(&state, "ssm-only").auth_profile_id, None);
+    assert_eq!(
+        managed_auth_param(&state, "ssm-only"),
+        Some(beta.id.to_string())
+    );
+    assert!(outcome.omitted_value_refs.is_empty(), "{outcome:?}");
+}
+
+/// A provider whose profile form points at blocks of another provider, which
+/// are then not selectable for a connection.
+struct SessionReferencing(dbflux_core::auth::AuthFormDef);
+
+#[async_trait::async_trait]
+impl dbflux_core::auth::DynAuthProvider for SessionReferencing {
+    fn provider_id(&self) -> &str {
+        "referencing"
+    }
+
+    fn display_name(&self) -> &str {
+        "Referencing"
+    }
+
+    fn form_def(&self) -> &dbflux_core::auth::AuthFormDef {
+        &self.0
+    }
+
+    async fn validate_session(
+        &self,
+        _: &AuthProfile,
+    ) -> Result<dbflux_core::auth::AuthSessionState, DbError> {
+        Err(DbError::InvalidProfile("unused".to_string()))
+    }
+
+    async fn login(
+        &self,
+        _: &AuthProfile,
+        _: dbflux_core::auth::UrlCallback,
+    ) -> Result<dbflux_core::auth::AuthSession, DbError> {
+        Err(DbError::InvalidProfile("unused".to_string()))
+    }
+
+    async fn resolve_credentials(
+        &self,
+        _: &AuthProfile,
+    ) -> Result<dbflux_core::auth::ResolvedCredentials, DbError> {
+        Err(DbError::InvalidProfile("unused".to_string()))
+    }
+}
+
+fn register_session_referencing(state: &mut AppState) {
+    let field = FormFieldDef {
+        id: "session".to_string(),
+        label: "Session".to_string(),
+        kind: FormFieldKind::AuthProfileRef {
+            provider_id: Some("session-block".to_string()),
+        },
+        placeholder: String::new(),
+        required: false,
+        default_value: String::new(),
+        enabled_when_checked: None,
+        enabled_when_unchecked: None,
+        disabled_when_field_set: None,
+        enabled_when_field_equals: None,
+        help: None,
+    };
+    let form = dbflux_core::auth::AuthFormDef {
+        tabs: vec![FormTab {
+            id: "main".to_string(),
+            label: "Main".to_string(),
+            sections: vec![FormSection {
+                title: "Auth".to_string(),
+                icon: None,
+                fields: vec![field],
+            }],
+        }],
+    };
+    state.register_auth_provider(std::sync::Arc::new(SessionReferencing(form)));
+}
+
+/// S33: a profile the connection form would not offer is treated as gone.
+#[test]
+fn a_picked_auth_profile_that_cannot_be_selected_is_reported() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("dynamodb") || !state.drivers().contains_key("postgres") {
+        return;
+    }
+    register_session_referencing(&mut state);
+    let disabled = stored_profile(&mut state, "disabled", "team-sso", false);
+    let block = stored_profile(&mut state, "block", "session-block", true);
+    let region = [("region", "us-east-1")];
+
+    for (label, picked) in [("disabled", disabled.id), ("block", block.id)] {
+        let name = format!("field-{label}");
+        let bundle = connection(
+            "c",
+            &name,
+            "dynamodb",
+            "DynamoDB",
+            &region,
+            REQUIRED_PROFILE,
+        );
+        let outcome = run_picking(&mut state, &bundle, &[], &[("c", "profile", picked)]);
+        assert_eq!(profile(&state, &name).auth_profile_id, None, "{name}");
+        assert!(values_of(&state, &name)["profile"].is_empty(), "{name}");
+        assert_eq!(outcome.omitted_value_refs, left_empty(&name, &["profile"]));
+
+        let name = format!("managed-{label}");
+        let extra = required_binding("auth_profile_id") + MANAGED_SSM;
+        let outcome = run_picking(
+            &mut state,
+            &postgres_bundle(&name, &extra),
+            &[],
+            &[("c", "auth_profile_id", picked)],
+        );
+        assert_eq!(profile(&state, &name).auth_profile_id, None, "{name}");
+        assert_eq!(managed_auth_param(&state, &name), None);
+        assert_eq!(
+            outcome.omitted_value_refs,
+            left_empty(&name, &["auth_profile_id"])
+        );
+    }
+}
+
+/// S33: a pick replaces the bundle's value, so a pick that is gone leaves the
+/// field empty even when the bundle's value was allowed.
+#[test]
+fn a_gone_pick_leaves_the_allowed_bundle_value_out() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("dynamodb") {
+        return;
+    }
+    let fields = [("region", "us-east-1"), ("profile", "bundle-named")];
+    let bundle = connection("c", "n", "dynamodb", "DynamoDB", &fields, REQUIRED_PROFILE);
+
+    let outcome = run_picking(
+        &mut state,
+        &bundle,
+        &[0],
+        &[("c", "profile", uuid::Uuid::new_v4())],
+    );
+
+    assert!(values_of(&state, "n")["profile"].is_empty());
+    assert_eq!(outcome.omitted_value_refs, left_empty("n", &["profile"]));
+    assert!(outcome.defaulted_fields.is_empty(), "{outcome:?}");
+}

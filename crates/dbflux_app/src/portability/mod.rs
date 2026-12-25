@@ -30,6 +30,8 @@
 //! discarded.  Connections whose `driver_id` is unregistered are recorded in
 //! `ImportOutcome::needs_driver` and NOT persisted with a placeholder config.
 
+mod picks;
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -42,9 +44,13 @@ use dbflux_portability::imported_config::accepts_with_stand_ins;
 pub use dbflux_portability::imported_config::build_imported_config;
 use dbflux_portability::review::{local_access_values, review_connections};
 use dbflux_portability::{
-    AwsRef, ConnectionWithValues, DestSnapshot, ExportGraph, ExportTransformResolver,
-    FieldHintResolver, ImportActions, ImportPlan, ParsedBundle, ResolutionChoices, SecretReader,
+    AuthProfileRow, AwsRef, ConnectionWithValues, DestSnapshot, ExportGraph,
+    ExportTransformResolver, FieldHintResolver, ImportActions, ImportPlan, ParsedBundle,
+    ResolutionChoices, SecretReader,
 };
+
+pub use picks::auth_profile_field_value;
+use picks::{bind_picked_auth_profiles, lookup_picks};
 
 // ---------------------------------------------------------------------------
 // FieldHintResolver — backed by a driver snapshot
@@ -279,6 +285,8 @@ pub enum ConnectionInsertResult {
 ///
 /// The production implementation delegates to `AppState`; tests supply fakes.
 pub trait ImportPersistence {
+    /// The auth profile with that id, if a connection of this machine can use it.
+    fn auth_profile(&self, auth_profile_id: uuid::Uuid) -> Option<AuthProfile>;
     fn add_auth_profile(&mut self, profile: AuthProfile);
     fn add_ssh_tunnel(&mut self, tunnel: SshTunnelProfile);
     fn add_proxy(&mut self, proxy: ProxyProfile);
@@ -434,6 +442,7 @@ pub fn persist_import_actions(
             allowed: actions.allowed_connections,
             omitted: actions.omitted_value_refs.into_iter().collect(),
             malformed: actions.malformed_value_refs.into_iter().collect(),
+            auth_rows: actions.auth_profile_rows,
         },
         deps,
         &mut outcome,
@@ -473,6 +482,7 @@ struct ImportedConnections {
     allowed: std::collections::HashSet<uuid::Uuid>,
     omitted: HashMap<uuid::Uuid, Vec<String>>,
     malformed: HashMap<uuid::Uuid, Vec<String>>,
+    auth_rows: HashMap<uuid::Uuid, Vec<AuthProfileRow>>,
 }
 
 /// Inserts the imported connections, dropping what each was not allowed to
@@ -498,7 +508,14 @@ fn persist_connections(
         }
         left_out.sort_unstable();
         left_out.dedup();
-        let unreadable = imported.malformed.remove(&conn_id).unwrap_or_default();
+        let mut unreadable = imported.malformed.remove(&conn_id).unwrap_or_default();
+
+        // The user's own choices, so they replace what the bundle asked for in
+        // the same places and need no permission.
+        let picks = lookup_picks(imported.auth_rows.remove(&conn_id), deps);
+        let bound = bind_picked_auth_profiles(&mut conn, driver.as_deref(), &picks);
+        bound.update_left_out(&mut left_out);
+        unreadable.retain(|field| !bound.filled.contains(field));
 
         let mut left_empty: Vec<String> = left_out.iter().chain(&unreadable).cloned().collect();
         left_empty.extend(filled_at_connect(&conn));
@@ -509,6 +526,11 @@ fn persist_connections(
             left_out.sort_unstable();
             left_out.dedup();
         }
+
+        // Refused values are all emptied, the picked profile's name among them.
+        let bound = bind_picked_auth_profiles(&mut conn, driver.as_deref(), &picks);
+        left_empty.retain(|field| !bound.filled.contains(field));
+        bound.update_left_out(&mut left_out);
 
         let defaulted = match (&driver, &conn.config) {
             (Some(driver), DbConfig::External { values, .. }) => {
@@ -635,6 +657,12 @@ impl ImportPersistence for crate::AppState {
 
     fn add_proxy(&mut self, proxy: ProxyProfile) {
         crate::AppState::add_proxy(self, proxy);
+    }
+
+    fn auth_profile(&self, auth_profile_id: uuid::Uuid) -> Option<AuthProfile> {
+        self.selectable_auth_profiles()
+            .into_iter()
+            .find(|profile| profile.id == auth_profile_id)
     }
 
     fn driver(&self, driver_id: &str) -> Option<Arc<dyn DbDriver>> {
@@ -1383,6 +1411,9 @@ mod tests {
     }
 
     impl ImportPersistence for FakePersistence {
+        fn auth_profile(&self, _: uuid::Uuid) -> Option<AuthProfile> {
+            None
+        }
         fn add_auth_profile(&mut self, _profile: AuthProfile) {
             self.auth_count += 1;
         }
@@ -1443,6 +1474,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         }
     }
 
@@ -1517,6 +1549,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1546,6 +1579,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1573,6 +1607,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1601,6 +1636,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1630,6 +1666,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1655,6 +1692,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1681,6 +1719,9 @@ mod tests {
         }
 
         impl ImportPersistence for DriverIdRecorder {
+            fn auth_profile(&self, _: uuid::Uuid) -> Option<AuthProfile> {
+                None
+            }
             fn add_auth_profile(&mut self, _: AuthProfile) {}
             fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
             fn add_proxy(&mut self, _: ProxyProfile) {}
@@ -1743,6 +1784,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         persist_import_actions(actions, &mut recorder);
@@ -1770,6 +1812,9 @@ mod tests {
     }
 
     impl ImportPersistence for FailingConfigPersistence {
+        fn auth_profile(&self, _: uuid::Uuid) -> Option<AuthProfile> {
+            None
+        }
         fn add_auth_profile(&mut self, _: AuthProfile) {}
         fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
         fn add_proxy(&mut self, _: ProxyProfile) {}
@@ -1825,6 +1870,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1857,6 +1903,9 @@ mod tests {
     }
 
     impl ImportPersistence for TrackingPersistence {
+        fn auth_profile(&self, _: uuid::Uuid) -> Option<AuthProfile> {
+            None
+        }
         fn add_auth_profile(&mut self, _: AuthProfile) {}
         fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
         fn add_proxy(&mut self, _: ProxyProfile) {}
@@ -1935,6 +1984,7 @@ mod tests {
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -2263,6 +2313,9 @@ source = "file"
         }
 
         impl ImportPersistence for HydrationTracker {
+            fn auth_profile(&self, _: uuid::Uuid) -> Option<AuthProfile> {
+                None
+            }
             fn add_auth_profile(&mut self, _p: AuthProfile) {}
             fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
             fn add_proxy(&mut self, _: ProxyProfile) {}
@@ -2317,6 +2370,7 @@ source = "file"
             omitted_value_refs: vec![],
             malformed_value_refs: vec![],
             allowed_connections: Default::default(),
+            auth_profile_rows: Default::default(),
         };
 
         let mut tracker = HydrationTracker {

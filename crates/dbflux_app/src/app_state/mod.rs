@@ -2213,6 +2213,16 @@ impl AppState {
         }
     }
 
+    /// The auth profiles a connection can sign in with: the enabled ones, bar
+    /// those that only other profiles reference.
+    pub fn selectable_auth_profiles(&self) -> Vec<dbflux_core::AuthProfile> {
+        let reference_only = self.reference_only_auth_provider_ids();
+        let mut profiles = self.list_auth_profiles();
+        profiles
+            .retain(|profile| profile.enabled && !reference_only.contains(&profile.provider_id));
+        profiles
+    }
+
     /// Returns all auth profiles visible to the application: stored non-AWS profiles
     /// unioned with AWS profiles reflected live from `~/.aws/config` and
     /// `~/.aws/credentials`.

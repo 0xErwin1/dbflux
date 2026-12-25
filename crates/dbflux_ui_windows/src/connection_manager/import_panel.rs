@@ -153,6 +153,8 @@ pub struct ImportConnectionsPanel {
     run_result: Option<ImportRunResult>,
 
     dest_auth_profiles: Vec<AuthProfile>,
+    /// The ones a required reference can be bound to.
+    pickable_auth_profiles: Vec<AuthProfile>,
 
     focus: ModalFocus,
     _subscriptions: Vec<Subscription>,
@@ -195,6 +197,7 @@ impl ImportConnectionsPanel {
         });
 
         let dest_auth_profiles = app_state.read(cx).list_auth_profiles();
+        let pickable_auth_profiles = app_state.read(cx).selectable_auth_profiles();
 
         Self {
             app_state,
@@ -230,6 +233,7 @@ impl ImportConnectionsPanel {
             is_applying: false,
             run_result: None,
             dest_auth_profiles,
+            pickable_auth_profiles,
             focus: ModalFocus::new(cx),
             _subscriptions: vec![passphrase_sub, file_sub],
         }
@@ -264,6 +268,7 @@ impl ImportConnectionsPanel {
         self.is_applying = false;
         self.run_result = None;
         self.dest_auth_profiles = self.app_state.read(cx).list_auth_profiles();
+        self.pickable_auth_profiles = self.app_state.read(cx).selectable_auth_profiles();
 
         self.passphrase_input
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1747,7 +1752,7 @@ impl ImportConnectionsPanel {
 
             RequiredResolutionKind::AwsReference { provider_id, name } => {
                 let matching: Vec<(Uuid, String)> = self
-                    .dest_auth_profiles
+                    .pickable_auth_profiles
                     .iter()
                     .filter(|p| &p.provider_id == provider_id)
                     .map(|p| (p.id, p.name.clone()))
@@ -1769,7 +1774,7 @@ impl ImportConnectionsPanel {
 
             RequiredResolutionKind::AuthProfileRef => {
                 let all_dest: Vec<(Uuid, String)> = self
-                    .dest_auth_profiles
+                    .pickable_auth_profiles
                     .iter()
                     .map(|p| (p.id, p.name.clone()))
                     .collect();
