@@ -2213,13 +2213,6 @@ impl AppState {
         }
     }
 
-    /// Returns all auth profiles visible to the application: stored non-AWS profiles
-    /// unioned with AWS profiles reflected live from `~/.aws/config` and
-    /// `~/.aws/credentials`.
-    ///
-    /// This is the single read seam for auth profiles. All callers must use this
-    /// method instead of reading `facade.auth_profiles.items` directly, so that
-    /// reflected AWS profiles are always included.
     /// The auth profiles a connection can sign in with: the enabled ones, bar
     /// those that only other profiles reference.
     pub fn selectable_auth_profiles(&self) -> Vec<dbflux_core::AuthProfile> {
@@ -2230,6 +2223,13 @@ impl AppState {
         profiles
     }
 
+    /// Returns all auth profiles visible to the application: stored non-AWS profiles
+    /// unioned with AWS profiles reflected live from `~/.aws/config` and
+    /// `~/.aws/credentials`.
+    ///
+    /// This is the single read seam for auth profiles. All callers must use this
+    /// method instead of reading `facade.auth_profiles.items` directly, so that
+    /// reflected AWS profiles are always included.
     pub fn list_auth_profiles(&self) -> Vec<dbflux_core::AuthProfile> {
         const AWS_REFLECTED_PROVIDER_IDS: &[&str] =
             &["aws-sso", "aws-sso-session", "aws-shared-credentials"];
