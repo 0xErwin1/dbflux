@@ -60,7 +60,7 @@ Socket names are predictable and, on Linux, have no file permissions, so another
 
 - Run an externally started service as the same user as DBFlux. A service running as `root` or as a service account is refused.
 - A socket activated by the system service manager is owned by `root` and is refused; use a user unit.
-- On Linux, a service in another PID namespace (for example a separate container) cannot be identified and is refused.
+- On Linux, a service whose process is not visible from DBFlux's PID namespace (for example DBFlux runs in a container and the service does not), or whose user is not mapped in its user namespace, cannot be identified and is refused.
 - Windows named pipes are not checked.
 
 ## Runtime configuration

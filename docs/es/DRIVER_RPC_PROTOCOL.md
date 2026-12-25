@@ -74,7 +74,7 @@ Los nombres de socket son predecibles y en Linux no tienen permisos de archivo, 
 
 - Ejecuta un servicio iniciado externamente con el mismo usuario que DBFlux. Un servicio que corre como `root` o como cuenta de servicio se rechaza.
 - Un socket activado por el gestor de servicios del sistema pertenece a `root` y se rechaza; usa una unidad de usuario.
-- En Linux, un servicio en otro namespace de PID (por ejemplo, otro contenedor) no se puede identificar y se rechaza.
+- En Linux, un servicio cuyo proceso no es visible desde el namespace de PID de DBFlux (por ejemplo, DBFlux se ejecuta en un contenedor y el servicio no), o cuyo usuario no está mapeado en su namespace de usuario, no se puede identificar y se rechaza.
 - Las named pipes de Windows no se comprueban.
 
 ## Configuración en runtime

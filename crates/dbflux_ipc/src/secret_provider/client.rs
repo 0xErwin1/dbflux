@@ -221,7 +221,7 @@ impl RpcSecretProvider {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn with_owner_for_test(mut self, owner: ServerOwner) -> Self {
         self.owner = owner;
         self

@@ -24,8 +24,34 @@ impl ServerOwner {
     }
 }
 
+/// The uid Linux reports for a user with no mapping in the user namespace
+/// (`/proc/sys/kernel/overflowuid`, never changed in practice).
+#[cfg(unix)]
+const UNMAPPED_UID: u32 = 65_534;
+
+/// Why a server running as `actual` is not the one `expected` runs, or `None`
+/// when it is.
+#[cfg(unix)]
+fn owner_mismatch(actual: u32, expected: u32) -> Option<String> {
+    if cfg!(target_os = "linux") && actual == UNMAPPED_UID {
+        return Some(
+            "the owner of the server on the local socket is not known in this user namespace"
+                .to_string(),
+        );
+    }
+
+    (actual != expected).then(|| {
+        format!(
+            "the server on the local socket belongs to another user (uid {actual}, expected {expected})"
+        )
+    })
+}
+
 /// Fails unless the server end of `stream` belongs to `owner`. A failure to
 /// find out is a refusal too.
+///
+/// A uid that has no mapping in this user namespace reads as [`UNMAPPED_UID`]
+/// whoever it is, so it never matches, not even itself.
 ///
 /// The uid is the one the kernel reports for the process that listens
 /// (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS), never one the peer states.
@@ -34,10 +60,10 @@ pub fn verify_server_owner(stream: &impl StreamCommon, owner: ServerOwner) -> io
     let expected = owner.0.unwrap_or_else(crate::daemon_socket::current_uid);
 
     let refusal = match stream.peer_creds().map(|credentials| credentials.euid()) {
-        Ok(Some(actual)) if actual == expected => return Ok(()),
-        Ok(Some(actual)) => format!(
-            "the server on the local socket belongs to another user (uid {actual}, expected {expected})"
-        ),
+        Ok(Some(actual)) => match owner_mismatch(actual, expected) {
+            None => return Ok(()),
+            Some(mismatch) => mismatch,
+        },
         Ok(None) => {
             "the platform does not report who owns the server on the local socket".to_string()
         }

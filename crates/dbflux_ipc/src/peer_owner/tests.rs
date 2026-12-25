@@ -6,7 +6,7 @@ use std::time::Duration;
 use interprocess::local_socket::traits::Listener;
 use interprocess::local_socket::{ListenerNonblockingMode, ListenerOptions, Name};
 
-use super::{ServerOwner, connect_verified};
+use super::{ServerOwner, connect_verified, owner_mismatch};
 use crate::daemon_socket::current_uid;
 
 /// An owner no connection made by this test process can match.
@@ -78,4 +78,12 @@ fn a_server_owned_by_another_user_is_refused_with_a_clear_error() {
         "{error}"
     );
     assert_eq!(received(&listener, 1), [0]);
+}
+
+/// Without a uid map, this process and any other user both read as 65534.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unmapped_uid_never_matches() {
+    assert_eq!(owner_mismatch(1000, 1000), None);
+    assert!(owner_mismatch(65_534, 65_534).is_some());
 }
