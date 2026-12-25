@@ -4409,6 +4409,7 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "uuid",
+ "x25519-dalek 3.0.0",
 ]
 
 [[package]]

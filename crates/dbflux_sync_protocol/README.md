@@ -90,9 +90,16 @@ cryptography and no I/O, and can be used from another repository.
   device that accepted the false chain stops when it sees the real one, and
   must be enrolled again.
 - A compromised enrolled device. It holds the keys of its spaces and reads
-  everything it can fetch. It can also take the account over: revoke and wipe
-  the other devices and replace the recovery key. The owner has to revoke it
-  first.
+  everything it can fetch, and can add devices of its own and revoke and wipe the
+  others. It cannot replace the recovery key without the phrase, so the owner can
+  still add a device with the phrase, and it has to revoke the compromised one
+  before that one revokes it. What the compromised device wrapped, or left
+  unwrapped, can still leave data that the new device cannot read.
+- A compromised recovery phrase. With it, and a server that admits its login,
+  whoever holds it can add a device of their own, which reads what was wrapped to
+  recovery and can then do all of the above, and replace the recovery key. After
+  that the owner's words authorize nothing: a device the owner still has can
+  revoke the other one, but the account cannot get a phrase of the owner's again.
 - A revoked device keeps what it downloaded before it was revoked. Revocation
   stops future access; credentials the device held must be changed where they
   are used. A wipe order does not change this: a device that never connects
@@ -176,6 +183,7 @@ Labels:
 | `dbflux-sync/v1/identity-sig` | Signature of an identity entry |
 | `dbflux-sync/v1/identity-hash` | Hash of an identity entry |
 | `dbflux-sync/v1/recovery-accept-sig` | Signature by which a recovery key accepts an account |
+| `dbflux-sync/v1/recovery-replace-sig` | Signature by which the recovery key in force authorizes a new one |
 | `dbflux-sync/v1/space-sig` | Signature of a space entry |
 | `dbflux-sync/v1/space-hash` | Hash of a space entry |
 | `dbflux-sync/v1/key-wrap-info` | HPKE `info` of a key wrap |
@@ -184,6 +192,8 @@ Labels:
 | `dbflux-sync/v1/enroll-id` | Derivation of a request id |
 | `dbflux-sync/v1/enroll-request` | Derivation of the request key, and associated data of a request |
 | `dbflux-sync/v1/enroll-reply` | Derivation of the reply key, and associated data of a reply |
+| `dbflux-sync/v1/check-device` | Input of the check code of a new device |
+| `dbflux-sync/v1/check-account` | Input of the check code of an account |
 | `dbflux-sync/v1/recovery-sign` | Derivation of the recovery signing key from a phrase |
 | `dbflux-sync/v1/recovery-kem` | Derivation of the recovery KEM key from a phrase |
 | `dbflux-sync/v1/record-key` | Derivation of the key that seals records |
@@ -488,10 +498,27 @@ Operations:
 | `1` | `genesis` | `first_device` (`DeviceEntry`), `recovery_sign_public` (`fixed[32]`), `recovery_kem_public` (`fixed[32]`), `recovery_acceptance` (`fixed[64]`) | The first device; only at `seq` 1 |
 | `2` | `add_device` | `device` (`DeviceEntry`) | An active device, or recovery |
 | `3` | `revoke_device` | `device_id`, `wipe` (`bool`), `cutoffs` (`list<SpaceCutoff>`, at most 256) | An active device, or recovery |
-| `4` | `set_recovery` | `recovery_sign_public` (`fixed[32]`), `recovery_kem_public` (`fixed[32]`), `recovery_acceptance` (`fixed[64]`) | An active device |
+| `4` | `set_recovery` | `recovery_sign_public` (`fixed[32]`), `recovery_kem_public` (`fixed[32]`), `recovery_authorization` (`fixed[64]`), `recovery_acceptance` (`fixed[64]`) | An active device, with the [authorization](#identity-chain) of the recovery key in force |
 
 `DeviceEntry`: `device_id` (`uuid`), `sign_public` (`fixed[32]`), `kem_public`
 (`fixed[32]`), `role` (`u8`; `1` is a full device).
+
+**Public keys.** An entry is rejected when the `sign_public` or `kem_public` of
+its `DeviceEntry`, or a recovery key it names, breaks one of two rules:
+
+- **Canonical encoding.** An X25519 key, read as a 256-bit little-endian number
+  with the top bit included, is below 2^255 - 19. An Ed25519 key is the canonical
+  encoding of a point of the curve (RFC 8032 section 5.1.3), as for the
+  signatures of [Suite](#suite). RFC 7748 takes other encodings of an X25519 key
+  too, but a key wrap binds the bytes, so what is wrapped to such a key may not
+  open.
+- **No small order**, in any encoding, also a non-canonical one. A wrap to such
+  an X25519 key always fails, so no rotation could finish while the entry is in
+  the chain. For X25519 these are the keys that give an all-zero result with any
+  clamped scalar (RFC 7748).
+
+A `recovery_sign_public` of small order, and the `sign_public` of a genesis of
+small order, already fail the strict signature check.
 
 `SpaceCutoff`: `space_id` (`uuid`), `last_space_seq` (`u64`, at least 1),
 `last_space_head` (`fixed[32]`), `last_feed_seq` (`u64`), `last_feed_head`
@@ -510,6 +537,17 @@ it can sign with it. An entry whose acceptance is not valid is rejected.
 A recovery key is public, so without this anyone could name it in an account of
 their own. A server could then show that account to a device that has only the
 phrase, and read everything the device writes there.
+
+**Recovery authorization.** `recovery_authorization` is a signature by the
+recovery key in force before the entry, the one that `set_recovery` replaces.
+Its input (`recovery-replace-sig`) is `account_id`, `seq`, `prev`, then the new
+`recovery_sign_public` and `recovery_kem_public`, so it holds for no other
+account, place in the chain or keys. It is part of the operation: the signature
+of the entry, its hash and the acceptance of the new key cover it. It is checked
+as strictly as any other signature, and an entry whose authorization is not valid
+is rejected. A genesis has none.
+
+So a device alone, stolen or not, cannot replace the recovery phrase.
 
 **Cutoffs.** A cutoff names the heads of a space chain and of its record feed
 that the revoking device has verified, each with its `seq` and its hash. Space
@@ -539,8 +577,13 @@ a correct server this does not happen.
 
 **What a device left.** The chain says who signed the entry that added each
 device and the one that set the recovery key in force, so a client that revokes
-a device shows the devices it added that are still active, and says if it set
-the recovery phrase: whoever held it can use them after the revocation.
+a device shows the devices it added that are still active: whoever held it can
+use them after the revocation. A device that signed the `set_recovery` in force
+did it with the phrase before it, and whoever used it chose the words in force. A
+client says so: if the user did not make that change, their words no longer open
+the account, and they [move to another one](#draft-keys-recovery-and-rotation).
+The genesis also sets a recovery key, with no phrase before it, so revoking the
+first device says nothing of the kind while no `set_recovery` followed.
 
 **Wipe.** With `wipe` set, the revoked device deletes what it synced; see
 [Revocation](#revocation).
@@ -912,19 +955,80 @@ system breaks these rules.
 The new device leaves its request with the server, without a login. The server stores at most one request and one reply
 per `request_id`, does not replace either, and deletes both after 10 minutes.
 
+**Check codes.** The person compares two codes, one before the new device is
+added and one before it uploads anything. A check code is the first 80 bits of
+the SHA-256 of a canonical input, written as 16 characters of the alphabet of
+the enrollment code, in uppercase and without separators, five bits to a
+character starting at the most significant one; an app groups them by four. It is
+not a secret.
+
+| Code | Input | The active device computes it from | The new device computes it from |
+|---|---|---|---|
+| Device | `check-device`, then `device_id`, `sign_public`, `kem_public`, `role` | the request it opened | the keys it generated |
+| Account | `check-account`, then `account_id`, `identity_head`, `spaces` | the reply it stored | the reply it opened |
+
+The account code covers the whole [reply](#enrollment). A head is its `seq`
+(`u64`) and its `hash` (`fixed[32]`). `spaces` is a `list` with, for each space,
+`space_id`, `space_head` and `feed_head`, sorted by the 16 bytes of `space_id`
+in ascending order, compared as unsigned bytes, whatever their order in the
+reply. No two entries share an id, so the order is the only one, and a program
+that keeps the spaces in a map computes the same code. A reply that is not
+valid has no code.
+
+The person reads both and compares them as text; no program compares them. The
+name and the system are in neither: an app shows them next to the device code,
+they are not part of what the chain records, and what receives the keys is what
+the code covers. The enrollment code is in neither: whoever these codes are
+against already has it, and anyone else can open or write neither message.
+An attacker can try offline, varying the `device_id` under keys of their own or
+the entries of an account of their own, and needs about 2^80 hashes to match a
+genuine code, so both codes are compared whole: matching the first group of four
+alone takes only about a million.
+
 **Approval.** On an active device the user enters the code. The device derives
 the id and the keys, fetches the request and opens it. If it does not open, the
 code was mistyped or the server changed the request, and nothing is added. The
-device shows the name, the system and the `device_id`, and the user confirms.
-The name and the system are only what the other side says: the user compares the
-`device_id` with the one the new device shows. Then the device appends
-`add_device` with that `DeviceEntry`, wraps the keys of every space of the
-account to it, and leaves the reply. An approval that was
-interrupted is repeated with the same code: a device that is already active with
-exactly that `DeviceEntry` is not added again, and a stored reply that opens and
-names this account with heads of its own chains is the device's own, so the
-approval is complete. The new device uses a new
-`device_id` and new keys with each new code.
+device shows the name, the system and the device code of the request, and the
+new device shows its own device code next to the enrollment code. The name and
+the system are only what the other side says. The user compares the two device
+codes, and until the user confirms that they are the same, the active device
+appends nothing, wraps nothing and leaves no reply. If they differ, the request
+is not the new device's: someone has the code and can change what the server
+shows. The active device stops, and the user starts again with a new code.
+
+A confirmation holds only for the message whose code was shown: the active
+device adds the `DeviceEntry` of that request, and the new device joins with that
+reply. A message fetched again that differs has its own code, which is compared
+anew.
+
+Then the device appends `add_device` with that `DeviceEntry`, wraps the keys of
+every space of the account to it, seals the reply, keeps the sealed reply on its
+own storage, sends it, and, once the server has stored it, shows the account code
+of that reply.
+
+**Repeating an approval.** An approval that was interrupted is repeated with the
+same code, which the user enters again.
+
+| Cut | What the repeat does | What it asks the user again |
+|---|---|---|
+| Before `add_device` | Starts from the request | To compare the device codes |
+| After `add_device`, before a reply was kept | Fetches the request. The device, already active with exactly that `DeviceEntry`, is not added again. Wraps what is missing, then seals, keeps and sends a reply | To compare the device codes |
+| After a reply was kept | Sends the kept reply again as it is | Nothing before the account codes |
+
+Without a kept reply the repeat needs the request. If the server no longer has
+it, the user starts again with a new code and can [revoke](#revocation) a device
+that was already added.
+
+A reply that the server holds is the active device's own only if its `suite`,
+`request_id`, `nonce` and `ciphertext` equal those of the kept one; the JSON text
+is not compared. Any other, also one that names this account, and any at all
+while the device has kept none, means that someone else answered: the approval
+failed, and the device offers to revoke the device it may have added.
+
+The approval ends when the server has stored the reply and the user has closed
+the dialog that shows the account code, when it fails, or when the user gives it
+up. Until then the device keeps the reply. The new device uses a new `device_id`
+and new keys with each new code.
 
 **Reply.** The JSON of:
 
@@ -939,7 +1043,8 @@ two entries name the same space. A head is `seq` and `hash` as in
 [Record feed](#record-feed); `identity_head` and `space_head` have a `seq` of at
 least 1.
 
-**Joining.** The new device opens the reply, logs in, and accepts what the server
+**Joining.** The new device opens the reply and computes the account code from
+it, before it checks any chain. Then it logs in, and accepts what the server
 shows only if:
 
 - the identity chain is the one of `account_id`, and its entry at the `seq` of
@@ -950,24 +1055,59 @@ shows only if:
   named `seq`. A chain that still ends before it, after fetching again, fails. A `feed_head` with `seq` 0
   names an empty feed and holds for any.
 
-Before the new device uploads anything or mixes in data it already had, it asks
-the user whether the active device says that this device was added. The active
-device says so only once the server has stored its reply.
+These checks bind the chains to the reply the code was computed from: a server
+cannot show other chains under the same code, and what the reply does not name,
+the code does not cover. The new device shows the account code and asks the user
+whether the active device shows the same one. Until the user confirms it, the new
+device applies nothing it fetched and uses none of it, and uploads nothing. If
+the codes differ, or the active device shows none, the new device drops what it
+fetched and the keys it generated, the active device offers to
+[revoke](#revocation) the device it added, and the user starts again with a new
+code.
+
+Matching account codes say that both devices hold the same reply: the account,
+the identity head, the spaces, and the head of each chain and feed. By the
+hashes, that is the same history up to those heads. They do not say that it is
+the newest one: other devices may write before the user compares. So the active
+device shows the code of the reply it stored, not one of the heads it has by
+then, which would differ for an honest reply. The new device verifies whatever
+comes after those heads like any other entry or commit.
 
 Without the reply the server could place the new device in an account it
 invented, or show it a chain that ends before a revocation. What protects both
-messages is the code, so whoever learns it can act:
+messages is the enrollment code, so whoever learns it and controls the server
+can write either one:
 
-- By putting their own device in a request, they would join the user's account.
-  The new device therefore shows the code only after the server has stored its
-  request, and gives up if the server refuses it.
-- By answering the genuine request first, they would add the user's new device
-  to an account of theirs. The user's active device then finds a reply that
-  is not its own, says that it failed, and offers to revoke the device it may
-  have added. That is why the new device asks.
+- A request with the genuine `device_id`, name and system and their own keys
+  would give them every space key. Whoever writes a request chooses its
+  `device_id`, so comparing it proves nothing; the device code covers the keys.
+  It is compared before `add_device`, because a device in the chain can already
+  sign entries.
+- A reply of an account they made up, whose chain adds the genuine public keys,
+  passes every check of the new device. An active device that finds a stored
+  reply that is not its own says that the approval failed and offers to revoke
+  the device it may have added, but the server can show each device its own
+  reply, so the active device truthfully reporting that it added the device says
+  nothing about where the new one is. The account code does.
 
-The app says that a code is entered only on the user's own device. A malicious
-server can ignore the 10 minutes, so a code must stay secret after that too.
+With both codes compared whole, that attacker can still:
+
+- read both messages: the name, the system and the public keys of the new
+  device, the account id, the identity head, and the ids and heads of the spaces;
+- make the enrollment fail, or change the name and the system that the active
+  device shows;
+- hold back writes, as a server can from any device
+  ([open questions](#open-questions) 1 and 2): those made after the reply, and
+  those the active device had not seen when it made it, such as a revocation
+  written by another device. Chains and commits up to the heads that the reply
+  names cannot be left out or changed without being noticed, because the account
+  code covers those heads. An envelope can be withheld, which the new device
+  notices, because the commits say which one is missing.
+
+The new device shows the enrollment code only after the server has stored its
+request, and gives up if the server refuses it. The app says that a code is
+entered only on the user's own device. A malicious server can ignore the 10
+minutes, so a code must stay secret after that too.
 
 If another device revokes the approving one before the new device has read its
 key wraps, those wraps are no longer valid, and an active device wraps the keys
@@ -1007,9 +1147,20 @@ keeps anything of it. A phrase is used
 for one account and one `recovery_sign_public`: an app always generates it and
 never accepts one the user brings to a new account or to `set_recovery`.
 
-**Changing the phrase.** Before it appends `set_recovery`, a device wraps every
-key that is not retired to the new recovery key. If the old phrase may have been
-seen, it rotates the keys of every space afterwards.
+**Changing the phrase.** It takes the present one: the user types it, and the
+device signs the [recovery authorization](#identity-chain) with the key it
+derives. Before it appends `set_recovery`, the device wraps every key that is not
+retired to the new recovery key. If the old phrase may have been seen, it
+rotates the keys of every space afterwards.
+
+A server can store a signed `set_recovery` later than it seems, for example after
+reporting a failure. So the new words are kept safe before the entry is signed:
+the user saves them first, and until the chain shows which phrase is in force the
+app says that either may be, and that both are to be kept.
+
+Whoever has a device but not the words in force, because they are lost or someone
+else changed them, cannot set others. They create another account and upload
+their data again from that device.
 
 **Adding a device with the recovery phrase.** The device derives the recovery
 keys, verifies the identity chain from genesis, checks that the newest
@@ -1139,4 +1290,63 @@ Without the annotations, as one hex string:
 
 ```text
 000000196462666c75782d73796e632f76312f7265636f72642d61616401111111111111111111111111111111112222222222222222222222222222222200000000000000033333333333333333333333333333333300
+```
+
+### Check codes
+
+The device code of the `device_id` of 16 bytes `0x22`, the `sign_public` of the
+bytes `00 01 02 ... 1f`, the `kem_public` of the bytes `20 21 22 ... 3f` and the
+`role` 1. The input has 112 bytes:
+
+```text
+0000001b6462666c75782d73796e632f76312f636865636b2d64657669636522222222222222222222222222222222000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f01
+```
+
+Its SHA-256 is
+`8036b48e2cb43e34aecf9708721afbb77b9100c26451ba8aecb60d0a1765633a`, and the
+code `G0VB93HCPGZ39BPF`.
+
+The account code of the reply with the `account_id` of 16 bytes `0x11`, an
+`identity_head` with `seq` 3 and the `hash` of the bytes `40 41 42 ... 5f`, and
+these spaces, listed here against the order of the input:
+
+| `space_id` | `space_head` | `feed_head` |
+|---|---|---|
+| 16 bytes `0x33` | 1, the bytes `a0 ... bf` | 0, 32 zero bytes |
+| 16 bytes `0x22` | 3, the bytes `60 ... 7f` | 5, the bytes `80 ... 9f` |
+
+The input has 284 bytes:
+
+```text
+0000001c6462666c75782d73796e632f76312f636865636b2d6163636f756e74111111111111111111111111111111110000000000000003404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f00000002222222222222222222222222222222220000000000000003606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f0000000000000005808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f333333333333333333333333333333330000000000000001a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00000000000000000000000000000000000000000000000000000000000000000000000000000000
+```
+
+Its SHA-256 is
+`196e982d473b0574b99c849604a097b862a9289eb02d437818b6ff73affc9165`, and the
+code `35Q9GBA77C2Q9ECW`.
+
+### Recovery authorization
+
+The phrase in force is that of the [derivation vectors](#derivation-vectors), of
+the bytes `00 01 02 ... 1f`, and the new one that of the bytes
+`20 21 22 ... 3f`. The `account_id` is 16 bytes `0x11`, and the head of the
+identity chain has `seq` 3 and the `hash` of the bytes `40 41 42 ... 5f`, so the
+entry has `seq` 4 and that hash as `prev`. The keys are:
+
+| Key | Value |
+|---|---|
+| `recovery_sign_public` in force | `f994362d8df22470d1968fc503e5affd7563abf0f17c8b7a30b1e43d3f63907c` |
+| New `recovery_sign_public` | `2c3d0a744c7af6ba61472140559729336ef3e2fbb3d77434ef3c4025aaec3563` |
+| New `recovery_kem_public` | `371874ac83bc412c94f7820afa5f4d1c0670e14c89186aa36e3e039394c4d32b` |
+
+The input has 159 bytes:
+
+```text
+000000236462666c75782d73796e632f76312f7265636f766572792d7265706c6163652d736967111111111111111111111111111111110000000000000004404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f2c3d0a744c7af6ba61472140559729336ef3e2fbb3d77434ef3c4025aaec3563371874ac83bc412c94f7820afa5f4d1c0670e14c89186aa36e3e039394c4d32b
+```
+
+`recovery_authorization` is:
+
+```text
+a681b0f03620af1c8943287486eb62408a60a57c9343ebade1883071acb34d0472ead5ba2f5edaa625977049d1c52d1c615047d1e43f702d8e00b31100eb3f0b
 ```

@@ -15,6 +15,12 @@ use crate::{
 
 #[test]
 fn label_constants_match_the_readme_table() {
+    assert_eq!(
+        labels::RECOVERY_REPLACE_SIG,
+        "dbflux-sync/v1/recovery-replace-sig"
+    );
+    assert_eq!(labels::CHECK_DEVICE, "dbflux-sync/v1/check-device");
+    assert_eq!(labels::CHECK_ACCOUNT, "dbflux-sync/v1/check-account");
     assert_eq!(labels::RECORD_AAD, "dbflux-sync/v1/record-aad");
     assert_eq!(labels::RECORD_SIG, "dbflux-sync/v1/record-sig");
     assert_eq!(labels::RECORD_HASH, "dbflux-sync/v1/record-hash");

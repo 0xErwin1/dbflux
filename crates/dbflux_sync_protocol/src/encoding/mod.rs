@@ -17,6 +17,7 @@ pub mod labels {
     pub const IDENTITY_SIG: &str = "dbflux-sync/v1/identity-sig";
     pub const IDENTITY_HASH: &str = "dbflux-sync/v1/identity-hash";
     pub const RECOVERY_ACCEPT_SIG: &str = "dbflux-sync/v1/recovery-accept-sig";
+    pub const RECOVERY_REPLACE_SIG: &str = "dbflux-sync/v1/recovery-replace-sig";
     pub const SPACE_SIG: &str = "dbflux-sync/v1/space-sig";
     pub const SPACE_HASH: &str = "dbflux-sync/v1/space-hash";
     pub const KEY_WRAP_INFO: &str = "dbflux-sync/v1/key-wrap-info";
@@ -30,6 +31,8 @@ pub mod labels {
     pub const RECORD_KEY: &str = "dbflux-sync/v1/record-key";
     pub const RECORD_IDS_KEY: &str = "dbflux-sync/v1/record-ids-key";
     pub const KEY_COMMITMENT: &str = "dbflux-sync/v1/key-commitment";
+    pub const CHECK_DEVICE: &str = "dbflux-sync/v1/check-device";
+    pub const CHECK_ACCOUNT: &str = "dbflux-sync/v1/check-account";
 }
 
 /// Builds one canonical byte string. It starts with the label as a `string`.

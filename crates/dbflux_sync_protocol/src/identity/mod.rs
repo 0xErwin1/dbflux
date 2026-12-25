@@ -116,6 +116,9 @@ object_enum! {
             recovery_sign_public: PublicKey,
             /// The X25519 key that wraps to recovery are sealed to.
             recovery_kem_public: PublicKey,
+            /// By the recovery signing key in force before this entry: see
+            /// [`recovery_authorization_input`].
+            recovery_authorization: Signature,
             /// By the signing key above: see [`IdentityEntry::acceptance_input`].
             recovery_acceptance: Signature,
         },
@@ -156,6 +159,9 @@ pub enum UnacceptedOp {
     SetRecovery {
         recovery_sign_public: PublicKey,
         recovery_kem_public: PublicKey,
+        /// By the recovery signing key in force: see
+        /// [`recovery_authorization_input`].
+        recovery_authorization: Signature,
     },
 }
 
@@ -197,7 +203,13 @@ impl UnacceptedIdentityEntry {
             UnacceptedOp::SetRecovery {
                 recovery_sign_public,
                 recovery_kem_public,
-            } => write_set_recovery(&mut writer, recovery_sign_public, recovery_kem_public),
+                recovery_authorization,
+            } => write_set_recovery(
+                &mut writer,
+                recovery_sign_public,
+                recovery_kem_public,
+                recovery_authorization,
+            ),
         }
 
         Ok(writer.finish())
@@ -219,9 +231,11 @@ impl UnacceptedIdentityEntry {
             UnacceptedOp::SetRecovery {
                 recovery_sign_public,
                 recovery_kem_public,
+                recovery_authorization,
             } => IdentityOp::SetRecovery {
                 recovery_sign_public,
                 recovery_kem_public,
+                recovery_authorization,
                 recovery_acceptance,
             },
         };
@@ -234,6 +248,24 @@ impl UnacceptedIdentityEntry {
             op,
         }
     }
+}
+
+/// The bytes the recovery key in force signs so that a `set_recovery` at `seq`,
+/// after the entry with hash `prev`, may name these keys.
+pub fn recovery_authorization_input(
+    account_id: &AccountId,
+    seq: u64,
+    prev: &Hash,
+    recovery_sign_public: &PublicKey,
+    recovery_kem_public: &PublicKey,
+) -> Result<Vec<u8>, Error> {
+    let mut writer = Writer::new(labels::RECOVERY_REPLACE_SIG)?;
+    writer.uuid(account_id.as_uuid());
+    writer.u64(seq);
+    writer.fixed(prev.as_bytes());
+    writer.fixed(recovery_sign_public.as_bytes());
+    writer.fixed(recovery_kem_public.as_bytes());
+    Ok(writer.finish())
 }
 
 impl Signer {
@@ -249,6 +281,13 @@ impl Signer {
 }
 
 impl DeviceEntry {
+    /// The canonical input of the device check code (README "Check codes").
+    pub fn check_input(&self) -> Result<Vec<u8>, Error> {
+        let mut writer = Writer::new(labels::CHECK_DEVICE)?;
+        self.write(&mut writer);
+        Ok(writer.finish())
+    }
+
     fn write(&self, writer: &mut Writer) {
         writer.uuid(self.device_id.as_uuid());
         writer.fixed(self.sign_public.as_bytes());
@@ -320,8 +359,14 @@ impl IdentityOp {
             IdentityOp::SetRecovery {
                 recovery_sign_public,
                 recovery_kem_public,
+                recovery_authorization,
                 ..
-            } => write_set_recovery(writer, recovery_sign_public, recovery_kem_public),
+            } => write_set_recovery(
+                writer,
+                recovery_sign_public,
+                recovery_kem_public,
+                recovery_authorization,
+            ),
         }
 
         Ok(())
@@ -354,10 +399,12 @@ fn write_set_recovery(
     writer: &mut Writer,
     recovery_sign_public: &PublicKey,
     recovery_kem_public: &PublicKey,
+    recovery_authorization: &Signature,
 ) {
     writer.tag(4);
     writer.fixed(recovery_sign_public.as_bytes());
     writer.fixed(recovery_kem_public.as_bytes());
+    writer.fixed(recovery_authorization.as_bytes());
 }
 
 /// The fields of an entry that come before `op`.
@@ -498,6 +545,28 @@ impl IdentityEntry {
 
     pub fn signature_input(&self, account_id: &AccountId) -> Result<Vec<u8>, Error> {
         self.fields().signature_input(account_id)
+    }
+
+    /// The bytes `recovery_authorization` covers; `None` for an operation that
+    /// replaces no recovery key.
+    pub fn authorization_input(&self, account_id: &AccountId) -> Result<Option<Vec<u8>>, Error> {
+        let IdentityOp::SetRecovery {
+            recovery_sign_public,
+            recovery_kem_public,
+            ..
+        } = &self.op
+        else {
+            return Ok(None);
+        };
+
+        recovery_authorization_input(
+            account_id,
+            self.seq,
+            &self.prev,
+            recovery_sign_public,
+            recovery_kem_public,
+        )
+        .map(Some)
     }
 
     /// The bytes `recovery_acceptance` covers; `None` for an operation that names

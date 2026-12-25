@@ -56,7 +56,7 @@ pub use error::Error;
 pub use feed::{Commit, CommitPush, Head, RecordRef, UnsignedCommit};
 pub use identity::{
     DeviceEntry, DeviceRole, IdentityEntry, IdentityOp, Signer, SpaceCutoff,
-    UnacceptedIdentityEntry, UnacceptedOp, UnsignedIdentityEntry,
+    UnacceptedIdentityEntry, UnacceptedOp, UnsignedIdentityEntry, recovery_authorization_input,
 };
 pub use ids::{AccountId, CollectionName, DeviceId, KeyId, LocalId, RecordId, RequestId, SpaceId};
 pub use key_wrap::{KeyRecipient, KeyWrap, UnsealedKeyWrap, UnsignedKeyWrap};

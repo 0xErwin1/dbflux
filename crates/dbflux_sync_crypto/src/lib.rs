@@ -18,6 +18,7 @@
 //! copies on the stack or in registers.
 
 mod aead;
+mod check_code;
 mod device;
 mod enrollment;
 pub mod error;
@@ -35,6 +36,7 @@ mod wrap;
 #[cfg(test)]
 mod tests;
 
+pub use check_code::CheckCode;
 pub use device::DeviceKeys;
 pub use enrollment::{EnrollmentKeys, generate_enrollment_code};
 pub use error::Error;

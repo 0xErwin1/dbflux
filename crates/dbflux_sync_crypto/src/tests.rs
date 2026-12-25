@@ -2,10 +2,10 @@
 //! other device.
 
 use dbflux_sync_protocol::{
-    AccountId, Author, CommitPush, DeviceId, DeviceName, DeviceSystem, EnrollmentReply,
-    EnrollmentRequest, Hash, Head, IdentityEntry, IdentityOp, KeyCommitment, KeyWrap,
-    RecordEnvelope, RecordHeader, RecordRef, Signer, SpaceEntry, SpaceHeads, SpaceId, SpaceOp,
-    UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit, UnsignedIdentityEntry,
+    AccountId, Author, CommitPush, DeviceEntry, DeviceId, DeviceName, DeviceSystem,
+    EnrollmentReply, EnrollmentRequest, Hash, Head, IdentityEntry, IdentityOp, KeyCommitment,
+    KeyWrap, RecordEnvelope, RecordHeader, RecordRef, Signer, SpaceEntry, SpaceHeads, SpaceId,
+    SpaceOp, UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit, UnsignedIdentityEntry,
     UnsignedSpaceEntry,
 };
 use dbflux_sync_verify::{Feed, IdentityChain, Reader, SpaceChain, verify_join, verify_key_wrap};
@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    DeviceKeys, EnrollmentKeys, Error, RecordCipher, RecordDraft, RecordIdsKey, RecordsKey,
-    RecoveryPhrase, SpaceKey, WrapRecipient, WrapTo, generate_enrollment_code,
+    CheckCode, DeviceKeys, EnrollmentKeys, Error, RecordCipher, RecordDraft, RecordIdsKey,
+    RecordsKey, RecoveryKeys, RecoveryPhrase, SpaceKey, WrapRecipient, WrapTo,
+    generate_enrollment_code,
 };
 
 fn sha256(input: &[u8]) -> Hash {
@@ -58,6 +59,10 @@ impl Laptop {
 }
 
 fn genesis(phrase: &RecoveryPhrase) -> Laptop {
+    genesis_of(account(), phrase)
+}
+
+fn genesis_of(account_id: AccountId, phrase: &RecoveryPhrase) -> Laptop {
     let keys = DeviceKeys::generate().unwrap();
     let device_id = DeviceId::new(uuid(1));
     let recovery = phrase.recovery_keys().unwrap();
@@ -72,11 +77,11 @@ fn genesis(phrase: &RecoveryPhrase) -> Laptop {
             recovery_kem_public: recovery.kem_public(),
         },
     };
-    let acceptance = recovery.sign(&unaccepted.acceptance_input(&account()).unwrap());
+    let acceptance = recovery.sign(&unaccepted.acceptance_input(&account_id).unwrap());
     let unsigned = unaccepted.with_acceptance(acceptance);
-    let input = unsigned.signature_input(&account()).unwrap();
+    let input = unsigned.signature_input(&account_id).unwrap();
     let entry = unsigned.with_signature(keys.sign(&input));
-    let identity = IdentityChain::genesis(account(), &entry).unwrap();
+    let identity = IdentityChain::genesis(account_id, &entry).unwrap();
 
     Laptop {
         keys,
@@ -315,6 +320,186 @@ fn a_chain_a_commit_wraps_and_an_enrollment_are_accepted() {
 
     assert_eq!(record.body.as_slice(), b"select 1");
     assert!(phone_cipher.open(&push.records[1]).unwrap().body.is_empty());
+}
+
+#[test]
+fn both_devices_of_an_honest_enrollment_show_the_same_codes() {
+    let laptop = genesis(&RecoveryPhrase::generate().unwrap());
+    let code = generate_enrollment_code().unwrap();
+    let (phone_session, laptop_session) = (
+        EnrollmentKeys::from_code(&code).unwrap(),
+        EnrollmentKeys::from_code(&code).unwrap(),
+    );
+    let phone = DeviceKeys::generate().unwrap();
+    let phone_id = DeviceId::new(uuid(2));
+
+    let request = phone_session
+        .seal_request(&EnrollmentRequest {
+            device: phone.entry(phone_id),
+            name: DeviceName::new("Phone").unwrap(),
+            system: DeviceSystem::Other,
+        })
+        .unwrap();
+    let opened = laptop_session.open_request(&request).unwrap();
+
+    assert_eq!(
+        CheckCode::of_request(&opened).unwrap().to_string(),
+        CheckCode::of_new_device(&phone, phone_id)
+            .unwrap()
+            .to_string()
+    );
+
+    let sent = EnrollmentReply {
+        account_id: account(),
+        identity_head: laptop.identity.head(),
+        spaces: Vec::new(),
+    };
+    let stored = laptop_session.seal_reply(&sent).unwrap();
+    let shown_by_laptop = laptop_session.open_reply(&stored).unwrap();
+    let shown_by_phone = phone_session.open_reply(&stored).unwrap();
+
+    assert_eq!(
+        CheckCode::of_reply(&shown_by_laptop).unwrap().to_string(),
+        CheckCode::of_reply(&shown_by_phone).unwrap().to_string()
+    );
+}
+
+/// A reply of `laptop`'s account after it added `device`.
+fn reply_adding(
+    laptop: &mut Laptop,
+    account_id: AccountId,
+    device: &DeviceEntry,
+) -> EnrollmentReply {
+    let head = laptop.identity.head();
+    let unsigned = UnsignedIdentityEntry {
+        seq: head.seq + 1,
+        prev: head.hash,
+        signer: Signer::Device {
+            device_id: laptop.device_id,
+        },
+        created_at_ms: 0,
+        op: IdentityOp::AddDevice {
+            device: device.clone(),
+        },
+    };
+    let input = unsigned.signature_input(&account_id).unwrap();
+    let entry = unsigned.with_signature(laptop.keys.sign(&input));
+    laptop.identity.extend(&entry).unwrap();
+
+    EnrollmentReply {
+        account_id,
+        identity_head: laptop.identity.head(),
+        spaces: Vec::new(),
+    }
+}
+
+// K2: an account made up around the genuine public keys passes every check of the
+// new device; only the second code tells it apart.
+#[test]
+fn an_account_made_up_with_the_genuine_keys_gives_another_code() {
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let phone = DeviceKeys::generate().unwrap();
+    let entry = phone.entry(DeviceId::new(uuid(2)));
+    let mut genuine = genesis(&phrase);
+    let mut forged = genesis_of(
+        AccountId::new(uuid(0xbb)),
+        &RecoveryPhrase::generate().unwrap(),
+    );
+
+    let genuine_reply = reply_adding(&mut genuine, account(), &entry);
+    let forged_reply = reply_adding(&mut forged, AccountId::new(uuid(0xbb)), &entry);
+
+    verify_join(&genuine_reply, &entry, &genuine.identity, &[]).unwrap();
+    verify_join(&forged_reply, &entry, &forged.identity, &[]).unwrap();
+    assert_ne!(
+        CheckCode::of_reply(&genuine_reply).unwrap().to_string(),
+        CheckCode::of_reply(&forged_reply).unwrap().to_string()
+    );
+}
+
+#[test]
+fn only_the_words_in_force_let_a_device_set_others() {
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let mut laptop = genesis(&phrase);
+    let in_force = phrase.recovery_keys().unwrap();
+    let replacement = RecoveryPhrase::generate().unwrap().recovery_keys().unwrap();
+    let head = laptop.identity.head();
+    let replacing = |authorized_by: &RecoveryKeys| {
+        let unaccepted = UnacceptedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Device {
+                device_id: laptop.device_id,
+            },
+            created_at_ms: 0,
+            op: UnacceptedOp::SetRecovery {
+                recovery_sign_public: replacement.sign_public(),
+                recovery_kem_public: replacement.kem_public(),
+                recovery_authorization: authorized_by
+                    .authorize_replacement(&account(), head, &replacement)
+                    .unwrap(),
+            },
+        };
+        let acceptance = replacement.sign(&unaccepted.acceptance_input(&account()).unwrap());
+
+        laptop.signed(unaccepted.with_acceptance(acceptance))
+    };
+    let without_the_words = replacing(&replacement);
+    let with_the_words = replacing(&in_force);
+
+    assert_eq!(
+        laptop.identity.extend(&without_the_words),
+        Err(dbflux_sync_verify::Error::BadRecoveryAuthorization { seq: 2 })
+    );
+    assert_eq!(laptop.identity.extend(&with_the_words), Ok(()));
+}
+
+// The chain refuses a key that is not in its canonical encoding or is of small
+// order, so none of those the crate makes may be either.
+#[test]
+fn every_generated_key_is_accepted_by_the_chain() {
+    let first = RecoveryPhrase::generate().unwrap();
+    let mut laptop = genesis(&first);
+    let mut in_force = first.recovery_keys().unwrap();
+
+    for index in 0..64_u128 {
+        let device = DeviceKeys::generate()
+            .unwrap()
+            .entry(DeviceId::new(Uuid::from_u128(index)));
+        let replacement = RecoveryPhrase::generate().unwrap().recovery_keys().unwrap();
+        let head = laptop.identity.head();
+        let added = laptop.signed(UnsignedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Device {
+                device_id: laptop.device_id,
+            },
+            created_at_ms: 0,
+            op: IdentityOp::AddDevice { device },
+        });
+        laptop.identity.extend(&added).unwrap();
+
+        let head = laptop.identity.head();
+        let unaccepted = UnacceptedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Device {
+                device_id: laptop.device_id,
+            },
+            created_at_ms: 0,
+            op: UnacceptedOp::SetRecovery {
+                recovery_sign_public: replacement.sign_public(),
+                recovery_kem_public: replacement.kem_public(),
+                recovery_authorization: in_force
+                    .authorize_replacement(&account(), head, &replacement)
+                    .unwrap(),
+            },
+        };
+        let acceptance = replacement.sign(&unaccepted.acceptance_input(&account()).unwrap());
+        let replaced = laptop.signed(unaccepted.with_acceptance(acceptance));
+        laptop.identity.extend(&replaced).unwrap();
+        in_force = replacement;
+    }
 }
 
 // Made with Python from the README alone (hmac, hashlib, X25519, ChaCha20-Poly1305

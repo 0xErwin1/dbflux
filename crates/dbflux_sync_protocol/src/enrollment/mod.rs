@@ -3,7 +3,7 @@
 mod code;
 mod device;
 
-pub use code::EnrollmentCode;
+pub use code::{EnrollmentCode, check_code_text};
 pub use device::{DeviceName, DeviceSystem};
 
 use std::collections::HashSet;
@@ -150,6 +150,29 @@ object_struct! {
 }
 
 impl EnrollmentReply {
+    /// The canonical input of the account check code (README "Check codes"):
+    /// the whole reply, with its spaces in the order of their ids. A reply that
+    /// is not valid has none.
+    pub fn check_input(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+
+        let mut spaces: Vec<&SpaceHeads> = self.spaces.iter().collect();
+        spaces.sort_by_key(|space| space.space_id.as_uuid().as_bytes());
+
+        let mut writer = Writer::new(labels::CHECK_ACCOUNT)?;
+        writer.uuid(self.account_id.as_uuid());
+        write_head(&mut writer, &self.identity_head);
+        writer.list_count(spaces.len())?;
+
+        for space in spaces {
+            writer.uuid(space.space_id.as_uuid());
+            write_head(&mut writer, &space.space_head);
+            write_head(&mut writer, &space.feed_head);
+        }
+
+        Ok(writer.finish())
+    }
+
     /// Shape only; whether the heads match what the server shows needs the chains.
     pub fn validate(&self) -> Result<(), Error> {
         check_chain_head("identity_head", &self.identity_head)?;
@@ -175,6 +198,11 @@ impl EnrollmentReply {
 
         Ok(())
     }
+}
+
+fn write_head(writer: &mut Writer, head: &Head) {
+    writer.u64(head.seq);
+    writer.fixed(head.hash.as_bytes());
 }
 
 /// The head of a chain that has at least one entry.

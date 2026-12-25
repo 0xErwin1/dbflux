@@ -48,3 +48,32 @@ fn debug_shows_nothing() {
 
     assert_eq!(format!("{keys:?}"), "RecoveryKeys(redacted)");
 }
+
+// The README vector: the input and the RFC 8032 signature computed with Python's
+// standard library, from the phrases of the bytes 0 to 31 and 32 to 63.
+#[test]
+fn authorizes_the_replacement_of_the_readme_vector() {
+    let old = RecoveryKeys::from_phrase_entropy(&entropy()).unwrap();
+    let new =
+        RecoveryKeys::from_phrase_entropy(&std::array::from_fn(|index| index as u8 + 32)).unwrap();
+    let account = dbflux_sync_protocol::AccountId::new(uuid::Uuid::from_bytes([0x11; 16]));
+    let head = dbflux_sync_protocol::Head {
+        seq: 3,
+        hash: dbflux_sync_protocol::Hash::new(std::array::from_fn(|index| index as u8 + 64)),
+    };
+
+    assert_eq!(
+        hex::encode(new.sign_public().as_bytes()),
+        "2c3d0a744c7af6ba61472140559729336ef3e2fbb3d77434ef3c4025aaec3563"
+    );
+    assert_eq!(
+        hex::encode(new.kem_public().as_bytes()),
+        "371874ac83bc412c94f7820afa5f4d1c0670e14c89186aa36e3e039394c4d32b"
+    );
+    let authorization = old.authorize_replacement(&account, head, &new).unwrap();
+    assert_eq!(
+        hex::encode(authorization.as_bytes()),
+        "a681b0f03620af1c8943287486eb62408a60a57c9343ebade1883071acb34d04\
+         72ead5ba2f5edaa625977049d1c52d1c615047d1e43f702d8e00b31100eb3f0b"
+    );
+}

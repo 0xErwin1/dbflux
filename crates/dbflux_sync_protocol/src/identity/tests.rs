@@ -93,10 +93,15 @@ fn revoke_op(device_byte: u8, wipe: bool, cutoffs: Vec<SpaceCutoff>) -> Identity
     }
 }
 
+fn authorization() -> Signature {
+    Signature::new([0x55; 64])
+}
+
 fn set_recovery_op() -> IdentityOp {
     IdentityOp::SetRecovery {
         recovery_sign_public: public_key(0xcc),
         recovery_kem_public: public_key(0xce),
+        recovery_authorization: authorization(),
         recovery_acceptance: acceptance(),
     }
 }
@@ -213,6 +218,7 @@ fn set_recovery_vector() {
         vec![4],
         vec![0xcc; 32],
         vec![0xce; 32],
+        vec![0x55; 64],
         vec![0x77; 64],
     ]);
     assert_eq!(
@@ -513,9 +519,14 @@ fn acceptance_json() -> String {
     format!("{}dw==", "d3d3".repeat(21))
 }
 
+fn authorization_json() -> String {
+    format!("{}VQ==", "VVVV".repeat(21))
+}
+
 fn set_recovery_op_json() -> String {
     format!(
-        "{{\"type\":\"set_recovery\",\"recovery_sign_public\":\"zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw=\",\"recovery_kem_public\":\"zs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs4=\",\"recovery_acceptance\":\"{}\"}}",
+        "{{\"type\":\"set_recovery\",\"recovery_sign_public\":\"zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw=\",\"recovery_kem_public\":\"zs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs4=\",\"recovery_authorization\":\"{}\",\"recovery_acceptance\":\"{}\"}}",
+        authorization_json(),
         acceptance_json()
     )
 }
@@ -876,6 +887,7 @@ fn acceptance_input_vectors_stop_before_the_acceptance() {
         vec![4],
         vec![0xcc; 32],
         vec![0xce; 32],
+        vec![0x55; 64],
     ]);
     let cases = [
         (genesis(), genesis_body),
@@ -933,6 +945,7 @@ fn the_unaccepted_form_leads_to_the_signed_entry() {
             UnacceptedOp::SetRecovery {
                 recovery_sign_public: public_key(0xcc),
                 recovery_kem_public: public_key(0xce),
+                recovery_authorization: authorization(),
             },
         ),
     ];
@@ -972,6 +985,7 @@ fn the_acceptance_is_signed_and_hashed_but_is_not_its_own_input() {
             IdentityOp::SetRecovery {
                 recovery_sign_public: public_key(0xcc),
                 recovery_kem_public: public_key(0xce),
+                recovery_authorization: authorization(),
                 recovery_acceptance: other,
             },
         ),
@@ -1045,7 +1059,8 @@ fn distinct_byte_genesis_and_set_recovery_vectors() {
         run(0x60, 32),
         run(0x90, 32),
     ]);
-    let set_recovery_op_bytes = cat(vec![vec![4], run(0x60, 32), run(0x90, 32)]);
+    let recovery_authorization = Signature::new(array(0xa0));
+    let set_recovery_op_bytes = cat(vec![vec![4], run(0x60, 32), run(0x90, 32), run(0xa0, 64)]);
     let cases = [
         (
             1,
@@ -1066,6 +1081,7 @@ fn distinct_byte_genesis_and_set_recovery_vectors() {
             IdentityOp::SetRecovery {
                 recovery_sign_public,
                 recovery_kem_public,
+                recovery_authorization,
                 recovery_acceptance,
             },
             set_recovery_op_bytes,
@@ -1148,4 +1164,55 @@ fn json_without_a_recovery_kem_public_is_rejected_and_it_is_covered_by_the_accep
             value.acceptance_input(&account())
         );
     }
+}
+
+// The inputs of the README vector of a recovery authorization.
+#[test]
+fn the_authorization_input_holds_the_place_and_the_new_keys() {
+    let account = AccountId::new(uuid::Uuid::from_bytes([0x11; 16]));
+    let prev = Hash::new(array(0x40));
+    let sign = PublicKey::new(array(0x00));
+    let kem = PublicKey::new(array(0x20));
+    let expected = cat(vec![
+        string("dbflux-sync/v1/recovery-replace-sig"),
+        vec![0x11; 16],
+        be64(4),
+        run(0x40, 32),
+        run(0x00, 32),
+        run(0x20, 32),
+    ]);
+
+    let actual = super::recovery_authorization_input(&account, 4, &prev, &sign, &kem).unwrap();
+    assert_eq!(hex_of(&actual), hex_of(&expected));
+
+    let entry = IdentityEntry {
+        seq: 4,
+        prev,
+        signer: signer_device(),
+        created_at_ms: MS,
+        op: IdentityOp::SetRecovery {
+            recovery_sign_public: sign,
+            recovery_kem_public: kem,
+            recovery_authorization: authorization(),
+            recovery_acceptance: acceptance(),
+        },
+        signature: signature(),
+    };
+    assert_eq!(entry.authorization_input(&account), Ok(Some(actual)));
+    assert_eq!(genesis().authorization_input(&account), Ok(None));
+}
+
+#[test]
+fn json_without_a_recovery_authorization_is_rejected() {
+    let field = format!(",\"recovery_authorization\":\"{}\"", authorization_json());
+    let json = wire(&entry(2, signer_device(), set_recovery_op()));
+    assert!(json.contains(&field), "{json}");
+
+    let error = serde_json::from_str::<IdentityEntry>(&json.replacen(&field, "", 1))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("missing field `recovery_authorization`"),
+        "{error}"
+    );
 }

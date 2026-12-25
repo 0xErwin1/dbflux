@@ -622,3 +622,75 @@ fn reply_and_space_heads_json_are_pinned_and_strict() {
 fn a_code_has_something_to_do_when_it_is_dropped() {
     assert!(std::mem::needs_drop::<EnrollmentCode>());
 }
+
+// The inputs of the README vectors of the check codes.
+#[test]
+fn the_check_inputs_are_those_of_the_readme() {
+    let run = |start: u8| std::array::from_fn(|index| start + index as u8);
+    let device = crate::DeviceEntry {
+        device_id: crate::DeviceId::new(uuid::Uuid::from_bytes([0x22; 16])),
+        sign_public: crate::PublicKey::new(run(0)),
+        kem_public: crate::PublicKey::new(run(32)),
+        role: crate::DeviceRole::Full,
+    };
+    let reply = crate::EnrollmentReply {
+        account_id: crate::AccountId::new(uuid::Uuid::from_bytes([0x11; 16])),
+        identity_head: crate::Head {
+            seq: 3,
+            hash: crate::Hash::new(run(64)),
+        },
+        // Listed against the order the input takes them in.
+        spaces: [(0x33, 1, 160, 0), (0x22, 3, 96, 5)]
+            .map(|(id, space_seq, space_hash, feed_seq)| crate::SpaceHeads {
+                space_id: crate::SpaceId::new(uuid::Uuid::from_bytes([id; 16])),
+                space_head: crate::Head {
+                    seq: space_seq,
+                    hash: crate::Hash::new(run(space_hash)),
+                },
+                feed_head: crate::Head {
+                    seq: feed_seq,
+                    hash: if feed_seq == 0 {
+                        crate::Hash::ZERO
+                    } else {
+                        crate::Hash::new(run(128))
+                    },
+                },
+            })
+            .to_vec(),
+    };
+
+    assert_eq!(
+        hex::encode(device.check_input().unwrap()),
+        "0000001b6462666c75782d73796e632f76312f636865636b2d646576696365\
+         22222222222222222222222222222222\
+         000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+         202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+         01"
+    );
+    assert_eq!(
+        hex::encode(reply.check_input().unwrap()),
+        "0000001c6462666c75782d73796e632f76312f636865636b2d6163636f756e74\
+         11111111111111111111111111111111\
+         0000000000000003\
+         404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\
+         00000002\
+         22222222222222222222222222222222\
+         0000000000000003\
+         606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f\
+         0000000000000005\
+         808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
+         33333333333333333333333333333333\
+         0000000000000001\
+         a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+         0000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000000"
+    );
+}
+
+// The first 80 bits of the SHA-256 of the device vector.
+#[test]
+fn a_check_code_is_its_80_bits_in_16_characters() {
+    let prefix = [0x80, 0x36, 0xb4, 0x8e, 0x2c, 0xb4, 0x3e, 0x34, 0xae, 0xcf];
+
+    assert_eq!(super::check_code_text(&prefix), "G0VB93HCPGZ39BPF");
+}

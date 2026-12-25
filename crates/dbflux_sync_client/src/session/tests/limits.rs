@@ -8,7 +8,7 @@ fn padding_server() -> (TestServer, Arc<AtomicUsize>) {
     let asked = Arc::clone(&size);
     let server = TestServer::start(move |request| {
         let size = asked.load(Ordering::SeqCst);
-        let login = matches!(request.path.as_str(), "/v1/challenges" | "/v1/sessions");
+        let path = request.path.as_str();
         let body = valid_answer(&request.path);
         let status = match request.path.as_str() {
             "/v1/accounts" => 201,
@@ -16,8 +16,10 @@ fn padding_server() -> (TestServer, Arc<AtomicUsize>) {
             _ => 200,
         };
 
-        // A login stays small unless its own limit is under test.
-        if login && size != 4 * KIB && size != 4 * KIB + 1 {
+        // The two answers of a login stay small unless the limit of the
+        // challenge is under test. The session has a test of its own.
+        let challenge_under_test = size == 4 * KIB || size == 4 * KIB + 1;
+        if path == "/v1/sessions" || (path == "/v1/challenges" && !challenge_under_test) {
             return Reply::new(200, body);
         }
         let mut body = body.into_bytes();
@@ -127,7 +129,6 @@ fn every_route_without_a_session_reads_up_to_its_own_limit() {
         space_entries: &[],
         key_wraps: &[],
     };
-    let mut session = session_at(&server, &world);
     let request_id = RequestId::new(Uuid::from_u128(5));
 
     assert_limits(
@@ -149,8 +150,31 @@ fn every_route_without_a_session_reads_up_to_its_own_limit() {
                         .map(drop)
                 }),
             ),
-            (4 * KIB, Box::new(move || session.sign_in())),
             (KIB * KIB, Box::new(|| client.check_invite("i", "e"))),
         ],
     );
+}
+
+#[test]
+fn the_answer_of_a_login_is_read_up_to_its_own_limit() {
+    for (size, expected) in [
+        (4 * KIB, Ok(())),
+        (
+            4 * KIB + 1,
+            Err(ApiError::Server(ServerFault::AnswerTooLarge)),
+        ),
+    ] {
+        let server = TestServer::start(move |request| {
+            let mut body = valid_answer(&request.path).into_bytes();
+            if request.path == "/v1/sessions" {
+                body.resize(size, b' ');
+            }
+            Reply::new(200, body)
+        });
+        let mut session = session_at(&server, &World::new());
+
+        assert_eq!(session.sign_in(), expected, "{size}");
+        let paths: Vec<_> = server.seen().into_iter().map(|seen| seen.path).collect();
+        assert_eq!(paths, ["/v1/challenges", "/v1/sessions"], "{size}");
+    }
 }

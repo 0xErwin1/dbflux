@@ -212,6 +212,10 @@ impl State {
         let phrase = RecoveryPhrase::generate().unwrap();
         let keys = phrase.recovery_keys().unwrap();
         let head = self.identity.head();
+        let authorization = self
+            .recovery_keys()
+            .authorize_replacement(&self.account_id, head, &keys)
+            .unwrap();
         let entry = UnacceptedIdentityEntry {
             seq: head.seq + 1,
             prev: head.hash,
@@ -222,6 +226,7 @@ impl State {
             op: UnacceptedOp::SetRecovery {
                 recovery_sign_public: keys.sign_public(),
                 recovery_kem_public: keys.kem_public(),
+                recovery_authorization: authorization,
             },
         };
         let acceptance = keys.sign(&entry.acceptance_input(&self.account_id).unwrap());
