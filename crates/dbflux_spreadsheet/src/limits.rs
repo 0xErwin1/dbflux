@@ -148,6 +148,13 @@ pub(crate) fn check_ods<R: Read + Seek>(source: R) -> Result<(), SpreadsheetErro
 
         match reader.read_event_into(&mut buffer).map_err(ods_xml_error)? {
             Event::Start(element) => match element.name().as_ref() {
+                // calamine goes on with the outer table, so its cells would
+                // no longer be counted here.
+                b"table:table" if table.is_some() => {
+                    return Err(SpreadsheetError::malformed(
+                        "a table is inside another table",
+                    ));
+                }
                 b"table:table" => table = Some(OdsTable::default()),
                 b"table:table-row" => {
                     if let Some(table) = &mut table {
@@ -213,10 +220,7 @@ impl OdsTable {
                     }
 
                     column += width;
-                    skipped.clear();
-                    reader
-                        .read_to_end_into(cell.name(), &mut skipped)
-                        .map_err(ods_xml_error)?;
+                    skip_ods_cell(reader, &mut skipped)?;
                 }
                 Event::End(element) if element.name().as_ref() == b"table:table-row" => break,
                 Event::Eof => return Err(SpreadsheetError::malformed("a table row is not closed")),
@@ -227,6 +231,30 @@ impl OdsTable {
         self.stored = self.stored.saturating_add(kept);
         self.next_row += repeat;
         loaded.check(self.stored)
+    }
+}
+
+/// Reads up to the end tag of the cell whose start tag was just read.
+///
+/// calamine ends a cell at the first cell end tag, so it would load whatever
+/// follows a nested cell. A file that nests them is refused.
+fn skip_ods_cell<R: std::io::BufRead>(
+    reader: &mut Reader<R>,
+    buffer: &mut Vec<u8>,
+) -> Result<(), SpreadsheetError> {
+    let is_cell = |name: &[u8]| matches!(name, b"table:table-cell" | b"table:covered-table-cell");
+
+    loop {
+        buffer.clear();
+
+        match reader.read_event_into(buffer).map_err(ods_xml_error)? {
+            Event::Start(element) if is_cell(element.name().as_ref()) => {
+                return Err(SpreadsheetError::malformed("a cell is inside another cell"));
+            }
+            Event::End(element) if is_cell(element.name().as_ref()) => return Ok(()),
+            Event::Eof => return Err(SpreadsheetError::malformed("a cell is not closed")),
+            _ => {}
+        }
     }
 }
 

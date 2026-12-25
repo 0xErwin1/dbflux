@@ -457,6 +457,29 @@ fn hand_built_xls_and_ods_within_the_limit_still_read() {
     assert_eq!((grid.row_count(), grid.column_count()), (1, 2));
 }
 
+#[test]
+fn ods_nested_table_does_not_hide_an_oversized_sheet() {
+    let rows = format!(
+        "<table:table-row>{CELL}</table:table-row>\
+         <table:table-row table:number-rows-repeated=\"999998\"><table:table-cell/></table:table-row>\
+         <table:table-row><table:table-cell table:number-columns-repeated=\"10\"/>{CELL}</table:table-row>\
+         <table:table/>"
+    );
+
+    assert!(open_bytes(ods_bytes(&[rows])).is_err());
+}
+
+#[test]
+fn ods_nested_cell_does_not_hide_the_cells_after_it() {
+    let row = "<table:table-row>\
+         <table:table-cell office:value-type=\"string\"><table:table-cell/>\
+         <table:table-cell table:number-columns-repeated=\"16000\" office:value-type=\"float\" office:value=\"1\"/>\
+         <table:table-cell office:value-type=\"string\"><office:annotation></table:table-cell>\
+         </office:annotation></table:table-cell></table:table-row>";
+
+    assert!(open_bytes(ods_bytes(&[row.repeat(700)])).is_err());
+}
+
 const CELL: &str = "<table:table-cell office:value-type=\"float\" office:value=\"1\"/>";
 
 fn assert_sheet_too_large<T: std::fmt::Debug>(
