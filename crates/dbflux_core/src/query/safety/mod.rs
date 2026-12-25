@@ -147,7 +147,8 @@ impl Token {
 /// `INSERT ... SELECT`, `UPDATE ... SET`, ...), also when the function name is
 /// quoted: `SIDE_EFFECT_ADMIN_FUNCTIONS` (`dblink_exec`,
 /// `pg_terminate_backend`, `lo_export`, `load_file`, `load_extension`,
-/// `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, ...) to `Admin`, and the
+/// `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, `query_to_xml`, ...) and any
+/// call through a PostgreSQL `U&"..."` name to `Admin`, and the
 /// sequence functions `setval` / `nextval` to `Write`. It still cannot see side
 /// effects of functions that are not on those lists, such as user-defined
 /// functions or a function reached through a view. Enforcing read-only
@@ -331,6 +332,12 @@ const SIDE_EFFECT_ADMIN_FUNCTIONS: &[&str] = &[
     "OPENROWSET",
     "OPENQUERY",
     "OPENDATASOURCE",
+    // PostgreSQL XML mapping functions that run or expose SQL held in a string.
+    "QUERY_TO_XML",
+    "QUERY_TO_XMLSCHEMA",
+    "QUERY_TO_XML_AND_XMLSCHEMA",
+    "CURSOR_TO_XML",
+    "CURSOR_TO_XMLSCHEMA",
 ];
 
 /// Sequence functions that advance or reset server state.
@@ -396,13 +403,43 @@ fn copies_to_or_from_program(tokens: &[Token]) -> bool {
         .any(|pair| matches!(pair, [from, program] if from.word() == Some("FROM") && program.word() == Some("PROGRAM")))
 }
 
+/// Whether the quoted name at `index` is a PostgreSQL `U&"..."` identifier and
+/// the token after it, past an optional `UESCAPE '...'`, opens a call.
+fn calls_unicode_escaped_name(tokens: &[Token], index: usize) -> bool {
+    let is_quoted_name = tokens
+        .get(index)
+        .is_some_and(|token| token.identifier_text.is_some());
+    let has_prefix = index >= 2
+        && tokens.get(index - 2).and_then(Token::word) == Some("U")
+        && tokens
+            .get(index - 1)
+            .is_some_and(|token| token.is_symbol('&'));
+    let after_name = if tokens.get(index + 1).and_then(Token::word) == Some("UESCAPE") {
+        index + 3
+    } else {
+        index + 1
+    };
+
+    is_quoted_name
+        && has_prefix
+        && tokens
+            .get(after_name)
+            .is_some_and(|token| token.is_symbol('('))
+}
+
 /// The most restrictive class among the side-effect functions called anywhere
 /// in a statement, quoted names included, or `Metadata` when it calls none.
+/// A call through a `U&"..."` name is `Admin`: the escapes are not decoded, so
+/// the called function is unknown.
 fn function_call_class(tokens: &[Token]) -> ExecutionClassification {
     let mut classification = ExecutionClassification::Metadata;
     let declared_names = cte_declaration_names(tokens);
 
     for (index, pair) in tokens.windows(2).enumerate() {
+        if calls_unicode_escaped_name(tokens, index) {
+            classification = classification.max(ExecutionClassification::Admin);
+        }
+
         let [name, open] = pair else {
             continue;
         };

@@ -655,3 +655,89 @@ fn an_empty_type_is_valid_only_where_columns_can_be_typeless() {
     }
     assert!(validate_dialect_column_type("text", "column type", &TYPELESS).is_ok());
 }
+
+#[test]
+fn a_type_name_cannot_be_followed_by_a_second_statement() {
+    for value in [
+        "int SHUTDOWN",
+        "int\nSHUTDOWN WITH NOWAIT",
+        "int DBCC FREEPROCCACHE",
+        "int KILL 55",
+        "varchar(10) SHUTDOWN",
+        "[int] SHUTDOWN",
+        "\"int\" SHUTDOWN",
+        "int \"SHUTDOWN\"",
+        "int dbo.zone",
+        "int WAITFOR DELAY '00:00:30'",
+        "timestamp with time zone CHECKPOINT",
+        "int COLLATE Latin1_General_CI_AS SHUTDOWN",
+        "varchar(10) CHARACTER SET utf8mb4 RECONFIGURE",
+        "interval day to SHUTDOWN",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err()
+                && validate_dialect_column_type(value, "column type", &BRACKETS).is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn accepts_the_multi_word_types_and_modifiers_of_the_supported_dialects() {
+    for value in [
+        "DOUBLE PRECISION",
+        "bit varying(5)",
+        "char varying(10)",
+        "binary varying(10)",
+        "national character varying(20)",
+        "national char(10)",
+        "national varchar(10)",
+        "nchar varying(10)",
+        "nchar varchar(10)",
+        "native character(70)",
+        "varying character(255)",
+        "character large object",
+        "binary large object",
+        "long raw",
+        "long varchar",
+        "long varbinary",
+        "long char varying",
+        "long double",
+        "long integer",
+        "big int",
+        "BIG INT(11)",
+        "UNSIGNED BIG INT",
+        "unsigned integer",
+        "signed bigint",
+        "int(10) unsigned zerofill",
+        "double unsigned",
+        "decimal(10,2) unsigned",
+        "char(10) binary",
+        "char(10) ascii",
+        "char(10) unicode",
+        "char byte",
+        "char(10) char set utf8mb4",
+        "timestamp without time zone",
+        "timestamp(6) with local time zone",
+        "time(3) with time zone[]",
+        "timestamp(3) without time zone",
+        "interval year(2) to month",
+        "interval minute to second(3)",
+        "integer array",
+        "integer ARRAY[3]",
+        "public.geometry(Point,4326)",
+        "\"char\"",
+        "nvarchar(10) COLLATE Latin1_General_CI_AS",
+        "int IDENTITY(1,1)",
+        "int SPARSE",
+        "uniqueidentifier ROWGUIDCOL",
+        "bigint unsigned AUTO_INCREMENT",
+        "INTEGER AUTOINCREMENT",
+        "text COLLATE pg_catalog.\"default\"",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+}

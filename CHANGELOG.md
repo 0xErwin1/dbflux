@@ -7,6 +7,8 @@ All notable changes to DBFlux will be documented in this file.
 ### Fixed
 
 - The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
+- MCP: a PostgreSQL call through a `U&"..."` name, and functions that run SQL held in a string such as `query_to_xml`, now need admin approval instead of passing as reads
+- MCP: a column type can no longer carry a second SQL Server statement after the type name
 
 ## [0.13.0] - 2026-12-24
 

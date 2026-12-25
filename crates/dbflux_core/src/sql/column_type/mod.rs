@@ -7,6 +7,63 @@
 use super::code_generation::{DdlRejection, validate_ddl_fragment};
 use super::dialect::SqlDialect;
 
+/// The only words that may follow the first word of a type, outside a name
+/// position. T-SQL needs no `;` between statements, so any other word could
+/// start a second one (`int SHUTDOWN`).
+const TYPE_CONTINUATIONS: &[&str] = &[
+    // Multi-word type names.
+    "ARRAY",
+    "BIG",
+    "BIGINT",
+    "CHAR",
+    "CHARACTER",
+    "DOUBLE",
+    "INT",
+    "INTEGER",
+    "LARGE",
+    "MEDIUMINT",
+    "NCHAR",
+    "NVARCHAR",
+    "OBJECT",
+    "PRECISION",
+    "RAW",
+    "SMALLINT",
+    "TINYINT",
+    "VARBINARY",
+    "VARCHAR",
+    "VARYING",
+    // Time zones and interval fields.
+    "LOCAL",
+    "TIME",
+    "WITH",
+    "WITHOUT",
+    "ZONE",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "MONTH",
+    "SECOND",
+    "TO",
+    "YEAR",
+    // Numeric and character modifiers.
+    "ASCII",
+    "BINARY",
+    "BYTE",
+    "CHARSET",
+    "COLLATE",
+    "SET",
+    "SIGNED",
+    "UNICODE",
+    "UNSIGNED",
+    "ZEROFILL",
+    // Column attributes that people write after the type.
+    "AUTOINCREMENT",
+    "AUTO_INCREMENT",
+    "IDENTITY",
+    "ROWGUIDCOL",
+    "SPARSE",
+];
+
 /// Words that start a new clause or action. A type never contains them, and
 /// accepting one would let a type name carry extra DDL.
 const CLAUSE_KEYWORDS: &[&str] = &[
@@ -64,10 +121,10 @@ const INTERVAL_FIELDS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SE
 /// Validate a column type such as `numeric(10,2)`, `enum('a','b')`,
 /// `timestamp with time zone`, `"Schema"."Type"` or `int[]`.
 ///
-/// Accepted: one or more type words (letters, digits, `_`, optionally
-/// schema-qualified or a double-quoted identifier), each optionally followed
-/// by a parenthesised argument list, then optional `[]` / `[n]` array
-/// suffixes. Argument lists nest up to `MAX_ARGUMENT_DEPTH` levels and hold
+/// Accepted: a type name (letters, digits, `_`, optionally schema-qualified or
+/// a double-quoted identifier), then only the words in `TYPE_CONTINUATIONS`,
+/// each word optionally followed by a parenthesised argument list, then
+/// optional `[]` / `[n]` array suffixes. Argument lists nest up to `MAX_ARGUMENT_DEPTH` levels and hold
 /// comma-separated items made of identifiers, integers, simple single-quoted
 /// literals, `=` and nested lists (`Map(String, UInt64)`, `Enum8('a' = 1)`,
 /// `STRUCT(a INT, b VARCHAR)`). At the top level `TO` is accepted after an
@@ -130,6 +187,7 @@ impl<'a> ColumnTypeParser<'a> {
         let mut words = 0usize;
         let mut previous = String::new();
         let mut name_required = false;
+        let mut names_collation_or_charset = false;
 
         loop {
             self.skip_whitespace();
@@ -140,10 +198,21 @@ impl<'a> ColumnTypeParser<'a> {
                 Some(_) => {}
             }
 
-            let word = self.parse_word(Some(&previous), words == 0)?;
+            let (word, qualified) = self.parse_word(Some(&previous), words == 0)?;
+
+            if words > 0
+                && !names_collation_or_charset
+                && (qualified || !TYPE_CONTINUATIONS.contains(&word.as_str()))
+            {
+                return Err(
+                    "only known type words and modifiers may follow a type name".to_string()
+                );
+            }
+
             words += 1;
-            name_required = matches!(word.as_str(), "COLLATE" | "CHARSET" | "TO")
+            names_collation_or_charset = matches!(word.as_str(), "COLLATE" | "CHARSET")
                 || (word == "SET" && matches!(previous.as_str(), "CHARACTER" | "CHAR"));
+            name_required = names_collation_or_charset || word == "TO";
             previous = word;
 
             self.skip_whitespace();
@@ -175,7 +244,8 @@ impl<'a> ColumnTypeParser<'a> {
     }
 
     /// One word, or a dotted chain of them (`schema.type`). Returns the last
-    /// segment upper-cased (empty for a quoted identifier).
+    /// segment upper-cased (empty for a quoted identifier) and whether the
+    /// chain was dotted.
     ///
     /// `previous` is the preceding top-level word, which decides whether `TO`
     /// and `SET` are the dialect words they appear to be; `None` means inside
@@ -186,7 +256,7 @@ impl<'a> ColumnTypeParser<'a> {
         &mut self,
         previous: Option<&str>,
         type_position: bool,
-    ) -> Result<String, String> {
+    ) -> Result<(String, bool), String> {
         let mut last = String::new();
         let mut segment = 0usize;
 
@@ -226,7 +296,7 @@ impl<'a> ColumnTypeParser<'a> {
                 last = upper;
             }
             if self.chars.next_if_eq(&'.').is_none() {
-                return Ok(last);
+                return Ok((last, segment > 0));
             }
             segment += 1;
         }

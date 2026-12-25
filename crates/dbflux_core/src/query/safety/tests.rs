@@ -618,3 +618,52 @@ fn bracketed_exec_names_are_not_dynamic_execution() {
         ExecutionClassification::Admin,
     );
 }
+
+#[test]
+fn calls_through_unicode_escaped_identifiers_are_admin() {
+    assert_classified(
+        &[
+            r#"SELECT U&"pg\005Fread_file"('/etc/passwd')"#,
+            r#"SELECT u&"pg\005Fread_file" ('/etc/passwd')"#,
+            r#"SELECT U&"pg!005Fread_file" UESCAPE '!' ('/etc/passwd')"#,
+            r#"SELECT pg_catalog.U&"pg\005Fread_file"('/etc/passwd')"#,
+            r#"SELECT U&"pg\005Fread_file" /* c */ ('/etc/passwd')"#,
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
+fn functions_that_run_sql_held_in_a_string_are_admin() {
+    assert_classified(
+        &[
+            "SELECT query_to_xml('DELETE FROM t', true, false, '')",
+            "SELECT pg_catalog.query_to_xmlschema('SELECT 1', true, false, '')",
+            "SELECT \"query_to_xml_and_xmlschema\"('SELECT 1', true, false, '')",
+            "SELECT cursor_to_xml('c', 10, true, false, '')",
+            "SELECT cursor_to_xmlschema('c', true, false, '')",
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
+fn ordinary_statements_keep_their_rating_next_to_escaped_names() {
+    assert_safe_reads(&[
+        r#"SELECT U&"d\0061ta" FROM t"#,
+        r#"SELECT U&"d!0061ta" UESCAPE '!' FROM t"#,
+        r#"SELECT count(*) FROM U&"d\0061ta""#,
+        r#"SELECT U&'d\0061ta', lower(name) FROM t"#,
+        "SELECT u & 1, u & (flags) FROM t",
+        "SELECT query_to_xml, 'query_to_xml(' FROM t",
+        "SELECT \"lower\"(name) FROM t",
+    ]);
+    assert_eq!(
+        classify_sql_execution("INSERT INTO t (a) VALUES (1)"),
+        ExecutionClassification::Write
+    );
+    assert_eq!(
+        classify_sql_execution("UPDATE t SET a = 1 WHERE b = 2"),
+        ExecutionClassification::Write
+    );
+}
