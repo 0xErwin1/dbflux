@@ -8,6 +8,7 @@ use crate::governance::tests::{
 };
 use crate::state::ServerState;
 use dbflux_core::{ConnectionProfile, DbConfig, DbKind};
+use dbflux_mcp::McpGovernanceService;
 use dbflux_test_support::FakeDriver;
 use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult};
 use sha2::{Digest, Sha256};
@@ -31,10 +32,14 @@ impl Fixture {
     }
 
     async fn with_state(configure: impl FnOnce(&mut ServerState)) -> Self {
+        let fake = FakeDriver::new(DbKind::Postgres).with_read_only_enforcement();
+        Self::with_driver(fake, configure).await
+    }
+
+    async fn with_driver(fake: FakeDriver, configure: impl FnOnce(&mut ServerState)) -> Self {
         let root = tempfile::tempdir().expect("scripts root");
         TEST_SCRIPTS_ROOT.with(|slot| *slot.borrow_mut() = Some(root.path().to_path_buf()));
 
-        let fake = FakeDriver::new(DbKind::Postgres).with_read_only_enforcement();
         let counting = CountingDriver::new(fake.clone());
         let mut profile = ConnectionProfile::new("scripts", DbConfig::default_postgres());
         let (sentinel_directory, sentinel) = add_pre_connect_sentinel(&mut profile);
@@ -363,4 +368,35 @@ mod update {
             "SELECT 2;"
         );
     }
+}
+
+#[tokio::test]
+async fn a_write_only_client_cannot_run_a_quoted_flushall() {
+    let fixture = Fixture::with_driver(FakeDriver::new(DbKind::Redis), |_| {}).await;
+
+    {
+        let mut runtime = fixture.state.runtime.write().await;
+        let mut policy = runtime
+            .list_policies()
+            .expect("policies")
+            .into_iter()
+            .find(|policy| policy.id == "builtin/admin")
+            .expect("policy");
+        policy.allowed_classes = vec!["metadata".into(), "read".into(), "write".into()];
+        policy.approval_classes.clear();
+        runtime
+            .upsert_policy_mut(policy)
+            .expect("write-only policy");
+    }
+
+    fixture.write("set.redis", "SET k v");
+    fixture.execute("set.redis").await.expect("a write runs");
+    assert_eq!(fixture.executed(), 1);
+
+    fixture.write("flush.redis", "\"flushall\"");
+    fixture
+        .execute("flush.redis")
+        .await
+        .expect_err("flushall is not a write");
+    assert_eq!(fixture.executed(), 1, "flushall must not reach the driver");
 }

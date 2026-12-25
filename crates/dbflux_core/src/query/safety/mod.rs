@@ -171,8 +171,8 @@ pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
 /// classified by the driver instead of a conservative default. `None`
 /// preserves the language-keyed fallback classification for those dialects —
 /// for `MongoQuery` that fallback is the pre-existing core text heuristic
-/// (`classify_mongo_query`), unchanged. `Sql` and `RedisCommands` always use
-/// the shared core heuristic regardless of `service`.
+/// (`classify_mongo_query`). `Sql` and `RedisCommands` always apply the shared
+/// core heuristic, which a `service` can only raise.
 pub fn classify_query_for_governance(
     query_language: &QueryLanguage,
     query: &str,

@@ -4,6 +4,8 @@ use dbflux_core::{
 };
 use dbflux_js::StaticScanOutcome;
 
+use crate::driver::MongoOperation;
+
 /// MongoDB language service with lightweight syntax/language checks.
 pub struct MongoLanguageService;
 
@@ -68,15 +70,22 @@ impl LanguageService for MongoLanguageService {
     /// Classifies execution impact for dispatch-boundary governance
     /// (`classify_query_for_language_with_service`).
     ///
-    /// Non-script input defers to the core text heuristic by returning
-    /// `None` — stage-1 single-statement classification is unchanged. A
+    /// A single `runCommand`/`adminCommand` classifies as `AdminDestructive`,
+    /// as the driver rates it; other non-script input defers to the core text
+    /// heuristic by returning `None`. A
     /// JS-looking script's ceiling comes from the same conservative static
     /// scan `detect_dangerous` uses: proven read-only classifies as `Read`,
     /// unproven scripts containing `runCommand` classify as `AdminDestructive`,
     /// and everything else classifies as `Destructive`.
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         if !crate::query_parser::is_script_input(query) {
-            return None;
+            let operation = crate::query_parser::parse_query(query).ok()?.operation;
+
+            return matches!(
+                operation,
+                MongoOperation::RunCommand { .. } | MongoOperation::AdminCommand { .. }
+            )
+            .then_some(ExecutionClassification::AdminDestructive);
         }
 
         Some(match dbflux_js::static_scan(query) {

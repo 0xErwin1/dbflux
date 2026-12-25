@@ -315,8 +315,8 @@ pub fn classify_query_for_language(
 /// languages to the driver's own [`LanguageService`].
 ///
 /// `Sql` has a shared heuristic in core; a `service` that rates the text itself
-/// (the SQL Server driver) can only raise that rating. `RedisCommands` is
-/// classified directly from the language, ignoring `service`. `MongoQuery`
+/// (the SQL Server driver) can only raise that rating. `RedisCommands` works
+/// the same way, over a shared heuristic on the command name. `MongoQuery`
 /// consults `service.classify_execution` first — this is how a mongosh-style
 /// script's dispatch-boundary classification (computed method names, ops
 /// reached only inside a loop or conditional) reaches governance instead of
@@ -364,7 +364,14 @@ pub fn classify_query_for_language_with_service(
         QueryLanguage::MongoQuery => service
             .and_then(|service| service.classify_execution(query))
             .unwrap_or_else(|| classify_mongo_query(query)),
-        QueryLanguage::RedisCommands => classify_redis_query(query),
+        // As for `Sql`, the driver can only raise the shared rating.
+        QueryLanguage::RedisCommands => {
+            let shared = classify_redis_query(query);
+
+            service
+                .and_then(|service| service.classify_execution(query))
+                .map_or(shared, |rated| rated.max(shared))
+        }
 
         QueryLanguage::InfluxQuery | QueryLanguage::Flux | QueryLanguage::Custom(_) => service
             .and_then(|service| service.classify_execution(query))
@@ -379,6 +386,11 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
 
     if normalized.is_empty() {
         return ExecutionClassification::Metadata;
+    }
+
+    // An arbitrary command document can do anything, as the driver rates it.
+    if normalized.contains(".runcommand(") || normalized.contains(".admincommand(") {
+        return ExecutionClassification::AdminDestructive;
     }
 
     if normalized.contains(".dropdatabase(") {
@@ -434,32 +446,79 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
     ExecutionClassification::Write
 }
 
+/// Rates the command name both as written and as the Redis driver parses it,
+/// so quotes, escapes, `#` lines and a trailing `;` cannot lower the rating.
 fn classify_redis_query(query: &str) -> ExecutionClassification {
-    let normalized = query.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return ExecutionClassification::Metadata;
-    }
-
-    let Some(command) = normalized.split_whitespace().next() else {
+    let Some(written) = query.split_whitespace().next() else {
         return ExecutionClassification::Metadata;
     };
 
-    match command {
-        "flushall" | "flushdb" => return ExecutionClassification::Destructive,
-        "del" if normalized.split_whitespace().skip(1).count() > 1 => {
-            return ExecutionClassification::Write;
+    let (parsed, complete) = redis_command_name(query);
+    let rating = redis_command_classification(written).max(redis_command_classification(&parsed));
+
+    if complete {
+        rating
+    } else {
+        rating.max(ExecutionClassification::Write)
+    }
+}
+
+/// The first token of `query` as the Redis driver's `parse_command` reads it,
+/// and whether the whole text parses (no open quote or dangling escape).
+fn redis_command_name(query: &str) -> (String, bool) {
+    let without_comments = query
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut name = String::new();
+    let mut name_ended = false;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for character in without_comments.trim().trim_end_matches(';').trim().chars() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+            continue;
+        } else if quote == Some(character) {
+            quote = None;
+            continue;
+        } else if quote.is_none() && matches!(character, '"' | '\'') {
+            quote = Some(character);
+            continue;
+        } else if quote.is_none() && character.is_whitespace() {
+            name_ended |= !name.is_empty();
+            continue;
         }
-        "keys" => return ExecutionClassification::Read,
-        _ => {}
+
+        if !name_ended {
+            name.push(character);
+        }
     }
 
-    match command {
-        "info" | "dbsize" | "type" | "ttl" | "pttl" | "exists" | "llen" | "hget" | "hmget"
-        | "hkeys" | "hvals" | "lrange" | "zrange" | "smembers" | "get" | "mget" | "scan" => {
-            ExecutionClassification::Read
-        }
+    (name, quote.is_none() && !escaped)
+}
+
+fn redis_command_classification(command: &str) -> ExecutionClassification {
+    match command.to_ascii_lowercase().as_str() {
+        "" => ExecutionClassification::Metadata,
+        "flushall" | "flushdb" => ExecutionClassification::Destructive,
+        "keys" | "info" | "dbsize" | "type" | "ttl" | "pttl" | "exists" | "llen" | "hget"
+        | "hmget" | "hkeys" | "hvals" | "lrange" | "zrange" | "smembers" | "get" | "mget"
+        | "scan" => ExecutionClassification::Read,
         "command" | "help" => ExecutionClassification::Metadata,
-        "config" | "acl" | "script" | "module" => ExecutionClassification::Admin,
+        // Server administration.
+        "config" | "acl" | "module" | "client" | "cluster" | "debug" | "shutdown" | "replicaof"
+        | "slaveof" | "replconf" | "sync" | "psync" | "failover" | "migrate" | "swapdb"
+        | "monitor" | "slowlog" | "latency" | "save" | "bgsave" | "bgrewriteaof" => {
+            ExecutionClassification::Admin
+        }
+        // Scripting: a script can run any command.
+        "script" | "function" | "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall"
+        | "fcall_ro" => ExecutionClassification::Admin,
         _ => ExecutionClassification::Write,
     }
 }
