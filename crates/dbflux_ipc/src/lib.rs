@@ -7,6 +7,7 @@ pub mod daemon_socket;
 pub mod driver_protocol;
 pub mod envelope;
 pub mod framing;
+pub mod peer_owner;
 pub mod protocol;
 pub mod secret_provider;
 pub mod socket;
@@ -61,6 +62,7 @@ pub use envelope::{
     secret_provider_rpc_supported_versions,
 };
 pub use framing::{recv_msg, send_msg};
+pub use peer_owner::{ServerOwner, connect_verified, verify_server_owner};
 pub use protocol::{
     AppControlRequest, AppControlResponse, IpcMessage, IpcResponse, McpCancelOutcome,
     McpExecutionState, McpExecutionStatus,

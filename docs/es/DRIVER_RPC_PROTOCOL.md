@@ -68,6 +68,15 @@ Tamaño máximo de mensaje: `16 MiB`.
 La limpieza de sockets es automática al salir/soltar el proceso (provista por
 `interprocess`).
 
+### Quién puede ser dueño del socket de un servicio
+
+Los nombres de socket son predecibles y en Linux no tienen permisos de archivo, así que otro usuario local podría enlazar uno antes. En Linux y macOS, antes de escribir nada (incluido el token de autenticación), DBFlux le pregunta al kernel qué usuario es dueño del proceso que escucha en el socket. Si no es el usuario con el que corre DBFlux, o no se puede averiguar, DBFlux cierra la conexión con un error. Esto vale para las conexiones de drivers, auth providers, secret providers y app-control.
+
+- Ejecuta un servicio iniciado externamente con el mismo usuario que DBFlux. Un servicio que corre como `root` o como cuenta de servicio se rechaza.
+- Un socket activado por el gestor de servicios del sistema pertenece a `root` y se rechaza; usa una unidad de usuario.
+- En Linux, un servicio cuyo proceso no es visible desde el namespace de PID de DBFlux (por ejemplo, DBFlux se ejecuta en un contenedor y el servicio no), o cuyo usuario no está mapeado en su namespace de usuario, no se puede identificar y se rechaza.
+- Las named pipes de Windows no se comprueban.
+
 ## Configuración en runtime
 
 Almacenamiento primario: `~/.local/share/dbflux/dbflux.db` (`cfg_services`,

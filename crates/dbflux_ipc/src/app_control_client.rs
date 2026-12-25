@@ -1,8 +1,9 @@
 use crate::APP_CONTROL_VERSION;
 use crate::framing;
+use crate::peer_owner::{ServerOwner, connect_verified};
 use crate::protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse};
 use crate::{read_app_control_token, socket_name};
-use interprocess::local_socket::{Name, Stream as IpcStream, prelude::*};
+use interprocess::local_socket::Name;
 use std::io;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,11 +35,18 @@ pub fn send_app_control_request(msg: IpcMessage) -> io::Result<()> {
 
 /// Like [`send_app_control_request`], with an explicit deadline.
 pub fn send_app_control_request_within(msg: IpcMessage, timeout: Duration) -> io::Result<()> {
-    request_with(socket_name()?, read_app_control_token, msg, timeout)
+    request_with(
+        socket_name()?,
+        ServerOwner::CURRENT_USER,
+        read_app_control_token,
+        msg,
+        timeout,
+    )
 }
 
 fn request_with(
     name: Name<'static>,
+    owner: ServerOwner,
     auth_token: impl FnOnce() -> io::Result<String> + Send + 'static,
     msg: IpcMessage,
     timeout: Duration,
@@ -46,7 +54,7 @@ fn request_with(
     let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
 
     with_deadline(timeout, move || {
-        let mut stream = IpcStream::connect(name)?;
+        let mut stream = connect_verified(name, owner)?;
         exchange(&mut stream, request_id, auth_token()?, msg)
     })
 }
@@ -122,7 +130,7 @@ fn exchange<S: Read + Write>(
 mod tests {
     use super::*;
     use crate::envelope::ProtocolVersion;
-    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName, prelude::*};
     use std::io::Cursor;
     use std::time::Instant;
 
@@ -243,6 +251,7 @@ mod tests {
         let started = Instant::now();
         let error = request_with(
             name,
+            ServerOwner::CURRENT_USER,
             || Ok("test-token".into()),
             IpcMessage::Focus,
             Duration::from_millis(300),
@@ -272,6 +281,7 @@ mod tests {
 
         request_with(
             name,
+            ServerOwner::CURRENT_USER,
             || Ok("test-token".into()),
             IpcMessage::Focus,
             Duration::from_secs(5),
@@ -280,10 +290,32 @@ mod tests {
         server.join().expect("server thread");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn another_users_instance_receives_nothing() {
+        use crate::peer_owner::tests::{another_user, received, recording_listener};
+
+        let name = test_socket_name("foreign");
+        let listener = recording_listener(name.clone());
+
+        let error = request_with(
+            name,
+            another_user(),
+            || Ok("test-token".into()),
+            IpcMessage::Focus,
+            Duration::from_secs(5),
+        )
+        .expect_err("another user's instance");
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(received(&listener, 1), [0]);
+    }
+
     #[test]
     fn missing_instance_fails_without_timing_out() {
         let error = request_with(
             test_socket_name("missing"),
+            ServerOwner::CURRENT_USER,
             || Ok("test-token".into()),
             IpcMessage::Focus,
             Duration::from_secs(5),

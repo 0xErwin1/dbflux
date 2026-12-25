@@ -6,6 +6,7 @@ use dbflux_byte_source::{ByteSource, ByteSourceReader};
 
 use crate::error::SpreadsheetError;
 use crate::grid::{FormulaSource, SheetGrid, build_grid};
+use crate::limits;
 use crate::ods_patch;
 use crate::xlsx_patch;
 
@@ -91,7 +92,8 @@ impl<S> fmt::Debug for Workbook<S> {
 /// - Anything else is [`SpreadsheetError::NotASpreadsheet`].
 ///
 /// The sheet list is read here; cell data is read by
-/// [`Workbook::read_sheet`]. Reads block, so a caller with a slow source runs
+/// [`Workbook::read_sheet`]. ods and xls readers load every sheet here, so a
+/// sheet or workbook too large to hold is refused here as well. Reads block, so a caller with a slow source runs
 /// this off its UI thread.
 pub fn open<S: ByteSource + Clone>(source: S) -> Result<Workbook<S>, SpreadsheetError> {
     let header = source.read_range(0..HEADER_BYTES)?;
@@ -112,6 +114,10 @@ pub fn open<S: ByteSource + Clone>(source: S) -> Result<Workbook<S>, Spreadsheet
 fn open_zip_package<S: ByteSource + Clone>(source: S) -> Result<Workbook<S>, SpreadsheetError> {
     let format = zip_package_format(source.clone())?;
     let package_source = Some(source.clone());
+
+    if format == SpreadsheetFormat::Ods {
+        limits::check_ods(ByteSourceReader::new(source.clone()))?;
+    }
 
     let reader = ByteSourceReader::new(source);
     let reader = match format {
@@ -176,6 +182,8 @@ fn open_compound_file<S: ByteSource + Clone>(source: S) -> Result<Workbook<S>, S
         }
         _ => {}
     }
+
+    limits::check_xls(ByteSourceReader::new(source.clone()))?;
 
     let xls = match Xls::new(ByteSourceReader::new(source)) {
         Ok(xls) => xls,
@@ -297,6 +305,8 @@ impl<S: ByteSource> FormatReader<S> {
     fn ranges(&mut self, name: &str) -> Result<(Range<Data>, FormulaSource), SpreadsheetError> {
         match self {
             Self::Xlsx(xlsx) => {
+                limits::check_xlsx_sheet(xlsx, name)?;
+
                 let values = xlsx.worksheet_range(name)?;
                 let formulas = xlsx.worksheet_formula(name)?;
 

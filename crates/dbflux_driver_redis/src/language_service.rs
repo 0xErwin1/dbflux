@@ -1,6 +1,6 @@
 use dbflux_core::{
-    DangerousQueryKind, DiagnosticSeverity, EditorDiagnostic, LanguageService, QueryLanguage,
-    ValidationResult,
+    DangerousQueryKind, DiagnosticSeverity, EditorDiagnostic, ExecutionClassification,
+    LanguageService, QueryLanguage, ValidationResult, classify_query_for_language,
 };
 
 /// Redis language service with lightweight syntax/language checks.
@@ -38,6 +38,16 @@ impl LanguageService for RedisLanguageService {
 
     fn detect_dangerous(&self, query: &str) -> Option<DangerousQueryKind> {
         detect_dangerous_redis(query)
+    }
+
+    /// Rates the command name exactly as `execute` will send it.
+    fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
+        match crate::driver::parse_command(query) {
+            Ok(tokens) => tokens
+                .first()
+                .map(|name| classify_query_for_language(&QueryLanguage::RedisCommands, name)),
+            Err(_) => Some(ExecutionClassification::Write),
+        }
     }
 
     fn editor_diagnostics(&self, query: &str) -> Vec<EditorDiagnostic> {

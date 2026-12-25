@@ -174,6 +174,8 @@ end
 
 只读。没有 `set()` 或 `unset()` —— Hook 无法修改环境变量。它取代了 `os.getenv()`，后者需要加载不安全的 `os` 库。
 
+DBFlux 自身的 IPC 令牌（`DBFLUX_DRIVER_IPC_TOKEN`, `DBFLUX_IPC_TOKEN`, `DBFLUX_AUTH_PROVIDER_IPC_TOKEN` 和 `DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN`）永远不会暴露：`dbflux.env.get()` 对它们返回 `nil`，`dbflux.process.run()` 会从子进程环境中移除它们。
+
 ### `dbflux.process.*` —— 受控的进程执行
 
 受 `capabilities.process_run` 控制（默认：**false**），必须显式选择启用。

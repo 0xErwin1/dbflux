@@ -784,13 +784,24 @@ const CANCEL_CHECK_INTERVAL_OPS: std::os::raw::c_int = 1000;
 /// Dropping the guard removes the handler, so the connection's other users
 /// (schema loading, table rebuilds) never abort on a flag a finished query left
 /// set.
+///
+/// Changing the handler needs the connection exclusively, so the guard holds it
+/// and lends it to the statements through `Deref`.
 struct CancelProgressHandler<'conn> {
-    conn: &'conn RusqliteConnection,
+    conn: &'conn mut RusqliteConnection,
+}
+
+impl std::ops::Deref for CancelProgressHandler<'_> {
+    type Target = RusqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
 }
 
 impl<'conn> CancelProgressHandler<'conn> {
     fn install(
-        conn: &'conn RusqliteConnection,
+        conn: &'conn mut RusqliteConnection,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Self, DbError> {
         let cancelled = cancelled.clone();
@@ -1058,12 +1069,12 @@ impl Connection for SqliteConnection {
         self.cancelled.store(false, Ordering::SeqCst);
 
         let start = Instant::now();
-        let conn = self.lock_connection()?;
+        let mut conn = self.lock_connection()?;
 
         let autocommit_before = conn.is_autocommit();
 
         let outcome = {
-            let _cancel_watch = CancelProgressHandler::install(&conn, &self.cancelled)?;
+            let conn = CancelProgressHandler::install(&mut conn.raw, &self.cancelled)?;
 
             #[cfg(test)]
             run_after_execute_lock_hook();
@@ -2374,7 +2385,6 @@ fn execute_one_statement(
         let column_count = stmt.column_count();
         let col_meta: Vec<(String, String, ColumnKind)> = stmt
             .columns()
-            .into_iter()
             .map(|col| {
                 let name = col.name().to_string();
                 let decl = col.decl_type().unwrap_or("");

@@ -54,6 +54,15 @@ DBFlux 通过 `interprocess` 使用本地 Socket：
 
 进程退出或 Socket 被 drop 时会自动清理（由 `interprocess` 提供）。
 
+### 谁可以拥有服务 Socket
+
+Socket 名称是可预测的，并且在 Linux 上没有文件权限，因此其他本地用户可能抢先绑定。在 Linux 和 macOS 上，DBFlux 在写入任何内容（包括认证令牌）之前，会向内核查询在该 Socket 上监听的进程属于哪个用户。如果不是运行 DBFlux 的用户，或者无法查明，DBFlux 会报错并关闭连接。这适用于驱动、认证提供者、密钥提供者和 app-control 连接。
+
+- 外部启动的服务须以与 DBFlux 相同的用户运行。以 `root` 或服务账户运行的服务会被拒绝。
+- 由系统服务管理器进行 Socket 激活的 Socket 归 `root` 所有，会被拒绝；请使用用户单元。
+- 在 Linux 上，如果从 DBFlux 的 PID 命名空间看不到服务进程（例如 DBFlux 在容器中运行而服务不在其中），或者服务的用户在 DBFlux 的用户命名空间中没有映射，则无法识别该服务，会被拒绝。
+- 不检查 Windows 命名管道。
+
 ## 运行时配置
 
 主存储位置：`~/.local/share/dbflux/dbflux.db`（`cfg_services`、`cfg_service_args`、`cfg_service_env`）

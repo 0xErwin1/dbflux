@@ -16,9 +16,9 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use quick_xml::Reader;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 
 use crate::pipeline::TransferError;
 
@@ -228,11 +228,11 @@ impl XmlRows {
                 String::from_utf8_lossy(end.name().as_ref()).into_owned(),
             )),
             Event::Text(text) => text
-                .xml_content()
+                .xml_content(XmlVersion::Implicit1_0)
                 .map(|content| Token::Text(content.into_owned()))
                 .map_err(|error| error.to_string()),
             Event::CData(data) => data
-                .xml_content()
+                .xml_content(XmlVersion::Implicit1_0)
                 .map(|content| Token::Text(content.into_owned()))
                 .map_err(|error| error.to_string()),
             Event::GeneralRef(reference) => match reference.resolve_char_ref() {
@@ -276,7 +276,7 @@ fn element(start: &BytesStart<'_>) -> Result<Element, String> {
     for attribute in start.attributes() {
         let attribute = attribute.map_err(|error| error.to_string())?;
         let value = attribute
-            .unescape_value()
+            .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|error| error.to_string())?;
         match attribute.key.as_ref() {
             b"name" => field_name = Some(value.into_owned()),

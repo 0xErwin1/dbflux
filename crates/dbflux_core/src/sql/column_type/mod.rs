@@ -7,6 +7,71 @@
 use super::code_generation::{DdlRejection, validate_ddl_fragment};
 use super::dialect::SqlDialect;
 
+/// The only words that may follow the first word of a type, outside a name
+/// position. T-SQL needs no `;` between statements, so any other word could
+/// start a second one (`int SHUTDOWN`).
+const TYPE_CONTINUATIONS: &[&str] = &[
+    // Multi-word type names.
+    "ARRAY",
+    "BIG",
+    "BIGINT",
+    "CHAR",
+    "CHARACTER",
+    "DOUBLE",
+    "INT",
+    "INTEGER",
+    "LARGE",
+    "MEDIUMINT",
+    "NCHAR",
+    "NVARCHAR",
+    "OBJECT",
+    "PRECISION",
+    "RAW",
+    "SMALLINT",
+    "TINYINT",
+    "VARBINARY",
+    "VARCHAR",
+    "VARYING",
+    // Time zones and interval fields.
+    "LOCAL",
+    "TIME",
+    "WITH",
+    "WITHOUT",
+    "ZONE",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "MONTH",
+    "SECOND",
+    "TO",
+    "YEAR",
+    // Numeric and character modifiers.
+    "ASCII",
+    "BINARY",
+    "BYTE",
+    "CHARSET",
+    "COLLATE",
+    "SET",
+    "SIGNED",
+    "UNICODE",
+    "UNSIGNED",
+    "ZEROFILL",
+    // Column attributes that people write after the type.
+    "AUTOINCREMENT",
+    "AUTO_INCREMENT",
+    "IDENTITY",
+    "ROWGUIDCOL",
+    "SPARSE",
+];
+
+/// Words that continue one type name only, so they are not accepted after any
+/// other word.
+const PAIRED_CONTINUATIONS: &[(&str, &str)] = &[("NATIONAL", "TEXT"), ("FLOATING", "POINT")];
+
+fn continues_type(previous: &str, word: &str) -> bool {
+    TYPE_CONTINUATIONS.contains(&word) || PAIRED_CONTINUATIONS.contains(&(previous, word))
+}
+
 /// Words that start a new clause or action. A type never contains them, and
 /// accepting one would let a type name carry extra DDL.
 const CLAUSE_KEYWORDS: &[&str] = &[
@@ -55,6 +120,27 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "WHERE",
 ];
 
+/// Statements T-SQL accepts as a single word, or with one parenthesised
+/// argument. None of them names a type.
+const ONE_WORD_STATEMENTS: &[&str] = &[
+    "BEGIN",
+    "BREAK",
+    "CHECKPOINT",
+    "COMMIT",
+    "CONTINUE",
+    "DBCC",
+    "END",
+    "KILL",
+    "PRINT",
+    "RAISERROR",
+    "RECONFIGURE",
+    "RETURN",
+    "REVERT",
+    "ROLLBACK",
+    "SHUTDOWN",
+    "THROW",
+];
+
 /// Deepest parenthesis nesting accepted in a type, e.g. `Array(Nullable(String))`.
 const MAX_ARGUMENT_DEPTH: usize = 4;
 
@@ -64,10 +150,10 @@ const INTERVAL_FIELDS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SE
 /// Validate a column type such as `numeric(10,2)`, `enum('a','b')`,
 /// `timestamp with time zone`, `"Schema"."Type"` or `int[]`.
 ///
-/// Accepted: one or more type words (letters, digits, `_`, optionally
-/// schema-qualified or a double-quoted identifier), each optionally followed
-/// by a parenthesised argument list, then optional `[]` / `[n]` array
-/// suffixes. Argument lists nest up to `MAX_ARGUMENT_DEPTH` levels and hold
+/// Accepted: a type name (letters, digits, `_`, optionally schema-qualified or
+/// a double-quoted identifier), then only the words in `TYPE_CONTINUATIONS`,
+/// each word optionally followed by a parenthesised argument list, then
+/// optional `[]` / `[n]` array suffixes. Argument lists nest up to `MAX_ARGUMENT_DEPTH` levels and hold
 /// comma-separated items made of identifiers, integers, simple single-quoted
 /// literals, `=` and nested lists (`Map(String, UInt64)`, `Enum8('a' = 1)`,
 /// `STRUCT(a INT, b VARCHAR)`). At the top level `TO` is accepted after an
@@ -77,7 +163,8 @@ const INTERVAL_FIELDS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SE
 /// integers may be `+` or `-`, and `UNION(...)` (DuckDB) is accepted as the
 /// first word when an argument list follows.
 /// Rejected: top-level commas, terminators, comments, unbalanced
-/// parentheses and any clause-starting keyword, at any depth.
+/// parentheses, any clause-starting keyword at any depth, a bare one-word
+/// statement (`SHUTDOWN`) as the type name and a backslash in a quoted name.
 pub fn validate_column_type(value: &str, field: &str) -> Result<(), DdlRejection> {
     validate_column_type_with(value, field, false)
 }
@@ -130,6 +217,7 @@ impl<'a> ColumnTypeParser<'a> {
         let mut words = 0usize;
         let mut previous = String::new();
         let mut name_required = false;
+        let mut names_collation_or_charset = false;
 
         loop {
             self.skip_whitespace();
@@ -140,10 +228,25 @@ impl<'a> ColumnTypeParser<'a> {
                 Some(_) => {}
             }
 
-            let word = self.parse_word(Some(&previous), words == 0)?;
+            let (word, qualified) = self.parse_word(Some(&previous), words == 0)?;
+
+            if words > 0
+                && !names_collation_or_charset
+                && (qualified || !continues_type(&previous, &word))
+            {
+                return Err(
+                    "only known type words and modifiers may follow a type name".to_string()
+                );
+            }
+
+            if words == 0 && !qualified && ONE_WORD_STATEMENTS.contains(&word.as_str()) {
+                return Err(format!("{word} is a statement, not a type name"));
+            }
+
             words += 1;
-            name_required = matches!(word.as_str(), "COLLATE" | "CHARSET" | "TO")
+            names_collation_or_charset = matches!(word.as_str(), "COLLATE" | "CHARSET")
                 || (word == "SET" && matches!(previous.as_str(), "CHARACTER" | "CHAR"));
+            name_required = names_collation_or_charset || word == "TO";
             previous = word;
 
             self.skip_whitespace();
@@ -175,7 +278,8 @@ impl<'a> ColumnTypeParser<'a> {
     }
 
     /// One word, or a dotted chain of them (`schema.type`). Returns the last
-    /// segment upper-cased (empty for a quoted identifier).
+    /// segment upper-cased (empty for a quoted identifier) and whether the
+    /// chain was dotted.
     ///
     /// `previous` is the preceding top-level word, which decides whether `TO`
     /// and `SET` are the dialect words they appear to be; `None` means inside
@@ -186,7 +290,7 @@ impl<'a> ColumnTypeParser<'a> {
         &mut self,
         previous: Option<&str>,
         type_position: bool,
-    ) -> Result<String, String> {
+    ) -> Result<(String, bool), String> {
         let mut last = String::new();
         let mut segment = 0usize;
 
@@ -226,7 +330,7 @@ impl<'a> ColumnTypeParser<'a> {
                 last = upper;
             }
             if self.chars.next_if_eq(&'.').is_none() {
-                return Ok(last);
+                return Ok((last, segment > 0));
             }
             segment += 1;
         }
@@ -249,6 +353,10 @@ impl<'a> ColumnTypeParser<'a> {
         }
         if name.is_empty() {
             return Err("empty quoted identifier".to_string());
+        }
+        // MySQL reads `"..."` as a string, where a backslash escapes the quote.
+        if name.contains('\\') {
+            return Err("backslashes in a quoted identifier are not allowed".to_string());
         }
         if self.chars.peek() == Some(&'"') {
             return Err("embedded quotes in a quoted identifier are not allowed".to_string());
