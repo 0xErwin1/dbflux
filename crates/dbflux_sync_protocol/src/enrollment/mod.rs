@@ -150,12 +150,26 @@ object_struct! {
 }
 
 impl EnrollmentReply {
-    /// The canonical input of the account check code (README "Check codes").
+    /// The canonical input of the account check code (README "Check codes"):
+    /// the whole reply, with its spaces in the order of their ids. A reply that
+    /// is not valid has none.
     pub fn check_input(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+
+        let mut spaces: Vec<&SpaceHeads> = self.spaces.iter().collect();
+        spaces.sort_by_key(|space| space.space_id.as_uuid().as_bytes());
+
         let mut writer = Writer::new(labels::CHECK_ACCOUNT)?;
         writer.uuid(self.account_id.as_uuid());
-        writer.u64(self.identity_head.seq);
-        writer.fixed(self.identity_head.hash.as_bytes());
+        write_head(&mut writer, &self.identity_head);
+        writer.list_count(spaces.len())?;
+
+        for space in spaces {
+            writer.uuid(space.space_id.as_uuid());
+            write_head(&mut writer, &space.space_head);
+            write_head(&mut writer, &space.feed_head);
+        }
+
         Ok(writer.finish())
     }
 
@@ -184,6 +198,11 @@ impl EnrollmentReply {
 
         Ok(())
     }
+}
+
+fn write_head(writer: &mut Writer, head: &Head) {
+    writer.u64(head.seq);
+    writer.fixed(head.hash.as_bytes());
 }
 
 /// The head of a chain that has at least one entry.

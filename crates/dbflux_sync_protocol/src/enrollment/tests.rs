@@ -639,7 +639,24 @@ fn the_check_inputs_are_those_of_the_readme() {
             seq: 3,
             hash: crate::Hash::new(run(64)),
         },
-        spaces: Vec::new(),
+        // Listed against the order the input takes them in.
+        spaces: [(0x33, 1, 160, 0), (0x22, 3, 96, 5)]
+            .map(|(id, space_seq, space_hash, feed_seq)| crate::SpaceHeads {
+                space_id: crate::SpaceId::new(uuid::Uuid::from_bytes([id; 16])),
+                space_head: crate::Head {
+                    seq: space_seq,
+                    hash: crate::Hash::new(run(space_hash)),
+                },
+                feed_head: crate::Head {
+                    seq: feed_seq,
+                    hash: if feed_seq == 0 {
+                        crate::Hash::ZERO
+                    } else {
+                        crate::Hash::new(run(128))
+                    },
+                },
+            })
+            .to_vec(),
     };
 
     assert_eq!(
@@ -655,7 +672,18 @@ fn the_check_inputs_are_those_of_the_readme() {
         "0000001c6462666c75782d73796e632f76312f636865636b2d6163636f756e74\
          11111111111111111111111111111111\
          0000000000000003\
-         404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+         404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\
+         00000002\
+         22222222222222222222222222222222\
+         0000000000000003\
+         606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f\
+         0000000000000005\
+         808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
+         33333333333333333333333333333333\
+         0000000000000001\
+         a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+         0000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000000"
     );
 }
 

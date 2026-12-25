@@ -954,7 +954,15 @@ four. It is not a secret.
 | Code | Input | The active device computes it from | The new device computes it from |
 |---|---|---|---|
 | Device | `check-device`, then `device_id`, `sign_public`, `kem_public`, `role` | the request it opened | the keys it generated |
-| Account | `check-account`, then `account_id`, `seq` and `hash` of `identity_head` | the reply it stored | the reply it opened |
+| Account | `check-account`, then `account_id`, `identity_head`, `spaces` | the reply it stored | the reply it opened |
+
+The account code covers the whole [reply](#enrollment). A head is its `seq`
+(`u64`) and its `hash` (`fixed[32]`). `spaces` is a `list` with, for each space,
+`space_id`, `space_head` and `feed_head`, sorted by the 16 bytes of `space_id`
+in ascending order, compared as unsigned bytes, whatever their order in the
+reply. No two entries share an id, so the order is the only one, and a program
+that keeps the spaces in a map computes the same code. A reply that is not
+valid has no code.
 
 The person reads both and compares them as text; no program compares them. The
 name and the system are in neither: an app shows them next to the device code,
@@ -979,12 +987,17 @@ shows. The active device stops, and the user starts again with a new code.
 
 Then the device appends `add_device` with that `DeviceEntry`, wraps the keys of
 every space of the account to it, leaves the reply, and, once the server has
-stored it, shows the account code of that reply. An approval that was
-interrupted is repeated with the same code: a device that is already active with
-exactly that `DeviceEntry` is not added again, and a stored reply that opens and
-names this account with heads of its own chains counts as its own, and its
-account code is the one shown. The new device uses a new `device_id` and new
-keys with each new code.
+stored it, shows the account code of that reply. It keeps the sealed reply on
+its own storage from before it sends it until the approval ends.
+
+An approval that was interrupted is repeated with the same code: a device that
+is already active with exactly that `DeviceEntry` is not added again, and the
+reply that was kept is sent again as it is. A stored reply is the active
+device's own only if it is that one, byte for byte. Any other, also one that
+names this account, means that someone else answered: the approval failed, and
+the device offers to revoke the device it may have added. A device that no
+longer has the reply it kept does not go on either; the user starts again with a
+new code. The new device uses a new `device_id` and new keys with each new code.
 
 **Reply.** The JSON of:
 
@@ -999,7 +1012,8 @@ two entries name the same space. A head is `seq` and `hash` as in
 [Record feed](#record-feed); `identity_head` and `space_head` have a `seq` of at
 least 1.
 
-**Joining.** The new device opens the reply, logs in, and accepts what the server
+**Joining.** The new device opens the reply and computes the account code from
+it, before it checks any chain. Then it logs in, and accepts what the server
 shows only if:
 
 - the identity chain is the one of `account_id`, and its entry at the `seq` of
@@ -1010,21 +1024,23 @@ shows only if:
   named `seq`. A chain that still ends before it, after fetching again, fails. A `feed_head` with `seq` 0
   names an empty feed and holds for any.
 
-The new device then shows the account code of the reply it opened. Before it
+These checks bind the chains to the reply the code was computed from: a server
+cannot show other chains under the same code, and what the reply does not name,
+the code does not cover. The new device shows the account code, and before it
 uploads anything or mixes in data it already had, it asks the user whether the
-active device shows the same code, and it uploads nothing until the user
-confirms it. If the codes differ, or the active device shows none, the new
-device drops what it fetched and the keys it generated, the active device offers
-to [revoke](#revocation) the device it added, and the user starts again with a
-new code.
+active device shows the same one, and it uploads nothing until the user confirms
+it. If the codes differ, or the active device shows none, the new device drops
+what it fetched and the keys it generated, the active device offers to
+[revoke](#revocation) the device it added, and the user starts again with a new
+code.
 
-Matching account codes say that both devices hold the same `account_id` and
-`identity_head`, and so, by the hashes of the chain, the same identity history up
-to that head. They do not say that it is the newest one: other devices may write
-to the chain before the user compares. So the active device shows the code of
-the reply it stored, not one of the head it has by then, which would differ for
-an honest reply. The new device verifies whatever comes after that head like any
-other entry.
+Matching account codes say that both devices hold the same reply: the account,
+the identity head, the spaces, and the head of each chain and feed. By the
+hashes, that is the same history up to those heads. They do not say that it is
+the newest one: other devices may write before the user compares. So the active
+device shows the code of the reply it stored, not one of the heads it has by
+then, which would differ for an honest reply. The new device verifies whatever
+comes after those heads like any other entry or commit.
 
 Without the reply the server could place the new device in an account it
 invented, or show it a chain that ends before a revocation. What protects both
@@ -1049,14 +1065,9 @@ With both codes compared whole, that attacker can still:
   device, the account id, the identity head, and the ids and heads of the spaces;
 - make the enrollment fail, or change the name and the system that the active
   device shows;
-- write the reply that the new device opens, with the genuine `account_id` and
-  `identity_head` and other `spaces`: some left out, or with older heads, which
-  the account code does not cover. They cannot make or alter a space entry or a
-  commit, which devices of that chain sign, but they can hide the newest ones
-  from a device that has nothing to compare with, as a server can
-  ([open questions](#open-questions) 1 and 2). The revocations up to
-  `identity_head` are in the chain, so the new device seals under no key older
-  than them.
+- hold back what was written after the reply, as a server can from any device
+  ([open questions](#open-questions) 1 and 2). Up to the heads that the reply
+  names nothing can be left out, because the account code covers them.
 
 The new device shows the enrollment code only after the server has stored its
 request, and gives up if the server refuses it. The app says that a code is
@@ -1255,17 +1266,24 @@ Its SHA-256 is
 `8036b48e2cb43e34aecf9708721afbb77b9100c26451ba8aecb60d0a1765633a`, and the
 code `G0VB93HCPGZ39BPF`.
 
-The account code of the `account_id` of 16 bytes `0x11` and an `identity_head`
-with `seq` 3 and the `hash` of the bytes `40 41 42 ... 5f`. The input has 88
-bytes:
+The account code of the reply with the `account_id` of 16 bytes `0x11`, an
+`identity_head` with `seq` 3 and the `hash` of the bytes `40 41 42 ... 5f`, and
+these spaces, listed here against the order of the input:
+
+| `space_id` | `space_head` | `feed_head` |
+|---|---|---|
+| 16 bytes `0x33` | 1, the bytes `a0 ... bf` | 0, 32 zero bytes |
+| 16 bytes `0x22` | 3, the bytes `60 ... 7f` | 5, the bytes `80 ... 9f` |
+
+The input has 284 bytes:
 
 ```text
-0000001c6462666c75782d73796e632f76312f636865636b2d6163636f756e74111111111111111111111111111111110000000000000003404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+0000001c6462666c75782d73796e632f76312f636865636b2d6163636f756e74111111111111111111111111111111110000000000000003404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f00000002222222222222222222222222222222220000000000000003606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f0000000000000005808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f333333333333333333333333333333330000000000000001a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00000000000000000000000000000000000000000000000000000000000000000000000000000000
 ```
 
 Its SHA-256 is
-`2ddcc27188b93669f983b53fee3effbd6bcc7153f5b9c607f12628d83750848c`, and the
-code `5QEC4WC8Q4V6KYC3`.
+`196e982d473b0574b99c849604a097b862a9289eb02d437818b6ff73affc9165`, and the
+code `35Q9GBA77C2Q9ECW`.
 
 ### Recovery authorization
 

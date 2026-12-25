@@ -5,6 +5,7 @@ use dbflux_sync_protocol::{
 use uuid::Uuid;
 
 use super::CheckCode;
+use crate::error::Error;
 
 fn uuid(byte: u8) -> Uuid {
     Uuid::from_bytes([byte; 16])
@@ -28,14 +29,32 @@ fn request() -> EnrollmentRequest {
     }
 }
 
+fn head(seq: u64, start: u8) -> Head {
+    Head {
+        seq,
+        hash: Hash::new(bytes(start)),
+    }
+}
+
 fn reply() -> EnrollmentReply {
     EnrollmentReply {
         account_id: AccountId::new(uuid(0x11)),
-        identity_head: Head {
-            seq: 3,
-            hash: Hash::new(bytes(64)),
-        },
-        spaces: Vec::new(),
+        identity_head: head(3, 64),
+        spaces: vec![
+            SpaceHeads {
+                space_id: SpaceId::new(uuid(0x33)),
+                space_head: head(1, 160),
+                feed_head: Head {
+                    seq: 0,
+                    hash: Hash::ZERO,
+                },
+            },
+            SpaceHeads {
+                space_id: SpaceId::new(uuid(0x22)),
+                space_head: head(3, 96),
+                feed_head: head(5, 128),
+            },
+        ],
     }
 }
 
@@ -54,7 +73,7 @@ fn the_device_code_is_that_of_the_readme() {
 
 #[test]
 fn the_account_code_is_that_of_the_readme() {
-    assert_eq!(of_reply(&reply()), "5QEC4WC8Q4V6KYC3");
+    assert_eq!(of_reply(&reply()), "35Q9GBA77C2Q9ECW");
 }
 
 // K1: the sender chooses the `device_id`, so it says nothing about the keys.
@@ -113,19 +132,61 @@ fn the_account_and_each_part_of_the_head_change_the_account_code() {
 }
 
 #[test]
-fn the_spaces_of_a_reply_are_not_in_the_account_code() {
-    let head = Head {
-        seq: 1,
-        hash: Hash::new([9; 32]),
-    };
+fn a_reply_that_leaves_a_space_out_gives_another_code() {
+    let genuine = of_reply(&reply());
+
+    for left_out in 0..2 {
+        let mut other = reply();
+        other.spaces.remove(left_out);
+        assert_ne!(of_reply(&other), genuine);
+    }
+
+    let mut none = reply();
+    none.spaces.clear();
+    assert_ne!(of_reply(&none), genuine);
+}
+
+#[test]
+fn an_older_head_or_another_space_gives_another_code() {
+    let genuine = of_reply(&reply());
+    let edits: [fn(&mut SpaceHeads); 5] = [
+        |space| space.space_id = SpaceId::new(uuid(0x44)),
+        |space| space.space_head.seq -= 1,
+        |space| space.space_head.hash = Hash::new([9; 32]),
+        |space| space.feed_head.seq -= 1,
+        |space| space.feed_head.hash = Hash::new([9; 32]),
+    ];
+
+    for edit in edits {
+        let mut other = reply();
+        edit(&mut other.spaces[1]);
+        assert_ne!(of_reply(&other), genuine);
+    }
+}
+
+#[test]
+fn the_order_of_the_spaces_does_not_change_the_code() {
     let mut other = reply();
-    other.spaces.push(SpaceHeads {
-        space_id: SpaceId::new(uuid(0x33)),
-        space_head: head,
-        feed_head: head,
-    });
+    other.spaces.reverse();
 
     assert_eq!(of_reply(&other), of_reply(&reply()));
+}
+
+#[test]
+fn a_reply_that_is_not_valid_gives_no_code() {
+    let mut twice = reply();
+    twice.spaces.push(twice.spaces[0].clone());
+    let mut no_identity = reply();
+    no_identity.identity_head.seq = 0;
+    let mut no_space_chain = reply();
+    no_space_chain.spaces[0].space_head.seq = 0;
+
+    for invalid in [twice, no_identity, no_space_chain] {
+        assert_eq!(
+            CheckCode::of_reply(&invalid).map(|code| code.to_string()),
+            Err(Error::EnrollmentMessage)
+        );
+    }
 }
 
 #[test]

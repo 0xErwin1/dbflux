@@ -27,9 +27,12 @@ impl CheckCode {
     }
 
     /// The account code: of the reply the active device stored, and of the one
-    /// the new device opened.
+    /// the new device opened. A reply that is not valid has none.
     pub fn of_reply(reply: &EnrollmentReply) -> Result<Self, Error> {
-        Self::of(&reply.check_input()?)
+        // What is wrong with it would name something inside the sealed message.
+        let input = reply.check_input().map_err(|_| Error::EnrollmentMessage)?;
+
+        Self::of(&input)
     }
 
     fn of(input: &[u8]) -> Result<Self, Error> {
