@@ -697,3 +697,30 @@ fn a_phrase_is_the_newest_only_with_both_of_its_keys() {
         assert!(!chain.has_recovery_keys(&sign, &kem));
     }
 }
+
+#[test]
+fn the_chain_says_who_added_each_device_and_who_set_the_phrase() {
+    let mut chain = two_device_chain();
+    let laptop = Signer::Device {
+        device_id: LAPTOP.id(),
+    };
+    let phone = Signer::Device {
+        device_id: PHONE.id(),
+    };
+    assert_eq!(chain.added_by(&LAPTOP.id()), Some(laptop.clone()));
+    assert_eq!(chain.added_by(&PHONE.id()), Some(laptop.clone()));
+    assert_eq!(chain.added_by(&TABLET.id()), None);
+    assert_eq!(chain.recovery_set_by(), laptop);
+
+    append(&mut chain, By::Recovery(RECOVERY_SEED), add(TABLET));
+    append(&mut chain, By::Device(PHONE), set_recovery(91));
+    append(
+        &mut chain,
+        By::Device(LAPTOP),
+        revoke(PHONE, false, Vec::new()),
+    );
+
+    assert_eq!(chain.added_by(&TABLET.id()), Some(Signer::Recovery));
+    assert_eq!(chain.added_by(&PHONE.id()), Some(laptop));
+    assert_eq!(chain.recovery_set_by(), phone);
+}

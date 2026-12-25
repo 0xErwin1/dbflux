@@ -68,10 +68,9 @@ fn malformed(subject: Subject, seq: u64) -> impl Fn(dbflux_sync_protocol::Error)
 impl Feed {
     /// An empty feed of the space `space` verifies.
     ///
-    /// It knows nothing seen before. Until a loading API exists, a restarted
-    /// client that reads the feed again must compare the head it saved with
-    /// [`Feed::hash_at`] at that seq: a server can otherwise show it an older or
-    /// another feed.
+    /// It knows nothing seen before. A restarted client applies the commits it
+    /// saved, from the first one, before any a server gives: a server could
+    /// otherwise show it an older or another feed.
     pub fn new(space: &SpaceChain) -> Self {
         Self {
             space_id: space.space_id(),

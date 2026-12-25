@@ -62,6 +62,7 @@ members = [
     "crates/dbflux_driver_s3",
     "crates/dbflux_driver_aws_secrets",
     "crates/dbflux_i18n",
+    "crates/dbflux_sync_client",
     "crates/dbflux_sync_crypto",
     "crates/dbflux_sync_protocol",
     "crates/dbflux_sync_verify",
@@ -139,6 +140,7 @@ dbflux_ssm = { path = "crates/dbflux_ssm" }
 dbflux_mcp = { path = "crates/dbflux_mcp" }
 dbflux_mcp_server = { path = "crates/dbflux_mcp_server" }
 dbflux_policy = { path = "crates/dbflux_policy" }
+dbflux_sync_crypto = { path = "crates/dbflux_sync_crypto" }
 dbflux_sync_protocol = { path = "crates/dbflux_sync_protocol" }
 dbflux_sync_verify = { path = "crates/dbflux_sync_verify" }
 dbflux_approval = { path = "crates/dbflux_approval" }

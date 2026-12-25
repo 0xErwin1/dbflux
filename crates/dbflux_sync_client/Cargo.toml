@@ -1,0 +1,30 @@
+[package]
+name = "dbflux_sync_client"
+publish = false
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+dbflux_sync_crypto.workspace = true
+dbflux_sync_protocol.workspace = true
+dbflux_sync_verify.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,624 @@
+//! An account as an honest server holds it, and the client side of one device.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+};
+
+use dbflux_sync_crypto::{DeviceKeys, RecoveryKeys, RecoveryPhrase};
+use dbflux_sync_protocol::{
+    AccountId, Author, Challenge, Ciphertext, CommitPush, DeviceEntry, DeviceId, EnrollmentReply,
+    Hash, Head, IdentityEntry, IdentityOp, KeyCommitment, KeyId, KeyPurpose, Login, Nonce,
+    RecordEnvelope, RecordId, RecordRef, Signature, Signer, SpaceCutoff, SpaceEntry, SpaceHeads,
+    SpaceId, SpaceOp, Suite, UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit,
+    UnsignedIdentityEntry, UnsignedRecordEnvelope, UnsignedSpaceEntry,
+};
+use dbflux_sync_verify::{Feed, IdentityChain, LoginSigner, SpaceChain, verify_login};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{MemoryStore, Reply, Request, TestServer};
+use crate::{Anchor, Client, Replica, Session, SignerKeys};
+
+pub(crate) const RECORDS_KEY: u8 = 0x51;
+pub(crate) const IDS_KEY: u8 = 0x52;
+
+fn id(byte: u8) -> Uuid {
+    Uuid::from_bytes([byte; 16])
+}
+
+pub(crate) fn record_id(number: u32) -> RecordId {
+    RecordId::new(Uuid::from_u128(0x9000_0000 + u128::from(number)))
+}
+
+#[derive(Clone)]
+pub(crate) struct ServerSpace {
+    pub(crate) chain: SpaceChain,
+    pub(crate) feed: Feed,
+    pub(crate) entries: Vec<SpaceEntry>,
+    pub(crate) log: Vec<CommitPush>,
+    pub(crate) envelopes: BTreeMap<RecordId, RecordEnvelope>,
+    pub(crate) records_key: u8,
+}
+
+/// What the server stores of one account. Cloned to restore or to fork.
+#[derive(Clone)]
+pub(crate) struct State {
+    pub(crate) account_id: AccountId,
+    /// The device that made the account.
+    owner: u8,
+    pub(crate) identity: IdentityChain,
+    pub(crate) entries: Vec<IdentityEntry>,
+    pub(crate) spaces: BTreeMap<SpaceId, ServerSpace>,
+    /// Signing keys of the devices and of recovery, as text: the double writes
+    /// for them.
+    keys: BTreeMap<u8, String>,
+    recovery: String,
+    sessions: HashMap<String, LoginSigner>,
+    issued: u64,
+}
+
+pub(crate) fn device_id(device: u8) -> DeviceId {
+    DeviceId::new(id(device))
+}
+
+impl State {
+    fn new(owner: u8) -> Self {
+        let account_id = AccountId::new(id(0xaa));
+        let recovery = RecoveryPhrase::generate().unwrap();
+        let recovery_keys = recovery.recovery_keys().unwrap();
+        let laptop = DeviceKeys::generate().unwrap();
+        let entry = UnacceptedIdentityEntry {
+            seq: 1,
+            prev: Hash::ZERO,
+            signer: Signer::Device {
+                device_id: device_id(owner),
+            },
+            created_at_ms: 0,
+            op: UnacceptedOp::Genesis {
+                first_device: laptop.entry(device_id(owner)),
+                recovery_sign_public: recovery_keys.sign_public(),
+                recovery_kem_public: recovery_keys.kem_public(),
+            },
+        };
+        let acceptance = recovery_keys.sign(&entry.acceptance_input(&account_id).unwrap());
+        let unsigned = entry.with_acceptance(acceptance);
+        let signature = laptop.sign(&unsigned.signature_input(&account_id).unwrap());
+        let genesis = unsigned.with_signature(signature);
+
+        Self {
+            account_id,
+            owner,
+            identity: IdentityChain::genesis(account_id, &genesis).unwrap(),
+            entries: vec![genesis],
+            spaces: BTreeMap::new(),
+            keys: BTreeMap::from([(owner, laptop.export().to_string())]),
+            recovery: recovery.words().to_string(),
+            sessions: HashMap::new(),
+            issued: 0,
+        }
+    }
+
+    pub(crate) fn keys(&self, device: u8) -> DeviceKeys {
+        DeviceKeys::import(&self.keys[&device]).unwrap()
+    }
+
+    pub(crate) fn recovery_keys(&self) -> RecoveryKeys {
+        RecoveryPhrase::parse(&self.recovery)
+            .unwrap()
+            .recovery_keys()
+            .unwrap()
+    }
+
+    pub(crate) fn device_entry(&self, device: u8) -> DeviceEntry {
+        self.keys(device).entry(device_id(device))
+    }
+
+    /// The next identity entry signed by `signer`, not applied.
+    pub(crate) fn identity_entry(&self, signer: u8, op: IdentityOp) -> IdentityEntry {
+        let head = self.identity.head();
+        let unsigned = UnsignedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Device {
+                device_id: device_id(signer),
+            },
+            created_at_ms: 0,
+            op,
+        };
+        let signature = self
+            .keys(signer)
+            .sign(&unsigned.signature_input(&self.account_id).unwrap());
+
+        unsigned.with_signature(signature)
+    }
+
+    fn append_identity(&mut self, signer: u8, op: IdentityOp) {
+        let entry = self.identity_entry(signer, op);
+        self.apply_identity(entry);
+    }
+
+    fn apply_identity(&mut self, entry: IdentityEntry) {
+        self.identity.extend(&entry).unwrap();
+        self.entries.push(entry);
+    }
+
+    pub(crate) fn add_device(&mut self, device: u8) {
+        let keys = DeviceKeys::generate().unwrap();
+        self.keys.insert(device, keys.export().to_string());
+        let device = self.device_entry(device);
+        self.append_identity(self.owner, IdentityOp::AddDevice { device });
+    }
+
+    /// Adds a device as the holder of the recovery phrase does.
+    pub(crate) fn add_device_by_recovery(&mut self, device: u8) {
+        let keys = DeviceKeys::generate().unwrap();
+        self.keys.insert(device, keys.export().to_string());
+        let head = self.identity.head();
+        let unsigned = UnsignedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Recovery,
+            created_at_ms: 0,
+            op: IdentityOp::AddDevice {
+                device: self.device_entry(device),
+            },
+        };
+        let signature = self
+            .recovery_keys()
+            .sign(&unsigned.signature_input(&self.account_id).unwrap());
+        self.apply_identity(unsigned.with_signature(signature));
+    }
+
+    /// The laptop sets a new recovery phrase.
+    pub(crate) fn change_phrase(&mut self) {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let keys = phrase.recovery_keys().unwrap();
+        let head = self.identity.head();
+        let entry = UnacceptedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Device {
+                device_id: device_id(1),
+            },
+            created_at_ms: 0,
+            op: UnacceptedOp::SetRecovery {
+                recovery_sign_public: keys.sign_public(),
+                recovery_kem_public: keys.kem_public(),
+            },
+        };
+        let acceptance = keys.sign(&entry.acceptance_input(&self.account_id).unwrap());
+        let unsigned = entry.with_acceptance(acceptance);
+        let signature = self
+            .keys(1)
+            .sign(&unsigned.signature_input(&self.account_id).unwrap());
+        self.recovery = phrase.words().to_string();
+        self.apply_identity(unsigned.with_signature(signature));
+    }
+
+    /// An account the server makes up under the same id, with a device of the
+    /// real one in it, by its true public keys.
+    pub(crate) fn invented_with(device: DeviceEntry) -> Self {
+        let mut invented = Self::new(9);
+        invented.append_identity(9, IdentityOp::AddDevice { device });
+        invented.create_space(0x11);
+        invented
+    }
+
+    pub(crate) fn cutoffs(&self) -> Vec<SpaceCutoff> {
+        self.spaces
+            .iter()
+            .map(|(space_id, space)| {
+                let (chain, feed) = (space.chain.head(), space.feed.head());
+                SpaceCutoff {
+                    space_id: *space_id,
+                    last_space_seq: chain.seq,
+                    last_space_head: chain.hash,
+                    last_feed_seq: feed.seq,
+                    last_feed_head: feed.hash,
+                }
+            })
+            .collect()
+    }
+
+    /// Revokes a device of an invented account, with a wipe order.
+    pub(crate) fn revoke_wiping(&mut self, device: DeviceId, cutoffs: Vec<SpaceCutoff>) {
+        let op = IdentityOp::RevokeDevice {
+            device_id: device,
+            wipe: true,
+            cutoffs,
+        };
+        self.append_identity(self.owner, op);
+    }
+
+    pub(crate) fn revoke(&mut self, device: u8, cutoffs: Vec<SpaceCutoff>) {
+        let op = IdentityOp::RevokeDevice {
+            device_id: device_id(device),
+            wipe: false,
+            cutoffs,
+        };
+        self.append_identity(self.owner, op);
+    }
+
+    fn author(&self, writer: u8) -> Author {
+        let head = self.identity.head();
+        Author {
+            account_id: self.account_id,
+            device_id: device_id(writer),
+            identity_seq: head.seq,
+            identity_head: head.hash,
+        }
+    }
+
+    pub(crate) fn space_entry(
+        &self,
+        space_id: SpaceId,
+        at: Head,
+        writer: u8,
+        op: SpaceOp,
+    ) -> SpaceEntry {
+        let unsigned = UnsignedSpaceEntry {
+            seq: at.seq + 1,
+            prev: at.hash,
+            author: self.author(writer),
+            created_at_ms: 0,
+            op,
+        };
+        let signature = self
+            .keys(writer)
+            .sign(&unsigned.signature_input(&space_id).unwrap());
+
+        unsigned.with_signature(signature)
+    }
+
+    pub(crate) fn create_space(&mut self, byte: u8) -> SpaceId {
+        let space_id = SpaceId::new(id(byte));
+        let create = self.space_entry(
+            space_id,
+            Head {
+                seq: 0,
+                hash: Hash::ZERO,
+            },
+            self.owner,
+            SpaceOp::Create {},
+        );
+        let chain =
+            SpaceChain::open(space_id, std::slice::from_ref(&create), &self.identity).unwrap();
+        let space = ServerSpace {
+            feed: Feed::new(&chain),
+            chain,
+            entries: vec![create],
+            log: Vec::new(),
+            envelopes: BTreeMap::new(),
+            records_key: RECORDS_KEY,
+        };
+        self.spaces.insert(space_id, space);
+        self.introduce(space_id, RECORDS_KEY, KeyPurpose::Records);
+        self.introduce(space_id, IDS_KEY, KeyPurpose::RecordIds);
+        space_id
+    }
+
+    pub(crate) fn introduce(&mut self, space_id: SpaceId, key: u8, purpose: KeyPurpose) {
+        let op = SpaceOp::IntroduceKey {
+            key_id: KeyId::new(id(key)),
+            purpose,
+            commitment: KeyCommitment::new([key; 32]),
+        };
+        let head = self.spaces[&space_id].chain.head();
+        let entry = self.space_entry(space_id, head, self.owner, op);
+        let space = self.spaces.get_mut(&space_id).unwrap();
+        space
+            .chain
+            .extend(std::slice::from_ref(&entry), &self.identity)
+            .unwrap();
+        space.entries.push(entry);
+        if purpose == KeyPurpose::Records {
+            space.records_key = key;
+        }
+    }
+
+    pub(crate) fn envelope(
+        &self,
+        space_id: SpaceId,
+        writer: u8,
+        record: u32,
+        version: u64,
+    ) -> RecordEnvelope {
+        let unsigned = UnsignedRecordEnvelope {
+            suite: Suite::V1,
+            record_id: record_id(record),
+            version,
+            key_id: KeyId::new(id(self.spaces[&space_id].records_key)),
+            deleted: false,
+            account_id: self.account_id,
+            device_id: device_id(writer),
+            nonce: Nonce::new([7; 24]),
+            ciphertext: Ciphertext::new(vec![version as u8; 16 + 256]),
+        };
+        let signature = self
+            .keys(writer)
+            .sign(&unsigned.signature_input(&space_id).unwrap());
+
+        unsigned.with_signature(signature)
+    }
+
+    /// The next push of `writer`, not applied and not checked.
+    pub(crate) fn next_push(&self, space_id: SpaceId, writer: u8, record: u32) -> CommitPush {
+        let space = &self.spaces[&space_id];
+        let version = space
+            .feed
+            .record(&record_id(record))
+            .map_or(1, |known| known.version + 1);
+        let envelope = self.envelope(space_id, writer, record, version);
+        let reference = RecordRef {
+            record_id: envelope.record_id,
+            version,
+            envelope_hash: Hash::new(
+                Sha256::digest(envelope.hash_input(&space_id).unwrap()).into(),
+            ),
+        };
+        let (feed, chain) = (space.feed.head(), space.chain.head());
+        let unsigned = UnsignedCommit {
+            seq: feed.seq + 1,
+            prev: feed.hash,
+            author: self.author(writer),
+            space_seq: chain.seq,
+            space_head: chain.hash,
+            created_at_ms: 0,
+            records: vec![reference],
+        };
+        let signature: Signature = self
+            .keys(writer)
+            .sign(&unsigned.signature_input(&space_id).unwrap());
+
+        CommitPush {
+            commit: unsigned.with_signature(signature),
+            records: vec![envelope],
+        }
+    }
+
+    /// Applies the next commit of `writer` to `record` as a reader would, which
+    /// lets a test store what a server must refuse to a device without keys.
+    pub(crate) fn commit(&mut self, space_id: SpaceId, writer: u8, record: u32) {
+        let push = self.next_push(space_id, writer, record);
+        let space = self.spaces.get_mut(&space_id).unwrap();
+        space
+            .feed
+            .apply(
+                std::slice::from_ref(&push.commit),
+                &space.chain,
+                &self.identity,
+            )
+            .unwrap();
+        for envelope in &push.records {
+            space.envelopes.insert(envelope.record_id, envelope.clone());
+        }
+        space.log.push(push);
+    }
+
+    fn login(&mut self, request: &Request, origin: &dbflux_sync_protocol::Origin) -> Reply {
+        let login: Login = serde_json::from_slice(&request.body).unwrap();
+        let Ok(signer) = verify_login(&login, origin, &self.identity) else {
+            return Reply::error(401, "login_failed");
+        };
+        self.issued += 1;
+        let token = format!("secret-token-{}", self.issued);
+        self.sessions.insert(token.clone(), signer);
+        Reply::json(json!({"token": token, "expires_at_ms": 1}))
+    }
+
+    /// Ends every session, as an hour passing would.
+    pub(crate) fn expire_sessions(&mut self) {
+        self.sessions.clear();
+    }
+
+    fn answer(&mut self, request: &Request, origin: &dbflux_sync_protocol::Origin) -> Reply {
+        match (request.method.as_str(), request.segments().as_slice()) {
+            ("POST", ["v1", "challenges"]) => Reply::json(json!({
+                "account_id": self.account_id,
+                "challenge": Challenge::new([3; 32]),
+            })),
+            ("POST", ["v1", "sessions"]) => self.login(request, origin),
+            _ => self.answer_session(request),
+        }
+    }
+
+    fn answer_session(&mut self, request: &Request) -> Reply {
+        let signer = request
+            .bearer
+            .as_ref()
+            .and_then(|token| self.sessions.get(token))
+            .and_then(|signer| signer.now(&self.identity));
+        let Some(signer) = signer else {
+            return Reply::error(401, "session_required");
+        };
+        let segments = request.segments();
+
+        if let ("GET", ["v1", "identity"]) = (request.method.as_str(), segments.as_slice()) {
+            return page("entries", &self.entries, request.after());
+        }
+        if !matches!(signer, LoginSigner::ActiveDevice(_)) {
+            return Reply::error(403, "not_allowed");
+        }
+
+        match (request.method.as_str(), segments.as_slice()) {
+            ("GET", ["v1", "heads"]) => self.heads(),
+            ("GET", ["v1", "spaces", space, "entries"]) => {
+                page("entries", &self.space(space).entries, request.after())
+            }
+            ("GET", ["v1", "spaces", space, "commits"]) => {
+                let commits: Vec<_> = self
+                    .space(space)
+                    .log
+                    .iter()
+                    .map(|push| push.commit.clone())
+                    .collect();
+                page("commits", &commits, request.after())
+            }
+            ("POST", ["v1", "spaces", space, "envelopes", "read"]) => {
+                let ids: Vec<RecordId> =
+                    serde_json::from_value(request.json()["record_ids"].clone()).unwrap();
+                let held = &self.space(space).envelopes;
+                let records: Vec<_> = ids.iter().filter_map(|id| held.get(id)).collect();
+                Reply::json(json!({ "records": records }))
+            }
+            _ => Reply::error(404, "not_found"),
+        }
+    }
+
+    fn space(&self, text: &str) -> &ServerSpace {
+        &self.spaces[&SpaceId::new(Uuid::parse_str(text).unwrap())]
+    }
+
+    fn heads(&self) -> Reply {
+        let spaces: Vec<Value> = self
+            .spaces
+            .iter()
+            .map(|(space_id, space)| {
+                json!({
+                    "space_id": space_id,
+                    "space_head": space.chain.head(),
+                    "feed_head": space.feed.head(),
+                })
+            })
+            .collect();
+
+        Reply::json(json!({"identity_head": self.identity.head(), "spaces": spaces}))
+    }
+}
+
+fn page<T: serde::Serialize>(name: &str, list: &[T], after: u64) -> Reply {
+    let start = (after as usize).min(list.len());
+    let items: Vec<_> = list[start..].iter().take(100).collect();
+
+    Reply::json(json!({ name: items }))
+}
+
+type Tamper = Box<dyn FnMut(&mut State, &Request, Reply) -> Reply + Send>;
+
+/// The double: honest state behind HTTP, and a hook that makes it lie.
+#[derive(Clone)]
+pub(crate) struct Honest {
+    pub(crate) state: Arc<Mutex<State>>,
+    tamper: Arc<Mutex<Option<Tamper>>>,
+}
+
+pub(crate) struct World {
+    pub(crate) server: TestServer,
+    pub(crate) honest: Honest,
+    pub(crate) space: SpaceId,
+    pub(crate) store: MemoryStore,
+}
+
+impl World {
+    /// An account with a laptop (device 1), a phone (device 2) and one space.
+    pub(crate) fn new() -> Self {
+        let mut state = State::new(1);
+        state.add_device(2);
+        let space = state.create_space(0x11);
+        let honest = Honest {
+            state: Arc::new(Mutex::new(state)),
+            tamper: Arc::default(),
+        };
+        let double = honest.clone();
+        let origin = Arc::new(std::sync::OnceLock::new());
+        let bound = Arc::clone(&origin);
+        let server = TestServer::start(move |request| {
+            let mut state = double.state.lock().unwrap();
+            let reply = state.answer(request, bound.get().unwrap());
+            match double.tamper.lock().unwrap().as_mut() {
+                Some(tamper) => tamper(&mut state, request, reply),
+                None => reply,
+            }
+        });
+        origin.set(server.origin.clone()).unwrap();
+
+        Self {
+            server,
+            honest,
+            space,
+            store: MemoryStore::default(),
+        }
+    }
+
+    pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.honest.state.lock().unwrap()
+    }
+
+    pub(crate) fn tamper(
+        &self,
+        tamper: impl FnMut(&mut State, &Request, Reply) -> Reply + Send + 'static,
+    ) {
+        *self.honest.tamper.lock().unwrap() = Some(Box::new(tamper));
+    }
+
+    pub(crate) fn honest_again(&self) {
+        *self.honest.tamper.lock().unwrap() = None;
+    }
+
+    pub(crate) fn commit(&self, writer: u8, record: u32) {
+        let space = self.space;
+        self.state().commit(space, writer, record);
+    }
+
+    pub(crate) fn session(&self, device: u8) -> Session {
+        let state = self.state();
+        let signer = SignerKeys::Device {
+            device_id: device_id(device),
+            keys: state.keys(device),
+        };
+        let client = Client::new(self.server.origin.clone()).unwrap();
+
+        Session::new(client, state.account_id, signer)
+    }
+
+    pub(crate) fn open(&self, device: u8) -> Result<Replica<MemoryStore>, crate::OpenError> {
+        let (account_id, entry) = {
+            let state = self.state();
+            (state.account_id, state.device_entry(device))
+        };
+
+        Replica::open(
+            account_id,
+            entry,
+            Some(self.anchor(device)),
+            self.store.clone(),
+        )
+    }
+
+    /// The anchor a device would hold: the laptop made the account, the others
+    /// were approved by it.
+    pub(crate) fn anchor(&self, device: u8) -> Anchor {
+        if device == 1 {
+            Anchor::created(self.state().entries[0].clone())
+        } else {
+            Anchor::joined(self.reply())
+        }
+    }
+
+    /// The enrollment reply at the server's current heads.
+    pub(crate) fn reply(&self) -> EnrollmentReply {
+        let state = self.state();
+        let spaces = state
+            .spaces
+            .iter()
+            .map(|(space_id, space)| SpaceHeads {
+                space_id: *space_id,
+                space_head: space.chain.head(),
+                feed_head: space.feed.head(),
+            })
+            .collect();
+
+        EnrollmentReply {
+            account_id: state.account_id,
+            identity_head: state.identity.head(),
+            spaces,
+        }
+    }
+
+    /// The laptop's replica and session.
+    pub(crate) fn laptop(&self) -> (Replica<MemoryStore>, Session) {
+        (self.open(1).unwrap(), self.session(1))
+    }
+}
