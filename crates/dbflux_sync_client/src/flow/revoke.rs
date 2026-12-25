@@ -8,17 +8,27 @@
 //!
 //! A server deletes every wrap the revoked device sent. So this device also
 //! wraps to itself each key it got from that device only, and nothing of the
-//! account is wrapped to the target while its revocation is saved.
+//! account is wrapped to the target while its revocation is saved. The keys it
+//! does not hold are listed in [`Revoked::unopened`].
 //!
 //! The revocation is done when the verified chain has it, whoever signed it,
 //! and no answer of a server says so. One save then forgets it and makes a
-//! rotation of every space due: see [`rotate`](super::rotate). The devices the
-//! target added stay, each to be revoked by a decision of its own, and if it
-//! set the words in force the person is told to change them.
+//! rotation of every space due: see [`rotate`](super::rotate). The devices that
+//! descend from the target stay, each to be revoked by a decision of its own,
+//! and if it or one of them set the words in force the person is told to change
+//! them: see [`Left`], which [`left_by`] gives again at any time.
 //!
 //! A server can store an entry whose answer never arrived, so a revocation that
 //! was sent and not refused is forgotten only once the chain is past its place.
-//! One refused over keys, which the next pull does not show, can be cancelled.
+//! A refused one can be cancelled.
+//!
+//! A run is bounded. If others wrote while it ran, it ends in
+//! [`FlowError::StillChanging`] and is run again: a target that writes is held
+//! by the server once late writes or missing recovery keys are the only fault of
+//! an entry, and stops at the quota of its day at the latest. A refusal with
+//! nothing moving is given as it is.
+//!
+//! One value of a revocation lives at a time in a process.
 
 use dbflux_sync_crypto::DeviceKeys;
 use dbflux_sync_protocol::{DeviceId, IdentityEntry, IdentityOp, Signer, SpaceCutoff};
@@ -26,8 +36,12 @@ use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FlowError, Host, LostKey, Member, build::identity_entry, change::by_space, pull,
-    wrap::wrap_before_revoking,
+    FlowError, Host, LostKey, Member, Running,
+    build::identity_entry,
+    change::by_space,
+    pull,
+    rotate::all_heads,
+    wrap::{held_keys, wrap_before_revoking},
 };
 use crate::{
     client::IdentityAppend,
@@ -38,7 +52,8 @@ use crate::{
 };
 
 /// How often the entry is sent in one run: a target that keeps writing is held
-/// after the first refusal, and keys to give up take two more.
+/// after the first refusal, and each change of which keys are named takes up to
+/// two more.
 const SENDS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,16 +64,24 @@ pub(crate) struct RevocationRecord {
     /// Keys the person decided to give up.
     given_up: Vec<LostKey>,
     /// The seq of an entry that was sent and may still be stored.
-    sent: Option<u64>,
+    pub(crate) sent: Option<u64>,
 }
 
 /// What a device leaves behind that revoking it does not undo.
+///
+/// The chain says who added whom, not who holds a device. To tell the person
+/// fairly: a device here may be their own, added by a device that was stolen
+/// later or added one of their own, also this one. So each is shown to be
+/// recognised, never as hostile. A device that the 24 words added descends from
+/// no device and is not here: if `set_words`, whoever knows the words may have
+/// added one, so the whole list is to be looked at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Left {
-    /// Devices it added that are still active: whoever held it can use them.
+    /// Active devices that descend from it: it added them, or a device that
+    /// does, whether that one is still active or not.
     pub added: Vec<DeviceId>,
-    /// It set the words in force: a person who did not make that change has to
-    /// change them.
+    /// It, or a device that descends from it, set the words in force: a person
+    /// who did not make that change has to change them.
     pub set_words: bool,
 }
 
@@ -70,12 +93,15 @@ pub struct Revoked {
     /// What the chain orders, which another device may have decided.
     pub wipe: bool,
     pub left: Left,
+    /// Keys that are not retired and this device cannot open.
+    pub unopened: Vec<LostKey>,
 }
 
 /// The device to revoke, before the person decides. Dropping this changes
 /// nothing.
 pub struct Asking {
     host: Host,
+    member: Member,
     target: DeviceId,
     left: Left,
 }
@@ -88,13 +114,15 @@ impl Asking {
     /// The person decided. An approval of this device that is still saved is
     /// over.
     pub fn revoke(self, wipe: bool) -> Result<Revoking, FlowError> {
+        let running =
+            Running::claim_revocation(self.member.device_id).ok_or(FlowError::RevocationPending)?;
         let record = RevocationRecord {
             target: self.target,
             wipe,
             given_up: Vec::new(),
             sent: None,
         };
-        self.host.update(|saved| {
+        self.host.update_member(self.member, |saved| {
             if saved.revocation.is_some() {
                 return Err(FlowError::RevocationPending);
             }
@@ -107,8 +135,10 @@ impl Asking {
 
         Ok(Revoking {
             host: self.host,
+            member: self.member,
             record,
             told: Vec::new(),
+            running: Some(running),
         })
     }
 }
@@ -121,7 +151,7 @@ pub fn start<S: CopyStore>(
     session: &mut Session,
 ) -> Result<Asking, FlowError> {
     let saved = host.saved()?;
-    let member = saved.member.ok_or(FlowError::NotMember)?;
+    let member = saved.staying()?;
     if target == member.device_id {
         return Err(FlowError::OwnDevice);
     }
@@ -138,26 +168,66 @@ pub fn start<S: CopyStore>(
     }
     let left = left_by(identity, target);
 
-    Ok(Asking { host, target, left })
+    Ok(Asking {
+        host,
+        member,
+        target,
+        left,
+    })
+}
+
+/// What [`resumed`] finds.
+#[derive(Debug)]
+pub enum Pending {
+    /// No revocation is saved.
+    Nothing,
+    /// A revocation of this process is at work: go on with that value.
+    Running,
+    Revocation(Box<Revoking>),
 }
 
 /// The revocation that is saved, if there is one. Call it at start.
-pub fn resumed(host: Host) -> Result<Option<Revoking>, FlowError> {
-    let record = host.saved()?.revocation;
+pub fn resumed(host: Host) -> Result<Pending, FlowError> {
+    let saved = host.saved()?;
+    if saved.member.is_none() {
+        return Ok(Pending::Nothing);
+    }
+    let member = saved.staying()?;
+    let Some(running) = Running::claim_revocation(member.device_id) else {
+        return Ok(Pending::Running);
+    };
+    // Read after the claim: the value that held it may have just gone on.
+    let Some(record) = host.saved_for(member)?.revocation else {
+        return Ok(Pending::Nothing);
+    };
 
-    Ok(record.map(|record| Revoking {
+    Ok(Pending::Revocation(Box::new(Revoking {
         host,
+        member,
         record,
         told: Vec::new(),
-    }))
+        running: Some(running),
+    })))
 }
 
 /// A revocation the person asked for.
 pub struct Revoking {
     host: Host,
+    member: Member,
     record: RevocationRecord,
     /// The keys last reported and not given up.
     told: Vec<LostKey>,
+    /// Given back once the chain has the revocation.
+    running: Option<Running>,
+}
+
+/// Which keys the next entry names as given up.
+struct Naming {
+    /// Those the server last said recovery would lose.
+    missing: Vec<SpaceKeys>,
+    /// Also those the person gave up, until the server refuses such an entry: a
+    /// key may have got a wrap meanwhile.
+    given_up: bool,
 }
 
 impl Revoking {
@@ -178,79 +248,90 @@ impl Revoking {
         replica: &mut Replica<S>,
         session: &mut Session,
     ) -> Result<Revoked, FlowError> {
-        let member = self.host.saved()?.member.ok_or(FlowError::NotMember)?;
-        let keys = self.host.member_keys(member)?;
-        let mut missing = Vec::new();
+        self.host.saved_for(self.member)?;
+        let keys = self.host.member_keys(self.member)?;
+        let mut naming = Naming {
+            missing: Vec::new(),
+            given_up: true,
+        };
         let mut refused = ApiError::Server(ServerFault::Unexpected);
         let mut taken = false;
+        let mut read = None;
+        let mut moved = false;
 
         for send in 0..=SENDS {
             let revoked = matches!(replica.pull(session)?, Pulled::Revoked(_));
             if revoked {
                 return Err(FlowError::Revoked);
             }
-            if let Some(done) = self.settle(replica)? {
+            let heads = all_heads(replica);
+            moved |= read.as_ref().is_some_and(|before| *before != heads);
+            read = Some(heads);
+            if let Some(done) = self.settle(&keys, replica, session)? {
                 return Ok(done);
             }
             // A write the server took and does not show.
             if taken {
                 return Err(ApiError::Server(ServerFault::Unexpected).into());
             }
-            if self.host.saved()?.revocation.map(|held| held.target) != Some(self.record.target) {
+            let saved = self.host.saved_for(self.member)?.revocation;
+            if saved.map(|held| held.target) != Some(self.record.target) {
                 return Err(FlowError::InProgress);
             }
             if send == SENDS {
                 break;
             }
-            match self.send(member, &keys, &missing, replica, session) {
+            match self.send(&keys, &mut naming, replica, session) {
                 Ok(()) => taken = true,
                 // A revocation of this device says why, and the pull verifies it.
                 Err(FlowError::Api(error @ ApiError::Refused(Refusal::NotAllowed))) => {
                     pull(replica, session)?;
                     return Err(error.into());
                 }
-                Err(FlowError::Api(
-                    ref error @ ApiError::Refused(Refusal::RecoveryKeysMissing(ref listed)),
-                )) => {
-                    missing = listed.clone();
-                    refused = error.clone();
-                }
                 // The next round sees what another device did.
                 Err(FlowError::Api(
-                    error @ (ApiError::PullFirst { .. } | ApiError::Refused(Refusal::Rejected)),
-                )) => {
-                    missing.clear();
-                    refused = error;
-                }
+                    error @ (ApiError::PullFirst { .. }
+                    | ApiError::Refused(Refusal::Rejected | Refusal::RecoveryKeysMissing(_))),
+                )) => refused = error,
                 Err(error) => return Err(error),
             }
         }
 
-        Err(refused.into())
+        // Giving up on the revocation is no remedy while others still act.
+        if moved {
+            Err(FlowError::StillChanging)
+        } else {
+            Err(refused.into())
+        }
     }
 
     /// The wraps that recovery and the others need, then the entry. Only keys
-    /// the server said recovery would lose, and the person gave up, are named
-    /// as abandoned.
+    /// the person gave up, or the server said recovery would lose, are named as
+    /// abandoned.
     fn send<S: CopyStore>(
         &mut self,
-        member: Member,
         keys: &DeviceKeys,
-        missing: &[SpaceKeys],
+        naming: &mut Naming,
         replica: &mut Replica<S>,
         session: &mut Session,
     ) -> Result<(), FlowError> {
-        let identity = replica.identity().ok_or(FlowError::NotMember)?;
         let target = self.record.target;
-        let held = wrap_before_revoking(member, keys, target, replica, session)?;
-        let entry = self.sign(replica, identity, member, keys)?;
+        let held = wrap_before_revoking(self.member, keys, target, replica, session)?;
+        // The cutoffs are of what is read now, with nothing between the pull
+        // and the entry: the target can hardly write in between.
+        pull(replica, session)?;
+        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+        if identity.revocation(&target).is_some() {
+            return Ok(());
+        }
+        let entry = self.sign(replica, identity, keys)?;
         identity.clone().extend(&entry)?;
         // Keys this device cannot open may have a wrap to recovery from another
         // device, which only the server knows: it names those that have none.
         let lost: Vec<LostKey> = held
             .lost
             .into_iter()
-            .filter(|key| names(missing, key))
+            .filter(|key| names(&naming.missing, key) || (naming.given_up && self.gives_up(key)))
             .collect();
         self.told = lost
             .iter()
@@ -258,19 +339,36 @@ impl Revoking {
             .copied()
             .collect();
         if !self.told.is_empty() {
-            // The entry sent before was refused and is not in the chain.
-            self.keep(None)?;
             return Err(FlowError::KeysNotHeld(self.told.clone()));
         }
+        // An earlier entry that got no answer stays what may still be stored.
+        let unanswered = self.record.sent;
         self.keep(Some(entry.seq))?;
 
-        session.append_identity(&IdentityAppend {
+        let appended = session.append_identity(&IdentityAppend {
             entry: &entry,
             key_wraps: &[],
             abandoned_keys: &by_space(&lost),
-        })?;
+        });
+        match &appended {
+            Err(ApiError::Refused(Refusal::RecoveryKeysMissing(listed))) => {
+                naming.missing.clone_from(listed);
+            }
+            Err(ApiError::Refused(Refusal::Rejected)) => {
+                naming.missing.clear();
+                naming.given_up = false;
+            }
+            Err(ApiError::PullFirst { .. }) => naming.missing.clear(),
+            _ => {}
+        }
+        if matches!(
+            appended,
+            Err(ApiError::Refused(_) | ApiError::PullFirst { .. })
+        ) {
+            self.keep(unanswered)?;
+        }
 
-        Ok(())
+        Ok(appended?)
     }
 
     /// `revoke_device` after the head, with a cutoff for every space at the
@@ -279,9 +377,9 @@ impl Revoking {
         &self,
         replica: &Replica<S>,
         identity: &IdentityChain,
-        member: Member,
         keys: &DeviceKeys,
     ) -> Result<IdentityEntry, FlowError> {
+        let member = self.member;
         let cutoffs = replica
             .space_ids()
             .filter_map(|space_id| {
@@ -321,33 +419,42 @@ impl Revoking {
     /// Saves what may be stored: the entry about to be sent, or none.
     fn keep(&mut self, sent: Option<u64>) -> Result<(), FlowError> {
         self.record.sent = sent;
-        self.host.update(|saved| match &mut saved.revocation {
-            Some(held) if held.target == self.record.target => {
-                *held = self.record.clone();
-                Ok(())
-            }
-            _ => Err(FlowError::InProgress),
-        })
+        self.host
+            .update_member(self.member, |saved| match &mut saved.revocation {
+                Some(held) if held.target == self.record.target => {
+                    *held = self.record.clone();
+                    Ok(())
+                }
+                _ => Err(FlowError::InProgress),
+            })
     }
 
     /// The end, once the verified chain revokes the target.
-    fn settle<S: CopyStore>(&self, replica: &Replica<S>) -> Result<Option<Revoked>, FlowError> {
+    fn settle<S: CopyStore>(
+        &mut self,
+        keys: &DeviceKeys,
+        replica: &Replica<S>,
+        session: &mut Session,
+    ) -> Result<Option<Revoked>, FlowError> {
         let identity = replica.identity().ok_or(FlowError::NotMember)?;
         let target = self.record.target;
         let Some(revocation) = identity.revocation(&target) else {
             return Ok(None);
         };
         let seq = revocation.seq;
-        self.host.update(|saved| {
+        let unopened = held_keys(replica, session, self.member.device_id, keys)?.lost;
+        self.host.update_member(self.member, |saved| {
             saved.revocation.take_if(|held| held.target == target);
             saved.rotation.get_or_insert_default().account(seq);
             Ok(())
         })?;
+        self.running = None;
 
         Ok(Some(Revoked {
             device_id: target,
             wipe: revocation.wipe,
             left: left_by(identity, target),
+            unopened,
         }))
     }
 
@@ -361,21 +468,23 @@ impl Revoking {
     /// place. `false` if it stays saved.
     pub fn close<S: CopyStore>(self, replica: &Replica<S>) -> Result<bool, FlowError> {
         let identity = replica.identity().ok_or(FlowError::NotMember)?;
-        let dead = identity.revocation(&self.record.target).is_none()
-            && self
-                .record
-                .sent
-                .is_none_or(|seq| identity.head().seq >= seq);
-        if dead {
-            self.host.update(|saved| {
-                saved
-                    .revocation
-                    .take_if(|held| held.target == self.record.target);
-                Ok(())
-            })?;
-        }
+        let target = self.record.target;
+        let in_chain = identity.revocation(&target).is_some();
+        let head = identity.head().seq;
+        let mut stays = false;
+        self.host.update_member(self.member, |saved| {
+            // What is saved says what was sent, not what this value remembers.
+            saved.revocation.take_if(|held| {
+                held.target == target && !in_chain && held.sent.is_none_or(|seq| head >= seq)
+            });
+            stays = saved
+                .revocation
+                .as_ref()
+                .is_some_and(|held| held.target == target);
+            Ok(())
+        })?;
 
-        Ok(dead)
+        Ok(!stays)
     }
 }
 
@@ -385,17 +494,39 @@ fn names(listed: &[SpaceKeys], key: &LostKey) -> bool {
         .any(|space| space.space_id == key.space_id && space.key_ids.contains(&key.key_id))
 }
 
-fn left_by(identity: &IdentityChain, target: DeviceId) -> Left {
-    let by_target = Some(Signer::Device { device_id: target });
+/// What `target` left, by the verified chain. It can be asked at any time, also
+/// when the result of a revocation was lost to a crash.
+pub fn left_by(identity: &IdentityChain, target: DeviceId) -> Left {
+    let setter = match identity.recovery_set_by() {
+        Some(Signer::Device { device_id }) => Some(device_id),
+        _ => None,
+    };
 
     Left {
         added: identity
             .active_devices()
-            .filter(|device| identity.added_by(&device.device_id) == by_target)
             .map(|device| device.device_id)
+            .filter(|device| descends(identity, *device, target))
             .collect(),
-        set_words: identity.recovery_set_by() == by_target,
+        set_words: setter
+            .is_some_and(|setter| setter == target || descends(identity, setter, target)),
     }
+}
+
+/// Whether the additions that led to `device` pass through `ancestor`.
+fn descends(identity: &IdentityChain, mut device: DeviceId, ancestor: DeviceId) -> bool {
+    while let Some(Signer::Device { device_id: adder }) = identity.added_by(&device) {
+        // The first device added itself.
+        if adder == device {
+            break;
+        }
+        if adder == ancestor {
+            return true;
+        }
+        device = adder;
+    }
+
+    false
 }
 
 opaque_debug!(Asking, Revoking);

@@ -6,7 +6,7 @@ use crate::{
     ApiError, Remedy,
     flow::{
         change,
-        leave::{Leaving, forget, revoked, turn_off},
+        leave::{Leaving, cancel, forget, revoked, turn_off},
         resume::{Resumed, resume},
         rotate,
     },
@@ -47,7 +47,7 @@ fn turning_off_passes_the_keys_on_and_leaves_nothing_of_sync() {
 
     let leaving = turning_off(&world, &phone).unwrap();
 
-    assert!(leaving.listed && !leaving.wipe && !leaving.only_words_left);
+    assert!(leaving.listed == Some(true) && !leaving.wipe && !leaving.only_words_left);
     assert_eq!(leaving.unopened, Vec::new());
     assert!(!phone.keyring.names().is_empty(), "nothing is deleted yet");
     leaving.finish(&phone.copy).unwrap();
@@ -172,9 +172,9 @@ fn forgetting_needs_no_server_and_says_what_goes_with_it() {
     assert_eq!(error.remedy(), Remedy::TryAgain);
     let requests = world.server.seen().len();
 
-    let leaving = forget(laptop.host(&world)).unwrap();
+    let leaving = forget(laptop.host(&world), &laptop.copy).unwrap();
 
-    assert!(leaving.listed && !leaving.wipe);
+    assert!(leaving.listed == Some(true) && !leaving.wipe);
     assert!(leaving.unfinished.change && leaving.unfinished.rotation);
     assert_eq!(leaving.unfinished.revocation, Some(target));
     assert_eq!(leaving.unfinished.approval, None);
@@ -223,7 +223,7 @@ fn keys_that_are_gone_leave_only_forgetting() {
 
     assert_eq!(error, FlowError::MemberKeysGone);
     assert_eq!(error.remedy(), Remedy::ForgetAccount);
-    forget(laptop.host(&world))
+    forget(laptop.host(&world), &laptop.copy)
         .unwrap()
         .finish(&laptop.copy)
         .unwrap();
@@ -313,7 +313,7 @@ fn a_revoked_device_deletes_what_is_its_own_and_is_told_about_the_data() {
 
         let leaving = revoked(phone.host(&world), &replica).unwrap();
 
-        assert_eq!((leaving.wipe, leaving.listed), (wipe, false));
+        assert_eq!((leaving.wipe, leaving.listed), (wipe, Some(false)));
         let by = leaving.revoked_by.clone().unwrap();
         let entry = world.state().entries.last().unwrap().clone();
         assert_eq!(
@@ -340,4 +340,193 @@ fn an_answer_of_the_server_alone_deletes_nothing() {
 
     assert_eq!(error, FlowError::NotRevoked);
     assert!(!phone.keyring.names().is_empty());
+}
+
+/// What leaving takes with it changed between the dialog and `finish`.
+#[test]
+fn finish_refuses_what_was_started_since_it_was_told() {
+    let (world, laptop, words) = account();
+    let leaving = turning_off(&world, &laptop).unwrap();
+    pending_change(&world, &laptop, &words);
+
+    let error = leaving.finish(&laptop.copy).unwrap_err();
+
+    assert_eq!(error, FlowError::LeavingChanged);
+    assert_eq!(error.remedy(), Remedy::TryAgain);
+    assert!(!laptop.keyring.names().is_empty());
+    assert!(!laptop.host(&world).saved().unwrap().leaving);
+}
+
+#[test]
+fn finish_refuses_an_approval_started_since_it_was_told() {
+    let (world, laptop, _) = account();
+    let leaving = turning_off(&world, &laptop).unwrap();
+    let (_request, code) = requesting(&world, &Machine::default());
+    comparing(&world, &laptop, &code)
+        .codes_match()
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap();
+
+    leaving.finish(&laptop.copy).unwrap_err();
+
+    assert!(!laptop.keyring.names().is_empty());
+}
+
+#[test]
+fn a_device_that_is_leaving_starts_nothing_else() {
+    let (world, laptop, words) = account();
+    let leaving = turning_off(&world, &laptop).unwrap();
+    laptop.keyring.fail_after(0, Fault::Locked);
+    leaving.finish(&laptop.copy).unwrap_err();
+    laptop.keyring.heal();
+
+    let started = change::start(
+        laptop.host(&world),
+        &words,
+        false,
+        &mut laptop.replica(&world),
+        &mut laptop.session(&world),
+    )
+    .map(drop);
+
+    assert!(started.is_err(), "{started:?}");
+}
+
+#[test]
+fn forgetting_a_device_the_chain_revoked_does_not_say_it_is_listed() {
+    let (world, laptop, phone, _) = with_phone();
+    let target = id_of(&world, &phone);
+    run(&world, &laptop, &mut deciding(&world, &laptop, target)).unwrap();
+    phone.pulled(&world);
+
+    let leaving = forget(phone.host(&world), &phone.copy).unwrap();
+
+    assert_eq!(leaving.listed, None);
+}
+
+#[test]
+fn a_leaving_that_failed_can_be_cancelled_while_the_keys_are_there() {
+    let (world, laptop, words) = account();
+    let leaving = turning_off(&world, &laptop).unwrap();
+    laptop.keyring.fail_after(0, Fault::Locked);
+    leaving.finish(&laptop.copy).unwrap_err();
+    laptop.keyring.heal();
+    let started = change::start(
+        laptop.host(&world),
+        &words,
+        false,
+        &mut laptop.replica(&world),
+        &mut laptop.session(&world),
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(started, FlowError::Leaving);
+    assert_eq!(started.remedy(), Remedy::FinishLeaving);
+
+    assert!(cancel(&laptop.host(&world)).unwrap());
+
+    let resumed = resume(laptop.host(&world), &laptop.copy).unwrap();
+    assert!(matches!(resumed, Resumed::Member(_)), "{resumed:?}");
+    turning_off(&world, &laptop).unwrap();
+}
+
+#[test]
+fn a_leaving_without_keys_cannot_be_cancelled_and_is_finished() {
+    let (world, laptop, _) = account();
+    let leaving = turning_off(&world, &laptop).unwrap();
+    laptop.copy.fail_clears(true);
+    leaving.finish(&laptop.copy).unwrap_err();
+
+    // The keys go first: nothing that opens the account outlives the decision.
+    assert_eq!(laptop.keyring.names(), Vec::<String>::new());
+    assert_ne!(laptop.copy.messages(), Messages::default());
+    assert!(!cancel(&laptop.host(&world)).unwrap());
+    laptop.copy.fail_clears(false);
+    resume(laptop.host(&world), &laptop.copy).unwrap();
+    assert_nothing_left(&world, &laptop);
+}
+
+/// Every flow of a member, on a device that is leaving.
+#[test]
+fn no_flow_of_the_account_goes_on_while_leaving() {
+    let (world, laptop, phone, _) = with_phone();
+    let target = id_of(&world, &phone);
+    let asking = crate::flow::revoke::start(
+        laptop.host(&world),
+        target,
+        &mut laptop.replica(&world),
+        &mut laptop.session(&world),
+    )
+    .unwrap();
+    let mut replica = laptop.replica(&world);
+    let mut session = laptop.session(&world);
+    let leaving = forget(laptop.host(&world), &laptop.copy).unwrap();
+    laptop.keyring.fail_after(0, Fault::Locked);
+    leaving.finish(&laptop.copy).unwrap_err();
+    laptop.keyring.heal();
+    let saved = laptop.flows.json();
+    let host = || laptop.host(&world);
+    let requests = world.server.seen().len();
+
+    let refused = [
+        asking.revoke(false).map(drop),
+        crate::flow::revoke::resumed(host()).map(drop),
+        rotate::resumed(host()).map(drop),
+        change::resumed(host()).map(drop),
+        rotate::start(host(), rotate::Scope::Account, &mut replica, &mut session).map(drop),
+        crate::flow::wrap::wrap_missing(&host(), &mut replica, &mut session).map(drop),
+        turn_off(host(), &mut replica, &mut session).map(drop),
+        crate::flow::approve::start(host(), &mut session, "").map(drop),
+    ];
+
+    for (at, result) in refused.into_iter().enumerate() {
+        assert_eq!(result, Err(FlowError::Leaving), "{at}");
+    }
+    assert_eq!(laptop.flows.json(), saved);
+    assert_eq!(world.server.seen().len(), requests);
+    forget(host(), &laptop.copy)
+        .unwrap()
+        .finish(&laptop.copy)
+        .unwrap();
+    assert_nothing_left(&world, &laptop);
+}
+
+#[test]
+fn a_leaving_of_another_account_deletes_nothing() {
+    let (world, laptop, _) = account();
+    let old = turning_off(&world, &laptop).unwrap();
+    forget(laptop.host(&world), &laptop.copy)
+        .unwrap()
+        .finish(&laptop.copy)
+        .unwrap();
+    let other = World::empty();
+    create(&other, &laptop);
+
+    let error = old.finish(&laptop.copy).unwrap_err();
+
+    assert_eq!(error, FlowError::NotMember);
+    assert!(!laptop.keyring.names().is_empty());
+    assert_ne!(laptop.copy.messages(), Messages::default());
+    assert!(!laptop.host(&other).saved().unwrap().leaving);
+}
+
+#[test]
+fn a_stopped_change_is_part_of_what_the_person_is_told() {
+    let (world, laptop, words) = account();
+    let told = turning_off(&world, &laptop).unwrap();
+    assert!(!told.unfinished.stopped_change);
+    pending_change(&world, &laptop, &words);
+    match change::resumed(laptop.host(&world)).unwrap() {
+        change::Pending::Change(changing) => changing.close().unwrap(),
+        found => panic!("expected the change: {found:?}"),
+    }
+
+    assert_eq!(
+        told.finish(&laptop.copy).unwrap_err(),
+        FlowError::LeavingChanged
+    );
+    let again = forget(laptop.host(&world), &laptop.copy).unwrap();
+    assert!(again.unfinished.stopped_change);
+    again.finish(&laptop.copy).unwrap();
+    assert_nothing_left(&world, &laptop);
 }

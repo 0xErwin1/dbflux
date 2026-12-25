@@ -95,6 +95,9 @@
 //! value of it lives at a time in a process: meanwhile [`change::start`] and
 //! [`change::resumed`] say that it runs.
 //!
+//! The value of a flow of a member can outlive the account it was made for. It
+//! then writes nothing into the store and gets [`FlowError::NotMember`].
+//!
 //! | Cut | Saved | Server | The next start |
 //! |---|---|---|---|
 //! | Before the entry is signed | nothing | nothing | The present words are in force: start again |
@@ -126,26 +129,32 @@
 //! ## Revoke
 //!
 //! One revocation is saved at a time, from the decision of the person until the
-//! verified chain has it. It is never taken from the answer of a server.
+//! verified chain has it. It is never taken from the answer of a server. One
+//! value of it lives at a time in a process: meanwhile [`revoke::resumed`] gives
+//! [`revoke::Pending::Running`].
 //!
 //! | Cut | Saved | Server | The next start |
 //! |---|---|---|---|
 //! | Before the decision | nothing | nothing | Nothing to do |
 //! | At the wraps | the decision | maybe some wraps | [`revoke::resumed`] sends them again, then the entry |
 //! | Saved, at the entry | the decision, the entry's seq | maybe the revocation | Pulls: done if the chain has it, else signs again with new cutoffs |
-//! | After the chain has it | the decision, or the rotation | revoked | One save forgets the decision and makes the rotation due |
+//! | The entry was refused | the decision, and the seq of an earlier unanswered one | nothing of this one | Signs again |
+//! | After the chain has it | the decision, or the rotation | revoked | One save forgets the decision and makes the rotation due. [`revoke::left_by`] says again what the device left |
 //! | [`revoke::Revoking::close`] | nothing, or the decision while an unanswered entry may still be stored | unchanged | The same |
 //!
 //! ## Turn off
 //!
 //! [`leave::turn_off`] saves nothing: after a cut it is run again. A device is
-//! not revoked by it.
+//! not revoked by it. [`leave::Leaving::finish`] deletes nothing if what is not
+//! finished is no longer what was told. From its save on every other flow of the
+//! account gets [`FlowError::Leaving`].
 //!
 //! | Cut | Keyring | Copy | Saved | The next start |
 //! |---|---|---|---|---|
 //! | While passing the keys on | keys | copy | `member` | A member |
 //! | Before [`leave::Leaving::finish`] saved | keys | copy | `member` | A member |
-//! | While deleting | maybe keys | maybe the copy | `member`, `leaving` | [`resume`] deletes the rest and gives [`Resumed::Nothing`] |
+//! | While deleting, keys still there | keys | copy | `member`, `leaving` | [`resume`] deletes the rest and gives [`Resumed::Nothing`]. [`leave::cancel`] keeps the account instead |
+//! | While deleting, keys gone | nothing | maybe the copy | `member`, `leaving` | [`resume`] deletes the rest; nothing cancels it |
 //!
 //! [`wrap::wrap_missing`] saves nothing: after a cut it is run again, and the
 //! server ignores what it already has.
@@ -227,7 +236,8 @@ pub enum FlowError {
     /// no longer the saved one, or another call is finishing or dropping it.
     #[error("sync is already set up or being set up on this copy")]
     InProgress,
-    /// A rotation found more to do each time it was about to end.
+    /// A rotation found more to do each time it was about to end, or others
+    /// wrote each time a revocation was about to be taken.
     #[error("other devices kept writing: run it again")]
     StillChanging,
     #[error("another approval is not finished")]
@@ -293,6 +303,14 @@ pub enum FlowError {
     AlreadyRevoked,
     #[error("another revocation is not finished")]
     RevocationPending,
+    /// The person chose to leave the account and what this device has of it is
+    /// not deleted yet. See [`leave`].
+    #[error("this device is leaving the account")]
+    Leaving,
+    /// What is not finished here is no longer what the person was told, so
+    /// nothing was deleted: ask for a new [`leave::Leaving`].
+    #[error("what is not finished here changed: look again")]
+    LeavingChanged,
     #[error("a rotation of the keys is not finished")]
     RotationPending,
     /// The verified chain does not revoke this device.
@@ -346,8 +364,11 @@ pub enum Remedy {
     /// Show the keys. The person runs the step on a device that holds them, or
     /// decides to give them up.
     DecideAboutKeys,
-    /// Revoke this device from an active one.
-    Revoke(DeviceId),
+    /// Revoke this device from an active one, and the second one too.
+    Revoke(DeviceId, Option<DeviceId>),
+    /// Call [`resume`], which finishes deleting, or [`leave::cancel`] while the
+    /// keys are there.
+    FinishLeaving,
     /// The space is full. Keep the flow: tell the person, who asks the
     /// operator of the server for room, or deletes something where stored bytes
     /// are what is full. Then run it again.
@@ -382,10 +403,11 @@ impl FlowError {
             | Self::WordsRefused
             | Self::OtherEmail => Remedy::EnterAgain,
             Self::OtherWords => Remedy::EnterAgainOrStartOver,
-            Self::Expired { added: Some(added) }
-            | Self::AnsweredByOther {
-                added: Some(added), ..
-            } => Remedy::Revoke(*added),
+            Self::Expired { added: Some(added) } => Remedy::Revoke(*added, None),
+            Self::AnsweredByOther {
+                added: Some(added),
+                also,
+            } => Remedy::Revoke(*added, *also),
             Self::Expired { added: None }
             | Self::AnsweredByOther { added: None, .. }
             | Self::CodeTaken
@@ -394,7 +416,8 @@ impl FlowError {
             | Self::DeviceRefused
             | Self::WordsChanged
             | Self::KeysGone => Remedy::StartOver,
-            Self::StillChanging => Remedy::TryAgain,
+            Self::StillChanging | Self::LeavingChanged => Remedy::TryAgain,
+            Self::Leaving => Remedy::FinishLeaving,
             Self::InProgress => Remedy::Resume,
             Self::ApprovalPending => Remedy::CloseApproval,
             Self::ChangePending => Remedy::FinishChange,
@@ -452,6 +475,25 @@ pub struct Saved {
 impl Saved {
     pub fn member(&self) -> Option<Member> {
         self.member
+    }
+
+    /// The member, unless this device is leaving the account: then no flow of
+    /// a member goes on.
+    pub(crate) fn staying(&self) -> Result<Member, FlowError> {
+        if self.leaving {
+            return Err(FlowError::Leaving);
+        }
+
+        self.member.ok_or(FlowError::NotMember)
+    }
+
+    /// A value of a flow outlives the account it was made for.
+    fn require(&self, member: Member) -> Result<(), FlowError> {
+        if self.staying()? != member {
+            return Err(FlowError::NotMember);
+        }
+
+        Ok(())
     }
 
     /// The request of an approval that was not finished, and the device it may
@@ -631,6 +673,27 @@ impl Host {
             Ok(()) | Err(KeyringError::NotFound) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// What is saved, while `member` is the member of the store and stays.
+    pub(crate) fn saved_for(&self, member: Member) -> Result<Saved, FlowError> {
+        let saved = self.saved()?;
+        saved.require(member)?;
+
+        Ok(saved)
+    }
+
+    /// [`Host::update`] for a flow of a member: it writes nothing into a store
+    /// whose member is another one or none.
+    pub(crate) fn update_member(
+        &self,
+        member: Member,
+        change: impl FnOnce(&mut Saved) -> Result<(), FlowError>,
+    ) -> Result<(), FlowError> {
+        self.update(|saved| {
+            saved.require(member)?;
+            change(saved)
+        })
     }
 
     /// Changes what is saved. It fails when the store no longer holds what the

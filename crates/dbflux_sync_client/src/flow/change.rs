@@ -192,7 +192,7 @@ pub fn start<S: CopyStore>(
     replica: &mut Replica<S>,
     session: &mut Session,
 ) -> Result<Start, FlowError> {
-    let member = host.saved()?.member.ok_or(FlowError::NotMember)?;
+    let member = host.saved()?.staying()?;
     let Some(running) = Running::claim_change(member.device_id) else {
         return Ok(Start::Running);
     };
@@ -221,7 +221,7 @@ pub fn start<S: CopyStore>(
     let listed = earlier.len();
     earlier.retain(|change| change.may_be_stored(identity));
     if earlier.len() < listed {
-        host.update(|saved| {
+        host.update_member(member, |saved| {
             let changes: Vec<_> = signed(&saved.stopped).collect();
             if let Some(seq) = rotation_floor(&changes, identity) {
                 saved.rotation.get_or_insert_default().account(seq);
@@ -235,6 +235,7 @@ pub fn start<S: CopyStore>(
     let told = held_keys(replica, session, member.device_id, &keys)?.lost;
     let changing = Changing {
         host,
+        member,
         plan,
         phrases: Some(Phrases {
             present,
@@ -260,9 +261,11 @@ pub fn start<S: CopyStore>(
 /// The change that is saved, if there is one. Call it at start, after
 /// [`resume`](super::resume) gave the member.
 pub fn resumed(host: Host) -> Result<Pending, FlowError> {
-    let Some(member) = host.saved()?.member else {
+    let saved = host.saved()?;
+    if saved.member.is_none() {
         return Ok(Pending::Nothing);
-    };
+    }
+    let member = saved.staying()?;
     let Some(running) = Running::claim_change(member.device_id) else {
         return Ok(Pending::Running);
     };
@@ -273,6 +276,7 @@ pub fn resumed(host: Host) -> Result<Pending, FlowError> {
 
     Ok(Pending::Change(Box::new(Changing {
         host,
+        member,
         plan: record.plan,
         phrases: None,
         entry: Some(record.entry.clone()),
@@ -313,6 +317,7 @@ pub struct Changed {
 /// The new words were confirmed.
 pub struct Changing {
     host: Host,
+    member: Member,
     plan: Plan,
     /// `None` after a restart.
     phrases: Option<Phrases>,
@@ -347,8 +352,8 @@ impl Changing {
         replica: &mut Replica<S>,
         session: &mut Session,
     ) -> Result<Changed, FlowError> {
-        let saved = self.host.saved()?;
-        let member = saved.member.ok_or(FlowError::NotMember)?;
+        let member = self.member;
+        let saved = self.host.saved_for(member)?;
         if saved.approval.is_some() {
             return Err(FlowError::ApprovalPending);
         }
@@ -367,7 +372,7 @@ impl Changing {
                 // Nothing was signed, so nothing is left to close.
                 Err(FlowError::WordsChanged) => {
                     if let Some(seq) = floor {
-                        self.host.update(|saved| {
+                        self.host.update_member(member, |saved| {
                             saved.rotation.get_or_insert_default().account(seq);
                             Ok(())
                         })?;
@@ -476,7 +481,7 @@ impl Changing {
             return Ok(());
         }
 
-        self.host.update(|saved| {
+        self.host.update_member(self.member, |saved| {
             let own = saved.change.take_if(|held| {
                 Some(&held.entry) == self.entry.as_ref()
                     || Some(&held.entry) == self.stored.as_ref()
@@ -618,7 +623,7 @@ impl Changing {
         };
         let mut own = false;
         let mut found = None;
-        let kept = self.host.update(|saved| {
+        let kept = self.host.update_member(self.member, |saved| {
             found = saved.change.as_ref().map(|held| held.entry.clone());
             match &found {
                 None if self.stored.is_none() => {}

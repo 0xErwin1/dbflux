@@ -19,6 +19,8 @@ enum Held {
     Step,
     /// For as long as a value that can sign a change of the words lives.
     Change,
+    /// For as long as a value that can sign a revocation lives.
+    Revocation,
 }
 
 pub(crate) struct Running(Held, DeviceId);
@@ -38,6 +40,11 @@ impl Running {
     /// `None` while another value of a change of this device lives.
     pub(crate) fn claim_change(device_id: DeviceId) -> Option<Self> {
         Self::take(Held::Change, device_id)
+    }
+
+    /// `None` while another value of a revocation of this device lives.
+    pub(crate) fn claim_revocation(device_id: DeviceId) -> Option<Self> {
+        Self::take(Held::Revocation, device_id)
     }
 
     fn take(held: Held, device_id: DeviceId) -> Option<Self> {

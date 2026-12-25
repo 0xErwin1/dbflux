@@ -295,9 +295,10 @@ impl State {
         {
             return rejected();
         }
-        let to_devices = wraps
-            .iter()
-            .any(|wrap| matches!(wrap.recipient, KeyRecipient::Device { .. }));
+        // Wraps to recovery and to the sender itself count against no quota.
+        let to_devices = wraps.iter().any(|wrap| {
+            matches!(wrap.recipient, KeyRecipient::Device { device_id, .. } if device_id != device)
+        });
         if to_devices && self.limits.wraps_spent {
             return Reply::error(429, "too_many_requests").header("Retry-After", "3000");
         }
@@ -426,17 +427,20 @@ impl State {
         }
     }
 
-    /// One wrap per key, recipient and sender: the first stored stays.
+    /// One wrap per key, recipient and sender: the first stored stays. A key
+    /// and recipient hold those of at most 32 senders.
     pub(crate) fn store_wraps(&mut self, space_id: SpaceId, wraps: Vec<KeyWrap>) {
         let held = self.enrolling.wraps.entry(space_id).or_default();
 
         for wrap in wraps {
-            let stored = held.iter().any(|other| {
-                other.key_id == wrap.key_id
-                    && other.recipient == wrap.recipient
-                    && other.sender.device_id == wrap.sender.device_id
-            });
-            if !stored {
+            let same: Vec<_> = held
+                .iter()
+                .filter(|other| other.key_id == wrap.key_id && other.recipient == wrap.recipient)
+                .collect();
+            let stored = same
+                .iter()
+                .any(|other| other.sender.device_id == wrap.sender.device_id);
+            if !stored && same.len() < 32 {
                 held.push(wrap);
             }
         }

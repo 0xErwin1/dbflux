@@ -23,6 +23,8 @@
 mod plan;
 mod write;
 
+pub(super) use write::all_heads;
+
 use std::collections::BTreeMap;
 
 use dbflux_sync_protocol::{KeyId, RecordId, SpaceId};
@@ -30,10 +32,10 @@ use serde::{Deserialize, Serialize};
 
 use self::{
     plan::{Plan, Seen, Step, plan},
-    write::{Writer, Wrote, all_heads},
+    write::{Writer, Wrote},
 };
 use super::{
-    FlowError, Host, pull,
+    FlowError, Host, Member, pull,
     wrap::{held_keys, wrap_missing},
 };
 use crate::{
@@ -142,6 +144,7 @@ impl RotationRecord {
 /// A rotation that is due or under way.
 pub struct Rotating {
     host: Host,
+    member: Member,
     left: Option<Rotated>,
 }
 
@@ -152,7 +155,7 @@ pub fn start<S: CopyStore>(
     replica: &mut Replica<S>,
     session: &mut Session,
 ) -> Result<Rotating, FlowError> {
-    host.saved()?.member.ok_or(FlowError::NotMember)?;
+    let member = host.saved()?.staying()?;
     pull(replica, session)?;
     let spaces: Vec<SpaceId> = match scope {
         Scope::Space(space_id) => vec![space_id],
@@ -163,7 +166,7 @@ pub fn start<S: CopyStore>(
         let (chain, _) = replica.space(&space_id).ok_or(FlowError::NotMember)?;
         heads.push((space_id, chain.head().seq));
     }
-    host.update(|saved| {
+    host.update_member(member, |saved| {
         let record = saved.rotation.get_or_insert_default();
         for (space_id, space_seq) in heads {
             record.space(space_id, space_seq);
@@ -171,16 +174,25 @@ pub fn start<S: CopyStore>(
         Ok(())
     })?;
 
-    Ok(Rotating { host, left: None })
+    Ok(Rotating {
+        host,
+        member,
+        left: None,
+    })
 }
 
 /// The rotation that is saved, if there is one. Call it at start, and after a
 /// change of the words was closed.
 pub fn resumed(host: Host) -> Result<Option<Rotating>, FlowError> {
-    let record = host.saved()?.rotation;
+    let saved = host.saved()?;
+    if saved.member.is_none() {
+        return Ok(None);
+    }
+    let member = saved.staying()?;
 
-    Ok(record.map(|record| Rotating {
+    Ok(saved.rotation.map(|record| Rotating {
         host,
+        member,
         left: record.left,
     }))
 }
@@ -201,7 +213,8 @@ impl Rotating {
         session: &mut Session,
         mut on_progress: impl FnMut(Progress),
     ) -> Result<Rotated, FlowError> {
-        let member = self.host.saved()?.member.ok_or(FlowError::NotMember)?;
+        let member = self.member;
+        self.host.saved_for(member)?;
         let keys = self.host.member_keys(member)?;
         let mut seen = Seen::default();
         let mut wrote: Option<Wrote> = None;
@@ -214,7 +227,7 @@ impl Rotating {
             if wrote.take().is_some_and(|wrote| !wrote.shows(replica)) {
                 return Err(ApiError::Server(ServerFault::Unexpected).into());
             }
-            let Some(record) = self.host.saved()?.rotation else {
+            let Some(record) = self.host.saved_for(member)?.rotation else {
                 return Ok(Rotated::default());
             };
             let held = held_keys(replica, session, member.device_id, &keys)?;
@@ -251,7 +264,11 @@ impl Rotating {
                 member,
                 keys: &keys,
                 held: &held,
-                revoking: self.host.saved()?.revocation.map(|held| held.target),
+                revoking: self
+                    .host
+                    .saved_for(member)?
+                    .revocation
+                    .map(|held| held.target),
             };
             match writer.take(step, replica, session, &mut seen) {
                 Ok(written) => {
@@ -287,7 +304,7 @@ impl Rotating {
     /// more became due meanwhile.
     fn finish(&mut self, done: &RotationRecord, left: &Rotated) -> Result<bool, FlowError> {
         let mut same = true;
-        self.host.update(|saved| {
+        self.host.update_member(self.member, |saved| {
             match &mut saved.rotation {
                 Some(held) if !held.asks_the_same(done) => same = false,
                 Some(_) if left.kept.is_empty() => saved.rotation = None,
@@ -306,7 +323,7 @@ impl Rotating {
     /// still saved.
     pub fn close(self) -> Result<bool, FlowError> {
         let mut stays = false;
-        self.host.update(|saved| {
+        self.host.update_member(self.member, |saved| {
             saved.rotation.take_if(|record| record.left.is_some());
             stays = saved.rotation.is_some();
             Ok(())

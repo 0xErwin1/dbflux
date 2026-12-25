@@ -99,7 +99,13 @@ impl Writer {
     pub(super) fn of(world: &World, machine: &Machine) -> Self {
         let device = machine.member(world).device_id;
         let keys = machine.keys(world);
-        let spaces = opened(&world.state(), device, &keys);
+
+        Self::holding(&world.state(), device, keys)
+    }
+
+    /// The writer with the keys that `state` wraps to the device now.
+    pub(super) fn holding(state: &State, device: DeviceId, keys: DeviceKeys) -> Self {
+        let spaces = opened(state, device, &keys);
 
         Self {
             device,

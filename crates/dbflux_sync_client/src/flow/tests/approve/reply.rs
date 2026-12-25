@@ -89,7 +89,7 @@ fn a_stored_reply_that_is_not_the_kept_one_offers_to_revoke_the_device() {
             also: None
         }
     );
-    assert_eq!(error.remedy(), Remedy::Revoke(added));
+    assert_eq!(error.remedy(), Remedy::Revoke(added, None));
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn a_reply_after_the_request_is_gone_says_the_code_expired() {
         .find(|id| *id != laptop.member(&world).device_id)
         .unwrap();
     assert_eq!(error, FlowError::Expired { added: Some(added) });
-    assert_eq!(error.remedy(), Remedy::Revoke(added));
+    assert_eq!(error.remedy(), Remedy::Revoke(added, None));
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }
 
@@ -510,7 +510,7 @@ fn a_second_device_under_one_code_stops_the_approval_and_names_the_first() {
             also: None
         }
     );
-    assert_eq!(error.remedy(), Remedy::Revoke(first));
+    assert_eq!(error.remedy(), Remedy::Revoke(first, None));
     assert!(!devices(&world).contains(&second));
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }
@@ -793,7 +793,7 @@ fn a_second_device_under_one_code_names_the_first_that_the_chain_has_not_yet() {
             also: None
         }
     );
-    assert_eq!(error.remedy(), Remedy::Revoke(first));
+    assert_eq!(error.remedy(), Remedy::Revoke(first, None));
     assert!(!devices(&world).contains(&second));
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }

@@ -53,7 +53,7 @@ impl Wrote {
 }
 
 /// What the last pull read, to tell whether a later one read more.
-pub(super) fn all_heads<S: CopyStore>(
+pub(in crate::flow) fn all_heads<S: CopyStore>(
     replica: &Replica<S>,
 ) -> (Option<Head>, Vec<Option<(Head, Head)>>) {
     let spaces = replica
@@ -316,7 +316,7 @@ impl Writer<'_> {
         seen: &mut Seen,
     ) -> Result<Option<Wrote>, FlowError> {
         let identity = replica.identity().ok_or(FlowError::NotMember)?;
-        let (space, _) = replica.space(&space_id).ok_or(FlowError::NotMember)?;
+        let (space, feed) = replica.space(&space_id).ok_or(FlowError::NotMember)?;
         let entry = space_entry(
             self.keys,
             &space_id,
@@ -329,7 +329,7 @@ impl Writer<'_> {
         match session.append_space_entry(space_id, &entry, &[]) {
             Ok(()) => Ok(wrote),
             Err(ApiError::Refused(Refusal::KeyInUse { records_left, .. })) => {
-                seen.in_use.insert((space_id, key_id), records_left);
+                seen.refused_retiring((space_id, key_id), records_left, feed.head());
                 Ok(None)
             }
             Err(error) => Err(error.into()),

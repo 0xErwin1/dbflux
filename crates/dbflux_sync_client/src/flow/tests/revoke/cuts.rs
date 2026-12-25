@@ -20,10 +20,11 @@ fn broken_then_finished(restart: bool, break_it: impl FnOnce(&World, &Machine)) 
         if restart {
             drop(revoking);
             match resumed(phone.host(&world)).unwrap() {
-                Some(mut again) => {
+                Pending::Revocation(mut again) => {
                     run(&world, &phone, &mut again).unwrap();
                 }
-                None => assert!(revoked(&world, target)),
+                Pending::Nothing => assert!(revoked(&world, target)),
+                Pending::Running => panic!("no value is left"),
             }
         } else {
             run(&world, &phone, &mut revoking).unwrap();

@@ -660,7 +660,7 @@ impl State {
     }
 
     /// `POST /v1/identity`: at most 32 active devices unless recovery adds one,
-    /// which it does once per session.
+    /// which it does once per session. A revocation is never refused for room.
     fn append(&mut self, request: &Request, signer: LoginSigner, token: String) -> Reply {
         let entry: IdentityEntry = serde_json::from_value(request.json()["entry"].clone()).unwrap();
         if self.entries.contains(&entry) {
@@ -680,6 +680,12 @@ impl State {
         if adds && !by_recovery && self.identity.active_devices().count() >= 32 {
             return Reply::error(422, "account_full");
         }
+        // "A full identity chain". The one `set_recovery` past 900 for a device
+        // that recovery added is not modelled.
+        let room = if by_recovery { 1000 } else { 900 };
+        if !matches!(entry.op, IdentityOp::RevokeDevice { .. }) && self.entries.len() >= room {
+            return Reply::error(422, "account_full");
+        }
         let device = match signer {
             LoginSigner::ActiveDevice(device) | LoginSigner::RevokedDevice(device) => device,
             LoginSigner::Recovery(_) => DeviceId::new(Uuid::nil()),
@@ -697,7 +703,9 @@ impl State {
         if let (Some(target), Err(dbflux_sync_verify::Error::WritesAboveCutoff { .. })) =
             (target, &checked)
         {
-            self.held.insert(target);
+            if self.recovery_wraps(&request.json(), &entry, device).is_ok() {
+                self.held.insert(target);
+            }
             return Reply::error(422, "rejected");
         }
         let wraps = match self.recovery_wraps(&request.json(), &entry, device) {

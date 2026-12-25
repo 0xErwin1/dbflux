@@ -1,6 +1,8 @@
 //! Walks in which another device does several things at once, at any pull of a
 //! rotation. The seed is fixed, so a failure is met again.
 
+use std::sync::atomic::AtomicBool;
+
 use super::{
     super::change::{answered_words, begin as change, run as run_change},
     *,
@@ -56,7 +58,10 @@ fn walk(number: u64, pull: usize, actions: Vec<u64>) {
     let (other, device) = (Arc::clone(&world), Arc::clone(&phone));
     let (after, newest) = (Arc::clone(&held), Arc::clone(&words));
     let at = context.clone();
+    let ran = Arc::new(AtomicBool::new(false));
+    let acted = Arc::clone(&ran);
     let copy = HookedCopy::new(laptop.copy.clone(), At::Append(pull), move || {
+        acted.store(true, Ordering::SeqCst);
         for (step, action) in actions.into_iter().enumerate() {
             let body = format!("{at} {step}");
             act(&other, &device, action, &body, &mut newest.lock().unwrap());
@@ -70,6 +75,7 @@ fn walk(number: u64, pull: usize, actions: Vec<u64>) {
 
     let done = rotating.run(&mut replica, &mut laptop.session(&world), |_| {});
 
+    assert!(ran.load(Ordering::SeqCst), "nothing was done: {context}");
     assert_eq!(done, Ok(Rotated::default()), "{context}");
     // A change of the words after the run ended leaves a rotation of its own.
     for machine in [&laptop, &phone] {
@@ -100,7 +106,7 @@ fn walks_in_company_lose_nothing() {
     let mut seed = 0x9e37_79b9_7f4a_7c15;
 
     for number in 0..WALKS {
-        let pull = usize::try_from(random(&mut seed, 9)).unwrap();
+        let pull = usize::try_from(random(&mut seed, 7)).unwrap();
         let actions = (0..=random(&mut seed, 5))
             .map(|_| random(&mut seed, 6))
             .collect();

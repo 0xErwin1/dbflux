@@ -42,7 +42,7 @@ pub enum Approve {
 /// saved, it gives [`FlowError::ApprovalPending`]: [`close`] ends that one.
 pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, FlowError> {
     let saved = host.saved()?;
-    let member = saved.member.ok_or(FlowError::NotMember)?;
+    let member = saved.staying()?;
     let code = EnrollmentCode::parse(code)?;
     let enrollment = EnrollmentKeys::from_code(&code)?;
     let request_id = enrollment.request_id();
@@ -72,7 +72,7 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
             let Some(approval) = held else {
                 return Err(FlowError::NoRequest);
             };
-            end(&host, request_id)?;
+            end(&host, member, request_id)?;
 
             return Err(FlowError::Expired {
                 added: Some(approval.device.device_id),
@@ -134,9 +134,9 @@ impl CompareRequest {
     /// this approval may have added, to revoke.
     pub fn codes_differ(self) -> Result<Option<DeviceId>, FlowError> {
         let request_id = self.enrollment.request_id();
-        match self.host.saved()?.approval() {
+        match self.host.saved_for(self.member)?.approval() {
             Some((held, device)) if held == request_id => {
-                end(&self.host, request_id)?;
+                end(&self.host, self.member, request_id)?;
                 Ok(Some(device))
             }
             _ => Ok(None),
@@ -147,19 +147,22 @@ impl CompareRequest {
 /// Ends the approval: after the person closed the account code, or gave up.
 /// Gives the device it was about.
 pub fn close(host: &Host) -> Result<Option<DeviceId>, FlowError> {
-    let device = host.saved()?.approval().map(|(_, device)| device);
-    host.update(|state| {
+    let saved = host.saved()?;
+    let Some((_, device)) = saved.approval() else {
+        return Ok(None);
+    };
+    host.update_member(saved.staying()?, |state| {
         state.approval = None;
         Ok(())
     })?;
 
-    Ok(device)
+    Ok(Some(device))
 }
 
 /// Ends the approval of `request_id`. One of another request that was saved
 /// meanwhile stays.
-fn end(host: &Host, request_id: RequestId) -> Result<(), FlowError> {
-    host.update(|saved| {
+fn end(host: &Host, member: Member, request_id: RequestId) -> Result<(), FlowError> {
+    host.update_member(member, |saved| {
         saved
             .approval
             .take_if(|approval| approval.request_id == request_id);
@@ -196,14 +199,15 @@ impl Adding {
         session: &mut Session,
     ) -> Result<Added, FlowError> {
         let request_id = self.enrollment.request_id();
-        let held = self.host.saved()?.approval;
+        let saved = self.host.saved_for(self.member)?;
+        let held = saved.approval;
         if held
             .as_ref()
             .is_some_and(|approval| approval.request_id != request_id)
         {
             return Err(FlowError::ApprovalPending);
         }
-        if let (Some(revoking), Some(device)) = (self.host.saved()?.revocation, &self.device)
+        if let (Some(revoking), Some(device)) = (saved.revocation, &self.device)
             && revoking.target == device.device_id
         {
             return Err(FlowError::RevocationPending);
@@ -214,6 +218,9 @@ impl Adding {
                 .as_ref()
                 .is_some_and(|confirmed| *confirmed != approval.device)
         {
+            // The confirmed device may have been added by a request that got
+            // no answer.
+            pull(replica, session)?;
             return Err(self.stop_for(replica, &approval.device));
         }
 
@@ -260,7 +267,7 @@ impl Adding {
     /// device, nothing changes and it gives that one.
     fn start_record(&self, record: &ApprovalRecord) -> Result<Option<DeviceEntry>, FlowError> {
         let mut other = None;
-        self.host.update(|saved| {
+        self.host.update_member(self.member, |saved| {
             match &saved.approval {
                 Some(held) if held.request_id != record.request_id => {
                     return Err(FlowError::ApprovalPending);
@@ -280,7 +287,7 @@ impl Adding {
     /// device stays as it is, and is what it gives.
     fn keep_reply(&self, record: ApprovalRecord) -> Result<ApprovalRecord, FlowError> {
         let mut kept = record.clone();
-        self.host.update(|saved| {
+        self.host.update_member(self.member, |saved| {
             match &mut saved.approval {
                 Some(held) if held.request_id == record.request_id => {
                     if held.reply.is_none() && held.device == record.device {
@@ -334,7 +341,7 @@ impl Adding {
                 Some(mine.device_id)
             });
 
-        match end(&self.host, self.enrollment.request_id()) {
+        match end(&self.host, self.member, self.enrollment.request_id()) {
             Ok(()) => FlowError::AnsweredByOther {
                 added: Some(other.device_id),
                 also,
@@ -354,7 +361,7 @@ impl Adding {
             .and_then(|identity| identity.device_entry(&device.device_id))
             .map(|_| device.device_id);
 
-        match end(&self.host, self.enrollment.request_id()) {
+        match end(&self.host, self.member, self.enrollment.request_id()) {
             Ok(()) => FlowError::AnsweredByOther { added, also: None },
             Err(error) => error,
         }
@@ -503,7 +510,7 @@ impl Adding {
             Ok(()) => {}
             Err(ApiError::Refused(Refusal::AlreadyExists)) => {
                 if self.host.client.enrollment_reply(reply.request_id)? != *reply {
-                    end(&self.host, reply.request_id)?;
+                    end(&self.host, self.member, reply.request_id)?;
                     return Err(FlowError::AnsweredByOther {
                         added: Some(device_id),
                         also: None,
@@ -511,7 +518,7 @@ impl Adding {
                 }
             }
             Err(ApiError::Refused(Refusal::NotFound)) => {
-                end(&self.host, reply.request_id)?;
+                end(&self.host, self.member, reply.request_id)?;
                 return Err(FlowError::Expired {
                     added: Some(device_id),
                 });

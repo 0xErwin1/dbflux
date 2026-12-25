@@ -4,8 +4,9 @@
 //! revocation is saved.
 //!
 //! The server shows a device only the wraps addressed to it, so a wrap of every
-//! key goes to every active device and to the newest recovery key. It keeps the
-//! first one of a key, recipient and sender, and ignores the rest.
+//! key goes to the newest recovery key and to every active device, this one too:
+//! a revocation of whoever sent its only wrap would otherwise take the key. It
+//! keeps the first one of a key, recipient and sender, and ignores the rest.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +38,7 @@ pub fn wrap_missing<S: CopyStore>(
     replica: &mut Replica<S>,
     session: &mut Session,
 ) -> Result<Vec<LostKey>, FlowError> {
-    let member = host.saved()?.member.ok_or(FlowError::NotMember)?;
+    let member = host.saved()?.staying()?;
     let keys = host.member_keys(member)?;
 
     let except = host.saved()?.revocation.map(|record| record.target);
@@ -53,8 +54,10 @@ pub fn wrap_missing<S: CopyStore>(
 }
 
 /// One list for each space and recipient, so that a refused one does not keep
-/// back the others. Recovery comes first: its wraps count against no quota.
-/// Nothing goes to `except`, the device that is being revoked.
+/// back the others. Recovery and this device come first: their wraps count
+/// against no quota, and this device keeps a wrap of its own of what it may
+/// have from one other device only. Nothing goes to `except`, the device that is
+/// being revoked.
 fn pass<S: CopyStore>(
     member: Member,
     keys: &DeviceKeys,
@@ -74,7 +77,12 @@ fn pass<S: CopyStore>(
         account_id,
         kem_public: identity.recovery_kem_public(),
     };
-    let recipients: Vec<_> = [recovery]
+    let own = keys.entry(member.device_id);
+    let own = WrapRecipient::Device {
+        account_id,
+        device: &own,
+    };
+    let recipients: Vec<_> = [recovery, own]
         .into_iter()
         .chain(
             identity
@@ -124,8 +132,8 @@ fn put_wraps<S: CopyStore>(
 /// wrap it sent: every key this device holds, to recovery and to every other
 /// device, and to this one each key it has from the target alone.
 ///
-/// A spent quota stops it only where a key would be lost. The other devices get
-/// theirs afterwards, from this one.
+/// A spent quota does not stop it: the wraps to recovery and to this device are
+/// free, and the other devices get theirs afterwards, from this one.
 pub(crate) fn wrap_before_revoking<S: CopyStore>(
     member: Member,
     keys: &DeviceKeys,

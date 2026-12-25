@@ -15,8 +15,11 @@
 //!   Only the person chooses it.
 //! - [`revoked`] follows a revocation of this device that the verified chain
 //!   has. No answer of a server alone leads here.
+//!
+//! From [`Leaving::finish`] on no other flow of the account goes on. While the
+//! keys are still there, [`cancel`] takes the decision back.
 
-use dbflux_sync_protocol::{DeviceId, Signer};
+use dbflux_sync_protocol::{DeviceId, IdentityOp, Signer};
 
 use super::{FlowError, Host, LostKey, Member, Saved, wrap::wrap_missing};
 use crate::{copy::CopyStore, replica::Replica, session::Session};
@@ -50,8 +53,10 @@ pub struct Leaving {
     /// The application does that, or what the person chose when nothing
     /// orders it, before [`Leaving::finish`]: nothing says it afterwards.
     pub wipe: bool,
-    /// This device stays in the list until another one revokes it.
-    pub listed: bool,
+    /// Whether this device stays in the list until another one revokes it.
+    /// `None`: [`forget`] does not know, because the copy says that it was
+    /// revoked, or cannot be read. [`revoked`] then says more.
+    pub listed: Option<bool>,
     /// No other device is active: from then on only the 24 words open the
     /// account. `false` also where that is not known, as for [`forget`].
     pub only_words_left: bool,
@@ -73,7 +78,7 @@ pub fn turn_off<S: CopyStore>(
     session: &mut Session,
 ) -> Result<Leaving, FlowError> {
     let saved = host.saved()?;
-    let member = saved.member.ok_or(FlowError::NotMember)?;
+    let member = saved.staying()?;
     let unfinished = Unfinished::of(&saved);
     if unfinished.change {
         return Err(FlowError::ChangePending);
@@ -95,7 +100,7 @@ pub fn turn_off<S: CopyStore>(
         host,
         member,
         wipe: false,
-        listed: true,
+        listed: Some(true),
         only_words_left,
         unopened,
         unfinished,
@@ -104,8 +109,8 @@ pub fn turn_off<S: CopyStore>(
 }
 
 /// Without the server, or with the keys gone. Nothing is sent. It takes what is
-/// pending with it, which [`Leaving::unfinished`] says.
-pub fn forget(host: Host) -> Result<Leaving, FlowError> {
+/// pending with it, which [`Leaving::unfinished`] says. `copy` is only read.
+pub fn forget(host: Host, copy: &impl CopyStore) -> Result<Leaving, FlowError> {
     let saved = host.saved()?;
     let member = saved.member.ok_or(FlowError::NotMember)?;
     let unfinished = Unfinished::of(&saved);
@@ -114,7 +119,7 @@ pub fn forget(host: Host) -> Result<Leaving, FlowError> {
         host,
         member,
         wipe: false,
-        listed: true,
+        listed: listed(copy, member.device_id),
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
@@ -145,12 +150,49 @@ pub fn revoked<S: CopyStore>(host: Host, replica: &Replica<S>) -> Result<Leaving
         host,
         member,
         wipe,
-        listed: false,
+        listed: Some(false),
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
         revoked_by,
     })
+}
+
+/// Whether the copy still has this device in the list. What is read here is not
+/// verified, so it takes back a "listed" and never claims the opposite.
+fn listed(copy: &impl CopyStore, own: DeviceId) -> Option<bool> {
+    let Ok(messages) = copy.load() else {
+        return None;
+    };
+    let revoked = messages.identity.iter().any(|entry| {
+        matches!(&entry.op, IdentityOp::RevokeDevice { device_id, .. } if *device_id == own)
+    });
+
+    (!revoked).then_some(true)
+}
+
+/// Takes back a [`Leaving::finish`] that did not end. `false` if the keys are
+/// gone already: then only deleting the rest is left, which [`resume`] does.
+///
+/// [`resume`]: super::resume
+pub fn cancel(host: &Host) -> Result<bool, FlowError> {
+    let saved = host.saved()?;
+    let member = saved.member.ok_or(FlowError::NotMember)?;
+    if !saved.leaving {
+        return Ok(true);
+    }
+    if host.keys_are_gone(member)? {
+        return Ok(false);
+    }
+    host.update(|saved| {
+        if saved.member != Some(member) {
+            return Err(FlowError::NotMember);
+        }
+        saved.leaving = false;
+        Ok(())
+    })?;
+
+    Ok(true)
 }
 
 impl Unfinished {
@@ -169,10 +211,16 @@ impl Leaving {
     /// Deletes the keys, the copy and the record, in that order. That it began
     /// is saved first, so that a cut is finished by running this again from a
     /// new step, or by [`resume`](super::resume) at the next start.
+    ///
+    /// [`FlowError::LeavingChanged`] if [`Leaving::unfinished`] is not what is
+    /// saved now: nothing is deleted, and the person is told again.
     pub fn finish(self, copy: &impl CopyStore) -> Result<(), FlowError> {
         self.host.update(|saved| {
             if saved.member != Some(self.member) {
                 return Err(FlowError::NotMember);
+            }
+            if Unfinished::of(saved) != self.unfinished {
+                return Err(FlowError::LeavingChanged);
             }
             saved.leaving = true;
             Ok(())

@@ -1,5 +1,8 @@
+mod acting;
 mod cuts;
 mod hostile;
+mod left;
+mod windows;
 
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +17,7 @@ use crate::{
     Remedy,
     flow::{
         recover,
-        revoke::{Left, Revoked, Revoking, resumed, start},
+        revoke::{Left, Pending, Revoked, Revoking, resumed, start},
         rotate,
         wrap::wrap_missing,
     },
@@ -54,8 +57,16 @@ pub(super) fn rotate_all(world: &World, by: &Machine) -> rotate::Rotated {
         .unwrap()
 }
 
+/// The revocation that is saved, which no value holds now.
+pub(super) fn saved_revocation(world: &World, machine: &Machine) -> Revoking {
+    match resumed(machine.host(world)).unwrap() {
+        Pending::Revocation(revoking) => *revoking,
+        found => panic!("expected a saved revocation: {found:?}"),
+    }
+}
+
 pub(super) fn pending(world: &World, machine: &Machine) -> bool {
-    resumed(machine.host(world)).unwrap().is_some()
+    !matches!(resumed(machine.host(world)).unwrap(), Pending::Nothing)
 }
 
 pub(super) fn revoked(world: &World, device: DeviceId) -> bool {
@@ -130,6 +141,7 @@ fn a_revocation_is_in_the_chain_and_makes_a_rotation_due() {
             device_id: target,
             wipe: true,
             left: Left::default(),
+            unopened: Vec::new(),
         }
     );
     assert!(world.state().identity.revocation(&target).unwrap().wipe);
@@ -275,7 +287,7 @@ fn one_revocation_is_saved_at_a_time() {
     assert_eq!(error, FlowError::RevocationPending);
     assert_eq!(error.remedy(), Remedy::FinishRevocation);
     assert_eq!(
-        resumed(laptop.host(&world)).unwrap().unwrap().target(),
+        saved_revocation(&world, &laptop).target(),
         id_of(&world, &phone)
     );
 }
@@ -313,21 +325,20 @@ fn a_target_that_writes_meanwhile_is_held_and_revoked() {
     let space = world.space_of();
     let sends = Arc::new(Mutex::new(0));
     let counted = sends.clone();
-    let mut wrote = false;
+    let (mut wrapped, mut wrote) = (false, false);
     world.tamper(move |state, request, reply| {
         if request.method == "POST" && request.path == "/v1/identity" {
             *counted.lock().unwrap() += 1;
         }
-        // Between the pull of the laptop and its entry.
-        if !wrote && request.method == "POST" && request.path.ends_with("/key-wraps") {
+        wrapped |= request.method == "POST" && request.path.ends_with("/key-wraps");
+        // The heads the laptop signs over are read, and the target writes then.
+        if wrapped && !wrote && request.path == "/v1/heads" {
             writer.push(state, space, &[("late", Write::Body(b"late"))]);
             wrote = true;
         }
         reply
     });
     let mut revoking = deciding(&world, &laptop, target);
-    // A rotation by the creator leaves wraps to send before the entry.
-    laptop_has_wraps_to_send(&world, &laptop);
 
     run(&world, &laptop, &mut revoking).unwrap();
 
@@ -335,12 +346,6 @@ fn a_target_that_writes_meanwhile_is_held_and_revoked() {
     let state = world.state();
     let cutoff = &state.identity.revocation(&target).unwrap().cutoffs[0];
     assert_eq!(cutoff.last_feed_seq, state.spaces[&space].feed.head().seq);
-}
-
-/// The laptop sends wraps to recovery before every revocation, so the hook on
-/// that request always runs.
-fn laptop_has_wraps_to_send(world: &World, laptop: &Machine) {
-    assert!(laptop.open_all(world).0 > 0);
 }
 
 #[test]
@@ -496,24 +501,42 @@ fn a_key_that_another_device_keeps_for_recovery_is_not_asked_about() {
 }
 
 #[test]
-fn a_spent_quota_stops_only_what_would_lose_a_key() {
+fn a_spent_quota_stops_no_revocation_and_the_others_get_their_keys_later() {
     let (world, laptop, phone, _) = with_phone();
-    let _tablet = join(&world, &laptop);
+    let tablet = join(&world, &laptop);
     world.state().limits.wraps_spent = true;
 
-    // The phone has its keys from the laptop alone: it may not revoke it yet.
+    // The phone and the tablet have their keys from the laptop alone.
     let target = id_of(&world, &laptop);
-    let mut revoking = deciding(&world, &phone, target);
-    let error = run(&world, &phone, &mut revoking).unwrap_err();
-    assert!(matches!(error.remedy(), Remedy::TryAfter(_)), "{error:?}");
-    assert!(!revoked(&world, target));
-    assert_eq!(phone.open_all(&world).1, 0);
+    run(&world, &phone, &mut deciding(&world, &phone, target)).unwrap();
 
-    // The laptop made its keys: the others get theirs afterwards.
-    let target = id_of(&world, &phone);
-    run(&world, &laptop, &mut deciding(&world, &laptop, target)).unwrap();
     assert!(revoked(&world, target));
-    assert_eq!(laptop.open_all(&world).1, 0);
+    assert_eq!(phone.open_all(&world).1, 0);
+    assert!(tablet.open_all(&world).1 > 0);
+    world.state().limits.wraps_spent = false;
+    wrap_missing(
+        &phone.host(&world),
+        &mut phone.replica(&world),
+        &mut phone.session(&world),
+    )
+    .unwrap();
+    assert_eq!(tablet.open_all(&world).1, 0);
+}
+
+#[test]
+fn an_approval_of_another_device_stays_when_one_is_revoked() {
+    let (world, laptop, phone, _) = with_phone();
+    let (_request, code) = requesting(&world, &Machine::default());
+    comparing(&world, &laptop, &code)
+        .codes_match()
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap();
+    let approval = laptop.host(&world).saved().unwrap().approval();
+    assert!(approval.is_some());
+
+    deciding(&world, &laptop, id_of(&world, &phone));
+
+    assert_eq!(laptop.host(&world).saved().unwrap().approval(), approval);
 }
 
 /// Sends the revocation and loses the answer, the server not having stored it.
@@ -564,7 +587,7 @@ fn a_revocation_is_forgotten_only_once_it_cannot_happen() {
         id_of(&world, &laptop),
         &words,
     );
-    assert!(close(resumed(laptop.host(&world)).unwrap().unwrap()));
+    assert!(close(saved_revocation(&world, &laptop)));
     assert!(!pending(&world, &laptop));
 }
 

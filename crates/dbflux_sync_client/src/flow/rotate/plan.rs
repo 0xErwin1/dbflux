@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dbflux_sync_crypto::SpaceKey;
-use dbflux_sync_protocol::{KeyId, KeyPurpose, RecordId, SpaceId};
+use dbflux_sync_protocol::{Head, KeyId, KeyPurpose, RecordId, SpaceId};
 use dbflux_sync_verify::{Feed, SpaceChain};
 
 use super::{
@@ -29,8 +29,8 @@ pub(super) struct Seen {
     aside: BTreeMap<RecordAt, (u64, Aside)>,
     /// How often the server gave a version that no pull showed.
     newer: BTreeMap<RecordAt, usize>,
-    /// Keys the server did not retire, with the records it says are under them.
-    pub(super) in_use: BTreeMap<(SpaceId, KeyId), u64>,
+    /// Keys the server did not retire.
+    in_use: BTreeMap<(SpaceId, KeyId), InUse>,
     /// Keys introduced, by space and purpose.
     pub(super) introduced: BTreeMap<(SpaceId, u8), usize>,
     /// Spaces whose chain takes no new key.
@@ -39,7 +39,40 @@ pub(super) struct Seen {
     pub(super) most: Option<usize>,
 }
 
+/// The last refusal to retire a key.
+#[derive(Clone, Copy)]
+struct InUse {
+    records_left: u64,
+    /// The feed of the space then: once it moved, the key may be free.
+    feed_head: Head,
+    refusals: usize,
+}
+
 impl Seen {
+    pub(super) fn refused_retiring(
+        &mut self,
+        key: (SpaceId, KeyId),
+        records_left: u64,
+        feed_head: Head,
+    ) {
+        let refusals = self.in_use.get(&key).map_or(0, |held| held.refusals) + 1;
+        let held = InUse {
+            records_left,
+            feed_head,
+            refusals,
+        };
+        self.in_use.insert(key, held);
+    }
+
+    /// The records the server says are under a key, while it is not to be asked
+    /// again.
+    fn in_use(&self, key: (SpaceId, KeyId), feed_head: Head) -> Option<u64> {
+        self.in_use
+            .get(&key)
+            .filter(|held| held.refusals >= ROUNDS || held.feed_head == feed_head)
+            .map(|held| held.records_left)
+    }
+
     pub(super) fn set_aside(&mut self, record: RecordAt, version: u64, why: Aside) {
         self.aside.insert(record, (version, why));
     }
@@ -280,7 +313,7 @@ impl Space<'_> {
             }
         }
 
-        let in_use = seen.in_use.get(&(self.space_id, old)).copied();
+        let in_use = seen.in_use((self.space_id, old), self.feed.head());
         let why = match in_use {
             _ if !readable => Kept::NotHeld,
             Some(records_left) => Kept::InUse { records_left },
