@@ -18,9 +18,26 @@ fn redacts_a_password_that_contains_an_unencoded_delimiter() {
             "postgres://app:***@db:5432/x",
         ),
         ("mysql://app:hu@n/ter2@db/x", "mysql://app:***@db/x"),
+        // Nothing here can be told apart from a password, so all of it goes.
+        ("mysql://db:bad/app?password=hun@ter2", "mysql://db:***"),
+        ("mysql://app:hu;pwd=n@db/x", "mysql://app:***"),
         (
-            "mysql://db:bad/app?password=hun@ter2",
-            "mysql://db:bad/app?password=***",
+            "mysql://app:hun#ter2@db/x?password=extra",
+            "mysql://app:***@db/x?password=***",
+        ),
+        ("postgresql://app:hun ter2@db/x", "postgresql://app:***@db/x"),
+        ("postgresql://app:hun\"ter2@db/x", "postgresql://app:***@db/x"),
+        ("postgresql://app:12?ter2@db/x", "postgresql://app:***@db/x"),
+        ("postgresql://app:12#ter2@db/x", "postgresql://app:***@db/x"),
+        ("postgresql://app:hu@n?ter2@db/x", "postgresql://app:***@db/x"),
+        ("postgresql://team/app:hunter2@db/x", "postgresql://team/app:***@db/x"),
+        (
+            "postgresql://app@db/x?sslpassword=hunter2",
+            "postgresql://app@db/x?sslpassword=***",
+        ),
+        (
+            "mongodb://app@db/x?tlsCertificateKeyFilePassword=hunter2&w=1",
+            "mongodb://app@db/x?tlsCertificateKeyFilePassword=***&w=1",
         ),
         (
             "mysql://app:hun/ter2@db/x?password=a@b",
@@ -63,6 +80,8 @@ fn keeps_well_formed_uris_readable() {
         "postgresql://app@db:5432/x",
         "mongodb://h1:27017,h2:27017/db?appName=me@corp",
         "postgresql://db:5432/x?user=me@corp",
+        "postgresql://app@db/x?application_name=a@b",
+        "postgresql://db/x?host=/var/run/postgresql",
         "http://db:8086/api/a@b",
         "https://example.com/a@b",
         "redis://[::1]:6379/0",

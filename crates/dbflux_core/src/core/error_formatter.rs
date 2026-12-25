@@ -319,15 +319,19 @@ impl ConnectionErrorFormatter for DefaultErrorFormatter {
 /// with `scheme://` is also read as the PostgreSQL keyword form
 /// (`host=... password=...`).
 pub fn sanitize_uri(uri: &str) -> String {
-    let starts_with_scheme = uri
+    let scheme_and_rest = uri
         .trim_start()
         .split_once("://")
-        .is_some_and(|(scheme, _)| !scheme.is_empty() && scheme.chars().all(is_scheme_character));
+        .filter(|(scheme, _)| !scheme.is_empty() && scheme.chars().all(is_scheme_character));
 
-    if starts_with_scheme {
-        redact_uri_credentials(uri, "***").0
-    } else {
-        redact_uri_credentials(&redact_keyword_passwords(uri, "***"), "***").0
+    match scheme_and_rest {
+        // The whole text is one URI, so a space or a quote is part of it, not
+        // the end of a URL inside a message.
+        Some((scheme, rest)) => {
+            let (redacted, _) = redact_url_remainder(scheme, rest, "***");
+            format!("{scheme}://{redacted}")
+        }
+        None => redact_uri_credentials(&redact_keyword_passwords(uri, "***"), "***").0,
     }
 }
 
@@ -350,10 +354,9 @@ fn redact_keyword_passwords(text: &str, replacement: &str) -> String {
         let value_end = value_start + keyword_value_length(&text[value_start..]);
         let value = &text[value_start..value_end];
 
-        let is_sensitive = key.eq_ignore_ascii_case("sslpassword")
-            || SENSITIVE_URI_PARAMETERS
-                .iter()
-                .any(|name| key.eq_ignore_ascii_case(name));
+        let is_sensitive = SENSITIVE_URI_PARAMETERS
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name));
 
         if is_sensitive && !value.is_empty() && value != "''" {
             output.push_str(&text[copied..value_start]);
@@ -396,6 +399,9 @@ const SENSITIVE_URI_PARAMETERS: &[&str] = &[
     "passwd",
     "pwd",
     "pass",
+    "sslpassword",
+    "tlscertificatekeyfilepassword",
+    "authmechanismproperties",
     "token",
     "access_token",
     "auth_token",
@@ -498,76 +504,67 @@ fn is_host_list(authority: &str) -> bool {
 }
 
 /// The position of the `@` that ends the userinfo of a URL, given everything
-/// after its `scheme://`.
+/// after its `scheme://` with the sensitive parameters already redacted.
 ///
 /// An unencoded `/`, `?` or `#` in a password ends the authority early. When
 /// what is left cannot be hosts and ports, the `@` is looked for in the rest of
 /// the URL. When it can (`user:12/34@host`), only a database URL is read that
-/// way, up to its parameters: an `@` in the path of a web URL is ordinary.
+/// way: an `@` in the path of a web URL is ordinary, and so is one in the value
+/// of a parameter.
 fn userinfo_end(scheme: &str, remainder: &str, authority: &str) -> Option<usize> {
     let in_authority = authority.rfind('@');
 
     if in_authority.is_none() && !is_host_list(authority) {
-        let parameters = remainder.find(['?', '#', ';']).unwrap_or(remainder.len());
-        let (url, tail) = remainder.split_at(parameters);
-
-        // An `@` in the value of a sensitive parameter would split that value
-        // and leave its end in place of the host.
-        let has_sensitive_parameter = redact_sensitive_parameters(tail, "").1 > 0;
-        return if has_sensitive_parameter {
-            url.rfind('@')
-        } else {
-            remainder.rfind('@')
-        };
+        return remainder.rfind('@');
     }
 
     let is_web = ["http", "https", "ws", "wss"]
         .iter()
         .any(|web| scheme.eq_ignore_ascii_case(web));
-    if is_web || !authority.contains(':') {
+    if is_web {
         return in_authority;
     }
 
-    let path_end = remainder.find(['?', '#', ';']).unwrap_or(remainder.len());
+    // Whatever comes before the first parameter value may belong to a password.
+    let parameters = remainder.find(['?', '#', ';']).unwrap_or(remainder.len());
+    let first_value = remainder[parameters..]
+        .find('=')
+        .map_or(remainder.len(), |length| parameters + length);
 
-    remainder[..path_end].rfind('@').or(in_authority)
+    remainder[..first_value].rfind('@')
 }
 
 /// Redacts one URL given everything after its `scheme://`.
 fn redact_url_remainder(scheme: &str, remainder: &str, replacement: &str) -> (String, usize) {
     const DELIMITERS: [char; 4] = ['/', '?', '#', ';'];
 
-    let authority_end = remainder.find(DELIMITERS).unwrap_or(remainder.len());
-    let at = userinfo_end(scheme, remainder, &remainder[..authority_end]);
-    let host_end = at.map_or(authority_end, |at| {
-        remainder[at + 1..]
-            .find(DELIMITERS)
-            .map_or(remainder.len(), |length| at + 1 + length)
-    });
-    let authority = &remainder[..host_end];
-    let tail = &remainder[host_end..];
+    // First, so that an `@` in a sensitive value is never read as the end of
+    // the userinfo, which would leave the rest of that value in view.
+    let (redacted, mut redaction_count) = redact_sensitive_parameters(remainder, replacement);
 
-    let mut redaction_count = 0;
-    let mut output = String::with_capacity(remainder.len());
+    let authority_end = redacted.find(DELIMITERS).unwrap_or(redacted.len());
+    let first_authority = &redacted[..authority_end];
 
-    match at.map(|at| (&authority[..at], &authority[at + 1..])) {
-        Some((userinfo, host)) => match userinfo.split_once(':') {
-            Some((user, password)) if !password.is_empty() => {
-                output.push_str(user);
-                output.push(':');
-                output.push_str(replacement);
-                output.push('@');
-                output.push_str(host);
-                redaction_count += 1;
-            }
-            _ => output.push_str(authority),
-        },
-        None => output.push_str(authority),
-    }
+    let Some(at) = userinfo_end(scheme, &redacted, first_authority) else {
+        // The `@` went with a parameter, and what precedes it is not a host and
+        // port either: it may be the start of a password.
+        if remainder.contains('@')
+            && !is_host_list(first_authority)
+            && let Some((user, _)) = first_authority.split_once(':')
+        {
+            return (format!("{user}:{replacement}"), redaction_count + 1);
+        }
 
-    let (redacted_tail, tail_redactions) = redact_sensitive_parameters(tail, replacement);
-    output.push_str(&redacted_tail);
-    redaction_count += tail_redactions;
+        return (redacted, redaction_count);
+    };
+
+    let output = match redacted[..at].split_once(':') {
+        Some((user, password)) if !password.is_empty() => {
+            redaction_count += 1;
+            format!("{user}:{replacement}{}", &redacted[at..])
+        }
+        _ => redacted,
+    };
 
     (output, redaction_count)
 }
