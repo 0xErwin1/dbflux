@@ -8,6 +8,10 @@ All notable changes to DBFlux will be documented in this file.
 
 * **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
 
+### Changed
+
+* **New SQL connections start with TLS on** — The connection form now selects `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB) or `on` (SQL Server) instead of the unencrypted mode. Saved, imported and URI connections keep the mode they had. A SQL Server without encryption refuses `on`; choose `off` for it. Editing a Redshift connection also keeps its saved SSL mode, which went back to `disable`
+
 ### Fixed
 
 - MCP: `execute_script` rates a script by the query language of the connection that runs it, so a file extension such as `.cql` or `.redis` can no longer lower the rating. A connection that cannot be opened is still held to the policy and approvals, rated by the profile's language, and recorded in the audit log; its error reaches only a client allowed to run the script, and nothing runs. A script runs on the same connection that rated it

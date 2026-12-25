@@ -114,7 +114,8 @@ fn ssl_mode_from_config(config: &DbConfig) -> Option<String> {
         | DbConfig::MySQL { ssl_mode, .. }
         | DbConfig::MongoDB { ssl_mode, .. }
         | DbConfig::Redis { ssl_mode, .. }
-        | DbConfig::SqlServer { ssl_mode, .. } => ssl_mode.clone(),
+        | DbConfig::SqlServer { ssl_mode, .. }
+        | DbConfig::Redshift { ssl_mode, .. } => ssl_mode.clone(),
         _ => None,
     }
 }
@@ -1653,13 +1654,17 @@ impl ConnectionManagerWindow {
         });
 
         if let Some(driver) = driver {
-            // Initialize SSL mode to the driver's first declared ssl mode option, if any.
             self.form.selected_ssl_mode = driver
-                .metadata()
-                .ssl_modes
-                .and_then(|modes| modes.first())
-                .map(|m| m.id.to_string())
-                .unwrap_or_default();
+                .new_connection_ssl_mode()
+                .or_else(|| {
+                    driver
+                        .metadata()
+                        .ssl_modes
+                        .and_then(|modes| modes.first())
+                        .map(|m| m.id)
+                })
+                .unwrap_or_default()
+                .to_string();
 
             self.create_driver_inputs(driver.form_definition(), window, cx);
         }

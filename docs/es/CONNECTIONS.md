@@ -143,7 +143,7 @@ Cifrar una conexión no demuestra por sí solo qué servidor respondió. Qué ha
 | SQL Server | `required (validate cert)` | — | `off`, `on (accept self-signed)` | — |
 | MongoDB, Redis | `verify` | — | `on` | `off` |
 
-`allow`, `prefer` y `preferred` pasan a texto plano cuando no se puede negociar TLS. En SQL Server, `off` solo cifra el inicio de sesión, salvo que el servidor obligue a cifrar. Una conexión nueva en el Connection Manager empieza en el primer modo de su lista (`disable`, `disabled` u `off`).
+`allow`, `prefer` y `preferred` pasan a texto plano cuando no se puede negociar TLS. En SQL Server, `off` solo cifra el inicio de sesión, salvo que el servidor obligue a cifrar. Una conexión nueva en el Connection Manager empieza en `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB), `on` (SQL Server) u `off` (MongoDB, Redis). Las conexiones guardadas, importadas y por URI conservan el modo que tenían. Un SQL Server que no ofrece cifrado rechaza `on` con "Server does not allow the requested encryption level"; elige `off` para él.
 
 Cuando el host no es este equipo y el modo elegido no comprueba ambas cosas, el Connection Manager lo indica debajo de **Modo SSL** y nombra el modo que sí lo hace. No cambia el modo por ti. La línea no aparece en el modo URI de conexión, con una fuente de valor distinta de Literal para el host, ni a través de un túnel SSH, un proxy o SSM, porque ahí el formulario no puede saber qué verificará el driver.
 

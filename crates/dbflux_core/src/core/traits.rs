@@ -414,6 +414,14 @@ pub trait DbDriver: Send + Sync {
     /// Returns `DbError::InvalidProfile` if required fields are missing or invalid.
     fn build_config(&self, values: &FormValues) -> Result<crate::DbConfig, DbError>;
 
+    /// The `ssl_modes` id the connection form selects for a new connection.
+    ///
+    /// Only the form reads it: a saved, imported or URI connection without a
+    /// mode is resolved by the driver itself.
+    fn new_connection_ssl_mode(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Extract form values from an existing DbConfig for editing.
     ///
     /// Used when loading a saved connection profile into the form.

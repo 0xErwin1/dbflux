@@ -289,6 +289,10 @@ impl DbDriver for RedshiftDriver {
         &REDSHIFT_FORM
     }
 
+    fn new_connection_ssl_mode(&self) -> Option<&'static str> {
+        Some("prefer")
+    }
+
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let use_uri = values.get("use_uri").map(|s| s == "true").unwrap_or(false);
         let uri = values.get("uri").filter(|s| !s.is_empty()).cloned();
@@ -794,6 +798,58 @@ impl RedshiftDriver {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_connection_starts_with_prefer() {
+        let driver = RedshiftDriver::new();
+        assert_eq!(driver.new_connection_ssl_mode(), Some("prefer"));
+        assert!(
+            driver
+                .metadata()
+                .ssl_modes
+                .is_some_and(|modes| modes.iter().any(|option| option.id == "prefer"))
+        );
+    }
+
+    #[test]
+    fn a_missing_ssl_mode_still_resolves_to_prefer() {
+        let driver = RedshiftDriver::new();
+        let mode_of = |values: &[(&str, &str)]| {
+            let values = values
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            match driver.build_config(&values) {
+                Ok(DbConfig::Redshift { ssl_mode, .. }) => ssl_mode,
+                other => panic!("unexpected config: {other:?}"),
+            }
+        };
+        let expected = Some("prefer".to_string());
+
+        // What an import and headless creation build from values without a mode.
+        let form = [
+            ("host", "db.example.com"),
+            ("port", "1234"),
+            ("user", "app"),
+            ("database", "app"),
+        ];
+        assert_eq!(mode_of(&form), expected);
+
+        // What a profile saved without the field connects with.
+        let mut config = driver
+            .build_config(
+                &form
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+            )
+            .expect("form config");
+        if let DbConfig::Redshift { ssl_mode, .. } = &mut config {
+            *ssl_mode = None;
+        }
+        let extracted = super::extract_redshift_config(&config);
+        assert_eq!(extracted.expect("extract").ssl_mode, "prefer");
+    }
+
     #[test]
     fn ssl_modes_declare_what_they_verify() {
         use dbflux_core::ServerVerification as V;
