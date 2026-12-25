@@ -7,9 +7,6 @@ All notable changes to DBFlux will be documented in this file.
 ### Fixed
 
 - The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
-* **Lua hooks could read the secret provider's token** — `dbflux.env.get()` returned `DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN` and `dbflux.process.run()` passed it to the program. Both now hide it, like the other DBFlux IPC tokens.
-* **A small spreadsheet could exhaust memory** — A file with cells far apart, or with huge ods repeat counts, is now refused before its sheet is built. An ods or xls workbook, which is loaded whole, is also refused when one sheet covers more than 10 million cells or all sheets together more than 40 million. The limits count cells, not the size of their text.
-* **Dependencies with security advisories** — Updated the bundled SQLite (3.54, `rusqlite` 0.41), QuickJS (`rquickjs` 0.15, use after free), `calamine` 0.39, `rustls-webpki`, `serde_json`, `h2`, `libz-sys`, `quick-xml`, `url`, `quinn`, the AWS request signer and other affected crates.
 
 ## [0.13.0] - 2026-12-24
 
