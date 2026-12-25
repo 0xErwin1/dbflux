@@ -329,7 +329,8 @@ pub fn sanitize_uri(uri: &str) -> String {
         // the end of a URL inside a message.
         Some((scheme, rest)) => {
             let (redacted, _) = redact_url_remainder(scheme, rest, "***");
-            format!("{scheme}://{redacted}")
+            // A parameter value can still hold another URL, after a space.
+            redact_uri_credentials(&format!("{scheme}://{redacted}"), "***").0
         }
         None => redact_uri_credentials(&redact_keyword_passwords(uri, "***"), "***").0,
     }

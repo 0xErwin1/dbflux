@@ -46,6 +46,10 @@ fn redacts_a_password_that_contains_an_unencoded_delimiter() {
             "postgresql://app:***@db/x",
         ),
         ("postgresql://app:12?ter2@db/x", "postgresql://app:***@db/x"),
+        (
+            "postgresql://app@db/x?options=see http://me:hunter2@proxy/",
+            "postgresql://app@db/x?options=see http://me:***@proxy/",
+        ),
         ("postgresql://app:12#ter2@db/x", "postgresql://app:***@db/x"),
         (
             "postgresql://app:hu@n?ter2@db/x",
