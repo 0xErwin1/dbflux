@@ -1,0 +1,35 @@
+{
+  "title": "DBFlux: TLS verification notice · dark",
+  "brief": "A quiet line under the SSL mode when the host is remote and the mode does not verify the server.",
+  "feature": "odd/tasks/security-audit-findings.md",
+  "artboards": [
+    {
+      "file": "01-mode-does-not-verify.html",
+      "title": "New connection to a remote host: unencrypted",
+      "tradeoff": "The form starts at disable, so this is the usual first sight of the line.",
+      "width": 1040,
+      "height": 1000
+    },
+    {
+      "file": "04-mode-not-guaranteed.html",
+      "title": "Server not checked, encryption not guaranteed",
+      "tradeoff": "allow, prefer and require share one sentence that is true for all three.",
+      "width": 1040,
+      "height": 1000
+    },
+    {
+      "file": "02-mode-verifies.html",
+      "title": "Verifying mode, no notice",
+      "tradeoff": "verify-full (and any local host) shows the form exactly as before.",
+      "width": 1040,
+      "height": 1000
+    },
+    {
+      "file": "03-certificate-only.html",
+      "title": "Certificate checked, host name not",
+      "tradeoff": "verify-ca needs its own words: the chain is checked, the name is not.",
+      "width": 1040,
+      "height": 1000
+    }
+  ]
+}
