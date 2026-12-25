@@ -69,18 +69,18 @@ fn the_notice_follows_the_host_and_the_ssl_mode(cx: &mut TestAppContext) {
     assert_eq!(
         new_connection,
         Some(dbflux_i18n::t!(
-            "connection_manager.tls_notice.unencrypted",
+            "connection_manager.tls_notice.not_verified",
             mode = "verify-full"
         ))
     );
 
-    let remote = notice_after(&manager, window, &capture, |manager, _, _| {
-        manager.form.selected_ssl_mode = "prefer".into();
+    let plaintext = notice_after(&manager, window, &capture, |manager, _, _| {
+        manager.form.selected_ssl_mode = "disable".into();
     });
     assert_eq!(
-        remote,
+        plaintext,
         Some(dbflux_i18n::t!(
-            "connection_manager.tls_notice.not_verified",
+            "connection_manager.tls_notice.unencrypted",
             mode = "verify-full"
         ))
     );

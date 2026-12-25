@@ -125,7 +125,7 @@ DBFlux 창을 닫으면 해당 연결 이름과 함께 같은 질문을 하며, 
 | SQL Server | `required (validate cert)` | — | `off`, `on (accept self-signed)` | — |
 | MongoDB, Redis | `verify` | — | `on` | `off` |
 
-`allow`, `prefer`, `preferred`는 TLS를 협상할 수 없으면 평문으로 전환합니다. SQL Server의 `off`는 서버가 암호화를 강제하지 않는 한 로그인만 암호화합니다. 연결 관리자의 새 연결은 목록의 첫 번째 모드(`disable`, `disabled`, `off`)로 시작합니다.
+`allow`, `prefer`, `preferred`는 TLS를 협상할 수 없으면 평문으로 전환합니다. SQL Server의 `off`는 서버가 암호화를 강제하지 않는 한 로그인만 암호화합니다. 연결 관리자의 새 연결은 `prefer`(PostgreSQL, Redshift), `preferred`(MySQL, MariaDB), `on`(SQL Server) 또는 `off`(MongoDB, Redis)로 시작합니다. 저장된 연결, 가져온 연결, URI 연결은 기존 모드를 유지합니다. 암호화를 제공하지 않는 SQL Server는 "Server does not allow the requested encryption level" 오류로 `on`을 거부하므로, 이 경우 `off`를 선택하세요.
 
 호스트가 이 컴퓨터가 아니고 선택한 모드가 둘 다 확인하지 않으면, 연결 관리자가 **SSL 모드** 아래에 이를 알리고 확인하는 모드의 이름을 표시합니다. 모드를 대신 바꾸지는 않습니다. Connection URI 모드, 호스트의 값 소스가 Literal이 아닌 경우, SSH 터널·프록시·SSM을 거치는 경우에는 드라이버가 무엇을 검증할지 양식이 알 수 없으므로 이 안내가 나타나지 않습니다.
 
