@@ -21,6 +21,7 @@ fn redacts_a_password_that_contains_an_unencoded_delimiter() {
         // Nothing here can be told apart from a password, so all of it goes.
         ("mysql://db:bad/app?password=hun@ter2", "mysql://db:***"),
         ("mysql://app:hu;pwd=n@db/x", "mysql://app:***"),
+        ("mysql://app&password=x:hun&ter2@db/x", "mysql://***@db/x"),
         (
             "mysql://app:hun#ter2@db/x?password=extra",
             "mysql://app:***@db/x?password=***",

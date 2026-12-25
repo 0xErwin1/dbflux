@@ -563,6 +563,11 @@ fn redact_url_remainder(scheme: &str, remainder: &str, replacement: &str) -> (St
             redaction_count += 1;
             format!("{user}:{replacement}{}", &redacted[at..])
         }
+        // A parameter hidden inside the userinfo may have taken the `:` with it,
+        // so where the password starts is unknown.
+        None if redact_sensitive_parameters(&redacted[..at], "").1 > 0 => {
+            format!("{replacement}{}", &redacted[at..])
+        }
         _ => redacted,
     };
 
