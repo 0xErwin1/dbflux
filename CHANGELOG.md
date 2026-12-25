@@ -4,6 +4,10 @@ All notable changes to DBFlux will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
+
 ## [0.13.0] - 2026-12-24
 
 ### Added

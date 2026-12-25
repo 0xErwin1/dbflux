@@ -59,7 +59,7 @@ DRY_RUN=false
 PREFIX="${DEFAULT_PREFIX}"
 BUILD_FROM_SOURCE=false
 VERSION="latest"
-SKIP_GPG_VERIFY=false
+SKIP_VERIFY=false
 
 info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
@@ -76,7 +76,7 @@ OPTIONS:
     --prefix PATH       Installation prefix (default: $DEFAULT_PREFIX)
     --build             Build from source instead of downloading release
     --version VERSION   Install specific version (default: latest)
-    --skip-gpg-verify   Skip GPG signature verification
+    --skip-verify       Install without checking the release signature (not recommended)
     --dry-run           Show what would be done without making changes
     --help              Display this help message
 
@@ -131,8 +131,9 @@ while [[ $# -gt 0 ]]; do
             DRY_RUN=true
             shift
             ;;
-        --skip-gpg-verify)
-            SKIP_GPG_VERIFY=true
+        # --skip-gpg-verify is the name this option had up to 0.13.
+        --skip-verify | --skip-gpg-verify)
+            SKIP_VERIFY=true
             shift
             ;;
         --help|-h)
@@ -338,6 +339,13 @@ get_latest_version() {
     echo "$version"
 }
 
+# Stop because the release signature could not be verified, naming the way out.
+abort_unverified() {
+    echo "" >&2
+    echo "To skip verification (not recommended): $(rerun_command "" "${ORIGINAL_ARGS[@]}" --skip-verify)" >&2
+    exit 1
+}
+
 # Verify a detached signature against the pinned release key.
 #
 # Uses a throwaway GnuPG home inside the installer's temporary directory, so
@@ -345,22 +353,17 @@ get_latest_version() {
 # produce an accepted signature. The key is fetched over HTTPS, which works
 # without dirmngr and through firewalls that block the HKP port.
 #
-# Missing gpg or an unreachable key server degrade to a warning (the checksum
-# still guards against corruption); a signature that does not verify aborts.
+# Anything that prevents the check aborts, like a signature that does not
+# verify: the checksum comes from the same place as the file, so it only
+# guards against corruption. Continuing without the check takes --skip-verify.
 verify_gpg_signature() {
     local file="$1"
     local sig_file="$2"
     local gnupg_home="$3"
 
-    if [[ "$SKIP_GPG_VERIFY" == "true" ]]; then
-        warn "Skipping GPG verification (--skip-gpg-verify)"
-        return 0
-    fi
-
     if ! command -v gpg &>/dev/null; then
-        warn "GPG not installed, skipping signature verification"
-        warn "Install gnupg and re-run, or use --skip-gpg-verify"
-        return 0
+        error "gpg is needed to verify the release signature. Install gnupg and run the installer again."
+        abort_unverified
     fi
 
     mkdir -p "$gnupg_home"
@@ -370,8 +373,8 @@ verify_gpg_signature() {
     local key_file="$gnupg_home/release-key.asc"
     if ! download "$GPG_KEY_URL" "$key_file" \
         || ! gpg --homedir "$gnupg_home" --batch --quiet --import "$key_file" &>/dev/null; then
-        warn "Could not import the release signing key, skipping signature verification"
-        return 0
+        error "Could not get the release signing key from the key server. Try again later."
+        abort_unverified
     fi
 
     step "Verifying GPG signature..."
@@ -391,9 +394,7 @@ verify_gpg_signature() {
 
     error "GPG signature verification failed!"
     error "The file may have been tampered with."
-    echo "" >&2
-    echo "To skip verification (not recommended): $(rerun_command "" "${ORIGINAL_ARGS[@]}" --skip-gpg-verify)" >&2
-    exit 1
+    abort_unverified
 }
 
 # Compare a file's SHA-256 against a `sha256sum`-format checksum file.
@@ -453,11 +454,13 @@ download_release() {
 
     # wget leaves an empty file behind on a failed download, so a missing
     # signature is detected by the download status rather than by the file.
-    if download "$sig_url" "$sig_file"; then
+    if [[ "$SKIP_VERIFY" == "true" ]]; then
+        warn "Installing without verifying the release signature (--skip-verify)"
+    elif download "$sig_url" "$sig_file"; then
         verify_gpg_signature "$tarball" "$sig_file" "$tmp_dir/gnupg"
     else
-        rm -f "$sig_file"
-        warn "No GPG signature found for this release"
+        error "Could not download the signature of this release: $sig_url"
+        abort_unverified
     fi
 
     verify_checksum "$tarball" "$checksum_file"
