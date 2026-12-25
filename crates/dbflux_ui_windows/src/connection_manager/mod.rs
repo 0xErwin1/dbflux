@@ -3800,17 +3800,8 @@ impl ConnectionManagerWindow {
     // -----------------------------------------------------------------
 
     /// Populate the auth profile dropdown from the current list of saved profiles.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
     fn populate_auth_profile_dropdown(&mut self, cx: &mut Context<Self>) {
-        let profiles = self.app_state.read(cx).list_auth_profiles();
-
-        // Exclude reference-only providers (e.g. SSO-session blocks): they are
-        // building blocks referenced by other profiles, not selectable as a
-        // connection's own auth profile.
-        let reference_only = self.app_state.read(cx).reference_only_auth_provider_ids();
+        let profiles = self.app_state.read(cx).selectable_auth_profiles();
 
         let mut auth_items = vec![dbflux_components::controls::DropdownItem::with_value(
             dbflux_i18n::t!("connection_manager.placeholder.none"),
@@ -3825,12 +3816,6 @@ impl ConnectionManagerWindow {
         self.access.ssm_auth_profile_uuids.clear();
 
         for profile in &profiles {
-            if !profile.enabled {
-                continue;
-            }
-            if reference_only.contains(&profile.provider_id) {
-                continue;
-            }
             let session_status = match self
                 .auth_profile
                 .auth_profile_session_states
@@ -4290,11 +4275,7 @@ impl ConnectionManagerWindow {
             return;
         };
 
-        let profile_name = profile
-            .fields
-            .get("profile_name")
-            .cloned()
-            .unwrap_or_else(|| profile.name.clone());
+        let profile_name = dbflux_app::portability::auth_profile_field_value(&profile);
 
         if let Some(input) = self
             .form
