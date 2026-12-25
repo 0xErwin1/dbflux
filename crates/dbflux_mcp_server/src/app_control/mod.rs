@@ -221,8 +221,22 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 
 #[cfg(unix)]
 async fn connect() -> io::Result<interprocess::local_socket::tokio::Stream> {
+    connect_to(
+        dbflux_ipc::socket_name()?,
+        dbflux_ipc::ServerOwner::CURRENT_USER,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn connect_to(
+    name: interprocess::local_socket::Name<'static>,
+    owner: dbflux_ipc::ServerOwner,
+) -> io::Result<interprocess::local_socket::tokio::Stream> {
     use interprocess::local_socket::tokio::{Stream, prelude::*};
-    Stream::connect(dbflux_ipc::socket_name()?).await
+    let stream = Stream::connect(name).await?;
+    dbflux_ipc::verify_server_owner(&stream, owner)?;
+    Ok(stream)
 }
 
 #[cfg(windows)]

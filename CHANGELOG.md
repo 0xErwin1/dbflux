@@ -7,6 +7,7 @@ All notable changes to DBFlux will be documented in this file.
 ### Fixed
 
 - The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
+* **IPC clients no longer trust a socket just because it accepts** — Another user on the same Linux or macOS machine could bind a driver, auth-provider, secret-provider or app-control socket name first and receive the auth token and then connection details. DBFlux now checks that the listening process belongs to the current user before writing anything, and refuses otherwise. External RPC services must run as the same user as DBFlux. Windows named pipes are not checked.
 
 ## [0.13.0] - 2026-12-24
 

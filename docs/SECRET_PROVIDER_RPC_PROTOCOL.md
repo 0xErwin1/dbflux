@@ -60,6 +60,8 @@ with the reserved ids `aws-secrets-manager` and `aws-ssm`, and keep working unch
 
 `socket_id` accepts ASCII letters, digits, `.`, `_` and `-`.
 
+On Linux and macOS DBFlux writes nothing unless the process listening on the socket runs as the same user as DBFlux. Run the provider as that user. See [Who may own a service socket](DRIVER_RPC_PROTOCOL.md#who-may-own-a-service-socket).
+
 Every message is an envelope:
 
 ```rust
