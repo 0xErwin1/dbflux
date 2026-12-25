@@ -112,6 +112,27 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "WHERE",
 ];
 
+/// Statements T-SQL accepts as a single word, or with one parenthesised
+/// argument. None of them names a type.
+const ONE_WORD_STATEMENTS: &[&str] = &[
+    "BEGIN",
+    "BREAK",
+    "CHECKPOINT",
+    "COMMIT",
+    "CONTINUE",
+    "DBCC",
+    "END",
+    "KILL",
+    "PRINT",
+    "RAISERROR",
+    "RECONFIGURE",
+    "RETURN",
+    "REVERT",
+    "ROLLBACK",
+    "SHUTDOWN",
+    "THROW",
+];
+
 /// Deepest parenthesis nesting accepted in a type, e.g. `Array(Nullable(String))`.
 const MAX_ARGUMENT_DEPTH: usize = 4;
 
@@ -134,7 +155,8 @@ const INTERVAL_FIELDS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SE
 /// integers may be `+` or `-`, and `UNION(...)` (DuckDB) is accepted as the
 /// first word when an argument list follows.
 /// Rejected: top-level commas, terminators, comments, unbalanced
-/// parentheses and any clause-starting keyword, at any depth.
+/// parentheses, any clause-starting keyword at any depth, a bare one-word
+/// statement (`SHUTDOWN`) as the type name and a backslash in a quoted name.
 pub fn validate_column_type(value: &str, field: &str) -> Result<(), DdlRejection> {
     validate_column_type_with(value, field, false)
 }
@@ -207,6 +229,10 @@ impl<'a> ColumnTypeParser<'a> {
                 return Err(
                     "only known type words and modifiers may follow a type name".to_string()
                 );
+            }
+
+            if words == 0 && !qualified && ONE_WORD_STATEMENTS.contains(&word.as_str()) {
+                return Err(format!("{word} is a statement, not a type name"));
             }
 
             words += 1;
@@ -319,6 +345,10 @@ impl<'a> ColumnTypeParser<'a> {
         }
         if name.is_empty() {
             return Err("empty quoted identifier".to_string());
+        }
+        // MySQL reads `"..."` as a string, where a backslash escapes the quote.
+        if name.contains('\\') {
+            return Err("backslashes in a quoted identifier are not allowed".to_string());
         }
         if self.chars.peek() == Some(&'"') {
             return Err("embedded quotes in a quoted identifier are not allowed".to_string());

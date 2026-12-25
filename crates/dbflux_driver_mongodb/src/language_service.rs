@@ -70,9 +70,10 @@ impl LanguageService for MongoLanguageService {
     /// Classifies execution impact for dispatch-boundary governance
     /// (`classify_query_for_language_with_service`).
     ///
-    /// A single `runCommand`/`adminCommand` classifies as `AdminDestructive`,
-    /// as the driver rates it; other non-script input defers to the core text
-    /// heuristic by returning `None`. A
+    /// A parsed single operation classifies as the higher of the core text
+    /// heuristic and the driver's own rating, except that `deleteOne` and
+    /// `deleteMany` count as writes. Text that does not parse returns `None`,
+    /// leaving it to the core heuristic. A
     /// JS-looking script's ceiling comes from the same conservative static
     /// scan `detect_dangerous` uses: proven read-only classifies as `Read`,
     /// unproven scripts containing `runCommand` classify as `AdminDestructive`,
@@ -80,12 +81,18 @@ impl LanguageService for MongoLanguageService {
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         if !crate::query_parser::is_script_input(query) {
             let operation = crate::query_parser::parse_query(query).ok()?.operation;
+            let rated = match operation {
+                // Deletes rate like SQL DELETE, not like the driver's ceiling.
+                MongoOperation::DeleteOne { .. } | MongoOperation::DeleteMany { .. } => {
+                    ExecutionClassification::Write
+                }
+                operation => crate::driver::mongo_operation_classification(&operation),
+            };
 
-            return matches!(
-                operation,
-                MongoOperation::RunCommand { .. } | MongoOperation::AdminCommand { .. }
-            )
-            .then_some(ExecutionClassification::AdminDestructive);
+            return Some(rated.max(dbflux_core::classify_query_for_language(
+                &QueryLanguage::MongoQuery,
+                query,
+            )));
         }
 
         Some(match dbflux_js::static_scan(query) {
@@ -371,17 +378,28 @@ mod tests {
     // ==================== T10: classify_execution / JS-aware detect_dangerous ====================
 
     #[test]
-    fn classify_execution_defers_to_core_heuristic_for_a_single_statement() {
-        // Non-script input must return None, letting the core fallback
-        // (`classify_mongo_query`) decide — stage-1 parity.
-        assert_eq!(
-            MongoLanguageService.classify_execution("db.users.find({})"),
-            None
-        );
-        assert_eq!(
-            MongoLanguageService.classify_execution("db.dropDatabase()"),
-            None
-        );
+    fn classify_execution_rates_a_single_operation_at_least_as_the_driver_does() {
+        let classify = |query: &str| MongoLanguageService.classify_execution(query);
+
+        for (query, expected) in [
+            ("db.users.find({})", ExecutionClassification::Read),
+            (
+                "db.createCollection('audit')",
+                ExecutionClassification::AdminSafe,
+            ),
+            (
+                r#"{"collection": "users", "filter": {}}"#,
+                ExecutionClassification::Write,
+            ),
+            ("db.users.drop()", ExecutionClassification::Destructive),
+            ("db.dropDatabase()", ExecutionClassification::Destructive),
+            ("db.users.deleteOne({a: 1})", ExecutionClassification::Write),
+            ("db.users.deleteMany({})", ExecutionClassification::Write),
+        ] {
+            assert_eq!(classify(query), Some(expected), "{query}");
+        }
+
+        assert_eq!(classify("db.users.unknownOp()"), None);
     }
 
     #[test]

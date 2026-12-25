@@ -634,6 +634,39 @@ fn calls_through_unicode_escaped_identifiers_are_admin() {
 }
 
 #[test]
+fn a_unicode_escaped_name_with_uescape_is_admin_in_any_spelling() {
+    assert_classified(
+        &[
+            r#"SELECT U&"pg!005Fread_file" UESCAPE E'!' ('/etc/passwd')"#,
+            "SELECT U&\"pg!005Fread_file\" UESCAPE '!'\n'' ('/etc/passwd')",
+            r#"SELECT U&"d!0061ta" UESCAPE '!' FROM t"#,
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
+fn extension_and_table_functions_that_run_sql_text_are_admin() {
+    assert_classified(
+        &[
+            "SELECT * FROM ts_stat('SELECT v FROM t')",
+            "SELECT ts_rewrite('a'::tsquery, 'SELECT t, s FROM aliases')",
+            "SELECT * FROM crosstab('SELECT 1') AS c(a int)",
+            "SELECT * FROM crosstab2('SELECT 1')",
+            "SELECT * FROM crosstab3('SELECT 1')",
+            "SELECT * FROM crosstab4('SELECT 1')",
+            "SELECT * FROM crosstabn('SELECT 1')",
+            "SELECT * FROM connectby('t', 'id', 'parent', '1', 0) AS c(a int)",
+            "SELECT * FROM xpath_table('id', 'xml', 't', '/a', 'true') AS x(id int)",
+            "SELECT table_to_xml('t', true, false, '')",
+            "SELECT table_to_xmlschema('t', true, false, '')",
+            "SELECT table_to_xml_and_xmlschema('t', true, false, '')",
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
 fn functions_that_run_sql_held_in_a_string_are_admin() {
     assert_classified(
         &[
@@ -651,7 +684,6 @@ fn functions_that_run_sql_held_in_a_string_are_admin() {
 fn ordinary_statements_keep_their_rating_next_to_escaped_names() {
     assert_safe_reads(&[
         r#"SELECT U&"d\0061ta" FROM t"#,
-        r#"SELECT U&"d!0061ta" UESCAPE '!' FROM t"#,
         r#"SELECT count(*) FROM U&"d\0061ta""#,
         r#"SELECT U&'d\0061ta', lower(name) FROM t"#,
         "SELECT u & 1, u & (flags) FROM t",

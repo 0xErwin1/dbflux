@@ -273,7 +273,7 @@ resuelve las ejecuciones pendientes, en la UI de DBFlux.
 
 ### Los scripts de lectura se ejecutan en solo lectura
 
-`execute_script` deriva su clase del cuerpo del script. Un script clasificado
+`execute_script` deriva su clase del cuerpo del script. El cuerpo se clasifica según el lenguaje de consultas de la conexión que lo ejecuta, sea cual sea la extensión del archivo, y si esa conexión no se puede abrir, la llamada devuelve el error de conexión y no ejecuta nada. Un script clasificado
 `read` o `metadata` se ejecuta con aplicación de solo lectura: el driver lo
 ejecuta en una sesión donde la propia base de datos rechaza la modificación de
 datos (en MongoDB y Redis la rechaza DBFlux, como muestra la tabla), y la llamada se gobierna y se audita como `read` o `metadata`.

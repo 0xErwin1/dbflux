@@ -301,50 +301,47 @@ impl DbFluxServer {
         // approval was given for.
         let content_sha256 = crate::governance::content_sha256(content.as_bytes());
 
-        // Refuse a client that cannot run this before a connection is opened,
-        // which runs PreConnect hooks and reads the keyring. The exact
-        // classification needs the connection's language service, so the gate
-        // uses the one the language alone gives.
-        let gate_classes = gate_classifications(
-            &language,
-            Self::detect_execution_classification(&content, &language, None),
+        // Lua, Python and Bash never run on the connection. Every other script
+        // is text the connection runs, so the connection's language rates it,
+        // whatever the file extension says.
+        let runs_on_connection = !matches!(
+            language,
+            QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash
         );
+
+        // Refuse a client that cannot run this before a connection is opened,
+        // which runs PreConnect hooks and reads the keyring.
+        let gate_classes = if runs_on_connection {
+            let profile_language =
+                Self::profile_query_language(&state, &params.connection_id).await;
+            preliminary_classifications(profile_language.as_ref(), &content)
+        } else {
+            vec![ExecutionClassification::Admin]
+        };
         self.governance
             .refuse_before_connect("execute_script", &params.connection_id, &gate_classes)
             .await?;
 
-        // Non-query script languages (Lua/Python/Bash) are always classified
-        // as Admin without needing a connection; only resolve one for
-        // languages that actually run a query.
-        let connection_for_classification = if matches!(
-            language,
-            QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash
-        ) {
-            None
+        // A connection that cannot be opened is an error: without it the script
+        // cannot be rated, and it must not run on a later connection.
+        let connection_for_classification = if runs_on_connection {
+            Some(
+                Self::get_or_connect(state.clone(), &params.connection_id)
+                    .await
+                    .map_err(|e| e.into_error_data())?,
+            )
         } else {
-            match Self::get_or_connect(state.clone(), &params.connection_id).await {
-                Ok(connection) => Some(connection),
-                Err(error) => {
-                    log::debug!(
-                        "Failed to resolve connection '{}' for script classification, \
-                         falling back to language-only classification: {}",
-                        params.connection_id,
-                        error
-                    );
-                    None
-                }
-            }
+            None
         };
 
-        // Detect classification based on content, consulting the connection's
-        // driver-owned language service when one was resolved.
-        let classification = Self::detect_execution_classification(
-            &content,
-            &language,
-            connection_for_classification
-                .as_deref()
-                .map(|connection| connection.language_service()),
-        );
+        let classification = match connection_for_classification.as_deref() {
+            Some(connection) => Self::detect_execution_classification(
+                &content,
+                &connection.metadata().query_language,
+                Some(connection.language_service()),
+            ),
+            None => ExecutionClassification::Admin,
+        };
 
         let enforces_read_only = connection_for_classification
             .as_deref()
@@ -444,6 +441,22 @@ impl DbFluxServer {
             Some(reason) => ScriptAttempt::ReadOnlyRefused(reason),
             None => ScriptAttempt::Completed(result),
         }
+    }
+}
+
+/// The classes the gate checks before connecting for a script the connection
+/// runs. `language` is the query language of the profile's driver; without one
+/// the script cannot be rated, so only the most restrictive class is checked.
+fn preliminary_classifications(
+    language: Option<&QueryLanguage>,
+    content: &str,
+) -> Vec<ExecutionClassification> {
+    match language {
+        Some(language) => gate_classifications(
+            language,
+            DbFluxServer::detect_execution_classification(content, language, None),
+        ),
+        None => vec![ExecutionClassification::AdminDestructive],
     }
 }
 
@@ -1067,6 +1080,24 @@ impl DbFluxServer {
         // For query languages, use the safety module to classify, consulting
         // the driver's language service when one is available.
         classify_query_for_governance(language, content, service)
+    }
+
+    async fn profile_query_language(
+        state: &ServerState,
+        connection_id: &str,
+    ) -> Option<QueryLanguage> {
+        let profile_id = uuid::Uuid::parse_str(connection_id).ok()?;
+        let driver_id = state
+            .profile_manager
+            .read()
+            .await
+            .find_by_id(profile_id)?
+            .driver_id();
+
+        state
+            .driver_registry
+            .get(&driver_id)
+            .map(|driver| driver.metadata().query_language.clone())
     }
 
     #[allow(dead_code)]

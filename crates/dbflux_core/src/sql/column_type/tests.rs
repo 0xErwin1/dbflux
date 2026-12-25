@@ -741,3 +741,53 @@ fn accepts_the_multi_word_types_and_modifiers_of_the_supported_dialects() {
         );
     }
 }
+
+#[test]
+fn a_double_quoted_name_cannot_carry_a_backslash() {
+    for value in [
+        r#"enum("a\", "), DROP COLUMN x #")"#,
+        r#"set("a\"b")"#,
+        r#""a\b""#,
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+
+    assert!(validate_column_type(r#"enum("a", "b")"#, "column type").is_ok());
+}
+
+#[test]
+fn a_one_word_statement_is_not_a_type_name() {
+    for value in [
+        "SHUTDOWN",
+        "shutdown",
+        "CHECKPOINT",
+        "RECONFIGURE",
+        "COMMIT",
+        "ROLLBACK",
+        "RETURN",
+        "BREAK",
+        "CONTINUE",
+        "REVERT",
+        "THROW",
+        "DBCC",
+        "PRINT(1)",
+        "KILL",
+        "BEGIN",
+        "END",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+
+    for value in ["\"Checkpoint\"", "dbo.Checkpoint", "int", "bit"] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+}

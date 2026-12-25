@@ -7,11 +7,153 @@ use crate::governance::tests::{
     state_with_driver,
 };
 use crate::state::ServerState;
-use dbflux_core::{ConnectionProfile, DbConfig, DbKind};
+use dbflux_core::{ConnectionProfile, DbConfig, DbDriver, DbKind};
 use dbflux_mcp::McpGovernanceService;
 use dbflux_test_support::FakeDriver;
 use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+/// A SQL driver double whose language service rates a batch the shared SQL
+/// heuristic cannot, and whose first connections can be made to fail.
+mod tsql {
+    use dbflux_core::secrecy::SecretString;
+    use dbflux_core::{
+        Connection, ConnectionProfile, DangerousQueryKind, DbDriver, DbError, DbKind,
+        ExecutionClassification, LanguageService, ValidationResult,
+    };
+    use dbflux_test_support::FakeDriver;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BatchLanguageService;
+
+    impl LanguageService for BatchLanguageService {
+        fn validate(&self, _query: &str) -> ValidationResult {
+            ValidationResult::Valid
+        }
+
+        fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+            None
+        }
+
+        fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
+            query
+                .contains("DROP TABLE")
+                .then_some(ExecutionClassification::AdminDestructive)
+        }
+    }
+
+    struct TsqlConnection(Box<dyn Connection>);
+
+    impl Connection for TsqlConnection {
+        fn metadata(&self) -> &dbflux_core::DriverMetadata {
+            self.0.metadata()
+        }
+
+        fn ping(&self) -> Result<(), DbError> {
+            self.0.ping()
+        }
+
+        fn close(&mut self) -> Result<(), DbError> {
+            self.0.close()
+        }
+
+        fn execute(
+            &self,
+            req: &dbflux_core::QueryRequest,
+        ) -> Result<dbflux_core::QueryResult, DbError> {
+            self.0.execute(req)
+        }
+
+        fn cancel(&self, handle: &dbflux_core::QueryHandle) -> Result<(), DbError> {
+            self.0.cancel(handle)
+        }
+
+        fn schema(&self) -> Result<dbflux_core::SchemaSnapshot, DbError> {
+            self.0.schema()
+        }
+
+        fn kind(&self) -> DbKind {
+            self.0.kind()
+        }
+
+        fn schema_loading_strategy(&self) -> dbflux_core::SchemaLoadingStrategy {
+            self.0.schema_loading_strategy()
+        }
+
+        fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
+            self.0.dialect()
+        }
+
+        fn language_service(&self) -> &dyn LanguageService {
+            &BatchLanguageService
+        }
+    }
+
+    pub(super) struct TsqlDriver {
+        pub(super) inner: FakeDriver,
+        pub(super) failed_connects: Arc<AtomicUsize>,
+    }
+
+    impl DbDriver for TsqlDriver {
+        fn kind(&self) -> DbKind {
+            self.inner.kind()
+        }
+
+        fn metadata(&self) -> &dbflux_core::DriverMetadata {
+            self.inner.metadata()
+        }
+
+        fn driver_key(&self) -> dbflux_core::DriverKey {
+            self.inner.driver_key()
+        }
+
+        fn form_definition(&self) -> &dbflux_core::DriverFormDef {
+            self.inner.form_definition()
+        }
+
+        fn build_config(
+            &self,
+            values: &dbflux_core::FormValues,
+        ) -> Result<dbflux_core::DbConfig, DbError> {
+            self.inner.build_config(values)
+        }
+
+        fn extract_values(&self, config: &dbflux_core::DbConfig) -> dbflux_core::FormValues {
+            self.inner.extract_values(config)
+        }
+
+        fn connect_with_secrets(
+            &self,
+            profile: &ConnectionProfile,
+            password: Option<&SecretString>,
+            ssh_secret: Option<&SecretString>,
+        ) -> Result<Box<dyn Connection>, DbError> {
+            let refuses = self
+                .failed_connects
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if refuses {
+                return Err(DbError::connection_failed("first connection refused"));
+            }
+
+            let connection = self
+                .inner
+                .connect_with_secrets(profile, password, ssh_secret)?;
+            Ok(Box::new(TsqlConnection(connection)))
+        }
+
+        fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
+            self.inner.test_connection(profile)
+        }
+    }
+}
+use tsql::TsqlDriver;
 
 const WRITE_SCRIPT: &str = "UPDATE accounts SET balance = 1 WHERE id = 1;";
 
@@ -58,6 +200,24 @@ impl Fixture {
             sentinel,
             _sentinel_directory: sentinel_directory,
         }
+    }
+
+    /// A SQL connection whose language service rates a `DROP TABLE` anywhere in
+    /// the batch, as the SQL Server driver does, and whose first
+    /// `failed_connects` connections fail.
+    async fn with_tsql(failed_connects: usize) -> Self {
+        let mut fixture = Self::new().await;
+        let driver = TsqlDriver {
+            inner: fixture.fake.clone(),
+            failed_connects: Arc::new(AtomicUsize::new(failed_connects)),
+        };
+        let profile_driver = fixture.state.driver_registry.keys().next().cloned();
+        fixture.state.driver_registry = Arc::new(HashMap::from([(
+            profile_driver.expect("one driver"),
+            Arc::new(driver) as Arc<dyn DbDriver>,
+        )]));
+        fixture.server = DbFluxServer::new(fixture.state.clone());
+        fixture
     }
 
     fn write(&self, name: &str, content: &str) {
@@ -399,4 +559,97 @@ async fn a_write_only_client_cannot_run_a_quoted_flushall() {
         .await
         .expect_err("flushall is not a write");
     assert_eq!(fixture.executed(), 1, "flushall must not reach the driver");
+}
+
+async fn write_only_policy(fixture: &Fixture) {
+    let mut runtime = fixture.state.runtime.write().await;
+    let mut policy = runtime
+        .list_policies()
+        .expect("policies")
+        .into_iter()
+        .find(|policy| policy.id == "builtin/admin")
+        .expect("policy");
+    policy.allowed_classes = vec!["metadata".into(), "read".into(), "write".into()];
+    policy.approval_classes.clear();
+    runtime
+        .upsert_policy_mut(policy)
+        .expect("write-only policy");
+}
+
+/// What went wrong when `content` had to be refused with nothing run.
+async fn unrefused_script(fixture: Fixture, name: &str, content: &str) -> Option<String> {
+    write_only_policy(&fixture).await;
+    fixture.write(name, content);
+
+    let refused = fixture.execute(name).await.is_err();
+    let executed = fixture.executed();
+
+    (!refused || executed != 0)
+        .then(|| format!("{name} {content:?}: refused={refused}, executed={executed}"))
+}
+
+#[tokio::test]
+async fn a_script_is_rated_by_the_connections_language_whatever_its_extension() {
+    let cases = [
+        (DbKind::Redis, "a.cql", "FLUSHALL"),
+        (DbKind::Redis, "a.cypher", "SHUTDOWN"),
+        (DbKind::MongoDB, "a.cql", "db.runCommand({dropDatabase: 1})"),
+        (DbKind::MongoDB, "a.redis", "db.dropDatabase()"),
+        (DbKind::Postgres, "a.cql", "DROP TABLE users"),
+        (DbKind::Postgres, "a.redis", "DROP TABLE users"),
+    ];
+
+    let mut unrefused = Vec::new();
+    for (kind, name, content) in cases {
+        let fixture = Fixture::with_driver(FakeDriver::new(kind), |_| {}).await;
+        unrefused.extend(unrefused_script(fixture, name, content).await);
+    }
+
+    assert!(unrefused.is_empty(), "{unrefused:#?}");
+}
+
+const TSQL_BATCH: &str = "INSERT INTO t VALUES (1)\nDROP TABLE users";
+
+#[tokio::test]
+async fn a_script_is_rated_by_the_connections_language_service() {
+    let fixture = Fixture::with_tsql(0).await;
+
+    assert_eq!(unrefused_script(fixture, "a.cql", TSQL_BATCH).await, None);
+}
+
+#[tokio::test]
+async fn a_failed_first_connection_does_not_lower_the_rating() {
+    let fixture = Fixture::with_tsql(1).await;
+    write_only_policy(&fixture).await;
+    fixture.write("a.sql", TSQL_BATCH);
+
+    let error = fixture
+        .execute("a.sql")
+        .await
+        .expect_err("the connection error is returned");
+
+    assert!(
+        error.message.contains("first connection refused"),
+        "{error:?}"
+    );
+    assert_eq!(fixture.executed(), 0);
+}
+
+#[tokio::test]
+async fn an_ordinary_script_with_the_matching_extension_runs_under_a_write_policy() {
+    let cases = [
+        (DbKind::Postgres, "a.sql", WRITE_SCRIPT),
+        (DbKind::MongoDB, "a.js", "db.users.insertOne({a: 1})"),
+        (DbKind::Redis, "a.redis", "SET k v"),
+    ];
+
+    for (kind, name, content) in cases {
+        let fixture = Fixture::with_driver(FakeDriver::new(kind), |_| {}).await;
+        write_only_policy(&fixture).await;
+        fixture.write(name, content);
+
+        fixture.execute(name).await.expect("an ordinary write runs");
+
+        assert_eq!(fixture.executed(), 1, "{name}");
+    }
 }
