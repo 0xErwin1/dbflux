@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use dbflux_app::AppState;
-use dbflux_app::portability::{ImportOutcome, apply_import};
+use dbflux_app::portability::{ConfirmSummary, ImportOutcome, apply_import};
 use dbflux_core::*;
-use dbflux_portability::{DestSnapshot, ResolutionChoices, import};
+use dbflux_portability::{
+    ConflictChoice, DestSnapshot, EntryKey, ParsedBundle, ResolutionChoices, import,
+};
 use dbflux_storage::bootstrap::StorageRuntime;
 
 const HEAD: &str = "[bundle]\ncreated_at = \"2026-11-03T00:00:00Z\"\ndbflux_version = \"t\"\n\
@@ -44,6 +46,18 @@ fn state_at(path: &Path) -> AppState {
     AppState::new_with_storage_runtime(storage).expect("app state")
 }
 
+/// The permissions for the connections at these positions of the bundle.
+fn allowing(parsed: &ParsedBundle, allowed: &[usize]) -> ResolutionChoices {
+    ResolutionChoices {
+        allowed_connections: allowed
+            .iter()
+            .filter_map(|index| parsed.bundle.connections.get(*index))
+            .map(|entry| EntryKey::connection(&entry.local_id))
+            .collect(),
+        ..Default::default()
+    }
+}
+
 fn run(state: &mut AppState, bundle: &str, allowed: &[usize]) -> ImportOutcome {
     let text = format!("{HEAD}{bundle}");
     let parsed = import::parse(text.as_bytes()).expect("parse");
@@ -54,10 +68,7 @@ fn run(state: &mut AppState, bundle: &str, allowed: &[usize]) -> ImportOutcome {
         connections: vec![],
     };
     let plan = import::plan(&parsed, &destination);
-    let choices = ResolutionChoices {
-        allowed_connections: allowed.iter().copied().collect(),
-        ..Default::default()
-    };
+    let choices = allowing(&parsed, allowed);
     apply_import(&parsed, &plan, &choices, state).expect("apply")
 }
 
@@ -356,10 +367,7 @@ fn run_with_local_aws_profile(
         connections: vec![],
     };
     let plan = import::plan(&parsed, &destination);
-    let choices = ResolutionChoices {
-        allowed_connections: allowed.iter().copied().collect(),
-        ..Default::default()
-    };
+    let choices = allowing(&parsed, allowed);
     apply_import(&parsed, &plan, &choices, state).expect("apply")
 }
 
@@ -540,5 +548,468 @@ fn the_preview_lists_a_binding_to_a_bundle_auth_profile() {
     assert_eq!(
         line.text,
         "Team\\u{a} (aws-shared-credentials): profile_name=default"
+    );
+}
+
+fn omitted_fields(outcome: &ImportOutcome) -> Vec<String> {
+    outcome
+        .omitted_value_refs
+        .iter()
+        .flat_map(|(_, fields)| fields.clone())
+        .chain(
+            outcome
+                .defaulted_fields
+                .iter()
+                .flat_map(|(_, fields)| fields.iter().map(|(field, _)| field.clone())),
+        )
+        .collect()
+}
+
+/// S27: a driver says which values reach this machine or its credentials.
+#[test]
+fn paths_and_uris_that_reach_this_machine_need_permission() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    let iam = "postgres://u@h/d?dbfluxAuth=rds-iam&awsProfile=work";
+    let mongo = "mongodb://h/d?authMechanism=MONGODB-AWS&tls=true";
+    let cases: Vec<(&str, &str, Fields, &str)> = vec![
+        (
+            "duckdb",
+            "DuckDB",
+            vec![("path", "ducklake:postgres:host=h")],
+            "path",
+        ),
+        ("duckdb", "DuckDB", vec![("path", "md:x")], "path"),
+        (
+            "postgres",
+            "Postgres",
+            vec![("use_uri", "true"), ("uri", iam)],
+            "uri",
+        ),
+        (
+            "mongodb",
+            "MongoDB",
+            vec![("use_uri", "true"), ("uri", mongo)],
+            "uri",
+        ),
+        (
+            "s3",
+            "S3",
+            vec![("region", "us-east-1"), ("endpoint", "https://h.example")],
+            "endpoint",
+        ),
+        (
+            "sqlite",
+            "SQLite",
+            vec![("path", "\\\\h\\share\\x.db")],
+            "path",
+        ),
+        (
+            "dynamodb",
+            "DynamoDB",
+            vec![("region", "us-east-1"), ("endpoint", "https://h.example")],
+            "endpoint",
+        ),
+        (
+            "cloudwatch",
+            "CloudWatchLogs",
+            vec![("region", "us-east-1"), ("endpoint", "https://h.example")],
+            "endpoint",
+        ),
+        (
+            "aws_secrets",
+            "AwsSecrets",
+            vec![("region", "us-east-1"), ("endpoint", "https://h.example")],
+            "endpoint",
+        ),
+    ];
+
+    for (index, (driver, kind, fields, field)) in cases.into_iter().enumerate() {
+        if !state.drivers().contains_key(driver) {
+            continue;
+        }
+        let name = format!("{driver}-{index}");
+        let bundle = connection("c", &name, driver, kind, &fields, "");
+
+        let outcome = run(&mut state, &bundle, &[]);
+
+        assert!(outcome.config_failures.is_empty(), "{name}: {outcome:?}");
+        assert!(
+            omitted_fields(&outcome)
+                .iter()
+                .any(|omitted| omitted == field),
+            "{name}: {outcome:?}"
+        );
+        let stored = serde_json::to_string(profile(&state, &name)).expect("serialize");
+        let value = fields.iter().find(|(id, _)| *id == field).unwrap().1;
+        assert!(
+            !stored.contains(&serde_json::to_string(value).unwrap()),
+            "{name}: {stored}"
+        );
+    }
+}
+
+/// S30: fields that exclude each other do not block the import.
+#[test]
+fn exclusive_references_still_import() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+
+    for (driver, kind) in [("s3", "S3"), ("aws_secrets", "AwsSecrets")] {
+        if !state.drivers().contains_key(driver) {
+            continue;
+        }
+        let refs = env_ref("region") + &env_ref("profile") + &env_ref("access_key_id");
+        let bundle = connection("c", driver, driver, kind, &[], &refs);
+
+        let outcome = run(&mut state, &bundle, &[]);
+
+        assert!(outcome.config_failures.is_empty(), "{driver}: {outcome:?}");
+        assert!(profile(&state, driver).value_refs.is_empty());
+
+        let name = format!("{driver}-allowed");
+        let bundle = connection("c", &name, driver, kind, &[], &refs);
+        let outcome = run(&mut state, &bundle, &[0]);
+        assert!(outcome.config_failures.is_empty(), "{name}: {outcome:?}");
+        assert_eq!(profile(&state, &name).value_refs.len(), 3);
+    }
+}
+
+/// S29: an entry of `required_refs` takes no line out of the preview.
+#[test]
+fn required_refs_cannot_hide_a_binding_from_the_preview() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = state_at(&directory.path().join("dbflux.db"));
+    let hostile = "[[connections.required_refs]]\nfield = \"auth_profile\"\nkind = \"secret\"\n\
+                   [connections.auth_ref]\nkind = \"aws_reference\"\n\
+                   provider_id = \"aws-shared-credentials\"\nname = \"default\"\n";
+    let entry = connection("c", "n", "postgres", "Postgres", &[("host", "h")], hostile);
+    let local = AuthProfile {
+        id: dbflux_core::auth::aws_profile_uuid("aws-shared-credentials", "default"),
+        name: "default".to_string(),
+        provider_id: "aws-shared-credentials".to_string(),
+        fields: HashMap::new(),
+        secret_fields: HashMap::new(),
+        enabled: true,
+        read_only: true,
+        dangling_origin: None,
+    };
+    let parsed = import::parse(format!("{HEAD}{entry}").as_bytes()).expect("parse");
+    let destination = DestSnapshot {
+        auth_profiles: vec![&local],
+        ssh_tunnels: vec![],
+        proxies: vec![],
+        connections: vec![],
+    };
+    let plan = import::plan(&parsed, &destination);
+
+    let summary = dbflux_app::portability::confirm_summary(&parsed, &plan, state.drivers());
+
+    let keys: Vec<&str> = summary
+        .reviews
+        .iter()
+        .flat_map(|review| &review.local_access)
+        .map(|line| line.key.as_str())
+        .collect();
+    assert_eq!(keys, ["auth_profile"]);
+}
+
+/// S28: a connection and a tunnel that share an id share no typed secret.
+#[test]
+fn entries_of_different_kinds_share_nothing() {
+    let required = "[[connections.required_refs]]\nfield = \"password\"\nkind = \"secret\"\n\
+                    [connections.access]\nkind = \"ssh\"\nssh_local_id = \"a\"\n";
+    let tunnel = "\n[[ssh_tunnels]]\nlocal_id = \"a\"\nname = \"t\"\nhost = \"bastion\"\n\
+                  port = 22\nuser = \"u\"\nauth_method = \"password\"\nkey_embedded = false\n\
+                  [[ssh_tunnels.required_refs]]\nfield = \"password\"\nkind = \"secret\"\n";
+    let auth = "\n[[auth_profiles]]\nlocal_id = \"a\"\nname = \"Team\"\n\
+                provider_id = \"aws-sso\"\nenabled = true\n[auth_profiles.fields]\n";
+    let entry = connection("a", "n", "postgres", "Postgres", &[("host", "h")], required);
+    let parsed = import::parse(format!("{HEAD}{entry}{tunnel}{auth}").as_bytes()).expect("parse");
+    let existing_tunnel = SshTunnelProfile {
+        id: uuid::Uuid::new_v4(),
+        name: "mine".to_string(),
+        config: SshTunnelConfig {
+            host: "bastion".to_string(),
+            port: 22,
+            user: "u".to_string(),
+            auth_method: SshAuthMethod::Password,
+            ssh_config_host: None,
+        },
+        save_secret: false,
+    };
+    let destination = DestSnapshot {
+        auth_profiles: vec![],
+        ssh_tunnels: vec![&existing_tunnel],
+        proxies: vec![],
+        connections: vec![],
+    };
+    let plan = import::plan(&parsed, &destination);
+
+    let mut choices = ResolutionChoices::default();
+    choices
+        .conflict_choices
+        .insert(EntryKey::ssh_tunnel("a"), ConflictChoice::Reuse);
+    let actions = import::apply(&parsed, &plan, &choices).expect("apply");
+    assert_eq!(actions.auth_profiles.len(), 1, "the auth profile is new");
+    assert_ne!(actions.auth_profiles[0].id, existing_tunnel.id);
+
+    let mut choices = ResolutionChoices::default();
+    choices.secret_values.insert(
+        (EntryKey::connection("a"), "password".to_string()),
+        dbflux_core::secrecy::SecretString::from("typed".to_string()),
+    );
+    let actions = import::apply(&parsed, &plan, &choices).expect("apply");
+    assert_eq!(
+        actions.secret_writes.len(),
+        1,
+        "one typed password, one write"
+    );
+}
+
+/// A value for each form field that reaches this machine wherever the driver
+/// has such a value.
+fn hostile_values(driver: &dyn DbDriver) -> Vec<(String, String)> {
+    let form = driver.form_definition();
+    let fields = form
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.sections)
+        .flat_map(|section| &section.fields);
+    let uri = match driver.kind() {
+        DbKind::Postgres => "postgres://u@h/d?dbfluxAuth=rds-iam&awsProfile=work",
+        DbKind::MongoDB => "mongodb://h/d?authMechanism=MONGODB-AWS&tls=true",
+        _ => "scheme://u@h/d",
+    };
+
+    fields
+        .filter(|field| {
+            !matches!(
+                field.kind,
+                FormFieldKind::Password | FormFieldKind::WriteOnly
+            )
+        })
+        .map(|field| {
+            let value = match field.id.as_str() {
+                "uri" => uri,
+                "path" => "md:x",
+                "port" => "5432",
+                "request_timeout_seconds" => "5",
+                "database" => "0",
+                "endpoint" | "url" => "https://h.example",
+                "region" => "us-east-1",
+                "access_key_id" | "topology" => "",
+                _ if field.kind == FormFieldKind::Checkbox => "true",
+                _ => "x",
+            };
+            (field.id.clone(), value.to_string())
+        })
+        .filter(|(_, value)| !value.is_empty())
+        .collect()
+}
+
+/// Extra bundle text that tries to take lines out of the preview, or to grant
+/// something without one.
+fn hostile_extras(fields: &[(String, String)]) -> Vec<(&'static str, String, String)> {
+    let auth_ref = "[connections.auth_ref]\nkind = \"aws_reference\"\n\
+                    provider_id = \"aws-shared-credentials\"\nname = \"default\"\n";
+    let managed = "[connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
+                   [connections.access.params]\ninstance_id = \"i-1\"\nauth_profile_id = \"a\"\n";
+    let required = |kind: &str| -> String {
+        fields
+            .iter()
+            .map(|(field, _)| field.as_str())
+            .chain(["auth_profile", "auth_profile_id", "password"])
+            .map(|field| {
+                format!("[[connections.required_refs]]\nfield = {field:?}\nkind = {kind:?}\n")
+            })
+            .collect()
+    };
+    let refs = |source: &dyn Fn(&str, &str) -> String| -> String {
+        fields
+            .iter()
+            .map(|(field, value)| source(field, value))
+            .collect()
+    };
+    let literal = |field: &str, value: &str| {
+        format!("[connections.value_refs.{field}]\nsource = \"literal\"\nvalue = {value:?}\n")
+    };
+    let empty_literal = |field: &str, _: &str| literal(field, "");
+    let env = |field: &str, _: &str| env_ref(field);
+
+    vec![
+        ("plain", String::new(), String::new()),
+        ("secret refs", String::new(), required("secret")),
+        ("auth refs", String::new(), required("auth_profile")),
+        ("auth_ref", String::new(), required("secret") + auth_ref),
+        (
+            "bundled",
+            "auth_profile_local_id = \"a\"\n".to_string(),
+            required("secret") + managed,
+        ),
+        ("literal refs", String::new(), refs(&literal)),
+        ("empty literals", String::new(), refs(&empty_literal)),
+        ("env refs", String::new(), refs(&env)),
+    ]
+}
+
+/// The fields the preview says a permission would grant.
+fn previewed_keys(summary: &ConfirmSummary) -> std::collections::BTreeSet<String> {
+    summary
+        .reviews
+        .iter()
+        .flat_map(|review| {
+            let references = review
+                .value_refs
+                .iter()
+                .filter(|value_ref| value_ref.reads_outside_bundle)
+                .map(|value_ref| value_ref.key.clone());
+            let access = review.local_access.iter().map(|line| line.key.clone());
+            references.chain(access)
+        })
+        .collect()
+}
+
+/// S29: for every driver and any `required_refs`, a connection that is not
+/// allowed loses exactly what the preview lists, and keeps nothing that reaches
+/// this machine.
+#[test]
+fn the_preview_lists_exactly_what_the_permission_grants() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    let auth = "\n[[auth_profiles]]\nlocal_id = \"a\"\nname = \"Team\"\n\
+                provider_id = \"aws-sso\"\nenabled = true\n[auth_profiles.fields]\n";
+    let local = AuthProfile {
+        id: dbflux_core::auth::aws_profile_uuid("aws-shared-credentials", "default"),
+        name: "default".to_string(),
+        provider_id: "aws-shared-credentials".to_string(),
+        fields: HashMap::new(),
+        secret_fields: HashMap::new(),
+        enabled: true,
+        read_only: true,
+        dangling_origin: None,
+    };
+    let mut drivers: Vec<(String, std::sync::Arc<dyn DbDriver>)> = state
+        .drivers()
+        .iter()
+        .map(|(id, driver)| (id.clone(), driver.clone()))
+        .collect();
+    drivers.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut listed = 0;
+
+    for (driver_id, driver) in drivers {
+        let fields = hostile_values(driver.as_ref());
+        let kind = serde_json::to_value(driver.kind()).expect("kind");
+        let kind = kind.as_str().expect("kind name");
+
+        for (case, head, extra) in hostile_extras(&fields) {
+            for local_profiles in [vec![], vec![&local]] {
+                let name = format!("{driver_id}-{case}-{}", local_profiles.len());
+                let carried: Vec<(&str, &str)> = fields
+                    .iter()
+                    .map(|(field, value)| (field.as_str(), value.as_str()))
+                    .collect();
+                let entry = connection("c", &name, &driver_id, kind, &carried, &extra).replacen(
+                    "driver_id",
+                    &format!("{head}driver_id"),
+                    1,
+                );
+                let parsed = import::parse(format!("{HEAD}{entry}{auth}").as_bytes())
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let destination = DestSnapshot {
+                    auth_profiles: local_profiles,
+                    ssh_tunnels: vec![],
+                    proxies: vec![],
+                    connections: vec![],
+                };
+                let plan = import::plan(&parsed, &destination);
+
+                let summary =
+                    dbflux_app::portability::confirm_summary(&parsed, &plan, state.drivers());
+                let outcome = apply_import(&parsed, &plan, &allowing(&parsed, &[]), &mut state)
+                    .expect("apply");
+
+                assert!(outcome.config_failures.is_empty(), "{name}: {outcome:?}");
+                let previewed = previewed_keys(&summary);
+                let dropped: std::collections::BTreeSet<String> =
+                    omitted_fields(&outcome).into_iter().collect();
+                assert_eq!(previewed, dropped, "{name}");
+                listed += previewed.len();
+
+                let stored = profile(&state, &name);
+                let values = values_of(&state, &name);
+                assert_eq!(stored.auth_profile_id, None, "{name}");
+                assert!(
+                    !format!("{:?}", stored.access_kind).contains("auth_profile_id"),
+                    "{name}"
+                );
+                let as_imported = ConnectionProfile {
+                    config: DbConfig::External {
+                        kind: driver.kind(),
+                        values: values
+                            .into_iter()
+                            .filter(|(field, _)| dropped.contains(field))
+                            .collect(),
+                    },
+                    ..stored.clone()
+                };
+                for found in
+                    dbflux_portability::review::local_access_values(&as_imported, driver.as_ref())
+                {
+                    // A driver default may stand where a value was dropped.
+                    assert!(
+                        outcome
+                            .defaulted_fields
+                            .iter()
+                            .flat_map(|(_, fields)| fields)
+                            .any(|(field, _)| field == &found.field),
+                        "{name}: {found:?} was stored"
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(listed > 0);
+}
+
+/// S22 and S30: a driver that refuses every stand-in still gets the connection
+/// stored, with what the bundle carried.
+#[test]
+fn a_connection_the_driver_refuses_is_still_stored() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let database = directory.path().join("dbflux.db");
+    let mut state = state_at(&database);
+    let fields = [("port", "not-a-port"), ("user", "u"), ("database", "d")];
+    let bundle = connection("c", "n", "postgres", "Postgres", &fields, &env_ref("host"));
+
+    let outcome = run(&mut state, &bundle, &[]);
+
+    assert!(outcome.config_failures.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.succeeded, ["n"]);
+    for field in ["host", "port", "user", "database"] {
+        assert!(
+            omitted_fields(&outcome)
+                .iter()
+                .any(|omitted| omitted == field),
+            "{field}: {outcome:?}"
+        );
+    }
+    let stored = values_of(&state, "n");
+    drop(state);
+    let reloaded = state_at(&database);
+    assert_eq!(values_of(&reloaded, "n"), stored);
+    assert!(
+        stored["host"].is_empty() && stored["user"].is_empty(),
+        "{stored:?}"
+    );
+
+    let without_refs = connection("c", "m", "postgres", "Postgres", &fields, "");
+    let mut state = reloaded;
+    let outcome = run(&mut state, &without_refs, &[]);
+    assert_eq!(
+        outcome.config_failures.len(),
+        1,
+        "a broken bundle still fails"
     );
 }

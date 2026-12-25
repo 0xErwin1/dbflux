@@ -145,6 +145,7 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 
 ## Limitaciones
 
+- Una conexión importada que pide RDS IAM (la casilla, o `dbfluxAuth=rds-iam` en su URI) solo lo conserva si lo permites en la vista previa de la importación. Una URI con esa opción se descarta entera.
 - El TLS egress estricto sigue aplicándose a un perfil redirigido por proxy, pero la identidad
  del nombre del host se pierde: `redirect_to_tunnel` (dbflux_core) sobrescribe el host y el puerto
  del perfil con el destino de la redirección mientras conserva la configuración de conexión del

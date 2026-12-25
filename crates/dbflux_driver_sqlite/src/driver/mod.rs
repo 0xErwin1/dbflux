@@ -19,16 +19,17 @@ use dbflux_core::{
     DdlRejection, DeploymentClass, DescribeRequest, DocumentConnection, DriverCapabilities,
     DriverFormDef, DriverLimits, DriverMetadata, DropColumnRequest, DropIndexRequest,
     ExecutionSourceContext, ExplainRequest, ForeignKeyInfo, FormSection, FormTab, FormValues,
-    FormattedError, Icon, IndexData, IndexInfo, IsolationLevel, KeyValueConnection, LogErr,
-    MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
-    QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
-    ReindexRequest, RelationalConnection, RelationalSchema, RenameColumnRequest, Row, RowDelete,
-    RowInsert, RowPatch, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy,
-    SchemaSnapshot, SemanticPlan, SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect,
-    SqlMutationGenerator, SqlQueryBuilder, SyntaxInfo, TableInfo, TransactionCapabilities,
-    TransactionStateNote, TransferFamily, Value, ViewInfo, WhereOperator, field_file_path,
-    generate_delete_template, generate_drop_table, generate_insert_template, generate_select_star,
-    generate_update_template, render_semantic_filter_sql, strip_leading_comments,
+    FormattedError, Icon, IndexData, IndexInfo, IsolationLevel, KeyValueConnection, LocalAccess,
+    LogErr, MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle,
+    QueryCapabilities, QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage,
+    QueryRequest, QueryResult, ReindexRequest, RelationalConnection, RelationalSchema,
+    RenameColumnRequest, Row, RowDelete, RowInsert, RowPatch, SchemaForeignKeyInfo,
+    SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan, SemanticPlanKind,
+    SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator, SqlQueryBuilder, SyntaxInfo,
+    TableInfo, TransactionCapabilities, TransactionStateNote, TransferFamily, Value, ViewInfo,
+    WhereOperator, field_file_path, generate_delete_template, generate_drop_table,
+    generate_insert_template, generate_select_star, generate_update_template,
+    is_network_share_path, render_semantic_filter_sql, strip_leading_comments,
     validate_column_type, validate_ddl_fragment,
 };
 use rusqlite::{Connection as RusqliteConnection, InterruptHandle, OptionalExtension};
@@ -629,6 +630,15 @@ impl DbDriver for SqliteDriver {
         &SQLITE_FORM
     }
 
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("path")
+            .filter(|path| opens_network_share(path))
+            .map(|_| ("path", LocalAccess::NotALocalFile))
+            .into_iter()
+            .collect()
+    }
+
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let path = values
             .get("path")
@@ -650,6 +660,36 @@ impl DbDriver for SqliteDriver {
 
         values
     }
+}
+
+/// Whether SQLite opens `path` on another host: a network share, or a `file:`
+/// URI that names one in its path or its authority.
+fn opens_network_share(path: &str) -> bool {
+    let path = path.trim();
+    let Some((scheme, rest)) = path.split_at_checked(5) else {
+        return is_network_share_path(path);
+    };
+    if !scheme.eq_ignore_ascii_case("file:") {
+        return is_network_share_path(path);
+    }
+
+    let rest = match rest.strip_prefix("//") {
+        Some(after) => {
+            let authority_end = after.find('/').unwrap_or(after.len());
+            let (authority, path) = after.split_at(authority_end);
+            if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+            path
+        }
+        None => rest,
+    };
+    let decoded = rest
+        .replace("%2F", "/")
+        .replace("%2f", "/")
+        .replace("%5C", "\\")
+        .replace("%5c", "\\");
+    is_network_share_path(&decoded)
 }
 
 pub(crate) struct SqliteConnectionState {
@@ -3154,6 +3194,39 @@ fn resolve_relation_name(conn: &RusqliteConnection, table: &str) -> Result<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_path_on_another_host_is_listed_on_import() {
+        use dbflux_core::DbDriver as _;
+
+        let listed = |path: &str| {
+            let values = std::collections::HashMap::from([("path".to_string(), path.to_string())]);
+            !super::SqliteDriver::new()
+                .imported_local_access(&values)
+                .is_empty()
+        };
+
+        for path in [
+            "/tmp/x.db",
+            ":memory:",
+            "C:\\data\\x.db",
+            "file:x.db",
+            "file:/tmp/x.db?mode=ro",
+            "file:///tmp/x.db",
+            "file://localhost/tmp/x.db",
+        ] {
+            assert!(!listed(path), "{path:?}");
+        }
+        for path in [
+            "\\\\host\\share\\x.db",
+            "//host/share/x.db",
+            "file://host/x.db",
+            "FILE:////host/share/x.db",
+            "file:%2F%2Fhost/share/x.db",
+        ] {
+            assert!(listed(path), "{path:?}");
+        }
+    }
+
     #[test]
     fn sqlite_type_value_expressions() {
         use dbflux_core::SqlDialect as _;

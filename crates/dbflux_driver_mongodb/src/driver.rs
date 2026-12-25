@@ -24,14 +24,15 @@ use dbflux_core::{
     DocumentReplaceRequest, DocumentSchema, DocumentUpdate, DriverCapabilities, DriverFormDef,
     DriverLimits, DriverMetadata, ExecutionSourceContext, FieldExportTransform, FieldInfo,
     FormFieldDef, FormFieldKind, FormSection, FormTab, FormValues, FormattedError, Icon, IndexData,
-    IndexDirection, InstanceCatalog, KeyValueConnection, LanguageService, MutationCapabilities,
-    PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities, QueryErrorFormatter,
-    QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult, RelationalConnection,
-    Row, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind, SchemaSampleAccumulator,
-    SchemaSnapshot, SemanticFieldRef, SemanticFilter, SemanticPlan, SemanticPlanKind,
-    SemanticRequest, SqlDialect, SshTunnelConfig, TableInfo, TransactionCapabilities,
-    TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
-    field_use_uri, sanitize_uri, ssh_tab, when_checked, when_unchecked, with_default,
+    IndexDirection, InstanceCatalog, KeyValueConnection, LanguageService, LocalAccess,
+    MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
+    QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
+    RelationalConnection, Row, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind,
+    SchemaSampleAccumulator, SchemaSnapshot, SemanticFieldRef, SemanticFilter, SemanticPlan,
+    SemanticPlanKind, SemanticRequest, SqlDialect, SshTunnelConfig, TableInfo,
+    TransactionCapabilities, TransferFamily, Value, ViewInfo, WhereOperator, field, field_password,
+    field_required, field_use_uri, sanitize_uri, ssh_tab, when_checked, when_unchecked,
+    with_default,
 };
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mongodb::action::Action;
@@ -365,6 +366,40 @@ impl DbDriver for MongoDriver {
         };
 
         split_mongodb_uri_secret(uri)
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        let mut access = Vec::new();
+
+        if values
+            .get("uri")
+            .is_some_and(|uri| crate::aws_iam::uses_machine_credentials(uri))
+        {
+            access.push(("uri", LocalAccess::MachineCredentials));
+        }
+
+        // The form mode writes the host into a URI as it is, so a host can
+        // carry URI options of its own.
+        let form_uri = values
+            .get("host")
+            .filter(|host| !host.is_empty())
+            .map(|host| {
+                let port = values.get("port").and_then(|port| port.parse().ok());
+                let user = values.get("user").filter(|user| !user.is_empty());
+                build_mongodb_uri(
+                    host,
+                    port.unwrap_or(27017),
+                    user.map(String::as_str),
+                    None,
+                    values.get("auth_database").map(String::as_str),
+                    "",
+                )
+            });
+        if form_uri.is_some_and(|uri| crate::aws_iam::uses_machine_credentials(&uri)) {
+            access.push(("host", LocalAccess::MachineCredentials));
+        }
+
+        access
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {

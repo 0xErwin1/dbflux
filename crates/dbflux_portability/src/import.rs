@@ -13,7 +13,7 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::{
-    ConflictChoice, ConflictKind, DestSnapshot, ImportActions, ImportPlan, ParsedBundle,
+    ConflictChoice, ConflictKind, DestSnapshot, EntryKey, ImportActions, ImportPlan, ParsedBundle,
     PortabilityError, ProfileConflict, RequiredResolution, RequiredResolutionKind,
     ResolutionChoices,
     bundle::{EncryptionMode, SecretsSection},
@@ -149,7 +149,7 @@ pub fn plan(parsed: &ParsedBundle, dest: &DestSnapshot<'_>) -> ImportPlan {
         // Collect per-auth required_refs (missing secrets).
         for rref in &auth.required_refs {
             required_resolutions.push(RequiredResolution {
-                owner_local_id: auth.local_id.clone(),
+                owner: EntryKey::auth_profile(&auth.local_id),
                 owner_name: auth.name.clone(),
                 field: rref.field.clone(),
                 kind: RequiredResolutionKind::Secret,
@@ -185,7 +185,7 @@ pub fn plan(parsed: &ParsedBundle, dest: &DestSnapshot<'_>) -> ImportPlan {
         // Collect per-ssh required_refs.
         for rref in &ssh.required_refs {
             required_resolutions.push(RequiredResolution {
-                owner_local_id: ssh.local_id.clone(),
+                owner: EntryKey::ssh_tunnel(&ssh.local_id),
                 owner_name: ssh.name.clone(),
                 field: rref.field.clone(),
                 kind: RequiredResolutionKind::Secret,
@@ -215,7 +215,7 @@ pub fn plan(parsed: &ParsedBundle, dest: &DestSnapshot<'_>) -> ImportPlan {
         // Collect per-proxy required_refs.
         for rref in &proxy.required_refs {
             required_resolutions.push(RequiredResolution {
-                owner_local_id: proxy.local_id.clone(),
+                owner: EntryKey::proxy(&proxy.local_id),
                 owner_name: proxy.name.clone(),
                 field: rref.field.clone(),
                 kind: RequiredResolutionKind::Secret,
@@ -267,7 +267,7 @@ pub fn plan(parsed: &ParsedBundle, dest: &DestSnapshot<'_>) -> ImportPlan {
             };
 
             required_resolutions.push(RequiredResolution {
-                owner_local_id: conn.local_id.clone(),
+                owner: EntryKey::connection(&conn.local_id),
                 owner_name: conn.name.clone(),
                 field: rref.field.clone(),
                 kind,
@@ -285,7 +285,7 @@ pub fn plan(parsed: &ParsedBundle, dest: &DestSnapshot<'_>) -> ImportPlan {
 
             if !already_present {
                 required_resolutions.push(RequiredResolution {
-                    owner_local_id: conn.local_id.clone(),
+                    owner: EntryKey::connection(&conn.local_id),
                     owner_name: conn.name.clone(),
                     field: "auth_profile".to_string(),
                     kind: RequiredResolutionKind::AwsReference {
@@ -328,66 +328,7 @@ pub fn apply(
 ) -> Result<ImportActions, PortabilityError> {
     let secrets = parsed.decrypted_secrets.as_ref();
 
-    // --- Build local_id -> new_uuid map ---
-    // Mint UUIDs up front so we can rewrite all intra-bundle references consistently.
-    // Conflict choices of Reuse/MapTo override the minted UUID with the destination id.
-
-    let mut id_map: HashMap<String, Uuid> = HashMap::new();
-
-    for auth in &parsed.bundle.auth_profiles {
-        let new_id = match choices.conflict_choices.get(&auth.local_id) {
-            Some(ConflictChoice::Reuse) => {
-                // Find the conflict record to get the existing destination id.
-                conflict_existing_id(&auth.local_id, plan).ok_or_else(|| {
-                    PortabilityError::MissingResolution {
-                        local_id: auth.local_id.clone(),
-                    }
-                })?
-            }
-            Some(ConflictChoice::MapTo(dest_id)) => *dest_id,
-            _ => Uuid::new_v4(),
-        };
-        id_map.insert(auth.local_id.clone(), new_id);
-    }
-
-    for ssh in &parsed.bundle.ssh_tunnels {
-        let new_id =
-            match choices.conflict_choices.get(&ssh.local_id) {
-                Some(ConflictChoice::Reuse) => conflict_existing_id(&ssh.local_id, plan)
-                    .ok_or_else(|| PortabilityError::MissingResolution {
-                        local_id: ssh.local_id.clone(),
-                    })?,
-                Some(ConflictChoice::MapTo(dest_id)) => *dest_id,
-                _ => Uuid::new_v4(),
-            };
-        id_map.insert(ssh.local_id.clone(), new_id);
-    }
-
-    for proxy in &parsed.bundle.proxies {
-        let new_id =
-            match choices.conflict_choices.get(&proxy.local_id) {
-                Some(ConflictChoice::Reuse) => conflict_existing_id(&proxy.local_id, plan)
-                    .ok_or_else(|| PortabilityError::MissingResolution {
-                        local_id: proxy.local_id.clone(),
-                    })?,
-                Some(ConflictChoice::MapTo(dest_id)) => *dest_id,
-                _ => Uuid::new_v4(),
-            };
-        id_map.insert(proxy.local_id.clone(), new_id);
-    }
-
-    for conn in &parsed.bundle.connections {
-        let new_id =
-            match choices.conflict_choices.get(&conn.local_id) {
-                Some(ConflictChoice::Reuse) => conflict_existing_id(&conn.local_id, plan)
-                    .ok_or_else(|| PortabilityError::MissingResolution {
-                        local_id: conn.local_id.clone(),
-                    })?,
-                Some(ConflictChoice::MapTo(dest_id)) => *dest_id,
-                _ => Uuid::new_v4(),
-            };
-        id_map.insert(conn.local_id.clone(), new_id);
-    }
+    let id_map = destination_ids(parsed, plan, choices)?;
 
     // --- Build output structures ---
 
@@ -404,16 +345,18 @@ pub fn apply(
 
     // Auth profiles.
     for auth_entry in &parsed.bundle.auth_profiles {
-        let new_id = id_map.get(&auth_entry.local_id).copied().ok_or_else(|| {
-            PortabilityError::InvalidChoices {
+        let key = EntryKey::auth_profile(&auth_entry.local_id);
+        let new_id = id_map
+            .get(&key)
+            .copied()
+            .ok_or_else(|| PortabilityError::InvalidChoices {
                 reason: format!("auth entry '{}' missing from id_map", auth_entry.local_id),
-            }
-        })?;
+            })?;
 
         // Reuse/MapTo -> wire to dest id, emit no new entity.
         // Do NOT re-key or overwrite the destination's existing credential (ADR-6 / H2).
         if matches!(
-            choices.conflict_choices.get(&auth_entry.local_id),
+            choices.conflict_choices.get(&key),
             Some(ConflictChoice::Reuse) | Some(ConflictChoice::MapTo(_))
         ) {
             continue;
@@ -438,8 +381,8 @@ pub fn apply(
 
         // Collect user-supplied secret values for omitted fields.
         for rref in &auth_entry.required_refs {
-            let key = (auth_entry.local_id.clone(), rref.field.clone());
-            if let Some(supplied) = choices.secret_values.get(&key) {
+            let slot = (key.clone(), rref.field.clone());
+            if let Some(supplied) = choices.secret_values.get(&slot) {
                 let new_ref = dbflux_core::auth_field_secret_ref(&new_id, &rref.field);
                 secret_writes.push((new_ref, supplied.clone()));
             }
@@ -463,15 +406,17 @@ pub fn apply(
 
     // SSH tunnels.
     for ssh_entry in &parsed.bundle.ssh_tunnels {
-        let new_id = id_map.get(&ssh_entry.local_id).copied().ok_or_else(|| {
-            PortabilityError::InvalidChoices {
+        let key = EntryKey::ssh_tunnel(&ssh_entry.local_id);
+        let new_id = id_map
+            .get(&key)
+            .copied()
+            .ok_or_else(|| PortabilityError::InvalidChoices {
                 reason: format!("ssh entry '{}' missing from id_map", ssh_entry.local_id),
-            }
-        })?;
+            })?;
 
         // Reuse/MapTo -> no new entity; do NOT overwrite the destination's credential (ADR-6 / H2).
         if matches!(
-            choices.conflict_choices.get(&ssh_entry.local_id),
+            choices.conflict_choices.get(&key),
             Some(ConflictChoice::Reuse) | Some(ConflictChoice::MapTo(_))
         ) {
             continue;
@@ -488,8 +433,8 @@ pub fn apply(
         } else {
             // build_ssh_auth_method found no secret in the bundle; check user-supplied values.
             for rref in &ssh_entry.required_refs {
-                let key = (ssh_entry.local_id.clone(), rref.field.clone());
-                if let Some(supplied) = choices.secret_values.get(&key) {
+                let slot = (key.clone(), rref.field.clone());
+                if let Some(supplied) = choices.secret_values.get(&slot) {
                     let new_ref = dbflux_core::ssh_tunnel_secret_ref(&new_id);
                     secret_writes.push((new_ref, supplied.clone()));
                     break; // single slot; first match wins
@@ -513,15 +458,17 @@ pub fn apply(
 
     // Proxies.
     for proxy_entry in &parsed.bundle.proxies {
-        let new_id = id_map.get(&proxy_entry.local_id).copied().ok_or_else(|| {
-            PortabilityError::InvalidChoices {
+        let key = EntryKey::proxy(&proxy_entry.local_id);
+        let new_id = id_map
+            .get(&key)
+            .copied()
+            .ok_or_else(|| PortabilityError::InvalidChoices {
                 reason: format!("proxy entry '{}' missing from id_map", proxy_entry.local_id),
-            }
-        })?;
+            })?;
 
         // Reuse/MapTo -> no new entity; do NOT overwrite the destination's credential (ADR-6 / H2).
         if matches!(
-            choices.conflict_choices.get(&proxy_entry.local_id),
+            choices.conflict_choices.get(&key),
             Some(ConflictChoice::Reuse) | Some(ConflictChoice::MapTo(_))
         ) {
             continue;
@@ -532,8 +479,8 @@ pub fn apply(
 
         // Collect user-supplied secrets for required_refs on this proxy.
         for rref in &proxy_entry.required_refs {
-            let key = (proxy_entry.local_id.clone(), rref.field.clone());
-            if let Some(supplied) = choices.secret_values.get(&key) {
+            let slot = (key.clone(), rref.field.clone());
+            if let Some(supplied) = choices.secret_values.get(&slot) {
                 let new_ref = dbflux_core::proxy_secret_ref(&new_id);
                 secret_writes.push((new_ref, supplied.clone()));
             }
@@ -555,184 +502,69 @@ pub fn apply(
     }
 
     // Connections.
-    for (index, conn_entry) in parsed.bundle.connections.iter().enumerate() {
-        let new_conn_id = id_map.get(&conn_entry.local_id).copied().ok_or_else(|| {
-            PortabilityError::InvalidChoices {
-                reason: format!("connection '{}' missing from id_map", conn_entry.local_id),
-            }
-        })?;
+    for conn_entry in &parsed.bundle.connections {
+        let key = EntryKey::connection(&conn_entry.local_id);
+        let new_conn_id =
+            id_map
+                .get(&key)
+                .copied()
+                .ok_or_else(|| PortabilityError::InvalidChoices {
+                    reason: format!("connection '{}' missing from id_map", conn_entry.local_id),
+                })?;
 
         // M6 / ADR-9: Derive DbKind exclusively from the canonical `kind` field.
         // Absent or unparseable `kind` is a per-connection failure, not a silent Postgres default.
-        let kind = match db_kind_from_bundle(conn_entry) {
-            Some(k) => k,
-            None => {
-                kind_failures.push((conn_entry.name.clone(), conn_entry.driver_id.clone()));
-                continue;
-            }
+        let Some(kind) = db_kind_from_bundle(conn_entry) else {
+            kind_failures.push((conn_entry.name.clone(), conn_entry.driver_id.clone()));
+            continue;
         };
 
         // Reuse/MapTo for connections: no new entity emitted; references are wired to dest id.
         if matches!(
-            choices.conflict_choices.get(&conn_entry.local_id),
+            choices.conflict_choices.get(&key),
             Some(ConflictChoice::Reuse) | Some(ConflictChoice::MapTo(_))
         ) {
             continue;
         }
 
-        let allowed = choices.allowed_connections.contains(&index);
+        let allowed = choices.allowed_connections.contains(&key);
         if allowed {
             allowed_connections.insert(new_conn_id);
         }
 
-        // Rewrite auth_profile_id to the new (or reused/mapped) destination id.
-        let mut auth_profile_id = resolve_auth_id(conn_entry, &id_map, plan, choices);
-
-        // Rewrite access_kind to point at the remapped ssh/proxy ids.
-        // M3 / ADR-8: When the referenced local_id is absent from id_map (dangling ref),
-        // do NOT silently degrade to direct-connect. Record the connection as unresolved.
-        let mut access_kind = match rewrite_access_kind(conn_entry, &id_map) {
-            AccessRewrite::Resolved(ak) => ak,
-            AccessRewrite::Dangling => {
-                unresolved_ref_connections.push(conn_entry.name.clone());
-                continue;
-            }
+        let source = ConnectionSource {
+            parsed,
+            plan,
+            choices,
+            id_map: &id_map,
+            entry: conn_entry,
+            kind,
+            new_id: new_conn_id,
+        };
+        // M3 / ADR-8: a dangling reference must not degrade to direct-connect.
+        let Some(restored) = restore_connection(&source, allowed) else {
+            unresolved_ref_connections.push(conn_entry.name.clone());
+            continue;
         };
 
-        // Connection secret: re-key the staged secret for this connection.
-        //
-        // Secret-hinted fields are NOT present in `conn_entry.fields` — the exporter
-        // excludes them from the cleartext table and stages them in the secrets section
-        // under `conn:<local_id>:<field_id>`. Iterating `fields.keys()` therefore never
-        // finds the password. Instead, scan the secrets map by the `conn:<local_id>:`
-        // prefix so the lookup is independent of field names.
-        //
-        // The `conn:` prefix (with the colon immediately after "conn") is distinct from
-        // `conn_hook_env:` (hook env entries) and `conn_vref:` (future use) because those
-        // names contain an underscore after "conn", making the prefix collision impossible.
-        //
-        // C1 / ADR-1: URI-split fields (uri_secret_fields) are already staged under
-        // `conn:<local_id>:<field>` and therefore match this prefix scan. Their secret
-        // routes to `connection_secret_ref(new_id)` so the runtime injection path
-        // (e.g. `inject_password_into_pg_uri`) re-merges it at connect time.
-        //
-        // M2 / ADR-10: A single match is expected (one connection-secret slot per
-        // ConnectionProfile). Break after the first match so a malformed multi-key
-        // bundle is deterministic.
-        if let Some(secret_map) = secrets {
-            let prefix = format!("conn:{}:", conn_entry.local_id);
-            for (staged_key, value) in secret_map {
-                if staged_key.starts_with(&prefix) {
-                    let new_ref = dbflux_core::connection_secret_ref(&new_conn_id);
-                    secret_writes.push((new_ref, secrecy::SecretString::from(value.clone())));
-                    break;
-                }
-            }
-        }
+        stage_connection_secrets(
+            conn_entry,
+            new_conn_id,
+            secrets,
+            choices,
+            &mut secret_writes,
+        );
 
-        // Collect user-supplied secrets for connection required_refs.
-        // C2 / ADR-2 apply guard: only Secret-kind refs write to the connection password
-        // slot. AuthProfileRef-kind refs are satisfied via auth_profile_choices, never the
-        // password slot.
-        for rref in &conn_entry.required_refs {
-            if rref.kind != crate::bundle::RequiredRefKind::Secret {
-                continue;
-            }
-            let key = (conn_entry.local_id.clone(), rref.field.clone());
-            if let Some(supplied) = choices.secret_values.get(&key) {
-                let new_ref = dbflux_core::connection_secret_ref(&new_conn_id);
-                secret_writes.push((new_ref, supplied.clone()));
-            }
-        }
-
-        // A conversion failure skips that one reference: it must not block the import.
-        let mut value_refs = restore_value_refs(conn_entry);
-        let mut omitted = if allowed {
-            Vec::new()
-        } else {
-            remove_outside_refs(&mut value_refs)
-        };
-        let malformed = malformed_refs(conn_entry);
-
-        // A local profile the bundle names by itself; one the user picked in
-        // the import dialog is already their choice.
-        let picked = (conn_entry.local_id.clone(), "auth_profile".to_string());
-        if !allowed
-            && conn_entry.auth_ref.is_some()
-            && !choices.auth_profile_choices.contains_key(&picked)
-            && auth_profile_id.take().is_some()
-        {
-            omitted.push("auth_profile".to_string());
-        }
-        // A profile the bundle brings can name credentials of this machine.
-        if !allowed
-            && conn_entry.auth_ref.is_none()
-            && let Some(local_id) = &conn_entry.auth_profile_local_id
-            && brings_auth_profile(&parsed.bundle, local_id)
-            && !picked_existing(choices, local_id)
-            && auth_profile_id.take().is_some()
-        {
-            omitted.push("auth_profile".to_string());
-        }
-        if bind_managed_auth_profile(&mut access_kind, &parsed.bundle, &id_map, choices, allowed) {
-            omitted.push(MANAGED_AUTH_PROFILE.to_string());
-        }
-
-        // What the bundle stored beside an omitted reference is its variable name,
-        // path or locator, so the field is left empty instead.
-        let values: dbflux_core::FormValues = conn_entry
-            .fields
-            .iter()
-            .chain(conn_entry.local_path_fields.iter())
-            .filter(|(field, _)| !omitted.contains(field) && !malformed.contains(field))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        let config = dbflux_core::DbConfig::External { kind, values };
-        let mut profile = dbflux_core::ConnectionProfile::new(&conn_entry.name, config);
-        profile.id = new_conn_id;
-        profile.set_driver_id(conn_entry.driver_id.clone());
-        profile.set_kind(kind);
-        profile.auth_profile_id = auth_profile_id;
-        profile.access_kind = access_kind;
-        clear_managed_params(&mut profile, &omitted);
-
-        // proxy_profile_id is a legacy field; keep it in sync with access_kind when applicable.
-        if let Some(dbflux_core::AccessKind::Proxy { proxy_profile_id }) = &profile.access_kind {
-            profile.proxy_profile_id = Some(*proxy_profile_id);
-        }
-
-        profile.value_refs = value_refs;
+        let mut omitted = restored.omitted_refs;
+        omitted.extend(restored.withheld_bindings);
         if !omitted.is_empty() {
             omitted_value_refs.push((new_conn_id, omitted));
         }
-        if !malformed.is_empty() {
-            malformed_value_refs.push((new_conn_id, malformed));
+        if !restored.malformed.is_empty() {
+            malformed_value_refs.push((new_conn_id, restored.malformed));
         }
 
-        // Restore hooks when the bundle included them. Imported hooks are always
-        // disabled, whatever the bundle says: it comes from someone else and a
-        // hook runs code with the user's privileges on connect. The user reviews
-        // and enables each one in the Connection Manager Hooks tab.
-        // Pass decrypted_secrets so hook env entries can be reconstructed from
-        // the encrypted section where they were staged during export.
-        if conn_entry.include_hooks {
-            profile.hooks = conn_entry
-                .hooks_payload
-                .as_ref()
-                .and_then(|p| restore_hooks(p, &conn_entry.local_id, secrets))
-                .map(disable_all_hooks);
-        }
-
-        // Restore settings_overrides when the bundle included them.
-        if conn_entry.include_settings_overrides {
-            profile.settings_overrides = conn_entry
-                .settings_overrides_payload
-                .as_ref()
-                .and_then(restore_settings_overrides);
-        }
-
-        out_connections.push(profile);
+        out_connections.push(restored.profile);
     }
 
     Ok(ImportActions {
@@ -752,6 +584,257 @@ pub fn apply(
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
+
+/// The destination id of every entry: a fresh one, or the id of the profile the
+/// user chose to use instead.
+fn destination_ids(
+    parsed: &ParsedBundle,
+    plan: &ImportPlan,
+    choices: &ResolutionChoices,
+) -> Result<HashMap<EntryKey, Uuid>, PortabilityError> {
+    let bundle = &parsed.bundle;
+    let auth = bundle.auth_profiles.iter();
+    let ssh = bundle.ssh_tunnels.iter();
+    let proxies = bundle.proxies.iter();
+    let connections = bundle.connections.iter();
+
+    auth.map(|entry| EntryKey::auth_profile(&entry.local_id))
+        .chain(ssh.map(|entry| EntryKey::ssh_tunnel(&entry.local_id)))
+        .chain(proxies.map(|entry| EntryKey::proxy(&entry.local_id)))
+        .chain(connections.map(|entry| EntryKey::connection(&entry.local_id)))
+        .map(|key| {
+            let new_id = match choices.conflict_choices.get(&key) {
+                Some(ConflictChoice::Reuse) => {
+                    conflict_existing_id(&key, plan).ok_or_else(|| {
+                        PortabilityError::MissingResolution {
+                            local_id: key.local_id.clone(),
+                        }
+                    })?
+                }
+                Some(ConflictChoice::MapTo(dest_id)) => *dest_id,
+                _ => Uuid::new_v4(),
+            };
+            Ok((key, new_id))
+        })
+        .collect()
+}
+
+/// What `restore_connection` builds one connection from.
+#[derive(Clone, Copy)]
+struct ConnectionSource<'a> {
+    parsed: &'a ParsedBundle,
+    plan: &'a ImportPlan,
+    choices: &'a ResolutionChoices,
+    id_map: &'a HashMap<EntryKey, Uuid>,
+    entry: &'a crate::bundle::ConnectionEntry,
+    kind: dbflux_core::DbKind,
+    new_id: Uuid,
+}
+
+/// One connection as the import would store it, before the driver's own fields
+/// are considered.
+struct RestoredConnection {
+    profile: dbflux_core::ConnectionProfile,
+    /// Fields whose reference was left out for lack of permission.
+    omitted_refs: Vec<String>,
+    /// Auth profile bindings left out for lack of permission.
+    withheld_bindings: Vec<String>,
+    malformed: Vec<String>,
+}
+
+/// Builds one imported connection. `apply` and the preview share it, so what
+/// the preview lists is what the permission grants. `None` when the connection
+/// names a tunnel or proxy the bundle does not carry.
+fn restore_connection(source: &ConnectionSource<'_>, allowed: bool) -> Option<RestoredConnection> {
+    let ConnectionSource {
+        parsed,
+        plan,
+        choices,
+        id_map,
+        entry,
+        kind,
+        new_id,
+    } = *source;
+
+    let mut access_kind = match rewrite_access_kind(entry, id_map) {
+        AccessRewrite::Resolved(access_kind) => access_kind,
+        AccessRewrite::Dangling => return None,
+    };
+    let mut auth_profile_id = resolve_auth_id(entry, id_map, plan, choices);
+
+    // A conversion failure skips that one reference: it must not block the import.
+    let mut value_refs = restore_value_refs(entry);
+    let omitted_refs = if allowed {
+        Vec::new()
+    } else {
+        remove_outside_refs(&mut value_refs)
+    };
+    let malformed = malformed_refs(entry);
+    let mut withheld_bindings = Vec::new();
+
+    // A local profile the bundle names by itself; one the user picked in the
+    // import dialog is already their choice.
+    let picked = (
+        EntryKey::connection(&entry.local_id),
+        AUTH_PROFILE.to_string(),
+    );
+    if !allowed
+        && entry.auth_ref.is_some()
+        && !choices.auth_profile_choices.contains_key(&picked)
+        && auth_profile_id.take().is_some()
+    {
+        withheld_bindings.push(AUTH_PROFILE.to_string());
+    }
+    // A profile the bundle brings can name credentials of this machine.
+    if !allowed
+        && entry.auth_ref.is_none()
+        && let Some(local_id) = &entry.auth_profile_local_id
+        && brings_auth_profile(&parsed.bundle, local_id)
+        && !picked_existing(choices, local_id)
+        && auth_profile_id.take().is_some()
+    {
+        withheld_bindings.push(AUTH_PROFILE.to_string());
+    }
+    if bind_managed_auth_profile(&mut access_kind, &parsed.bundle, id_map, choices, allowed) {
+        withheld_bindings.push(MANAGED_AUTH_PROFILE.to_string());
+    }
+
+    // What the bundle stored beside an omitted reference is its variable name,
+    // path or locator, so the field is left empty instead.
+    let left_out = |field: &String| {
+        omitted_refs.contains(field)
+            || withheld_bindings.contains(field)
+            || malformed.contains(field)
+    };
+    let values: dbflux_core::FormValues = entry
+        .fields
+        .iter()
+        .chain(entry.local_path_fields.iter())
+        .filter(|(field, _)| !left_out(field))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let config = dbflux_core::DbConfig::External { kind, values };
+    let mut profile = dbflux_core::ConnectionProfile::new(&entry.name, config);
+    profile.id = new_id;
+    profile.set_driver_id(entry.driver_id.clone());
+    profile.set_kind(kind);
+    profile.auth_profile_id = auth_profile_id;
+    profile.access_kind = access_kind;
+    clear_managed_params(&mut profile, &omitted_refs);
+
+    // proxy_profile_id is a legacy field; keep it in sync with access_kind when applicable.
+    if let Some(dbflux_core::AccessKind::Proxy { proxy_profile_id }) = &profile.access_kind {
+        profile.proxy_profile_id = Some(*proxy_profile_id);
+    }
+
+    profile.value_refs = value_refs;
+
+    // Restore hooks when the bundle included them. Imported hooks are always
+    // disabled, whatever the bundle says: it comes from someone else and a
+    // hook runs code with the user's privileges on connect. The user reviews
+    // and enables each one in the Connection Manager Hooks tab. Hook env
+    // entries are rebuilt from the decrypted section the export staged them in.
+    if entry.include_hooks {
+        profile.hooks = entry
+            .hooks_payload
+            .as_ref()
+            .and_then(|payload| {
+                restore_hooks(payload, &entry.local_id, parsed.decrypted_secrets.as_ref())
+            })
+            .map(disable_all_hooks);
+    }
+
+    // Restore settings_overrides when the bundle included them.
+    if entry.include_settings_overrides {
+        profile.settings_overrides = entry
+            .settings_overrides_payload
+            .as_ref()
+            .and_then(restore_settings_overrides);
+    }
+
+    Some(RestoredConnection {
+        profile,
+        omitted_refs,
+        withheld_bindings,
+        malformed,
+    })
+}
+
+/// What a permission would grant to one connection.
+pub(crate) struct ConnectionGrant {
+    /// The connection as stored when it is allowed.
+    pub profile: dbflux_core::ConnectionProfile,
+    /// Auth profile bindings it gets only when allowed.
+    pub bindings: Vec<String>,
+}
+
+/// Restores `entry` both ways, without the user's later choices. `None` when
+/// the connection would not be imported.
+pub(crate) fn connection_grant(
+    parsed: &ParsedBundle,
+    plan: &ImportPlan,
+    entry: &crate::bundle::ConnectionEntry,
+) -> Option<ConnectionGrant> {
+    let choices = ResolutionChoices::default();
+    let id_map = destination_ids(parsed, plan, &choices).ok()?;
+    let source = ConnectionSource {
+        parsed,
+        plan,
+        choices: &choices,
+        id_map: &id_map,
+        entry,
+        kind: db_kind_from_bundle(entry)?,
+        new_id: *id_map.get(&EntryKey::connection(&entry.local_id))?,
+    };
+
+    Some(ConnectionGrant {
+        profile: restore_connection(&source, true)?.profile,
+        bindings: restore_connection(&source, false)?.withheld_bindings,
+    })
+}
+
+/// Stages the connection's own secret, from the bundle or typed by the user.
+fn stage_connection_secrets(
+    entry: &crate::bundle::ConnectionEntry,
+    new_id: Uuid,
+    staged: Option<&HashMap<String, String>>,
+    choices: &ResolutionChoices,
+    writes: &mut Vec<(String, SecretString)>,
+) {
+    // Secret-hinted fields are NOT present in `entry.fields`: the exporter
+    // stages them under `conn:<local_id>:<field_id>`, so scan by that prefix
+    // instead of by field name. The colon right after "conn" keeps the prefix
+    // apart from `conn_hook_env:`.
+    //
+    // C1 / ADR-1: URI-split fields are staged the same way, so their value
+    // routes to `connection_secret_ref(new_id)` and the runtime injection path
+    // re-merges it at connect time.
+    //
+    // M2 / ADR-10: one connection slot per ConnectionProfile, so stop after the
+    // first match.
+    if let Some(staged) = staged {
+        let prefix = format!("conn:{}:", entry.local_id);
+        if let Some((_, value)) = staged.iter().find(|(key, _)| key.starts_with(&prefix)) {
+            let new_ref = dbflux_core::connection_secret_ref(&new_id);
+            writes.push((new_ref, SecretString::from(value.clone())));
+        }
+    }
+
+    // C2 / ADR-2 apply guard: only Secret-kind refs write to the connection password
+    // slot. AuthProfileRef-kind refs are satisfied via auth_profile_choices, never the
+    // password slot.
+    for rref in &entry.required_refs {
+        if rref.kind != crate::bundle::RequiredRefKind::Secret {
+            continue;
+        }
+        let slot = (EntryKey::connection(&entry.local_id), rref.field.clone());
+        if let Some(supplied) = choices.secret_values.get(&slot) {
+            let new_ref = dbflux_core::connection_secret_ref(&new_id);
+            writes.push((new_ref, supplied.clone()));
+        }
+    }
+}
 
 /// Resolve the `DbKind` for an imported connection from the canonical `kind` field.
 ///
@@ -822,6 +905,9 @@ fn malformed_refs(conn: &crate::bundle::ConnectionEntry) -> Vec<String> {
     fields
 }
 
+/// Binding of a connection to the auth profile it signs in with.
+pub(crate) const AUTH_PROFILE: &str = "auth_profile";
+
 /// Managed-access parameter naming the auth profile to sign in with.
 pub(crate) const MANAGED_AUTH_PROFILE: &str = "auth_profile_id";
 
@@ -835,7 +921,9 @@ fn brings_auth_profile(bundle: &crate::bundle::Bundle, local_id: &str) -> bool {
 /// Whether the user replaced this bundle entry with a profile of their own.
 fn picked_existing(choices: &ResolutionChoices, local_id: &str) -> bool {
     matches!(
-        choices.conflict_choices.get(local_id),
+        choices
+            .conflict_choices
+            .get(&EntryKey::auth_profile(local_id)),
         Some(ConflictChoice::Reuse | ConflictChoice::MapTo(_))
     )
 }
@@ -846,7 +934,7 @@ fn picked_existing(choices: &ResolutionChoices, local_id: &str) -> bool {
 fn bind_managed_auth_profile(
     access_kind: &mut Option<dbflux_core::AccessKind>,
     bundle: &crate::bundle::Bundle,
-    id_map: &HashMap<String, Uuid>,
+    id_map: &HashMap<EntryKey, Uuid>,
     choices: &ResolutionChoices,
     allowed: bool,
 ) -> bool {
@@ -862,7 +950,7 @@ fn bind_managed_auth_profile(
         return params.remove(MANAGED_AUTH_PROFILE).is_some();
     }
 
-    if bundled && let Some(new_id) = id_map.get(&id) {
+    if bundled && let Some(new_id) = id_map.get(&EntryKey::auth_profile(&id)) {
         params.insert(MANAGED_AUTH_PROFILE.to_string(), new_id.to_string());
     }
     false
@@ -995,10 +1083,10 @@ fn restore_settings_overrides(payload: &toml::Value) -> Option<dbflux_core::Glob
 }
 
 /// Look up the existing destination id for a conflict entry from the plan.
-fn conflict_existing_id(local_id: &str, plan: &ImportPlan) -> Option<Uuid> {
+fn conflict_existing_id(key: &EntryKey, plan: &ImportPlan) -> Option<Uuid> {
     plan.conflicts
         .iter()
-        .find(|c| c.bundle_local_id == local_id)
+        .find(|c| c.kind == key.kind && c.bundle_local_id == key.local_id)
         .map(|c| c.existing_id)
 }
 
@@ -1027,8 +1115,11 @@ fn build_ssh_auth_method(
                     (new_ref, SecretString::from(v.clone()))
                 })
                 .or_else(|| {
-                    let key = (entry.local_id.clone(), "password".to_string());
-                    choices.secret_values.get(&key).map(|supplied| {
+                    let slot = (
+                        EntryKey::ssh_tunnel(&entry.local_id),
+                        "password".to_string(),
+                    );
+                    choices.secret_values.get(&slot).map(|supplied| {
                         let new_ref = dbflux_core::ssh_tunnel_secret_ref(new_id);
                         (new_ref, supplied.clone())
                     })
@@ -1077,8 +1168,8 @@ fn build_proxy_auth(
                 if let Some(value) = secrets.and_then(|m| m.get(&old_key)) {
                     secret_writes.push((new_ref, SecretString::from(value.clone())));
                 } else {
-                    let key = (entry.local_id.clone(), "password".to_string());
-                    if let Some(supplied) = choices.secret_values.get(&key) {
+                    let slot = (EntryKey::proxy(&entry.local_id), "password".to_string());
+                    if let Some(supplied) = choices.secret_values.get(&slot) {
                         let new_ref2 = dbflux_core::proxy_secret_ref(new_id);
                         secret_writes.push((new_ref2, supplied.clone()));
                     }
@@ -1104,20 +1195,21 @@ fn build_proxy_auth(
 /// - No auth: return `None`.
 fn resolve_auth_id(
     conn: &crate::bundle::ConnectionEntry,
-    id_map: &HashMap<String, Uuid>,
+    id_map: &HashMap<EntryKey, Uuid>,
     plan: &ImportPlan,
     choices: &ResolutionChoices,
 ) -> Option<Uuid> {
     if let Some(auth_ref) = &conn.auth_ref {
         use dbflux_core::auth::aws_profile_uuid;
 
-        let key = (conn.local_id.clone(), "auth_profile".to_string());
+        let owner = EntryKey::connection(&conn.local_id);
+        let key = (owner.clone(), AUTH_PROFILE.to_string());
         let chosen = choices.auth_profile_choices.get(&key).copied();
 
         // Determine whether this reference required a user resolution (not in dest).
         let requires_resolution = plan.required_resolutions.iter().any(|r| {
-            r.owner_local_id == conn.local_id
-                && r.field == "auth_profile"
+            r.owner == owner
+                && r.field == AUTH_PROFILE
                 && matches!(&r.kind, RequiredResolutionKind::AwsReference { .. })
         });
 
@@ -1131,7 +1223,7 @@ fn resolve_auth_id(
             Some(chosen.unwrap_or(deterministic))
         }
     } else if let Some(ref local_auth_id) = conn.auth_profile_local_id {
-        id_map.get(local_auth_id).copied()
+        id_map.get(&EntryKey::auth_profile(local_auth_id)).copied()
     } else {
         None
     }
@@ -1156,7 +1248,7 @@ enum AccessRewrite {
 /// direct-connect). Managed access always resolves because it carries no local_id.
 fn rewrite_access_kind(
     conn: &crate::bundle::ConnectionEntry,
-    id_map: &HashMap<String, Uuid>,
+    id_map: &HashMap<EntryKey, Uuid>,
 ) -> AccessRewrite {
     use crate::bundle::AccessEntry;
 
@@ -1165,13 +1257,16 @@ fn rewrite_access_kind(
     };
 
     match access {
-        AccessEntry::Ssh { ssh_local_id } => match id_map.get(ssh_local_id) {
-            Some(&new_id) => AccessRewrite::Resolved(Some(dbflux_core::AccessKind::Ssh {
-                ssh_tunnel_profile_id: new_id,
-            })),
-            None => AccessRewrite::Dangling,
-        },
-        AccessEntry::Proxy { proxy_local_id } => match id_map.get(proxy_local_id) {
+        AccessEntry::Ssh { ssh_local_id } => {
+            match id_map.get(&EntryKey::ssh_tunnel(ssh_local_id)) {
+                Some(&new_id) => AccessRewrite::Resolved(Some(dbflux_core::AccessKind::Ssh {
+                    ssh_tunnel_profile_id: new_id,
+                })),
+                None => AccessRewrite::Dangling,
+            }
+        }
+        AccessEntry::Proxy { proxy_local_id } => match id_map.get(&EntryKey::proxy(proxy_local_id))
+        {
             Some(&new_id) => AccessRewrite::Resolved(Some(dbflux_core::AccessKind::Proxy {
                 proxy_profile_id: new_id,
             })),
@@ -1212,7 +1307,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        ConflictChoice, DestSnapshot, PortabilityError, ResolutionChoices,
+        ConflictChoice, DestSnapshot, EntryKey, PortabilityError, ResolutionChoices,
         bundle::{
             AuthEntry, AuthRef, AuthRefKind, Bundle, BundleMeta, CURRENT_FORMAT_VERSION,
             ConnectionEntry, EncryptionMode, ProxyEntry, RequiredRef, RequiredRefKind,
@@ -1645,7 +1740,7 @@ encryption = "none"
         let mut choices = ResolutionChoices::default();
         choices
             .conflict_choices
-            .insert(local_id.to_string(), ConflictChoice::Reuse);
+            .insert(EntryKey::ssh_tunnel(local_id), ConflictChoice::Reuse);
 
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
         assert!(
@@ -1868,7 +1963,7 @@ encryption = "none"
         let mut choices = ResolutionChoices::default();
         choices
             .conflict_choices
-            .insert(local_id.to_string(), ConflictChoice::Reuse);
+            .insert(EntryKey::ssh_tunnel(local_id), ConflictChoice::Reuse);
 
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
 
@@ -1908,7 +2003,7 @@ encryption = "none"
         let mut choices = ResolutionChoices::default();
         choices
             .conflict_choices
-            .insert(local_id.to_string(), ConflictChoice::CreateNew);
+            .insert(EntryKey::ssh_tunnel(local_id), ConflictChoice::CreateNew);
 
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
 
@@ -1961,7 +2056,9 @@ encryption = "none"
 
         let import_plan = plan(&parsed, &dest);
         let choices = ResolutionChoices {
-            allowed_connections: [0].into_iter().collect(),
+            allowed_connections: [EntryKey::connection(&parsed.bundle.connections[0].local_id)]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
 
@@ -2140,7 +2237,7 @@ encryption = "none"
         let resolution = import_plan
             .required_resolutions
             .iter()
-            .find(|r| r.owner_local_id == "auth-local-2" && r.field == "api_key");
+            .find(|r| r.owner == EntryKey::auth_profile("auth-local-2") && r.field == "api_key");
 
         assert!(
             resolution.is_some(),
@@ -2458,7 +2555,9 @@ encryption = "none"
 
         let import_plan = plan(&parsed, &empty_dest());
         let choices = ResolutionChoices {
-            allowed_connections: [0].into_iter().collect(),
+            allowed_connections: [EntryKey::connection(&parsed.bundle.connections[0].local_id)]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
@@ -2848,7 +2947,9 @@ encryption = "none"
         );
 
         let choices = ResolutionChoices {
-            allowed_connections: [0].into_iter().collect(),
+            allowed_connections: [EntryKey::connection(&parsed.bundle.connections[0].local_id)]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
@@ -3154,7 +3255,7 @@ encryption = "none"
         // Simulate user incorrectly supplying a secret value for an AuthProfile field.
         let mut choices = ResolutionChoices::default();
         choices.secret_values.insert(
-            (local_id.to_string(), "profile".to_string()),
+            (EntryKey::connection(local_id), "profile".to_string()),
             secrecy::SecretString::from("should-not-land-in-password".to_string()),
         );
 
@@ -3438,9 +3539,10 @@ encryption = "none"
         let plan = plan(&parsed, &dest);
 
         let mut choices = ResolutionChoices::default();
-        choices
-            .conflict_choices
-            .insert("auth-reuse-1".to_string(), crate::ConflictChoice::Reuse);
+        choices.conflict_choices.insert(
+            EntryKey::auth_profile("auth-reuse-1"),
+            crate::ConflictChoice::Reuse,
+        );
 
         let actions = apply(&parsed, &plan, &choices).expect("apply");
 
@@ -3483,7 +3585,7 @@ encryption = "none"
         let plan = plan(&parsed, &empty_dest());
         let mut choices = ResolutionChoices::default();
         choices.conflict_choices.insert(
-            "auth-mapto-1".to_string(),
+            EntryKey::auth_profile("auth-mapto-1"),
             crate::ConflictChoice::MapTo(dest_id),
         );
 

@@ -20,8 +20,8 @@ use dbflux_core::{
     DbConfig, DbDriver, DbError, DbKind, DeploymentClass, DocumentSchema, DriverCapabilities,
     DriverFormDef, DriverMetadata, EventActorType, EventCategory, EventPage, EventQuery,
     EventRecord, EventSeverity, EventSourceId, EventStreamTarget, ExecutionSourceContext,
-    FormFieldKind, FormSection, FormTab, FormValues, FormattedError, Icon, MetricCatalog,
-    MetricQuerySeries, QueryLanguage, QueryRequest, QueryResult, SchemaFeatures,
+    FormFieldKind, FormSection, FormTab, FormValues, FormattedError, Icon, LocalAccess,
+    MetricCatalog, MetricQuerySeries, QueryLanguage, QueryRequest, QueryResult, SchemaFeatures,
     SchemaLoadingStrategy, SchemaSnapshot, SourceContextSpec, SourceQueryMode, TableInfo,
     TransferFamily, Value, field, field_required,
 };
@@ -185,6 +185,15 @@ impl DbDriver for CloudWatchDriver {
 
     fn requires_password(&self) -> bool {
         false
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("endpoint")
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|_| ("endpoint", LocalAccess::CustomEndpoint))
+            .into_iter()
+            .collect()
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {

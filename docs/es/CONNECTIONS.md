@@ -538,6 +538,16 @@ lista antes de guardar nada:
 - Los **campos que se ejecutan al conectar**, como Init SQL y el catálogo
   DuckLake de DuckDB, se listan con su texto, recortado si es largo. El
   controlador declara cuáles son.
+- Los **valores que llegan a esta máquina o a sus credenciales** se listan con
+  la forma en que lo hacen. Los declara cada controlador: una ruta de base de
+  datos de DuckDB que no sea un archivo local común (`ducklake:`, `md:`,
+  `https://`, `s3://`, un recurso compartido de red), una ruta de SQLite en un
+  recurso compartido de red, RDS IAM de PostgreSQL (la casilla, o
+  `dbfluxAuth=rds-iam` en una URI), el inicio de sesión `MONGODB-AWS`,
+  `MONGODB-OIDC` y `GSSAPI` de MongoDB, y un endpoint personalizado de los
+  controladores de DynamoDB, CloudWatch Logs, S3 y AWS Secrets Manager. Las
+  rutas de certificados, claves y archivos de base de datos locales no se
+  listan.
 - Se listan los **perfiles de autenticación** que el paquete vincula por sí
   mismo: uno local nombrado en un campo de la conexión, en los ajustes de acceso
   o como referencia, y uno que trae el propio paquete, mostrado con su proveedor
@@ -552,7 +562,8 @@ ninguno de ellos, y el resultado lista lo que cambió: los campos que quedaron
 vacíos, los campos que tomaron el valor predeterminado del controlador (como un
 puerto) y las referencias que DBFlux no pudo leer. Completa lo que necesites en
 el Connection Manager antes de conectar. Los valores literales de otros campos
-no se ven afectados.
+no se ven afectados, salvo que el controlador los rechace sin los que se
+dejaron fuera: entonces también quedan vacíos y se listan.
 
 Una conexión cuyo controlador no está instalado no se importa.
 

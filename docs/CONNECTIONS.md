@@ -512,6 +512,14 @@ before anything is saved:
 - **Fields that run on connect**, such as DuckDB's Init SQL and DuckLake
   catalog, are listed with their text, shortened when it is long. The driver
   declares which fields these are.
+- **Values that reach this machine or its credentials** are listed with the way
+  they do. Each driver declares them: a DuckDB database path that is not an
+  ordinary local file (`ducklake:`, `md:`, `https://`, `s3://`, a network
+  share), a SQLite path on a network share, PostgreSQL RDS IAM (the checkbox, or
+  `dbfluxAuth=rds-iam` in a URI), MongoDB `MONGODB-AWS`, `MONGODB-OIDC` and
+  `GSSAPI` sign-in, and a custom endpoint of the DynamoDB, CloudWatch Logs, S3
+  and AWS Secrets Manager drivers. Paths of certificates, keys and local
+  database files are not listed.
 - **Auth profiles** the bundle binds by itself are listed: a local one named in
   a connection field, in the access settings or as a reference, and one the
   bundle brings, shown with its provider and settings, because it can name
@@ -524,7 +532,8 @@ by default. A connection you do not allow is still imported, without any of
 them, and the result lists what changed: the fields left empty, the fields set
 to a driver default instead (such as a port), and references DBFlux could not
 read. Fill what you need in the Connection Manager before you connect. Literal
-values in other fields are not affected.
+values in other fields are not affected, unless the driver refuses them without
+the ones left out: those are then left empty too, and listed.
 
 A connection whose driver is not installed is not imported.
 

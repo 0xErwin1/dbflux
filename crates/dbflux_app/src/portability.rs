@@ -36,8 +36,11 @@ use std::sync::{Arc, RwLock};
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
     AuthProfile, ConnectionProfile, DbConfig, DbDriver, ExportFieldHint, FieldExportTransform,
-    FormFieldKind, FormValues, ProxyProfile, SecretStore, SshTunnelProfile,
+    FormValues, ProxyProfile, SecretStore, SshTunnelProfile,
 };
+pub use dbflux_portability::imported_config::build_imported_config;
+use dbflux_portability::imported_config::config_with_stand_ins;
+use dbflux_portability::review::{local_access_values, review_connection};
 use dbflux_portability::{
     AwsRef, ConnectionWithValues, DestSnapshot, ExportGraph, ExportTransformResolver,
     FieldHintResolver, ImportActions, ImportPlan, ParsedBundle, ResolutionChoices, SecretReader,
@@ -497,6 +500,13 @@ fn persist_connections(
 
         let mut left_empty: Vec<String> = left_out.iter().chain(&unreadable).cloned().collect();
         left_empty.extend(filled_at_connect(&conn));
+        if let Some(driver) = &driver {
+            let refused = drop_refused_values(&mut conn, driver.as_ref(), &left_empty);
+            left_empty.extend(refused.iter().cloned());
+            left_out.extend(refused);
+            left_out.sort_unstable();
+            left_out.dedup();
+        }
 
         let defaulted = match (&driver, &conn.config) {
             (Some(driver), DbConfig::External { values, .. }) => {
@@ -535,32 +545,40 @@ fn persist_connections(
     skipped_conn_ids
 }
 
-/// Removes the values and references of fields that run on connect or bind a
-/// local auth profile, and returns those fields.
+/// Removes the values and references of the fields that reach this machine, the
+/// same ones the preview lists, and returns those fields.
 fn drop_local_access_fields(profile: &mut ConnectionProfile, driver: &dyn DbDriver) -> Vec<String> {
-    let form = driver.form_definition();
-    let reaches = |field: &str| form.local_access(field).is_some();
-    let mut dropped = Vec::new();
+    let dropped: Vec<String> = local_access_values(profile, driver)
+        .into_iter()
+        .map(|found| found.field)
+        .collect();
 
-    if let DbConfig::External { values, .. } = &mut profile.config {
-        values.retain(|field, value| {
-            let drop = !value.trim().is_empty() && reaches(field);
-            if drop {
-                dropped.push(field.clone());
-            }
-            !drop
-        });
+    for field in &dropped {
+        if let DbConfig::External { values, .. } = &mut profile.config {
+            values.remove(field);
+        }
+        profile.value_refs.remove(field);
     }
 
-    profile.value_refs.retain(|field, _| {
-        let drop = reaches(field);
-        if drop {
-            dropped.push(field.clone());
-        }
-        !drop
-    });
-
     dropped
+}
+
+/// Empties a connection with left-out fields whose other values the driver
+/// refuses whatever stands in for those, and returns the fields it emptied. The
+/// connection is then still stored, for the user to fill in.
+fn drop_refused_values(
+    profile: &mut ConnectionProfile,
+    driver: &dyn DbDriver,
+    left_empty: &[String],
+) -> Vec<String> {
+    let DbConfig::External { values, .. } = &mut profile.config else {
+        return Vec::new();
+    };
+    if left_empty.is_empty() || config_with_stand_ins(driver, values, left_empty).is_some() {
+        return Vec::new();
+    }
+
+    std::mem::take(values).into_keys().collect()
 }
 
 /// Fields a kept reference fills when the connection opens, with nothing stored
@@ -597,107 +615,6 @@ fn defaulted_fields(
             Some((field.clone(), value.clone()))
         })
         .collect()
-}
-
-/// Marks the text stand-ins, so they can be found in the built config.
-const STAND_IN_MARKER: &str = "dbflux-import-empty";
-
-/// A value of the shape the driver validates for an empty field: the form's
-/// usual number for a numeric one, otherwise a marked placeholder. `full_url`
-/// puts a user and a path in a URL, which some drivers require and others refuse.
-fn stand_in(field: &dbflux_core::FormFieldDef, full_url: bool) -> String {
-    let numeric = [&field.default_value, &field.placeholder]
-        .into_iter()
-        .find(|text| text.parse::<u64>().is_ok());
-    if let Some(number) = numeric {
-        return number.clone();
-    }
-    if let Some((scheme, _)) = field.placeholder.split_once("://") {
-        let scheme = if scheme == "http" { "https" } else { scheme };
-        let host = format!("{STAND_IN_MARKER}.invalid:1");
-        return if full_url {
-            format!("{scheme}://{STAND_IN_MARKER}@{host}/{STAND_IN_MARKER}")
-        } else {
-            format!("{scheme}://{host}")
-        };
-    }
-    match &field.kind {
-        FormFieldKind::Number => "1".to_string(),
-        FormFieldKind::Select { options } => options
-            .iter()
-            .map(|option| &option.value)
-            .find(|value| **value == field.default_value)
-            .or_else(|| options.first().map(|option| &option.value))
-            .cloned()
-            .unwrap_or_default(),
-        _ => STAND_IN_MARKER.to_string(),
-    }
-}
-
-/// Builds the driver config of an imported connection.
-///
-/// A driver refuses a required field that is empty, but a connection whose
-/// references were left out must still import. The config is then built with a
-/// stand-in in each `left_empty` field and the marked stand-ins are blanked;
-/// a number keeps the stand-in, which is the form's usual value. Secret fields
-/// get one only if the build still fails, since a driver may refuse a secret
-/// that was never there (a password over plain HTTP).
-pub fn build_imported_config(
-    driver: &dyn DbDriver,
-    values: &FormValues,
-    left_empty: &[String],
-) -> Result<DbConfig, String> {
-    match driver.build_config(values) {
-        Ok(config) => return Ok(config),
-        Err(error) if left_empty.is_empty() => return Err(error.to_string()),
-        Err(_) => {}
-    }
-
-    let mut result = Err(String::new());
-    for (include_secrets, full_url) in [(false, false), (false, true), (true, false)] {
-        let filled = with_stand_ins(driver, values, left_empty, include_secrets, full_url);
-        result = driver.build_config(&filled).map_err(|e| e.to_string());
-        if result.is_ok() {
-            break;
-        }
-    }
-
-    let mut json = serde_json::to_value(result?).map_err(|e| e.to_string())?;
-    blank_stand_ins(&mut json);
-    serde_json::from_value(json).map_err(|e| e.to_string())
-}
-
-fn with_stand_ins(
-    driver: &dyn DbDriver,
-    values: &FormValues,
-    left_empty: &[String],
-    include_secrets: bool,
-    full_url: bool,
-) -> FormValues {
-    let form = driver.form_definition();
-    let mut filled = values.clone();
-
-    for field in left_empty.iter().filter_map(|id| form.field(id)) {
-        let secret = matches!(
-            field.kind,
-            FormFieldKind::Password | FormFieldKind::WriteOnly
-        );
-        let wanted = field.kind != FormFieldKind::Checkbox && (include_secrets || !secret);
-        if wanted && filled.get(&field.id).is_none_or(String::is_empty) {
-            filled.insert(field.id.clone(), stand_in(field, full_url));
-        }
-    }
-
-    filled
-}
-
-fn blank_stand_ins(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(text) if text.contains(STAND_IN_MARKER) => text.clear(),
-        serde_json::Value::Array(items) => items.iter_mut().for_each(blank_stand_ins),
-        serde_json::Value::Object(map) => map.values_mut().for_each(blank_stand_ins),
-        _ => {}
-    }
 }
 
 impl ImportPersistence for crate::AppState {
@@ -863,41 +780,13 @@ pub fn confirm_summary(
             .bundle
             .connections
             .iter()
-            .enumerate()
-            .map(|(index, entry)| review_entry(parsed, plan, drivers, index, entry))
+            .map(|entry| {
+                let driver = drivers.get(&entry.driver_id).map(Arc::as_ref);
+                review_connection(parsed, plan, entry, driver)
+            })
             .filter(|review| !review.is_empty())
             .collect(),
     }
-}
-
-fn review_entry(
-    parsed: &dbflux_portability::ParsedBundle,
-    plan: &dbflux_portability::ImportPlan,
-    drivers: &HashMap<String, Arc<dyn DbDriver>>,
-    index: usize,
-    entry: &dbflux_portability::bundle::ConnectionEntry,
-) -> dbflux_portability::review::ConnectionReview {
-    let mut review = dbflux_portability::review::review_connection(
-        index,
-        entry,
-        drivers
-            .get(&entry.driver_id)
-            .map(|driver| driver.form_definition()),
-        &parsed.bundle.auth_profiles,
-    );
-
-    // A profile the bundle names but this machine lacks is picked by the user
-    // in a later step, so there is nothing to allow here.
-    let picked_later = plan.required_resolutions.iter().any(|resolution| {
-        resolution.owner_local_id == entry.local_id && resolution.field == "auth_profile"
-    });
-    if picked_later && entry.auth_ref.is_some() {
-        review
-            .local_access
-            .retain(|line| line.key != "auth_profile");
-    }
-
-    review
 }
 
 // ---------------------------------------------------------------------------

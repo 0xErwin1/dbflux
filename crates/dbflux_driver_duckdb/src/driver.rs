@@ -9,9 +9,9 @@ use dbflux_core::{
     Connection, ConnectionProfile, DatabaseCategory, DbConfig, DbDriver, DbError, DbKind,
     DdlCapabilities, DeploymentClass, DriverCapabilities, DriverFormDef, DriverLimits,
     DriverMetadata, FormFieldKind, FormSection, FormSectionIcon, FormTab, FormValues, Icon,
-    IsolationLevel, MutationCapabilities, OrderByMode, PaginationStyle, PlaceholderStyle,
-    QueryCapabilities, QueryLanguage, SyntaxInfo, TransactionCapabilities, TransferFamily,
-    WhereOperator, field,
+    IsolationLevel, LocalAccess, MutationCapabilities, OrderByMode, PaginationStyle,
+    PlaceholderStyle, QueryCapabilities, QueryLanguage, SyntaxInfo, TransactionCapabilities,
+    TransferFamily, WhereOperator, field, is_network_share_path,
 };
 
 use crate::connection::{DuckDbConnection, SharedDuckDb, format_duckdb_error};
@@ -266,6 +266,28 @@ impl DuckDbDriver {
     }
 }
 
+/// Whether DuckDB opens `path` as an ordinary local file or an in-memory
+/// database. Anything with a scheme-like prefix (`ducklake:`, `md:`, `sqlite:`,
+/// `https://`, ...) attaches or loads something else, and so does a network share.
+fn is_plain_local_path(path: &str) -> bool {
+    let path = path.trim();
+    if path == ":memory:" {
+        return true;
+    }
+    if is_network_share_path(path) || path.contains("://") {
+        return false;
+    }
+
+    let without_drive = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    !without_drive
+        .split(['/', '\\'])
+        .next()
+        .is_some_and(|first| first.contains(':'))
+}
+
 fn non_blank(value: &Option<String>) -> Option<String> {
     value
         .as_deref()
@@ -447,6 +469,15 @@ impl DbDriver for DuckDbDriver {
         false
     }
 
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("path")
+            .filter(|path| !is_plain_local_path(path))
+            .map(|_| ("path", LocalAccess::NotALocalFile))
+            .into_iter()
+            .collect()
+    }
+
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let text = |key: &str| {
             values
@@ -503,6 +534,49 @@ impl DbDriver for DuckDbDriver {
 mod tests {
     use super::*;
     use dbflux_core::{QueryRequest, Value};
+
+    #[test]
+    fn only_an_ordinary_local_database_path_is_quiet_on_import() {
+        let listed = |path: &str| {
+            let values = FormValues::from([("path".to_string(), path.to_string())]);
+            !DuckDbDriver::new()
+                .imported_local_access(&values)
+                .is_empty()
+        };
+
+        for path in [
+            "",
+            "   ",
+            ":memory:",
+            "data.duckdb",
+            "/tmp/x.duckdb",
+            "./a:b.duckdb",
+            "~/x.duckdb",
+            "C:\\data\\x.duckdb",
+            "c:/data/x.duckdb",
+        ] {
+            assert!(!listed(path), "{path:?}");
+        }
+        for path in [
+            "ducklake:postgres:host=h",
+            "  DuckLake:meta.db",
+            "postgres:dbname=x",
+            "sqlite:/tmp/x.db",
+            "md:x",
+            "MD:",
+            "motherduck:x",
+            "https://h/x.duckdb",
+            "S3://bucket/x.duckdb",
+            "file:/tmp/x.duckdb",
+            ":memory:named",
+            "C:relative",
+            "\\\\host\\share\\x.duckdb",
+            "//host/share/x.duckdb",
+            "dir/https://h",
+        ] {
+            assert!(listed(path), "{path:?}");
+        }
+    }
 
     fn profile(config: DbConfig) -> ConnectionProfile {
         ConnectionProfile::new("duck", config)

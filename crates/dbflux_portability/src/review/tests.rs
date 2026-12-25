@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::bundle::EncryptionMode;
 use crate::import::{apply, parse, plan};
-use crate::{DestSnapshot, ResolutionChoices};
+use crate::{DestSnapshot, EntryKey, ResolutionChoices};
 
 use super::review_connection;
 
@@ -56,6 +56,84 @@ fn empty_dest() -> DestSnapshot<'static> {
         ssh_tunnels: vec![],
         proxies: vec![],
         connections: vec![],
+    }
+}
+
+fn review_without_driver(parsed: &crate::ParsedBundle) -> super::ConnectionReview {
+    let import_plan = plan(parsed, &empty_dest());
+    review_connection(parsed, &import_plan, &parsed.bundle.connections[0], None)
+}
+
+/// A driver whose form only has a Startup field.
+struct StartupDriver(dbflux_core::DriverFormDef);
+
+impl StartupDriver {
+    fn new() -> Self {
+        Self(dbflux_core::DriverFormDef {
+            tabs: vec![dbflux_core::FormTab {
+                id: "main".into(),
+                label: "Main".into(),
+                sections: vec![dbflux_core::FormSection {
+                    title: "Startup".into(),
+                    icon: Some(dbflux_core::FormSectionIcon::Startup),
+                    fields: vec![dbflux_core::field(
+                        "init_sql",
+                        "Init SQL",
+                        dbflux_core::FormFieldKind::Text,
+                        "",
+                    )],
+                }],
+            }],
+        })
+    }
+}
+
+#[expect(
+    clippy::unimplemented,
+    reason = "the review only reads the form and `imported_local_access`"
+)]
+impl dbflux_core::DbDriver for StartupDriver {
+    fn kind(&self) -> dbflux_core::DbKind {
+        dbflux_core::DbKind::Postgres
+    }
+
+    fn metadata(&self) -> &dbflux_core::DriverMetadata {
+        unimplemented!("not read by the review")
+    }
+
+    fn driver_key(&self) -> dbflux_core::DriverKey {
+        "test:startup".into()
+    }
+
+    fn form_definition(&self) -> &dbflux_core::DriverFormDef {
+        &self.0
+    }
+
+    fn build_config(
+        &self,
+        _values: &dbflux_core::FormValues,
+    ) -> Result<dbflux_core::DbConfig, dbflux_core::DbError> {
+        unimplemented!("not read by the review")
+    }
+
+    fn extract_values(&self, _config: &dbflux_core::DbConfig) -> dbflux_core::FormValues {
+        dbflux_core::FormValues::new()
+    }
+
+    fn connect_with_secrets(
+        &self,
+        _profile: &dbflux_core::ConnectionProfile,
+        _password: Option<&secrecy::SecretString>,
+        _ssh: Option<&secrecy::SecretString>,
+    ) -> Result<Box<dyn dbflux_core::Connection>, dbflux_core::DbError> {
+        unimplemented!("not read by the review")
+    }
+
+    fn test_connection(
+        &self,
+        _profile: &dbflux_core::ConnectionProfile,
+    ) -> Result<(), dbflux_core::DbError> {
+        unimplemented!("not read by the review")
     }
 }
 
@@ -116,7 +194,7 @@ fn every_phase_is_disabled_on_import() {
 #[test]
 fn review_lists_the_poc_hook_and_file_value_ref() {
     let parsed = parse(POC_BUNDLE.as_bytes()).expect("parse");
-    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
+    let review = review_without_driver(&parsed);
 
     assert_eq!(review.name, "Totally Normal Prod DB");
     assert_eq!(review.host.as_deref(), Some("127.0.0.1"));
@@ -171,7 +249,7 @@ value = "hunter2"
 "#
     );
     let parsed = parse(text.as_bytes()).expect("parse");
-    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
+    let review = review_without_driver(&parsed);
 
     let listed: HashMap<_, _> = review
         .value_refs
@@ -199,7 +277,7 @@ fn review_escapes_characters_that_could_hide_a_command() {
         "echo ok\\n\\u202erm -rf ~",
     );
     let parsed = parse(text.as_bytes()).expect("parse");
-    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
+    let review = review_without_driver(&parsed);
 
     let detail = &review.hooks[0].detail;
     assert!(!detail.contains('\n'));
@@ -217,7 +295,7 @@ fn bundle_without_hooks_or_value_refs_imports_unchanged() {
         .replace("include_hooks = true", "include_hooks = false");
     let parsed = parse(text.as_bytes()).expect("parse");
 
-    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
+    let review = review_without_driver(&parsed);
     assert!(review.is_empty());
 
     let import_plan = plan(&parsed, &empty_dest());
@@ -234,7 +312,7 @@ fn bundle_without_hooks_or_value_refs_imports_unchanged() {
 
 fn review_of(text: &str) -> super::ConnectionReview {
     let parsed = parse(text.as_bytes()).expect("parse");
-    review_connection(0, &parsed.bundle.connections[0], None, &[])
+    review_without_driver(&parsed)
 }
 
 #[test]
@@ -404,7 +482,10 @@ fn apply_allowing(allowed: &[usize]) -> crate::ImportActions {
     let parsed = referencing_bundle();
     let import_plan = plan(&parsed, &empty_dest());
     let choices = ResolutionChoices {
-        allowed_connections: allowed.iter().copied().collect(),
+        allowed_connections: allowed
+            .iter()
+            .map(|index| EntryKey::connection(&parsed.bundle.connections[*index].local_id))
+            .collect(),
         ..Default::default()
     };
     apply(&parsed, &import_plan, &choices).expect("apply")
@@ -548,33 +629,23 @@ fn literal_references_are_imported_without_permission() {
 
 #[test]
 fn review_lists_startup_fields_and_auth_bindings_escaped_and_shortened() {
-    let form = dbflux_core::DriverFormDef {
-        tabs: vec![dbflux_core::FormTab {
-            id: "main".into(),
-            label: "Main".into(),
-            sections: vec![dbflux_core::FormSection {
-                title: "Startup".into(),
-                icon: Some(dbflux_core::FormSectionIcon::Startup),
-                fields: vec![dbflux_core::field(
-                    "init_sql",
-                    "Init SQL",
-                    dbflux_core::FormFieldKind::Text,
-                    "",
-                )],
-            }],
-        }],
-    };
     let init_sql = format!("SELECT 1;\n{}", "x".repeat(300));
     let text = format!(
         "[bundle]\ncreated_at = \"2026-11-03T00:00:00Z\"\ndbflux_version = \"t\"\n\
-         encryption = \"none\"\nformat_version = 1\n\n[[connections]]\ndriver_id = \"d\"\n\
+         encryption = \"none\"\nformat_version = 1\n\n[[connections]]\ndriver_id = \"d\"\nkind = \"Postgres\"\n\
          local_id = \"c\"\nname = \"n\"\n[connections.fields]\ninit_sql = {init_sql:?}\n\
          [connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
          [connections.access.params]\nauth_profile_id = \"local-profile\"\n"
     );
     let parsed = crate::import::parse(text.as_bytes()).expect("parse");
 
-    let review = review_connection(0, &parsed.bundle.connections[0], Some(&form), &[]);
+    let driver = StartupDriver::new();
+    let review = review_connection(
+        &parsed,
+        &plan(&parsed, &empty_dest()),
+        &parsed.bundle.connections[0],
+        Some(&driver),
+    );
 
     let startup = &review.local_access[0];
     assert_eq!(startup.key, "init_sql");

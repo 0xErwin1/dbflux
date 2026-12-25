@@ -4,6 +4,7 @@ pub mod error;
 pub mod export;
 pub mod external;
 pub mod import;
+pub mod imported_config;
 pub mod review;
 
 #[cfg(feature = "encryption")]
@@ -284,8 +285,47 @@ pub struct ProfileConflict {
     pub existing_name: String,
 }
 
-/// Entity type involved in a conflict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Identifies one bundle entry. A `local_id` is unique only among the entries
+/// of its kind, so choices, typed values and permissions are keyed by both.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EntryKey {
+    pub kind: ConflictKind,
+    pub local_id: String,
+}
+
+impl EntryKey {
+    pub fn auth_profile(local_id: impl Into<String>) -> Self {
+        Self::new(ConflictKind::AuthProfile, local_id)
+    }
+
+    pub fn ssh_tunnel(local_id: impl Into<String>) -> Self {
+        Self::new(ConflictKind::SshTunnel, local_id)
+    }
+
+    pub fn proxy(local_id: impl Into<String>) -> Self {
+        Self::new(ConflictKind::Proxy, local_id)
+    }
+
+    pub fn connection(local_id: impl Into<String>) -> Self {
+        Self::new(ConflictKind::Connection, local_id)
+    }
+
+    fn new(kind: ConflictKind, local_id: impl Into<String>) -> Self {
+        Self {
+            kind,
+            local_id: local_id.into(),
+        }
+    }
+}
+
+impl ProfileConflict {
+    pub fn key(&self) -> EntryKey {
+        EntryKey::new(self.kind, &self.bundle_local_id)
+    }
+}
+
+/// Kind of a bundle entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConflictKind {
     AuthProfile,
     SshTunnel,
@@ -298,8 +338,8 @@ pub enum ConflictKind {
 /// A required value the user must supply before import can proceed.
 #[derive(Debug)]
 pub struct RequiredResolution {
-    /// Identifies which bundle entity this resolution belongs to (connection local_id).
-    pub owner_local_id: String,
+    /// The bundle entry this resolution belongs to.
+    pub owner: EntryKey,
 
     /// Human-readable display name of the owning connection.
     ///
@@ -328,22 +368,22 @@ pub enum RequiredResolutionKind {
 /// User-supplied choices for each conflict and required resolution.
 #[derive(Debug, Default)]
 pub struct ResolutionChoices {
-    /// Conflict choices keyed by `bundle_local_id`.
-    pub conflict_choices: HashMap<String, ConflictChoice>,
+    /// Conflict choices keyed by the bundle entry.
+    pub conflict_choices: HashMap<EntryKey, ConflictChoice>,
 
-    /// Secret values keyed by `(owner_local_id, field)`.
-    pub secret_values: HashMap<(String, String), SecretString>,
+    /// Secret values keyed by `(owner, field)`.
+    pub secret_values: HashMap<(EntryKey, String), SecretString>,
 
     /// Auth profile IDs chosen for required auth-profile resolutions,
-    /// keyed by `(owner_local_id, field)`. The UUID is the destination ID.
-    pub auth_profile_choices: HashMap<(String, String), uuid::Uuid>,
+    /// keyed by `(owner, field)`. The UUID is the destination ID.
+    pub auth_profile_choices: HashMap<(EntryKey, String), uuid::Uuid>,
 
     /// Connections allowed to reach this machine: references that read outside
     /// the bundle (environment variable, file, dotenv, secret or parameter
     /// provider, auth field), fields that run on connect, and bindings to a
-    /// local auth profile. Keyed by position in `Bundle::connections`. Empty by
-    /// default, so a caller that passes no choice imports none of them.
-    pub allowed_connections: std::collections::HashSet<usize>,
+    /// local auth profile. Empty by default, so a caller that passes no choice
+    /// imports none of them.
+    pub allowed_connections: std::collections::HashSet<EntryKey>,
 }
 
 /// How a conflict should be resolved.

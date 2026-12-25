@@ -20,7 +20,7 @@ use dbflux_portability::external::{
 };
 use dbflux_portability::review::{ConnectionReview, escape};
 use dbflux_portability::{
-    ConflictChoice, ImportPlan, ParsedBundle, RequiredResolutionKind, ResolutionChoices,
+    ConflictChoice, EntryKey, ImportPlan, ParsedBundle, RequiredResolutionKind, ResolutionChoices,
 };
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -135,19 +135,18 @@ pub struct ImportConnectionsPanel {
     import_plan: Option<ImportPlan>,
     confirm_summary: Option<ConfirmSummary>,
 
-    // Conflict resolution choices, keyed by `bundle_local_id`.
-    conflict_choices: HashMap<String, ConflictChoice>,
+    // Conflict resolution choices, keyed by bundle entry.
+    conflict_choices: HashMap<EntryKey, ConflictChoice>,
 
-    // Required-secret inputs, keyed by `(owner_local_id, field)`. Created in
-    // render via the pending flag (needs `&mut Window`).
-    secret_inputs: HashMap<(String, String), Entity<InputState>>,
-    secret_values: HashMap<(String, String), String>,
+    // Required-secret inputs, keyed by `(owner, field)`. Created in render via
+    // the pending flag (needs `&mut Window`).
+    secret_inputs: HashMap<(EntryKey, String), Entity<InputState>>,
+    secret_values: HashMap<(EntryKey, String), String>,
     pending_provision_secrets: bool,
     // Auth-profile picks for AwsReference / AuthProfileRef resolutions.
-    auth_profile_choices: HashMap<(String, String), Uuid>,
-    /// Positions of the bundle connections the user allowed to keep references
-    /// that read outside the bundle.
-    allowed_connections: HashSet<usize>,
+    auth_profile_choices: HashMap<(EntryKey, String), Uuid>,
+    /// The bundle connections the user allowed to reach this machine.
+    allowed_connections: HashSet<EntryKey>,
 
     // Apply.
     is_applying: bool,
@@ -755,11 +754,11 @@ impl ImportConnectionsPanel {
             return;
         };
 
-        let secret_keys: Vec<(String, String)> = plan
+        let secret_keys: Vec<(EntryKey, String)> = plan
             .required_resolutions
             .iter()
             .filter(|r| matches!(r.kind, RequiredResolutionKind::Secret))
-            .map(|r| (r.owner_local_id.clone(), r.field.clone()))
+            .map(|r| (r.owner.clone(), r.field.clone()))
             .collect();
 
         self.secret_inputs.clear();
@@ -812,7 +811,7 @@ impl ImportConnectionsPanel {
         };
         plan.conflicts
             .iter()
-            .all(|c| self.conflict_choices.contains_key(&c.bundle_local_id))
+            .all(|c| self.conflict_choices.contains_key(&c.key()))
     }
 
     /// Advance from preview to the first applicable resolution step, or straight
@@ -1508,7 +1507,7 @@ impl ImportConnectionsPanel {
             );
         }
 
-        for review in reviews {
+        for (position, review) in reviews.iter().enumerate() {
             if !review.hooks.is_empty() {
                 let lines = review
                     .hooks
@@ -1529,7 +1528,7 @@ impl ImportConnectionsPanel {
                 );
             }
 
-            col = self.render_value_ref_choice(col, review, cx);
+            col = self.render_value_ref_choice(col, position, review, cx);
         }
 
         col
@@ -1538,6 +1537,7 @@ impl ImportConnectionsPanel {
     fn render_value_ref_choice(
         &self,
         col: gpui::Div,
+        position: usize,
         review: &ConnectionReview,
         cx: &Context<Self>,
     ) -> gpui::Div {
@@ -1557,21 +1557,21 @@ impl ImportConnectionsPanel {
                 name = review.name.as_str()
             ),
         };
-        let index = review.connection_index;
+        let key = review.key.clone();
 
         col.child(BannerBlock::new(BannerVariant::Warning, title).with_pre(lines))
             .child(
-                Checkbox::new(SharedString::from(format!("import-allow-refs-{index}")))
-                    .checked(self.allowed_connections.contains(&index))
+                Checkbox::new(SharedString::from(format!("import-allow-refs-{position}")))
+                    .checked(self.allowed_connections.contains(&key))
                     .label(dbflux_i18n::t!(
                         "connection_manager.import.preview.allow_value_refs",
                         name = review.name.as_str()
                     ))
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                         if *checked {
-                            this.allowed_connections.insert(index);
+                            this.allowed_connections.insert(key.clone());
                         } else {
-                            this.allowed_connections.remove(&index);
+                            this.allowed_connections.remove(&key);
                         }
                         cx.notify();
                     })),
@@ -1609,10 +1609,7 @@ impl ImportConnectionsPanel {
         let kind_label = crate::labels::import_conflict_kind_label(conflict.kind);
 
         let candidates = mapto_candidates(conflict.kind, dest);
-        let current = self
-            .conflict_choices
-            .get(&conflict.bundle_local_id)
-            .cloned();
+        let current = self.conflict_choices.get(&conflict.key()).cloned();
 
         let mut items = vec![
             SegmentedItem::new(
@@ -1638,14 +1635,14 @@ impl ImportConnectionsPanel {
             None => String::new(),
         };
 
-        let local_id = conflict.bundle_local_id.clone();
+        let conflict_key = conflict.key();
         let entity = cx.entity().clone();
         let control = SegmentedControl::new(items, active, move |selected, _window, cx| {
             let choice = parse_conflict_choice(selected.as_ref());
-            let local_id = local_id.clone();
+            let conflict_key = conflict_key.clone();
             entity.update(cx, |this, cx| {
                 if let Some(choice) = choice {
-                    this.conflict_choices.insert(local_id, choice);
+                    this.conflict_choices.insert(conflict_key, choice);
                     cx.notify();
                 }
             });
@@ -1659,8 +1656,8 @@ impl ImportConnectionsPanel {
             .flex_col()
             .gap(Spacing::XS)
             .id(SharedString::from(format!(
-                "import-conflict-{}",
-                conflict.bundle_local_id
+                "import-conflict-{:?}-{}",
+                conflict.kind, conflict.bundle_local_id
             )))
             .child(
                 div()
@@ -1700,7 +1697,7 @@ impl ImportConnectionsPanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let key = (resolution.owner_local_id.clone(), resolution.field.clone());
+        let key = (resolution.owner.clone(), resolution.field.clone());
 
         let mut row = surface(SurfaceRole::Raised, cx)
             .w_full()
@@ -1710,8 +1707,8 @@ impl ImportConnectionsPanel {
             .flex_col()
             .gap(Spacing::XS)
             .id(SharedString::from(format!(
-                "import-required-{}-{}",
-                resolution.owner_local_id, resolution.field
+                "import-required-{:?}-{}-{}",
+                resolution.owner.kind, resolution.owner.local_id, resolution.field
             )));
 
         match &resolution.kind {
@@ -1739,8 +1736,8 @@ impl ImportConnectionsPanel {
                     row = row.child(
                         Input::new(input)
                             .id(SharedString::from(format!(
-                                "import-field-secret-{}-{}",
-                                resolution.owner_local_id, resolution.field
+                                "import-field-secret-{:?}-{}-{}",
+                                resolution.owner.kind, resolution.owner.local_id, resolution.field
                             )))
                             .aria_label(secret_label)
                             .secret(true),
@@ -1797,7 +1794,7 @@ impl ImportConnectionsPanel {
     /// Build a "Skip / Use <profile>" picker block for an auth-profile resolution.
     fn auth_choice_block(
         &self,
-        key: &(String, String),
+        key: &(EntryKey, String),
         candidates: &[(Uuid, String)],
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -2162,6 +2159,18 @@ fn permission_lines(review: &ConnectionReview, auth_profiles: &[AuthProfile]) ->
                 dbflux_i18n::t!("connection_manager.import.preview.source_runs_on_connect"),
                 line.text.clone(),
             ),
+            LocalAccess::MachineCredentials => (
+                dbflux_i18n::t!("connection_manager.import.preview.source_machine_credentials"),
+                line.text.clone(),
+            ),
+            LocalAccess::CustomEndpoint => (
+                dbflux_i18n::t!("connection_manager.import.preview.source_custom_endpoint"),
+                line.text.clone(),
+            ),
+            LocalAccess::NotALocalFile => (
+                dbflux_i18n::t!("connection_manager.import.preview.source_not_a_local_file"),
+                line.text.clone(),
+            ),
             // A profile bound by id reads better by its name.
             LocalAccess::AuthProfile => (
                 dbflux_i18n::t!("connection_manager.import.preview.source_auth_profile"),
@@ -2320,6 +2329,9 @@ mod tests {
         "connection_manager.import.outcome.omitted_refs.malformed",
         "connection_manager.import.preview.source_runs_on_connect",
         "connection_manager.import.preview.source_auth_profile",
+        "connection_manager.import.preview.source_machine_credentials",
+        "connection_manager.import.preview.source_custom_endpoint",
+        "connection_manager.import.preview.source_not_a_local_file",
         "connection_manager.import.hint.leave_empty_skip",
         "connection_manager.import.hint.select_profile_or_skip",
         "connection_manager.import.modal_title",
@@ -2456,6 +2468,7 @@ mod keyboard_tests {
     // with `#[gpui::test]` sends the gpui_macros expansion into unbounded
     // recursion.
     use super::{ImportConnectionsPanel, ImportConnectionsPanelEvent, Step};
+    use dbflux_portability::EntryKey;
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::modals::test_host::{click_backdrop, has_focus, host_modal};
@@ -2477,13 +2490,14 @@ mod keyboard_tests {
 
         window.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                let key = ("c".to_string(), "password".to_string());
+                let owner = EntryKey::connection("c");
+                let key = (owner.clone(), "password".to_string());
                 panel.secret_values.insert(key.clone(), "typed".to_string());
                 panel.auth_profile_choices.insert(key, uuid::Uuid::new_v4());
                 panel
                     .conflict_choices
-                    .insert("c".to_string(), dbflux_portability::ConflictChoice::Reuse);
-                panel.allowed_connections.insert(0);
+                    .insert(owner.clone(), dbflux_portability::ConflictChoice::Reuse);
+                panel.allowed_connections.insert(owner);
                 panel.file_input.update(cx, |input, cx| {
                     input.set_value(path.display().to_string(), window, cx)
                 });
@@ -2885,8 +2899,12 @@ mod value_ref_choice {
 
         let allowed = |window: &mut VisualTestContext| {
             window.update(|_, cx| {
-                let mut allowed: Vec<usize> =
-                    panel.read(cx).allowed_connections.iter().copied().collect();
+                let mut allowed: Vec<String> = panel
+                    .read(cx)
+                    .allowed_connections
+                    .iter()
+                    .map(|key| key.local_id.clone())
+                    .collect();
                 allowed.sort_unstable();
                 allowed
             })
@@ -2896,14 +2914,14 @@ mod value_ref_choice {
         window.simulate_keystrokes("tab");
         window.simulate_keystrokes("tab");
         press_space(window);
-        assert_eq!(allowed(window), [0]);
+        assert_eq!(allowed(window), ["first"]);
 
         window.simulate_keystrokes("tab");
         press_space(window);
-        assert_eq!(allowed(window), [0, 1]);
+        assert_eq!(allowed(window), ["first", "second"]);
 
         press_space(window);
-        assert_eq!(allowed(window), [0]);
+        assert_eq!(allowed(window), ["first"]);
 
         continue_import(&panel, window);
 
@@ -2940,7 +2958,7 @@ mod outcome_tests {
             text,
         };
         let review = ConnectionReview {
-            connection_index: 0,
+            key: dbflux_portability::EntryKey::connection("c"),
             name: "n".to_string(),
             host: None,
             hooks: Vec::new(),

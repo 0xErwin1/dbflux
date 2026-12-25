@@ -66,6 +66,7 @@ For result data, populate [`ColumnMeta.kind` with `ColumnKind`](../crates/dbflux
 - [ ] Implement `build_config()` validation and `extract_values()` editing round trips.
 - [ ] Keep secrets on the established secret paths rather than embedding them in persisted form values.
 - [ ] Implement URI parsing/building or export-field overrides only when applicable.
+- [ ] Implement `imported_local_access()` when a value of the form can reach this machine or its credentials (a scheme in a file path, an identity sign-in option, a cloud endpoint). It must be pure and list what it cannot read; the import drops those values unless the user allows them.
 
 ### 4. Connections, errors, and results
 

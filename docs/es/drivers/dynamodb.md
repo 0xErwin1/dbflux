@@ -55,6 +55,7 @@ Driver de AWS DynamoDB para DBFlux, construido sobre el SDK
 
 ## Limitaciones
 
+- Una conexión importada solo conserva un perfil con nombre o un endpoint personalizado si lo permites en la vista previa de la importación, porque las solicitudes a ese endpoint se firman con credenciales de AWS.
 - El campo `profile` (perfil con nombre de AWS) es un campo de formulario
   `AuthProfileRef`. El seam genérico de portabilidad
   (`DbDriver::export_field_hint`) mapea todos los campos `AuthProfileRef` a

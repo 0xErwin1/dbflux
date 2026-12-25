@@ -253,6 +253,25 @@ pub enum LocalAccess {
     RunsOnConnect,
     /// It names an auth profile whose credentials this machine holds.
     AuthProfile,
+    /// Connecting signs in with credentials this machine holds (the AWS SDK
+    /// chain or a named profile, a workload identity, a Kerberos ticket).
+    MachineCredentials,
+    /// It replaces a cloud service endpoint, which then receives requests signed
+    /// with credentials of this machine.
+    CustomEndpoint,
+    /// It is a file path that is not an ordinary local file: a scheme, a remote
+    /// URL or a network share.
+    NotALocalFile,
+}
+
+/// Whether `path` names a network share (`\\host\share`, `//host/share`), which
+/// Windows opens by signing in to `host` with the user's credentials.
+pub fn is_network_share_path(path: &str) -> bool {
+    let mut characters = path.trim().chars();
+    matches!(
+        (characters.next(), characters.next()),
+        (Some('/' | '\\'), Some('/' | '\\'))
+    )
 }
 
 // ---------------------------------------------------------------------------

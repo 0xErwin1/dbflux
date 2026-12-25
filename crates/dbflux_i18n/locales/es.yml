@@ -632,6 +632,9 @@ connection_manager:
       value_refs_hint: "Las conexiones sin marcar se importan sin esto y esos campos los completas tú. Pueden leer datos de esta máquina, ejecutar sentencias o iniciar sesión con tus credenciales, y enviar el resultado al host de la conexión, así que permítelo solo con paquetes de confianza."
       source_runs_on_connect: "se ejecuta al conectar"
       source_auth_profile: "perfil de autenticación"
+      source_machine_credentials: "usa credenciales de esta máquina"
+      source_custom_endpoint: "endpoint de AWS personalizado"
+      source_not_a_local_file: "no es un archivo local"
       allow_value_refs: "Permitir que “%{name}” use esto al conectarse"
     conflict_kind:
       auth_profile: Perfil de autenticación

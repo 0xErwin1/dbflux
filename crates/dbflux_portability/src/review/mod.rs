@@ -1,22 +1,27 @@
 //! What a bundle will install on this machine, listed for the import preview.
 //!
 //! Hooks run code and value references read local data when a connection
-//! opens. The preview lists both from the same restore functions `apply` uses,
-//! so what the user reads is what gets imported.
+//! opens. The preview lists them, and what a permission would grant, from the
+//! same restore functions `apply` uses, so what the user reads is what gets
+//! imported.
 
 use dbflux_core::values::ValueRef;
-use dbflux_core::{ConnectionHook, DriverFormDef, HookKind, HookPhase, LocalAccess, ScriptSource};
+use dbflux_core::{
+    ConnectionHook, ConnectionProfile, DbConfig, DbDriver, FormValues, HookKind, HookPhase,
+    LocalAccess, ScriptSource, sanitize_uri,
+};
 
 use crate::bundle::{AccessEntry, AuthEntry, ConnectionEntry};
 use crate::import::{
-    MANAGED_AUTH_PROFILE, reads_outside_bundle, restore_hooks, restore_value_refs,
+    MANAGED_AUTH_PROFILE, connection_grant, reads_outside_bundle, restore_hooks, restore_value_refs,
 };
+use crate::{EntryKey, ImportPlan, ParsedBundle};
 
 /// Characters of a field's text shown before it is cut.
 const SHOWN_TEXT: usize = 200;
 
-/// Something a connection carries that runs on connect or signs in with a
-/// profile of this machine.
+/// Something a connection carries that runs on connect or reaches this machine
+/// or its credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAccessReview {
     /// The field or access parameter, e.g. `init_sql`.
@@ -57,9 +62,8 @@ pub struct ValueRefReview {
 /// Hooks and value references of one bundle connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionReview {
-    /// Position in `Bundle::connections`, the key of
-    /// `ResolutionChoices::allowed_value_refs`.
-    pub connection_index: usize,
+    /// The key of this connection in `ResolutionChoices::allowed_connections`.
+    pub key: EntryKey,
     pub name: String,
     /// The host the connect pipeline will use, escaped for display: a literal
     /// `host` reference wins over a `host` field, and `local_path_fields` wins
@@ -77,17 +81,72 @@ impl ConnectionReview {
     }
 }
 
+/// A value of a connection that reaches this machine or its credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAccessValue {
+    pub field: String,
+    pub access: LocalAccess,
+    pub value: String,
+}
+
+/// Every value of an imported connection that reaches this machine, sorted by
+/// field: what the driver's form declares (a Startup section or an auth
+/// profile) and what `DbDriver::imported_local_access` names. The preview lists
+/// these and the import drops them from a connection that was not allowed.
+///
+/// A literal reference replaces its field when the connection opens, but not
+/// every field is replaced, so both the field and the reference are checked.
+pub fn local_access_values(
+    profile: &ConnectionProfile,
+    driver: &dyn DbDriver,
+) -> Vec<LocalAccessValue> {
+    let DbConfig::External { values, .. } = &profile.config else {
+        return Vec::new();
+    };
+    let mut effective = values.clone();
+    for (field, value_ref) in &profile.value_refs {
+        if let ValueRef::Literal { value } = value_ref {
+            effective.insert(field.clone(), value.clone());
+        }
+    }
+    let views: [&FormValues; 2] = [&effective, values];
+    let form = driver.form_definition();
+
+    let declared_by_form = views.iter().flat_map(|view| {
+        view.iter()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .filter_map(|(field, _)| Some((field.as_str(), form.local_access(field)?, *view)))
+    });
+    let declared_by_driver = views.iter().flat_map(|view| {
+        driver
+            .imported_local_access(view)
+            .into_iter()
+            .map(|(field, access)| (field, access, *view))
+    });
+
+    let mut found = std::collections::BTreeMap::new();
+    for (field, access, view) in declared_by_form.chain(declared_by_driver) {
+        found
+            .entry(field.to_string())
+            .or_insert_with(|| LocalAccessValue {
+                field: field.to_string(),
+                access,
+                value: view.get(field).cloned().unwrap_or_default(),
+            });
+    }
+    found.into_values().collect()
+}
+
 /// Lists everything an import would restore for `entry` that runs code or
 /// reaches this machine. The review is empty when the connection carries none.
 ///
-/// `form` is the form of the entry's driver; without one (the driver is not
-/// installed, so the connection is not imported) no field is listed by it.
-/// `bundle_auth_profiles` are the auth profiles the bundle itself carries.
+/// `driver` is the entry's driver; without one (the driver is not installed, so
+/// the connection is not imported) no field is listed by it.
 pub fn review_connection(
-    connection_index: usize,
+    parsed: &ParsedBundle,
+    plan: &ImportPlan,
     entry: &ConnectionEntry,
-    form: Option<&DriverFormDef>,
-    bundle_auth_profiles: &[AuthEntry],
+    driver: Option<&dyn DbDriver>,
 ) -> ConnectionReview {
     let mut hooks = Vec::new();
 
@@ -120,10 +179,10 @@ pub fn review_connection(
         .collect();
     value_refs.sort_by(|a, b| a.key.cmp(&b.key));
 
-    let local_access = review_local_access(entry, &restored_refs, form, bundle_auth_profiles);
+    let local_access = review_local_access(parsed, plan, entry, driver);
 
     ConnectionReview {
-        connection_index,
+        key: EntryKey::connection(&entry.local_id),
         name: escape(&entry.name),
         host,
         hooks,
@@ -133,65 +192,68 @@ pub fn review_connection(
 }
 
 fn review_local_access(
+    parsed: &ParsedBundle,
+    plan: &ImportPlan,
     entry: &ConnectionEntry,
-    value_refs: &std::collections::HashMap<String, ValueRef>,
-    form: Option<&DriverFormDef>,
-    bundle_auth_profiles: &[AuthEntry],
+    driver: Option<&dyn DbDriver>,
 ) -> Vec<LocalAccessReview> {
-    let mut texts: std::collections::BTreeMap<&str, &str> = entry
-        .fields
-        .iter()
-        .chain(entry.local_path_fields.iter())
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    // A literal reference is what the connection ends up using.
-    for (key, value_ref) in value_refs {
-        if let ValueRef::Literal { value } = value_ref {
-            texts.insert(key, value);
-        }
-    }
+    let Some(grant) = connection_grant(parsed, plan, entry) else {
+        return Vec::new();
+    };
 
-    let mut lines: Vec<LocalAccessReview> = texts
+    let mut lines: Vec<LocalAccessReview> = driver
+        .map(|driver| local_access_values(&grant.profile, driver))
+        .unwrap_or_default()
         .into_iter()
-        .filter(|(_, text)| !text.trim().is_empty())
-        .filter_map(|(key, text)| {
-            Some(LocalAccessReview {
-                key: escape(key),
-                access: form?.local_access(key)?,
-                text: shorten(text),
-            })
+        .map(|found| {
+            // Startup text is code, shown as written; elsewhere a password in a
+            // URI is of no use to the reader.
+            let text = match found.access {
+                LocalAccess::RunsOnConnect => shorten(&found.value),
+                _ => shorten(&sanitize_uri(&found.value)),
+            };
+            LocalAccessReview {
+                key: escape(&found.field),
+                access: found.access,
+                text,
+            }
         })
         .collect();
 
-    let bundled = |id: &str| bundle_auth_profiles.iter().find(|auth| auth.local_id == id);
-    let direct = match &entry.auth_ref {
-        Some(auth_ref) => Some(format!("{} ({})", auth_ref.name, auth_ref.provider_id)),
+    lines.extend(grant.bindings.into_iter().map(|key| {
+        let text = shorten(&describe_binding(&parsed.bundle.auth_profiles, entry, &key));
+        LocalAccessReview {
+            key,
+            access: LocalAccess::AuthProfile,
+            text,
+        }
+    }));
+
+    lines
+}
+
+/// The auth profile the binding `key` of `entry` would use.
+fn describe_binding(auth_profiles: &[AuthEntry], entry: &ConnectionEntry, key: &str) -> String {
+    let bundled = |id: &str| auth_profiles.iter().find(|auth| auth.local_id == id);
+
+    if key == MANAGED_AUTH_PROFILE {
+        let Some(AccessEntry::Managed { params, .. }) = &entry.access else {
+            return String::new();
+        };
+        return params.get(key).map_or_else(String::new, |id| {
+            bundled(id).map_or_else(|| id.clone(), describe_auth_profile)
+        });
+    }
+
+    match &entry.auth_ref {
+        Some(auth_ref) => format!("{} ({})", auth_ref.name, auth_ref.provider_id),
         None => entry
             .auth_profile_local_id
             .as_deref()
             .and_then(bundled)
-            .map(describe_auth_profile),
-    };
-    if let Some(text) = direct {
-        lines.push(LocalAccessReview {
-            key: "auth_profile".to_string(),
-            access: LocalAccess::AuthProfile,
-            text: shorten(&text),
-        });
+            .map(describe_auth_profile)
+            .unwrap_or_default(),
     }
-
-    if let Some(AccessEntry::Managed { params, .. }) = &entry.access
-        && let Some(id) = params.get(MANAGED_AUTH_PROFILE)
-    {
-        let text = bundled(id).map_or_else(|| id.clone(), describe_auth_profile);
-        lines.push(LocalAccessReview {
-            key: MANAGED_AUTH_PROFILE.to_string(),
-            access: LocalAccess::AuthProfile,
-            text: shorten(&text),
-        });
-    }
-
-    lines
 }
 
 /// The provider of a bundle's auth profile and what it is set to use.

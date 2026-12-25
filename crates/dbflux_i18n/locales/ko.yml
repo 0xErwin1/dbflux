@@ -632,6 +632,9 @@ connection_manager:
       value_refs_hint: "선택하지 않은 연결은 이 항목 없이 가져오며, 해당 필드는 직접 입력해야 합니다. 이 항목은 이 컴퓨터의 데이터를 읽거나 구문을 실행하거나 사용자의 자격 증명으로 로그인하고 그 결과를 연결의 호스트로 보낼 수 있으므로 신뢰하는 번들만 허용하세요."
       source_runs_on_connect: "연결 시 실행"
       source_auth_profile: "인증 프로필"
+      source_machine_credentials: "이 컴퓨터의 자격 증명 사용"
+      source_custom_endpoint: "사용자 지정 AWS 엔드포인트"
+      source_not_a_local_file: "로컬 파일이 아님"
       allow_value_refs: "“%{name}”이(가) 연결할 때 이 항목을 사용하도록 허용"
     conflict_kind:
       auth_profile: 인증 프로필

@@ -240,3 +240,36 @@ fn a_daemon_never_leaves_mongodb_iam_to_the_sdk_default_loader() {
     let chain = format!("{error:?}");
     assert!(chain.contains("credential_process"), "{chain}");
 }
+
+#[test]
+fn import_lists_uris_and_hosts_that_use_this_machine_s_credentials() {
+    let driver = MongoDriver::new();
+    let listed = |field: &str, value: &str| {
+        let values = FormValues::from([(field.to_string(), value.to_string())]);
+        driver
+            .imported_local_access(&values)
+            .into_iter()
+            .map(|(field, _)| field)
+            .collect::<Vec<_>>()
+    };
+
+    for uri in [
+        SRV,
+        "mongodb://h/?AUTHMECHANISM=MONGODB%2DAWS&tls=true",
+        "mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:k8s",
+        "mongodb://u@h/?authMechanism=GSSAPI",
+        "not a uri authMechanism=MONGODB%2DAWS",
+    ] {
+        assert_eq!(listed("uri", uri), ["uri"], "{uri}");
+    }
+    for uri in [
+        "mongodb://u@h/d",
+        "mongodb://h/?tls=true&tlsCertificateKeyFile=/tmp/k.pem",
+        "mongodb://u@h/?authMechanism=SCRAM-SHA-256",
+        "mongodb://u@h/?authMechanism=MONGODB-X509",
+    ] {
+        assert!(listed("uri", uri).is_empty(), "{uri}");
+    }
+    assert_eq!(listed("host", "h/?authMechanism=MONGODB-AWS&x="), ["host"]);
+    assert!(listed("host", "db.example").is_empty());
+}

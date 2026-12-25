@@ -632,6 +632,9 @@ connection_manager:
       value_refs_hint: "Unchecked connections are imported without these, and you fill those fields yourself. They can read data on this machine, run statements or sign in with your credentials, and send the result to the connection's host, so allow only bundles you trust."
       source_runs_on_connect: "runs on connect"
       source_auth_profile: "auth profile"
+      source_machine_credentials: "uses this machine’s credentials"
+      source_custom_endpoint: "custom AWS endpoint"
+      source_not_a_local_file: "not a local file"
       allow_value_refs: "Allow “%{name}” to use these when it connects"
     conflict_kind:
       auth_profile: Auth profile

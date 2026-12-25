@@ -632,6 +632,9 @@ connection_manager:
       value_refs_hint: "未勾选的连接在导入时会去掉这些内容，相应字段需要您自行填写。它们可能读取本机数据、执行语句或使用您的凭据登录，并将结果发送到该连接的主机，因此请仅对可信的包授权。"
       source_runs_on_connect: "连接时执行"
       source_auth_profile: "认证配置文件"
+      source_machine_credentials: "使用本机凭据"
+      source_custom_endpoint: "自定义 AWS 端点"
+      source_not_a_local_file: "不是本地文件"
       allow_value_refs: "允许“%{name}”在连接时使用这些内容"
     conflict_kind:
       auth_profile: 认证配置文件
