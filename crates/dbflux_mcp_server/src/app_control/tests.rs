@@ -418,3 +418,74 @@ fn a_desktop_state_keeps_its_app_control_client() {
     let state = crate::governance::tests::create_test_state();
     assert!(AppControlClient::for_state(&state).can_reach_gui());
 }
+
+/// Sends one request to a real socket whose server must belong to `owner`,
+/// answering it when it arrives. Returns the reply and the request's token.
+#[cfg(unix)]
+async fn request_to_socket(
+    label: &str,
+    owner: dbflux_ipc::ServerOwner,
+) -> (Option<IpcResponse>, Vec<u8>) {
+    use interprocess::local_socket::tokio::prelude::*;
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
+
+    let name = format!("dbflux-mcp-owner-{label}-{}.sock", std::process::id())
+        .to_ns_name::<GenericNamespaced>()
+        .expect("socket name");
+    let listener = ListenerOptions::new()
+        .name(name.clone())
+        .create_tokio()
+        .expect("bind test listener");
+
+    let server = async {
+        let mut stream = listener.accept().await.expect("accept");
+        let mut received = vec![0u8; 4];
+        if stream.read_exact(&mut received).await.is_err() {
+            return Vec::new();
+        }
+        let length = u32::from_le_bytes(received[..4].try_into().expect("length prefix"));
+        received.resize(4 + length as usize, 0);
+        stream.read_exact(&mut received[4..]).await.expect("frame");
+
+        let request: AppControlRequest = recv_app_control_msg(&mut received.as_slice())
+            .await
+            .expect("decode request");
+        let reply = AppControlResponse::ok(
+            request.request_id,
+            IpcResponse::Pong {
+                version: "fixture".into(),
+            },
+        );
+        send_app_control_msg(&mut stream, &reply)
+            .await
+            .expect("write reply");
+        received
+    };
+    let client = request_within(
+        async { Ok(TOKEN.into()) },
+        connect_to(name, owner),
+        ping(),
+        1,
+    );
+
+    let (reply, received) = tokio::join!(client, server);
+    (reply, received)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gui_owned_by_this_user_is_answered() {
+    let (reply, received) = request_to_socket("same", dbflux_ipc::ServerOwner::CURRENT_USER).await;
+    assert!(matches!(reply, Some(IpcResponse::Pong { .. })));
+    assert!(!received.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gui_owned_by_another_user_receives_nothing() {
+    let another_user =
+        dbflux_ipc::ServerOwner::uid(dbflux_ipc::daemon_socket::current_uid().wrapping_add(1));
+    let (reply, received) = request_to_socket("other", another_user).await;
+    assert!(reply.is_none());
+    assert!(received.is_empty(), "{} bytes written", received.len());
+}
