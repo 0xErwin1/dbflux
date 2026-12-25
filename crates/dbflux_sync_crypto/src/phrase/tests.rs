@@ -186,3 +186,15 @@ fn no_error_and_no_debug_carries_a_word() {
     assert!(!shown.contains("zzqqzz"), "{shown}");
     assert_eq!(format!("{phrase:?}"), "RecoveryPhrase(redacted)");
 }
+
+#[test]
+fn a_word_with_more_letters_after_it_is_not_in_the_list() {
+    let mut changed = words();
+    // The first eight letters are a word of the list.
+    changed[0] = "abstractx";
+
+    assert_eq!(
+        entropy_of(&changed.join(" ")),
+        Err(Error::PhraseUnknownWords { positions: vec![1] })
+    );
+}

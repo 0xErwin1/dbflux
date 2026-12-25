@@ -316,3 +316,36 @@ fn a_chain_a_commit_wraps_and_an_enrollment_are_accepted() {
     assert_eq!(record.body.as_slice(), b"select 1");
     assert!(phone_cipher.open(&push.records[1]).unwrap().body.is_empty());
 }
+
+// Made with Python from the README alone (hmac, hashlib, X25519, ChaCha20-Poly1305
+// and XChaCha20-Poly1305 of other libraries). The header and body and their
+// lengths take exactly 256 bytes, so there is no padding.
+#[test]
+fn a_wrap_and_a_record_of_another_implementation_are_opened() {
+    let wrap: KeyWrap = serde_json::from_str(r#"{"suite":1,"key_id":"33333333-3333-3333-3333-333333333333","purpose":1,"recipient":{"type":"recovery","account_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","recovery_kem_public":"hAzoks6PeR7Gs0CsYLLLn/gGcwz8Ln34UO+IurPYZ18="},"sender":{"account_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","device_id":"01010101-0101-0101-0101-010101010101","identity_seq":1,"identity_head":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="},"space_seq":3,"space_head":"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=","wrapped":"EyxEK+AQ+9V+cmAzKKp25x/MwVA6riGTJ9FNnJmT9HLdGYM2QVa12H6N3QA6UqxPpeMZ9jMmWEVVX2jqEdmT+fxItdZQawXbRYSfS3UH1y0=","signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}"#).unwrap();
+    let envelope: RecordEnvelope = serde_json::from_str(r#"{"suite":1,"record_id":"6dfd19ba-2305-8f0b-a696-3328d52c8338","version":1,"key_id":"33333333-3333-3333-3333-333333333333","deleted":false,"account_id":"01010101-0101-0101-0101-010101010101","device_id":"02020202-0202-0202-0202-020202020202","nonce":"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZX","ciphertext":"Xgy10dWbDHsb7eKlogG7Wezfrw++6ft/Cyj4YUdDvO0L7oGdzVj7mvG5ppQ2g7U5RHi6cCScaWq9E0gk5hOUhj49HQV9G0BRq9e+q2ND0XfzcV9siti4r0vnstV+7c3gVPga2MUMYH3x36C0GwFplb4U7aYJfTdlpqqEUDnrcX+4m28wtwMv4H2lc+sLCUjyprmFzpRDCTI6nVtRmkPyzlR/Bsv7Xe9W+ITTxG2iT4nDbWMkyeIp/sPnuw1M7YxCv0p5IgV4V/q6/M55spJGndFX6TVybHhsU39fNTXTt9cwLnkmV07E7/l1A6ZG/rZd/IIPiphsoBsr3Wo4HaWVJat/96jyf0Ue9JjhZrUo1Qw=","signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}"#).unwrap();
+    let phrase = "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware";
+    let recovery = RecoveryPhrase::parse(phrase)
+        .unwrap()
+        .recovery_keys()
+        .unwrap();
+    let commitment = "0a37d6c92920e566859314e18d114a3da23e36ab07f62f45291d32a0cdd36ca0";
+    let commitment = KeyCommitment::try_from(hex::decode(commitment).unwrap().as_slice()).unwrap();
+
+    let SpaceKey::Records(records) = recovery
+        .unwrap_key(&space_id(), &wrap, &commitment)
+        .unwrap()
+    else {
+        unreachable!("the wrap says it carries a records key")
+    };
+    let mut bytes = crate::wiped::Wiped::zeroed();
+    *bytes.expose_mut() = *records.bytes();
+    let ids = RecordIdsKey::from_parts(records.key_id(), bytes);
+    let opened = RecordCipher::new(space_id(), &records, &ids)
+        .unwrap()
+        .open(&envelope)
+        .unwrap();
+
+    assert_eq!(envelope.ciphertext.len(), 256 + 16);
+    assert_eq!(opened.body.as_slice(), [7; 199]);
+}

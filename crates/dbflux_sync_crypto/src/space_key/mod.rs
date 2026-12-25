@@ -1,5 +1,8 @@
 //! The symmetric keys of a space, and record ids.
 //!
+//! A key does not know its space: what is derived from it, its commitment and
+//! its wraps do, through the `space_id` given to each call.
+//!
 //! Each purpose is its own type, so one cannot be used for another:
 //!
 //! ```compile_fail

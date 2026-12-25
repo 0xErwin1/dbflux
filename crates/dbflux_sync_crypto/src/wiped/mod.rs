@@ -2,17 +2,17 @@
 
 use std::fmt;
 
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::{error::Error, random::Entropy};
 
 /// `N` bytes, wiped when dropped. They live on the heap, so moving the value
 /// does not copy them.
-pub(crate) struct Wiped<const N: usize>(Box<[u8; N]>);
+pub(crate) struct Wiped<const N: usize>(Box<Zeroizing<[u8; N]>>);
 
 impl<const N: usize> Wiped<N> {
     pub(crate) fn zeroed() -> Self {
-        Self(Box::new([0; N]))
+        Self(Box::new(Zeroizing::new([0; N])))
     }
 
     pub(crate) fn random(entropy: &mut impl Entropy) -> Result<Self, Error> {
@@ -27,12 +27,6 @@ impl<const N: usize> Wiped<N> {
 
     pub(crate) fn expose_mut(&mut self) -> &mut [u8; N] {
         &mut self.0
-    }
-}
-
-impl<const N: usize> Drop for Wiped<N> {
-    fn drop(&mut self) {
-        self.0.zeroize();
     }
 }
 

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use dbflux_sync_protocol::{
-    AccountId, Ciphertext, DeviceId, KeyId, RecordEnvelope, RecordHeader, SpaceId, Suite,
+    AccountId, Ciphertext, DeviceId, KeyId, RecordEnvelope, RecordHeader, RecordId, SpaceId, Suite,
     UnsignedRecordEnvelope,
     limits::{CIPHERTEXT_TAG_BYTES, MAX_CIPHERTEXT_BYTES, PADDING_BLOCK_BYTES},
 };
@@ -37,6 +37,7 @@ pub struct RecordDraft<'a> {
 pub struct OpenedRecord {
     pub header: RecordHeader,
     pub body: Zeroizing<Vec<u8>>,
+    record_id: RecordId,
     deleted: bool,
     /// As it was sealed, for [`RecordCipher::reseal`]. Private, so sealing
     /// again takes neither other bytes nor changes to the fields above.
@@ -96,7 +97,9 @@ impl RecordCipher {
 
     /// Seals an opened record again, as a rotation does: the same header and
     /// body bytes, whatever they hold, under the key of this cipher and a new
-    /// nonce. A tombstone stays one.
+    /// nonce. A tombstone stays one. A cipher that gives the record another id,
+    /// as one of another space does, is refused: the record would reach whoever
+    /// holds the keys of that space.
     pub fn reseal(
         &self,
         record: &OpenedRecord,
@@ -114,7 +117,13 @@ impl RecordCipher {
         };
         let plaintext = Zeroizing::new(record.plaintext.to_vec());
 
-        self.seal_plaintext(&mut OsEntropy, slot, plaintext)
+        let envelope = self.seal_plaintext(&mut OsEntropy, slot, plaintext)?;
+
+        if envelope.record_id != record.record_id {
+            return Err(Error::RecordIdMismatch);
+        }
+
+        Ok(envelope)
     }
 
     /// `plaintext` holds `slot.header`, so the record id is the one of its
@@ -182,6 +191,7 @@ impl RecordCipher {
         Ok(OpenedRecord {
             header,
             body,
+            record_id: envelope.record_id,
             deleted: envelope.deleted,
             plaintext,
         })

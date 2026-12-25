@@ -617,3 +617,8 @@ fn reply_and_space_heads_json_are_pinned_and_strict() {
         ],
     );
 }
+
+#[test]
+fn a_code_has_something_to_do_when_it_is_dropped() {
+    assert!(std::mem::needs_drop::<EnrollmentCode>());
+}

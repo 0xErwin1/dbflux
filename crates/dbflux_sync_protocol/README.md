@@ -275,7 +275,8 @@ or later version.
 `account_id`, `device_id`, `nonce`, `ciphertext`.
 
 **Plaintext.** The sealed plaintext is `u32` header length, the header, `u32`
-body length, the body, then zero bytes up to the next multiple of 256. The
+body length, the body, then zero bytes up to the next multiple of 256, and none
+if what comes before is already a multiple of 256. The
 padding hides the exact size of a body; without it the length of a ciphertext
 reveals, for example, the length of a password. A receiver rejects a plaintext
 whose padding is not zero or whose length fields do not fit, and one with more
@@ -891,14 +892,16 @@ length field does not fit.
 
 The sender writes the JSON in UTF-8 without white space between tokens and
 escapes only `"` and `\`. Every valid request then fits in the 512 bytes; with
-other escapes, such as `\u003c` for `<`, a long name might not.
+other escapes, such as `\u003c` for `<`, a long name might not. A receiver
+accepts any JSON form that the strict parser of [Wire format](#wire-format)
+accepts.
 
 The name must not contain control characters, start or end with white space, or
 contain U+00AD, U+061C, U+180E, U+200B to U+200F, U+2028 to U+202E, U+2060 to
 U+206F, U+FEFF, U+FFF9 to U+FFFB or U+E0000 to U+E007F. Those are invisible or
 change how the text around them reads, and an app shows the name where a person
-decides whether to trust the device. A receiver rejects a request that breaks
-these rules.
+decides whether to trust the device. A receiver rejects a request whose name or
+system breaks these rules.
 
 The new device leaves its request with the server, without a login. The server stores at most one request and one reply
 per `request_id`, does not replace either, and deletes both after 10 minutes.

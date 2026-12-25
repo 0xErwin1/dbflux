@@ -334,7 +334,7 @@ fn length_fields_must_fit() {
 }
 
 #[test]
-fn a_header_that_is_not_its_one_json_form_is_refused() {
+fn a_header_the_strict_parser_refuses_is_refused() {
     let headers = [
         "not json",
         r#"["secret","database-password",2]"#,
@@ -516,4 +516,19 @@ fn a_record_is_not_sealed_again_with_a_version_outside_the_wire_range() {
 
         assert!(matches!(result, Err(Error::Protocol(_))), "{version}");
     }
+}
+
+#[test]
+fn a_record_is_not_sealed_again_for_another_space() {
+    let record = cipher()
+        .open(&signed(&cipher(), b"hunter2", false))
+        .unwrap();
+    let result = cipher_of(0x12, 0x34, 0x77).reseal(
+        &record,
+        4,
+        AccountId::new(uuid(0xaa)),
+        DeviceId::new(uuid(0xdd)),
+    );
+
+    assert_eq!(result.err(), Some(Error::RecordIdMismatch));
 }
