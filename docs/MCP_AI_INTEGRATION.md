@@ -171,7 +171,7 @@ Policies gate tools at two levels: the tool ID itself and the execution classifi
 | `destructive` | DELETE, DROP, TRUNCATE and other irreversible operations |
 | `admin_safe` | Safe DDL operations such as additive schema changes and index creation |
 | `admin` | Risky DDL operations, audit export, and privileged actions |
-| `admin_destructive` | Irreversible admin operations such as dropping or truncating schema objects |
+| `admin_destructive` | Irreversible admin operations such as dropping schema objects |
 
 `metadata` and `read` only read. The other five classes change data or schema and are called mutating classes below.
 

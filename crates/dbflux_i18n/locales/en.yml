@@ -5942,7 +5942,7 @@ settings:
         description: "Risky schema changes (DROP COLUMN, RENAME, ALTER COLUMN), exporting audit logs, and privileged actions"
       admin_destructive:
         label: "Admin (destructive)"
-        description: "DROP TABLE, DROP DATABASE, TRUNCATE TABLE and other irreversible schema changes"
+        description: "DROP TABLE, DROP DATABASE and other irreversible schema changes"
     group:
       policy: "Policy"
       role: "Role"

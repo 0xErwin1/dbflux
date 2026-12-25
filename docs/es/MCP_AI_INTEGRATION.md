@@ -207,7 +207,7 @@ clase de ejecución una decisión:
 | `destructive`       | DELETE, DROP, TRUNCATE y otras operaciones irreversibles                          |
 | `admin_safe`        | Operaciones DDL seguras como cambios de schema aditivos y creación de índices     |
 | `admin`             | Operaciones DDL riesgosas, export de audit y acciones privilegiadas               |
-| `admin_destructive` | Operaciones admin irreversibles, como eliminar o truncar objetos de schema        |
+| `admin_destructive` | Operaciones admin irreversibles, como eliminar objetos de schema                  |
 
 `metadata` y `read` solo leen. Las otras cinco clases modifican datos o schema y
 más abajo se llaman clases que modifican datos.

@@ -171,7 +171,7 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 | `destructive` | DELETE、DROP、TRUNCATE 及其他不可撤销的操作 |
 | `admin_safe` | 安全的 DDL 操作，例如追加式 Schema 变更与创建索引 |
 | `admin` | 有风险的 DDL 操作、审计导出与特权动作 |
-| `admin_destructive` | 不可逆的管理操作，例如删除或清空 Schema 对象 |
+| `admin_destructive` | 不可逆的管理操作，例如删除 Schema 对象 |
 
 `metadata` 与 `read` 只做读取。其余五个类别会修改数据或 Schema，下文称为变更类别。
 

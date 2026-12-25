@@ -5942,7 +5942,7 @@ settings:
         description: "有风险的架构变更（DROP COLUMN、RENAME、ALTER COLUMN）、导出审计日志及特权操作"
       admin_destructive:
         label: "管理（破坏性）"
-        description: "DROP TABLE、DROP DATABASE、TRUNCATE TABLE 等不可逆的架构变更"
+        description: "DROP TABLE、DROP DATABASE 等不可逆的架构变更"
     group:
       policy: "策略"
       role: "角色"

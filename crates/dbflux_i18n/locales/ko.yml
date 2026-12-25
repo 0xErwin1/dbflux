@@ -5941,7 +5941,7 @@ settings:
         description: "위험한 스키마 변경(DROP COLUMN, RENAME, ALTER COLUMN), 감사 로그 내보내기 및 특수 권한 작업"
       admin_destructive:
         label: "관리(파괴적)"
-        description: "DROP TABLE, DROP DATABASE, TRUNCATE TABLE 및 기타 되돌릴 수 없는 스키마 변경"
+        description: "DROP TABLE, DROP DATABASE 및 기타 되돌릴 수 없는 스키마 변경"
     group:
       policy: "정책"
       role: "역할"
