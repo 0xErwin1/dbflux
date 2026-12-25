@@ -177,6 +177,22 @@ Distintas capas llevan la señal de "quién construyó esto":
 | Firma de código macOS en el `.app` | La identidad de la aplicación que miran el llavero y Gatekeeper | `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD` | El bundle se firma ad-hoc con un warning. |
 | Authenticode de Windows (estables y RC) | `dbflux.exe` dentro del ZIP portable y del instalador, más el ejecutable de instalación | `SIGNPATH_API_TOKEN` | Los builds estables y RC de Windows fallan; nightly no solicita firma Authenticode. |
 
+### Firma GPG
+
+La clave GPG de release la usa un solo job: `sign`, en `build.yml`. Los tres
+jobs de build compilan y empaquetan, nunca reciben `GPG_PRIVATE_KEY` ni
+`GPG_PASSPHRASE`, y suben artefactos `unsigned-<platform>`. `sign` descarga esos
+archivos, rechaza que falte o sobre alguno, los firma y los sube como
+`<platform>`, los artefactos que publican `release.yml` y `nightly.yml`. No
+compila nada; en Linux solo instala `rpm` y `debsigs` de la distribución.
+
+Los paquetes `.deb` y `.rpm` llevan además una firma embebida, que los
+reescribe, así que el job calcula sus archivos `.sha256` y las copias con nombre
+estable después de firmar. Antes de subir nada, verifica cada `.asc` y cada firma
+embebida solo con la clave pública y, en el repositorio canónico, exige que el
+firmante sea la clave fijada en `scripts/install.sh`. Por eso, reemplazar la
+clave de release implica actualizar también esa huella.
+
 ### Firma de código en Windows
 
 Los builds estables y RC de Windows usan [SignPath](https://docs.signpath.io/trusted-build-systems/github)

@@ -115,6 +115,23 @@ Separate layers carry the "who built this" signal:
 | macOS code signature on the `.app` | The application identity the keychain and Gatekeeper look at | `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD` | Bundle is signed ad-hoc with a warning. |
 | Windows Authenticode (stable and RC) | `dbflux.exe` in the portable ZIP and installer, plus the setup executable | `SIGNPATH_API_TOKEN` | Stable and RC Windows builds fail; nightly does not request Authenticode signing. |
 
+### GPG signing
+
+The release GPG key is used by one job only, `sign` in `build.yml`. The three
+build jobs compile and package, never receive `GPG_PRIVATE_KEY` or
+`GPG_PASSPHRASE`, and upload `unsigned-<platform>` artifacts. `sign` downloads
+those files, refuses a missing or extra one, signs them and uploads them as
+`<platform>`, the artifacts that `release.yml` and `nightly.yml` publish. It
+compiles nothing; on Linux it installs only the distribution's `rpm` and
+`debsigs`.
+
+The `.deb` and `.rpm` packages also carry an embedded signature, which rewrites
+them, so the job computes their `.sha256` files and stable-name copies after
+signing. Before uploading, it verifies every `.asc` and embedded signature with
+the public key alone and, in the canonical repository, requires the signer to be
+the key pinned in `scripts/install.sh`. Replacing the release key therefore
+means updating that fingerprint too.
+
 ### Windows code signing
 
 Stable and RC Windows builds use [SignPath](https://docs.signpath.io/trusted-build-systems/github)

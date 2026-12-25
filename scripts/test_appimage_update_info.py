@@ -238,12 +238,13 @@ class BuildWorkflowTests(unittest.TestCase):
         # Linux job ends where the next job begins.
         cls.linux = cls.build[: cls.build.index("  build-macos:")]
 
-    def step_block(self, step_name):
-        start = self.linux.index("- name: " + step_name)
-        end = self.linux.find("\n      - name:", start)
+    def step_block(self, step_name, job=None):
+        job = self.linux if job is None else job
+        start = job.index("- name: " + step_name)
+        end = job.find("\n      - name:", start)
         if end == -1:
-            end = len(self.linux)
-        return self.linux[start:end]
+            end = len(job)
+        return job[start:end]
 
     def test_installs_zsync_where_appimagetool_runs(self):
         block = self.step_block("Install system dependencies")
@@ -261,24 +262,22 @@ class BuildWorkflowTests(unittest.TestCase):
 
     def test_verification_is_fail_closed_before_signing_and_checksums(self):
         verify = self.step_block("Verify AppImage update metadata")
-        sign = self.step_block("Sign artifacts")
-        checksums = self.step_block("Generate checksums")
+        sign_job = self.build[self.build.index("\n  sign:\n"):]
+        sign = self.step_block("Sign artifacts", sign_job)
+        checksums = self.step_block("Generate checksums", sign_job)
         self.assertIn("--appimage-updateinformation", verify)
         self.assertIn("missing or empty", verify)
         self.assertIn("must not embed update information", verify)
         self.assertIn("does not match the expected update information", verify)
         self.assertIn("Length:", verify)
         # The final image and sidecar must be byte-stable before detached GPG
-        # signing and sha256 checksums, which happen later in the same job.
-        self.assertLess(self.linux.index("Verify AppImage update metadata"),
-                        self.linux.index("- name: Sign artifacts"))
-        self.assertLess(self.linux.index("Verify AppImage update metadata"),
-                        self.linux.index("- name: Generate checksums"))
+        # signing and sha256 checksums, which happen in the sign job.
+        self.assertIn("needs: [build-linux, build-macos, build-windows]", sign_job)
         self.assertIn("AppImage", sign)
         self.assertIn(".AppImage.sha256", checksums)
 
     def test_sidecar_uploaded_and_copied_for_local_runs(self):
-        upload = self.step_block("Upload artifacts")
+        upload = self.step_block("Upload unsigned artifacts")
         act = self.step_block("(act) Store artifacts locally")
         for block in (upload, act):
             self.assertIn("dbflux-${{ matrix.rpm_arch }}.AppImage.zsync", block)
