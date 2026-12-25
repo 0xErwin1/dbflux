@@ -599,8 +599,6 @@ connection_manager:
       hide_passphrase: Hide passphrase
     hint:
       no_native_picker: No native file picker on this system — type or paste the bundle path above.
-      external_refs: Listed value references are read on this machine
-      external_refs_body: "When you connect, each reference listed above (environment variable, file, dotenv, SSM or Secrets Manager) is read on this machine, and a reference that fills the password is sent to the host the connection uses. Import only bundles you trust."
       leave_empty_skip: Leave empty to skip.
       select_profile_or_skip: "Select a profile or skip:"
     modal_title: Import
@@ -629,8 +627,15 @@ connection_manager:
       hooks_disabled_banner: "Imported hooks are disabled"
       hooks_disabled_body: "Hooks from a bundle never run until you enable them in the connection's Hooks tab. Read each one below first."
       hooks_title: "Hooks in “%{name}”"
-      value_refs_title_host: "“%{name}” reads these on this machine and connects to %{host}"
-      value_refs_title: "“%{name}” reads these on this machine"
+      value_refs_title_host: "“%{name}” asks for access to this machine and connects to %{host}"
+      value_refs_title: "“%{name}” asks for access to this machine"
+      value_refs_hint: "Unchecked connections are imported without these, and you fill those fields yourself. They can read data on this machine, run statements or sign in with your credentials, and send the result to the connection's host, so allow only bundles you trust."
+      source_runs_on_connect: "runs on connect"
+      source_auth_profile: "auth profile"
+      source_machine_credentials: "uses this machine’s credentials"
+      source_custom_endpoint: "custom AWS endpoint"
+      source_not_a_local_file: "not a local file"
+      allow_value_refs: "Allow “%{name}” to use these when it connects"
     conflict_kind:
       auth_profile: Auth profile
       ssh_tunnel: SSH tunnel
@@ -664,6 +669,13 @@ connection_manager:
       config_failures:
         one: "%{count} connection could not be configured."
         many: "%{count} connections could not be configured."
+      omitted_refs:
+        one: "%{count} connection was imported without everything its bundle asked for"
+        many: "%{count} connections were imported without everything their bundle asked for"
+        fill_fields: "Fill these fields in the Connection Manager before you connect."
+        left_empty: "left empty: %{fields}"
+        defaulted: "set to the driver default: %{fields}"
+        malformed: "unreadable reference: %{fields}"
       unresolved_refs:
         one: "%{count} connection had unresolvable references and was not imported."
         many: "%{count} connections had unresolvable references and were not imported."

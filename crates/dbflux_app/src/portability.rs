@@ -35,9 +35,12 @@ use std::sync::{Arc, RwLock};
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
-    AuthProfile, ConnectionProfile, DbDriver, ExportFieldHint, FieldExportTransform, FormValues,
-    ProxyProfile, SecretStore, SshTunnelProfile,
+    AuthProfile, ConnectionProfile, DbConfig, DbDriver, ExportFieldHint, FieldExportTransform,
+    FormValues, ProxyProfile, SecretStore, SshTunnelProfile,
 };
+use dbflux_portability::imported_config::accepts_with_stand_ins;
+pub use dbflux_portability::imported_config::build_imported_config;
+use dbflux_portability::review::{local_access_values, review_connections};
 use dbflux_portability::{
     AwsRef, ConnectionWithValues, DestSnapshot, ExportGraph, ExportTransformResolver,
     FieldHintResolver, ImportActions, ImportPlan, ParsedBundle, ResolutionChoices, SecretReader,
@@ -249,6 +252,16 @@ pub struct ImportOutcome {
     /// not be resolved. These connections were NOT imported to prevent silent topology
     /// degradation (e.g. bastion-routed → direct-connect).
     pub unresolved_refs: Vec<String>,
+    /// `(connection_name, fields)` for persisted connections imported without
+    /// something the bundle asked for; the listed fields are left empty.
+    pub omitted_value_refs: Vec<(String, Vec<String>)>,
+    /// `(connection_name, (field, value))` for left-out fields that hold the
+    /// driver's default instead of staying empty.
+    pub defaulted_fields: Vec<(String, Vec<(String, String)>)>,
+    /// `(connection_name, fields)` whose reference could not be read.
+    pub malformed_value_refs: Vec<(String, Vec<String>)>,
+    /// Ids of the connections named in the three lists above; names repeat.
+    pub adjusted_connections: std::collections::HashSet<uuid::Uuid>,
 }
 
 /// Result returned by `ImportPersistence::add_connection`.
@@ -270,6 +283,10 @@ pub trait ImportPersistence {
     fn add_ssh_tunnel(&mut self, tunnel: SshTunnelProfile);
     fn add_proxy(&mut self, proxy: ProxyProfile);
 
+    /// The registered driver for `driver_id`, whose form says which imported
+    /// fields reach this machine.
+    fn driver(&self, driver_id: &str) -> Option<Arc<dyn DbDriver>>;
+
     /// Insert a connection profile.
     ///
     /// Returns `ConnectionInsertResult::Ok` on success.
@@ -278,7 +295,15 @@ pub trait ImportPersistence {
     /// Returns `ConnectionInsertResult::ConfigFailed(reason)` when the driver is present
     /// but `build_config` fails; the connection is recorded in `config_failures` and
     /// NOT persisted with a broken placeholder config.
-    fn add_connection(&mut self, profile: ConnectionProfile) -> ConnectionInsertResult;
+    ///
+    /// `left_empty` names the fields the bundle gives no value for: left out,
+    /// unreadable, or filled by a reference at connect time. Build the config
+    /// with `build_imported_config`.
+    fn add_connection(
+        &mut self,
+        profile: ConnectionProfile,
+        left_empty: &[String],
+    ) -> ConnectionInsertResult;
 
     /// Write a secret under an explicit keyring reference.
     ///
@@ -403,29 +428,16 @@ pub fn persist_import_actions(
         outcome.succeeded.push(name);
     }
 
-    // Track UUIDs of skipped connections to filter their secret writes below.
-    let mut skipped_conn_ids: std::collections::HashSet<uuid::Uuid> =
-        std::collections::HashSet::new();
-
-    for conn in actions.connections {
-        let name = conn.name.clone();
-        let driver_id = conn.driver_id().to_string();
-        let conn_id = conn.id;
-
-        match deps.add_connection(conn) {
-            ConnectionInsertResult::Ok => {
-                outcome.succeeded.push(name);
-            }
-            ConnectionInsertResult::NeedsDriver => {
-                outcome.needs_driver.push((name, driver_id));
-                skipped_conn_ids.insert(conn_id);
-            }
-            ConnectionInsertResult::ConfigFailed(reason) => {
-                outcome.config_failures.push((name, reason));
-                skipped_conn_ids.insert(conn_id);
-            }
-        }
-    }
+    let skipped_conn_ids = persist_connections(
+        ImportedConnections {
+            connections: actions.connections,
+            allowed: actions.allowed_connections,
+            omitted: actions.omitted_value_refs.into_iter().collect(),
+            malformed: actions.malformed_value_refs.into_iter().collect(),
+        },
+        deps,
+        &mut outcome,
+    );
 
     // Precompute the exact `connection_secret_ref` string for each skipped id so the
     // filter below uses an exact prefix match rather than a loose substring search.
@@ -454,6 +466,224 @@ pub fn persist_import_actions(
     }
 
     outcome
+}
+
+struct ImportedConnections {
+    connections: Vec<ConnectionProfile>,
+    allowed: std::collections::HashSet<uuid::Uuid>,
+    omitted: HashMap<uuid::Uuid, Vec<String>>,
+    malformed: HashMap<uuid::Uuid, Vec<String>>,
+}
+
+/// Inserts the imported connections, dropping what each was not allowed to
+/// keep, and returns the ids of those that were not stored.
+fn persist_connections(
+    mut imported: ImportedConnections,
+    deps: &mut dyn ImportPersistence,
+    outcome: &mut ImportOutcome,
+) -> std::collections::HashSet<uuid::Uuid> {
+    let mut skipped_conn_ids = std::collections::HashSet::new();
+
+    for mut conn in imported.connections {
+        let name = conn.name.clone();
+        let driver_id = conn.driver_id().to_string();
+        let conn_id = conn.id;
+        let driver = deps.driver(&driver_id);
+
+        let mut left_out = imported.omitted.remove(&conn_id).unwrap_or_default();
+        if let Some(driver) = &driver
+            && !imported.allowed.contains(&conn_id)
+        {
+            left_out.extend(drop_local_access_fields(&mut conn, driver.as_ref()));
+        }
+        left_out.sort_unstable();
+        left_out.dedup();
+        let unreadable = imported.malformed.remove(&conn_id).unwrap_or_default();
+
+        let mut left_empty: Vec<String> = left_out.iter().chain(&unreadable).cloned().collect();
+        left_empty.extend(filled_at_connect(&conn));
+        if let Some(driver) = &driver {
+            let refused = drop_refused_values(&mut conn, driver.as_ref(), &left_empty);
+            left_empty.extend(refused.iter().cloned());
+            left_out.extend(refused);
+            left_out.sort_unstable();
+            left_out.dedup();
+        }
+
+        let defaulted = match (&driver, &conn.config) {
+            (Some(driver), DbConfig::External { values, .. }) => {
+                defaulted_fields(driver.as_ref(), values, &left_empty, &left_out)
+            }
+            _ => Vec::new(),
+        };
+
+        match deps.add_connection(conn, &left_empty) {
+            ConnectionInsertResult::Ok => {
+                if !left_out.is_empty() || !unreadable.is_empty() {
+                    outcome.adjusted_connections.insert(conn_id);
+                }
+                left_out.retain(|field| !defaulted.iter().any(|(other, _)| other == field));
+                if !left_out.is_empty() {
+                    outcome.omitted_value_refs.push((name.clone(), left_out));
+                }
+                if !defaulted.is_empty() {
+                    outcome.defaulted_fields.push((name.clone(), defaulted));
+                }
+                if !unreadable.is_empty() {
+                    outcome
+                        .malformed_value_refs
+                        .push((name.clone(), unreadable));
+                }
+                outcome.succeeded.push(name);
+            }
+            ConnectionInsertResult::NeedsDriver => {
+                outcome.needs_driver.push((name, driver_id));
+                skipped_conn_ids.insert(conn_id);
+            }
+            ConnectionInsertResult::ConfigFailed(reason) => {
+                outcome.config_failures.push((name, reason));
+                skipped_conn_ids.insert(conn_id);
+            }
+        }
+    }
+
+    skipped_conn_ids
+}
+
+/// Removes the values and references of the fields that reach this machine, the
+/// same ones the preview lists, and returns those fields.
+fn drop_local_access_fields(profile: &mut ConnectionProfile, driver: &dyn DbDriver) -> Vec<String> {
+    let mut dropped: Vec<String> = local_access_values(profile, driver)
+        .into_iter()
+        .map(|found| found.field)
+        .collect();
+    // Sorted by field; one with two values is dropped and reported once.
+    dropped.dedup();
+
+    for field in &dropped {
+        if let DbConfig::External { values, .. } = &mut profile.config {
+            values.remove(field);
+        }
+        profile.value_refs.remove(field);
+    }
+
+    dropped
+}
+
+/// Empties a connection with left-out fields whose other values the driver
+/// refuses whatever stands in for those, and returns the fields it emptied. The
+/// connection is then still stored, for the user to fill in.
+fn drop_refused_values(
+    profile: &mut ConnectionProfile,
+    driver: &dyn DbDriver,
+    left_empty: &[String],
+) -> Vec<String> {
+    let DbConfig::External { values, .. } = &mut profile.config else {
+        return Vec::new();
+    };
+    if left_empty.is_empty() || accepts_with_stand_ins(driver, values, left_empty) {
+        return Vec::new();
+    }
+
+    std::mem::take(values).into_keys().collect()
+}
+
+/// Fields a kept reference fills when the connection opens, with nothing stored
+/// beside it for the driver to validate.
+fn filled_at_connect(profile: &ConnectionProfile) -> Vec<String> {
+    let DbConfig::External { values, .. } = &profile.config else {
+        return Vec::new();
+    };
+
+    profile
+        .value_refs
+        .keys()
+        .filter(|field| values.get(*field).is_none_or(String::is_empty))
+        .cloned()
+        .collect()
+}
+
+/// The fields of `left_out` that hold a value in the stored config anyway.
+fn defaulted_fields(
+    driver: &dyn DbDriver,
+    values: &FormValues,
+    left_empty: &[String],
+    left_out: &[String],
+) -> Vec<(String, String)> {
+    let Ok(config) = build_imported_config(driver, values, left_empty) else {
+        return Vec::new();
+    };
+    let stored = driver.extract_values(&config);
+
+    left_out
+        .iter()
+        .filter_map(|field| {
+            let value = stored.get(field).filter(|value| !value.is_empty())?;
+            Some((field.clone(), value.clone()))
+        })
+        .collect()
+}
+
+impl ImportPersistence for crate::AppState {
+    fn add_auth_profile(&mut self, profile: AuthProfile) {
+        crate::AppState::add_auth_profile(self, profile);
+    }
+
+    fn add_ssh_tunnel(&mut self, tunnel: SshTunnelProfile) {
+        crate::AppState::add_ssh_tunnel(self, tunnel);
+    }
+
+    fn add_proxy(&mut self, proxy: ProxyProfile) {
+        crate::AppState::add_proxy(self, proxy);
+    }
+
+    fn driver(&self, driver_id: &str) -> Option<Arc<dyn DbDriver>> {
+        self.drivers().get(driver_id).cloned()
+    }
+
+    fn add_connection(
+        &mut self,
+        mut profile: ConnectionProfile,
+        left_empty: &[String],
+    ) -> ConnectionInsertResult {
+        let Some(driver) = ImportPersistence::driver(self, &profile.driver_id()) else {
+            return ConnectionInsertResult::NeedsDriver;
+        };
+
+        if let DbConfig::External { values, .. } = &profile.config {
+            let values = values.clone();
+            match build_imported_config(driver.as_ref(), &values, left_empty) {
+                Ok(config) => {
+                    profile.config = config;
+                    driver.apply_profile_flags(&mut profile, &values);
+                }
+                Err(reason) => return ConnectionInsertResult::ConfigFailed(reason),
+            }
+        }
+
+        self.add_profile_in_folder(profile, None);
+        ConnectionInsertResult::Ok
+    }
+
+    fn write_secret(&self, secret_ref: &str, secret: &SecretString) -> bool {
+        self.facade.secrets.set_by_ref(secret_ref, secret)
+    }
+
+    fn hydrate_auth_secret_fields(
+        &mut self,
+        auth_id: uuid::Uuid,
+        fields: HashMap<String, SecretString>,
+    ) {
+        if let Some(profile) = self
+            .facade
+            .auth_profiles
+            .items
+            .iter_mut()
+            .find(|profile| profile.id == auth_id)
+        {
+            profile.secret_fields = fields;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -524,8 +754,9 @@ pub struct ConfirmSummary {
     /// Per connection, the hooks and value references the bundle carries.
     ///
     /// Only connections that carry at least one are listed. Hooks are imported
-    /// disabled; value references are read on this machine when the connection
-    /// opens, and what they read can reach the connection's host.
+    /// disabled. A reference that reads outside the bundle is imported only for
+    /// a connection the user allowed, because what it reads can reach the
+    /// connection's host.
     pub reviews: Vec<dbflux_portability::review::ConnectionReview>,
 }
 
@@ -536,13 +767,13 @@ pub struct ConfirmSummary {
 pub fn confirm_summary(
     parsed: &dbflux_portability::ParsedBundle,
     plan: &dbflux_portability::ImportPlan,
-    registered_drivers: &std::collections::HashSet<String>,
+    drivers: &HashMap<String, Arc<dyn DbDriver>>,
 ) -> ConfirmSummary {
     let has_driver_not_installed = parsed
         .bundle
         .connections
         .iter()
-        .any(|c| !registered_drivers.contains(&c.driver_id));
+        .any(|c| !drivers.contains_key(&c.driver_id));
 
     ConfirmSummary {
         connection_count: parsed.bundle.connections.len(),
@@ -552,13 +783,9 @@ pub fn confirm_summary(
         required_resolution_count: plan.required_resolutions.len(),
         conflict_count: plan.conflicts.len(),
         has_driver_not_installed,
-        reviews: parsed
-            .bundle
-            .connections
-            .iter()
-            .map(dbflux_portability::review::review_connection)
-            .filter(|review| !review.is_empty())
-            .collect(),
+        reviews: review_connections(parsed, plan, |driver_id| {
+            drivers.get(driver_id).map(Arc::as_ref)
+        }),
     }
 }
 
@@ -616,7 +843,7 @@ pub fn persist_external_candidate(
     let profile_id = profile.id;
     let driver_id = profile.driver_id().to_string();
 
-    match deps.add_connection(profile) {
+    match deps.add_connection(profile, &[]) {
         ConnectionInsertResult::Ok => {
             outcome.succeeded.push(name.clone());
 
@@ -1168,7 +1395,15 @@ mod tests {
             self.proxy_count += 1;
         }
 
-        fn add_connection(&mut self, profile: ConnectionProfile) -> ConnectionInsertResult {
+        fn driver(&self, _: &str) -> Option<Arc<dyn DbDriver>> {
+            None
+        }
+
+        fn add_connection(
+            &mut self,
+            profile: ConnectionProfile,
+            _: &[String],
+        ) -> ConnectionInsertResult {
             let driver_id = profile.driver_id().to_string();
             if !self.drivers.contains("*") && !self.drivers.contains(&driver_id) {
                 return ConnectionInsertResult::NeedsDriver;
@@ -1205,6 +1440,9 @@ mod tests {
             secret_writes: vec![],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         }
     }
 
@@ -1276,6 +1514,9 @@ mod tests {
             secret_writes: vec![],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1302,6 +1543,9 @@ mod tests {
             secret_writes: vec![],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1326,6 +1570,9 @@ mod tests {
             secret_writes: vec![],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1351,6 +1598,9 @@ mod tests {
             )],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1377,6 +1627,9 @@ mod tests {
             )],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1399,6 +1652,9 @@ mod tests {
             secret_writes: vec![],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1429,7 +1685,15 @@ mod tests {
             fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
             fn add_proxy(&mut self, _: ProxyProfile) {}
 
-            fn add_connection(&mut self, profile: ConnectionProfile) -> ConnectionInsertResult {
+            fn driver(&self, _: &str) -> Option<Arc<dyn DbDriver>> {
+                None
+            }
+
+            fn add_connection(
+                &mut self,
+                profile: ConnectionProfile,
+                _: &[String],
+            ) -> ConnectionInsertResult {
                 self.recorded_driver_ids
                     .push(profile.driver_id().to_string());
                 let is_external = matches!(profile.config, dbflux_core::DbConfig::External { .. });
@@ -1476,6 +1740,9 @@ mod tests {
             secret_writes: vec![],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         persist_import_actions(actions, &mut recorder);
@@ -1507,7 +1774,15 @@ mod tests {
         fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
         fn add_proxy(&mut self, _: ProxyProfile) {}
 
-        fn add_connection(&mut self, profile: ConnectionProfile) -> ConnectionInsertResult {
+        fn driver(&self, _: &str) -> Option<Arc<dyn DbDriver>> {
+            None
+        }
+
+        fn add_connection(
+            &mut self,
+            profile: ConnectionProfile,
+            _: &[String],
+        ) -> ConnectionInsertResult {
             let driver_id = profile.driver_id().to_string();
             if driver_id == "bad-driver" {
                 return ConnectionInsertResult::ConfigFailed(
@@ -1547,6 +1822,9 @@ mod tests {
             secret_writes: vec![],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1583,7 +1861,15 @@ mod tests {
         fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
         fn add_proxy(&mut self, _: ProxyProfile) {}
 
-        fn add_connection(&mut self, profile: ConnectionProfile) -> ConnectionInsertResult {
+        fn driver(&self, _: &str) -> Option<Arc<dyn DbDriver>> {
+            None
+        }
+
+        fn add_connection(
+            &mut self,
+            profile: ConnectionProfile,
+            _: &[String],
+        ) -> ConnectionInsertResult {
             if !self.registered.contains(&profile.driver_id().to_string()) {
                 ConnectionInsertResult::NeedsDriver
             } else {
@@ -1646,6 +1932,9 @@ mod tests {
             ],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let outcome = persist_import_actions(actions, &mut deps);
@@ -1842,9 +2131,7 @@ mod tests {
             required_resolutions: vec![],
         };
 
-        let registered: std::collections::HashSet<String> =
-            ["postgres".to_string()].into_iter().collect();
-        let summary = super::confirm_summary(&parsed, &plan, &registered);
+        let summary = super::confirm_summary(&parsed, &plan, &registered_postgres());
 
         assert_eq!(summary.connection_count, 2);
         assert_eq!(summary.auth_profile_count, 1);
@@ -1856,6 +2143,11 @@ mod tests {
             summary.has_driver_not_installed,
             "unknown-driver must trigger has_driver_not_installed"
         );
+    }
+
+    fn registered_postgres() -> HashMap<String, Arc<dyn DbDriver>> {
+        let driver: Arc<dyn DbDriver> = Arc::new(FakeDriver::new_default());
+        [("postgres".to_string(), driver)].into_iter().collect()
     }
 
     #[test]
@@ -1909,9 +2201,7 @@ source = "file"
             connections: vec![],
         };
         let plan = dbflux_portability::import::plan(&parsed, &dest);
-        let registered: std::collections::HashSet<String> =
-            ["postgres".to_string()].into_iter().collect();
-        let summary = super::confirm_summary(&parsed, &plan, &registered);
+        let summary = super::confirm_summary(&parsed, &plan, &registered_postgres());
 
         assert_eq!(summary.reviews.len(), 1);
         let review = &summary.reviews[0];
@@ -1976,7 +2266,15 @@ source = "file"
             fn add_auth_profile(&mut self, _p: AuthProfile) {}
             fn add_ssh_tunnel(&mut self, _: SshTunnelProfile) {}
             fn add_proxy(&mut self, _: ProxyProfile) {}
-            fn add_connection(&mut self, _: ConnectionProfile) -> ConnectionInsertResult {
+            fn driver(&self, _: &str) -> Option<Arc<dyn DbDriver>> {
+                None
+            }
+
+            fn add_connection(
+                &mut self,
+                _: ConnectionProfile,
+                _: &[String],
+            ) -> ConnectionInsertResult {
                 ConnectionInsertResult::Ok
             }
             fn write_secret(&self, _: &str, _: &SecretString) -> bool {
@@ -2016,6 +2314,9 @@ source = "file"
             )],
             kind_failures: vec![],
             unresolved_ref_connections: vec![],
+            omitted_value_refs: vec![],
+            malformed_value_refs: vec![],
+            allowed_connections: Default::default(),
         };
 
         let mut tracker = HydrationTracker {

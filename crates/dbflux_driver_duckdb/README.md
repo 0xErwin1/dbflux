@@ -18,6 +18,8 @@ Embedded analytical database, with optional DuckLake catalogs.
 | Data Path | Optional DuckLake `DATA_PATH`, for example `s3://bucket/lake/`. It is passed with `OVERRIDE_DATA_PATH true`, so it replaces the path stored in the catalog for this connection. |
 | Init SQL | Optional statements run once when the database is opened, before the DuckLake attach: `INSTALL httpfs;`, `CREATE SECRET (TYPE s3, PROVIDER credential_chain);`, `SET` options. |
 
+Init SQL, the DuckLake catalog and its data path run when the connection opens, so an imported connection keeps them only if you allow it in the import preview.
+
 ## Features
 
 - Bundled DuckDB engine with the Parquet and JSON extensions built in; other

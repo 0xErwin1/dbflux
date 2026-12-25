@@ -30,6 +30,7 @@ AWS S3 and S3-compatible object-storage driver for DBFlux, built on the [`aws-sd
 
 ## Limitations
 
+- An imported connection keeps a named profile or a custom endpoint only if you allow it in the import preview, because requests to that endpoint are signed with AWS credentials.
 - A profile and static access keys are mutually exclusive. Connections saved before this rule with both set fail to connect until one of them is cleared.
 - No multipart upload and no dedicated Transfers panel — uploads always go through a single streaming `put_object` call, regardless of file size.
 - No embedded PDF viewer; PDF and other non-image/text objects only offer metadata, download, and open-externally.

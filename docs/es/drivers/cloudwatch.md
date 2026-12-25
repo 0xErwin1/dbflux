@@ -84,6 +84,7 @@ Driver de AWS CloudWatch Logs para DBFlux, construido sobre el SDK
 
 ## Limitaciones
 
+- Una conexión importada solo conserva un perfil con nombre o un endpoint personalizado si lo permites en la vista previa de la importación, porque las solicitudes a ese endpoint se firman con credenciales de AWS.
 - `execute` rechaza un timeout de sentencia, y un límite de filas en queries de métricas, con `NotSupported` antes del despacho. Un límite de filas de Logs Insights mayor a 10,000 conserva como máximo 10,000 filas, el tamaño de una página de `GetQueryResults`. Las queries sin límite de filas devuelven como máximo 1000 filas y nunca se marcan como truncadas. No hay timeout por defecto ni garantía sobre el trabajo del servidor.
 - `tests/live_integration.rs` ejecuta el data plane de Logs (descubrimiento de
   log groups/streams, navegación de eventos) contra un contenedor de LocalStack

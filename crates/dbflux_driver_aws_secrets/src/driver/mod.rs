@@ -10,7 +10,7 @@ use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
     Connection, ConnectionProfile, DatabaseCategory, DbConfig, DbDriver, DbError, DbKind,
     DeploymentClass, DriverCapabilities, DriverFormDef, DriverMetadata, FormFieldKind, FormSection,
-    FormTab, FormValues, Icon, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
+    FormTab, FormValues, Icon, LocalAccess, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
     SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, TransferFamily, field, field_required,
 };
 
@@ -159,6 +159,15 @@ impl DbDriver for AwsSecretsDriver {
 
     fn secret_field_label(&self, _values: &FormValues) -> Option<String> {
         Some("Secret Access Key".to_string())
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("endpoint")
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|_| ("endpoint", LocalAccess::CustomEndpoint))
+            .into_iter()
+            .collect()
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {

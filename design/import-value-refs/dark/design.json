@@ -1,0 +1,21 @@
+{
+  "title": "Import: allow external references \u00b7 dark",
+  "brief": "Per-connection opt-in for value references carried by an imported bundle (S15). Starts from the dialog chrome of redesign-islands-export-and-import-formats.",
+  "feature": "odd/tasks/security-audit-findings.md",
+  "artboards": [
+    {
+      "file": "01-isl-import-preview.html",
+      "title": "Import preview: allow external references",
+      "tradeoff": "One checkbox per connection, under its own list; the general hint banner is merged into one quiet line.",
+      "width": 1400,
+      "height": 900
+    },
+    {
+      "file": "02-isl-import-result.html",
+      "title": "Import result",
+      "tradeoff": "One information banner names the connections and the fields left empty.",
+      "width": 760,
+      "height": 520
+    }
+  ]
+}
