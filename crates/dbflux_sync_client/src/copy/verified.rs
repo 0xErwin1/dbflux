@@ -1,9 +1,10 @@
 //! The one path by which messages enter a copy, from the store or from a server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dbflux_sync_protocol::{
-    AccountId, Commit, DeviceEntry, DeviceId, IdentityEntry, IdentityOp, SpaceEntry, SpaceId,
+    AccountId, Commit, DeviceEntry, DeviceId, IdentityEntry, IdentityOp, RecordId, SpaceEntry,
+    SpaceId,
 };
 use dbflux_sync_verify::{Error, Feed, IdentityChain, Revocation, SpaceChain};
 
@@ -13,6 +14,8 @@ use super::{Broken, Chain, Messages, SpaceMessages};
 pub(crate) struct Space {
     pub(crate) chain: SpaceChain,
     pub(crate) feed: Feed,
+    /// Every record the feed has a version of.
+    pub(crate) records: BTreeSet<RecordId>,
 }
 
 /// The states the messages of a copy verify to.
@@ -146,6 +149,7 @@ impl Verified {
                     Space {
                         chain: opened,
                         feed,
+                        records: BTreeSet::new(),
                     },
                 );
             }),
@@ -182,7 +186,15 @@ impl Verified {
         space
             .feed
             .apply_page(commits, &space.chain, identity)
-            .map_err(feed)
+            .map_err(feed)?;
+        space.records.extend(
+            commits
+                .iter()
+                .flat_map(|commit| &commit.records)
+                .map(|reference| reference.record_id),
+        );
+
+        Ok(())
     }
 
     /// After the last page of a feed: every cutoff must be reached.

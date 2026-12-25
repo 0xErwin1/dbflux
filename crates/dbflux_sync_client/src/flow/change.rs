@@ -14,6 +14,14 @@
 //! a restart, when [`resumed`] gives the change again. The table of cuts is in
 //! [`flow`](super).
 //!
+//! Keys are to be rotated once words that the person said may have been seen
+//! were replaced: by the change itself, whose entry is then in the chain, also
+//! if later words took its place, or by another one. An outcome that asks for a
+//! rotation is saved as one by the save of [`Changing::close`] that forgets the
+//! change: see [`rotate`](super::rotate). So it is for a change that was closed
+//! before its outcome and is found so by a later [`start`], and, with nothing
+//! signed yet, by a [`Changing::run`] that gives [`FlowError::WordsChanged`].
+//!
 //! Another entry at the place of the saved one means that it can never be
 //! stored. While the words are in memory it is signed again after that entry;
 //! otherwise the present words stay, as [`Words::Old`] says.
@@ -27,10 +35,11 @@
 
 use dbflux_sync_crypto::{DeviceKeys, RecoveryKeys, RecoveryPhrase, WrapRecipient};
 use dbflux_sync_protocol::{
-    IdentityEntry, IdentityOp, PublicKey, Signer, UnacceptedIdentityEntry, UnacceptedOp,
+    Hash, IdentityEntry, IdentityOp, PublicKey, Signer, UnacceptedIdentityEntry, UnacceptedOp,
 };
 use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
     FlowError, Host, LostKey, Member, Running,
@@ -93,6 +102,41 @@ fn sets_words_in_force(entry: &IdentityEntry, identity: &IdentityChain) -> bool 
         recovery_kem_public,
         ..
     } if identity.has_recovery_keys(recovery_sign_public, recovery_kem_public))
+}
+
+/// Whether the chain holds this entry itself, in force or not.
+fn in_chain(entry: &IdentityEntry, identity: &IdentityChain) -> bool {
+    entry.hash_input(&identity.account_id()).is_ok_and(|input| {
+        identity.hash_at(entry.seq) == Some(Hash::new(Sha256::digest(input).into()))
+    })
+}
+
+/// A change with what it signed, if it did.
+type Signed<'a> = (&'a Plan, Option<&'a IdentityEntry>);
+
+/// The seq of the identity chain that a key must know, to be safe from the words
+/// that the person said may have been seen. `None` while they are in force.
+fn rotation_floor(changes: &[Signed<'_>], identity: &IdentityChain) -> Option<u64> {
+    changes
+        .iter()
+        .filter(|(plan, _)| plan.old_may_be_seen)
+        .filter(|(plan, _)| !identity.has_recovery_keys(&plan.present_sign, &plan.present_kem))
+        .map(|(plan, _)| {
+            // What took their place is the one of these, signed while they were
+            // in force, that the chain holds. Else it was at the head at latest.
+            changes
+                .iter()
+                .filter(|(other, _)| other.present_sign == plan.present_sign)
+                .find_map(|(_, entry)| entry.filter(|entry| in_chain(entry, identity)))
+                .map_or(identity.head().seq, |entry| entry.seq)
+        })
+        .max()
+}
+
+fn signed(records: &[ChangeRecord]) -> impl Iterator<Item = Signed<'_>> {
+    records
+        .iter()
+        .map(|record| (&record.plan, Some(&record.entry)))
 }
 
 struct Phrases {
@@ -178,6 +222,10 @@ pub fn start<S: CopyStore>(
     earlier.retain(|change| change.may_be_stored(identity));
     if earlier.len() < listed {
         host.update(|saved| {
+            let changes: Vec<_> = signed(&saved.stopped).collect();
+            if let Some(seq) = rotation_floor(&changes, identity) {
+                saved.rotation.get_or_insert_default().account(seq);
+            }
             saved
                 .stopped
                 .retain(|change| change.may_be_stored(identity));
@@ -195,7 +243,9 @@ pub fn start<S: CopyStore>(
         entry: None,
         stored: None,
         told,
-        settled: false,
+        settled: None,
+        rotation: None,
+        may_work: !earlier.is_empty(),
         earlier,
         _running: running,
     };
@@ -228,7 +278,9 @@ pub fn resumed(host: Host) -> Result<Pending, FlowError> {
         entry: Some(record.entry.clone()),
         stored: Some(record.entry),
         told: Vec::new(),
-        settled: false,
+        settled: None,
+        rotation: None,
+        may_work: !saved.stopped.is_empty(),
         earlier: saved.stopped,
         _running: running,
     })))
@@ -253,8 +305,8 @@ pub enum Words {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Changed {
     pub words: Words,
-    /// The keys of every space are to be rotated: words that are no longer in
-    /// force may have been seen.
+    /// The keys of every space are to be rotated: words that the person said
+    /// may have been seen are no longer in force.
     pub rotation_due: bool,
 }
 
@@ -269,10 +321,15 @@ pub struct Changing {
     stored: Option<IdentityEntry>,
     /// The keys last reported and not given up.
     told: Vec<LostKey>,
-    settled: bool,
-    /// Changes closed before their outcome that the chain may still take, or
-    /// whose words it has in force.
+    /// The head seq of the chain that gave the outcome.
+    settled: Option<u64>,
+    /// What [`rotation_floor`] gave with the outcome.
+    rotation: Option<u64>,
+    /// Changes closed before their outcome, as they were when this value was
+    /// made.
     earlier: Vec<ChangeRecord>,
+    /// Whether one of them may still be stored, or is in force.
+    may_work: bool,
     _running: Running,
 }
 
@@ -300,15 +357,32 @@ impl Changing {
         for round in 0..=ROUNDS {
             let revoked = matches!(replica.pull(session)?, Pulled::Revoked(_));
             let identity = replica.identity().ok_or(FlowError::NotMember)?;
-            self.earlier.retain(|change| {
+            self.may_work = self.earlier.iter().any(|change| {
                 change.may_be_stored(identity) || sets_words_in_force(&change.entry, identity)
             });
-            if let Some(words) = self.in_force(identity, revoked)? {
-                self.settled = true;
+            let mut changes: Vec<_> = signed(&self.earlier).collect();
+            changes.push((&self.plan, self.entry.as_ref()));
+            let floor = rotation_floor(&changes, identity);
+            let words = match self.in_force(identity, revoked) {
+                // Nothing was signed, so nothing is left to close.
+                Err(FlowError::WordsChanged) => {
+                    if let Some(seq) = floor {
+                        self.host.update(|saved| {
+                            saved.rotation.get_or_insert_default().account(seq);
+                            Ok(())
+                        })?;
+                    }
+                    return Err(FlowError::WordsChanged);
+                }
+                words => words?,
+            };
+            if let Some(words) = words {
+                self.rotation = floor;
+                self.settled = Some(identity.head().seq);
                 self.phrases = None;
                 return Ok(Changed {
                     words,
-                    rotation_due: self.rotation_due(words, identity),
+                    rotation_due: floor.is_some(),
                 });
             }
             if revoked {
@@ -370,19 +444,6 @@ impl Changing {
         })
     }
 
-    fn rotation_due(&self, words: Words, identity: &IdentityChain) -> bool {
-        match words {
-            Words::New => self.plan.old_may_be_seen,
-            Words::Earlier => {
-                self.plan.old_may_be_seen
-                    || self.earlier.iter().any(|change| {
-                        change.plan.old_may_be_seen && sets_words_in_force(&change.entry, identity)
-                    })
-            }
-            Words::Old | Words::Neither => false,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn holds_phrase(&self) -> bool {
         self.phrases.is_some()
@@ -390,13 +451,13 @@ impl Changing {
 
     /// Whether the person must keep the old words and the new ones.
     pub fn both_must_be_kept(&self) -> bool {
-        self.entry.is_some() && !self.settled
+        self.entry.is_some() && self.settled.is_none()
     }
 
     /// Whether the new words of an earlier change, closed before its outcome,
     /// may work too, or are the ones that do.
     pub fn earlier_words_may_work(&self) -> bool {
-        !self.earlier.is_empty()
+        self.may_work
     }
 
     /// Gives up the keys of the last [`FlowError::KeysNotHeld`].
@@ -407,17 +468,26 @@ impl Changing {
     /// Forgets the change: after its outcome was shown, or because the person
     /// gives up. Before an outcome, a signed entry may still be stored, so both
     /// sets of words are to be kept, and the entry stays listed as stopped.
+    ///
+    /// An outcome that asks for a rotation is saved as one in the same save:
+    /// [`rotate::resumed`](super::rotate::resumed) gives it.
     pub fn close(self) -> Result<(), FlowError> {
-        let Some(entry) = &self.entry else {
+        if self.entry.is_none() && self.rotation.is_none() {
             return Ok(());
-        };
+        }
 
         self.host.update(|saved| {
-            let own = saved
-                .change
-                .take_if(|held| held.entry == *entry || Some(&held.entry) == self.stored.as_ref());
-            if !self.settled {
-                saved.stopped.extend(own);
+            let own = saved.change.take_if(|held| {
+                Some(&held.entry) == self.entry.as_ref()
+                    || Some(&held.entry) == self.stored.as_ref()
+            });
+            match self.settled {
+                // The outcome judged what the chain is past.
+                Some(head) => saved.stopped.retain(|change| change.entry.seq > head),
+                None => saved.stopped.extend(own),
+            }
+            if let Some(seq) = self.rotation {
+                saved.rotation.get_or_insert_default().account(seq);
             }
             Ok(())
         })

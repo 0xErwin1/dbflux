@@ -64,10 +64,10 @@ fn from_code(status: u16, retry_after: Option<&str>, body: Body) -> Option<ApiEr
         }),
         (422, "space_full") => refused(Refusal::SpaceFull),
         (422, "account_full") => refused(Refusal::AccountFull),
-        (408, "request_timeout")
-        | (429, "too_many_requests")
-        | (500, "internal")
-        | (503, "database_unavailable" | "busy") => wait(),
+        (408, "request_timeout") => Some(ApiError::Network(NetworkFault::Timeout)),
+        (429, "too_many_requests") | (500, "internal") | (503, "database_unavailable" | "busy") => {
+            wait()
+        }
         _ => None,
     }
 }

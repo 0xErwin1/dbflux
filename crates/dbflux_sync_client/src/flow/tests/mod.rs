@@ -12,6 +12,7 @@ mod join;
 mod outcomes;
 mod recover;
 mod resume;
+mod rotate;
 mod windows;
 mod wrap;
 
@@ -492,4 +493,29 @@ pub(super) fn stale_host(
         machine.keyring.clone(),
         store,
     )
+}
+
+/// A flow store whose save number `at` fails, before or after it wrote.
+pub(super) struct Flaky {
+    pub(super) inner: Arc<MemoryFlows>,
+    pub(super) saves: AtomicUsize,
+    pub(super) at: usize,
+    pub(super) wrote: bool,
+}
+
+impl FlowStore for Flaky {
+    fn load(&self) -> Result<Saved, StoreError> {
+        self.inner.load()
+    }
+
+    fn save(&self, base: &Saved, saved: &Saved) -> Result<(), StoreError> {
+        if self.saves.fetch_add(1, Ordering::SeqCst) != self.at {
+            return self.inner.save(base, saved);
+        }
+        if self.wrote {
+            self.inner.save(base, saved)?;
+        }
+
+        Err(StoreError::Failed("io".to_owned()))
+    }
 }

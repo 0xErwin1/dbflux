@@ -1,6 +1,7 @@
 //! The flows that make a device part of an account, [`create`], [`join`],
 //! [`approve`] and [`recover`], and those of a member: [`change`] of the 24
-//! words and [`wrap`] of the keys that lack a wrap. They are values that a UI
+//! words, [`rotate`] of the records and audit keys, and [`wrap`] of the keys
+//! that lack a wrap. They are values that a UI
 //! drives with blocking calls, off its UI thread. A step that needs the person
 //! is its own type, so it cannot be skipped, and it holds the message whose code
 //! or words were shown.
@@ -99,7 +100,27 @@
 //! | Saved, before or at the request | the entry | nothing, or the entry later | Either may be: [`change::resumed`] sends it again with its wraps, no words needed |
 //! | Answer lost | the entry | the entry | The chain has the new words |
 //! | After the outcome, before [`change::Changing::close`] | the entry | the entry | [`change::resumed`] gives the same outcome |
-//! | Closed before an outcome | the entry, as stopped | nothing, or the entry later | A new change says that the words of the stopped one may work too, and [`change::Words::Earlier`] if they do |
+//! | Closed before an outcome | the entry, as stopped | nothing, or the entry later | A new change says that the words of the stopped one may work too, and [`change::Words::Earlier`] if they do. Its [`change::start`] saves the rotation if words that may have been seen were replaced |
+//!
+//! ## Rotate
+//!
+//! What is saved is which keys are old, never what was done. It can be saved by
+//! [`rotate::start`] or by the save of [`change::Changing::close`] that ends a
+//! change of words which may have been seen. [`rotate::resumed`] goes on with
+//! it, and the same value can be run again.
+//!
+//! A run ends on what it has read after its last pull, or with
+//! [`FlowError::StillChanging`] if the heads keep moving. A full space keeps the
+//! rotation: see [`Remedy::MakeRoom`].
+//!
+//! | Cut | Saved | Server | The next run |
+//! |---|---|---|---|
+//! | Before it is saved | nothing | nothing | None is due |
+//! | At the new key | what is old | nothing, or the key with its wraps | Uses it, or makes another one: its private half was saved nowhere |
+//! | At a commit | what is old | some records under the new key | Reads the feed, seals again what is still under an old key. The same run does so after a commit that did not arrive, with half as much |
+//! | At the retiring of a key | what is old | the key retired or not | Retires it if it is not |
+//! | At the wraps at the end | what is old | every key replaced | Passes the wraps again |
+//! | After the end | nothing, or what could not be done | all | Nothing, or tries the old keys that are left |
 //!
 //! [`wrap::wrap_missing`] saves nothing: after a cut it is run again, and the
 //! server ignores what it already has.
@@ -123,6 +144,7 @@ pub mod join;
 mod keys;
 pub mod recover;
 mod resume;
+pub mod rotate;
 mod running;
 mod words;
 pub mod wrap;
@@ -178,6 +200,9 @@ pub enum FlowError {
     /// no longer the saved one, or another call is finishing or dropping it.
     #[error("sync is already set up or being set up on this copy")]
     InProgress,
+    /// A rotation found more to do each time it was about to end.
+    #[error("other devices kept writing: run it again")]
+    StillChanging,
     #[error("another approval is not finished")]
     ApprovalPending,
     /// A change of the words is saved and its outcome is not known: its
@@ -270,6 +295,10 @@ pub enum Remedy {
     DecideAboutKeys,
     /// Revoke this device from an active one.
     Revoke(DeviceId),
+    /// The space is full. Keep the flow: tell the person, who asks the
+    /// operator of the server for room, or deletes something where stored bytes
+    /// are what is full. Then run it again.
+    MakeRoom,
     /// Nothing here helps: tell the person, and drop the flow, close the
     /// approval or close the change if there is one.
     Stop,
@@ -311,6 +340,7 @@ impl FlowError {
             | Self::DeviceRefused
             | Self::WordsChanged
             | Self::KeysGone => Remedy::StartOver,
+            Self::StillChanging => Remedy::TryAgain,
             Self::InProgress => Remedy::Resume,
             Self::ApprovalPending => Remedy::CloseApproval,
             Self::ChangePending => Remedy::FinishChange,
@@ -327,6 +357,7 @@ fn api_remedy(error: &ApiError) -> Remedy {
         }
         ApiError::Wait { retry_after } => retry_after.map_or(Remedy::TryAgain, Remedy::TryAfter),
         ApiError::Refused(Refusal::InviteInvalid | Refusal::AlreadyExists) => Remedy::EnterAgain,
+        ApiError::Refused(Refusal::SpaceFull) => Remedy::MakeRoom,
         _ => Remedy::Stop,
     }
 }
@@ -352,6 +383,8 @@ pub struct Saved {
     pub(crate) change: Option<change::ChangeRecord>,
     /// Changes closed before their outcome: see [`change`].
     pub(crate) stopped: Vec<change::ChangeRecord>,
+    /// The rotation that is due or under way: see [`rotate`].
+    pub(crate) rotation: Option<rotate::RotationRecord>,
 }
 
 impl Saved {
@@ -551,7 +584,8 @@ impl Host {
             || saved.enrolling.is_some()
             || saved.approval.is_some()
             || saved.change.is_some()
-            || !saved.stopped.is_empty();
+            || !saved.stopped.is_empty()
+            || saved.rotation.is_some();
         saved.channel = holds.then(|| self.channel.clone());
 
         Ok(self.store.save(&base, &saved)?)

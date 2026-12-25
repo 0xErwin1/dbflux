@@ -228,6 +228,31 @@ impl State {
             Err(_) => return rejected(),
         }
 
+        if let SpaceOp::RetireKey { key_id } = entry.op {
+            let under: Vec<_> = space
+                .envelopes
+                .values()
+                .filter(|envelope| envelope.key_id == key_id)
+                .map(|envelope| envelope.record_id)
+                .collect();
+            if !under.is_empty() {
+                let body = json!({
+                    "error": "key_in_use",
+                    "records_left": under.len(),
+                    "record_ids": &under[..under.len().min(20)],
+                });
+                return Reply::new(422, serde_json::to_vec(&body).unwrap());
+            }
+        }
+
+        let introduced = match entry.op {
+            SpaceOp::IntroduceKey { key_id, .. } => Some(key_id),
+            _ => None,
+        };
+        if wraps.iter().any(|wrap| introduced != Some(wrap.key_id)) {
+            return rejected();
+        }
+
         let to_recovery = wraps
             .iter()
             .any(|wrap| matches!(wrap.recipient, KeyRecipient::Recovery { .. }));

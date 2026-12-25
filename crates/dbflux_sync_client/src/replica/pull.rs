@@ -22,7 +22,9 @@ use crate::{
 /// for. An identity chain takes 1 000 entries and then one revocation per device.
 const MAX_IDENTITY_ENTRIES: u64 = 2_000;
 const MAX_SPACE_ENTRIES: u64 = 1_000;
-const MAX_COMMITS: u64 = 50_000;
+/// Above what an operator can raise a space to, with the reserve of its rewrites
+/// and deletions.
+const MAX_COMMITS: u64 = 100_000;
 /// Spaces of one account, by the protocol.
 const MAX_SPACES: usize = 256;
 

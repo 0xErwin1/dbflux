@@ -60,6 +60,7 @@ pub enum ServerFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkFault {
     Unreachable,
+    /// Here, or at the server, which says so when a body does not arrive.
     Timeout,
     /// The connection broke while a body travelled.
     Interrupted,

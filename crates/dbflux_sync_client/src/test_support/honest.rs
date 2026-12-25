@@ -64,6 +64,20 @@ pub(crate) struct State {
     /// Recovery sessions that appended their one entry.
     spent: BTreeSet<String>,
     pub(crate) enrolling: Enrolling,
+    pub(crate) limits: Limits,
+}
+
+/// What a server refuses a push for. `None`: no such limit.
+#[derive(Clone, Default)]
+pub(crate) struct Limits {
+    /// Commits of a space, past which only deletions and rewrites are taken,
+    /// into a reserve of a fifth more.
+    pub(crate) space_commits: Option<usize>,
+    /// Commits the server takes in this day.
+    pub(crate) daily_commits: Option<u64>,
+    pushed: u64,
+    /// A larger body does not arrive in time.
+    pub(crate) slow_above: Option<usize>,
 }
 
 pub(crate) fn device_id(device: u8) -> DeviceId {
@@ -108,6 +122,7 @@ impl State {
             held: BTreeSet::new(),
             spent: BTreeSet::new(),
             enrolling: Enrolling::default(),
+            limits: Limits::default(),
         }
     }
 
@@ -541,14 +556,13 @@ impl State {
             ("POST", ["envelopes", "read"]) => {
                 let ids: Vec<RecordId> =
                     serde_json::from_value(request.json()["record_ids"].clone()).unwrap();
-                let records: Vec<_> = ids
-                    .iter()
-                    .filter_map(|id| space.envelopes.get(id))
-                    .collect();
-                Reply::json(json!({ "records": records }))
+                envelope_answer(space, &ids)
             }
             ("POST", ["commits"]) if self.held.contains(&device) => {
                 Reply::error(429, "too_many_requests").header("Retry-After", "30")
+            }
+            ("POST", ["commits"]) if request.body.len() > ENVELOPE_BYTES => {
+                Reply::error(413, "body_too_large")
             }
             ("POST", ["commits"]) => self.push(request, space_id, device),
             ("POST", ["entries"]) => self.append_space(request, space_id, device),
@@ -562,10 +576,14 @@ impl State {
         if push.commit.author.device_id != device {
             return Reply::error(403, "not_allowed");
         }
+        if let Some(refused) = self.over_limits(request, space_id, &push) {
+            return refused;
+        }
         let space = self.spaces.get_mut(&space_id).unwrap();
 
         match space.feed.apply_push(&push, &space.chain, &self.identity) {
             Ok(()) => {
+                self.limits.pushed += 1;
                 for envelope in &push.records {
                     space.envelopes.insert(envelope.record_id, envelope.clone());
                 }
@@ -580,6 +598,51 @@ impl State {
             }
             Err(_) => Reply::error(422, "rejected"),
         }
+    }
+
+    /// The API's "A full space", "A quota of writes" and the time of a body. A
+    /// commit that is stored already is not refused.
+    fn over_limits(
+        &self,
+        request: &Request,
+        space_id: SpaceId,
+        push: &CommitPush,
+    ) -> Option<Reply> {
+        let space = &self.spaces[&space_id];
+        if space.log.iter().any(|held| held.commit == push.commit) {
+            return None;
+        }
+        if self
+            .limits
+            .slow_above
+            .is_some_and(|size| request.body.len() > size)
+        {
+            return Some(Reply::error(408, "request_timeout"));
+        }
+        if self
+            .limits
+            .daily_commits
+            .is_some_and(|most| self.limits.pushed >= most)
+        {
+            return Some(Reply::error(429, "too_many_requests").header("Retry-After", "3000"));
+        }
+        let most = self.limits.space_commits?;
+        let spares = push.records.iter().all(|envelope| {
+            space
+                .envelopes
+                .get(&envelope.record_id)
+                .is_some_and(|held| {
+                    envelope.ciphertext.as_bytes().len() <= held.ciphertext.as_bytes().len()
+                        && if envelope.key_id == held.key_id {
+                            envelope.deleted && !held.deleted
+                        } else {
+                            envelope.deleted == held.deleted
+                        }
+                })
+        });
+        let room = if spares { most + most / 5 } else { most };
+
+        (space.log.len() >= room).then(|| Reply::error(422, "space_full"))
     }
 
     /// `POST /v1/identity`: at most 32 active devices unless recovery adds one,
@@ -659,6 +722,26 @@ impl State {
 
         Reply::json(json!({"identity_head": self.identity.head(), "spaces": spaces}))
     }
+}
+
+/// What a push may take, and an envelope answer.
+const ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The envelopes asked for, in that order, as many as one answer holds and at
+/// least one.
+fn envelope_answer(space: &ServerSpace, ids: &[RecordId]) -> Reply {
+    let mut size = 0;
+    let mut records = Vec::new();
+
+    for envelope in ids.iter().filter_map(|id| space.envelopes.get(id)) {
+        size += serde_json::to_vec(envelope).unwrap().len() + 1;
+        if size > ENVELOPE_BYTES && !records.is_empty() {
+            break;
+        }
+        records.push(envelope);
+    }
+
+    Reply::json(json!({ "records": records }))
 }
 
 fn moved(code: &str, head: Head) -> Reply {
