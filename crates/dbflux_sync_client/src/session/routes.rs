@@ -8,11 +8,11 @@ use super::Session;
 use crate::{
     client::*,
     error::{ApiError, ServerFault},
-    replica::{Budget, Meter},
 };
 
-/// About what one wrap takes in memory.
-const WRAP_WEIGHT: u64 = 512;
+/// A space at every limit of a server has 32 pages of wraps for one reader: 32
+/// senders for each of 1 000 keys.
+const MAX_WRAP_PAGES: usize = 100;
 
 impl Session {
     fn get<T: serde::de::DeserializeOwned>(
@@ -107,19 +107,16 @@ impl Session {
     }
 
     /// The wraps addressed to whoever signed the login, not verified. Every
-    /// page is read, within the bounds of a pull.
+    /// page is read, up to a bound that no honest server reaches.
     pub fn key_wraps(&mut self, space_id: SpaceId) -> Result<Vec<KeyWrap>, ApiError> {
-        let too_large = |_| ApiError::Server(ServerFault::AnswerTooLarge);
-        let mut meter = Meter::new(Budget::default());
         let mut wraps = Vec::new();
         let mut last = None;
 
-        loop {
+        for _ in 0..MAX_WRAP_PAGES {
             let cursor = last
                 .map(|(key_id, device_id)| format!("?after={key_id}:{device_id}"))
                 .unwrap_or_default();
             let path = format!("/v1/spaces/{space_id}/key-wraps{cursor}");
-            meter.ask().map_err(too_large)?;
             let page = self.get::<Wraps>(path, KEY_WRAPS)?.key_wraps;
             if page.is_empty() {
                 return Ok(wraps);
@@ -132,11 +129,10 @@ impl Session {
                 return Err(ApiError::Server(ServerFault::Unexpected));
             }
             last = end;
-            meter
-                .hold_bytes(page.len() as u64 * WRAP_WEIGHT)
-                .map_err(too_large)?;
             wraps.extend(page);
         }
+
+        Err(ApiError::Server(ServerFault::AnswerTooLarge))
     }
 
     pub fn put_key_wraps(

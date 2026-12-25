@@ -550,7 +550,12 @@ impl Changing {
         let kept = self.host.update(|saved| {
             match saved.change.as_ref().map(|held| &held.entry) {
                 None if self.stored.is_none() => {}
-                Some(held) if self.stored.as_ref() == Some(held) || *held == record.entry => {}
+                // Its own, also when the save that wrote it said that it failed.
+                Some(held)
+                    if [&self.stored, &self.entry]
+                        .into_iter()
+                        .any(|own| own.as_ref() == Some(held))
+                        || *held == record.entry => {}
                 None => return Err(FlowError::InProgress),
                 Some(_) => return Err(FlowError::ChangePending),
             }

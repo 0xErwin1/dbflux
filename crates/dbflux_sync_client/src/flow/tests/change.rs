@@ -377,6 +377,46 @@ impl FlowStore for Flaky {
     }
 }
 
+/// Like [`changing`], with a store whose save number `at` fails.
+fn changing_on_a_flaky_store(
+    world: &World,
+    machine: &Machine,
+    old: &str,
+    at: usize,
+    wrote: bool,
+) -> (Changing, String) {
+    let store = Arc::new(Flaky {
+        inner: machine.flows.clone(),
+        saves: AtomicUsize::new(0),
+        at,
+        wrote,
+    });
+    let host = Host::new(
+        world.client.clone(),
+        "stable",
+        machine.keyring.clone(),
+        store,
+    );
+    let (mut replica, mut session) = (machine.replica(world), machine.session(world));
+    let Start::Ready(shown) = start(host, old, false, &mut replica, &mut session).unwrap() else {
+        panic!("expected new words");
+    };
+
+    answered_words(shown)
+}
+
+#[test]
+fn a_change_knows_its_own_entry_after_a_save_that_wrote_and_failed() {
+    let (world, laptop, old) = account();
+    let (mut changing, new) = changing_on_a_flaky_store(&world, &laptop, &old, 0, true);
+    run(&world, &laptop, &mut changing).unwrap_err();
+    let (keys, me) = (laptop.keys(&world), laptop.member(&world).device_id);
+    add_behind(&mut world.state(), &keys, me);
+
+    assert_eq!(run(&world, &laptop, &mut changing), changed(Words::New));
+    assert_recovers(&world, &new);
+}
+
 #[test]
 fn a_cut_at_any_save_of_a_change_is_told_and_gone_on_with() {
     for wrote in [false, true] {
@@ -384,29 +424,8 @@ fn a_cut_at_any_save_of_a_change_is_told_and_gone_on_with() {
             for restart in [false, true] {
                 let (world, laptop, old) = account();
                 let context = format!("save {at}, wrote {wrote}, restart {restart}");
-                let store = Arc::new(Flaky {
-                    inner: laptop.flows.clone(),
-                    saves: AtomicUsize::new(0),
-                    at,
-                    wrote,
-                });
-                let host = Host::new(
-                    world.client.clone(),
-                    "stable",
-                    laptop.keyring.clone(),
-                    store,
-                );
-                let Start::Ready(shown) = start(
-                    host,
-                    &old,
-                    false,
-                    &mut laptop.replica(&world),
-                    &mut laptop.session(&world),
-                )
-                .unwrap() else {
-                    panic!("expected new words");
-                };
-                let (mut changing, new) = answered_words(shown);
+                let (mut changing, new) =
+                    changing_on_a_flaky_store(&world, &laptop, &old, at, wrote);
 
                 let ran = run(&world, &laptop, &mut changing);
 

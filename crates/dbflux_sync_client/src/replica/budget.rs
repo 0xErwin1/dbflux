@@ -67,11 +67,7 @@ impl Meter {
 
     /// Before the messages of a page are verified and held.
     pub(crate) fn hold<T: Weighed>(&mut self, page: &[T]) -> Result<(), Bound> {
-        self.hold_bytes(page.iter().map(Weighed::weight).sum())
-    }
-
-    pub(crate) fn hold_bytes(&mut self, bytes: u64) -> Result<(), Bound> {
-        self.bytes += bytes;
+        self.bytes += page.iter().map(Weighed::weight).sum::<u64>();
 
         if self.bytes > self.budget.bytes {
             return Err(Bound::Bytes);
