@@ -531,18 +531,30 @@ lista antes de guardar nada:
 - Las **referencias de valores** que leen fuera del paquete (`env`, `file`,
   `dotenv`, `secret`, `parameter` y `auth`) se listan por conexión con el campo
   que rellenan y lo que leen: la variable, la ruta del archivo, la clave de
-  dotenv o el proveedor y el localizador. Debajo de cada lista, una casilla
-  permite que esa conexión las lea. Está desmarcada por defecto. Una conexión
-  permitida lee cada una en esta máquina al conectar, y la referencia que
-  rellena la contraseña se envía al host que usa la conexión, que la vista
-  previa muestra cuando el paquete lo fija.
-- Una conexión que no permitas se importa igualmente, sin esas referencias. Los
-  campos que rellenaban quedan vacíos y el resultado los lista, así que
-  complétalos en el Connection Manager antes de conectar. Los valores literales
-  no se ven afectados.
+  dotenv o el proveedor y el localizador. Una conexión permitida lee cada una en
+  esta máquina al conectar, y la referencia que rellena la contraseña se envía
+  al host que usa la conexión, que la vista previa muestra cuando el paquete lo
+  fija.
+- Los **campos que se ejecutan al conectar**, como Init SQL y el catálogo
+  DuckLake de DuckDB, se listan con su texto, recortado si es largo. El
+  controlador declara cuáles son.
+- Los **perfiles de autenticación locales** que el paquete vincula por sí mismo
+  (un perfil de AWS nombrado en un campo de la conexión, en los ajustes de
+  acceso o como referencia) se listan por nombre. Un perfil que eliges tú en el
+  diálogo de importación no necesita otro permiso.
 
-Permite referencias solo en paquetes de personas de confianza y lee la vista
-previa antes de continuar.
+Debajo de cada lista, una casilla permite que esa conexión los use. Está
+desmarcada por defecto. Una conexión que no permitas se importa igualmente, sin
+ninguno de ellos, y el resultado lista lo que cambió: los campos que quedaron
+vacíos, los campos que tomaron el valor predeterminado del controlador (como un
+puerto) y las referencias que DBFlux no pudo leer. Completa lo que necesites en
+el Connection Manager antes de conectar. Los valores literales de otros campos
+no se ven afectados.
+
+Una conexión cuyo controlador no está instalado no se importa.
+
+Permite esto solo en paquetes de personas de confianza y lee la vista previa
+antes de continuar.
 
 ---
 

@@ -10,7 +10,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Security
 
-* **An imported connection reads nothing on your machine unless you allow it** — A connection bundle could carry references to a local file, a dotenv entry, an environment variable or a secret manager, and send what they read to its own host. The import preview now has one checkbox per connection, unchecked by default. Without it the connection is imported with those fields empty, and the result lists them. Literal values are unaffected. See `docs/CONNECTIONS.md` § Importing a connection bundle.
+* **An imported connection reads and runs nothing on your machine unless you allow it** — A connection bundle could carry references to a local file, a dotenv entry, an environment variable or a secret manager, statements that run on connect (DuckDB Init SQL and DuckLake catalog), or a binding to a local auth profile such as an AWS profile. The import preview now lists them with one checkbox per connection, unchecked by default. Without it the connection is imported without them, whatever the driver requires, and the result lists the fields left empty, the driver defaults used and the references it could not read. Entries that shared an id in a bundle are now stored separately, and what you typed for one bundle is cleared when you load another. See `docs/CONNECTIONS.md` § Importing a connection bundle.
 
 ## [0.13.0] - 2026-12-24
 

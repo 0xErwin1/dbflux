@@ -310,6 +310,8 @@ DBFlux 中显示的连接表单由 `Hello` 返回的 `form_definition` 构建而
 
 若 `form_definition.tabs` 为空，连接表单将不显示任何驱动特有的输入项。
 
+`icon` 为 `Startup` 的分区声明其字段会在打开连接时执行或加载内容。除非用户允许，DBFlux 会从导入的连接中去掉这些字段，因此请把此类字段都放在该分区中。`AuthProfileRef` 类型的字段按同样方式处理。
+
 ## 会话生命周期
 
 1. `Hello`

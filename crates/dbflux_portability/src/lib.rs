@@ -338,11 +338,12 @@ pub struct ResolutionChoices {
     /// keyed by `(owner_local_id, field)`. The UUID is the destination ID.
     pub auth_profile_choices: HashMap<(String, String), uuid::Uuid>,
 
-    /// Connections allowed to keep references that read outside the bundle
-    /// (environment variable, file, dotenv, secret or parameter provider, auth
-    /// field), keyed by position in `Bundle::connections`. Empty by default, so
-    /// a caller that passes no choice imports none of them.
-    pub allowed_value_refs: std::collections::HashSet<usize>,
+    /// Connections allowed to reach this machine: references that read outside
+    /// the bundle (environment variable, file, dotenv, secret or parameter
+    /// provider, auth field), fields that run on connect, and bindings to a
+    /// local auth profile. Keyed by position in `Bundle::connections`. Empty by
+    /// default, so a caller that passes no choice imports none of them.
+    pub allowed_connections: std::collections::HashSet<usize>,
 }
 
 /// How a conflict should be resolved.
@@ -389,6 +390,14 @@ pub struct ImportActions {
     pub unresolved_ref_connections: Vec<String>,
 
     /// `(connection_id, fields)` for every imported connection whose references
-    /// were left out because it was not in `allowed_value_refs`.
+    /// or auth bindings were left out because it was not allowed.
     pub omitted_value_refs: Vec<(uuid::Uuid, Vec<String>)>,
+
+    /// `(connection_id, fields)` whose reference could not be read.
+    pub malformed_value_refs: Vec<(uuid::Uuid, Vec<String>)>,
+
+    /// Imported connections the user allowed. Which other fields reach this
+    /// machine depends on the driver, so the app layer drops those from every
+    /// connection that is not listed here.
+    pub allowed_connections: std::collections::HashSet<uuid::Uuid>,
 }

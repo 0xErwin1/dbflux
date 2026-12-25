@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use dbflux_app::portability::{
-    ConfirmSummary, ExternalPersistOutcome, ImportOutcome, ImportPersistence, OwnedDestSnapshot,
-    build_imported_config, confirm_summary, default_candidate_includes, mapto_candidates,
-    persist_external_candidate, toggle_candidate_include,
+    ConfirmSummary, ExternalPersistOutcome, ImportOutcome, OwnedDestSnapshot, confirm_summary,
+    default_candidate_includes, mapto_candidates, persist_external_candidate,
+    toggle_candidate_include,
 };
 use dbflux_components::controls::{Button, Checkbox, Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
@@ -13,12 +13,12 @@ use dbflux_components::primitives::{
 };
 use dbflux_components::tokens::{FontSizes, Spacing};
 use dbflux_core::secrecy::SecretString;
-use dbflux_core::{AuthProfile, ConnectionProfile, LogErr, ProxyProfile, SshTunnelProfile};
+use dbflux_core::{AuthProfile, LocalAccess, LogErr};
 use dbflux_portability::external::{
     ExternalImportCandidate, ExternalImportOutcome, ExternalImportSkip, ImportInput, ImportSource,
     importers,
 };
-use dbflux_portability::review::ConnectionReview;
+use dbflux_portability::review::{ConnectionReview, escape};
 use dbflux_portability::{
     ConflictChoice, ImportPlan, ParsedBundle, RequiredResolutionKind, ResolutionChoices,
 };
@@ -76,94 +76,6 @@ enum Step {
     /// those candidates carry no conflict-resolution or required-reference state.
     ExternalReview,
     Outcome,
-}
-
-/// Bridges `AppState` to the portability `ImportPersistence` seam.
-///
-/// Identical wiring to the previous wizard's persistence adapter; the import
-/// backend itself is unchanged.
-struct AppStatePersistence<'a> {
-    state: &'a mut dbflux_app::AppState,
-    registered_drivers: std::collections::HashSet<String>,
-}
-
-impl<'a> AppStatePersistence<'a> {
-    fn new(state: &'a mut dbflux_app::AppState) -> Self {
-        let registered_drivers = state.drivers().keys().cloned().collect();
-        Self {
-            state,
-            registered_drivers,
-        }
-    }
-}
-
-impl ImportPersistence for AppStatePersistence<'_> {
-    fn add_auth_profile(&mut self, profile: AuthProfile) {
-        self.state.add_auth_profile(profile);
-    }
-
-    fn add_ssh_tunnel(&mut self, tunnel: SshTunnelProfile) {
-        self.state.add_ssh_tunnel(tunnel);
-    }
-
-    fn add_proxy(&mut self, proxy: ProxyProfile) {
-        self.state.add_proxy(proxy);
-    }
-
-    fn add_connection(
-        &mut self,
-        profile: ConnectionProfile,
-        left_empty: &[String],
-    ) -> dbflux_app::portability::ConnectionInsertResult {
-        use dbflux_app::portability::ConnectionInsertResult;
-
-        let driver_id = profile.driver_id().to_string();
-        if !self.registered_drivers.contains(&driver_id) {
-            return ConnectionInsertResult::NeedsDriver;
-        }
-
-        let Some(driver) = self.state.drivers().get(&driver_id).cloned() else {
-            return ConnectionInsertResult::NeedsDriver;
-        };
-
-        if let dbflux_core::DbConfig::External { values, .. } = &profile.config {
-            match build_imported_config(driver.as_ref(), values, left_empty) {
-                Ok(config) => {
-                    let values = values.clone();
-                    let mut rebuilt = profile;
-                    rebuilt.config = config;
-                    driver.apply_profile_flags(&mut rebuilt, &values);
-                    self.state.add_profile_in_folder(rebuilt, None);
-                    ConnectionInsertResult::Ok
-                }
-                Err(reason) => ConnectionInsertResult::ConfigFailed(reason),
-            }
-        } else {
-            self.state.add_profile_in_folder(profile, None);
-            ConnectionInsertResult::Ok
-        }
-    }
-
-    fn write_secret(&self, secret_ref: &str, secret: &SecretString) -> bool {
-        self.state.facade.secrets.set_by_ref(secret_ref, secret)
-    }
-
-    fn hydrate_auth_secret_fields(
-        &mut self,
-        auth_id: uuid::Uuid,
-        fields: HashMap<String, SecretString>,
-    ) {
-        if let Some(profile) = self
-            .state
-            .facade
-            .auth_profiles
-            .items
-            .iter_mut()
-            .find(|p| p.id == auth_id)
-        {
-            profile.secret_fields = fields;
-        }
-    }
 }
 
 /// Result of a completed import run, rendered by reference (never `.take()`n)
@@ -235,7 +147,7 @@ pub struct ImportConnectionsPanel {
     auth_profile_choices: HashMap<(String, String), Uuid>,
     /// Positions of the bundle connections the user allowed to keep references
     /// that read outside the bundle.
-    allowed_value_refs: HashSet<usize>,
+    allowed_connections: HashSet<usize>,
 
     // Apply.
     is_applying: bool,
@@ -315,7 +227,7 @@ impl ImportConnectionsPanel {
             secret_values: HashMap::new(),
             pending_provision_secrets: false,
             auth_profile_choices: HashMap::new(),
-            allowed_value_refs: HashSet::new(),
+            allowed_connections: HashSet::new(),
             is_applying: false,
             run_result: None,
             dest_auth_profiles,
@@ -348,12 +260,8 @@ impl ImportConnectionsPanel {
         self.parsed_bundle = None;
         self.import_plan = None;
         self.confirm_summary = None;
-        self.conflict_choices.clear();
-        self.secret_inputs.clear();
-        self.secret_values.clear();
+        self.forget_bundle_choices();
         self.pending_provision_secrets = false;
-        self.auth_profile_choices.clear();
-        self.allowed_value_refs.clear();
         self.is_applying = false;
         self.run_result = None;
         self.dest_auth_profiles = self.app_state.read(cx).list_auth_profiles();
@@ -365,6 +273,15 @@ impl ImportConnectionsPanel {
 
         self.focus.focus(None, window, cx);
         cx.notify();
+    }
+
+    /// Drops everything the user entered or picked for one bundle.
+    fn forget_bundle_choices(&mut self) {
+        self.conflict_choices.clear();
+        self.secret_inputs.clear();
+        self.secret_values.clear();
+        self.auth_profile_choices.clear();
+        self.allowed_connections.clear();
     }
 
     /// Whether a load or an import is running. The panel cannot be dismissed
@@ -629,10 +546,9 @@ impl ImportConnectionsPanel {
         cx.spawn(async move |_this, cx| {
             cx.update(|cx| {
                 let outcome = app_state_entity.update(cx, |state, cx| {
-                    let mut deps = AppStatePersistence::new(state);
                     let mut outcome = ExternalPersistOutcome::default();
                     for candidate in selected {
-                        persist_external_candidate(candidate, &mut deps, &mut outcome);
+                        persist_external_candidate(candidate, &mut **state, &mut outcome);
                     }
                     cx.emit(dbflux_ui_base::AppStateChanged);
                     cx.notify();
@@ -808,16 +724,12 @@ impl ImportConnectionsPanel {
 
                     match outcome {
                         Ok((parsed, plan)) => {
-                            let registered = this
-                                .app_state
-                                .read(cx)
-                                .drivers()
-                                .keys()
-                                .cloned()
-                                .collect::<std::collections::HashSet<_>>();
-                            this.confirm_summary =
-                                Some(confirm_summary(&parsed, &plan, &registered));
-                            this.allowed_value_refs.clear();
+                            this.forget_bundle_choices();
+                            this.confirm_summary = Some(confirm_summary(
+                                &parsed,
+                                &plan,
+                                this.app_state.read(cx).drivers(),
+                            ));
 
                             this.parsed_bundle = Some(parsed);
                             this.import_plan = Some(plan);
@@ -943,7 +855,7 @@ impl ImportConnectionsPanel {
             conflict_choices: self.conflict_choices.clone(),
             secret_values,
             auth_profile_choices: self.auth_profile_choices.clone(),
-            allowed_value_refs: self.allowed_value_refs.clone(),
+            allowed_connections: self.allowed_connections.clone(),
         }
     }
 
@@ -983,10 +895,8 @@ impl ImportConnectionsPanel {
                 }
                 Ok(actions) => {
                     let outcome = app_state_entity.update(cx, |state, cx| {
-                        let result = {
-                            let mut deps = AppStatePersistence::new(state);
-                            dbflux_app::portability::persist_import_actions(actions, &mut deps)
-                        };
+                        let result =
+                            dbflux_app::portability::persist_import_actions(actions, &mut **state);
                         cx.emit(dbflux_ui_base::AppStateChanged);
                         cx.notify();
                         result
@@ -1588,8 +1498,7 @@ impl ImportConnectionsPanel {
 
         if reviews
             .iter()
-            .flat_map(|review| &review.value_refs)
-            .any(|value_ref| value_ref.reads_outside_bundle)
+            .any(|review| !permission_lines(review, &self.dest_auth_profiles).is_empty())
         {
             col = col.child(
                 Text::caption(dbflux_i18n::t!(
@@ -1632,18 +1541,7 @@ impl ImportConnectionsPanel {
         review: &ConnectionReview,
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let lines = review
-            .value_refs
-            .iter()
-            .filter(|value_ref| value_ref.reads_outside_bundle)
-            .map(|value_ref| {
-                format!(
-                    "{} ← {}: {}",
-                    value_ref.key, value_ref.source, value_ref.target
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = permission_lines(review, &self.dest_auth_profiles);
         if lines.is_empty() {
             return col;
         }
@@ -1664,16 +1562,16 @@ impl ImportConnectionsPanel {
         col.child(BannerBlock::new(BannerVariant::Warning, title).with_pre(lines))
             .child(
                 Checkbox::new(SharedString::from(format!("import-allow-refs-{index}")))
-                    .checked(self.allowed_value_refs.contains(&index))
+                    .checked(self.allowed_connections.contains(&index))
                     .label(dbflux_i18n::t!(
                         "connection_manager.import.preview.allow_value_refs",
                         name = review.name.as_str()
                     ))
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                         if *checked {
-                            this.allowed_value_refs.insert(index);
+                            this.allowed_connections.insert(index);
                         } else {
-                            this.allowed_value_refs.remove(&index);
+                            this.allowed_connections.remove(&index);
                         }
                         cx.notify();
                     })),
@@ -1994,15 +1892,17 @@ impl ImportConnectionsPanel {
                     ));
                 }
 
-                if !outcome.omitted_value_refs.is_empty() {
-                    col = col.child(omitted_value_refs_banner(&outcome.omitted_value_refs));
+                if let Some(banner) = adjusted_connections_banner(outcome) {
+                    col = col.child(banner);
                 }
 
                 if !outcome.needs_driver.is_empty() {
                     let body = outcome
                         .needs_driver
                         .iter()
-                        .map(|(name, driver)| format!("\"{name}\" (driver: {driver})"))
+                        .map(|(name, driver)| {
+                            format!("\"{}\" (driver: {})", escape(name), escape(driver))
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     col = col.child(
@@ -2018,7 +1918,7 @@ impl ImportConnectionsPanel {
                     let body = outcome
                         .config_failures
                         .iter()
-                        .map(|(name, reason)| format!("\"{name}\": {reason}"))
+                        .map(|(name, reason)| format!("\"{}\": {}", escape(name), escape(reason)))
                         .collect::<Vec<_>>()
                         .join("\n");
                     col = col.child(
@@ -2036,7 +1936,7 @@ impl ImportConnectionsPanel {
                     let body = outcome
                         .unresolved_refs
                         .iter()
-                        .map(|name| format!("\"{name}\""))
+                        .map(|name| format!("\"{}\"", escape(name)))
                         .collect::<Vec<_>>()
                         .join("\n");
                     col = col.child(
@@ -2071,7 +1971,9 @@ impl ImportConnectionsPanel {
                     let body = outcome
                         .needs_driver
                         .iter()
-                        .map(|(name, driver)| format!("\"{name}\" (driver: {driver})"))
+                        .map(|(name, driver)| {
+                            format!("\"{}\" (driver: {})", escape(name), escape(driver))
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     col = col.child(
@@ -2087,7 +1989,7 @@ impl ImportConnectionsPanel {
                     let body = outcome
                         .config_failures
                         .iter()
-                        .map(|(name, reason)| format!("\"{name}\": {reason}"))
+                        .map(|(name, reason)| format!("\"{}\": {}", escape(name), escape(reason)))
                         .collect::<Vec<_>>()
                         .join("\n");
                     col = col.child(
@@ -2242,9 +2144,100 @@ impl ImportConnectionsPanel {
     }
 }
 
-/// Names the connections imported without their references, and the fields left empty.
-fn omitted_value_refs_banner(omitted: &[(String, Vec<String>)]) -> BannerBlock {
-    let count = omitted.len();
+/// What the user is asked to allow for one connection, a line per field.
+fn permission_lines(review: &ConnectionReview, auth_profiles: &[AuthProfile]) -> String {
+    let references = review
+        .value_refs
+        .iter()
+        .filter(|value_ref| value_ref.reads_outside_bundle)
+        .map(|value_ref| {
+            format!(
+                "{} ← {}: {}",
+                value_ref.key, value_ref.source, value_ref.target
+            )
+        });
+    let local_access = review.local_access.iter().map(|line| {
+        let (source, text) = match line.access {
+            LocalAccess::RunsOnConnect => (
+                dbflux_i18n::t!("connection_manager.import.preview.source_runs_on_connect"),
+                line.text.clone(),
+            ),
+            // A profile bound by id reads better by its name.
+            LocalAccess::AuthProfile => (
+                dbflux_i18n::t!("connection_manager.import.preview.source_auth_profile"),
+                auth_profiles
+                    .iter()
+                    .find(|profile| profile.id.to_string() == line.text)
+                    .map_or_else(|| line.text.clone(), |profile| escape(&profile.name)),
+            ),
+        };
+        format!("{} ← {source}: {text}", line.key)
+    });
+
+    references
+        .chain(local_access)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One line per connection that was imported with less than the bundle asked
+/// for: fields left empty, driver defaults used and unreadable references.
+fn adjusted_connection_lines(outcome: &ImportOutcome) -> Vec<String> {
+    let line = |name: &str, detail: String| format!("\"{}\": {}", escape(name), escape(&detail));
+
+    let empty = outcome.omitted_value_refs.iter().map(|(name, fields)| {
+        let fields = fields.join(", ");
+        line(
+            name,
+            dbflux_i18n::t!(
+                "connection_manager.import.outcome.omitted_refs.left_empty",
+                fields = fields.as_str()
+            ),
+        )
+    });
+    let defaulted = outcome.defaulted_fields.iter().map(|(name, fields)| {
+        let fields = fields
+            .iter()
+            .map(|(field, value)| format!("{field} = {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        line(
+            name,
+            dbflux_i18n::t!(
+                "connection_manager.import.outcome.omitted_refs.defaulted",
+                fields = fields.as_str()
+            ),
+        )
+    });
+    let malformed = outcome.malformed_value_refs.iter().map(|(name, fields)| {
+        let fields = fields.join(", ");
+        line(
+            name,
+            dbflux_i18n::t!(
+                "connection_manager.import.outcome.omitted_refs.malformed",
+                fields = fields.as_str()
+            ),
+        )
+    });
+
+    empty.chain(defaulted).chain(malformed).collect()
+}
+
+/// Names the connections imported with less than the bundle asked for.
+fn adjusted_connections_banner(outcome: &ImportOutcome) -> Option<BannerBlock> {
+    let mut lines = adjusted_connection_lines(outcome);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let count = outcome
+        .omitted_value_refs
+        .iter()
+        .map(|(name, _)| name)
+        .chain(outcome.defaulted_fields.iter().map(|(name, _)| name))
+        .chain(outcome.malformed_value_refs.iter().map(|(name, _)| name))
+        .collect::<HashSet<_>>()
+        .len();
     let title = if count == 1 {
         dbflux_i18n::t!(
             "connection_manager.import.outcome.omitted_refs.one",
@@ -2256,16 +2249,11 @@ fn omitted_value_refs_banner(omitted: &[(String, Vec<String>)]) -> BannerBlock {
             count = count
         )
     };
-
-    let mut lines: Vec<String> = omitted
-        .iter()
-        .map(|(name, fields)| format!("\"{name}\": {}", fields.join(", ")))
-        .collect();
     lines.push(dbflux_i18n::t!(
         "connection_manager.import.outcome.omitted_refs.fill_fields"
     ));
 
-    BannerBlock::new(BannerVariant::Info, title).with_body(lines.join("\n"))
+    Some(BannerBlock::new(BannerVariant::Info, title).with_body(lines.join("\n")))
 }
 
 /// Parse a conflict-choice segment id back into a `ConflictChoice`.
@@ -2327,6 +2315,11 @@ mod tests {
         "connection_manager.import.outcome.omitted_refs.one",
         "connection_manager.import.outcome.omitted_refs.many",
         "connection_manager.import.outcome.omitted_refs.fill_fields",
+        "connection_manager.import.outcome.omitted_refs.left_empty",
+        "connection_manager.import.outcome.omitted_refs.defaulted",
+        "connection_manager.import.outcome.omitted_refs.malformed",
+        "connection_manager.import.preview.source_runs_on_connect",
+        "connection_manager.import.preview.source_auth_profile",
         "connection_manager.import.hint.leave_empty_skip",
         "connection_manager.import.hint.select_profile_or_skip",
         "connection_manager.import.modal_title",
@@ -2469,6 +2462,46 @@ mod keyboard_tests {
     use gpui::{AppContext as _, Entity, FocusHandle, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[gpui::test]
+    fn parsing_another_bundle_forgets_secrets_and_choices(cx: &mut TestAppContext) {
+        let path =
+            std::env::temp_dir().join(format!("dbflux-import-test-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            "[bundle]\ncreated_at = \"2026-11-03T00:00:00Z\"\ndbflux_version = \"t\"\n\
+             encryption = \"none\"\nformat_version = 1\n",
+        )
+        .expect("write bundle");
+        let (panel, _, window, _) = open_panel(cx);
+
+        window.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                let key = ("c".to_string(), "password".to_string());
+                panel.secret_values.insert(key.clone(), "typed".to_string());
+                panel.auth_profile_choices.insert(key, uuid::Uuid::new_v4());
+                panel
+                    .conflict_choices
+                    .insert("c".to_string(), dbflux_portability::ConflictChoice::Reuse);
+                panel.allowed_connections.insert(0);
+                panel.file_input.update(cx, |input, cx| {
+                    input.set_value(path.display().to_string(), window, cx)
+                });
+                panel.do_parse_and_plan(window, cx);
+            });
+        });
+        window.run_until_parked();
+        std::fs::remove_file(&path).expect("remove bundle");
+
+        window.update(|_, cx| {
+            let panel = panel.read(cx);
+            assert!(panel.parsed_bundle.is_some(), "{:?}", panel.parse_error);
+            assert!(panel.secret_values.is_empty());
+            assert!(panel.auth_profile_choices.is_empty());
+            assert!(panel.conflict_choices.is_empty());
+            assert!(panel.allowed_connections.is_empty());
+        });
+    }
 
     type Events = Rc<RefCell<Vec<ImportConnectionsPanelEvent>>>;
 
@@ -2798,7 +2831,7 @@ mod value_ref_choice {
     fn without_a_choice_the_connections_import_with_those_fields_empty(cx: &mut TestAppContext) {
         let bundle = BundleFile::new();
         let (_manager, panel, window) = preview(cx, &bundle);
-        assert!(window.update(|_, cx| panel.read(cx).allowed_value_refs.is_empty()));
+        assert!(window.update(|_, cx| panel.read(cx).allowed_connections.is_empty()));
 
         continue_import(&panel, window);
 
@@ -2853,7 +2886,7 @@ mod value_ref_choice {
         let allowed = |window: &mut VisualTestContext| {
             window.update(|_, cx| {
                 let mut allowed: Vec<usize> =
-                    panel.read(cx).allowed_value_refs.iter().copied().collect();
+                    panel.read(cx).allowed_connections.iter().copied().collect();
                 allowed.sort_unstable();
                 allowed
             })
@@ -2879,5 +2912,73 @@ mod value_ref_choice {
         assert_eq!(profiles[0].value_refs.len(), 2);
         assert_eq!(host(&profiles[0]), "HOST_VAR");
         assert!(profiles[1].value_refs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::{adjusted_connection_lines, permission_lines};
+    use dbflux_app::portability::ImportOutcome;
+    use dbflux_core::LocalAccess;
+    use dbflux_portability::review::{ConnectionReview, LocalAccessReview};
+
+    #[test]
+    fn permission_lines_name_startup_text_and_the_local_auth_profile() {
+        let profile = dbflux_core::AuthProfile {
+            id: uuid::Uuid::new_v4(),
+            name: "work".to_string(),
+            provider_id: "p".to_string(),
+            fields: Default::default(),
+            secret_fields: Default::default(),
+            enabled: true,
+            read_only: true,
+            dangling_origin: None,
+        };
+        let line = |key: &str, access, text: String| LocalAccessReview {
+            key: key.to_string(),
+            access,
+            text,
+        };
+        let review = ConnectionReview {
+            connection_index: 0,
+            name: "n".to_string(),
+            host: None,
+            hooks: Vec::new(),
+            value_refs: Vec::new(),
+            local_access: vec![
+                line("init_sql", LocalAccess::RunsOnConnect, "SELECT 1".into()),
+                line(
+                    "auth_profile_id",
+                    LocalAccess::AuthProfile,
+                    profile.id.to_string(),
+                ),
+            ],
+        };
+
+        let lines = permission_lines(&review, std::slice::from_ref(&profile));
+
+        assert_eq!(
+            lines,
+            "init_sql ← runs on connect: SELECT 1\nauth_profile_id ← auth profile: work"
+        );
+    }
+
+    #[test]
+    fn result_lines_escape_text_from_the_bundle() {
+        let hostile = "a\nb\u{202e}".to_string();
+        let outcome = ImportOutcome {
+            omitted_value_refs: vec![(hostile.clone(), vec![hostile.clone()])],
+            defaulted_fields: vec![(hostile.clone(), vec![(hostile.clone(), hostile.clone())])],
+            malformed_value_refs: vec![(hostile.clone(), vec![hostile])],
+            ..Default::default()
+        };
+
+        let lines = adjusted_connection_lines(&outcome);
+
+        assert_eq!(lines.len(), 3);
+        for line in lines {
+            assert!(!line.contains(['\n', '\u{202e}']), "{line:?}");
+            assert!(line.contains("a\\u{a}b\\u{202e}"), "{line:?}");
+        }
     }
 }

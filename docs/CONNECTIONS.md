@@ -492,9 +492,9 @@ variables in paths, so enter the expanded absolute path.
 ## Importing a connection bundle
 
 **Import connections** in the Connection Manager reads a connection bundle
-file. A bundle can carry hooks and value references, and both act on your
-machine when you connect, so the import preview lists them before anything is
-saved:
+file. A bundle can carry hooks, value references, statements and auth bindings
+that act on your machine when you connect, so the import preview lists them
+before anything is saved:
 
 - **Hooks** are listed per connection with their phase and the command and
   arguments they run (or the script or Lua source). For a hook whose script or
@@ -505,17 +505,29 @@ saved:
 - **Value references** that read outside the bundle (`env`, `file`, `dotenv`,
   `secret`, `parameter` and `auth`) are listed per connection with the field
   they fill and what they read: the variable, the file path, the dotenv key, or
-  the provider and locator. Under each list, a checkbox allows that connection
-  to read them. It is unchecked by default. An allowed connection reads each
-  one on this machine when it connects, and the reference that fills the
-  password is sent to the host the connection uses, which the preview shows
-  when the bundle fixes it.
-- A connection you do not allow is still imported, without those references.
-  The fields they filled are left empty and the result lists them, so fill them
-  in the Connection Manager before you connect. Literal values are not affected.
+  the provider and locator. An allowed connection reads each one on this
+  machine when it connects, and the reference that fills the password is sent to
+  the host the connection uses, which the preview shows when the bundle fixes
+  it.
+- **Fields that run on connect**, such as DuckDB's Init SQL and DuckLake
+  catalog, are listed with their text, shortened when it is long. The driver
+  declares which fields these are.
+- **Local auth profiles** the bundle binds by itself (an AWS profile named in a
+  connection field, in the access settings or as a reference) are listed by
+  name. A profile you pick yourself in the import dialog needs no further
+  permission.
 
-Allow references only in bundles from people you trust, and read the preview
-before you continue.
+Under each list, a checkbox allows that connection to use them. It is unchecked
+by default. A connection you do not allow is still imported, without any of
+them, and the result lists what changed: the fields left empty, the fields set
+to a driver default instead (such as a port), and references DBFlux could not
+read. Fill what you need in the Connection Manager before you connect. Literal
+values in other fields are not affected.
+
+A connection whose driver is not installed is not imported.
+
+Allow this only for bundles from people you trust, and read the preview before
+you continue.
 
 ---
 

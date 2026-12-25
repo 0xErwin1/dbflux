@@ -624,10 +624,12 @@ connection_manager:
       hooks_disabled_banner: "Os hooks importados ficam desativados"
       hooks_disabled_body: "Os hooks de um pacote não são executados até você ativá-los na aba Hooks da conexão. Leia cada um antes."
       hooks_title: "Hooks de “%{name}”"
-      value_refs_title_host: "“%{name}” pede para ler isto nesta máquina e se conecta a %{host}"
-      value_refs_title: "“%{name}” pede para ler isto nesta máquina"
-      value_refs_hint: "Conexões não marcadas são importadas sem estas referências, e você preenche esses campos. O que uma referência lê pode ser enviado ao host da conexão, então permita apenas pacotes de confiança."
-      allow_value_refs: "Permitir que “%{name}” leia isto ao se conectar"
+      value_refs_title_host: "“%{name}” pede acesso a esta máquina e se conecta a %{host}"
+      value_refs_title: "“%{name}” pede acesso a esta máquina"
+      value_refs_hint: "Conexões não marcadas são importadas sem isto, e você preenche esses campos. Eles podem ler dados desta máquina, executar instruções ou autenticar com suas credenciais, e enviar o resultado ao host da conexão, então permita apenas pacotes de confiança."
+      source_runs_on_connect: "executado ao conectar"
+      source_auth_profile: "perfil de autenticação"
+      allow_value_refs: "Permitir que “%{name}” use isto ao se conectar"
     conflict_kind:
       auth_profile: Perfil de autenticação
       ssh_tunnel: Túnel SSH
@@ -662,9 +664,12 @@ connection_manager:
         one: "%{count} conexão não pôde ser configurada."
         many: "%{count} conexões não puderam ser configuradas."
       omitted_refs:
-        one: "%{count} conexão foi importada sem suas referências externas"
-        many: "%{count} conexões foram importadas sem suas referências externas"
+        one: "%{count} conexão foi importada sem tudo o que o pacote pedia"
+        many: "%{count} conexões foram importadas sem tudo o que o pacote pedia"
         fill_fields: "Preencha esses campos no gerenciador de conexões antes de se conectar."
+        left_empty: "ficou vazio: %{fields}"
+        defaulted: "com o padrão do driver: %{fields}"
+        malformed: "referência ilegível: %{fields}"
       unresolved_refs:
         one: "%{count} conexão tinha referências não resolvíveis e não foi importada."
         many: "%{count} conexões tinham referências não resolvíveis e não foram importadas."

@@ -310,6 +310,8 @@ The connection form shown in DBFlux is built from `form_definition` returned in 
 
 If `form_definition.tabs` is empty, the connection form will show no driver-specific inputs.
 
+A section whose `icon` is `Startup` declares that its fields run or load something when the connection opens. DBFlux drops them from an imported connection unless the user allows it, so put every such field there. A field of kind `AuthProfileRef` is treated the same way.
+
 ## Session lifecycle
 
 1. `Hello`

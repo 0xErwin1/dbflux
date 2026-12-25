@@ -479,6 +479,8 @@ El formulario de conexión mostrado en DBFlux se construye a partir de
   `DbConfig::External.values` en el JSON de profile de `OpenSession`.
 
 Si `form_definition.tabs` está vacío, el formulario de conexión no mostrará
+
+Una sección cuyo `icon` es `Startup` declara que sus campos ejecutan o cargan algo al abrir la conexión. DBFlux los quita de una conexión importada salvo que el usuario lo permita, así que coloca ahí todos esos campos. Un campo de tipo `AuthProfileRef` se trata igual.
 ningún input específico del driver.
 
 ## Ciclo de vida de la sesión

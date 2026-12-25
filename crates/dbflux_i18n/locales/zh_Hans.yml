@@ -627,10 +627,12 @@ connection_manager:
       hooks_disabled_banner: "导入的钩子已被禁用"
       hooks_disabled_body: "捆绑包中的钩子在你于该连接的“钩子”标签页中启用之前不会运行。请先逐个阅读。"
       hooks_title: "“%{name}”的钩子"
-      value_refs_title_host: "“%{name}”请求在本机读取以下内容，并连接到 %{host}"
-      value_refs_title: "“%{name}”请求在本机读取以下内容"
-      value_refs_hint: "未勾选的连接在导入时会去掉这些引用，相应字段需要您自行填写。引用读取到的内容可能会发送到该连接的主机，因此请仅对可信的包授权。"
-      allow_value_refs: "允许“%{name}”在连接时读取这些内容"
+      value_refs_title_host: "“%{name}”请求访问本机，并连接到 %{host}"
+      value_refs_title: "“%{name}”请求访问本机"
+      value_refs_hint: "未勾选的连接在导入时会去掉这些内容，相应字段需要您自行填写。它们可能读取本机数据、执行语句或使用您的凭据登录，并将结果发送到该连接的主机，因此请仅对可信的包授权。"
+      source_runs_on_connect: "连接时执行"
+      source_auth_profile: "认证配置文件"
+      allow_value_refs: "允许“%{name}”在连接时使用这些内容"
     conflict_kind:
       auth_profile: 认证配置文件
       ssh_tunnel: SSH 隧道
@@ -665,9 +667,12 @@ connection_manager:
         one: "%{count} 个连接无法配置。"
         many: "%{count} 个连接无法配置。"
       omitted_refs:
-        one: "%{count} 个连接已导入，但不含其外部引用"
-        many: "%{count} 个连接已导入，但不含其外部引用"
+        one: "%{count} 个连接已导入，但未包含包中请求的全部内容"
+        many: "%{count} 个连接已导入，但未包含包中请求的全部内容"
         fill_fields: "请在连接前于连接管理器中填写这些字段。"
+        left_empty: "留空：%{fields}"
+        defaulted: "已设为驱动默认值：%{fields}"
+        malformed: "无法读取的引用：%{fields}"
       unresolved_refs:
         one: "%{count} 个连接存在无法解析的引用，未导入。"
         many: "%{count} 个连接存在无法解析的引用，未导入。"

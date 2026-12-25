@@ -37,7 +37,8 @@ pub static DUCKDB_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef
             },
             FormSection {
                 title: "DuckLake".into(),
-                icon: Some(FormSectionIcon::Connection),
+                // The attach statement built from these fields runs on connect.
+                icon: Some(FormSectionIcon::Startup),
                 fields: vec![
                     field(
                         "ducklake_catalog",

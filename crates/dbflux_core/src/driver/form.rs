@@ -243,6 +243,18 @@ pub enum FieldExportTransform {
     },
 }
 
+/// How filling a connection field reaches this machine beyond the server the
+/// connection names. A value that arrives with an import needs the user's
+/// permission before it is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAccess {
+    /// Its content runs or loads something when the connection opens. A driver
+    /// declares it by placing the field in a `FormSectionIcon::Startup` section.
+    RunsOnConnect,
+    /// It names an auth profile whose credentials this machine holds.
+    AuthProfile,
+}
+
 // ---------------------------------------------------------------------------
 // Builder helpers — keep form definitions concise
 // ---------------------------------------------------------------------------
@@ -405,6 +417,26 @@ impl DriverFormDef {
 
     pub fn supports_ssh(&self) -> bool {
         self.tabs.iter().any(|t| t.id == "ssh")
+    }
+
+    /// What filling `field_id` reaches on this machine, if anything.
+    pub fn local_access(&self, field_id: &str) -> Option<LocalAccess> {
+        let (section, field) =
+            self.tabs
+                .iter()
+                .flat_map(|tab| &tab.sections)
+                .find_map(|section| {
+                    let field = section.fields.iter().find(|field| field.id == field_id)?;
+                    Some((section, field))
+                })?;
+
+        if section.icon == Some(FormSectionIcon::Startup) {
+            Some(LocalAccess::RunsOnConnect)
+        } else if matches!(field.kind, FormFieldKind::AuthProfileRef { .. }) {
+            Some(LocalAccess::AuthProfile)
+        } else {
+            None
+        }
     }
 
     pub fn uses_file_form(&self) -> bool {

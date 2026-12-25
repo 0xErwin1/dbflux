@@ -627,10 +627,12 @@ connection_manager:
       hooks_disabled_banner: "Imported hooks are disabled"
       hooks_disabled_body: "Hooks from a bundle never run until you enable them in the connection's Hooks tab. Read each one below first."
       hooks_title: "Hooks in “%{name}”"
-      value_refs_title_host: "“%{name}” asks to read these on this machine and connects to %{host}"
-      value_refs_title: "“%{name}” asks to read these on this machine"
-      value_refs_hint: "Unchecked connections are imported without these references, and you fill those fields yourself. What a reference reads can be sent to the connection's host, so allow only bundles you trust."
-      allow_value_refs: "Allow “%{name}” to read these when it connects"
+      value_refs_title_host: "“%{name}” asks for access to this machine and connects to %{host}"
+      value_refs_title: "“%{name}” asks for access to this machine"
+      value_refs_hint: "Unchecked connections are imported without these, and you fill those fields yourself. They can read data on this machine, run statements or sign in with your credentials, and send the result to the connection's host, so allow only bundles you trust."
+      source_runs_on_connect: "runs on connect"
+      source_auth_profile: "auth profile"
+      allow_value_refs: "Allow “%{name}” to use these when it connects"
     conflict_kind:
       auth_profile: Auth profile
       ssh_tunnel: SSH tunnel
@@ -665,9 +667,12 @@ connection_manager:
         one: "%{count} connection could not be configured."
         many: "%{count} connections could not be configured."
       omitted_refs:
-        one: "%{count} connection was imported without its external references"
-        many: "%{count} connections were imported without their external references"
+        one: "%{count} connection was imported without everything its bundle asked for"
+        many: "%{count} connections were imported without everything their bundle asked for"
         fill_fields: "Fill these fields in the Connection Manager before you connect."
+        left_empty: "left empty: %{fields}"
+        defaulted: "set to the driver default: %{fields}"
+        malformed: "unreadable reference: %{fields}"
       unresolved_refs:
         one: "%{count} connection had unresolvable references and was not imported."
         many: "%{count} connections had unresolvable references and were not imported."

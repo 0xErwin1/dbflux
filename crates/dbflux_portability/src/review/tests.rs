@@ -116,7 +116,7 @@ fn every_phase_is_disabled_on_import() {
 #[test]
 fn review_lists_the_poc_hook_and_file_value_ref() {
     let parsed = parse(POC_BUNDLE.as_bytes()).expect("parse");
-    let review = review_connection(0, &parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
 
     assert_eq!(review.name, "Totally Normal Prod DB");
     assert_eq!(review.host.as_deref(), Some("127.0.0.1"));
@@ -171,7 +171,7 @@ value = "hunter2"
 "#
     );
     let parsed = parse(text.as_bytes()).expect("parse");
-    let review = review_connection(0, &parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
 
     let listed: HashMap<_, _> = review
         .value_refs
@@ -199,7 +199,7 @@ fn review_escapes_characters_that_could_hide_a_command() {
         "echo ok\\n\\u202erm -rf ~",
     );
     let parsed = parse(text.as_bytes()).expect("parse");
-    let review = review_connection(0, &parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
 
     let detail = &review.hooks[0].detail;
     assert!(!detail.contains('\n'));
@@ -217,7 +217,7 @@ fn bundle_without_hooks_or_value_refs_imports_unchanged() {
         .replace("include_hooks = true", "include_hooks = false");
     let parsed = parse(text.as_bytes()).expect("parse");
 
-    let review = review_connection(0, &parsed.bundle.connections[0]);
+    let review = review_connection(0, &parsed.bundle.connections[0], None, &[]);
     assert!(review.is_empty());
 
     let import_plan = plan(&parsed, &empty_dest());
@@ -234,7 +234,7 @@ fn bundle_without_hooks_or_value_refs_imports_unchanged() {
 
 fn review_of(text: &str) -> super::ConnectionReview {
     let parsed = parse(text.as_bytes()).expect("parse");
-    review_connection(0, &parsed.bundle.connections[0])
+    review_connection(0, &parsed.bundle.connections[0], None, &[])
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn apply_allowing(allowed: &[usize]) -> crate::ImportActions {
     let parsed = referencing_bundle();
     let import_plan = plan(&parsed, &empty_dest());
     let choices = ResolutionChoices {
-        allowed_value_refs: allowed.iter().copied().collect(),
+        allowed_connections: allowed.iter().copied().collect(),
         ..Default::default()
     };
     apply(&parsed, &import_plan, &choices).expect("apply")
@@ -544,4 +544,48 @@ fn literal_references_are_imported_without_permission() {
         Some("127.0.0.1")
     );
     assert!(actions.omitted_value_refs.is_empty());
+}
+
+#[test]
+fn review_lists_startup_fields_and_auth_bindings_escaped_and_shortened() {
+    let form = dbflux_core::DriverFormDef {
+        tabs: vec![dbflux_core::FormTab {
+            id: "main".into(),
+            label: "Main".into(),
+            sections: vec![dbflux_core::FormSection {
+                title: "Startup".into(),
+                icon: Some(dbflux_core::FormSectionIcon::Startup),
+                fields: vec![dbflux_core::field(
+                    "init_sql",
+                    "Init SQL",
+                    dbflux_core::FormFieldKind::Text,
+                    "",
+                )],
+            }],
+        }],
+    };
+    let init_sql = format!("SELECT 1;\n{}", "x".repeat(300));
+    let text = format!(
+        "[bundle]\ncreated_at = \"2026-11-03T00:00:00Z\"\ndbflux_version = \"t\"\n\
+         encryption = \"none\"\nformat_version = 1\n\n[[connections]]\ndriver_id = \"d\"\n\
+         local_id = \"c\"\nname = \"n\"\n[connections.fields]\ninit_sql = {init_sql:?}\n\
+         [connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
+         [connections.access.params]\nauth_profile_id = \"local-profile\"\n"
+    );
+    let parsed = crate::import::parse(text.as_bytes()).expect("parse");
+
+    let review = review_connection(0, &parsed.bundle.connections[0], Some(&form), &[]);
+
+    let startup = &review.local_access[0];
+    assert_eq!(startup.key, "init_sql");
+    assert_eq!(startup.access, dbflux_core::LocalAccess::RunsOnConnect);
+    assert!(
+        startup.text.starts_with("SELECT 1;\\u{a}xxx"),
+        "{}",
+        startup.text
+    );
+    assert!(startup.text.ends_with("… (+110)"), "{}", startup.text);
+    let binding = &review.local_access[1];
+    assert_eq!(binding.key, "auth_profile_id");
+    assert_eq!(binding.text, "local-profile");
 }

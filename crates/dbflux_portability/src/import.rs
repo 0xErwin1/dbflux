@@ -34,7 +34,8 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedBundle, PortabilityError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| PortabilityError::Format(format!("bundle is not valid UTF-8: {e}")))?;
 
-    let bundle: crate::bundle::Bundle = toml::from_str(text).map_err(PortabilityError::Parse)?;
+    let mut bundle: crate::bundle::Bundle =
+        toml::from_str(text).map_err(PortabilityError::Parse)?;
 
     if bundle.bundle.format_version != crate::bundle::CURRENT_FORMAT_VERSION {
         return Err(PortabilityError::UnsupportedVersion {
@@ -64,6 +65,8 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedBundle, PortabilityError> {
             _ => {}
         }
     }
+
+    make_local_ids_unique(&mut bundle);
 
     Ok(ParsedBundle {
         bundle,
@@ -396,6 +399,8 @@ pub fn apply(
     let mut kind_failures: Vec<(String, String)> = Vec::new();
     let mut unresolved_ref_connections: Vec<String> = Vec::new();
     let mut omitted_value_refs: Vec<(Uuid, Vec<String>)> = Vec::new();
+    let mut malformed_value_refs: Vec<(Uuid, Vec<String>)> = Vec::new();
+    let mut allowed_connections = std::collections::HashSet::new();
 
     // Auth profiles.
     for auth_entry in &parsed.bundle.auth_profiles {
@@ -575,13 +580,18 @@ pub fn apply(
             continue;
         }
 
+        let allowed = choices.allowed_connections.contains(&index);
+        if allowed {
+            allowed_connections.insert(new_conn_id);
+        }
+
         // Rewrite auth_profile_id to the new (or reused/mapped) destination id.
-        let auth_profile_id = resolve_auth_id(conn_entry, &id_map, plan, choices);
+        let mut auth_profile_id = resolve_auth_id(conn_entry, &id_map, plan, choices);
 
         // Rewrite access_kind to point at the remapped ssh/proxy ids.
         // M3 / ADR-8: When the referenced local_id is absent from id_map (dangling ref),
         // do NOT silently degrade to direct-connect. Record the connection as unresolved.
-        let access_kind = match rewrite_access_kind(conn_entry, &id_map) {
+        let mut access_kind = match rewrite_access_kind(conn_entry, &id_map) {
             AccessRewrite::Resolved(ak) => ak,
             AccessRewrite::Dangling => {
                 unresolved_ref_connections.push(conn_entry.name.clone());
@@ -637,11 +647,26 @@ pub fn apply(
 
         // A conversion failure skips that one reference: it must not block the import.
         let mut value_refs = restore_value_refs(conn_entry);
-        let omitted = if choices.allowed_value_refs.contains(&index) {
+        let mut omitted = if allowed {
             Vec::new()
         } else {
             remove_outside_refs(&mut value_refs)
         };
+        let malformed = malformed_refs(conn_entry);
+
+        // A local profile the bundle names by itself; one the user picked in
+        // the import dialog is already their choice.
+        let picked = (conn_entry.local_id.clone(), "auth_profile".to_string());
+        if !allowed
+            && conn_entry.auth_ref.is_some()
+            && !choices.auth_profile_choices.contains_key(&picked)
+            && auth_profile_id.take().is_some()
+        {
+            omitted.push("auth_profile".to_string());
+        }
+        if bind_managed_auth_profile(&mut access_kind, &parsed.bundle, &id_map, allowed) {
+            omitted.push(MANAGED_AUTH_PROFILE.to_string());
+        }
 
         // What the bundle stored beside an omitted reference is its variable name,
         // path or locator, so the field is left empty instead.
@@ -649,7 +674,7 @@ pub fn apply(
             .fields
             .iter()
             .chain(conn_entry.local_path_fields.iter())
-            .filter(|(field, _)| !omitted.contains(field))
+            .filter(|(field, _)| !omitted.contains(field) && !malformed.contains(field))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
@@ -670,6 +695,9 @@ pub fn apply(
         profile.value_refs = value_refs;
         if !omitted.is_empty() {
             omitted_value_refs.push((new_conn_id, omitted));
+        }
+        if !malformed.is_empty() {
+            malformed_value_refs.push((new_conn_id, malformed));
         }
 
         // Restore hooks when the bundle included them. Imported hooks are always
@@ -706,6 +734,8 @@ pub fn apply(
         kind_failures,
         unresolved_ref_connections,
         omitted_value_refs,
+        malformed_value_refs,
+        allowed_connections,
     })
 }
 
@@ -745,6 +775,70 @@ pub(crate) fn restore_value_refs(
             Some((field.clone(), vref))
         })
         .collect()
+}
+
+/// Renames entries that repeat a `local_id`, which would otherwise be given one
+/// destination id between them. References and staged secrets stay with the
+/// first entry that used the id.
+fn make_local_ids_unique(bundle: &mut crate::bundle::Bundle) {
+    fn rename<'a>(ids: impl Iterator<Item = &'a mut String>) {
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            let original = id.clone();
+            let mut copy = 1;
+            while !seen.insert(id.clone()) {
+                copy += 1;
+                *id = format!("{original}#{copy}");
+            }
+        }
+    }
+
+    rename(bundle.connections.iter_mut().map(|e| &mut e.local_id));
+    rename(bundle.auth_profiles.iter_mut().map(|e| &mut e.local_id));
+    rename(bundle.ssh_tunnels.iter_mut().map(|e| &mut e.local_id));
+    rename(bundle.proxies.iter_mut().map(|e| &mut e.local_id));
+}
+
+/// Fields whose reference `restore_value_refs` cannot read, sorted.
+fn malformed_refs(conn: &crate::bundle::ConnectionEntry) -> Vec<String> {
+    let restored = restore_value_refs(conn);
+    let mut fields: Vec<String> = conn
+        .value_refs
+        .keys()
+        .filter(|field| !restored.contains_key(*field))
+        .cloned()
+        .collect();
+    fields.sort_unstable();
+    fields
+}
+
+/// Managed-access parameter naming the auth profile to sign in with.
+pub(crate) const MANAGED_AUTH_PROFILE: &str = "auth_profile_id";
+
+/// Points the managed-access auth parameter at the profile the bundle carries,
+/// or drops one that names a profile of this machine unless `allowed`. Returns
+/// whether it was dropped.
+fn bind_managed_auth_profile(
+    access_kind: &mut Option<dbflux_core::AccessKind>,
+    bundle: &crate::bundle::Bundle,
+    id_map: &HashMap<String, Uuid>,
+    allowed: bool,
+) -> bool {
+    let Some(dbflux_core::AccessKind::Managed { params, .. }) = access_kind else {
+        return false;
+    };
+    let Some(id) = params.get(MANAGED_AUTH_PROFILE).cloned() else {
+        return false;
+    };
+
+    if bundle.auth_profiles.iter().any(|auth| auth.local_id == id)
+        && let Some(new_id) = id_map.get(&id)
+    {
+        params.insert(MANAGED_AUTH_PROFILE.to_string(), new_id.to_string());
+        return false;
+    }
+
+    !allowed && params.remove(MANAGED_AUTH_PROFILE).is_some()
 }
 
 /// Whether resolving `value_ref` reads something the bundle does not carry: the
@@ -1839,7 +1933,10 @@ encryption = "none"
         };
 
         let import_plan = plan(&parsed, &dest);
-        let choices = ResolutionChoices::default();
+        let choices = ResolutionChoices {
+            allowed_connections: [0].into_iter().collect(),
+            ..Default::default()
+        };
 
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
 
@@ -2334,7 +2431,7 @@ encryption = "none"
 
         let import_plan = plan(&parsed, &empty_dest());
         let choices = ResolutionChoices {
-            allowed_value_refs: [0].into_iter().collect(),
+            allowed_connections: [0].into_iter().collect(),
             ..Default::default()
         };
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
@@ -2723,7 +2820,10 @@ encryption = "none"
             "AWS reference present in dest must NOT produce a RequiredResolution"
         );
 
-        let choices = ResolutionChoices::default();
+        let choices = ResolutionChoices {
+            allowed_connections: [0].into_iter().collect(),
+            ..Default::default()
+        };
         let actions = apply(&parsed, &import_plan, &choices).expect("apply");
 
         let expected = aws_profile_uuid("aws-sso", "Present Profile");

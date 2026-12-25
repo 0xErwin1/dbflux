@@ -5,10 +5,26 @@
 //! so what the user reads is what gets imported.
 
 use dbflux_core::values::ValueRef;
-use dbflux_core::{ConnectionHook, HookKind, HookPhase, ScriptSource};
+use dbflux_core::{ConnectionHook, DriverFormDef, HookKind, HookPhase, LocalAccess, ScriptSource};
 
-use crate::bundle::ConnectionEntry;
-use crate::import::{reads_outside_bundle, restore_hooks, restore_value_refs};
+use crate::bundle::{AccessEntry, AuthEntry, ConnectionEntry};
+use crate::import::{
+    MANAGED_AUTH_PROFILE, reads_outside_bundle, restore_hooks, restore_value_refs,
+};
+
+/// Characters of a field's text shown before it is cut.
+const SHOWN_TEXT: usize = 200;
+
+/// Something a connection carries that runs on connect or signs in with a
+/// profile of this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAccessReview {
+    /// The field or access parameter, e.g. `init_sql`.
+    pub key: String,
+    pub access: LocalAccess,
+    /// What the field holds, escaped and shortened for display.
+    pub text: String,
+}
 
 /// One hook a connection carries, with the text a user needs to judge it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,17 +68,27 @@ pub struct ConnectionReview {
     pub host: Option<String>,
     pub hooks: Vec<HookReview>,
     pub value_refs: Vec<ValueRefReview>,
+    pub local_access: Vec<LocalAccessReview>,
 }
 
 impl ConnectionReview {
     pub fn is_empty(&self) -> bool {
-        self.hooks.is_empty() && self.value_refs.is_empty()
+        self.hooks.is_empty() && self.value_refs.is_empty() && self.local_access.is_empty()
     }
 }
 
-/// Lists everything `apply` would restore for `entry` that runs code or reads
-/// local data. The review is empty when the connection carries neither.
-pub fn review_connection(connection_index: usize, entry: &ConnectionEntry) -> ConnectionReview {
+/// Lists everything an import would restore for `entry` that runs code or
+/// reaches this machine. The review is empty when the connection carries none.
+///
+/// `form` is the form of the entry's driver; without one (the driver is not
+/// installed, so the connection is not imported) no field is listed by it.
+/// `bundle_auth_profiles` are the auth profiles the bundle itself carries.
+pub fn review_connection(
+    connection_index: usize,
+    entry: &ConnectionEntry,
+    form: Option<&DriverFormDef>,
+    bundle_auth_profiles: &[AuthEntry],
+) -> ConnectionReview {
     let mut hooks = Vec::new();
 
     if entry.include_hooks
@@ -94,13 +120,78 @@ pub fn review_connection(connection_index: usize, entry: &ConnectionEntry) -> Co
         .collect();
     value_refs.sort_by(|a, b| a.key.cmp(&b.key));
 
+    let local_access = review_local_access(entry, &restored_refs, form, bundle_auth_profiles);
+
     ConnectionReview {
         connection_index,
         name: escape(&entry.name),
         host,
         hooks,
         value_refs,
+        local_access,
     }
+}
+
+fn review_local_access(
+    entry: &ConnectionEntry,
+    value_refs: &std::collections::HashMap<String, ValueRef>,
+    form: Option<&DriverFormDef>,
+    bundle_auth_profiles: &[AuthEntry],
+) -> Vec<LocalAccessReview> {
+    let mut texts: std::collections::BTreeMap<&str, &str> = entry
+        .fields
+        .iter()
+        .chain(entry.local_path_fields.iter())
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    // A literal reference is what the connection ends up using.
+    for (key, value_ref) in value_refs {
+        if let ValueRef::Literal { value } = value_ref {
+            texts.insert(key, value);
+        }
+    }
+
+    let mut lines: Vec<LocalAccessReview> = texts
+        .into_iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .filter_map(|(key, text)| {
+            Some(LocalAccessReview {
+                key: escape(key),
+                access: form?.local_access(key)?,
+                text: shorten(text),
+            })
+        })
+        .collect();
+
+    if let Some(auth_ref) = &entry.auth_ref {
+        lines.push(LocalAccessReview {
+            key: "auth_profile".to_string(),
+            access: LocalAccess::AuthProfile,
+            text: shorten(&format!("{} ({})", auth_ref.name, auth_ref.provider_id)),
+        });
+    }
+
+    if let Some(AccessEntry::Managed { params, .. }) = &entry.access
+        && let Some(id) = params.get(MANAGED_AUTH_PROFILE)
+        && !bundle_auth_profiles.iter().any(|auth| &auth.local_id == id)
+    {
+        lines.push(LocalAccessReview {
+            key: MANAGED_AUTH_PROFILE.to_string(),
+            access: LocalAccess::AuthProfile,
+            text: shorten(id),
+        });
+    }
+
+    lines
+}
+
+fn shorten(text: &str) -> String {
+    let mut shown = escape(&text.chars().take(SHOWN_TEXT).collect::<String>());
+    let hidden = text.chars().count().saturating_sub(SHOWN_TEXT);
+    if hidden > 0 {
+        shown.push_str(&format!("… (+{hidden})"));
+    }
+    shown
 }
 
 fn effective_host(entry: &ConnectionEntry, host_ref: Option<&ValueRef>) -> Option<String> {
@@ -229,7 +320,7 @@ fn quote_if_ambiguous(word: &str) -> String {
 /// Escapes control characters and invisible or direction-changing characters
 /// (newlines, bidi overrides, zero-width marks) so a displayed value cannot
 /// hide or reorder what follows it. Quotes and backslashes stay as written.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     text.chars()
         .map(|character| {
             let hidden = character.is_control()
