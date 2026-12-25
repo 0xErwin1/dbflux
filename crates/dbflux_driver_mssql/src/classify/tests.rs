@@ -171,3 +171,25 @@ fn a_long_hex_literal_classifies_in_bounded_time() {
     assert!(!is_read("SELECT 0x1DELETE FROM t"));
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+#[test]
+fn governance_rates_every_statement_of_an_unseparated_batch() {
+    for (sql, expected) in [
+        (
+            "INSERT INTO t VALUES (1)\nDROP TABLE users",
+            ExecutionClassification::Admin,
+        ),
+        ("PRINT 1 SHUTDOWN", ExecutionClassification::Admin),
+        ("SELECT * FROM t", ExecutionClassification::Read),
+    ] {
+        assert_eq!(
+            dbflux_core::classify_query_for_governance(
+                &dbflux_core::QueryLanguage::Sql,
+                sql,
+                Some(&crate::TSqlLanguageService),
+            ),
+            expected,
+            "{sql:?}"
+        );
+    }
+}
