@@ -4,6 +4,8 @@ use dbflux_core::{
 };
 use dbflux_js::StaticScanOutcome;
 
+use crate::driver::MongoOperation;
+
 /// MongoDB language service with lightweight syntax/language checks.
 pub struct MongoLanguageService;
 
@@ -68,15 +70,30 @@ impl LanguageService for MongoLanguageService {
     /// Classifies execution impact for dispatch-boundary governance
     /// (`classify_query_for_language_with_service`).
     ///
-    /// Non-script input defers to the core text heuristic by returning
-    /// `None` — stage-1 single-statement classification is unchanged. A
+    /// A parsed single operation classifies as the higher of the core text
+    /// heuristic and the driver's own rating, except that `deleteOne` and
+    /// `deleteMany` count as writes. Text that does not parse returns `None`,
+    /// leaving it to the core heuristic. A
     /// JS-looking script's ceiling comes from the same conservative static
     /// scan `detect_dangerous` uses: proven read-only classifies as `Read`,
     /// unproven scripts containing `runCommand` classify as `AdminDestructive`,
+    /// ones that call `createCollection` as `Admin`,
     /// and everything else classifies as `Destructive`.
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         if !crate::query_parser::is_script_input(query) {
-            return None;
+            let operation = crate::query_parser::parse_query(query).ok()?.operation;
+            let rated = match operation {
+                // Deletes rate like SQL DELETE, not like the driver's ceiling.
+                MongoOperation::DeleteOne { .. } | MongoOperation::DeleteMany { .. } => {
+                    ExecutionClassification::Write
+                }
+                operation => crate::driver::mongo_operation_classification(&operation),
+            };
+
+            return Some(rated.max(dbflux_core::classify_query_for_language(
+                &QueryLanguage::MongoQuery,
+                query,
+            )));
         }
 
         Some(match dbflux_js::static_scan(query) {
@@ -84,9 +101,11 @@ impl LanguageService for MongoLanguageService {
             StaticScanOutcome::RequiresConfirmation if dbflux_js::contains_run_command(query) => {
                 ExecutionClassification::AdminDestructive
             }
-            StaticScanOutcome::RequiresConfirmation | StaticScanOutcome::Rejected { .. } => {
-                ExecutionClassification::Destructive
+            StaticScanOutcome::RequiresConfirmation if calls_create_collection(query) => {
+                ExecutionClassification::Admin
             }
+            StaticScanOutcome::RequiresConfirmation => ExecutionClassification::Destructive,
+            StaticScanOutcome::Rejected { .. } => ExecutionClassification::Destructive,
         })
     }
 
@@ -120,6 +139,23 @@ impl LanguageService for MongoLanguageService {
             })
             .collect()
     }
+}
+
+/// Whether a script calls `createCollection`, which a `Destructive` ceiling
+/// does not permit.
+///
+/// Such a script is rated `Admin`, never `AdminSafe`: that ceiling also permits
+/// destructive calls, and JavaScript can reach one without naming it in the
+/// text (`db.old['dr' + 'op']()`, `eval`, escaped identifiers).
+fn calls_create_collection(query: &str) -> bool {
+    let is_identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+
+    query
+        .match_indices("createCollection")
+        .any(|(index, name)| {
+            query[..index].trim_end().ends_with('.')
+                && !query[index + name.len()..].starts_with(is_identifier)
+        })
 }
 
 /// Detect dangerous MongoDB shell commands using heuristic pattern matching.
@@ -362,17 +398,28 @@ mod tests {
     // ==================== T10: classify_execution / JS-aware detect_dangerous ====================
 
     #[test]
-    fn classify_execution_defers_to_core_heuristic_for_a_single_statement() {
-        // Non-script input must return None, letting the core fallback
-        // (`classify_mongo_query`) decide — stage-1 parity.
-        assert_eq!(
-            MongoLanguageService.classify_execution("db.users.find({})"),
-            None
-        );
-        assert_eq!(
-            MongoLanguageService.classify_execution("db.dropDatabase()"),
-            None
-        );
+    fn classify_execution_rates_a_single_operation_at_least_as_the_driver_does() {
+        let classify = |query: &str| MongoLanguageService.classify_execution(query);
+
+        for (query, expected) in [
+            ("db.users.find({})", ExecutionClassification::Read),
+            (
+                "db.createCollection('audit')",
+                ExecutionClassification::AdminSafe,
+            ),
+            (
+                r#"{"collection": "users", "filter": {}}"#,
+                ExecutionClassification::Write,
+            ),
+            ("db.users.drop()", ExecutionClassification::Destructive),
+            ("db.dropDatabase()", ExecutionClassification::Destructive),
+            ("db.users.deleteOne({a: 1})", ExecutionClassification::Write),
+            ("db.users.deleteMany({})", ExecutionClassification::Write),
+        ] {
+            assert_eq!(classify(query), Some(expected), "{query}");
+        }
+
+        assert_eq!(classify("db.users.unknownOp()"), None);
     }
 
     #[test]
@@ -442,5 +489,48 @@ mod tests {
             MongoLanguageService.detect_dangerous(script),
             Some(DangerousQueryKind::Script)
         );
+    }
+
+    #[test]
+    fn a_method_name_in_a_string_of_one_operation_does_not_raise_a_read() {
+        for name in [".runCommand(", ".adminCommand(", ".createCollection("] {
+            let query = format!("db.logs.find({{\"message\": \"{name}\"}})");
+
+            assert_eq!(
+                dbflux_core::classify_query_for_language_with_service(
+                    &QueryLanguage::MongoQuery,
+                    &query,
+                    Some(&MongoLanguageService),
+                ),
+                ExecutionClassification::Read,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_with_create_collection_is_admin() {
+        for tail in [
+            "",
+            "db.audit.insertOne({a: [1]});",
+            "db.old.drop();",
+            "db.old.deleteMany({});",
+            r"db.old.dr\u006fp();",
+            r"db.dropD\u0061tabase();",
+            r"db.old.delete\u004dany({});",
+            "const c = db.old; c/**/['dr'+'op']();",
+            "const {['dr'+'op']: d} = db.old; d();",
+            "Reflect.get(db.old, 'dr'+'op')();",
+            "eval('db.old.dr'+'op()');",
+            "__dispatch('container','old','dr'+'op','[]');",
+        ] {
+            let script = format!("const n = 'a'; db . createCollection(n); {tail}");
+
+            assert_eq!(
+                MongoLanguageService.classify_execution(&script),
+                Some(ExecutionClassification::Admin),
+                "{script}"
+            );
+        }
     }
 }

@@ -147,7 +147,9 @@ impl Token {
 /// `INSERT ... SELECT`, `UPDATE ... SET`, ...), also when the function name is
 /// quoted: `SIDE_EFFECT_ADMIN_FUNCTIONS` (`dblink_exec`,
 /// `pg_terminate_backend`, `lo_export`, `load_file`, `load_extension`,
-/// `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, ...) to `Admin`, and the
+/// `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, `query_to_xml`, ...), any
+/// call through a PostgreSQL `U&"..."` name and any such name followed by
+/// `UESCAPE` to `Admin`, and the
 /// sequence functions `setval` / `nextval` to `Write`. It still cannot see side
 /// effects of functions that are not on those lists, such as user-defined
 /// functions or a function reached through a view. Enforcing read-only
@@ -170,8 +172,8 @@ pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
 /// classified by the driver instead of a conservative default. `None`
 /// preserves the language-keyed fallback classification for those dialects —
 /// for `MongoQuery` that fallback is the pre-existing core text heuristic
-/// (`classify_mongo_query`), unchanged. `Sql` and `RedisCommands` always use
-/// the shared core heuristic regardless of `service`.
+/// (`classify_mongo_query`). `Sql` and `RedisCommands` always apply the shared
+/// core heuristic, which a `service` can only raise.
 pub fn classify_query_for_governance(
     query_language: &QueryLanguage,
     query: &str,
@@ -331,6 +333,25 @@ const SIDE_EFFECT_ADMIN_FUNCTIONS: &[&str] = &[
     "OPENROWSET",
     "OPENQUERY",
     "OPENDATASOURCE",
+    // PostgreSQL XML mapping functions that run or expose SQL held in a string.
+    "QUERY_TO_XML",
+    "QUERY_TO_XMLSCHEMA",
+    "QUERY_TO_XML_AND_XMLSCHEMA",
+    "CURSOR_TO_XML",
+    "CURSOR_TO_XMLSCHEMA",
+    "TABLE_TO_XML",
+    "TABLE_TO_XMLSCHEMA",
+    "TABLE_TO_XML_AND_XMLSCHEMA",
+    // Core and extension functions (tablefunc, xml2) that run SQL text.
+    "TS_STAT",
+    "TS_REWRITE",
+    "CROSSTAB",
+    "CROSSTAB2",
+    "CROSSTAB3",
+    "CROSSTAB4",
+    "CROSSTABN",
+    "CONNECTBY",
+    "XPATH_TABLE",
 ];
 
 /// Sequence functions that advance or reset server state.
@@ -396,13 +417,39 @@ fn copies_to_or_from_program(tokens: &[Token]) -> bool {
         .any(|pair| matches!(pair, [from, program] if from.word() == Some("FROM") && program.word() == Some("PROGRAM")))
 }
 
+/// Whether the quoted name at `index` is a PostgreSQL `U&"..."` identifier that
+/// opens a call or is followed by `UESCAPE`. The escape string has too many
+/// spellings (`E'!'`, `'!'` continued on the next line) to find where it ends,
+/// so any `UESCAPE` counts.
+fn calls_unicode_escaped_name(tokens: &[Token], index: usize) -> bool {
+    let is_quoted_name = tokens
+        .get(index)
+        .is_some_and(|token| token.identifier_text.is_some());
+    let has_prefix = index >= 2
+        && tokens.get(index - 2).and_then(Token::word) == Some("U")
+        && tokens
+            .get(index - 1)
+            .is_some_and(|token| token.is_symbol('&'));
+    let is_escaped_or_called = tokens
+        .get(index + 1)
+        .is_some_and(|token| token.word() == Some("UESCAPE") || token.is_symbol('('));
+
+    is_quoted_name && has_prefix && is_escaped_or_called
+}
+
 /// The most restrictive class among the side-effect functions called anywhere
 /// in a statement, quoted names included, or `Metadata` when it calls none.
+/// A call through a `U&"..."` name, or any `U&"..."` name with `UESCAPE`, is
+/// `Admin`: the escapes are not decoded, so the called function is unknown.
 fn function_call_class(tokens: &[Token]) -> ExecutionClassification {
     let mut classification = ExecutionClassification::Metadata;
     let declared_names = cte_declaration_names(tokens);
 
     for (index, pair) in tokens.windows(2).enumerate() {
+        if calls_unicode_escaped_name(tokens, index) {
+            classification = classification.max(ExecutionClassification::Admin);
+        }
+
         let [name, open] = pair else {
             continue;
         };

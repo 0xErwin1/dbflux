@@ -2035,7 +2035,7 @@ fn ensure_operation_within_ceiling(
 /// `ScriptMethod::classification`: an arbitrary command is rated as the worst
 /// case because its effect depends on a document the driver does not
 /// interpret, and an `aggregate` with a `$out` or `$merge` stage is a write.
-fn mongo_operation_classification(
+pub(crate) fn mongo_operation_classification(
     operation: &MongoOperation,
 ) -> dbflux_core::ExecutionClassification {
     use dbflux_core::ExecutionClassification;
