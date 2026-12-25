@@ -25,6 +25,7 @@
 mod edits;
 mod error;
 mod grid;
+mod limits;
 mod ods_patch;
 mod values_xlsx;
 mod workbook;

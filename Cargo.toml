@@ -201,7 +201,7 @@ image = { version = "0.25", default-features = false, features = [
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-quick-xml = "0.39"
+quick-xml = "0.41"
 async-trait = "0.1"
 anyhow = "1"
 postcard = { version = "1", features = ["use-std"] }
@@ -212,7 +212,7 @@ thiserror = "2"
 secrecy = "0.10"
 age = { version = "0.11", features = ["armor"] }
 dirs = "6"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Pinned to match the aes/cbc versions already vendored transitively via
 # gpui -> oo7, avoiding a second copy of the RustCrypto block-cipher stack.
 aes = "0.8"
@@ -243,7 +243,7 @@ hex = "0.4"
 sha2 = "0.11"
 interprocess = "2.4"
 mlua = "0.11"
-rquickjs = "0.13"
+rquickjs = "0.15"
 flate2 = "1"
 zstd = "0.13"
 # Held at 59.3: it builds with the workspace's zstd 0.13, and 60 needs zstd 0.14.
@@ -262,7 +262,10 @@ arrow-schema = "59.3"
 # Spreadsheet reading. `zip` matches calamine's and `rust_xlsxwriter`'s own zip
 # dependency, so format detection and xlsx writing add no second copy;
 # `rust_xlsxwriter` writes xls values into a new xlsx and builds test fixtures.
-calamine = "0.37"
+calamine = "0.39"
+# The compound-file container of xls, read to size a sheet before calamine
+# builds it; the same release calamine uses.
+cfb = "0.16"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 rust_xlsxwriter = "0.102"
 bytes = "1"

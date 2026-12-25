@@ -14,10 +14,11 @@ path = "src/lib.rs"
 
 [dependencies]
 calamine.workspace = true
+cfb.workspace = true
 chrono.workspace = true
 dbflux_byte_source.workspace = true
 # Patching xlsx parts rewrites their XML, so this crate reads `quick-xml`
-# directly. It stays on 0.41 while calamine 0.37 uses 0.42: 0.42 moved the whole
+# directly. It stays on 0.41 while calamine 0.39 uses 0.42: 0.42 moved the whole
 # API from bytes to `str`, and that migration is a change of its own. The two
 # copies coexist until then.
 quick-xml = "0.41"

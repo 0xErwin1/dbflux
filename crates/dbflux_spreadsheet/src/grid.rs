@@ -151,6 +151,15 @@ pub enum CellErrorCode {
     Reference,
     Value,
     GettingData,
+    Spill,
+    Calculation,
+    Blocked,
+    Field,
+    Connect,
+    Busy,
+    Python,
+    /// An error value the file holds that DBFlux has no code for.
+    Unknown,
 }
 
 impl CellErrorCode {
@@ -165,6 +174,14 @@ impl CellErrorCode {
             Self::Reference => "#REF!",
             Self::Value => "#VALUE!",
             Self::GettingData => "#DATA!",
+            Self::Spill => "#SPILL!",
+            Self::Calculation => "#CALC!",
+            Self::Blocked => "#BLOCKED!",
+            Self::Field => "#FIELD!",
+            Self::Connect => "#CONNECT!",
+            Self::Busy => "#BUSY!",
+            Self::Python => "#PYTHON!",
+            Self::Unknown => "#UNKNOWN!",
         }
     }
 }
@@ -180,6 +197,14 @@ impl From<&CellErrorType> for CellErrorCode {
             CellErrorType::Ref => Self::Reference,
             CellErrorType::Value => Self::Value,
             CellErrorType::GettingData => Self::GettingData,
+            CellErrorType::Spill => Self::Spill,
+            CellErrorType::Calc => Self::Calculation,
+            CellErrorType::Blocked => Self::Blocked,
+            CellErrorType::Field => Self::Field,
+            CellErrorType::Connect => Self::Connect,
+            CellErrorType::Busy => Self::Busy,
+            CellErrorType::Python => Self::Python,
+            _ => Self::Unknown,
         }
     }
 }
@@ -307,7 +332,11 @@ fn convert(data: &Data, empty_display: &Arc<str>) -> (CellValue, Arc<str>) {
         },
         Data::Error(error) => {
             let code = CellErrorCode::from(error);
-            (CellValue::Error(code), code.code().into())
+            let display = match error {
+                CellErrorType::Other(text) => text.as_str().into(),
+                _ => code.code().into(),
+            };
+            (CellValue::Error(code), display)
         }
     }
 }
