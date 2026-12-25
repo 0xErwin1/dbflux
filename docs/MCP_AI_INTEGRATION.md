@@ -175,6 +175,8 @@ Policies gate tools at two levels: the tool ID itself and the execution classifi
 
 `metadata` and `read` only read. The other five classes change data or schema and are called mutating classes below.
 
+Every statement that deletes stored rows or documents is `destructive`, never `write`: SQL `DELETE` (also inside a CTE or as a `MERGE` action) and MongoDB `deleteOne`, `deleteMany` and their equivalents. A policy that covers `write` but not `destructive`, such as the built-in Write policy, denies them. SQL Server is stricter: a statement that does not start with `SELECT` or `WITH`, a plain `DELETE` included, is rated `admin`.
+
 ### How policies combine
 
 An actor can hold several policies on a connection, directly and through roles. Only the policies that list the requested tool take part, and among them the most permissive decision wins: Allow over Ask over Deny. Policies grant access; a Deny is the absence of a grant, not a veto. A policy that asks for approval of a class therefore does not slow down an actor that another assigned policy already allows to run that class. To make a class wait for approval, make sure no other policy assigned to the actor allows it.

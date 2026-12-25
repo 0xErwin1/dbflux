@@ -4505,6 +4505,14 @@ impl LanguageService for DynamoLanguageService {
             });
         }
 
+        // Parsed, so spacing inside the envelope cannot lower a delete to a write.
+        if matches!(
+            parse_command_envelope(query),
+            Ok(DynamoCommandEnvelope::Delete { .. })
+        ) {
+            return Some(ExecutionClassification::Destructive);
+        }
+
         let normalized = query.trim().to_ascii_lowercase();
 
         if normalized.contains("\"op\":\"scan\"") || normalized.contains("\"op\":\"query\"") {
@@ -6034,6 +6042,12 @@ mod tests {
         );
         assert_eq!(
             service.classify_execution(r#"{"op":"delete","table":"users","key":{"pk":"1"}}"#),
+            Some(ExecutionClassification::Destructive)
+        );
+        assert_eq!(
+            service.classify_execution(
+                "{ \"op\": \"delete\", \"table\": \"users\", \"key\": {\"pk\": \"1\"} }"
+            ),
             Some(ExecutionClassification::Destructive)
         );
     }

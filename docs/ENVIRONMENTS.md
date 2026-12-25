@@ -49,13 +49,24 @@ DBFlux classifies a statement from its text with the same language service the
 dangerous-query confirmation uses, so the rules apply to every driver and query
 language. The classes it assigns are:
 
-- **Plain writes**: `INSERT`, `UPDATE`, `DELETE` (with or without a `WHERE`),
-  `MERGE`, data-modifying CTEs.
+- **Plain writes**: `INSERT`, `UPDATE`, and a `MERGE` or data-modifying CTE that
+  deletes nothing.
 - **Admin**: `CREATE` (including `CREATE TABLE` and `CREATE INDEX`), `GRANT`,
   `REVOKE`, `SET`, `KILL`, `OPTIMIZE`, and other server and schema changes.
-- **Destructive**: `DROP`, `TRUNCATE`, `ALTER`, `RENAME`, `DETACH`.
+- **Destructive**: `DELETE` (with or without a `WHERE`, also inside a CTE or as
+  a `MERGE` action), MongoDB `deleteOne`/`deleteMany` and their equivalents,
+  `DROP`, `TRUNCATE`, `ALTER`, `RENAME`, `DETACH`.
 
-| Rule | Reads | Plain writes | Admin (`CREATE`, `GRANT`, …) | Destructive (`DROP`, `TRUNCATE`, `ALTER`) |
+On SQL Server, a statement that does not start with `SELECT` or `WITH`,
+`INSERT`, `UPDATE` and `DELETE` included, is rated **Admin**. Redis `DEL`,
+`UNLINK` and other key or element removals typed as commands are rated plain
+writes.
+
+A `delete` inside a comment or an escaped string that one SQL dialect reads as
+code, such as `# please delete this`, can still make a statement count as
+destructive.
+
+| Rule | Reads | Plain writes | Admin (`CREATE`, `GRANT`, …) | Destructive (`DELETE`, `DROP`, `TRUNCATE`, `ALTER`) |
 |------|-------|------|------|------|
 | **No rule** | Run | Run | Run | Run |
 | **Warn only** | Run | Warn, then run | Warn, then run | Warn, then run |
@@ -72,13 +83,14 @@ language. The classes it assigns are:
 - **Require approval** queues the statement for a person to approve, as
   described in [Approval](#approval).
 - **Block destructive operations** refuses every class above a plain write, so
-  it also refuses `CREATE TABLE`, `CREATE INDEX` and `ALTER` — not only `DROP`
-  and `TRUNCATE` — while `INSERT`, `UPDATE` and `DELETE` still run.
+  it also refuses `CREATE TABLE`, `CREATE INDEX` and `ALTER` — not only
+  `DELETE`, `DROP` and `TRUNCATE` — while `INSERT` and `UPDATE` still run.
 - **Read-only** refuses everything that is not a read.
 
-A `DELETE` without a `WHERE` is a plain write for these rules; the separate
-**Require WHERE for DELETE/UPDATE** dangerous-query setting still asks its own
-confirmation for it, whatever the environment rule says.
+A `DELETE` is destructive for these rules with or without a `WHERE`; the
+separate **Require WHERE for DELETE/UPDATE** dangerous-query setting still asks
+its own confirmation for a `DELETE` without one, whatever the environment rule
+says.
 
 ## Combining with a connection rule
 

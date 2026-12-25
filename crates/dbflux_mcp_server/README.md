@@ -198,7 +198,7 @@ The call stays a `Read`: the server builds the query from quoted identifiers and
 | `create_table` | Create new table | AdminSafe |
 | `alter_table` | Modify table schema | AdminSafe / Admin |
 | `drop_table` | Delete table and data | AdminDestructive |
-| `truncate_table` | Delete all records | AdminDestructive |
+| `truncate_table` | Delete all records | Destructive |
 | `create_index` | Create index | AdminSafe |
 | `drop_index` | Delete index | Admin |
 | `preview_mutation` | Preview DDL/DML without execution | Metadata |
@@ -372,8 +372,9 @@ See [DDL Safety Guide](./docs/DDL_SAFETY.md) for complete classification matrix 
 ### Destructive Operations (AdminDestructive)
 
 - `DROP TABLE`
-- `TRUNCATE TABLE`
 - `DROP DATABASE`
+
+`TRUNCATE TABLE` is `Destructive`, both as the `truncate_table` tool and inside a script.
 
 ### Example: Safe Column Addition
 

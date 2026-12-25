@@ -175,6 +175,8 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 
 `metadata`와 `read`는 읽기만 합니다. 나머지 다섯 클래스는 데이터나 스키마를 변경하며, 아래에서는 변경 클래스라고 부릅니다.
 
+저장된 행이나 문서를 삭제하는 모든 구문은 `write`가 아니라 `destructive`입니다: SQL `DELETE`(CTE 안이나 `MERGE` 동작인 경우 포함), MongoDB `deleteOne`, `deleteMany` 및 이에 해당하는 작업. 기본 제공 Write 정책처럼 `write`는 다루지만 `destructive`는 다루지 않는 정책은 이를 거부합니다. SQL Server는 더 엄격합니다: `SELECT`나 `WITH`로 시작하지 않는 구문은 단순 `DELETE`를 포함해 `admin`으로 분류됩니다.
+
 ### 정책이 결합되는 방식
 
 액터는 한 연결에서 직접 또는 역할을 통해 여러 정책을 가질 수 있습니다. 요청된 도구를 나열한 정책만 판단에 참여하며, 그중 가장 관대한 결정이 적용됩니다: Allow가 Ask보다, Ask가 Deny보다 우선합니다. 정책은 권한을 부여하는 것이며, Deny는 거부권이 아니라 권한이 없다는 뜻입니다. 따라서 어떤 정책이 한 클래스에 승인을 요구하더라도, 할당된 다른 정책이 이미 그 클래스를 허용한 액터는 막히지 않습니다. 한 클래스가 승인을 기다리게 하려면 액터에게 할당된 다른 어떤 정책도 그 클래스를 허용하지 않도록 하십시오.

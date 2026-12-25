@@ -145,7 +145,7 @@ fn keywords_inside_strings_comments_and_names_do_not_count() {
 fn ratings_name_the_statement_that_is_found() {
     assert_eq!(
         classify_tsql_execution("SELECT 1DELETE FROM t"),
-        ExecutionClassification::Write
+        ExecutionClassification::Destructive
     );
     assert_eq!(
         classify_tsql_execution("SELECT 1 DROP TABLE t"),
@@ -192,4 +192,30 @@ fn governance_rates_every_statement_of_an_unseparated_batch() {
             "{sql:?}"
         );
     }
+}
+
+#[test]
+fn a_delete_after_a_select_or_with_head_is_destructive() {
+    for sql in [
+        "WITH x AS (SELECT 1 a) DELETE FROM t",
+        "WITH x AS (SELECT 1 a) MERGE t USING x ON 1=1 WHEN MATCHED THEN DELETE;",
+        "SELECT 1 DELETE FROM t",
+        "SELECT 1; SELECT 2 DELETE FROM t",
+    ] {
+        assert_eq!(
+            classify_tsql_execution(sql),
+            ExecutionClassification::Destructive,
+            "{sql:?}"
+        );
+    }
+
+    assert_eq!(
+        classify_tsql_execution("WITH x AS (SELECT 1 a) INSERT INTO t SELECT a FROM x"),
+        ExecutionClassification::Write
+    );
+    // A statement head other than SELECT or WITH already rates above a delete.
+    assert_eq!(
+        classify_tsql_execution("DELETE FROM t"),
+        ExecutionClassification::Admin
+    );
 }

@@ -40,8 +40,6 @@ fn ordinary_ratings_are_unchanged() {
         &[
             "db.users.insertOne({\"a\": 1})",
             "db.users.updateOne({\"a\": 1}, {\"$set\": {\"a\": 2}})",
-            "db.users.deleteOne({\"a\": 1})",
-            "db.users.deleteMany({})",
         ],
         ExecutionClassification::Write,
     );
@@ -50,7 +48,12 @@ fn ordinary_ratings_are_unchanged() {
         ExecutionClassification::Read,
     );
     assert_rated(
-        &["db.dropDatabase()", "db.users.drop()"],
+        &[
+            "db.dropDatabase()",
+            "db.users.drop()",
+            "db.users.deleteOne({\"a\": 1})",
+            "db.users.deleteMany({})",
+        ],
         ExecutionClassification::Destructive,
     );
 }
