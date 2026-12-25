@@ -541,14 +541,13 @@ impl State {
             ("POST", ["envelopes", "read"]) => {
                 let ids: Vec<RecordId> =
                     serde_json::from_value(request.json()["record_ids"].clone()).unwrap();
-                let records: Vec<_> = ids
-                    .iter()
-                    .filter_map(|id| space.envelopes.get(id))
-                    .collect();
-                Reply::json(json!({ "records": records }))
+                envelope_answer(space, &ids)
             }
             ("POST", ["commits"]) if self.held.contains(&device) => {
                 Reply::error(429, "too_many_requests").header("Retry-After", "30")
+            }
+            ("POST", ["commits"]) if request.body.len() > ENVELOPE_BYTES => {
+                Reply::error(413, "body_too_large")
             }
             ("POST", ["commits"]) => self.push(request, space_id, device),
             ("POST", ["entries"]) => self.append_space(request, space_id, device),
@@ -659,6 +658,26 @@ impl State {
 
         Reply::json(json!({"identity_head": self.identity.head(), "spaces": spaces}))
     }
+}
+
+/// What a push may take, and an envelope answer.
+const ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The envelopes asked for, in that order, as many as one answer holds and at
+/// least one.
+fn envelope_answer(space: &ServerSpace, ids: &[RecordId]) -> Reply {
+    let mut size = 0;
+    let mut records = Vec::new();
+
+    for envelope in ids.iter().filter_map(|id| space.envelopes.get(id)) {
+        size += serde_json::to_vec(envelope).unwrap().len() + 1;
+        if size > ENVELOPE_BYTES && !records.is_empty() {
+            break;
+        }
+        records.push(envelope);
+    }
+
+    Reply::json(json!({ "records": records }))
 }
 
 fn moved(code: &str, head: Head) -> Reply {

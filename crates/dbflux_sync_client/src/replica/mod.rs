@@ -9,7 +9,7 @@ mod pull;
 #[cfg(test)]
 mod tests;
 
-use dbflux_sync_protocol::{AccountId, DeviceEntry, SpaceId};
+use dbflux_sync_protocol::{AccountId, DeviceEntry, RecordId, SpaceId};
 use dbflux_sync_verify::{Feed, IdentityChain, Revocation, SpaceChain};
 
 use crate::copy::{Broken, CopyStore, Marks, StoreError, Verified};
@@ -17,6 +17,7 @@ use crate::copy::{Broken, CopyStore, Marks, StoreError, Verified};
 pub use anchor::{Anchor, AnchorError};
 pub use budget::Bound;
 pub(crate) use budget::Budget;
+pub(crate) use envelopes::IDS_PER_REQUEST;
 pub use envelopes::{Envelopes, Unusable};
 pub use pull::{PullError, Pulled};
 
@@ -84,6 +85,15 @@ impl<S: CopyStore> Replica<S> {
             .spaces
             .get(space_id)
             .map(|space| (&space.chain, &space.feed))
+    }
+
+    /// The records of a space the verified feed has a version of.
+    pub(crate) fn record_ids(&self, space_id: &SpaceId) -> impl Iterator<Item = RecordId> + '_ {
+        self.held
+            .spaces
+            .get(space_id)
+            .into_iter()
+            .flat_map(|space| space.records.iter().copied())
     }
 
     /// The revocation of this device, if the copy verified one.

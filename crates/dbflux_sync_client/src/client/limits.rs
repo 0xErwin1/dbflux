@@ -27,3 +27,6 @@ pub(crate) const ENROLLMENT_REPLY: usize = 96 * KIB;
 pub(crate) const SMALL: usize = 4 * KIB;
 /// `recovery_keys_missing` lists keys of up to 256 spaces.
 pub(crate) const ERROR: usize = MIB;
+/// The envelopes of one push: the server takes a body of 16 MiB, and the commit
+/// with its 256 refs is under 64 KiB of it.
+pub(crate) const PUSH_ENVELOPES: usize = 16 * MIB - 64 * KIB;

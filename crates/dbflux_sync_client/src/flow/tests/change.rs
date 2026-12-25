@@ -14,7 +14,12 @@ use crate::{
     test_support::Reply,
 };
 
-fn begin(world: &World, machine: &Machine, words: &str, seen: bool) -> Result<Start, FlowError> {
+pub(super) fn begin(
+    world: &World,
+    machine: &Machine,
+    words: &str,
+    seen: bool,
+) -> Result<Start, FlowError> {
     start(
         machine.host(world),
         words,
@@ -25,7 +30,9 @@ fn begin(world: &World, machine: &Machine, words: &str, seen: bool) -> Result<St
 }
 
 /// Past the new words: what runs next, and the words.
-fn answered_words(shown: crate::flow::create::ShowWords<Changing>) -> (Changing, String) {
+pub(super) fn answered_words(
+    shown: crate::flow::create::ShowWords<Changing>,
+) -> (Changing, String) {
     let words = shown.words().unwrap().to_string();
     let check = shown.written();
     let answer = asked(&words, check.positions());
@@ -34,7 +41,7 @@ fn answered_words(shown: crate::flow::create::ShowWords<Changing>) -> (Changing,
     (changing, words)
 }
 
-fn changing(world: &World, machine: &Machine, old: &str) -> (Changing, String) {
+pub(super) fn changing(world: &World, machine: &Machine, old: &str) -> (Changing, String) {
     let Start::Ready(shown) = begin(world, machine, old, false).unwrap() else {
         panic!("expected new words");
     };
@@ -42,12 +49,16 @@ fn changing(world: &World, machine: &Machine, old: &str) -> (Changing, String) {
     answered_words(shown)
 }
 
-fn run(world: &World, machine: &Machine, changing: &mut Changing) -> Result<Changed, FlowError> {
+pub(super) fn run(
+    world: &World,
+    machine: &Machine,
+    changing: &mut Changing,
+) -> Result<Changed, FlowError> {
     changing.run(&mut machine.replica(world), &mut machine.session(world))
 }
 
 /// What a restart finds: no value of the change may live.
-fn pending(world: &World, machine: &Machine) -> Option<Changing> {
+pub(super) fn pending(world: &World, machine: &Machine) -> Option<Changing> {
     match resumed(machine.host(world)).unwrap() {
         Pending::Nothing => None,
         Pending::Change(changing) => Some(*changing),
@@ -88,7 +99,7 @@ fn assert_recovers(world: &World, words: &str) {
 
 /// The server answers `reply` to the next append of the identity chain and
 /// stores nothing of it.
-fn not_stored(world: &World, reply: Reply) {
+pub(super) fn not_stored(world: &World, reply: Reply) {
     let mut before = None;
     let mut once = Some(reply);
     world.tamper(move |state, request, answer| {
@@ -105,7 +116,7 @@ fn not_stored(world: &World, reply: Reply) {
 }
 
 /// What the server never stored arrives now.
-fn deliver_late(world: &World) {
+pub(super) fn deliver_late(world: &World) {
     let body = world
         .server
         .seen()
@@ -350,31 +361,6 @@ fn change_under_a_restart(left: usize, done: bool) -> bool {
     }
 
     world.cut_pending()
-}
-
-/// A flow store whose save number `at` fails, before or after it wrote.
-struct Flaky {
-    inner: Arc<MemoryFlows>,
-    saves: AtomicUsize,
-    at: usize,
-    wrote: bool,
-}
-
-impl FlowStore for Flaky {
-    fn load(&self) -> Result<Saved, StoreError> {
-        self.inner.load()
-    }
-
-    fn save(&self, base: &Saved, saved: &Saved) -> Result<(), StoreError> {
-        if self.saves.fetch_add(1, Ordering::SeqCst) != self.at {
-            return self.inner.save(base, saved);
-        }
-        if self.wrote {
-            self.inner.save(base, saved)?;
-        }
-
-        Err(StoreError::Failed("io".to_owned()))
-    }
 }
 
 /// Like [`changing`], with a store whose save number `at` fails.

@@ -14,6 +14,11 @@
 //! a restart, when [`resumed`] gives the change again. The table of cuts is in
 //! [`flow`](super).
 //!
+//! An outcome that asks for a rotation is saved as one by the save of
+//! [`Changing::close`] that forgets the change: see
+//! [`rotate`](super::rotate). So it is if the words of a change that was closed
+//! before its outcome are found in force by a later [`start`].
+//!
 //! Another entry at the place of the saved one means that it can never be
 //! stored. While the words are in memory it is signed again after that entry;
 //! otherwise the present words stay, as [`Words::Old`] says.
@@ -178,6 +183,17 @@ pub fn start<S: CopyStore>(
     earlier.retain(|change| change.may_be_stored(identity));
     if earlier.len() < listed {
         host.update(|saved| {
+            // Words of a stopped change that won: it may have been told that
+            // the old ones were seen.
+            let seen = saved
+                .stopped
+                .iter()
+                .filter(|change| change.plan.old_may_be_seen)
+                .find(|change| sets_words_in_force(&change.entry, identity))
+                .map(|change| change.entry.seq);
+            if let Some(seq) = seen {
+                saved.rotation.get_or_insert_default().account(seq);
+            }
             saved
                 .stopped
                 .retain(|change| change.may_be_stored(identity));
@@ -196,6 +212,7 @@ pub fn start<S: CopyStore>(
         stored: None,
         told,
         settled: false,
+        rotation: None,
         earlier,
         _running: running,
     };
@@ -229,6 +246,7 @@ pub fn resumed(host: Host) -> Result<Pending, FlowError> {
         stored: Some(record.entry),
         told: Vec::new(),
         settled: false,
+        rotation: None,
         earlier: saved.stopped,
         _running: running,
     })))
@@ -270,6 +288,9 @@ pub struct Changing {
     /// The keys last reported and not given up.
     told: Vec<LostKey>,
     settled: bool,
+    /// The seq of the entry that set the words in force, when the outcome asks
+    /// for a rotation.
+    rotation: Option<u64>,
     /// Changes closed before their outcome that the chain may still take, or
     /// whose words it has in force.
     earlier: Vec<ChangeRecord>,
@@ -304,11 +325,13 @@ impl Changing {
                 change.may_be_stored(identity) || sets_words_in_force(&change.entry, identity)
             });
             if let Some(words) = self.in_force(identity, revoked)? {
+                let rotation_due = self.rotation_due(words, identity);
+                self.rotation = rotation_due.then(|| self.set_at(identity)).flatten();
                 self.settled = true;
                 self.phrases = None;
                 return Ok(Changed {
                     words,
-                    rotation_due: self.rotation_due(words, identity),
+                    rotation_due,
                 });
             }
             if revoked {
@@ -383,6 +406,17 @@ impl Changing {
         }
     }
 
+    /// The seq of the entry, of this change or of an earlier one, that set the
+    /// words in force.
+    fn set_at(&self, identity: &IdentityChain) -> Option<u64> {
+        self.earlier
+            .iter()
+            .map(|change| &change.entry)
+            .chain(&self.entry)
+            .find(|entry| sets_words_in_force(entry, identity))
+            .map(|entry| entry.seq)
+    }
+
     #[cfg(test)]
     pub(crate) fn holds_phrase(&self) -> bool {
         self.phrases.is_some()
@@ -407,17 +441,24 @@ impl Changing {
     /// Forgets the change: after its outcome was shown, or because the person
     /// gives up. Before an outcome, a signed entry may still be stored, so both
     /// sets of words are to be kept, and the entry stays listed as stopped.
+    ///
+    /// An outcome that asks for a rotation is saved as one in the same save:
+    /// [`rotate::resumed`](super::rotate::resumed) gives it.
     pub fn close(self) -> Result<(), FlowError> {
-        let Some(entry) = &self.entry else {
+        if self.entry.is_none() && self.rotation.is_none() {
             return Ok(());
-        };
+        }
 
         self.host.update(|saved| {
-            let own = saved
-                .change
-                .take_if(|held| held.entry == *entry || Some(&held.entry) == self.stored.as_ref());
+            let own = saved.change.take_if(|held| {
+                Some(&held.entry) == self.entry.as_ref()
+                    || Some(&held.entry) == self.stored.as_ref()
+            });
             if !self.settled {
                 saved.stopped.extend(own);
+            }
+            if let Some(seq) = self.rotation {
+                saved.rotation.get_or_insert_default().account(seq);
             }
             Ok(())
         })
