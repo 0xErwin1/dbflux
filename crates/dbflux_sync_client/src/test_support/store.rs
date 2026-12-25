@@ -46,8 +46,13 @@ impl CopyStore for MemoryStore {
             return Err(StoreError::Changed);
         }
 
+        let wrote = !added.identity.is_empty()
+            || added
+                .spaces
+                .values()
+                .any(|space| !space.entries.is_empty() || !space.commits.is_empty());
         held.messages.append(added);
-        held.appends += 1;
+        held.appends += usize::from(wrote);
         Ok(())
     }
 }

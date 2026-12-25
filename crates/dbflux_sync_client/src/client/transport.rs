@@ -3,7 +3,7 @@ use std::{io::Read, time::Duration};
 use dbflux_sync_protocol::Origin;
 use reqwest::{
     Method,
-    blocking::Response,
+    blocking::{Request, Response},
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER},
     redirect::Policy,
 };
@@ -119,7 +119,7 @@ impl Client {
         Ok(())
     }
 
-    fn exchange(&self, call: Call<'_>) -> Result<Response, ApiError> {
+    pub(crate) fn request(&self, call: Call<'_>) -> Result<Request, ApiError> {
         let url = format!("{}{}", self.origin.as_str(), call.path);
         let mut request = self.http.request(call.method, url).timeout(self.deadline);
 
@@ -135,7 +135,13 @@ impl Client {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
 
-        request.send().map_err(|error| {
+        request.build().map_err(|_| ApiError::Request)
+    }
+
+    fn exchange(&self, call: Call<'_>) -> Result<Response, ApiError> {
+        let request = self.request(call)?;
+
+        self.http.execute(request).map_err(|error| {
             ApiError::Network(if error.is_timeout() {
                 NetworkFault::Timeout
             } else {

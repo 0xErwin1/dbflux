@@ -1,7 +1,9 @@
 //! One device's verified copy of an account, and how it grows.
 
 mod anchor;
+mod budget;
 mod envelopes;
+mod paging;
 mod pull;
 
 #[cfg(test)]
@@ -13,6 +15,8 @@ use dbflux_sync_verify::{Feed, IdentityChain, Revocation, SpaceChain};
 use crate::copy::{Broken, CopyStore, Marks, StoreError, Verified};
 
 pub use anchor::{Anchor, AnchorError};
+pub use budget::Bound;
+pub(crate) use budget::Budget;
 pub use envelopes::{Envelopes, Unusable};
 pub use pull::{PullError, Pulled};
 
@@ -30,6 +34,7 @@ pub struct Replica<S> {
     store: S,
     device: DeviceEntry,
     anchor: Option<Anchor>,
+    budget: Budget,
     held: Verified,
     marks: Marks,
 }
@@ -54,6 +59,7 @@ impl<S: CopyStore> Replica<S> {
             store,
             device,
             anchor,
+            budget: Budget::default(),
             held,
             marks: saved.marks(),
         })

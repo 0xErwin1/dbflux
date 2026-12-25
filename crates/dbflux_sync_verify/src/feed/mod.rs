@@ -91,16 +91,43 @@ impl Feed {
         space: &SpaceChain,
         identity: &IdentityChain,
     ) -> Result<(), Error> {
+        let staged = self.stage_batch(commits, space, identity)?;
+        self.check_reached(&staged.commits, identity)?;
+        self.keep(staged, space, identity);
+
+        Ok(())
+    }
+
+    /// Applies one page of a feed that arrives in several. Every rule holds
+    /// except that the feed may still end below a cutoff, so that a bad page is
+    /// refused when it arrives. Until [`Feed::apply`] has accepted the feed
+    /// after the last page, even with no commits, nothing of it may be used or
+    /// kept (README check 6).
+    pub fn apply_page(
+        &mut self,
+        commits: &[Commit],
+        space: &SpaceChain,
+        identity: &IdentityChain,
+    ) -> Result<(), Error> {
+        let staged = self.stage_batch(commits, space, identity)?;
+        self.keep(staged, space, identity);
+
+        Ok(())
+    }
+
+    fn stage_batch(
+        &self,
+        commits: &[Commit],
+        space: &SpaceChain,
+        identity: &IdentityChain,
+    ) -> Result<Staged, Error> {
         self.check_bound(space, identity)?;
 
         for commit in commits {
             commit.validate().map_err(malformed(SUBJECT, commit.seq))?;
         }
 
-        let staged = self.stage(commits, space, identity)?;
-        self.keep(staged, space, identity);
-
-        Ok(())
+        self.stage(commits, space, identity)
     }
 
     /// The server's side: whether one commit and all its envelopes are accepted,
@@ -143,6 +170,7 @@ impl Feed {
         push.validate()
             .map_err(malformed(SUBJECT, push.commit.seq))?;
         let staged = self.stage(std::slice::from_ref(&push.commit), space, identity)?;
+        self.check_reached(&staged.commits, identity)?;
 
         if let Some(commit) = staged.commits.first() {
             for envelope in &push.records {
@@ -194,7 +222,8 @@ impl Feed {
             self.stage_commit(&mut staged, commit, space, identity)?;
         }
 
-        self.check_against_cutoffs(&staged.commits, space, identity)?;
+        space.verify_cutoffs(identity, space.len())?;
+        self.verify_cutoffs(&staged.commits, identity, self.applied.len())?;
 
         Ok(staged)
     }
@@ -272,7 +301,7 @@ impl Feed {
         Ok(())
     }
 
-    /// Everything a new state must satisfy against the known cutoffs, including
+    /// Everything a state must satisfy against the known cutoffs, including
     /// reaching each of them.
     fn check_against_cutoffs(
         &self,
@@ -282,7 +311,14 @@ impl Feed {
     ) -> Result<(), Error> {
         space.verify_cutoffs(identity, space.len())?;
         self.verify_cutoffs(staged, identity, self.applied.len())?;
+        self.check_reached(staged, identity)
+    }
 
+    fn check_reached(
+        &self,
+        staged: &[AppliedCommit],
+        identity: &IdentityChain,
+    ) -> Result<(), Error> {
         let head = staged
             .last()
             .or_else(|| self.applied.last())

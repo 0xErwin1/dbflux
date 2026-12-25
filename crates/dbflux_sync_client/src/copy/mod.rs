@@ -56,14 +56,6 @@ impl Messages {
             held.commits.extend_from_slice(&space.commits);
         }
     }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.identity.is_empty()
-            && self
-                .spaces
-                .values()
-                .all(|space| space.entries.is_empty() && space.commits.is_empty())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -82,7 +74,8 @@ pub trait CopyStore {
 
     /// Appends what one pull accepted, all of it or nothing. It fails with
     /// [`StoreError::Changed`] unless the store holds exactly `base`, checked in
-    /// the same transaction as the writes.
+    /// the same transaction as the writes. Every pull that ends well calls it,
+    /// also with nothing to add, and relies on that comparison.
     fn append(&self, base: &Marks, added: &Messages) -> Result<(), StoreError>;
 }
 

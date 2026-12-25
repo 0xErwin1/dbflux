@@ -1,7 +1,7 @@
 //! An account as an honest server holds it, and the client side of one device.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -57,6 +57,12 @@ pub(crate) struct State {
     recovery: String,
     sessions: HashMap<String, LoginSigner>,
     issued: u64,
+    /// Challenges given out and not used yet.
+    challenges: BTreeSet<[u8; 32]>,
+    /// Devices whose writes are refused for now.
+    pub(crate) held: BTreeSet<DeviceId>,
+    /// Recovery sessions that appended their one entry.
+    spent: BTreeSet<String>,
 }
 
 pub(crate) fn device_id(device: u8) -> DeviceId {
@@ -97,6 +103,9 @@ impl State {
             recovery: recovery.words().to_string(),
             sessions: HashMap::new(),
             issued: 0,
+            challenges: BTreeSet::new(),
+            held: BTreeSet::new(),
+            spent: BTreeSet::new(),
         }
     }
 
@@ -140,8 +149,49 @@ impl State {
     }
 
     fn apply_identity(&mut self, entry: IdentityEntry) {
+        match &entry.op {
+            IdentityOp::RevokeDevice { device_id, .. } => {
+                let revoked = LoginSigner::ActiveDevice(*device_id);
+                self.sessions.retain(|_, signer| *signer != revoked);
+            }
+            IdentityOp::SetRecovery { .. } => self
+                .sessions
+                .retain(|_, signer| !matches!(signer, LoginSigner::Recovery(_))),
+            _ => {}
+        }
         self.identity.extend(&entry).unwrap();
         self.entries.push(entry);
+    }
+
+    /// An entry that adds a new device, signed by a device or by recovery, not
+    /// applied.
+    pub(crate) fn addition(&mut self, signer: Option<u8>, device: u8) -> IdentityEntry {
+        let keys = DeviceKeys::generate().unwrap();
+        self.keys.insert(device, keys.export().to_string());
+        let op = IdentityOp::AddDevice {
+            device: self.device_entry(device),
+        };
+
+        match signer {
+            Some(signer) => self.identity_entry(signer, op),
+            None => self.recovery_entry(op),
+        }
+    }
+
+    fn recovery_entry(&self, op: IdentityOp) -> IdentityEntry {
+        let head = self.identity.head();
+        let unsigned = UnsignedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Recovery,
+            created_at_ms: 0,
+            op,
+        };
+        let signature = self
+            .recovery_keys()
+            .sign(&unsigned.signature_input(&self.account_id).unwrap());
+
+        unsigned.with_signature(signature)
     }
 
     pub(crate) fn add_device(&mut self, device: u8) {
@@ -153,22 +203,8 @@ impl State {
 
     /// Adds a device as the holder of the recovery phrase does.
     pub(crate) fn add_device_by_recovery(&mut self, device: u8) {
-        let keys = DeviceKeys::generate().unwrap();
-        self.keys.insert(device, keys.export().to_string());
-        let head = self.identity.head();
-        let unsigned = UnsignedIdentityEntry {
-            seq: head.seq + 1,
-            prev: head.hash,
-            signer: Signer::Recovery,
-            created_at_ms: 0,
-            op: IdentityOp::AddDevice {
-                device: self.device_entry(device),
-            },
-        };
-        let signature = self
-            .recovery_keys()
-            .sign(&unsigned.signature_input(&self.account_id).unwrap());
-        self.apply_identity(unsigned.with_signature(signature));
+        let entry = self.addition(None, device);
+        self.apply_identity(entry);
     }
 
     /// The laptop sets a new recovery phrase.
@@ -397,9 +433,26 @@ impl State {
         space.log.push(push);
     }
 
+    fn challenge(&mut self) -> Reply {
+        self.issued += 1;
+        let mut challenge = [0; 32];
+        challenge[..8].copy_from_slice(&self.issued.to_be_bytes());
+        self.challenges.insert(challenge);
+
+        Reply::json(json!({
+            "account_id": self.account_id,
+            "challenge": Challenge::new(challenge),
+        }))
+    }
+
+    /// The first attempt uses a challenge up, valid or not.
     fn login(&mut self, request: &Request, origin: &dbflux_sync_protocol::Origin) -> Reply {
         let login: Login = serde_json::from_slice(&request.body).unwrap();
-        let Ok(signer) = verify_login(&login, origin, &self.identity) else {
+        let known = self.challenges.remove(login.challenge.as_bytes());
+        let Some(signer) = verify_login(&login, origin, &self.identity)
+            .ok()
+            .filter(|_| known)
+        else {
             return Reply::error(401, "login_failed");
         };
         self.issued += 1;
@@ -415,60 +468,150 @@ impl State {
 
     fn answer(&mut self, request: &Request, origin: &dbflux_sync_protocol::Origin) -> Reply {
         match (request.method.as_str(), request.segments().as_slice()) {
-            ("POST", ["v1", "challenges"]) => Reply::json(json!({
-                "account_id": self.account_id,
-                "challenge": Challenge::new([3; 32]),
-            })),
+            ("POST", ["v1", "challenges"]) => self.challenge(),
             ("POST", ["v1", "sessions"]) => self.login(request, origin),
             _ => self.answer_session(request),
         }
     }
 
     fn answer_session(&mut self, request: &Request) -> Reply {
-        let signer = request
-            .bearer
-            .as_ref()
-            .and_then(|token| self.sessions.get(token))
+        let token = request.bearer.clone().unwrap_or_default();
+        let signer = self
+            .sessions
+            .get(&token)
             .and_then(|signer| signer.now(&self.identity));
         let Some(signer) = signer else {
             return Reply::error(401, "session_required");
         };
-        let segments = request.segments();
 
-        if let ("GET", ["v1", "identity"]) = (request.method.as_str(), segments.as_slice()) {
-            return page("entries", &self.entries, request.after());
-        }
-        if !matches!(signer, LoginSigner::ActiveDevice(_)) {
-            return Reply::error(403, "not_allowed");
-        }
-
-        match (request.method.as_str(), segments.as_slice()) {
+        match (request.method.as_str(), request.segments().as_slice()) {
+            ("GET", ["v1", "identity"]) => page("entries", &self.entries, request.after()),
+            _ if matches!(signer, LoginSigner::RevokedDevice(_)) => {
+                Reply::error(403, "not_allowed")
+            }
+            ("POST", ["v1", "identity"]) => self.append(request, signer, token),
             ("GET", ["v1", "heads"]) => self.heads(),
-            ("GET", ["v1", "spaces", space, "entries"]) => {
-                page("entries", &self.space(space).entries, request.after())
-            }
-            ("GET", ["v1", "spaces", space, "commits"]) => {
-                let commits: Vec<_> = self
-                    .space(space)
-                    .log
-                    .iter()
-                    .map(|push| push.commit.clone())
-                    .collect();
-                page("commits", &commits, request.after())
-            }
-            ("POST", ["v1", "spaces", space, "envelopes", "read"]) => {
-                let ids: Vec<RecordId> =
-                    serde_json::from_value(request.json()["record_ids"].clone()).unwrap();
-                let held = &self.space(space).envelopes;
-                let records: Vec<_> = ids.iter().filter_map(|id| held.get(id)).collect();
-                Reply::json(json!({ "records": records }))
+            ("GET", ["v1", "spaces", space, "entries"]) => match self.space(space) {
+                Some(space) => page("entries", &space.entries, request.after()),
+                None => Reply::error(404, "not_found"),
+            },
+            (method, ["v1", "spaces", space, rest @ ..]) => {
+                let LoginSigner::ActiveDevice(device) = signer else {
+                    return Reply::error(403, "not_allowed");
+                };
+                let Some(space_id) = self.space_id(space) else {
+                    return Reply::error(404, "not_found");
+                };
+                self.answer_records(request, method, space_id, rest, device)
             }
             _ => Reply::error(404, "not_found"),
         }
     }
 
-    fn space(&self, text: &str) -> &ServerSpace {
-        &self.spaces[&SpaceId::new(Uuid::parse_str(text).unwrap())]
+    /// The routes of a space that only an active device may use.
+    fn answer_records(
+        &mut self,
+        request: &Request,
+        method: &str,
+        space_id: SpaceId,
+        rest: &[&str],
+        device: DeviceId,
+    ) -> Reply {
+        let space = &self.spaces[&space_id];
+
+        match (method, rest) {
+            ("GET", ["commits"]) => {
+                let commits: Vec<_> = space.log.iter().map(|push| push.commit.clone()).collect();
+                page("commits", &commits, request.after())
+            }
+            ("POST", ["envelopes", "read"]) => {
+                let ids: Vec<RecordId> =
+                    serde_json::from_value(request.json()["record_ids"].clone()).unwrap();
+                let records: Vec<_> = ids
+                    .iter()
+                    .filter_map(|id| space.envelopes.get(id))
+                    .collect();
+                Reply::json(json!({ "records": records }))
+            }
+            ("POST", ["commits"]) if self.held.contains(&device) => {
+                Reply::error(429, "too_many_requests").header("Retry-After", "30")
+            }
+            ("POST", ["commits"]) => self.push(request, space_id, device),
+            _ => Reply::error(404, "not_found"),
+        }
+    }
+
+    fn push(&mut self, request: &Request, space_id: SpaceId, device: DeviceId) -> Reply {
+        let push: CommitPush = serde_json::from_slice(&request.body).unwrap();
+        if push.commit.author.device_id != device {
+            return Reply::error(403, "not_allowed");
+        }
+        let space = self.spaces.get_mut(&space_id).unwrap();
+
+        match space.feed.apply_push(&push, &space.chain, &self.identity) {
+            Ok(()) => {
+                for envelope in &push.records {
+                    space.envelopes.insert(envelope.record_id, envelope.clone());
+                }
+                space.log.push(push);
+                Reply::new(204, "")
+            }
+            Err(dbflux_sync_verify::Error::NotNext { .. }) => {
+                moved("head_moved", space.feed.head())
+            }
+            Err(dbflux_sync_verify::Error::SpaceSeqNotHead { .. }) => {
+                moved("space_head_moved", space.chain.head())
+            }
+            Err(_) => Reply::error(422, "rejected"),
+        }
+    }
+
+    /// `POST /v1/identity`: at most 32 active devices unless recovery adds one,
+    /// which it does once per session.
+    fn append(&mut self, request: &Request, signer: LoginSigner, token: String) -> Reply {
+        let entry: IdentityEntry = serde_json::from_value(request.json()["entry"].clone()).unwrap();
+        let adds = matches!(entry.op, IdentityOp::AddDevice { .. });
+        let by_recovery = matches!(signer, LoginSigner::Recovery(_));
+        let own = match signer {
+            LoginSigner::ActiveDevice(device_id) => entry.signer == Signer::Device { device_id },
+            LoginSigner::Recovery(_) => entry.signer == Signer::Recovery && adds,
+            LoginSigner::RevokedDevice(_) => false,
+        };
+
+        if !own || (by_recovery && self.spent.contains(&token)) {
+            return Reply::error(403, "not_allowed");
+        }
+        if adds && !by_recovery && self.identity.active_devices().count() >= 32 {
+            return Reply::error(422, "account_full");
+        }
+        let spaces: Vec<_> = self
+            .spaces
+            .values()
+            .map(|space| (&space.chain, &space.feed))
+            .collect();
+
+        match self.identity.check_server_entry(&entry, &spaces) {
+            Ok(()) => {
+                if by_recovery {
+                    self.spent.insert(token);
+                }
+                self.apply_identity(entry);
+                Reply::new(204, "")
+            }
+            Err(dbflux_sync_verify::Error::NotNext { .. }) => {
+                moved("head_moved", self.identity.head())
+            }
+            Err(_) => Reply::error(422, "rejected"),
+        }
+    }
+
+    fn space_id(&self, text: &str) -> Option<SpaceId> {
+        let space_id = SpaceId::new(Uuid::parse_str(text).ok()?);
+        self.spaces.contains_key(&space_id).then_some(space_id)
+    }
+
+    fn space(&self, text: &str) -> Option<&ServerSpace> {
+        self.space_id(text).map(|space_id| &self.spaces[&space_id])
     }
 
     fn heads(&self) -> Reply {
@@ -486,6 +629,13 @@ impl State {
 
         Reply::json(json!({"identity_head": self.identity.head(), "spaces": spaces}))
     }
+}
+
+fn moved(code: &str, head: Head) -> Reply {
+    Reply::new(
+        409,
+        serde_json::to_vec(&json!({"error": code, "head": head})).unwrap(),
+    )
 }
 
 fn page<T: serde::Serialize>(name: &str, list: &[T], after: u64) -> Reply {

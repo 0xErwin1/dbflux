@@ -3,12 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dbflux_sync_protocol::{Commit, Head, IdentityEntry, SpaceEntry, SpaceHeads, SpaceId};
+use dbflux_sync_protocol::{Head, IdentityEntry, SpaceHeads, SpaceId};
 use dbflux_sync_verify::{Error, Revocation};
 
-use super::{AnchorError, Replica};
+use super::{
+    AnchorError, Bound, Replica,
+    budget::Meter,
+    paging::{next_page, read_pages},
+};
 use crate::{
-    client::{Heads, PAGE_ITEMS},
+    client::Heads,
     copy::{Broken, Chain, CopyStore, Messages, SpaceMessages, StoreError, Verified},
     error::{ApiError, Refusal, ServerFault},
     session::Session,
@@ -51,6 +55,9 @@ pub enum PullError {
     /// Nothing was stored.
     #[error(transparent)]
     Anchor(#[from] AnchorError),
+    /// The pull was stopped at one of its bounds. Nothing was stored.
+    #[error("the pull was stopped at its bound of {0:?}, nothing was stored")]
+    OverBudget(Bound),
     #[error("the server showed what breaks a rule: {0}")]
     Refused(#[from] Broken),
 }
@@ -60,38 +67,46 @@ fn beyond_the_api() -> PullError {
 }
 
 impl<S: CopyStore> Replica<S> {
-    /// Takes what the server has beyond the copy, or nothing at all. After
-    /// [`StoreError::Changed`] another writer was first: open the copy again.
+    /// Takes what the server has beyond the copy, or nothing at all. A pull
+    /// that ends well has found the store still holding what this replica read
+    /// from it. After [`StoreError::Changed`] another writer was first: open the
+    /// copy again.
     pub fn pull(&mut self, session: &mut Session) -> Result<Pulled, PullError> {
         if let Some(revocation) = self.revocation() {
-            return Ok(Pulled::Revoked(revocation.clone()));
+            let revocation = revocation.clone();
+            self.store.append(&self.marks, &Messages::default())?;
+            return Ok(Pulled::Revoked(revocation));
         }
         if self.held.identity.is_none() && self.anchor.is_none() {
             return Err(PullError::NoAnchor);
         }
 
+        let mut meter = Meter::new(self.budget);
         let heads = match session.heads() {
             Ok(heads) => heads,
             Err(error @ ApiError::Refused(Refusal::NotAllowed)) => {
-                return self.ask_why_not_allowed(session, error);
+                return self.ask_why_not_allowed(session, meter, error);
             }
             Err(error) => return Err(error.into()),
         };
         self.check_heads(&heads)?;
 
         let mut next = self.held.clone();
+        let identity = read_pages(
+            &mut meter,
+            Chain::Identity,
+            self.marks.identity,
+            heads.identity_head.seq,
+            |after| session.identity_entries(after),
+            |page| {
+                next.extend_identity(page)
+                    .map_err(|broken| self.judge(broken))
+            },
+        )?;
         let mut added = Messages {
-            identity: collect(
-                Chain::Identity,
-                self.marks.identity,
-                heads.identity_head.seq,
-                |entry: &IdentityEntry| entry.seq,
-                |after| session.identity_entries(after),
-            )?,
+            identity,
             spaces: BTreeMap::new(),
         };
-        next.extend_identity(&added.identity)
-            .map_err(|broken| self.judge(broken))?;
         next.check_device(&self.device)?;
         reaches(
             Chain::Identity,
@@ -106,12 +121,10 @@ impl<S: CopyStore> Replica<S> {
         }
 
         for space in &heads.spaces {
-            let messages = self.fetch_space(session, space)?;
+            let messages = self.read_space(session, &mut meter, &mut next, space)?;
             added.spaces.insert(space.space_id, messages);
         }
 
-        next.extend_spaces(&added.spaces)
-            .map_err(|broken| self.judge(broken))?;
         self.check_cutoff_spaces(&next, &added.identity)?;
         check_reached(&next, &heads)?;
         self.keep(next, added)?;
@@ -166,9 +179,12 @@ impl<S: CopyStore> Replica<S> {
         Ok(())
     }
 
-    fn fetch_space(
+    /// The space chain to its head, then the feed to its head.
+    fn read_space(
         &self,
         session: &mut Session,
+        meter: &mut Meter,
+        next: &mut Verified,
         heads: &SpaceHeads,
     ) -> Result<SpaceMessages, PullError> {
         let space_id = heads.space_id;
@@ -179,22 +195,35 @@ impl<S: CopyStore> Replica<S> {
             .copied()
             .unwrap_or_default();
 
-        Ok(SpaceMessages {
-            entries: collect(
-                Chain::Space(space_id),
-                entries_held,
-                heads.space_head.seq,
-                |entry: &SpaceEntry| entry.seq,
-                |after| session.space_entries(space_id, after),
-            )?,
-            commits: collect(
-                Chain::Feed(space_id),
-                commits_held,
-                heads.feed_head.seq,
-                |commit: &Commit| commit.seq,
-                |after| session.commits(space_id, after),
-            )?,
-        })
+        let entries = read_pages(
+            meter,
+            Chain::Space(space_id),
+            entries_held,
+            heads.space_head.seq,
+            |after| session.space_entries(space_id, after),
+            |page| {
+                next.extend_entries(space_id, page)
+                    .map_err(|broken| self.judge(broken))
+            },
+        )?;
+        next.finish_chain(space_id)
+            .map_err(|broken| self.judge(broken))?;
+
+        let commits = read_pages(
+            meter,
+            Chain::Feed(space_id),
+            commits_held,
+            heads.feed_head.seq,
+            |after| session.commits(space_id, after),
+            |page| {
+                next.extend_commits(space_id, page)
+                    .map_err(|broken| self.judge(broken))
+            },
+        )?;
+        next.finish_feed(space_id)
+            .map_err(|broken| self.judge(broken))?;
+
+        Ok(SpaceMessages { entries, commits })
     }
 
     /// A first new message that does not link to the last one held is another
@@ -239,17 +268,15 @@ impl<S: CopyStore> Replica<S> {
             anchor.check(&self.device, added.identity.first(), &next)?;
         }
 
-        if !added.is_empty() {
-            self.store.append(&self.marks, &added)?;
+        // Also with nothing to add: the store compares the marks either way.
+        self.store.append(&self.marks, &added)?;
 
-            self.marks.identity += added.identity.len() as u64;
-            for (space_id, space) in &added.spaces {
-                let held = self.marks.spaces.entry(*space_id).or_default();
-                held.0 += space.entries.len() as u64;
-                held.1 += space.commits.len() as u64;
-            }
+        self.marks.identity += added.identity.len() as u64;
+        for (space_id, space) in &added.spaces {
+            let held = self.marks.spaces.entry(*space_id).or_default();
+            held.0 += space.entries.len() as u64;
+            held.1 += space.commits.len() as u64;
         }
-
         self.held = next;
         Ok(())
     }
@@ -268,32 +295,29 @@ impl<S: CopyStore> Replica<S> {
     fn ask_why_not_allowed(
         &mut self,
         session: &mut Session,
+        mut meter: Meter,
         refusal: ApiError,
     ) -> Result<Pulled, PullError> {
-        let mut entries = Vec::new();
+        let mut next = self.held.clone();
+        let mut added = Messages::default();
         let mut after = self.marks.identity;
 
         while after < MAX_IDENTITY_ENTRIES {
-            let page = session.identity_entries(after)?;
+            let page = next_page(
+                &mut meter,
+                Chain::Identity,
+                after,
+                MAX_IDENTITY_ENTRIES,
+                |after| session.identity_entries(after),
+            )?;
             if page.is_empty() {
                 break;
             }
-            for entry in page {
-                if entry.seq != after + 1 {
-                    return Err(PullError::Contradiction(Chain::Identity));
-                }
-                after += 1;
-                entries.push(entry);
-            }
+            next.extend_identity(&page)
+                .map_err(|broken| self.judge(broken))?;
+            after += page.len() as u64;
+            added.identity.extend(page);
         }
-
-        let mut next = self.held.clone();
-        next.extend_identity(&entries)
-            .map_err(|broken| self.judge(broken))?;
-        let added = Messages {
-            identity: entries,
-            spaces: BTreeMap::new(),
-        };
 
         if next.revocation(&self.device.device_id).is_none() {
             return Err(refusal.into());
@@ -324,43 +348,6 @@ fn never_back(
     }
 
     Ok(())
-}
-
-/// The messages from `from` up to the head at `to`, page by page. What a server
-/// gives above it was written since and waits for the next pull.
-fn collect<T>(
-    chain: Chain,
-    from: u64,
-    to: u64,
-    seq: impl Fn(&T) -> u64,
-    mut fetch: impl FnMut(u64) -> Result<Vec<T>, ApiError>,
-) -> Result<Vec<T>, PullError> {
-    let mut collected = Vec::new();
-    let mut at = from;
-
-    while at < to {
-        let page = fetch(at)?;
-
-        if page.len() > PAGE_ITEMS {
-            return Err(beyond_the_api());
-        }
-        if page.is_empty() {
-            return Err(PullError::Behind(chain));
-        }
-
-        for message in page {
-            if at == to {
-                break;
-            }
-            if seq(&message) != at + 1 {
-                return Err(PullError::Contradiction(chain));
-            }
-            at += 1;
-            collected.push(message);
-        }
-    }
-
-    Ok(collected)
 }
 
 fn reaches(

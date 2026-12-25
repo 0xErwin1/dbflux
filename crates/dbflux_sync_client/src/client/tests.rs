@@ -7,9 +7,12 @@ use dbflux_sync_protocol::{
 };
 use uuid::Uuid;
 
-use super::{COMMIT_PAGE, Client, IDENTITY_PAGE, PAGE_ITEMS};
+use reqwest::Method;
+use zeroize::Zeroizing;
+
+use super::{COMMIT_PAGE, Call, Client, IDENTITY_PAGE, PAGE_ITEMS, Token};
 use crate::{
-    ApiError, ChallengeFor, NetworkFault, ServerFault,
+    ApiError, ChallengeFor, NetworkFault, NewAccount, ServerFault,
     test_support::{Reply, TestServer},
 };
 
@@ -221,4 +224,54 @@ fn a_loopback_server_is_not_reached_through_a_proxy() {
 
     assert!(status.success());
     assert!(proxy.seen().is_empty());
+}
+
+#[test]
+fn the_token_travels_as_a_sensitive_header() {
+    let client = Client::new(Origin::new("http://127.0.0.1:1").unwrap()).unwrap();
+    let token = Token(Zeroizing::new("t0".to_owned()));
+    let call = Call::new(Method::GET, "/v1/heads").token(&token);
+
+    let request = client.request(call).unwrap();
+
+    let header = &request.headers()["authorization"];
+    assert!(header.is_sensitive());
+    assert_eq!(header.to_str().unwrap(), "Bearer t0");
+    assert_eq!(request.url().as_str(), "http://127.0.0.1:1/v1/heads");
+}
+
+#[test]
+fn an_account_created_under_another_id_is_a_fault() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let server = TestServer::start(move |_| Reply::new(201, format!(r#"{{"account_id":"{id}"}}"#)));
+    let genesis = IdentityEntry {
+        seq: 1,
+        prev: Hash::ZERO,
+        signer: Signer::Recovery,
+        created_at_ms: 0,
+        op: IdentityOp::RevokeDevice {
+            device_id: DeviceId::new(Uuid::from_u128(1)),
+            wipe: false,
+            cutoffs: Vec::new(),
+        },
+        signature: Signature::new([0; 64]),
+    };
+    let create = |account_id| {
+        client(&server).create_account(&NewAccount {
+            invite: "invite",
+            email: "a@example.com",
+            account_id,
+            genesis: &genesis,
+            space_id: SpaceId::new(Uuid::from_u128(2)),
+            space_entries: &[],
+            key_wraps: &[],
+        })
+    };
+    let asked = AccountId::new(id.parse().unwrap());
+
+    assert_eq!(create(asked), Ok(asked));
+    assert_eq!(
+        create(AccountId::new(Uuid::from_u128(3))),
+        Err(ApiError::Server(ServerFault::Unexpected))
+    );
 }

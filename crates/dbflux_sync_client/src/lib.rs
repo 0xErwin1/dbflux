@@ -23,6 +23,6 @@ pub use client::{
 pub use copy::{Broken, Chain, CopyStore, Marks, Messages, SpaceMessages, StoreError};
 pub use error::{ApiError, Moved, NetworkFault, Refusal, ServerFault, SpaceKeys};
 pub use replica::{
-    Anchor, AnchorError, Envelopes, OpenError, PullError, Pulled, Replica, Unusable,
+    Anchor, AnchorError, Bound, Envelopes, OpenError, PullError, Pulled, Replica, Unusable,
 };
 pub use session::{Session, SignerKeys};

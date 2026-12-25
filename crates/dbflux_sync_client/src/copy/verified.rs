@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use dbflux_sync_protocol::{AccountId, DeviceEntry, DeviceId, IdentityEntry, IdentityOp, SpaceId};
+use dbflux_sync_protocol::{
+    AccountId, Commit, DeviceEntry, DeviceId, IdentityEntry, IdentityOp, SpaceEntry, SpaceId,
+};
 use dbflux_sync_verify::{Error, Feed, IdentityChain, Revocation, SpaceChain};
 
 use super::{Broken, Chain, Messages, SpaceMessages};
@@ -19,6 +21,15 @@ pub(crate) struct Verified {
     pub(crate) account_id: AccountId,
     pub(crate) identity: Option<IdentityChain>,
     pub(crate) spaces: BTreeMap<SpaceId, Space>,
+}
+
+/// A space without the entry that creates it.
+fn no_entries() -> Error {
+    Error::NotNext {
+        subject: dbflux_sync_verify::Subject::SpaceEntry,
+        expected: 1,
+        found: 0,
+    }
 }
 
 fn broken(chain: Chain) -> impl Fn(Error) -> Broken {
@@ -101,49 +112,89 @@ impl Verified {
         Ok(())
     }
 
-    /// Extends every space in `added`, which names all those held, also with
-    /// nothing new: each is judged against the whole identity chain, so a
-    /// revocation reaches all of them.
-    pub(crate) fn extend_spaces(
-        &mut self,
-        added: &BTreeMap<SpaceId, SpaceMessages>,
-    ) -> Result<(), Broken> {
-        let Some(identity) = &self.identity else {
-            return match added.keys().next() {
-                Some(space_id) => Err(broken(Chain::Space(*space_id))(Error::NotNext {
-                    subject: dbflux_sync_verify::Subject::IdentityEntry,
-                    expected: 1,
-                    found: 0,
-                })),
-                None => Ok(()),
-            };
-        };
-        for (&space_id, messages) in added {
-            let mut space = match self.spaces.remove(&space_id) {
-                Some(mut space) => {
-                    space
-                        .chain
-                        .extend(&messages.entries, identity)
-                        .map_err(broken(Chain::Space(space_id)))?;
-                    space
-                }
-                None => {
-                    let chain = SpaceChain::open(space_id, &messages.entries, identity)
-                        .map_err(broken(Chain::Space(space_id)))?;
-                    Space {
-                        feed: Feed::new(&chain),
-                        chain,
-                    }
-                }
-            };
-            space
-                .feed
-                .apply(&messages.commits, &space.chain, identity)
-                .map_err(broken(Chain::Feed(space_id)))?;
-            self.spaces.insert(space_id, space);
+    /// A saved space, or all of one: the chain, then the feed.
+    fn extend_spaces(&mut self, saved: &BTreeMap<SpaceId, SpaceMessages>) -> Result<(), Broken> {
+        for (&space_id, messages) in saved {
+            if messages.entries.is_empty() {
+                return Err(broken(Chain::Space(space_id))(no_entries()));
+            }
+            self.extend_entries(space_id, &messages.entries)?;
+            self.finish_chain(space_id)?;
+            self.extend_commits(space_id, &messages.commits)?;
+            self.finish_feed(space_id)?;
         }
 
         Ok(())
+    }
+
+    /// One page of a space chain. A cutoff above it is not reached yet: see
+    /// [`Verified::finish_chain`].
+    pub(crate) fn extend_entries(
+        &mut self,
+        space_id: SpaceId,
+        entries: &[SpaceEntry],
+    ) -> Result<(), Broken> {
+        let chain = broken(Chain::Space(space_id));
+        let identity = self.identity.as_ref().ok_or_else(|| chain(no_entries()))?;
+
+        match self.spaces.get_mut(&space_id) {
+            Some(space) => space.chain.extend_page(entries, identity),
+            None => SpaceChain::open_page(space_id, entries, identity).map(|opened| {
+                let feed = Feed::new(&opened);
+                self.spaces.insert(
+                    space_id,
+                    Space {
+                        chain: opened,
+                        feed,
+                    },
+                );
+            }),
+        }
+        .map_err(chain)
+    }
+
+    /// After the last page of a space chain, also one with no new entries: it is
+    /// judged against the whole identity chain, so a revocation reaches all. A
+    /// space the server listed without any entry is left out, and its head is
+    /// then not reached.
+    pub(crate) fn finish_chain(&mut self, space_id: SpaceId) -> Result<(), Broken> {
+        let (Some(space), Some(identity)) = (self.spaces.get_mut(&space_id), &self.identity) else {
+            return Ok(());
+        };
+
+        space
+            .chain
+            .extend(&[], identity)
+            .map_err(broken(Chain::Space(space_id)))
+    }
+
+    /// One page of a feed, once the space chain is finished.
+    pub(crate) fn extend_commits(
+        &mut self,
+        space_id: SpaceId,
+        commits: &[Commit],
+    ) -> Result<(), Broken> {
+        let feed = broken(Chain::Feed(space_id));
+        let (Some(space), Some(identity)) = (self.spaces.get_mut(&space_id), &self.identity) else {
+            return Err(feed(no_entries()));
+        };
+
+        space
+            .feed
+            .apply_page(commits, &space.chain, identity)
+            .map_err(feed)
+    }
+
+    /// After the last page of a feed: every cutoff must be reached.
+    pub(crate) fn finish_feed(&mut self, space_id: SpaceId) -> Result<(), Broken> {
+        let (Some(space), Some(identity)) = (self.spaces.get_mut(&space_id), &self.identity) else {
+            return Ok(());
+        };
+
+        space
+            .feed
+            .apply(&[], &space.chain, identity)
+            .map_err(broken(Chain::Feed(space_id)))
     }
 
     /// A revocation names a cutoff for every space of the account, so each one

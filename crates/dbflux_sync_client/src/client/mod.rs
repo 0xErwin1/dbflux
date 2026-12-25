@@ -11,9 +11,8 @@ mod tests;
 use dbflux_sync_protocol::{AccountId, Login, RequestId, SealedEnrollment};
 use reqwest::Method;
 use serde::Deserialize;
-use zeroize::Zeroizing;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ServerFault};
 
 pub(crate) use limits::*;
 pub(crate) use token::Token;
@@ -39,8 +38,13 @@ impl Client {
 
     pub fn create_account(&self, account: &NewAccount<'_>) -> Result<AccountId, ApiError> {
         let call = Call::new(Method::POST, "/v1/accounts").body(account)?;
-        self.send::<Created>(call.limit(SMALL))
-            .map(|created| created.account_id)
+        let created = self.send::<Created>(call.limit(SMALL))?;
+
+        if created.account_id != account.account_id {
+            return Err(ApiError::Server(ServerFault::Unexpected));
+        }
+
+        Ok(created.account_id)
     }
 
     pub fn challenge(&self, whom: &ChallengeFor<'_>) -> Result<Challenged, ApiError> {
@@ -50,8 +54,9 @@ impl Client {
 
     pub(crate) fn log_in(&self, login: &Login) -> Result<Token, ApiError> {
         let call = Call::new(Method::POST, "/v1/sessions").body(login)?;
-        self.send::<SessionAnswer>(call.limit(SMALL))
-            .map(|answer| Token(Zeroizing::new(answer.token)))
+        let answer = self.send::<SessionAnswer>(call.limit(SMALL))?;
+
+        Token::parse(answer.token).ok_or(ApiError::Server(ServerFault::Unexpected))
     }
 
     pub fn put_enrollment_request(&self, request: &SealedEnrollment) -> Result<(), ApiError> {
