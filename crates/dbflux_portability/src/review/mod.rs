@@ -163,26 +163,53 @@ fn review_local_access(
         })
         .collect();
 
-    if let Some(auth_ref) = &entry.auth_ref {
+    let bundled = |id: &str| bundle_auth_profiles.iter().find(|auth| auth.local_id == id);
+    let direct = match &entry.auth_ref {
+        Some(auth_ref) => Some(format!("{} ({})", auth_ref.name, auth_ref.provider_id)),
+        None => entry
+            .auth_profile_local_id
+            .as_deref()
+            .and_then(bundled)
+            .map(describe_auth_profile),
+    };
+    if let Some(text) = direct {
         lines.push(LocalAccessReview {
             key: "auth_profile".to_string(),
             access: LocalAccess::AuthProfile,
-            text: shorten(&format!("{} ({})", auth_ref.name, auth_ref.provider_id)),
+            text: shorten(&text),
         });
     }
 
     if let Some(AccessEntry::Managed { params, .. }) = &entry.access
         && let Some(id) = params.get(MANAGED_AUTH_PROFILE)
-        && !bundle_auth_profiles.iter().any(|auth| &auth.local_id == id)
     {
+        let text = bundled(id).map_or_else(|| id.clone(), describe_auth_profile);
         lines.push(LocalAccessReview {
             key: MANAGED_AUTH_PROFILE.to_string(),
             access: LocalAccess::AuthProfile,
-            text: shorten(id),
+            text: shorten(&text),
         });
     }
 
     lines
+}
+
+/// The provider of a bundle's auth profile and what it is set to use.
+fn describe_auth_profile(auth: &AuthEntry) -> String {
+    let mut fields: Vec<String> = auth
+        .fields
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    fields.sort_unstable();
+
+    let profile = format!("{} ({})", auth.name, auth.provider_id);
+    if fields.is_empty() {
+        profile
+    } else {
+        format!("{profile}: {}", fields.join(", "))
+    }
 }
 
 fn shorten(text: &str) -> String {

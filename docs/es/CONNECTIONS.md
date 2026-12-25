@@ -538,10 +538,13 @@ lista antes de guardar nada:
 - Los **campos que se ejecutan al conectar**, como Init SQL y el catálogo
   DuckLake de DuckDB, se listan con su texto, recortado si es largo. El
   controlador declara cuáles son.
-- Los **perfiles de autenticación locales** que el paquete vincula por sí mismo
-  (un perfil de AWS nombrado en un campo de la conexión, en los ajustes de
-  acceso o como referencia) se listan por nombre. Un perfil que eliges tú en el
-  diálogo de importación no necesita otro permiso.
+- Se listan los **perfiles de autenticación** que el paquete vincula por sí
+  mismo: uno local nombrado en un campo de la conexión, en los ajustes de acceso
+  o como referencia, y uno que trae el propio paquete, mostrado con su proveedor
+  y sus ajustes, porque puede nombrar credenciales que ya están en esta máquina.
+  El perfil del paquete se importa en ambos casos y no hace nada hasta que algo
+  lo usa. Un perfil que eliges tú en el diálogo de importación no necesita otro
+  permiso.
 
 Debajo de cada lista, una casilla permite que esa conexión los use. Está
 desmarcada por defecto. Una conexión que no permitas se importa igualmente, sin

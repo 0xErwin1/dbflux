@@ -512,10 +512,12 @@ before anything is saved:
 - **Fields that run on connect**, such as DuckDB's Init SQL and DuckLake
   catalog, are listed with their text, shortened when it is long. The driver
   declares which fields these are.
-- **Local auth profiles** the bundle binds by itself (an AWS profile named in a
-  connection field, in the access settings or as a reference) are listed by
-  name. A profile you pick yourself in the import dialog needs no further
-  permission.
+- **Auth profiles** the bundle binds by itself are listed: a local one named in
+  a connection field, in the access settings or as a reference, and one the
+  bundle brings, shown with its provider and settings, because it can name
+  credentials already on this machine. The bundle's auth profile is imported
+  either way and does nothing until something uses it. A profile you pick
+  yourself in the import dialog needs no further permission.
 
 Under each list, a checkbox allows that connection to use them. It is unchecked
 by default. A connection you do not allow is still imported, without any of

@@ -891,7 +891,7 @@ fn review_entry(
     let picked_later = plan.required_resolutions.iter().any(|resolution| {
         resolution.owner_local_id == entry.local_id && resolution.field == "auth_profile"
     });
-    if picked_later {
+    if picked_later && entry.auth_ref.is_some() {
         review
             .local_access
             .retain(|line| line.key != "auth_profile");

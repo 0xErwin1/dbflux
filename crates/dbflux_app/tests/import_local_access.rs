@@ -461,3 +461,84 @@ fn a_field_that_takes_a_driver_default_is_not_reported_as_empty() {
         )]
     );
 }
+
+/// S26: an auth profile the bundle brings can name credentials of this machine,
+/// so binding a connection to it needs permission too.
+#[test]
+fn bundle_auth_profiles_are_bound_only_when_allowed() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    let auth = "\n[[auth_profiles]]\nlocal_id = \"a\"\nname = \"Team\"\n\
+                provider_id = \"aws-shared-credentials\"\nenabled = true\n\
+                [auth_profiles.fields]\nprofile_name = \"default\"\n";
+    let server = [
+        ("host", "h"),
+        ("port", "5432"),
+        ("user", "u"),
+        ("database", "d"),
+    ];
+    let direct = "auth_profile_local_id = \"a\"\n";
+    let managed = "[connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
+                   [connections.access.params]\ninstance_id = \"i-1\"\nauth_profile_id = \"a\"\n";
+
+    for allowed in [false, true] {
+        let allowed_indexes: &[usize] = if allowed { &[0] } else { &[] };
+
+        let name = format!("direct-{allowed}");
+        let entry = connection("c", &name, "postgres", "Postgres", &server, "").replacen(
+            "driver_id",
+            &format!("{direct}driver_id"),
+            1,
+        );
+        let outcome = run(&mut state, &(entry + auth), allowed_indexes);
+        assert_eq!(
+            profile(&state, &name).auth_profile_id.is_some(),
+            allowed,
+            "{name}"
+        );
+        assert_eq!(format!("{outcome:?}").contains("auth_profile"), !allowed);
+        assert!(outcome.succeeded.contains(&"Team".to_string()));
+
+        let name = format!("managed-bundle-{allowed}");
+        let entry = connection("c", &name, "postgres", "Postgres", &server, managed);
+        let outcome = run(&mut state, &(entry + auth), allowed_indexes);
+        let access = format!("{:?}", profile(&state, &name).access_kind);
+        assert_eq!(access.contains("auth_profile_id"), allowed, "{access}");
+        assert!(access.contains("i-1"));
+        assert_eq!(format!("{outcome:?}").contains("auth_profile_id"), !allowed);
+    }
+}
+
+/// S26: the preview names the provider and the profile the binding would use.
+#[test]
+fn the_preview_lists_a_binding_to_a_bundle_auth_profile() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = state_at(&directory.path().join("dbflux.db"));
+    let auth = "\n[[auth_profiles]]\nlocal_id = \"a\"\nname = \"Team\\n\"\n\
+                provider_id = \"aws-shared-credentials\"\nenabled = true\n\
+                [auth_profiles.fields]\nprofile_name = \"default\"\n";
+    let entry = connection("c", "n", "postgres", "Postgres", &[("host", "h")], "").replacen(
+        "driver_id",
+        "auth_profile_local_id = \"a\"\ndriver_id",
+        1,
+    );
+    let text = format!("{HEAD}{entry}{auth}");
+    let parsed = import::parse(text.as_bytes()).expect("parse");
+    let destination = DestSnapshot {
+        auth_profiles: vec![],
+        ssh_tunnels: vec![],
+        proxies: vec![],
+        connections: vec![],
+    };
+    let plan = import::plan(&parsed, &destination);
+
+    let summary = dbflux_app::portability::confirm_summary(&parsed, &plan, state.drivers());
+
+    assert_eq!(summary.reviews.len(), 1);
+    let line = &summary.reviews[0].local_access[0];
+    assert_eq!(line.key, "auth_profile");
+    assert_eq!(
+        line.text,
+        "Team\\u{a} (aws-shared-credentials): profile_name=default"
+    );
+}

@@ -664,7 +664,17 @@ pub fn apply(
         {
             omitted.push("auth_profile".to_string());
         }
-        if bind_managed_auth_profile(&mut access_kind, &parsed.bundle, &id_map, allowed) {
+        // A profile the bundle brings can name credentials of this machine.
+        if !allowed
+            && conn_entry.auth_ref.is_none()
+            && let Some(local_id) = &conn_entry.auth_profile_local_id
+            && brings_auth_profile(&parsed.bundle, local_id)
+            && !picked_existing(choices, local_id)
+            && auth_profile_id.take().is_some()
+        {
+            omitted.push("auth_profile".to_string());
+        }
+        if bind_managed_auth_profile(&mut access_kind, &parsed.bundle, &id_map, choices, allowed) {
             omitted.push(MANAGED_AUTH_PROFILE.to_string());
         }
 
@@ -815,13 +825,29 @@ fn malformed_refs(conn: &crate::bundle::ConnectionEntry) -> Vec<String> {
 /// Managed-access parameter naming the auth profile to sign in with.
 pub(crate) const MANAGED_AUTH_PROFILE: &str = "auth_profile_id";
 
+fn brings_auth_profile(bundle: &crate::bundle::Bundle, local_id: &str) -> bool {
+    bundle
+        .auth_profiles
+        .iter()
+        .any(|auth| auth.local_id == local_id)
+}
+
+/// Whether the user replaced this bundle entry with a profile of their own.
+fn picked_existing(choices: &ResolutionChoices, local_id: &str) -> bool {
+    matches!(
+        choices.conflict_choices.get(local_id),
+        Some(ConflictChoice::Reuse | ConflictChoice::MapTo(_))
+    )
+}
+
 /// Points the managed-access auth parameter at the profile the bundle carries,
-/// or drops one that names a profile of this machine unless `allowed`. Returns
-/// whether it was dropped.
+/// or drops it unless the connection is `allowed` or the user picked the
+/// profile. Returns whether it was dropped.
 fn bind_managed_auth_profile(
     access_kind: &mut Option<dbflux_core::AccessKind>,
     bundle: &crate::bundle::Bundle,
     id_map: &HashMap<String, Uuid>,
+    choices: &ResolutionChoices,
     allowed: bool,
 ) -> bool {
     let Some(dbflux_core::AccessKind::Managed { params, .. }) = access_kind else {
@@ -830,15 +856,16 @@ fn bind_managed_auth_profile(
     let Some(id) = params.get(MANAGED_AUTH_PROFILE).cloned() else {
         return false;
     };
+    let bundled = brings_auth_profile(bundle, &id);
 
-    if bundle.auth_profiles.iter().any(|auth| auth.local_id == id)
-        && let Some(new_id) = id_map.get(&id)
-    {
-        params.insert(MANAGED_AUTH_PROFILE.to_string(), new_id.to_string());
-        return false;
+    if !allowed && !(bundled && picked_existing(choices, &id)) {
+        return params.remove(MANAGED_AUTH_PROFILE).is_some();
     }
 
-    !allowed && params.remove(MANAGED_AUTH_PROFILE).is_some()
+    if bundled && let Some(new_id) = id_map.get(&id) {
+        params.insert(MANAGED_AUTH_PROFILE.to_string(), new_id.to_string());
+    }
+    false
 }
 
 /// Whether resolving `value_ref` reads something the bundle does not carry: the
