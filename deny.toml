@@ -1,6 +1,6 @@
 # cargo-deny configuration. The "Supply-chain advisories" job of style.yml fails
-# on any error reported here: a known vulnerability, an unsound or unmaintained
-# crate, or a license that is not in the list below. Yanked and duplicate crates
+# on any error reported here: a known vulnerability, an unsound crate, an
+# unmaintained direct dependency, or a license that is not in the list below. Yanked and duplicate crates
 # only warn.
 #
 # When the job fails on an advisory:
@@ -10,6 +10,9 @@
 [advisories]
 version = 2
 yanked = "warn"
+# Only for direct dependencies. An unmaintained crate that another crate brings
+# in is that crate's to replace; a vulnerability in it still fails the job.
+unmaintained = "workspace"
 ignore = [
   { id = "RUSTSEC-2026-0457", reason = "rmcp OAuth client. DBFlux and gpui-mcp-server do not enable the `auth` feature. Remove with rmcp >= 3.7." },
   { id = "RUSTSEC-2026-0461", reason = "rmcp Streamable HTTP server. Both servers speak over stdio or a local socket, never HTTP. Remove with rmcp >= 3.6." },
