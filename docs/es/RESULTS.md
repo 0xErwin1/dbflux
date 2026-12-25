@@ -387,7 +387,8 @@ Cada archivo se llama `<schema>.<table>.<extension>`. Los separadores de ruta,
 en `_`, un nombre de dispositivo de Windows como `CON` recibe el prefijo `_`, y
 dos tablas que compartirían un nombre de archivo se numeran `-2`, `-3`, ...; el
 manifiesto registra el nombre que recibió cada archivo. Al importar una carpeta
-se rechaza un manifiesto que nombre un archivo que no esté directamente en ella.
+solo se aceptan nombres de archivo simples en el manifiesto: se rechaza una
+entrada con una ruta, una letra de unidad o un nombre de dispositivo de Windows.
 
 Los valores por defecto escriben exactamente lo que escribían las versiones
 anteriores. El manifiesto registra las opciones que dieron forma a un archivo,

@@ -35,8 +35,9 @@ pub fn safe_launch_file_name(name: &str, fallback: &str) -> String {
     safe_file_name(&without_metacharacters, fallback)
 }
 
-/// Windows reserves these whatever extension follows them.
-fn is_windows_device(name: &str) -> bool {
+/// Whether Windows takes `name` for a device, which it does whatever extension
+/// follows it.
+pub fn is_windows_device(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()

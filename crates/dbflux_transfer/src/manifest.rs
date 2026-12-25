@@ -111,6 +111,7 @@ fn is_plain_file_name(name: &str) -> bool {
         && !name.contains(['/', '\\'])
         && !name.contains(char::is_control)
         && !has_drive_prefix
+        && !dbflux_core::is_windows_device(name)
 }
 
 #[cfg(test)]
@@ -339,6 +340,10 @@ mod tests {
             ".",
             "",
             "a\0b",
+            "CON",
+            "aux",
+            "NUL.csv",
+            "COM1.csv",
         ] {
             let error = read_with_file("outside", file).expect_err(file);
 

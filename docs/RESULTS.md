@@ -355,7 +355,8 @@ Each file is named `<schema>.<table>.<extension>`. Path separators, `:` and
 control characters in a schema or table name become `_`, a Windows device name
 such as `CON` gets a `_` prefix, and two tables that would share a file name are
 numbered `-2`, `-3`, ...; the manifest records the name each file got. Importing
-a folder refuses a manifest that names a file anywhere but directly inside it.
+a folder accepts only plain file names in the manifest: an entry with a path, a
+drive letter or a Windows device name is refused.
 
 The defaults write exactly what earlier versions wrote. The manifest records
 the options that shaped a file, so importing the folder reads it back the same

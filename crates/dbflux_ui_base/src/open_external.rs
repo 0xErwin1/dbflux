@@ -10,59 +10,30 @@ use dbflux_core::LogErr;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
 
-/// Directory holding files downloaded only so they can be opened by an
-/// external application. It is private to this run of DBFlux and scoped under
-/// the OS temp dir so the platform's own cleanup eventually reclaims it.
+/// A new directory for one file downloaded only so an external application can
+/// open it. Every call creates its own, private to this user and scoped under
+/// the OS temp dir so the platform's own cleanup eventually reclaims it: two
+/// files never share a path, and nothing planted by someone else is reused.
 pub fn external_open_dir() -> Result<PathBuf, String> {
-    static RUN_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-    let mut run_dir = RUN_DIR.lock().unwrap_or_else(PoisonError::into_inner);
-
-    if let Some(dir) = run_dir.as_deref().filter(|dir| is_private_dir(dir)) {
-        return Ok(dir.to_path_buf());
-    }
-
     let dir = std::env::temp_dir().join(format!("dbflux-open-{}", uuid::Uuid::new_v4()));
     create_private_dir(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-    *run_dir = Some(dir.clone());
 
     Ok(dir)
 }
 
-/// Fails when `dir` already exists, so nothing planted there is ever reused.
+/// Fails when `dir` already exists.
+#[cfg(unix)]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
+    use std::os::unix::fs::DirBuilderExt;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-
-        builder.mode(0o700);
-    }
-
-    builder.create(dir)
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
 }
 
-/// A temp cleaner may remove the directory during a run, after which another
-/// user could put something else under its name.
-fn is_private_dir(dir: &Path) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
-        return false;
-    };
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700
-    }
-
-    #[cfg(not(unix))]
-    {
-        metadata.is_dir()
-    }
+/// Fails when `dir` already exists. The temp dir is already per user here.
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
 }
 
 /// The operating system whose rules decide what runs as a program.
@@ -75,43 +46,58 @@ enum HostSystem {
 
 /// Extensions Windows runs rather than shows, besides those in `PATHEXT`.
 const WINDOWS_PROGRAM_EXTENSIONS: &[&str] = &[
+    "ahk",
     "appinstaller",
     "application",
     "appref-ms",
     "appx",
     "appxbundle",
     "bat",
+    "chm",
     "cmd",
     "com",
     "cpl",
+    "diagcab",
     "exe",
     "gadget",
+    "hlp",
     "hta",
     "inf",
     "jar",
+    "jnlp",
     "js",
     "jse",
+    "library-ms",
     "lnk",
     "msc",
     "msi",
     "msix",
     "msixbundle",
     "msp",
+    "msu",
     "pif",
     "ps1",
     "py",
+    "pyc",
     "pyw",
+    "pyz",
+    "pyzw",
     "reg",
     "scf",
     "scr",
+    "search-ms",
+    "searchconnector-ms",
     "settingcontent-ms",
+    "sh",
     "url",
     "vb",
     "vbe",
     "vbs",
+    "vsto",
     "ws",
     "wsf",
     "wsh",
+    "xll",
 ];
 
 /// Whether this system would execute a file of this name when asked to open it.
@@ -140,8 +126,14 @@ fn runs_as_program_on(file_name: &str, system: HostSystem, pathext: &str) -> boo
     };
 
     match system {
-        HostSystem::Linux => listed(&["desktop"]),
-        HostSystem::MacOs => listed(&["app", "command", "fileloc", "terminal", "tool"]),
+        // Wine and Java register themselves as handlers for their programs.
+        HostSystem::Linux => listed(&[
+            "bat", "cmd", "com", "desktop", "exe", "jar", "jnlp", "lnk", "msi", "scr",
+        ]),
+        HostSystem::MacOs => listed(&[
+            "app", "command", "fileloc", "inetloc", "jar", "jnlp", "mpkg", "pkg", "terminal",
+            "tool", "webloc",
+        ]),
         HostSystem::Windows => {
             listed(WINDOWS_PROGRAM_EXTENSIONS)
                 || pathext.split(';').any(|entry| {
@@ -239,11 +231,10 @@ mod tests {
     use super::{HostSystem, external_open_dir, runs_as_program_on};
 
     #[test]
-    fn external_open_dir_is_private_random_and_stable_within_a_run() {
+    fn every_opened_file_gets_its_own_private_directory() {
         let dir = external_open_dir().expect("scratch directory");
 
-        assert_eq!(external_open_dir().expect("scratch directory"), dir);
-        assert_ne!(dir, std::env::temp_dir().join("dbflux-open"));
+        assert_ne!(external_open_dir().expect("scratch directory"), dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -284,6 +275,19 @@ mod tests {
         assert!(runs_as_program_on("a.Desktop", HostSystem::Linux, ""));
         assert!(runs_as_program_on("a.app", HostSystem::MacOs, ""));
         assert!(runs_as_program_on("a.command", HostSystem::MacOs, ""));
+    }
+
+    #[test]
+    fn files_run_by_common_handlers_are_refused() {
+        for name in ["a.exe", "report.bat", "a.msi", "a.lnk", "a.jar"] {
+            assert!(runs_as_program_on(name, HostSystem::Linux, ""), "{name}");
+        }
+        for name in ["a.sh", "a.pyz", "a.pyzw", "a.pyc", "a.chm", "a.xll"] {
+            assert!(runs_as_program_on(name, HostSystem::Windows, ""), "{name}");
+        }
+        for name in ["a.inetloc", "a.webloc", "a.jar", "a.pkg"] {
+            assert!(runs_as_program_on(name, HostSystem::MacOs, ""), "{name}");
+        }
     }
 
     #[test]

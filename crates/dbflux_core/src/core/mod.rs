@@ -20,7 +20,7 @@ pub use error_position::{
     StatementLocator, byte_offset_to_line_column, char_position_to_byte_offset,
 };
 pub use execution_session::ExecutionSessionScope;
-pub use file_name::{safe_file_name, safe_launch_file_name};
+pub use file_name::{is_windows_device, safe_file_name, safe_launch_file_name};
 pub use log_err::LogErr;
 pub use shutdown::{ShutdownCoordinator, ShutdownPhase};
 pub use task::{

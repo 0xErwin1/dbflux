@@ -18,6 +18,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use unicode_normalization::UnicodeNormalization;
+
 use dbflux_core::{CancelToken, Connection, TransferColumn};
 use dbflux_export::FormatOptions;
 
@@ -130,7 +132,8 @@ fn table_file_names(tables: &[ExportTable], format: FileFormat) -> Vec<String> {
 }
 
 /// `name`, numbered `-2`, `-3`, ... while it is taken. Case is ignored, as the
-/// default macOS and Windows filesystems ignore it.
+/// default macOS and Windows filesystems ignore it, and so is how an accented
+/// letter is composed, as macOS ignores that too.
 fn claim_file_name(name: String, format: FileFormat, taken: &mut HashSet<String>) -> String {
     let extension = format.extension();
     let stem = name
@@ -141,7 +144,7 @@ fn claim_file_name(name: String, format: FileFormat, taken: &mut HashSet<String>
 
     let mut candidate = name;
     let mut number = 1_usize;
-    while !taken.insert(candidate.to_lowercase()) {
+    while !taken.insert(candidate.to_lowercase().nfc().collect()) {
         number += 1;
         candidate = format!("{stem}-{number}.{extension}");
     }
@@ -1077,6 +1080,16 @@ mod tests {
 
         assert_eq!(files, ["a_b-3.csv", "a_b.csv", "A_B-2.csv", "a_b-4.csv"]);
         assert_each_file_holds_its_table(&output, &files, &names);
+        std::fs::remove_dir_all(&output).ok();
+    }
+
+    #[test]
+    fn composed_and_decomposed_letters_do_not_share_a_file() {
+        let output = scratch("unicode");
+
+        let files = export_named(&[(None, "caf\u{e9}"), (None, "cafe\u{301}")], &output);
+
+        assert_eq!(files, ["caf\u{e9}.csv", "cafe\u{301}-2.csv"]);
         std::fs::remove_dir_all(&output).ok();
     }
 
