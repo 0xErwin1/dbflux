@@ -28,6 +28,11 @@ use crate::{
     session::Session,
 };
 
+/// A push of at most this many bytes that did not arrive is not made smaller:
+/// its size is not what stopped it, and each commit takes a place of the space
+/// for ever.
+const SMALL_PUSH: usize = 128 * 1024;
+
 /// A write the server took, and the heads of its space before it.
 pub(super) struct Wrote {
     space_id: SpaceId,
@@ -234,7 +239,7 @@ impl Writer<'_> {
         match session.push(space_id, &push) {
             Ok(()) => Ok(wrote),
             // A slow link sends less at a time: the next pull says what arrived.
-            Err(ApiError::Network(_)) if push.records.len() > 1 => {
+            Err(ApiError::Network(_)) if push.records.len() > 1 && size > SMALL_PUSH => {
                 seen.most = Some(size / 2);
                 Ok(None)
             }

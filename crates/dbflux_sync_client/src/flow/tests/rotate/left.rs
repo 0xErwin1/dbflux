@@ -398,25 +398,45 @@ fn sent(world: &World) -> Vec<usize> {
         .collect()
 }
 
+/// The size of the content of a record that takes more than 128 KiB when it is
+/// sent.
+const LARGE: usize = 100_000;
+
 /// Eight records of one size, in one commit.
-fn eight() -> (World, Machine) {
+fn eight(size: usize) -> (World, Machine) {
     let (world, laptop, _) = account();
     let writer = Writer::of(&world, &laptop);
+    let body = vec![7; size];
     let names: Vec<String> = (0..8).map(|number| format!("n{number}")).collect();
     let records: Vec<_> = names
         .iter()
-        .map(|name| (name.as_str(), Write::Body(b"x")))
+        .map(|name| (name.as_str(), Write::Body(&body)))
         .collect();
     writer.write(&world, &records);
 
     (world, laptop)
 }
 
+/// The next push breaks its connection and is not stored.
+fn break_the_next_push(world: &World) {
+    let mut before: Option<State> = None;
+    let mut once = true;
+    world.tamper(move |state, request, reply| {
+        if once && request.method == "POST" && request.path.ends_with("/commits") {
+            once = false;
+            *state = before.clone().unwrap();
+            return Reply::dropped();
+        }
+        before = Some(state.clone());
+        reply
+    });
+}
+
 #[test]
 fn a_push_that_does_not_arrive_in_time_is_followed_by_smaller_ones() {
-    let (world, laptop) = eight();
+    let (world, laptop) = eight(LARGE);
     // Room for two of the records, not for four.
-    world.state().limits.slow_above = Some(3000);
+    world.state().limits.slow_above = Some(300_000);
     let space = world.space_of();
     let before = rotated_keys(&world.state(), space);
     let held = read(&world, &laptop);
@@ -431,18 +451,8 @@ fn a_push_that_does_not_arrive_in_time_is_followed_by_smaller_ones() {
 
 #[test]
 fn a_push_whose_connection_breaks_is_followed_by_a_smaller_one() {
-    let (world, laptop) = eight();
-    let mut before: Option<State> = None;
-    let mut once = true;
-    world.tamper(move |state, request, reply| {
-        if once && request.method == "POST" && request.path.ends_with("/commits") {
-            once = false;
-            *state = before.clone().unwrap();
-            return Reply::dropped();
-        }
-        before = Some(state.clone());
-        reply
-    });
+    let (world, laptop) = eight(LARGE);
+    break_the_next_push(&world);
 
     let done = rotate(&world, &laptop);
 
@@ -450,9 +460,46 @@ fn a_push_whose_connection_breaks_is_followed_by_a_smaller_one() {
     assert_eq!(sent(&world)[..2], [8, 4]);
 }
 
+/// Every commit takes a place of the space for ever, so a bad connection does
+/// not make one of each record.
+#[test]
+fn a_small_push_whose_connection_breaks_is_not_made_smaller() {
+    let (world, laptop) = eight(1);
+    break_the_next_push(&world);
+    let mut rotating = begin(&world, &laptop, Scope::Account).unwrap();
+
+    let error = run(&world, &laptop, &mut rotating).unwrap_err();
+
+    assert_eq!(error.remedy(), Remedy::TryAgain);
+    assert_eq!(run(&world, &laptop, &mut rotating), Ok(Rotated::default()));
+    assert_eq!(sent(&world), [8, 8]);
+}
+
+#[test]
+fn a_chain_with_one_place_left_still_has_its_records_sealed_again() {
+    let (world, laptop, _, _) = filled();
+    let space = world.space_of();
+    let room = world.state().spaces[&space].entries.len() + 1;
+    let mut before: Option<State> = None;
+    world.tamper(move |state, _, reply| {
+        if state.spaces[&space].entries.len() > room {
+            *state = before.clone().unwrap();
+            return Reply::error(422, "space_full");
+        }
+        before = Some(state.clone());
+        reply
+    });
+
+    let error = rotate(&world, &laptop).unwrap_err();
+
+    assert_eq!(error.remedy(), Remedy::MakeRoom);
+    let newest = records_key(&world);
+    assert_eq!(under_keys(&world.state(), space), [newest].into());
+}
+
 #[test]
 fn a_push_of_one_record_that_does_not_arrive_ends_the_run() {
-    let (world, laptop) = eight();
+    let (world, laptop) = eight(LARGE);
     world.state().limits.slow_above = Some(100);
     let mut rotating = begin(&world, &laptop, Scope::Account).unwrap();
 

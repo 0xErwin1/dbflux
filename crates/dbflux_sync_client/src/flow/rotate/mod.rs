@@ -4,7 +4,7 @@
 //! the new keys of every space with their wraps to every active device and to
 //! recovery, seals every record again under the new records key, byte for byte,
 //! and only then retires the old keys. The record-ids key stays. A space whose
-//! chain takes no new key stops the run only after the others have theirs.
+//! chain takes no new key stops the run only after all the rest is done.
 //!
 //! Only public data is saved, and no counter: what is old is read in the
 //! verified chains and feeds, so [`resumed`] goes on after a restart. A change
@@ -194,7 +194,7 @@ impl Rotating {
     /// Goes on until nothing is left that can be done, as its last pull read
     /// it. `on_progress` is told after each pull. After an error, run it again:
     /// [`ApiError::Wait`] says when. A push that does not arrive is followed by
-    /// smaller ones, down to one record.
+    /// smaller ones, unless it was small.
     pub fn run<S: CopyStore>(
         &mut self,
         replica: &mut Replica<S>,
@@ -224,12 +224,12 @@ impl Rotating {
                 left,
             } = plan(replica, &record, &held, &seen)?;
             on_progress(progress);
-            // The other spaces have their new keys by now.
-            if !seen.full.is_empty() && !matches!(step, Some(Step::Introduce(..))) {
-                return Err(ApiError::Refused(Refusal::SpaceFull).into());
-            }
-
             let Some(step) = step else {
+                // All that a space with no place for a new key still takes is
+                // done.
+                if !seen.full.is_empty() {
+                    return Err(ApiError::Refused(Refusal::SpaceFull).into());
+                }
                 let planned = all_heads(replica);
                 wrap_missing(&self.host, replica, session)?;
                 // The plan is of what was read before the last wraps.
