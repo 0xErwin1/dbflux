@@ -1143,6 +1143,7 @@ jobs:
       ARCH: ${{ matrix.arch }}
       RPM_ARCH: ${{ matrix.rpm_arch }}
       CHANNEL: ${{ inputs.channel }}
+      VERSION: ${{ inputs.version }}
 
     steps:
       - name: Checkout repository
@@ -1165,21 +1166,21 @@ jobs:
           cp /tmp/artifacts/unsigned-"$PLATFORM"/* dist/
 
       # The files come from jobs that ran third-party code. Anything missing or
-      # extra stops here, so nothing unexpected is signed or published.
+      # extra stops here, so nothing unexpected is signed or published. The
+      # names are spelled out instead of globbed: a file named like an option
+      # (`--eval=...rpm`) would reach the signing tools next to the key.
       - name: Check the files to sign
         run: |
           set -euo pipefail
-          shopt -s nullglob
           cd dist
           case "$PLATFORM" in
             linux-*)
-              debs=(*.deb)
-              rpms=(*.rpm)
-              if [ "${#debs[@]}" -ne 1 ] || [ "${#rpms[@]}" -ne 1 ]; then
-                echo "::error::Expected exactly one .deb and one .rpm, found: ${debs[*]} ${rpms[*]}"
-                exit 1
-              fi
-              expected=("dbflux-linux-$ARCH.tar.gz" "dbflux-$RPM_ARCH.AppImage" "${debs[0]}" "${rpms[0]}")
+              package=dbflux
+              if [ "$CHANNEL" = "nightly" ]; then package=dbflux-nightly; fi
+              expected=(
+                "dbflux-linux-$ARCH.tar.gz" "dbflux-$RPM_ARCH.AppImage"
+                "${package}_${VERSION}_linux_$ARCH.deb" "$package-$VERSION-1.$RPM_ARCH.rpm"
+              )
               # RC publishes no zsync sidecar.
               zsync="dbflux-$RPM_ARCH.AppImage.zsync"
               if [ "$CHANNEL" != "rc" ] || [ -f "$zsync" ]; then
@@ -1201,6 +1202,23 @@ jobs:
             echo "::error::The downloaded files are not the expected set for $PLATFORM."
             exit 1
           fi
+          if [ -n "$(find . -mindepth 1 ! -type f)" ]; then
+            echo "::error::Only regular files may be signed."
+            exit 1
+          fi
+          # macOS and Windows wrote these in their build job.
+          for file in "${expected[@]}"; do
+            case "$file" in
+              *.sha256)
+                listed="$(awk 'NR == 1 { print tolower($1) }' "$file" | tr -d '\r')"
+                actual="$(sha256sum "${file%.sha256}" | cut -d ' ' -f 1)"
+                if [ "$listed" != "$actual" ]; then
+                  echo "::error::$file does not match its file."
+                  exit 1
+                fi
+                ;;
+            esac
+          done
 
       - name: Install signing tools
         if: startsWith(matrix.platform, 'linux-')
@@ -1217,7 +1235,7 @@ jobs:
         working-directory: dist
         run: |
           GPG_KEY_ID=$(gpg --list-keys --keyid-format long | grep -A1 'pub' | tail -1 | awk '{print $1}')
-          for deb in *.deb; do
+          for deb in ./*.deb; do
             debsigs --sign=origin -k "$GPG_KEY_ID" "$deb"
           done
 
@@ -1237,7 +1255,7 @@ jobs:
         env:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          for rpm in *.rpm; do
+          for rpm in ./*.rpm; do
             rpm --addsign "$rpm" 3< <(printf '%s' "$GPG_PASSPHRASE")
           done
 
