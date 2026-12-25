@@ -17,7 +17,7 @@ on:
     paths:
       - 'scripts/install.sh'
       - 'scripts/uninstall.sh'
-      - 'scripts/test_install_runtime_libraries.py'
+      - 'scripts/test_install_*.py'
       - 'packaging/nfpm.deb.yaml'
       - 'packaging/nfpm.rpm.yaml'
       - '.github/workflows/installer.yml'
@@ -49,8 +49,8 @@ jobs:
       - name: Lint installer scripts
         run: shellcheck scripts/install.sh scripts/uninstall.sh
 
-      - name: Check the runtime library report
-        run: python3 -m unittest discover -s scripts -p 'test_install_runtime_libraries.py' -v
+      - name: Check the runtime library report and the signature check
+        run: python3 -m unittest discover -s scripts -p 'test_install_*.py' -v
 
   remote-install:
     name: Remote install and uninstall
