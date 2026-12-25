@@ -77,7 +77,7 @@ impl LanguageService for MongoLanguageService {
     /// JS-looking script's ceiling comes from the same conservative static
     /// scan `detect_dangerous` uses: proven read-only classifies as `Read`,
     /// unproven scripts containing `runCommand` classify as `AdminDestructive`,
-    /// ones that call `createCollection` as [`create_collection_rating`] says,
+    /// ones that call `createCollection` as `Admin`,
     /// and everything else classifies as `Destructive`.
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         if !crate::query_parser::is_script_input(query) {
@@ -101,9 +101,10 @@ impl LanguageService for MongoLanguageService {
             StaticScanOutcome::RequiresConfirmation if dbflux_js::contains_run_command(query) => {
                 ExecutionClassification::AdminDestructive
             }
-            StaticScanOutcome::RequiresConfirmation => {
-                create_collection_rating(query).unwrap_or(ExecutionClassification::Destructive)
+            StaticScanOutcome::RequiresConfirmation if calls_create_collection(query) => {
+                ExecutionClassification::Admin
             }
+            StaticScanOutcome::RequiresConfirmation => ExecutionClassification::Destructive,
             StaticScanOutcome::Rejected { .. } => ExecutionClassification::Destructive,
         })
     }
@@ -140,38 +141,21 @@ impl LanguageService for MongoLanguageService {
     }
 }
 
-/// The class of a script that calls `createCollection`, which a `Destructive`
-/// ceiling does not permit; `None` for any other script.
+/// Whether a script calls `createCollection`, which a `Destructive` ceiling
+/// does not permit.
 ///
-/// An `AdminSafe` ceiling also permits destructive calls, so a script that
-/// names one, or reaches a member through `[...]`, is rated `Admin`.
-fn create_collection_rating(query: &str) -> Option<ExecutionClassification> {
+/// Such a script is rated `Admin`, never `AdminSafe`: that ceiling also permits
+/// destructive calls, and JavaScript can reach one without naming it in the
+/// text (`db.old['dr' + 'op']()`, `eval`, escaped identifiers).
+fn calls_create_collection(query: &str) -> bool {
     let is_identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
 
-    let calls_create_collection = query
+    query
         .match_indices("createCollection")
         .any(|(index, name)| {
             query[..index].trim_end().ends_with('.')
                 && !query[index + name.len()..].starts_with(is_identifier)
-        });
-    if !calls_create_collection {
-        return None;
-    }
-
-    let names_destructive = query
-        .split(|c| !is_identifier(c))
-        .any(|word| matches!(word, "drop" | "dropDatabase" | "deleteOne" | "deleteMany"));
-    let computed_access = query.match_indices('[').any(|(index, _)| {
-        query[..index]
-            .trim_end()
-            .ends_with(|c| is_identifier(c) || matches!(c, ')' | ']' | '.'))
-    });
-
-    Some(if names_destructive || computed_access {
-        ExecutionClassification::Admin
-    } else {
-        ExecutionClassification::AdminSafe
-    })
+        })
 }
 
 /// Detect dangerous MongoDB shell commands using heuristic pattern matching.
@@ -525,33 +509,25 @@ mod tests {
     }
 
     #[test]
-    fn a_script_with_create_collection_permits_what_it_runs() {
-        let rate = |script: &str| MongoLanguageService.classify_execution(script);
-
-        for script in [
-            "const n = 'audit'; db.createCollection(n);",
-            "const n = 'audit'; db . createCollection(n); db.audit.insertOne({a: [1]});",
+    fn a_script_with_create_collection_is_admin() {
+        for tail in [
+            "",
+            "db.audit.insertOne({a: [1]});",
+            "db.old.drop();",
+            "db.old.deleteMany({});",
+            r"db.old.dr\u006fp();",
+            r"db.dropD\u0061tabase();",
+            r"db.old.delete\u004dany({});",
+            "const c = db.old; c/**/['dr'+'op']();",
+            "const {['dr'+'op']: d} = db.old; d();",
+            "Reflect.get(db.old, 'dr'+'op')();",
+            "eval('db.old.dr'+'op()');",
+            "__dispatch('container','old','dr'+'op','[]');",
         ] {
-            assert_eq!(
-                rate(script),
-                Some(ExecutionClassification::AdminSafe),
-                "{script}"
-            );
-            assert!(dbflux_core::ceiling_permits(
-                ExecutionClassification::AdminSafe,
-                dbflux_core::ScriptMethod::CreateContainer.classification(),
-            ));
-        }
+            let script = format!("const n = 'a'; db . createCollection(n); {tail}");
 
-        // An `AdminSafe` ceiling also lets destructive calls through, so a
-        // script that can reach one needs more than `AdminSafe`.
-        for script in [
-            "const n = 'a'; db.createCollection(n); db.old.drop();",
-            "const n = 'a'; db.createCollection(n); db.old.deleteMany({});",
-            "const m = 'dr' + 'op'; db.createCollection('a'); db.old[m]();",
-        ] {
             assert_eq!(
-                rate(script),
+                MongoLanguageService.classify_execution(&script),
                 Some(ExecutionClassification::Admin),
                 "{script}"
             );

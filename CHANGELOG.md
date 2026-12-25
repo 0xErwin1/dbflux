@@ -8,8 +8,8 @@ All notable changes to DBFlux will be documented in this file.
 
 - The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
 - MCP: `execute_script` rates a script by the query language of the connection that runs it, so a file extension such as `.cql` or `.redis` can no longer lower the rating. A connection that cannot be opened is still held to the policy and approvals, rated by the profile's language, and recorded in the audit log; its error reaches only a client allowed to run the script, and nothing runs. A script runs on the same connection that rated it
-- MCP: a MongoDB read no longer needs admin approval because `runCommand`, `adminCommand` or `createCollection` appears inside a quoted string of a single statement, and a script that calls `createCollection` is rated `admin_safe`, or `admin` when it may also delete or drop, so it runs once approved
-- Connection URIs shown in errors and logs no longer leak a password that holds an unencoded `/`, `?` or `#`, or one written as `password=` in the PostgreSQL keyword form
+- MCP: a MongoDB read no longer needs admin approval because `runCommand`, `adminCommand` or `createCollection` appears inside a quoted string of a single statement, and a script that calls `createCollection` is rated `admin`, so it runs once approved
+- Connection URIs shown in errors and logs no longer leak a password that holds an unencoded `/`, or one written as `password=` in the PostgreSQL keyword form
 - `national text` and `floating point` are accepted as column types again
 - MCP: a PostgreSQL call through a `U&"..."` name, any such name followed by `UESCAPE`, and functions that run SQL held in a string such as `query_to_xml`, `ts_stat`, `crosstab` or `connectby` now need admin approval instead of passing as reads
 - MCP: a column type can no longer carry a second statement after the type name, be a one-word statement such as `SHUTDOWN`, or hide one behind a backslash in a double-quoted name
