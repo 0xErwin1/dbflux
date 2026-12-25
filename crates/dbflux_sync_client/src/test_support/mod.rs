@@ -7,10 +7,14 @@
     clippy::indexing_slicing
 )]
 
+mod enrolling;
 mod honest;
 mod http;
+mod keyring;
 mod store;
 
+pub(crate) use enrolling::{Enrolling, INVITE};
 pub(crate) use honest::{State, World, device_id, record_id};
 pub(crate) use http::{Reply, Request, TestServer};
+pub(crate) use keyring::{Fault, MemoryFlows, MemoryKeyring};
 pub(crate) use store::MemoryStore;

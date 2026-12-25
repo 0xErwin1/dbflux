@@ -944,6 +944,10 @@ impl DbDriver for MssqlDriver {
         &SQLSERVER_FORM
     }
 
+    fn new_connection_ssl_mode(&self) -> Option<&'static str> {
+        Some("on")
+    }
+
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let use_uri = values.get("use_uri").map(|s| s == "true").unwrap_or(false);
         let uri = values.get("uri").filter(|s| !s.is_empty()).cloned();
@@ -6066,6 +6070,120 @@ fn dependents_from_rows(rows: Vec<(String, String, String)>) -> Vec<dbflux_core:
 
 #[cfg(test)]
 mod tests {
+    /// The message a user gets when a new connection's `on` meets a server that
+    /// offers no encryption. There is no plaintext fallback.
+    #[test]
+    fn a_server_without_encryption_refuses_on_with_a_message_naming_it() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("address").port();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 512];
+            let received = stream.read(&mut request).expect("prelogin");
+            assert!(received > 0, "the client sends a prelogin");
+
+            // TDS prelogin reply: VERSION and ENCRYPTION = ENCRYPT_NOT_SUP.
+            stream
+                .write_all(&[
+                    0x04, 0x01, 0x00, 0x1a, 0x00, 0x00, 0x01, 0x00, // header
+                    0x00, 0x00, 0x0b, 0x00, 0x06, // VERSION
+                    0x01, 0x00, 0x11, 0x00, 0x01, // ENCRYPTION
+                    0xff, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, // terminator, version
+                    0x02,
+                ])
+                .expect("reply");
+        });
+
+        let mut config = DbConfig::default_sqlserver();
+        if let DbConfig::SqlServer {
+            host,
+            port: config_port,
+            ssl_mode,
+            ..
+        } = &mut config
+        {
+            *host = "127.0.0.1".to_string();
+            *config_port = port;
+            *ssl_mode = Some("on".to_string());
+        }
+        let profile = dbflux_core::ConnectionProfile::new("no tls", config);
+
+        let error = MssqlDriver::new()
+            .connect_with_secrets(&profile, None, None)
+            .err()
+            .expect("the connection is refused")
+            .to_string();
+        server.join().expect("server thread");
+
+        assert!(
+            error.contains("Server does not allow the requested encryption level"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_new_connection_starts_with_on() {
+        let driver = MssqlDriver::new();
+        assert_eq!(driver.new_connection_ssl_mode(), Some("on"));
+        assert!(
+            driver
+                .metadata()
+                .ssl_modes
+                .is_some_and(|modes| modes.iter().any(|option| option.id == "on"))
+        );
+    }
+
+    #[test]
+    fn a_missing_ssl_mode_still_resolves_to_on() {
+        let driver = MssqlDriver::new();
+        let mode_of = |values: &[(&str, &str)]| {
+            let values = values
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            match driver.build_config(&values) {
+                Ok(DbConfig::SqlServer { ssl_mode, .. }) => ssl_mode,
+                other => panic!("unexpected config: {other:?}"),
+            }
+        };
+        let expected = Some("on".to_string());
+
+        // What an import and headless creation build from values without a mode.
+        let form = [
+            ("host", "db.example.com"),
+            ("port", "1234"),
+            ("user", "app"),
+            ("database", "app"),
+        ];
+        assert_eq!(mode_of(&form), expected);
+
+        let uri = "sqlserver://app@db.example.com/app";
+        assert_eq!(mode_of(&[("use_uri", "true"), ("uri", uri)]), expected);
+        assert!(
+            driver
+                .parse_uri(uri)
+                .is_some_and(|values| !values.contains_key("ssl_mode"))
+        );
+
+        // What a profile saved without the field connects with.
+        let mut config = driver
+            .build_config(
+                &form
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+            )
+            .expect("form config");
+        if let DbConfig::SqlServer { ssl_mode, .. } = &mut config {
+            *ssl_mode = None;
+        }
+        let extracted = super::extract_mssql_config(&config);
+        assert_eq!(extracted.expect("extract").ssl_mode, "on");
+    }
+
     #[test]
     fn ssl_modes_declare_what_they_verify() {
         use dbflux_core::ServerVerification as V;

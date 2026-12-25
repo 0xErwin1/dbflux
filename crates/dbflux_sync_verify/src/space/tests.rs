@@ -9,7 +9,7 @@ use crate::{
     test_support::{
         By, IDS_KEY, LAPTOP, NEW_KEY, PHONE, RECORDS_KEY, TABLET, World, account, add, append,
         author, claiming, commitment, cutoff, genesis_entry, head_after, introduce, key_id,
-        new_space_entries, retire, space_entry, space_id, uuid,
+        laptop_chain, new_space_entries, retire, space_entry, space_id, uuid,
     },
 };
 
@@ -574,4 +574,47 @@ fn a_page_still_breaks_no_cutoff() {
         matches!(result, Err(Error::RevokedWriter { .. })),
         "{result:?}"
     );
+}
+
+#[test]
+fn a_prefix_is_the_chain_as_it_was_at_that_entry() {
+    let world = World::new();
+    let identity = &world.identity;
+    // Written before the phone was added: their `identity_seq` is lower.
+    let mut entries = new_space_entries(&laptop_chain(), LAPTOP);
+    let ops = [
+        (PHONE, introduce(NEW_KEY, KeyPurpose::Records)),
+        (LAPTOP, retire(RECORDS_KEY)),
+    ];
+    for (writer, op) in ops {
+        let head = head_after(entries.last().unwrap());
+        entries.push(space_entry(head, author(identity, writer), writer, op));
+    }
+    let chain = SpaceChain::open(space_id(), &entries, identity).unwrap();
+
+    for (seq, held) in (1..=entries.len()).map(|held| (held as u64, &entries[..held])) {
+        let opened = SpaceChain::open(space_id(), held, identity).unwrap();
+        assert_eq!(chain.prefix(seq), Some(opened), "{seq}");
+    }
+    assert_eq!(chain.prefix(0), None);
+    assert_eq!(chain.prefix(chain.head().seq + 1), None);
+}
+
+#[test]
+fn a_prefix_goes_on_only_with_the_entry_that_followed_it() {
+    let world = World::new();
+    let mut entries = new_space_entries(&world.identity, LAPTOP);
+    let last = entries.pop().unwrap();
+    let before = entries.pop().unwrap();
+    let mut prefix = world.space.prefix(before.seq - 1).unwrap();
+
+    assert_eq!(
+        prefix.extend(std::slice::from_ref(&last), &world.identity),
+        Err(Error::NotNext {
+            subject: SUBJECT,
+            expected: before.seq,
+            found: last.seq,
+        })
+    );
+    prefix.extend(&[before, last], &world.identity).unwrap();
 }

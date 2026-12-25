@@ -135,7 +135,7 @@ Encrypting a connection does not by itself prove which server answered. What eac
 | SQL Server | `required (validate cert)` | — | `off`, `on (accept self-signed)` | — |
 | MongoDB, Redis | `verify` | — | `on` | `off` |
 
-`allow`, `prefer` and `preferred` fall back to plain text when TLS cannot be negotiated. SQL Server `off` encrypts only the sign-in, unless the server forces encryption. A new connection in the Connection Manager starts at the first mode of its list (`disable`, `disabled` or `off`).
+`allow`, `prefer` and `preferred` fall back to plain text when TLS cannot be negotiated. SQL Server `off` encrypts only the sign-in, unless the server forces encryption. A new connection in the Connection Manager starts at `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB), `on` (SQL Server) or `off` (MongoDB, Redis). Saved, imported and URI connections keep the mode they had. A SQL Server that offers no encryption refuses `on` with "Server does not allow the requested encryption level"; choose `off` for it.
 
 When the host is not this machine and the selected mode does not check both, the Connection Manager says so under **SSL mode** and names the mode that does. It does not change the mode for you. No line appears in Connection URI mode, with a value source other than Literal for the host, or over an SSH tunnel, proxy or SSM, because the form cannot tell there what the driver will verify.
 

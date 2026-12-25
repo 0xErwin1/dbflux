@@ -41,6 +41,8 @@ pub(crate) struct Reply {
     pub(crate) status: u16,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
+    /// Closes the connection without a byte.
+    pub(crate) dropped: bool,
     /// Waits this long before the last byte of the body.
     pub(crate) stall: Option<Duration>,
 }
@@ -52,6 +54,14 @@ impl Reply {
             headers: Vec::new(),
             body: body.into(),
             stall: None,
+            dropped: false,
+        }
+    }
+
+    pub(crate) fn dropped() -> Self {
+        Self {
+            dropped: true,
+            ..Self::new(200, "")
         }
     }
 
@@ -115,6 +125,9 @@ fn serve(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request>>) {
     };
     log.lock().unwrap().push(request.clone());
     let reply = handler(&request);
+    if reply.dropped {
+        return;
+    }
 
     // A client that gave up on an oversize or stalled answer breaks the pipe.
     if let Err(error) = write_reply(stream, &reply) {
