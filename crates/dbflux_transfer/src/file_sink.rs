@@ -10,7 +10,7 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dbflux_core::{ColumnKind, ColumnMeta, Connection, TransferColumn, Value};
+use dbflux_core::{ColumnKind, ColumnMeta, Connection, TransferColumn, Value, safe_file_name};
 use dbflux_export::{
     CsvStreamWriter, FormatOptions, HtmlStreamWriter, JsonArrayStreamWriter, JsonLinesStreamWriter,
     MarkdownStreamWriter, XmlStreamWriter,
@@ -284,13 +284,22 @@ impl FileSink {
         self
     }
 
-    /// The `schema.table.ext` file name this sink writes, matching the name
-    /// recorded in the export folder's `manifest.json`.
+    /// The `schema.table.ext` file name this sink writes, reduced to one file
+    /// name component because schema and table names come from the database.
     pub fn file_name(&self) -> String {
-        match &self.schema {
-            Some(schema) => format!("{schema}.{}.{}", self.table, self.format.extension()),
-            None => format!("{}.{}", self.table, self.format.extension()),
-        }
+        safe_file_name(&self.unsanitized_file_name(), "table")
+    }
+
+    /// `schema.table.ext` as the database spells it; never a path to write to.
+    pub(crate) fn unsanitized_file_name(&self) -> String {
+        format!("{}.{}", self.title(), self.format.extension())
+    }
+
+    /// Writes into this sink's folder under `file_name`, which the export
+    /// chose so that no two tables share a file.
+    pub(crate) fn writing_as(mut self, file_name: &str) -> Self {
+        self.target_path = Some(self.dir.join(file_name));
+        self
     }
 
     /// Document title for formats that carry one: `schema.table`.
