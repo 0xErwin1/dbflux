@@ -6,7 +6,7 @@ use std::time::Duration;
 use interprocess::local_socket::traits::Listener;
 use interprocess::local_socket::{ListenerNonblockingMode, ListenerOptions, Name};
 
-use super::{ServerOwner, connect_verified, owner_mismatch};
+use super::{ServerOwner, connect_verified};
 use crate::daemon_socket::current_uid;
 
 /// An owner no connection made by this test process can match.
@@ -84,6 +84,8 @@ fn a_server_owned_by_another_user_is_refused_with_a_clear_error() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unmapped_uid_never_matches() {
+    use super::owner_mismatch;
+
     assert_eq!(owner_mismatch(1000, 1000), None);
     assert!(owner_mismatch(65_534, 65_534).is_some());
 }
