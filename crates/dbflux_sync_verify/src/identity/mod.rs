@@ -25,6 +25,7 @@ pub struct Revocation {
 struct Device {
     entry: DeviceEntry,
     added_at: u64,
+    added_by: Signer,
     revocation: Option<Revocation>,
 }
 
@@ -37,6 +38,7 @@ pub struct IdentityChain {
     devices: BTreeMap<DeviceId, Device>,
     recovery_sign_public: PublicKey,
     recovery_kem_public: PublicKey,
+    recovery_set_by: Signer,
 }
 
 fn entry_hash(account_id: &AccountId, entry: &IdentityEntry) -> Result<Hash, Error> {
@@ -132,8 +134,9 @@ impl IdentityChain {
             devices: BTreeMap::new(),
             recovery_sign_public: *recovery_sign_public,
             recovery_kem_public: *recovery_kem_public,
+            recovery_set_by: entry.signer.clone(),
         };
-        chain.insert_device(first_device, 1);
+        chain.insert_device(first_device, 1, &entry.signer);
 
         Ok(chain)
     }
@@ -223,7 +226,9 @@ impl IdentityChain {
         match &entry.op {
             // `validate` allows a genesis only at seq 1, which `check_link` excludes here.
             IdentityOp::Genesis { .. } => {}
-            IdentityOp::AddDevice { device } => self.insert_device(device, entry.seq),
+            IdentityOp::AddDevice { device } => {
+                self.insert_device(device, entry.seq, &entry.signer);
+            }
             IdentityOp::RevokeDevice {
                 device_id,
                 wipe,
@@ -244,16 +249,18 @@ impl IdentityChain {
             } => {
                 self.recovery_sign_public = *recovery_sign_public;
                 self.recovery_kem_public = *recovery_kem_public;
+                self.recovery_set_by = entry.signer.clone();
             }
         }
     }
 
-    fn insert_device(&mut self, entry: &DeviceEntry, seq: u64) {
+    fn insert_device(&mut self, entry: &DeviceEntry, seq: u64, added_by: &Signer) {
         self.devices.insert(
             entry.device_id,
             Device {
                 entry: entry.clone(),
                 added_at: seq,
+                added_by: added_by.clone(),
                 revocation: None,
             },
         );
@@ -296,6 +303,19 @@ impl IdentityChain {
     /// compares it with the keys it generated.
     pub fn device_entry(&self, device_id: &DeviceId) -> Option<&DeviceEntry> {
         self.devices.get(device_id).map(|device| &device.entry)
+    }
+
+    /// Who signed the entry that added a device, revoked ones included. The
+    /// first device added itself.
+    pub fn added_by(&self, device_id: &DeviceId) -> Option<Signer> {
+        self.devices
+            .get(device_id)
+            .map(|device| device.added_by.clone())
+    }
+
+    /// Who signed the entry that set the recovery keys in force.
+    pub fn recovery_set_by(&self) -> Signer {
+        self.recovery_set_by.clone()
     }
 
     /// The devices not revoked: whom a rotated key is wrapped to.

@@ -442,8 +442,9 @@ No envelope is accepted while a cutoff of the space is broken or not reached.
 
 A server checks a push the same way, both parts at once, before it accepts it.
 
-These checks apply to what a client receives. State that it saved after checking
-it is loaded as it is.
+These checks apply to what a client receives. A client may keep the signed
+messages it accepted and verify them again, from the first one, when it starts:
+it then needs no saved state of its own to reject a server that goes back.
 
 Reads race with other devices. If a commit or an entry names a position beyond a
 chain the client has, or an envelope is newer than the version it knows, the
@@ -535,6 +536,11 @@ the server may refuse new writes from the device being revoked in the
 meantime. A client that finds it already applied
 an entry or a commit that a cutoff rejects stops syncing and reports it: with
 a correct server this does not happen.
+
+**What a device left.** The chain says who signed the entry that added each
+device and the one that set the recovery key in force, so a client that revokes
+a device shows the devices it added that are still active, and says if it set
+the recovery phrase: whoever held it can use them after the revocation.
 
 **Wipe.** With `wipe` set, the revoked device deletes what it synced; see
 [Revocation](#revocation).

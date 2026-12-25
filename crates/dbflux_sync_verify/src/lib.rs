@@ -10,8 +10,8 @@
 //! entry. It does not encrypt, open records, derive record ids, wrap or unwrap
 //! keys, talk to the network or store anything.
 //!
-//! Its states check what was received. State a client saved after checking it is
-//! not checked again: a loading API will come with the storage.
+//! Its states are built only from signed messages. A client that keeps the ones
+//! it accepted verifies them again, from the first one, to get its states back.
 
 mod crypto;
 pub mod error;

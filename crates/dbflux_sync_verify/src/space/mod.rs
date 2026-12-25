@@ -63,6 +63,30 @@ impl SpaceChain {
         entries: &[SpaceEntry],
         identity: &IdentityChain,
     ) -> Result<Self, Error> {
+        let mut chain = Self::unopened(space_id, entries, identity)?;
+        chain.extend(entries, identity)?;
+
+        Ok(chain)
+    }
+
+    /// [`SpaceChain::open`] with the first page of a chain read page by page:
+    /// see [`SpaceChain::extend_page`].
+    pub fn open_page(
+        space_id: SpaceId,
+        entries: &[SpaceEntry],
+        identity: &IdentityChain,
+    ) -> Result<Self, Error> {
+        let mut chain = Self::unopened(space_id, entries, identity)?;
+        chain.extend_page(entries, identity)?;
+
+        Ok(chain)
+    }
+
+    fn unopened(
+        space_id: SpaceId,
+        entries: &[SpaceEntry],
+        identity: &IdentityChain,
+    ) -> Result<Self, Error> {
         if entries.is_empty() {
             return Err(Error::NotNext {
                 subject: SUBJECT,
@@ -71,17 +95,14 @@ impl SpaceChain {
             });
         }
 
-        let mut chain = Self {
+        Ok(Self {
             space_id,
             member: identity.account_id(),
             entries: Vec::new(),
             last_identity_seq: 0,
             relied_identity: identity.head(),
             introduced: HashMap::new(),
-        };
-        chain.extend(entries, identity)?;
-
-        Ok(chain)
+        })
     }
 
     /// Appends a batch, or leaves the chain unchanged. The resulting chain must
@@ -90,6 +111,28 @@ impl SpaceChain {
         &mut self,
         entries: &[SpaceEntry],
         identity: &IdentityChain,
+    ) -> Result<(), Error> {
+        self.grow(entries, identity, true)
+    }
+
+    /// Appends one page of a chain that arrives in several. Every rule holds
+    /// except that the chain may still end below a cutoff, so that a bad page is
+    /// refused when it arrives. Until [`SpaceChain::extend`] has accepted the
+    /// chain after the last page, even with no entries, nothing may be read from
+    /// it or kept.
+    pub fn extend_page(
+        &mut self,
+        entries: &[SpaceEntry],
+        identity: &IdentityChain,
+    ) -> Result<(), Error> {
+        self.grow(entries, identity, false)
+    }
+
+    fn grow(
+        &mut self,
+        entries: &[SpaceEntry],
+        identity: &IdentityChain,
+        complete: bool,
     ) -> Result<(), Error> {
         identity.check_continues(self.member, self.relied_identity)?;
 
@@ -104,7 +147,11 @@ impl SpaceChain {
         let result = entries
             .iter()
             .try_for_each(|entry| self.push(entry, identity))
-            .and_then(|()| self.verify_cutoffs(identity, held));
+            .and_then(|()| match self.verify_cutoffs(identity, held) {
+                // Reported only after everything held passed the other rules.
+                Err(Error::CutoffNotReached { .. }) if !complete => Ok(()),
+                checked => checked,
+            });
 
         match result {
             Ok(()) => self.relied_identity = identity.head(),

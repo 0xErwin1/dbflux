@@ -541,3 +541,37 @@ fn a_changed_commitment_breaks_the_signature_and_the_hash() {
         },
     );
 }
+
+#[test]
+fn a_page_may_end_below_a_cutoff_and_the_whole_chain_may_not() {
+    let mut world = World::new();
+    world.space_op(LAPTOP, introduce(NEW_KEY, KeyPurpose::Records));
+    world.revoke_phone();
+    let (first, rest) = world.entries.split_at(2);
+
+    assert!(SpaceChain::open(space_id(), first, &world.identity).is_err());
+    let mut space = SpaceChain::open_page(space_id(), first, &world.identity).unwrap();
+    assert!(matches!(
+        space.extend(&[], &world.identity),
+        Err(Error::CutoffNotReached { .. })
+    ));
+
+    space.extend_page(rest, &world.identity).unwrap();
+    space.extend(&[], &world.identity).unwrap();
+    assert_eq!(space.head(), world.space.head());
+}
+
+#[test]
+fn a_page_still_breaks_no_cutoff() {
+    let mut world = World::new();
+    let cut = world.space.head();
+    world.space_op(PHONE, introduce(NEW_KEY, KeyPurpose::Records));
+    world.revoke_phone_with(vec![cutoff(cut, world.feed.head())]);
+
+    let result = SpaceChain::open_page(space_id(), &world.entries, &world.identity);
+
+    assert!(
+        matches!(result, Err(Error::RevokedWriter { .. })),
+        "{result:?}"
+    );
+}
