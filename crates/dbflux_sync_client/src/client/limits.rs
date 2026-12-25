@@ -16,7 +16,8 @@ pub(crate) const COMMIT_PAGE: usize = PAGE_ITEMS * 48 * KIB;
 pub(crate) const HEADS: usize = 256 * KIB;
 /// Active devices: an identity chain adds at most 1 000.
 pub(crate) const DEVICES: usize = 256 * KIB;
-/// Wraps are not paged.
+/// Wraps come in pages of at most this many.
+pub(crate) const WRAPS_PAGE_ITEMS: usize = 1000;
 pub(crate) const KEY_WRAPS: usize = 16 * MIB;
 /// The server answers at most 16 MiB of envelopes.
 pub(crate) const ENVELOPES: usize = 16 * MIB + 64 * KIB;

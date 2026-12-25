@@ -672,7 +672,11 @@ fn words_that_changed_after_the_first_pull_wrap_nothing() {
                 .unwrap_or_default();
             return Reply::json(serde_json::json!({ "entries": entries }));
         }
-        Reply::json(serde_json::json!({ "key_wraps": old }))
+        let page = match request.query.is_empty() {
+            true => old.clone(),
+            false => Vec::new(),
+        };
+        Reply::json(serde_json::json!({ "key_wraps": page }))
     });
     let before = world.server.count("POST", &wraps_path(&world));
 

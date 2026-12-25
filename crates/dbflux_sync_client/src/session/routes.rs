@@ -5,7 +5,14 @@ use dbflux_sync_protocol::{
 use reqwest::Method;
 
 use super::Session;
-use crate::{client::*, error::ApiError};
+use crate::{
+    client::*,
+    error::{ApiError, ServerFault},
+};
+
+/// A space at every limit of a server has 32 pages of wraps for one reader: 32
+/// senders for each of 1 000 keys.
+const MAX_WRAP_PAGES: usize = 100;
 
 impl Session {
     fn get<T: serde::de::DeserializeOwned>(
@@ -99,11 +106,34 @@ impl Session {
         self.write(Method::POST, path, &SpaceAppend { entry, key_wraps })
     }
 
-    /// The wraps addressed to whoever signed the login, not verified.
+    /// The wraps addressed to whoever signed the login, not verified. Every
+    /// page is read, up to a bound that no honest server reaches.
     pub fn key_wraps(&mut self, space_id: SpaceId) -> Result<Vec<KeyWrap>, ApiError> {
-        let path = format!("/v1/spaces/{space_id}/key-wraps");
-        self.get::<Wraps>(path, KEY_WRAPS)
-            .map(|answer| answer.key_wraps)
+        let mut wraps = Vec::new();
+        let mut last = None;
+
+        for _ in 0..MAX_WRAP_PAGES {
+            let cursor = last
+                .map(|(key_id, device_id)| format!("?after={key_id}:{device_id}"))
+                .unwrap_or_default();
+            let path = format!("/v1/spaces/{space_id}/key-wraps{cursor}");
+            let page = self.get::<Wraps>(path, KEY_WRAPS)?.key_wraps;
+            if page.is_empty() {
+                return Ok(wraps);
+            }
+
+            // A page ends further on, so that no server keeps the reader going
+            // in circles.
+            let end = page.last().map(|wrap| (wrap.key_id, wrap.sender.device_id));
+            if page.len() > WRAPS_PAGE_ITEMS || end <= last {
+                return Err(ApiError::Server(ServerFault::Unexpected));
+            }
+            last = end;
+            // No reader accepts the others, and only these have a bounded size.
+            wraps.extend(page.into_iter().filter(|wrap| wrap.validate().is_ok()));
+        }
+
+        Err(ApiError::Server(ServerFault::AnswerTooLarge))
     }
 
     pub fn put_key_wraps(

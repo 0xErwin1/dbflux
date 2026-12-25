@@ -586,6 +586,98 @@ fn a_creator_revoked_before_it_finished_is_told() {
 }
 
 #[test]
+fn a_cut_creation_ends_as_a_member_after_its_records_key_was_retired_elsewhere() {
+    let world = World::empty();
+    let (machine, other, words) = cut_after_the_account(&world);
+    {
+        let mut state = world.state();
+        let (keys, me) = (other.keys(&world), other.member(&world).device_id);
+        introduce_behind(&mut state, &keys, me, &recovery_of(&words), None);
+        retire_records_behind(&mut state, &keys, me);
+    }
+    let mut creating = resumed_create(&world, &machine);
+
+    let ran = creating.run(&machine.copy).map(|_| ());
+
+    assert_eq!(ran, Ok(()));
+    let member = machine.member(&world);
+    assert!(devices(&world).contains(&member.device_id));
+    // It holds the record ids key. The audit key of the other device waits for
+    // that device to wrap it.
+    assert_eq!(machine.open_all(&world), (1, 1));
+    crate::flow::wrap::wrap_missing(
+        &other.host(&world),
+        &mut other.replica(&world),
+        &mut other.session(&world),
+    )
+    .unwrap();
+    assert_eq!(machine.open_all(&world), (2, 0));
+}
+
+#[test]
+fn a_cut_creation_ends_as_a_member_after_the_words_were_changed_elsewhere() {
+    let world = World::empty();
+    let (machine, other, words) = cut_after_the_account(&world);
+    change_words_behind(
+        &mut world.state(),
+        &other.keys(&world),
+        other.member(&world).device_id,
+        &words,
+    );
+    let mut creating = resumed_create(&world, &machine);
+
+    let ran = creating.run(&machine.copy).map(|_| ());
+
+    assert_eq!(ran, Ok(()));
+    let state = world.state();
+    let chain = &state.spaces[&space_of(&state)].chain;
+    let audit = chain
+        .unretired_keys()
+        .iter()
+        .filter(|key| key.1.id() == KeyPurpose::Audit.id())
+        .count();
+    assert_eq!(audit, 1);
+}
+
+/// Something another device does between the pull of a resumed creation and its
+/// writes. The creation pulls again and ends.
+fn publish_is_overtaken(words_change: bool) {
+    let world = World::empty();
+    let (machine, other, words) = cut_after_the_account(&world);
+    let (keys, me) = (other.keys(&world), other.member(&world).device_id);
+    let mut once = true;
+    world.tamper(move |state, request, reply| {
+        // Behind the pull of the creation: at its last read.
+        if once && request.method == "GET" && request.path.ends_with("/entries") {
+            once = false;
+            if words_change {
+                change_words_behind(state, &keys, me, &words);
+            } else {
+                introduce_behind(state, &keys, me, &recovery_of(&words), None);
+                retire_records_behind(state, &keys, me);
+            }
+        }
+        reply
+    });
+    let mut creating = resumed_create(&world, &machine);
+
+    let ran = creating.run(&machine.copy).map(|_| ());
+
+    assert_eq!(ran, Ok(()));
+    assert!(devices(&world).contains(&machine.member(&world).device_id));
+}
+
+#[test]
+fn words_changed_between_the_pull_and_the_writes_of_a_creation_do_not_stop_it() {
+    publish_is_overtaken(true);
+}
+
+#[test]
+fn a_key_retired_between_the_pull_and_the_writes_of_a_creation_does_not_stop_it() {
+    publish_is_overtaken(false);
+}
+
+#[test]
 fn another_email_after_a_lost_answer_is_told() {
     let world = World::empty();
     let machine = Machine::default();

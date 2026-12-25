@@ -17,6 +17,8 @@ enum Held {
     Value,
     /// For one call that finishes a join or drops it.
     Step,
+    /// For as long as a value that can sign a change of the words lives.
+    Change,
 }
 
 pub(crate) struct Running(Held, DeviceId);
@@ -31,6 +33,11 @@ impl Running {
     /// never waits.
     pub(crate) fn claim_step(device_id: DeviceId) -> Option<Self> {
         Self::take(Held::Step, device_id)
+    }
+
+    /// `None` while another value of a change of this device lives.
+    pub(crate) fn claim_change(device_id: DeviceId) -> Option<Self> {
+        Self::take(Held::Change, device_id)
     }
 
     fn take(held: Held, device_id: DeviceId) -> Option<Self> {

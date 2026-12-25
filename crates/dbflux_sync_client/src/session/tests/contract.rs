@@ -267,7 +267,10 @@ fn the_names_of_every_answer_are_those_of_the_api() {
             "devices": [{"device_id": id, "last_seen_at": 5}, {"device_id": id, "last_seen_at": null}]
         })),
         "/v1/accounts" => Reply::new(201, valid_answer("/v1/accounts")),
-        path if path.ends_with("/key-wraps") => Reply::json(served.clone()),
+        path if path.ends_with("/key-wraps") => match request.query.is_empty() {
+            true => Reply::json(served.clone()),
+            false => Reply::json(json!({"key_wraps": []})),
+        },
         path => Reply::new(200, valid_answer(path)),
     });
     let world = World::new();
@@ -298,5 +301,89 @@ fn the_names_of_every_answer_are_those_of_the_api() {
         .map(|request| request.query.clone())
         .filter(|query| !query.is_empty())
         .collect();
-    assert_eq!(queries, ["after=3", "after=4", "after=5"]);
+    let next_wraps =
+        "after=00000000-0000-0000-0000-000000000009:01010101-0101-0101-0101-010101010101";
+    assert_eq!(queries, [next_wraps, "after=3", "after=4", "after=5"]);
+}
+
+#[test]
+fn a_page_of_wraps_that_does_not_go_on_ends_the_reading() {
+    let served = json!({"key_wraps": [wrap()]});
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        path if path.ends_with("/key-wraps") => Reply::json(served.clone()),
+        path => Reply::new(200, valid_answer(path)),
+    });
+    let world = World::new();
+    let signer = SignerKeys::Device {
+        device_id: device_id(1),
+        keys: world.state().keys(1),
+    };
+    let client = Client::new(server.origin.clone()).unwrap();
+    let mut session = Session::new(client, world.state().account_id, signer);
+
+    let error = session.key_wraps(world.space).unwrap_err();
+
+    assert_eq!(error, ApiError::Server(ServerFault::Unexpected));
+    let asked = server.seen();
+    let pages: Vec<_> = asked
+        .iter()
+        .filter(|request| request.path.ends_with("/key-wraps"))
+        .map(|request| request.query.clone())
+        .collect();
+    assert_eq!(pages.len(), 2);
+    assert!(pages[1].starts_with("after="));
+}
+
+#[test]
+fn wraps_that_never_end_are_not_read_for_ever() {
+    let pages = std::sync::atomic::AtomicU64::new(1);
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        path if path.ends_with("/key-wraps") => {
+            let page = pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut wrap = wrap();
+            wrap.key_id = KeyId::new(Uuid::from_u128(page.into()));
+            Reply::json(json!({"key_wraps": [wrap]}))
+        }
+        path => Reply::new(200, valid_answer(path)),
+    });
+    let world = World::new();
+    let signer = SignerKeys::Device {
+        device_id: device_id(1),
+        keys: world.state().keys(1),
+    };
+    let client = Client::new(server.origin.clone()).unwrap();
+    let mut session = Session::new(client, world.state().account_id, signer);
+
+    let error = session.key_wraps(world.space).unwrap_err();
+
+    assert_eq!(error, ApiError::Server(ServerFault::AnswerTooLarge));
+    let asked = server.seen();
+    let asked = asked
+        .iter()
+        .filter(|request| request.path.ends_with("/key-wraps"));
+    assert_eq!(asked.count(), 100);
+}
+
+#[test]
+fn a_wrap_larger_than_the_protocol_allows_is_not_kept() {
+    let mut large = wrap();
+    large.key_id = KeyId::new(Uuid::from_u128(10));
+    large.wrapped = WrappedKey::new(vec![5; 1 << 20]);
+    let served = json!({"key_wraps": [wrap(), large]});
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        path if path.ends_with("/key-wraps") => match request.query.is_empty() {
+            true => Reply::json(served.clone()),
+            false => Reply::json(json!({"key_wraps": []})),
+        },
+        path => Reply::new(200, valid_answer(path)),
+    });
+    let world = World::new();
+    let signer = SignerKeys::Device {
+        device_id: device_id(1),
+        keys: world.state().keys(1),
+    };
+    let client = Client::new(server.origin.clone()).unwrap();
+    let mut session = Session::new(client, world.state().account_id, signer);
+
+    assert_eq!(session.key_wraps(world.space).unwrap(), [wrap()]);
 }

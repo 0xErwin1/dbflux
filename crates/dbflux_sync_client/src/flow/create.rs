@@ -9,19 +9,21 @@ use dbflux_sync_crypto::{
     WrapRecipient,
 };
 use dbflux_sync_protocol::{
-    AccountId, DeviceEntry, DeviceId, Hash, Head, IdentityEntry, KeyPurpose, KeyWrap, PublicKey,
-    Signer, SpaceEntry, SpaceId, SpaceOp, UnacceptedIdentityEntry, UnacceptedOp,
+    AccountId, DeviceEntry, DeviceId, Hash, Head, IdentityEntry, KeyPurpose, KeyRecipient, KeyWrap,
+    PublicKey, Signer, SpaceEntry, SpaceId, SpaceOp, UnacceptedIdentityEntry, UnacceptedOp,
 };
 use dbflux_sync_verify::{IdentityChain, SpaceChain};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub use super::words::{CheckWords, ShowWords, WrongWords};
 use super::{
     Enrolling, FlowError, Host, Member, Running,
     build::{Wrapper, author, now_ms, space_entry},
     keys::Opener,
     pull,
+    words::NewWords,
 };
 use crate::{
     client::{ChallengeFor, NewAccount},
@@ -31,9 +33,11 @@ use crate::{
     session::Session,
 };
 
-/// How many words are asked back, of 24.
-const ASKED: usize = 3;
-const WORDS: usize = 24;
+impl NewWords for Creating {
+    fn phrase(&self) -> Option<&RecoveryPhrase> {
+        self.phrase.as_ref()
+    }
+}
 
 /// Everything the account is made of. Every request of the flow is built from
 /// it, so a repeat sends the same bytes.
@@ -66,7 +70,7 @@ impl CreateRecord {
 
 /// Asks the server whether it would create the account, and only then makes the
 /// words. The check does not use up the invite.
-pub fn start(host: Host, email: &str, invite: &str) -> Result<ShowWords, FlowError> {
+pub fn start(host: Host, email: &str, invite: &str) -> Result<ShowWords<Creating>, FlowError> {
     host.require_free()?;
     host.client.check_invite(invite, email)?;
 
@@ -79,93 +83,7 @@ pub fn start(host: Host, email: &str, invite: &str) -> Result<ShowWords, FlowErr
     };
     creating.set_invite(email, invite);
 
-    Ok(ShowWords { creating })
-}
-
-/// The 24 words are on screen. Nothing of the account exists.
-pub struct ShowWords {
-    creating: Creating,
-}
-
-impl ShowWords {
-    /// The words, to show and for nothing else.
-    pub fn words(&self) -> Result<Zeroizing<String>, FlowError> {
-        self.creating
-            .phrase
-            .as_ref()
-            .map(RecoveryPhrase::words)
-            .ok_or(FlowError::NeedsPhrase)
-    }
-
-    /// The person wrote them down: they are not shown again.
-    pub fn written(self) -> CheckWords {
-        CheckWords {
-            positions: random_positions(),
-            creating: self.creating,
-        }
-    }
-}
-
-/// Some words are asked back.
-pub struct CheckWords {
-    creating: Creating,
-    positions: [usize; ASKED],
-}
-
-/// The words that are not the ones at their positions.
-#[derive(Debug)]
-pub struct WrongWords {
-    /// Positions, counted from 1.
-    pub wrong: Vec<usize>,
-    pub check: CheckWords,
-}
-
-impl CheckWords {
-    /// Counted from 1, in order.
-    pub fn positions(&self) -> [usize; ASKED] {
-        self.positions
-    }
-
-    /// The words at [`CheckWords::positions`], in that order.
-    pub fn answer(self, words: [&str; ASKED]) -> Result<Creating, Box<WrongWords>> {
-        let phrase = self.creating.phrase.as_ref().map(RecoveryPhrase::words);
-        let wrong: Vec<usize> = self
-            .positions
-            .iter()
-            .zip(words)
-            .filter(|(position, word)| {
-                let expected = phrase.as_ref().and_then(|phrase| {
-                    phrase
-                        .split_ascii_whitespace()
-                        .nth(position.saturating_sub(1))
-                });
-
-                !expected.is_some_and(|expected| word.trim().eq_ignore_ascii_case(expected))
-            })
-            .map(|(position, _)| *position)
-            .collect();
-
-        if wrong.is_empty() {
-            Ok(self.creating)
-        } else {
-            Err(Box::new(WrongWords { wrong, check: self }))
-        }
-    }
-}
-
-/// Three different positions of the 24, in order.
-fn random_positions() -> [usize; ASKED] {
-    let random = Uuid::new_v4().into_bytes();
-    let mut left: Vec<usize> = (1..=WORDS).collect();
-    let mut chosen = [0; ASKED];
-
-    for (slot, byte) in chosen.iter_mut().zip(random) {
-        let index = usize::from(byte) % left.len();
-        *slot = left.swap_remove(index);
-    }
-    chosen.sort_unstable();
-
-    chosen
+    Ok(ShowWords::new(creating))
 }
 
 /// The words were confirmed: the account is made, step by step.
@@ -314,25 +232,60 @@ impl Creating {
     }
 
     /// Sends what the account has not got yet: the wraps to this device and the
-    /// audit key.
+    /// audit key. Another device may have retired a key or changed the words
+    /// since they were made, and the server takes neither as it was then: what
+    /// is refused for that is built again from one more pull.
     fn publish<S: CopyStore>(
         &self,
         record: &CreateRecord,
         session: &mut Session,
         replica: &mut Replica<S>,
     ) -> Result<(), FlowError> {
+        match self.publish_once(record, session, replica) {
+            Err(FlowError::Api(ApiError::Refused(Refusal::Rejected))) => {
+                self.publish_once(record, session, replica)
+            }
+            published => published,
+        }
+    }
+
+    fn publish_once<S: CopyStore>(
+        &self,
+        record: &CreateRecord,
+        session: &mut Session,
+        replica: &mut Replica<S>,
+    ) -> Result<(), FlowError> {
+        pull(replica, session)?;
+        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+        let (space, _) = replica
+            .space(&record.space_id)
+            .ok_or(FlowError::NotMember)?;
+        let unretired = space.unretired_keys();
+        let device_wraps: Vec<KeyWrap> = record
+            .device_wraps
+            .iter()
+            .filter(|wrap| unretired.iter().any(|(key_id, _)| *key_id == wrap.key_id))
+            .cloned()
+            .collect();
+        let same_words = record.audit_wraps.iter().any(|wrap| {
+            matches!(wrap.recipient, KeyRecipient::Recovery { recovery_kem_public, .. }
+                if recovery_kem_public == identity.recovery_kem_public())
+        });
+
         let sent = session
-            .put_key_wraps(record.space_id, &record.device_wraps)
-            .and_then(|()| {
-                session.append_space_entry(
+            .put_key_wraps(record.space_id, &device_wraps)
+            .and_then(|()| match same_words {
+                true => session.append_space_entry(
                     record.space_id,
                     &record.audit_entry,
                     &record.audit_wraps,
-                )
+                ),
+                false => Ok(()),
             });
 
         match sent {
-            Ok(()) => Ok(()),
+            Ok(()) if same_words => Ok(()),
+            Ok(()) => self.introduce_audit_again(record, session, replica),
             // A revocation says why, and the pull verifies it.
             Err(refused @ ApiError::Refused(Refusal::NotAllowed)) => {
                 pull(replica, session)?;
@@ -588,4 +541,4 @@ pub(super) fn check_recovery_wraps<'a>(
     Ok(())
 }
 
-opaque_debug!(ShowWords, CheckWords, Creating);
+opaque_debug!(Creating);

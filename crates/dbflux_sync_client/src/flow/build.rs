@@ -100,4 +100,15 @@ impl Wrapper<'_> {
 
         Ok(unsigned.with_signature(signature))
     }
+
+    pub(crate) fn wrap_all(
+        &self,
+        space: &SpaceChain,
+        keys: &[SpaceKey],
+        recipient: WrapRecipient<'_>,
+    ) -> Result<Vec<KeyWrap>, FlowError> {
+        keys.iter()
+            .map(|key| self.wrap(space, key, recipient))
+            .collect()
+    }
 }
