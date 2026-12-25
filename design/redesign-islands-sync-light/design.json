@@ -5,9 +5,9 @@
     {
       "file": "01-isl-light-sync-off.html",
       "title": "Settings › Sync, off",
-      "tradeoff": "Turn-on choices and the full list of what the server sees share one screen; dense for a section that is off.",
+      "tradeoff": "Off and ready, then the same window with no system keyring: two windows on one board.",
       "width": 1320,
-      "height": 1000
+      "height": 1948
     },
     {
       "file": "02-isl-light-create-account.html",
@@ -26,16 +26,16 @@
     {
       "file": "04-isl-light-device-joins.html",
       "title": "This device joins",
-      "tradeoff": "A large grouped code and an explicit question before uploading; one more step for the person.",
+      "tradeoff": "A 26-character code to type and a shorter check code to compare; two comparisons, so one more step for the person.",
       "width": 1360,
-      "height": 1728
+      "height": 2083
     },
     {
       "file": "05-isl-light-approve-device.html",
       "title": "Add a device from an active one",
-      "tradeoff": "Name and system help recognise the device; the id is still the thing to compare.",
+      "tradeoff": "The check code is compared before adding and again after; the device id is gone from the decision.",
       "width": 1360,
-      "height": 1528
+      "height": 1674
     },
     {
       "file": "06-isl-light-first-sync.html",
@@ -47,9 +47,9 @@
     {
       "file": "07-isl-light-sync-on.html",
       "title": "Settings › Sync, on",
-      "tradeoff": "Everything on one page, drawn taller than the other window; in the app it scrolls.",
+      "tradeoff": "On, then the same window while the keyring is not available. The second window keeps only Turn off enabled.",
       "width": 1320,
-      "height": 1110
+      "height": 2168
     },
     {
       "file": "08-isl-light-section-states.html",
@@ -61,9 +61,9 @@
     {
       "file": "09-isl-light-revoke-device.html",
       "title": "Revoke a device, or turn sync off here",
-      "tradeoff": "One dialog with a checkbox for deleting data; losing keys is a separate dialog with an acknowledgement.",
+      "tradeoff": "The extra questions appear only when the device added others or set the words; up to three dialogs to revoke one device.",
       "width": 1360,
-      "height": 2199
+      "height": 3014
     },
     {
       "file": "10-isl-light-revoked.html",
@@ -85,6 +85,13 @@
       "tradeoff": "Rotating keys is an opt-in checkbox rather than automatic.",
       "width": 1360,
       "height": 1855
+    },
+    {
+      "file": "12b-isl-light-change-words-present-first.html",
+      "title": "Change the 24 words, present words first (proposal)",
+      "tradeoff": "A device alone cannot replace the words, but someone who lost them must start a new account.",
+      "width": 1600,
+      "height": 2646
     },
     {
       "file": "13-isl-light-editor-offline.html",
