@@ -196,10 +196,11 @@ pub use driver::{
     ExecutionClassification, ExportFieldHint, FieldEquals, FieldExportTransform, FormFieldDef,
     FormFieldKind, FormSection, FormSectionIcon, FormTab, FormValues, Icon, IsolationLevel,
     MutationCapabilities, NativeConsoleProfile, OperationClassifier, OrderByMode, PaginationStyle,
-    QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption, SqlSplitOptions, SslCertFields,
-    SslModeOption, SyntaxInfo, TransactionCapabilities, TransferFamily, WhereOperator, field,
-    field_file_path, field_password, field_required, field_use_uri, ssh_tab, transfer_compatible,
-    when_checked, when_field_equals, when_unchecked, with_default, with_help,
+    QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption, ServerVerification,
+    SqlSplitOptions, SslCertFields, SslModeOption, SyntaxInfo, TlsNotice, TransactionCapabilities,
+    TransferFamily, WhereOperator, field, field_file_path, field_password, field_required,
+    field_use_uri, ssh_tab, tls_notice, transfer_compatible, when_checked, when_field_equals,
+    when_unchecked, with_default, with_help,
 };
 
 pub use facade::{DangerousQuerySuppressions, SessionFacade};

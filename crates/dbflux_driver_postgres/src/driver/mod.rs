@@ -223,26 +223,32 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         dbflux_core::SslModeOption {
             id: "disable",
             label: "disable",
+            verifies: dbflux_core::ServerVerification::Unencrypted,
         },
         dbflux_core::SslModeOption {
             id: "allow",
             label: "allow",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "prefer",
             label: "prefer",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "require",
             label: "require",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "verify-ca",
             label: "verify-ca",
+            verifies: dbflux_core::ServerVerification::Certificate,
         },
         dbflux_core::SslModeOption {
             id: "verify-full",
             label: "verify-full",
+            verifies: dbflux_core::ServerVerification::CertificateAndHost,
         },
     ]),
     ssl_cert_fields: Some(dbflux_core::SslCertFields {
@@ -7395,6 +7401,33 @@ fn get_schema_routines(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssl_modes_declare_what_they_verify() {
+        use dbflux_core::ServerVerification as V;
+
+        let metadata = &*super::METADATA;
+        let declared: Vec<_> = metadata
+            .ssl_modes
+            .into_iter()
+            .flatten()
+            .map(|mode| (mode.id, mode.verifies))
+            .collect();
+
+        assert_eq!(
+            declared,
+            [
+                ("disable", V::Unencrypted),
+                ("allow", V::Unverified),
+                ("prefer", V::Unverified),
+                ("require", V::Unverified),
+                ("verify-ca", V::Certificate),
+                ("verify-full", V::CertificateAndHost),
+            ],
+            "{}",
+            metadata.id
+        );
+    }
+
     use super::{POSTGRES_FORM, SentStatement, sent_byte_position};
     use postgres::error::ErrorPosition;
 

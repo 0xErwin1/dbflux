@@ -1,3 +1,4 @@
+use crate::driver::tls::ServerVerification;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -2206,6 +2207,9 @@ pub struct SslModeOption {
 
     /// Human-readable label shown in the segmented control (e.g. `"prefer"`, `"verify-ca"`).
     pub label: &'static str,
+
+    /// What the driver checks about the server's certificate in this mode.
+    pub verifies: ServerVerification,
 }
 
 /// Declares which SSL certificate path fields a driver accepts.

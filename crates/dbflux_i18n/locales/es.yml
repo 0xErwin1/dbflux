@@ -332,6 +332,10 @@ controls:
     summary_all: "%{name} · todos"
     summary_count: "%{name} · %{count}"
 connection_manager:
+  tls_notice:
+    unencrypted: "Este modo envía los datos sin cifrar. Elige %{mode} para cifrarlos y comprobar el servidor."
+    not_verified: "Este modo no garantiza una conexión cifrada con el servidor correcto. Elige %{mode} para garantizarla."
+    host_name_not_verified: "Este modo comprueba el certificado del servidor, no el nombre del host. Elige %{mode} para comprobar ambos."
   tab_badge:
     mcp_clients:
       many: "%{count} clientes"

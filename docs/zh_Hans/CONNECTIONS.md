@@ -74,6 +74,21 @@
 
 ---
 
+## TLS 模式与服务器验证
+
+仅加密连接并不能证明应答的是哪台服务器。各模式的行为如下：
+
+| 驱动 | 加密并验证证书和主机名 | 验证证书，不验证主机名 | 不验证服务器，也不保证加密 | 不加密 |
+|---|---|---|---|---|
+| PostgreSQL、Redshift | `verify-full` | `verify-ca` | `allow`、`prefer`、`require` | `disable` |
+| MySQL、MariaDB | `verify-identity` | `verify-ca` | `preferred`、`required` | `disabled` |
+| SQL Server | `required (validate cert)` | — | `off`、`on (accept self-signed)` | — |
+| MongoDB、Redis | `verify` | — | `on` | `off` |
+
+当无法协商 TLS 时，`allow`、`prefer` 和 `preferred` 会退回到明文。SQL Server 的 `off` 仅加密登录过程，除非服务器强制加密。连接管理器中的新连接从列表中的第一个模式开始（`disable`、`disabled` 或 `off`）。
+
+当主机不是本机且所选模式未同时验证两者时，连接管理器会在 **SSL 模式** 下方给出提示，并指出能够验证的模式。它不会替你更改模式。在连接 URI 模式下、主机的取值来源不是 Literal 时，或经由 SSH 隧道、代理或 SSM 时，不会显示该提示，因为表单无法得知驱动实际会验证什么。
+
 ## SSH 隧道
 
 SSH 隧道有两种用法：
