@@ -17,6 +17,7 @@ const SUBJECT: Subject = Subject::SpaceEntry;
 struct Applied {
     hash: Hash,
     device_id: DeviceId,
+    identity_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +43,6 @@ pub struct SpaceChain {
     member: AccountId,
     /// The entry at `seq` is at index `seq - 1`.
     entries: Vec<Applied>,
-    last_identity_seq: u64,
     relied_identity: Head,
     introduced: HashMap<KeyId, Introduced>,
 }
@@ -99,7 +99,6 @@ impl SpaceChain {
             space_id,
             member: identity.account_id(),
             entries: Vec::new(),
-            last_identity_seq: 0,
             relied_identity: identity.head(),
             introduced: HashMap::new(),
         })
@@ -143,7 +142,6 @@ impl SpaceChain {
         }
 
         let held = self.entries.len();
-        let last_identity_seq = self.last_identity_seq;
         let result = entries
             .iter()
             .try_for_each(|entry| self.push(entry, identity))
@@ -155,7 +153,7 @@ impl SpaceChain {
 
         match result {
             Ok(()) => self.relied_identity = identity.head(),
-            Err(_) => self.roll_back(held, last_identity_seq),
+            Err(_) => self.roll_back(held),
         }
 
         result
@@ -163,10 +161,9 @@ impl SpaceChain {
 
     /// Undoes the entries above the first `held`, in place of copying the chain
     /// before each batch.
-    fn roll_back(&mut self, held: usize, last_identity_seq: u64) {
+    fn roll_back(&mut self, held: usize) {
         let head = held as u64;
         self.entries.truncate(held);
-        self.last_identity_seq = last_identity_seq;
         self.introduced.retain(|_, key| key.seq <= head);
 
         for key in self.introduced.values_mut() {
@@ -187,8 +184,8 @@ impl SpaceChain {
         self.entries.push(Applied {
             hash: crypto::sha256(&input),
             device_id: entry.author.device_id,
+            identity_seq: entry.author.identity_seq,
         });
-        self.last_identity_seq = entry.author.identity_seq;
 
         Ok(())
     }
@@ -228,7 +225,8 @@ impl SpaceChain {
 
         let public = identity.verify_author(SUBJECT, seq, &entry.author)?;
 
-        if entry.author.identity_seq < self.last_identity_seq {
+        let last = self.entries.last().map_or(0, |entry| entry.identity_seq);
+        if entry.author.identity_seq < last {
             return Err(Error::IdentitySeqWentBack {
                 subject: SUBJECT,
                 seq,
@@ -369,6 +367,18 @@ impl SpaceChain {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The chain as it was when the entry at `seq` was its head, without
+    /// verifying it again. `None` if it has no such entry. The cutoffs it was
+    /// checked with may lie above its new head: see
+    /// [`SpaceChain::check_cutoffs`].
+    pub fn prefix(&self, seq: u64) -> Option<Self> {
+        self.hash_at(seq)?;
+        let mut prefix = self.clone();
+        prefix.roll_back(usize::try_from(seq).ok()?);
+
+        Some(prefix)
     }
 
     pub fn space_id(&self) -> SpaceId {
