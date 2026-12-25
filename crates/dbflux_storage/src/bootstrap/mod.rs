@@ -1,3 +1,5 @@
+mod backup;
+
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -582,6 +584,7 @@ pub fn initialize() -> Result<StorageRuntime, StorageError> {
 
 #[cfg(test)]
 mod tests {
+    mod backup;
     mod bootstrap_accessor_tests;
     use super::*;
     use crate::sqlite;

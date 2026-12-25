@@ -161,6 +161,45 @@ impl SavedQueriesRepository {
         Ok(())
     }
 
+    /// Writes `next` only while the stored row still holds what `previous`
+    /// read, and returns whether it did.
+    pub fn update_if_unchanged(
+        &self,
+        previous: &SavedQueryDto,
+        next: &SavedQueryDto,
+    ) -> Result<bool, StorageError> {
+        let rows = self
+            .conn()
+            .execute(
+                r#"
+                UPDATE st_saved_queries SET
+                    folder_id = ?2, name = ?3, sql = ?4, is_favorite = ?5,
+                    connection_id = ?6, last_used_at = datetime('now')
+                WHERE id = ?1 AND folder_id IS ?7 AND name = ?8 AND sql = ?9
+                    AND is_favorite = ?10 AND connection_id IS ?11
+                "#,
+                params![
+                    previous.id,
+                    next.folder_id,
+                    next.name,
+                    next.sql,
+                    next.is_favorite as i32,
+                    next.connection_id,
+                    previous.folder_id,
+                    previous.name,
+                    previous.sql,
+                    previous.is_favorite as i32,
+                    previous.connection_id,
+                ],
+            )
+            .map_err(|source| StorageError::Sqlite {
+                path: "dbflux.db".into(),
+                source,
+            })?;
+
+        Ok(rows > 0)
+    }
+
     /// Returns all saved queries ordered by last_used descending.
     pub fn all(&self) -> Result<Vec<SavedQueryDto>, StorageError> {
         let mut stmt = self
@@ -575,5 +614,38 @@ mod tests {
 
         let favs = repo.favorites().expect("should list favs");
         assert_eq!(favs.len(), 1);
+    }
+
+    #[test]
+    fn a_stale_copy_does_not_write_over_a_newer_row() {
+        let runtime = crate::bootstrap::StorageRuntime::in_memory().expect("runtime");
+        let other = crate::bootstrap::StorageRuntime::for_path(runtime.dbflux_db_path().into())
+            .expect("second process");
+        let repo = runtime.saved_queries();
+        let read = SavedQueryDto::new("name".into(), "SELECT 1".into(), None);
+        repo.insert(&read).expect("insert");
+
+        let mut newer = read.clone();
+        newer.sql = "SELECT 2".into();
+        assert!(
+            other
+                .saved_queries()
+                .update_if_unchanged(&read, &newer)
+                .expect("fresh write")
+        );
+
+        let mut stale = read.clone();
+        stale.name = "stale".into();
+        assert!(
+            !repo
+                .update_if_unchanged(&read, &stale)
+                .expect("stale write")
+        );
+
+        let stored = repo.get(&read.id).expect("get").expect("row");
+        assert_eq!(
+            (stored.name, stored.sql),
+            ("name".into(), "SELECT 2".into())
+        );
     }
 }

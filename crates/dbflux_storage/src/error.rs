@@ -28,6 +28,37 @@ pub enum StorageError {
     #[error("change tracking is enabled for space {enabled}, not {requested}")]
     TrackingSpaceMismatch { enabled: String, requested: String },
 
+    #[error("change tracking belongs to a newer build (format {found})")]
+    TrackingNewerFormat { found: i64 },
+
+    #[error("change tracking is off for {collection}")]
+    TrackingOff { collection: &'static str },
+
+    #[error("{collection} {id} has a change that has not been synced")]
+    UnsyncedChange {
+        collection: &'static str,
+        id: String,
+    },
+
+    #[error("{collection} {id} is already at version {applied}, not {version}")]
+    StaleRemoteVersion {
+        collection: &'static str,
+        id: String,
+        version: i64,
+        applied: i64,
+    },
+
+    #[error("snippet {holder} already uses the {language} prefix {prefix}, wanted for {id}")]
+    SnippetPrefixTaken {
+        id: String,
+        language: String,
+        prefix: String,
+        holder: String,
+    },
+
+    #[error("snippet {id} is built in and is not synced")]
+    BuiltInSnippet { id: String },
+
     /// A configuration list could not be read at startup. `list` names it
     /// (for example "connection profiles") so the report says what failed.
     #[error("could not read the {list} from storage: {source}")]
@@ -121,8 +152,14 @@ impl From<StorageError> for dbflux_core::DbError {
             StorageError::Migration { kind, details } => dbflux_core::DbError::InvalidProfile(
                 format!("migration {} failed: {}", kind, details),
             ),
-            mismatch @ StorageError::TrackingSpaceMismatch { .. } => {
-                dbflux_core::DbError::InvalidProfile(mismatch.to_string())
+            tracking @ (StorageError::TrackingSpaceMismatch { .. }
+            | StorageError::TrackingNewerFormat { .. }
+            | StorageError::TrackingOff { .. }
+            | StorageError::UnsyncedChange { .. }
+            | StorageError::StaleRemoteVersion { .. }
+            | StorageError::SnippetPrefixTaken { .. }
+            | StorageError::BuiltInSnippet { .. }) => {
+                dbflux_core::DbError::InvalidProfile(tracking.to_string())
             }
             config_read @ StorageError::ConfigRead { .. } => {
                 dbflux_core::DbError::InvalidProfile(config_read.to_string())

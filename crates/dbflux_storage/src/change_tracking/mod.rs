@@ -5,21 +5,38 @@
 //! still change. SQLite triggers record the changes, so every writer of the
 //! database file counts.
 
+mod apply;
 mod collections;
+mod records;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use self::collections::{COLLECTIONS, Trigger};
+pub use self::collections::SyncCollection;
+use self::collections::Trigger;
+pub use self::records::{
+    EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp, SavedQueryContent,
+};
 use crate::error::StorageError;
 
+/// The shape of the tables and triggers. Every build keeps `syn_meta.format`,
+/// so an older one can tell that tracking is not its own.
+const FORMAT: i64 = 2;
+
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS syn_meta (
+CREATE TABLE syn_meta (
     id              INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
     space_id        TEXT    NOT NULL,
-    applying_remote INTEGER NOT NULL DEFAULT 0
+    applying_remote INTEGER NOT NULL DEFAULT 0,
+    format          INTEGER NOT NULL,
+    feed_position   INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS syn_records (
+CREATE TABLE syn_kinds (
+    collection TEXT    NOT NULL PRIMARY KEY,
+    generation INTEGER NOT NULL
+);
+
+CREATE TABLE syn_records (
     space_id       TEXT    NOT NULL,
     collection     TEXT    NOT NULL,
     record_id      TEXT    NOT NULL,
@@ -31,10 +48,21 @@ CREATE TABLE IF NOT EXISTS syn_records (
 );
 ";
 
+/// Format 1 had no format column and always tracked every collection.
+const UPGRADE_FROM_1: &str = "
+ALTER TABLE syn_meta ADD COLUMN format INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE syn_meta ADD COLUMN feed_position INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE syn_kinds (
+    collection TEXT    NOT NULL PRIMARY KEY,
+    generation INTEGER NOT NULL
+);
+INSERT INTO syn_kinds VALUES ('saved_sql_query', 0), ('snippet', 0);
+";
+
 /// A record with local changes that have not been synced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingChange {
-    pub collection: String,
+    pub collection: SyncCollection,
     pub record_id: String,
     /// The last synced version, 0 if the record was never synced.
     pub synced_version: i64,
@@ -44,6 +72,9 @@ pub struct PendingChange {
 }
 
 /// Access to the change tracking state over its own database connection.
+///
+/// While tracking belongs to a newer build every method but [`Self::rows`]
+/// fails with [`StorageError::TrackingNewerFormat`].
 pub struct ChangeTracking {
     conn: Connection,
 }
@@ -53,41 +84,126 @@ impl ChangeTracking {
         Self { conn }
     }
 
-    /// Starts tracking for `space_id` and records every existing tracked row
-    /// as changed. Enabling the same space again changes nothing.
-    pub fn enable(&self, space_id: &str) -> Result<(), StorageError> {
+    /// Starts tracking `collection` for `space_id` and records its rows as
+    /// changed. Enabling it again changes nothing.
+    pub fn enable(
+        &self,
+        space_id: &str,
+        collection: SyncCollection,
+        generation: i64,
+    ) -> Result<(), StorageError> {
         let tx = immediate(&self.conn)?;
-        tx.execute_batch(SCHEMA)?;
 
-        let enabled: Option<String> = tx
-            .query_row("SELECT space_id FROM syn_meta", [], |row| row.get(0))
-            .optional()?;
+        if is_on(&tx)? {
+            let enabled: String =
+                tx.query_row("SELECT space_id FROM syn_meta", [], |row| row.get(0))?;
 
-        if let Some(enabled) = enabled {
-            if enabled == space_id {
-                return Ok(());
+            if enabled != space_id {
+                return Err(StorageError::TrackingSpaceMismatch {
+                    enabled,
+                    requested: space_id.to_string(),
+                });
             }
+        } else {
+            tx.execute_batch(SCHEMA)?;
+            tx.execute(
+                "INSERT INTO syn_meta (id, space_id, format) VALUES (1, ?1, ?2)",
+                params![space_id, FORMAT],
+            )?;
+        }
 
-            return Err(StorageError::TrackingSpaceMismatch {
-                enabled,
-                requested: space_id.to_string(),
-            });
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO syn_kinds (collection, generation) VALUES (?1, ?2)",
+            params![collection.name(), generation],
+        )?;
+
+        if added == 0 {
+            return Ok(());
+        }
+
+        restore_triggers_in(&tx)?;
+        record_existing_rows(&tx, space_id, collection)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stops tracking `collection` and drops its state. The last one takes the
+    /// tracking tables with it.
+    pub fn disable(&self, collection: SyncCollection) -> Result<(), StorageError> {
+        let tx = immediate(&self.conn)?;
+
+        if !is_on(&tx)? {
+            return Ok(());
+        }
+
+        for name in collection.definition().trigger_names() {
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))?;
         }
 
         tx.execute(
-            "INSERT INTO syn_meta (id, space_id) VALUES (1, ?1)",
-            [space_id],
+            "DELETE FROM syn_kinds WHERE collection = ?1",
+            [collection.name()],
         )?;
-        replace_triggers(&tx, &outdated_triggers(&tx)?)?;
-        record_existing_rows(&tx, space_id)?;
+        tx.execute(
+            "DELETE FROM syn_records WHERE collection = ?1",
+            [collection.name()],
+        )?;
+
+        let remaining: i64 =
+            tx.query_row("SELECT COUNT(*) FROM syn_kinds", [], |row| row.get(0))?;
+        if remaining == 0 {
+            tx.execute_batch("DROP TABLE syn_records; DROP TABLE syn_kinds; DROP TABLE syn_meta")?;
+        }
 
         tx.commit()?;
         Ok(())
     }
 
+    /// Drops what is known about the feed for a tracked collection, keeping
+    /// the items: versions and delete marks go, and every item is pending as
+    /// never synced. Does nothing when the collection is off.
+    pub fn forget(&self, collection: SyncCollection, generation: i64) -> Result<(), StorageError> {
+        let tx = immediate(&self.conn)?;
+
+        if !is_on(&tx)? {
+            return Ok(());
+        }
+
+        let tracked = tx.execute(
+            "UPDATE syn_kinds SET generation = ?2 WHERE collection = ?1",
+            params![collection.name(), generation],
+        )?;
+        if tracked == 0 {
+            return Ok(());
+        }
+
+        tx.execute(
+            "DELETE FROM syn_records WHERE collection = ?1 AND deleted = 1",
+            [collection.name()],
+        )?;
+        tx.execute(
+            "UPDATE syn_records
+             SET synced_version = 0, dirty = 1, change_counter = change_counter + 1
+             WHERE collection = ?1",
+            [collection.name()],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The tracked collections with their choice counters.
+    pub fn enabled(&self) -> Result<Vec<EnabledCollection>, StorageError> {
+        if !is_on(&self.conn)? {
+            return Ok(Vec::new());
+        }
+
+        enabled_collections(&self.conn)
+    }
+
     /// The records with unsynced changes, empty while tracking is off.
     pub fn pending(&self) -> Result<Vec<PendingChange>, StorageError> {
-        if !is_enabled(&self.conn)? {
+        if !is_on(&self.conn)? {
             return Ok(Vec::new());
         }
 
@@ -101,7 +217,7 @@ impl ChangeTracking {
         let changes = statement
             .query_map([], |row| {
                 Ok(PendingChange {
-                    collection: row.get(0)?,
+                    collection: collection_at(row, 0)?,
                     record_id: row.get(1)?,
                     synced_version: row.get(2)?,
                     deleted: row.get(3)?,
@@ -113,51 +229,90 @@ impl ChangeTracking {
         Ok(changes)
     }
 
+    /// The state of one record, `None` if it is not tracked.
+    pub fn state(
+        &self,
+        collection: SyncCollection,
+        record_id: &str,
+    ) -> Result<Option<RecordState>, StorageError> {
+        if !is_on(&self.conn)? {
+            return Ok(None);
+        }
+
+        record_state(&self.conn, collection, record_id)
+    }
+
+    /// The items of `collection` as they are stored, whether or not it is
+    /// tracked.
+    pub fn rows(&self, collection: SyncCollection) -> Result<Vec<Record>, StorageError> {
+        records::read(&self.conn, collection)
+    }
+
+    /// How far into the feed the applied changes go, 0 while tracking is off.
+    pub fn feed_position(&self) -> Result<i64, StorageError> {
+        if !is_on(&self.conn)? {
+            return Ok(0);
+        }
+
+        Ok(self
+            .conn
+            .query_row("SELECT feed_position FROM syn_meta", [], |row| row.get(0))?)
+    }
+
+    /// Applies what one pull brought, with its versions, delete marks and feed
+    /// position, all or nothing. None of it is recorded as a local change.
+    pub fn apply(&self, batch: &RemoteBatch) -> Result<(), StorageError> {
+        self.apply_remote(|conn| apply::batch(conn, batch))
+    }
+
     /// Stores `version` for a pushed change. The record stays pending if it
     /// changed again after `change` was read, and an older version never
     /// replaces a newer one.
     pub fn mark_synced(&self, change: &PendingChange, version: i64) -> Result<(), StorageError> {
-        let updated = self.conn.execute(
-            "UPDATE syn_records
-             SET synced_version = MAX(synced_version, ?1),
-                 dirty = CASE WHEN change_counter = ?2 THEN 0 ELSE dirty END
-             WHERE space_id = (SELECT space_id FROM syn_meta)
-               AND collection = ?3 AND record_id = ?4",
-            params![
-                version,
-                change.change_counter,
-                change.collection,
-                change.record_id
-            ],
-        )?;
+        let tx = immediate(&self.conn)?;
+
+        let updated = if is_on(&tx)? {
+            tx.execute(
+                "UPDATE syn_records
+                 SET synced_version = MAX(synced_version, ?1),
+                     dirty = CASE WHEN change_counter = ?2 THEN 0 ELSE dirty END
+                 WHERE space_id = (SELECT space_id FROM syn_meta)
+                   AND collection = ?3 AND record_id = ?4",
+                params![
+                    version,
+                    change.change_counter,
+                    change.collection.name(),
+                    change.record_id
+                ],
+            )?
+        } else {
+            0
+        };
 
         if updated == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
 
+        tx.commit()?;
         Ok(())
     }
 
-    /// Runs `apply` in one transaction whose writes are not recorded as local
-    /// changes. `apply` must write through the connection it receives.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the sync engine that will call it does not exist")
-    )]
-    pub(crate) fn apply_remote<T>(
+    /// Runs `write` in one transaction whose writes are not recorded as local
+    /// changes. `write` must write through the connection it receives.
+    fn apply_remote<T>(
         &self,
-        apply: impl FnOnce(&Connection) -> Result<T, StorageError>,
+        write: impl FnOnce(&Connection) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let tx = immediate(&self.conn)?;
-        let enabled = is_enabled(&tx)?;
+        let on = is_on(&tx)?;
 
-        if enabled {
+        if on {
             tx.execute("UPDATE syn_meta SET applying_remote = 1", [])?;
         }
 
-        let value = apply(&tx)?;
+        let value = write(&tx)?;
 
-        if enabled {
+        if on {
             tx.execute("UPDATE syn_meta SET applying_remote = 0", [])?;
         }
 
@@ -166,16 +321,43 @@ impl ChangeTracking {
     }
 }
 
-/// Puts back the triggers a table rebuild dropped, or that an older build
-/// wrote differently. Does nothing while tracking is off.
+/// Upgrades tracking of an older format and puts back the triggers a table
+/// rebuild dropped. Does nothing while tracking is off or belongs to a newer
+/// build.
 pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
-    if !is_enabled(conn)? || outdated_triggers(conn)?.is_empty() {
+    let Some(format) = stored_format(conn)? else {
+        return Ok(());
+    };
+
+    if format > FORMAT {
+        log::warn!("Change tracking belongs to a newer build (format {format}), leaving it alone");
+        return Ok(());
+    }
+
+    if format == FORMAT && outdated_triggers(conn)?.is_empty() {
         return Ok(());
     }
 
     let tx = immediate(conn)?;
-    replace_triggers(&tx, &outdated_triggers(&tx)?)?;
+    restore_triggers_in(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// [`restore_triggers`] inside the caller's transaction, so that a migration
+/// leaves no moment in which a write goes unrecorded.
+pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError> {
+    match stored_format(conn)? {
+        Some(format) if format < FORMAT => conn.execute_batch(UPGRADE_FROM_1)?,
+        Some(FORMAT) => {}
+        _ => return Ok(()),
+    }
+
+    for trigger in outdated_triggers(conn)? {
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {}", trigger.name))?;
+        conn.execute_batch(&trigger.sql)?;
+    }
+
     Ok(())
 }
 
@@ -186,53 +368,137 @@ fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     )?)
 }
 
-fn is_enabled(conn: &Connection) -> Result<bool, StorageError> {
-    let enabled = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'syn_meta')",
+/// `None` while tracking is off.
+fn stored_format(conn: &Connection) -> Result<Option<i64>, StorageError> {
+    let columns: (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE name = 'format')
+         FROM pragma_table_info('syn_meta')",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+
+    match columns {
+        (0, _) => Ok(None),
+        (_, 0) => Ok(Some(1)),
+        _ => Ok(conn
+            .query_row("SELECT format FROM syn_meta", [], |row| row.get(0))
+            .optional()?),
+    }
+}
+
+/// Whether tracking is on, and an error when it belongs to a newer build.
+fn is_on(conn: &Connection) -> Result<bool, StorageError> {
+    match stored_format(conn)? {
+        Some(found) if found > FORMAT => Err(StorageError::TrackingNewerFormat { found }),
+        format => Ok(format.is_some()),
+    }
+}
+
+fn collection_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<SyncCollection> {
+    let name: String = row.get(index)?;
+
+    SyncCollection::from_name(&name).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            format!("unknown collection {name}").into(),
+        )
+    })
+}
+
+fn enabled_collections(conn: &Connection) -> Result<Vec<EnabledCollection>, StorageError> {
+    let mut statement =
+        conn.prepare("SELECT collection, generation FROM syn_kinds ORDER BY collection")?;
+
+    let enabled = statement
+        .query_map([], |row| {
+            Ok(EnabledCollection {
+                collection: collection_at(row, 0)?,
+                generation: row.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(enabled)
 }
 
+fn record_state(
+    conn: &Connection,
+    collection: SyncCollection,
+    record_id: &str,
+) -> Result<Option<RecordState>, StorageError> {
+    let state = conn
+        .query_row(
+            "SELECT synced_version, dirty, deleted, change_counter
+             FROM syn_records JOIN syn_meta USING (space_id)
+             WHERE collection = ?1 AND record_id = ?2",
+            [collection.name(), record_id],
+            |row| {
+                Ok(RecordState {
+                    synced_version: row.get(0)?,
+                    dirty: row.get(1)?,
+                    deleted: row.get(2)?,
+                    change_counter: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+
+    Ok(state)
+}
+
+/// The triggers of the tracked collections that are missing or differ. A
+/// collection whose columns do not exist yet, between two migrations, is left
+/// as it is.
 fn outdated_triggers(conn: &Connection) -> Result<Vec<Trigger>, StorageError> {
-    let mut statement =
+    let mut installed_sql =
         conn.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1")?;
+    let mut column_exists =
+        conn.prepare("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)")?;
     let mut outdated = Vec::new();
 
-    for trigger in COLLECTIONS.iter().flat_map(|c| c.triggers()) {
-        let installed: Option<String> = statement
-            .query_row([&trigger.name], |row| row.get(0))
-            .optional()?;
+    for enabled in enabled_collections(conn)? {
+        let collection = enabled.collection.definition();
+        let mut complete = true;
 
-        if installed.as_ref() != Some(&trigger.sql) {
-            outdated.push(trigger);
+        for column in collection.columns() {
+            complete &=
+                column_exists.query_row([collection.table, column], |row| row.get::<_, bool>(0))?;
+        }
+
+        if !complete {
+            continue;
+        }
+
+        for trigger in collection.triggers() {
+            let installed: Option<String> = installed_sql
+                .query_row([&trigger.name], |row| row.get(0))
+                .optional()?;
+
+            if installed.as_ref() != Some(&trigger.sql) {
+                outdated.push(trigger);
+            }
         }
     }
 
     Ok(outdated)
 }
 
-fn replace_triggers(tx: &Transaction<'_>, triggers: &[Trigger]) -> Result<(), StorageError> {
-    for trigger in triggers {
-        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {}", trigger.name))?;
-        tx.execute_batch(&trigger.sql)?;
-    }
-    Ok(())
-}
-
-fn record_existing_rows(tx: &Transaction<'_>, space_id: &str) -> Result<(), StorageError> {
-    for collection in &COLLECTIONS {
-        let sql = format!(
-            "INSERT INTO syn_records
-                 (space_id, collection, record_id, dirty, deleted, change_counter)
-             SELECT ?1, ?2, {id}, 1, 0, 1 FROM {table} WHERE {filter}",
-            id = collection.id_column,
-            table = collection.table,
-            filter = collection.filter(collection.table),
-        );
-        tx.execute(&sql, [space_id, collection.name])?;
-    }
+fn record_existing_rows(
+    tx: &Transaction<'_>,
+    space_id: &str,
+    collection: SyncCollection,
+) -> Result<(), StorageError> {
+    let collection = collection.definition();
+    let sql = format!(
+        "INSERT INTO syn_records
+             (space_id, collection, record_id, dirty, deleted, change_counter)
+         SELECT ?1, ?2, {id}, 1, 0, 1 FROM {table} WHERE {filter}",
+        id = collection.id_column,
+        table = collection.table,
+        filter = collection.filter(collection.table),
+    );
+    tx.execute(&sql, [space_id, collection.name])?;
     Ok(())
 }
 

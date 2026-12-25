@@ -274,7 +274,7 @@ impl MigrationRegistry {
                 let name = first.name();
                 info!("MigrationRegistry: applying migration '{}'", name);
 
-                first.run(&outer_tx)?;
+                run_tracked(*first, &outer_tx)?;
 
                 outer_tx
                     .execute(
@@ -342,7 +342,7 @@ impl MigrationRegistry {
 
             info!("MigrationRegistry: applying migration '{}'", name);
 
-            migration.run(&tx)?;
+            run_tracked(migration, &tx)?;
 
             tx.execute(
                 "INSERT INTO sys_migrations (name, applied_at) VALUES (?1, datetime('now'))",
@@ -448,6 +448,22 @@ impl MigrationRegistry {
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         Ok(names)
     }
+}
+
+/// Runs `migration` with the change tracking triggers in place on both sides:
+/// before, so that they match the columns this build tracks when the migration
+/// drops one, and after, so that a rebuilt table has them again at commit.
+fn run_tracked(migration: &dyn Migration, tx: &Transaction) -> Result<(), MigrationError> {
+    let restore = || {
+        crate::change_tracking::restore_triggers_in(tx).map_err(|error| MigrationError::Failed {
+            name: migration.name().to_string(),
+            details: format!("change tracking: {error}"),
+        })
+    };
+
+    restore()?;
+    migration.run(tx)?;
+    restore()
 }
 
 /// Takes the write lock before the runner reads anything. A deferred

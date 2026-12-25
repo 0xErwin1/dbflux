@@ -14,7 +14,10 @@ pub mod test_support;
 
 pub use artifacts::ArtifactStore;
 pub use bootstrap::{SharedRepositories, StorageRuntime};
-pub use change_tracking::{ChangeTracking, PendingChange};
+pub use change_tracking::{
+    ChangeTracking, EnabledCollection, PendingChange, Record, RecordContent, RecordState,
+    RemoteBatch, RemoteOp, SavedQueryContent, SyncCollection,
+};
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{
     AppendAuditEvent, AppendAuditEventExtended, AuditAggregateParams, AuditEventDto,

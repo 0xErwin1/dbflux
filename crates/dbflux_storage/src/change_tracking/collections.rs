@@ -1,5 +1,33 @@
 //! The tracked collections and the triggers generated from their definitions.
 
+/// A collection of synced items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SyncCollection {
+    SavedSqlQuery,
+    Snippet,
+}
+
+impl SyncCollection {
+    pub const ALL: [Self; 2] = [Self::SavedSqlQuery, Self::Snippet];
+
+    /// The collection's name in the protocol and in the state table.
+    pub fn name(self) -> &'static str {
+        self.definition().name
+    }
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    pub(super) fn definition(self) -> &'static Collection {
+        let [snippet, saved_query] = &COLLECTIONS;
+        match self {
+            Self::Snippet => snippet,
+            Self::SavedSqlQuery => saved_query,
+        }
+    }
+}
+
 /// One table whose local changes are tracked.
 pub(super) struct Collection {
     pub(super) name: &'static str,
@@ -23,7 +51,7 @@ pub(super) const COLLECTIONS: [Collection; 2] = [
         name: "saved_sql_query",
         table: "st_saved_queries",
         id_column: "id",
-        tracked: &["name", "sql", "is_favorite", "connection_id"],
+        tracked: &["name", "sql", "is_favorite"],
         only_where_null: None,
     },
 ];
@@ -35,6 +63,13 @@ pub(super) struct Trigger {
 }
 
 impl Collection {
+    /// Every column the triggers read.
+    pub(super) fn columns(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.id_column)
+            .chain(self.tracked.iter().copied())
+            .chain(self.only_where_null)
+    }
+
     /// The condition selecting the rows that belong to the collection, read
     /// from `row` (`NEW`, `OLD` or the table name).
     pub(super) fn filter(&self, row: &str) -> String {
@@ -44,47 +79,82 @@ impl Collection {
         }
     }
 
-    pub(super) fn triggers(&self) -> [Trigger; 3] {
+    pub(super) fn trigger_names(&self) -> impl Iterator<Item = String> {
+        ["insert", "update", "delete", "leave"]
+            .into_iter()
+            .map(|event| format!("syn_{}_{event}", self.name))
+    }
+
+    pub(super) fn triggers(&self) -> Vec<Trigger> {
         let changed = self
             .tracked
             .iter()
             .map(|column| format!("NEW.{column} IS NOT OLD.{column}"))
             .collect::<Vec<_>>()
             .join(" OR ");
+        let (was, is) = (self.filter("OLD"), self.filter("NEW"));
 
-        [
-            self.trigger("insert", "NEW", false, &self.filter("NEW")),
+        let mut triggers = vec![
+            self.trigger("insert", "INSERT", &is, &self.record("NEW", false)),
             self.trigger(
                 "update",
-                "NEW",
-                false,
-                &format!("({changed}) AND {}", self.filter("NEW")),
+                "UPDATE",
+                &format!("({changed} OR NOT ({was})) AND {is}"),
+                &self.record("NEW", false),
             ),
-            self.trigger("delete", "OLD", true, &self.filter("OLD")),
-        ]
+            self.trigger("delete", "DELETE", &was, &self.record("OLD", true)),
+        ];
+
+        // A row that stops belonging is forgotten, not deleted: a delete mark
+        // would remove the item from the other devices.
+        if self.only_where_null.is_some() {
+            triggers.push(self.trigger(
+                "leave",
+                "UPDATE",
+                &format!("{was} AND NOT ({is})"),
+                &self.drop_state("OLD"),
+            ));
+        }
+
+        triggers
     }
 
-    fn trigger(&self, event: &str, row: &str, deleted: bool, condition: &str) -> Trigger {
+    fn record(&self, row: &str, deleted: bool) -> String {
         let Self {
-            name: collection,
-            table,
-            id_column,
-            ..
+            name, id_column, ..
         } = self;
-        let name = format!("syn_{collection}_{event}");
-        let operation = event.to_uppercase();
         let deleted = i32::from(deleted);
 
+        format!(
+            "INSERT INTO syn_records (space_id, collection, record_id, dirty, deleted, change_counter)
+    SELECT space_id, '{name}', {row}.{id_column}, 1, {deleted}, 1
+    FROM syn_meta WHERE applying_remote = 0
+    ON CONFLICT (space_id, collection, record_id) DO UPDATE
+    SET dirty = 1, deleted = excluded.deleted, change_counter = change_counter + 1;"
+        )
+    }
+
+    fn drop_state(&self, row: &str) -> String {
+        let Self {
+            name, id_column, ..
+        } = self;
+
+        format!(
+            "DELETE FROM syn_records
+    WHERE collection = '{name}' AND record_id = {row}.{id_column}
+        AND EXISTS (SELECT 1 FROM syn_meta WHERE applying_remote = 0);"
+        )
+    }
+
+    fn trigger(&self, event: &str, operation: &str, condition: &str, body: &str) -> Trigger {
+        let name = format!("syn_{}_{event}", self.name);
         let sql = format!(
             "CREATE TRIGGER {name} AFTER {operation} ON {table}
 WHEN {condition}
 BEGIN
-    INSERT INTO syn_records (space_id, collection, record_id, dirty, deleted, change_counter)
-    SELECT space_id, '{collection}', {row}.{id_column}, 1, {deleted}, 1
-    FROM syn_meta WHERE applying_remote = 0
-    ON CONFLICT (space_id, collection, record_id) DO UPDATE
-    SET dirty = 1, deleted = excluded.deleted, change_counter = change_counter + 1;
-END"
+    {body}
+END",
+            table = self.table,
         );
 
         Trigger { name, sql }

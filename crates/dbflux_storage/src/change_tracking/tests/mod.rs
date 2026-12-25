@@ -1,13 +1,18 @@
+use super::collections::COLLECTIONS;
 use super::*;
+
+mod apply;
+mod kinds;
 use crate::bootstrap::StorageRuntime;
+use crate::migrations::{Migration, MigrationError, MigrationRegistry};
 use crate::repositories::snp_snippets::{SnippetDraft, SnippetRepo};
 use crate::repositories::state::saved_queries::{
     SavedQueriesRepository, SavedQueryDto, SavedQueryFolderDto,
 };
 use crate::test_support;
 
-const SNIPPET: &str = "snippet";
-const QUERY: &str = "saved_sql_query";
+const SNIPPET: SyncCollection = SyncCollection::Snippet;
+const QUERY: SyncCollection = SyncCollection::SavedSqlQuery;
 const BUILT_IN_ID: &str = "0196a000-0000-7000-8000-000000000001";
 
 struct Fixture {
@@ -34,8 +39,15 @@ impl Fixture {
 
     fn enabled() -> Self {
         let fixture = Self::new();
-        fixture.tracking.enable("space-a").expect("enable");
+        fixture.enable("space-a").expect("enable");
         fixture
+    }
+
+    fn enable(&self, space: &str) -> Result<(), StorageError> {
+        for collection in SyncCollection::ALL {
+            self.tracking.enable(space, collection, 0)?;
+        }
+        Ok(())
     }
 
     fn pending(&self) -> Vec<PendingChange> {
@@ -43,7 +55,7 @@ impl Fixture {
     }
 
     /// `(collection, record_id, deleted)` of every pending change.
-    fn marked(&self) -> Vec<(String, String, bool)> {
+    fn marked(&self) -> Vec<(SyncCollection, String, bool)> {
         self.pending()
             .into_iter()
             .map(|change| (change.collection, change.record_id, change.deleted))
@@ -85,13 +97,34 @@ impl Fixture {
         self.count("SELECT COUNT(*) FROM sqlite_master WHERE name GLOB 'syn_*'")
     }
 
+    fn migrate(&self, migration: Rewrite) {
+        let mut registry = MigrationRegistry::new();
+        registry.register(migration);
+        let conn = self.runtime.open_dbflux_db().expect("connection");
+        crate::sqlite::set_foreign_keys(&conn, false).expect("foreign keys off");
+        registry.run_all(&conn).expect("migrate");
+    }
+
     fn reopen(&self) -> StorageRuntime {
         StorageRuntime::for_path(self.runtime.dbflux_db_path().to_path_buf()).expect("reopen")
     }
 }
 
-fn change(collection: &str, id: &str, deleted: bool) -> (String, String, bool) {
-    (collection.to_string(), id.to_string(), deleted)
+/// A later migration running `.0`.
+struct Rewrite(&'static str);
+
+impl Migration for Rewrite {
+    fn name(&self) -> &str {
+        "999_test_rewrite"
+    }
+
+    fn run(&self, tx: &Transaction) -> Result<(), MigrationError> {
+        Ok(tx.execute_batch(self.0)?)
+    }
+}
+
+fn change(collection: SyncCollection, id: &str, deleted: bool) -> (SyncCollection, String, bool) {
+    (collection, id.to_string(), deleted)
 }
 
 #[test]
@@ -118,7 +151,7 @@ fn enabling_marks_existing_rows_but_not_built_in_snippets() {
     let query = fixture.query();
     let (snippet_id, _) = fixture.snippet();
 
-    fixture.tracking.enable("space-a").expect("enable");
+    fixture.enable("space-a").expect("enable");
 
     assert_eq!(
         fixture.marked(),
@@ -141,7 +174,7 @@ fn enabling_the_same_space_again_changes_nothing() {
     fixture.query();
     let before = fixture.pending();
 
-    fixture.tracking.enable("space-a").expect("enable again");
+    fixture.enable("space-a").expect("enable again");
 
     assert_eq!(before.len(), 1);
     assert_eq!(fixture.pending(), before);
@@ -153,7 +186,7 @@ fn enabling_a_different_space_is_rejected_without_changes() {
     fixture.query();
     let before = fixture.pending();
 
-    let error = fixture.tracking.enable("space-b").expect_err("other space");
+    let error = fixture.enable("space-b").expect_err("other space");
 
     assert_eq!(
         error.to_string(),
@@ -286,7 +319,7 @@ fn writes_from_another_connection_are_recorded() {
 }
 
 #[test]
-fn deleting_a_connection_profile_marks_its_saved_queries() {
+fn connection_changes_are_not_tracked() {
     let fixture = Fixture::enabled();
     let profile = uuid::Uuid::new_v4();
     test_support::insert_connection_profile(&fixture.runtime, &profile.to_string(), "p")
@@ -301,7 +334,7 @@ fn deleting_a_connection_profile_marks_its_saved_queries() {
         .delete(&profile.to_string())
         .expect("delete profile");
 
-    assert_eq!(fixture.marked(), vec![change(QUERY, &dto.id, false)]);
+    assert_eq!(fixture.pending(), Vec::new());
 }
 
 #[test]
@@ -356,21 +389,17 @@ fn untracked_columns_and_equal_values_do_not_mark() {
 #[test]
 fn each_tracked_saved_query_column_marks_on_its_own() {
     let fixture = Fixture::enabled();
-    let profile = uuid::Uuid::new_v4().to_string();
-    test_support::insert_connection_profile(&fixture.runtime, &profile, "p").expect("profile");
     let mut query = fixture.query();
     fixture.settle();
 
-    let edits: [fn(&mut SavedQueryDto, &str); 5] = [
-        |query, _| query.name = "other".into(),
-        |query, _| query.sql = "SELECT 2".into(),
-        |query, _| query.is_favorite = true,
-        |query, profile| query.connection_id = Some(profile.into()),
-        |query, _| query.connection_id = None,
+    let edits: [fn(&mut SavedQueryDto); 3] = [
+        |query| query.name = "other".into(),
+        |query| query.sql = "SELECT 2".into(),
+        |query| query.is_favorite = true,
     ];
 
     for (index, edit) in edits.into_iter().enumerate() {
-        edit(&mut query, &profile);
+        edit(&mut query);
         fixture.queries.update(&query).expect("update");
 
         assert_eq!(
