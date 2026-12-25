@@ -1460,7 +1460,7 @@ mod tests {
         }
 
         let path = temp_db("three_selects");
-        let conn = open_database(&path).expect("open");
+        let mut conn = open_database(&path).expect("open");
         MigrationRegistry::new().run_all(&conn).expect("migrate");
 
         let profile_id = Uuid::new_v4();
@@ -1507,7 +1507,8 @@ mod tests {
         }
 
         // Attach trace hook AFTER setup so we only count queries from list_full_for_dashboard.
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_hook));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_hook))
+            .expect("install trace hook");
         VIZ_SELECT_COUNT.with(|c| c.set(0));
 
         let conn = Arc::new(Mutex::new(conn));

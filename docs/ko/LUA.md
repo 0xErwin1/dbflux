@@ -174,6 +174,8 @@ end
 
 읽기 전용입니다. `set()`이나 `unset()`이 없습니다 — 훅은 환경을 수정할 수 없습니다. 이는 안전하지 않은 `os` 라이브러리를 로드해야 하는 `os.getenv()`를 대체합니다.
 
+DBFlux 자체의 IPC 토큰(`DBFLUX_DRIVER_IPC_TOKEN`, `DBFLUX_IPC_TOKEN`, `DBFLUX_AUTH_PROVIDER_IPC_TOKEN`, `DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN`)은 절대 노출되지 않습니다. `dbflux.env.get()`은 이 값들에 대해 `nil`을 반환하고, `dbflux.process.run()`은 자식 프로세스의 환경에서 제거합니다.
+
 ### `dbflux.process.*` — 통제된 프로세스 실행
 
 `capabilities.process_run`으로 게이트됩니다 (기본값: **false**). 명시적으로 선택(opt-in)해야 합니다.

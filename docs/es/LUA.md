@@ -217,6 +217,8 @@ Solo lectura. Sin `set()` ni `unset()` — los hooks no pueden modificar el
 entorno. Esto reemplaza `os.getenv()`, que requeriría cargar la librería
 insegura `os`.
 
+Los tokens IPC propios de DBFlux (`DBFLUX_DRIVER_IPC_TOKEN`, `DBFLUX_IPC_TOKEN`, `DBFLUX_AUTH_PROVIDER_IPC_TOKEN` y `DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN`) nunca se exponen: `dbflux.env.get()` devuelve `nil` para ellos y `dbflux.process.run()` los quita del entorno del proceso hijo.
+
 ### `dbflux.process.*` — Ejecución de procesos controlada
 
 Gated por `capabilities.process_run` (por defecto: **false**). Debe habilitarse

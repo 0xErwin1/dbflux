@@ -6,8 +6,8 @@
 //! turns it off again on every path.
 
 use dbflux_core::{DbError, PlanFormat, PlanNode, QueryPlan};
-use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 
 mod condition;
 mod glossary;
@@ -257,7 +257,10 @@ fn element_attributes(element: &BytesStart<'_>) -> Result<Attributes, DbError> {
         .map(|attribute| {
             let attribute = attribute.map_err(invalid)?;
             let key = String::from_utf8_lossy(attribute.key.local_name().as_ref()).into_owned();
-            let value = attribute.unescape_value().map_err(invalid)?.into_owned();
+            let value = attribute
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(invalid)?
+                .into_owned();
             Ok((key, value))
         })
         .collect()
