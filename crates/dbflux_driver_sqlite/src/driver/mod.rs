@@ -688,7 +688,9 @@ fn opens_network_share(path: &str) -> bool {
         .replace("%2F", "/")
         .replace("%2f", "/")
         .replace("%5C", "\\")
-        .replace("%5c", "\\");
+        .replace("%5c", "\\")
+        .replace("%3F", "?")
+        .replace("%3f", "?");
     is_network_share_path(&decoded)
 }
 
@@ -3219,6 +3221,9 @@ mod tests {
         for path in [
             "\\\\host\\share\\x.db",
             "//host/share/x.db",
+            "\\??\\UNC\\host\\share\\x.db",
+            "\\??\\unc\\host\\share\\x.db",
+            "file:%5C%3F%3F%5CUNC%5Chost/share/x.db",
             "file://host/x.db",
             "FILE:////host/share/x.db",
             "file:%2F%2Fhost/share/x.db",

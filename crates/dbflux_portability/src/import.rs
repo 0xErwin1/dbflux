@@ -769,20 +769,26 @@ pub(crate) struct ConnectionGrant {
     pub bindings: Vec<String>,
 }
 
+/// The destination ids one preview restores every connection with.
+pub(crate) fn preview_ids(parsed: &ParsedBundle, plan: &ImportPlan) -> HashMap<EntryKey, Uuid> {
+    // Only a Reuse choice can fail to resolve, and a preview has no choices.
+    destination_ids(parsed, plan, &ResolutionChoices::default()).unwrap_or_default()
+}
+
 /// Restores `entry` both ways, without the user's later choices. `None` when
 /// the connection would not be imported.
 pub(crate) fn connection_grant(
     parsed: &ParsedBundle,
     plan: &ImportPlan,
+    id_map: &HashMap<EntryKey, Uuid>,
     entry: &crate::bundle::ConnectionEntry,
 ) -> Option<ConnectionGrant> {
     let choices = ResolutionChoices::default();
-    let id_map = destination_ids(parsed, plan, &choices).ok()?;
     let source = ConnectionSource {
         parsed,
         plan,
         choices: &choices,
-        id_map: &id_map,
+        id_map,
         entry,
         kind: db_kind_from_bundle(entry)?,
         new_id: *id_map.get(&EntryKey::connection(&entry.local_id))?,
@@ -872,17 +878,27 @@ pub(crate) fn restore_value_refs(
 
 /// Renames entries that repeat a `local_id`, which would otherwise be given one
 /// destination id between them. References and staged secrets stay with the
-/// first entry that used the id.
+/// first entry that used the id, so a new id is never one the bundle uses.
 fn make_local_ids_unique(bundle: &mut crate::bundle::Bundle) {
     fn rename<'a>(ids: impl Iterator<Item = &'a mut String>) {
-        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<&mut String> = ids.collect();
+        let originals: std::collections::HashSet<String> =
+            ids.iter().map(|id| id.to_string()).collect();
+        // The next suffix to try for each id that has appeared.
+        let mut next_suffix: HashMap<String, usize> = HashMap::new();
+
         for id in ids {
-            let original = id.clone();
-            let mut copy = 1;
-            while !seen.insert(id.clone()) {
-                copy += 1;
-                *id = format!("{original}#{copy}");
+            let Some(suffix) = next_suffix.get_mut(id.as_str()) else {
+                next_suffix.insert(id.clone(), 2);
+                continue;
+            };
+            let mut renamed = format!("{id}#{suffix}");
+            *suffix += 1;
+            while originals.contains(&renamed) {
+                renamed = format!("{id}#{suffix}");
+                *suffix += 1;
             }
+            *id = renamed;
         }
     }
 
@@ -1347,6 +1363,43 @@ mod tests {
 
     fn bundle_bytes(bundle: &Bundle) -> Vec<u8> {
         toml::to_string(bundle).expect("serialize").into_bytes()
+    }
+
+    #[test]
+    fn replacement_ids_never_take_an_id_the_bundle_uses() {
+        let ids = ["c", "c", "c#2", "c", "c#3"];
+        let mut bundle = empty_bundle(EncryptionMode::None);
+        for id in ids {
+            bundle.connections.push(make_connection_entry(id));
+            bundle.auth_profiles.push(make_auth_entry(id, "p", "n"));
+            bundle.ssh_tunnels.push(make_ssh_entry(id));
+            bundle.proxies.push(make_proxy_entry(id));
+        }
+
+        let parsed = parse(&bundle_bytes(&bundle)).expect("parse");
+
+        let bundle = &parsed.bundle;
+        let renamed = [
+            bundle
+                .connections
+                .iter()
+                .map(|e| e.local_id.as_str())
+                .collect::<Vec<_>>(),
+            bundle
+                .auth_profiles
+                .iter()
+                .map(|e| e.local_id.as_str())
+                .collect(),
+            bundle
+                .ssh_tunnels
+                .iter()
+                .map(|e| e.local_id.as_str())
+                .collect(),
+            bundle.proxies.iter().map(|e| e.local_id.as_str()).collect(),
+        ];
+        for ids in renamed {
+            assert_eq!(ids, ["c", "c#4", "c#2", "c#5", "c#3"]);
+        }
     }
 
     fn make_auth_entry(local_id: &str, provider_id: &str, name: &str) -> AuthEntry {

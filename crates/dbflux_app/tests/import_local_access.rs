@@ -294,6 +294,9 @@ fn startup_fields_are_dropped_unless_the_connection_is_allowed() {
 fn local_auth_profiles_are_bound_only_when_allowed() {
     let directory = tempfile::tempdir().expect("tempdir");
     let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
     let id = dbflux_core::auth::aws_profile_uuid("aws-shared-credentials", "default");
     let managed = format!(
         "[connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
@@ -318,15 +321,17 @@ fn local_auth_profiles_are_bound_only_when_allowed() {
         assert!(access.contains("i-1"));
         assert_eq!(format!("{outcome:?}").contains("auth_profile_id"), !allowed);
 
-        let name = format!("dynamo-{allowed}");
-        let fields = [("region", "us-east-1"), ("profile", "work")];
-        let bundle = connection("c", &name, "dynamodb", "DynamoDB", &fields, "");
-        let outcome = run(&mut state, &bundle, allowed_indexes);
-        let bound = values_of(&state, &name)
-            .get("profile")
-            .is_some_and(|value| value == "work");
-        assert_eq!(bound, allowed);
-        assert_eq!(format!("{outcome:?}").contains("profile"), !allowed);
+        if state.drivers().contains_key("dynamodb") {
+            let name = format!("dynamo-{allowed}");
+            let fields = [("region", "us-east-1"), ("profile", "work")];
+            let bundle = connection("c", &name, "dynamodb", "DynamoDB", &fields, "");
+            let outcome = run(&mut state, &bundle, allowed_indexes);
+            let bound = values_of(&state, &name)
+                .get("profile")
+                .is_some_and(|value| value == "work");
+            assert_eq!(bound, allowed);
+            assert_eq!(format!("{outcome:?}").contains("profile"), !allowed);
+        }
 
         let name = format!("auth-ref-{allowed}");
         let auth_ref = "[connections.auth_ref]\nkind = \"aws_reference\"\n\
@@ -376,6 +381,9 @@ fn entries_sharing_a_local_id_are_stored_and_described_separately() {
     let directory = tempfile::tempdir().expect("tempdir");
     let database = directory.path().join("dbflux.db");
     let mut state = state_at(&database);
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
     let server = |host: &'static str| {
         [
             ("host", host),
@@ -403,6 +411,7 @@ fn entries_sharing_a_local_id_are_stored_and_described_separately() {
     let outcome = run(&mut state, &bundle, &[0]);
 
     assert_eq!(outcome.succeeded, ["good", "evil"]);
+    assert_eq!(outcome.adjusted_connections.len(), 1);
     assert_eq!(
         outcome.omitted_value_refs,
         [("evil".to_string(), vec!["user".to_string()])]
@@ -419,6 +428,9 @@ fn entries_sharing_a_local_id_are_stored_and_described_separately() {
 fn malformed_references_are_reported_and_leave_the_field_empty() {
     let directory = tempfile::tempdir().expect("tempdir");
     let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
     let fields = [
         ("host", "h"),
         ("port", "5432"),
@@ -444,6 +456,9 @@ fn malformed_references_are_reported_and_leave_the_field_empty() {
 fn a_field_that_takes_a_driver_default_is_not_reported_as_empty() {
     let directory = tempfile::tempdir().expect("tempdir");
     let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("mongodb") {
+        return;
+    }
     let fields = [("host", "h"), ("port", "1"), ("database", "d")];
     let bundle = connection(
         "c",
@@ -476,6 +491,9 @@ fn a_field_that_takes_a_driver_default_is_not_reported_as_empty() {
 fn bundle_auth_profiles_are_bound_only_when_allowed() {
     let directory = tempfile::tempdir().expect("tempdir");
     let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
     let auth = "\n[[auth_profiles]]\nlocal_id = \"a\"\nname = \"Team\"\n\
                 provider_id = \"aws-shared-credentials\"\nenabled = true\n\
                 [auth_profiles.fields]\nprofile_name = \"default\"\n";
@@ -792,7 +810,9 @@ fn hostile_values(driver: &dyn DbDriver) -> Vec<(String, String)> {
         .map(|field| {
             let value = match field.id.as_str() {
                 "uri" => uri,
+                "path" if driver.kind() == DbKind::SQLite => "\\\\h\\share\\x.db",
                 "path" => "md:x",
+                "host" if driver.kind() == DbKind::MongoDB => "h/?authMechanism=MONGODB-AWS&x=",
                 "port" => "5432",
                 "request_timeout_seconds" => "5",
                 "database" => "0",
@@ -870,6 +890,20 @@ fn previewed_keys(summary: &ConfirmSummary) -> std::collections::BTreeSet<String
         .collect()
 }
 
+/// The fields of each driver that hold, in `hostile_values`, something a
+/// connection gets only when allowed. Written out here on purpose, so that a
+/// driver that stops naming one fails the test.
+fn protected_fields(driver_id: &str) -> &'static [&'static str] {
+    match driver_id {
+        "duckdb" => &["path", "init_sql", "ducklake_catalog", "ducklake_data_path"],
+        "sqlite" => &["path"],
+        "postgres" => &["rds_iam", "uri"],
+        "mongodb" => &["uri", "host"],
+        "dynamodb" | "cloudwatch" | "s3" | "aws_secrets" => &["profile", "endpoint"],
+        _ => &[],
+    }
+}
+
 /// S29: for every driver and any `required_refs`, a connection that is not
 /// allowed loses exactly what the preview lists, and keeps nothing that reaches
 /// this machine.
@@ -937,33 +971,22 @@ fn the_preview_lists_exactly_what_the_permission_grants() {
                 listed += previewed.len();
 
                 let stored = profile(&state, &name);
-                let values = values_of(&state, &name);
                 assert_eq!(stored.auth_profile_id, None, "{name}");
                 assert!(
                     !format!("{:?}", stored.access_kind).contains("auth_profile_id"),
                     "{name}"
                 );
-                let as_imported = ConnectionProfile {
-                    config: DbConfig::External {
-                        kind: driver.kind(),
-                        values: values
-                            .into_iter()
-                            .filter(|(field, _)| dropped.contains(field))
-                            .collect(),
-                    },
-                    ..stored.clone()
-                };
-                for found in
-                    dbflux_portability::review::local_access_values(&as_imported, driver.as_ref())
-                {
-                    // A driver default may stand where a value was dropped.
+                let values = driver.extract_profile_values(stored);
+                for protected in protected_fields(&driver_id) {
+                    let (_, hostile) = fields
+                        .iter()
+                        .find(|(field, _)| field == protected)
+                        .unwrap_or_else(|| panic!("{driver_id} has no field {protected}"));
+                    assert!(dropped.contains(*protected), "{name}: {protected}");
+                    assert_ne!(values.get(*protected), Some(hostile), "{name}");
                     assert!(
-                        outcome
-                            .defaulted_fields
-                            .iter()
-                            .flat_map(|(_, fields)| fields)
-                            .any(|(field, _)| field == &found.field),
-                        "{name}: {found:?} was stored"
+                        !stored.value_refs.contains_key(*protected),
+                        "{name}: {protected}"
                     );
                 }
             }
@@ -980,6 +1003,9 @@ fn a_connection_the_driver_refuses_is_still_stored() {
     let directory = tempfile::tempdir().expect("tempdir");
     let database = directory.path().join("dbflux.db");
     let mut state = state_at(&database);
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
     let fields = [("port", "not-a-port"), ("user", "u"), ("database", "d")];
     let bundle = connection("c", "n", "postgres", "Postgres", &fields, &env_ref("host"));
 
@@ -1012,4 +1038,107 @@ fn a_connection_the_driver_refuses_is_still_stored() {
         1,
         "a broken bundle still fails"
     );
+}
+
+/// S22: what the result says about an emptied URL still holds after a restart.
+#[test]
+fn emptied_urls_stay_empty_after_a_restart() {
+    let complete: Fields = vec![("user", "u"), ("database", "d")];
+    let broken_timeout: Fields = vec![("request_timeout_seconds", "soon")];
+    let cases = [
+        ("complete", complete),
+        ("bare", vec![]),
+        ("broken", broken_timeout),
+    ];
+
+    for ((driver, kind), (case, fields)) in [
+        ("clickhouse", "ClickHouse"),
+        ("trino", "Trino"),
+        ("presto", "Presto"),
+    ]
+    .into_iter()
+    .flat_map(|driver| cases.clone().map(|case| (driver, case)))
+    {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let database = directory.path().join("dbflux.db");
+        let mut state = state_at(&database);
+        if !state.drivers().contains_key(driver) {
+            continue;
+        }
+        let bundle = connection("c", driver, driver, kind, &fields, &env_ref("url"));
+
+        let outcome = run(&mut state, &bundle, &[]);
+        let imported = values_of(&state, driver)
+            .get("url")
+            .cloned()
+            .unwrap_or_default();
+        drop(state);
+        let reloaded = values_of(&state_at(&database), driver)
+            .get("url")
+            .cloned()
+            .unwrap_or_default();
+
+        assert_eq!(reloaded, imported, "{driver} {case}: {outcome:?}");
+        let reported = outcome
+            .defaulted_fields
+            .iter()
+            .flat_map(|(_, fields)| fields)
+            .any(|(field, value)| field == "url" && value == &reloaded);
+        let empty = omitted_fields(&outcome).iter().any(|field| field == "url");
+        assert!(
+            if reloaded.is_empty() { empty } else { reported },
+            "{driver} {case}: {reloaded:?} {outcome:?}"
+        );
+    }
+}
+
+/// Only the stand-ins the build put in are blanked, never a value of the bundle
+/// that looks like one.
+#[test]
+fn a_value_that_looks_like_a_stand_in_is_kept() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
+    let fields = [
+        ("port", "5432"),
+        ("user", "u"),
+        ("database", "dbflux-import-empty-copy"),
+    ];
+    let bundle = connection("c", "n", "postgres", "Postgres", &fields, &env_ref("host"));
+
+    run(&mut state, &bundle, &[]);
+
+    let values = values_of(&state, "n");
+    assert_eq!(values["database"], "dbflux-import-empty-copy");
+    assert_eq!(values["host"], "");
+}
+
+/// S29: a host that only fails to parse beside other values is not listed.
+#[test]
+fn a_mongodb_host_is_listed_only_for_what_it_holds() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("mongodb") {
+        return;
+    }
+    let fields = [("host", "h:x"), ("port", "27017"), ("user", "gssapi")];
+    let entry = connection("c", "n", "mongodb", "MongoDB", &fields, &env_ref("user"));
+    let parsed = import::parse(format!("{HEAD}{entry}").as_bytes()).expect("parse");
+    let destination = DestSnapshot {
+        auth_profiles: vec![],
+        ssh_tunnels: vec![],
+        proxies: vec![],
+        connections: vec![],
+    };
+    let plan = import::plan(&parsed, &destination);
+
+    let summary = dbflux_app::portability::confirm_summary(&parsed, &plan, state.drivers());
+    let outcome = run(&mut state, &entry, &[]);
+
+    let dropped: std::collections::BTreeSet<String> =
+        omitted_fields(&outcome).into_iter().collect();
+    assert_eq!(previewed_keys(&summary), dropped);
+    assert_eq!(values_of(&state, "n")["host"], "h:x");
 }

@@ -13,9 +13,12 @@ use dbflux_core::{
 
 use crate::bundle::{AccessEntry, AuthEntry, ConnectionEntry};
 use crate::import::{
-    MANAGED_AUTH_PROFILE, connection_grant, reads_outside_bundle, restore_hooks, restore_value_refs,
+    MANAGED_AUTH_PROFILE, connection_grant, preview_ids, reads_outside_bundle, restore_hooks,
+    restore_value_refs,
 };
 use crate::{EntryKey, ImportPlan, ParsedBundle};
+use std::collections::HashMap;
+use uuid::Uuid;
 
 /// Characters of a field's text shown before it is cut.
 const SHOWN_TEXT: usize = 200;
@@ -137,14 +140,30 @@ pub fn local_access_values(
     found.into_values().collect()
 }
 
-/// Lists everything an import would restore for `entry` that runs code or
-/// reaches this machine. The review is empty when the connection carries none.
+/// Lists, per connection of the bundle, everything an import would restore that
+/// runs code or reaches this machine. Connections that carry none are left out.
 ///
-/// `driver` is the entry's driver; without one (the driver is not installed, so
-/// the connection is not imported) no field is listed by it.
-pub fn review_connection(
+/// `driver_of` finds an entry's driver by id; without one (the driver is not
+/// installed, so the connection is not imported) no field is listed by it.
+pub fn review_connections<'a>(
     parsed: &ParsedBundle,
     plan: &ImportPlan,
+    driver_of: impl Fn(&str) -> Option<&'a dyn DbDriver>,
+) -> Vec<ConnectionReview> {
+    let ids = preview_ids(parsed, plan);
+    parsed
+        .bundle
+        .connections
+        .iter()
+        .map(|entry| review_connection(parsed, plan, &ids, entry, driver_of(&entry.driver_id)))
+        .filter(|review| !review.is_empty())
+        .collect()
+}
+
+fn review_connection(
+    parsed: &ParsedBundle,
+    plan: &ImportPlan,
+    ids: &HashMap<EntryKey, Uuid>,
     entry: &ConnectionEntry,
     driver: Option<&dyn DbDriver>,
 ) -> ConnectionReview {
@@ -179,7 +198,7 @@ pub fn review_connection(
         .collect();
     value_refs.sort_by(|a, b| a.key.cmp(&b.key));
 
-    let local_access = review_local_access(parsed, plan, entry, driver);
+    let local_access = review_local_access(parsed, plan, ids, entry, driver);
 
     ConnectionReview {
         key: EntryKey::connection(&entry.local_id),
@@ -194,10 +213,11 @@ pub fn review_connection(
 fn review_local_access(
     parsed: &ParsedBundle,
     plan: &ImportPlan,
+    ids: &HashMap<EntryKey, Uuid>,
     entry: &ConnectionEntry,
     driver: Option<&dyn DbDriver>,
 ) -> Vec<LocalAccessReview> {
-    let Some(grant) = connection_grant(parsed, plan, entry) else {
+    let Some(grant) = connection_grant(parsed, plan, ids, entry) else {
         return Vec::new();
     };
 

@@ -2,13 +2,16 @@
 
 use dbflux_core::{DbConfig, DbDriver, FormFieldDef, FormFieldKind, FormValues};
 
-/// Marks the text stand-ins, so they can be found in the built config.
-const STAND_IN_MARKER: &str = "dbflux-import-empty";
+/// A marker new to this build, so that blanking the stand-ins cannot touch a
+/// value of the bundle. It stays short enough for one label of a host name.
+fn new_marker() -> String {
+    format!("dbflux-import-empty-{}", uuid::Uuid::new_v4().simple())
+}
 
 /// A value of the shape the driver validates for an empty field: the form's
 /// usual number for a numeric one, otherwise a marked placeholder. `full_url`
 /// puts a user and a path in a URL, which some drivers require and others refuse.
-fn stand_in(field: &FormFieldDef, full_url: bool) -> String {
+fn stand_in(field: &FormFieldDef, full_url: bool, marker: &str) -> String {
     let numeric = [&field.default_value, &field.placeholder]
         .into_iter()
         .find(|text| text.parse::<u64>().is_ok());
@@ -17,9 +20,9 @@ fn stand_in(field: &FormFieldDef, full_url: bool) -> String {
     }
     if let Some((scheme, _)) = field.placeholder.split_once("://") {
         let scheme = if scheme == "http" { "https" } else { scheme };
-        let host = format!("{STAND_IN_MARKER}.invalid:1");
+        let host = format!("{marker}.invalid:1");
         return if full_url {
-            format!("{scheme}://{STAND_IN_MARKER}@{host}/{STAND_IN_MARKER}")
+            format!("{scheme}://{marker}@{host}/{marker}")
         } else {
             format!("{scheme}://{host}")
         };
@@ -33,7 +36,7 @@ fn stand_in(field: &FormFieldDef, full_url: bool) -> String {
             .or_else(|| options.first().map(|option| &option.value))
             .cloned()
             .unwrap_or_default(),
-        _ => STAND_IN_MARKER.to_string(),
+        _ => marker.to_string(),
     }
 }
 
@@ -86,7 +89,8 @@ pub fn build_imported_config(
         Err(_) => {}
     }
 
-    let Some(built) = config_with_stand_ins(driver, values, left_empty) else {
+    let marker = new_marker();
+    let Some(built) = build_with_marker(driver, values, left_empty, &marker) else {
         return Ok(DbConfig::External {
             kind: driver.kind(),
             values: values.clone(),
@@ -94,21 +98,30 @@ pub fn build_imported_config(
     };
 
     let mut json = serde_json::to_value(built).map_err(|e| e.to_string())?;
-    blank_stand_ins(&mut json);
+    blank_stand_ins(&mut json, &marker);
     serde_json::from_value(json).map_err(|e| e.to_string())
 }
 
-/// The first config the driver accepts, as the values are or with stand-ins.
-pub fn config_with_stand_ins(
+/// Whether the driver accepts the values, as they are or with stand-ins.
+pub fn accepts_with_stand_ins(
     driver: &dyn DbDriver,
     values: &FormValues,
     left_empty: &[String],
+) -> bool {
+    build_with_marker(driver, values, left_empty, &new_marker()).is_some()
+}
+
+/// The first config the driver accepts, as the values are or with stand-ins.
+fn build_with_marker(
+    driver: &dyn DbDriver,
+    values: &FormValues,
+    left_empty: &[String],
+    marker: &str,
 ) -> Option<DbConfig> {
     driver.build_config(values).ok().or_else(|| {
         STAND_IN_ATTEMPTS.iter().find_map(|attempt| {
-            driver
-                .build_config(&with_stand_ins(driver, values, left_empty, *attempt))
-                .ok()
+            let filled = with_stand_ins(driver, values, left_empty, *attempt, marker);
+            driver.build_config(&filled).ok()
         })
     })
 }
@@ -118,11 +131,20 @@ fn with_stand_ins(
     values: &FormValues,
     left_empty: &[String],
     attempt: StandIns,
+    marker: &str,
 ) -> FormValues {
     let form = driver.form_definition();
     let mut filled = values.clone();
 
-    for field in left_empty.iter().filter_map(|id| form.field(id)) {
+    // A required field the bundle never carried would fail every attempt too.
+    let fields = form
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.sections)
+        .flat_map(|section| &section.fields)
+        .filter(|field| field.required || left_empty.contains(&field.id));
+
+    for field in fields {
         let secret = matches!(
             field.kind,
             FormFieldKind::Password | FormFieldKind::WriteOnly
@@ -131,18 +153,19 @@ fn with_stand_ins(
             && (attempt.include_secrets || !secret)
             && (!attempt.required_only || field.required);
         if wanted && filled.get(&field.id).is_none_or(String::is_empty) {
-            filled.insert(field.id.clone(), stand_in(field, attempt.full_url));
+            filled.insert(field.id.clone(), stand_in(field, attempt.full_url, marker));
         }
     }
 
     filled
 }
 
-fn blank_stand_ins(value: &mut serde_json::Value) {
+fn blank_stand_ins(value: &mut serde_json::Value, marker: &str) {
+    let blank = |item| blank_stand_ins(item, marker);
     match value {
-        serde_json::Value::String(text) if text.contains(STAND_IN_MARKER) => text.clear(),
-        serde_json::Value::Array(items) => items.iter_mut().for_each(blank_stand_ins),
-        serde_json::Value::Object(map) => map.values_mut().for_each(blank_stand_ins),
+        serde_json::Value::String(text) if text.contains(marker) => text.clear(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(blank),
+        serde_json::Value::Object(map) => map.values_mut().for_each(blank),
         _ => {}
     }
 }

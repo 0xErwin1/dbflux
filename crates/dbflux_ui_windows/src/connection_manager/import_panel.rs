@@ -2233,21 +2233,9 @@ fn adjusted_connection_lines(outcome: &ImportOutcome) -> Vec<String> {
 }
 
 /// Names the connections imported with less than the bundle asked for.
-fn adjusted_connections_banner(outcome: &ImportOutcome) -> Option<BannerBlock> {
-    let mut lines = adjusted_connection_lines(outcome);
-    if lines.is_empty() {
-        return None;
-    }
-
-    let count = outcome
-        .omitted_value_refs
-        .iter()
-        .map(|(name, _)| name)
-        .chain(outcome.defaulted_fields.iter().map(|(name, _)| name))
-        .chain(outcome.malformed_value_refs.iter().map(|(name, _)| name))
-        .collect::<HashSet<_>>()
-        .len();
-    let title = if count == 1 {
+fn adjusted_connections_title(outcome: &ImportOutcome) -> String {
+    let count = outcome.adjusted_connections.len();
+    if count == 1 {
         dbflux_i18n::t!(
             "connection_manager.import.outcome.omitted_refs.one",
             count = count
@@ -2257,7 +2245,16 @@ fn adjusted_connections_banner(outcome: &ImportOutcome) -> Option<BannerBlock> {
             "connection_manager.import.outcome.omitted_refs.many",
             count = count
         )
-    };
+    }
+}
+
+fn adjusted_connections_banner(outcome: &ImportOutcome) -> Option<BannerBlock> {
+    let mut lines = adjusted_connection_lines(outcome);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let title = adjusted_connections_title(outcome);
     lines.push(dbflux_i18n::t!(
         "connection_manager.import.outcome.omitted_refs.fill_fields"
     ));
@@ -2935,7 +2932,7 @@ mod value_ref_choice {
 
 #[cfg(test)]
 mod outcome_tests {
-    use super::{adjusted_connection_lines, permission_lines};
+    use super::{adjusted_connection_lines, adjusted_connections_title, permission_lines};
     use dbflux_app::portability::ImportOutcome;
     use dbflux_core::LocalAccess;
     use dbflux_portability::review::{ConnectionReview, LocalAccessReview};
@@ -2979,6 +2976,22 @@ mod outcome_tests {
             lines,
             "init_sql ← runs on connect: SELECT 1\nauth_profile_id ← auth profile: work"
         );
+    }
+
+    #[test]
+    fn the_banner_counts_connections_that_share_a_name_apart() {
+        let same = || ("same".to_string(), vec!["host".to_string()]);
+        let outcome = ImportOutcome {
+            omitted_value_refs: vec![same(), same()],
+            adjusted_connections: [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()].into(),
+            ..Default::default()
+        };
+
+        let title = dbflux_i18n::t!(
+            "connection_manager.import.outcome.omitted_refs.many",
+            count = 2
+        );
+        assert_eq!(adjusted_connections_title(&outcome), title);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::import::{apply, parse, plan};
 use crate::{DestSnapshot, EntryKey, ResolutionChoices};
 
 use super::review_connection;
+use crate::import::preview_ids;
 
 /// The literal bundle from the advisory's proof of concept.
 const POC_BUNDLE: &str = r#"
@@ -61,7 +62,14 @@ fn empty_dest() -> DestSnapshot<'static> {
 
 fn review_without_driver(parsed: &crate::ParsedBundle) -> super::ConnectionReview {
     let import_plan = plan(parsed, &empty_dest());
-    review_connection(parsed, &import_plan, &parsed.bundle.connections[0], None)
+    let ids = preview_ids(parsed, &import_plan);
+    review_connection(
+        parsed,
+        &import_plan,
+        &ids,
+        &parsed.bundle.connections[0],
+        None,
+    )
 }
 
 /// A driver whose form only has a Startup field.
@@ -640,9 +648,11 @@ fn review_lists_startup_fields_and_auth_bindings_escaped_and_shortened() {
     let parsed = crate::import::parse(text.as_bytes()).expect("parse");
 
     let driver = StartupDriver::new();
+    let import_plan = plan(&parsed, &empty_dest());
     let review = review_connection(
         &parsed,
-        &plan(&parsed, &empty_dest()),
+        &import_plan,
+        &preview_ids(&parsed, &import_plan),
         &parsed.bundle.connections[0],
         Some(&driver),
     );

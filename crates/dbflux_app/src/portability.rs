@@ -38,9 +38,9 @@ use dbflux_core::{
     AuthProfile, ConnectionProfile, DbConfig, DbDriver, ExportFieldHint, FieldExportTransform,
     FormValues, ProxyProfile, SecretStore, SshTunnelProfile,
 };
+use dbflux_portability::imported_config::accepts_with_stand_ins;
 pub use dbflux_portability::imported_config::build_imported_config;
-use dbflux_portability::imported_config::config_with_stand_ins;
-use dbflux_portability::review::{local_access_values, review_connection};
+use dbflux_portability::review::{local_access_values, review_connections};
 use dbflux_portability::{
     AwsRef, ConnectionWithValues, DestSnapshot, ExportGraph, ExportTransformResolver,
     FieldHintResolver, ImportActions, ImportPlan, ParsedBundle, ResolutionChoices, SecretReader,
@@ -260,6 +260,8 @@ pub struct ImportOutcome {
     pub defaulted_fields: Vec<(String, Vec<(String, String)>)>,
     /// `(connection_name, fields)` whose reference could not be read.
     pub malformed_value_refs: Vec<(String, Vec<String>)>,
+    /// Ids of the connections named in the three lists above; names repeat.
+    pub adjusted_connections: std::collections::HashSet<uuid::Uuid>,
 }
 
 /// Result returned by `ImportPersistence::add_connection`.
@@ -517,6 +519,9 @@ fn persist_connections(
 
         match deps.add_connection(conn, &left_empty) {
             ConnectionInsertResult::Ok => {
+                if !left_out.is_empty() || !unreadable.is_empty() {
+                    outcome.adjusted_connections.insert(conn_id);
+                }
                 left_out.retain(|field| !defaulted.iter().any(|(other, _)| other == field));
                 if !left_out.is_empty() {
                     outcome.omitted_value_refs.push((name.clone(), left_out));
@@ -574,7 +579,7 @@ fn drop_refused_values(
     let DbConfig::External { values, .. } = &mut profile.config else {
         return Vec::new();
     };
-    if left_empty.is_empty() || config_with_stand_ins(driver, values, left_empty).is_some() {
+    if left_empty.is_empty() || accepts_with_stand_ins(driver, values, left_empty) {
         return Vec::new();
     }
 
@@ -776,16 +781,9 @@ pub fn confirm_summary(
         required_resolution_count: plan.required_resolutions.len(),
         conflict_count: plan.conflicts.len(),
         has_driver_not_installed,
-        reviews: parsed
-            .bundle
-            .connections
-            .iter()
-            .map(|entry| {
-                let driver = drivers.get(&entry.driver_id).map(Arc::as_ref);
-                review_connection(parsed, plan, entry, driver)
-            })
-            .filter(|review| !review.is_empty())
-            .collect(),
+        reviews: review_connections(parsed, plan, |driver_id| {
+            drivers.get(driver_id).map(Arc::as_ref)
+        }),
     }
 }
 

@@ -382,21 +382,15 @@ impl DbDriver for MongoDriver {
         }
 
         // The form mode writes the host into a URI as it is, so a host can
-        // carry URI options of its own.
+        // carry URI options of its own. The other parts are encoded and cannot,
+        // so only the host is read: beside them, a URI the client refuses would
+        // list a host for what a user name says.
         let form_uri = values
             .get("host")
             .filter(|host| !host.is_empty())
             .map(|host| {
                 let port = values.get("port").and_then(|port| port.parse().ok());
-                let user = values.get("user").filter(|user| !user.is_empty());
-                build_mongodb_uri(
-                    host,
-                    port.unwrap_or(27017),
-                    user.map(String::as_str),
-                    None,
-                    values.get("auth_database").map(String::as_str),
-                    "",
-                )
+                build_mongodb_uri(host, port.unwrap_or(27017), None, None, None, "")
             });
         if form_uri.is_some_and(|uri| crate::aws_iam::uses_machine_credentials(&uri)) {
             access.push(("host", LocalAccess::MachineCredentials));

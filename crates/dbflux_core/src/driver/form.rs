@@ -264,14 +264,15 @@ pub enum LocalAccess {
     NotALocalFile,
 }
 
-/// Whether `path` names a network share (`\\host\share`, `//host/share`), which
-/// Windows opens by signing in to `host` with the user's credentials.
+/// Whether `path` names a network share (`\\host\share`, `//host/share`,
+/// `\??\UNC\host\share`), which Windows opens by signing in to `host` with the
+/// user's credentials.
 pub fn is_network_share_path(path: &str) -> bool {
-    let mut characters = path.trim().chars();
-    matches!(
-        (characters.next(), characters.next()),
-        (Some('/' | '\\'), Some('/' | '\\'))
-    )
+    let normalized = path.trim().replace('/', "\\");
+    normalized.starts_with("\\\\")
+        || normalized
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("\\??\\UNC\\"))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +479,22 @@ impl DriverFormDef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_shares_are_recognised_in_every_spelling() {
+        for path in [
+            r"\\host\share",
+            "//host/share",
+            r"\??\UNC\host\share",
+            r"\??\unc\host\share",
+            "/??/Unc/host/share",
+        ] {
+            assert!(is_network_share_path(path), "{path}");
+        }
+        for path in [r"\??\C:\x.db", r"\??\UNCLE\x.db", "/tmp/x.db", r"C:\x.db"] {
+            assert!(!is_network_share_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn dynamic_select_round_trips_via_serde() {

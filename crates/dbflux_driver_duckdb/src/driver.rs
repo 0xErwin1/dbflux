@@ -572,6 +572,8 @@ mod tests {
             "C:relative",
             "\\\\host\\share\\x.duckdb",
             "//host/share/x.duckdb",
+            "\\??\\UNC\\host\\share\\x.duckdb",
+            "\\??\\unc\\host\\share\\x.duckdb",
             "dir/https://h",
         ] {
             assert!(listed(path), "{path:?}");
