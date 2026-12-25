@@ -363,3 +363,27 @@ fn wraps_that_never_end_are_not_read_for_ever() {
         .filter(|request| request.path.ends_with("/key-wraps"));
     assert_eq!(asked.count(), 100);
 }
+
+#[test]
+fn a_wrap_larger_than_the_protocol_allows_is_not_kept() {
+    let mut large = wrap();
+    large.key_id = KeyId::new(Uuid::from_u128(10));
+    large.wrapped = WrappedKey::new(vec![5; 1 << 20]);
+    let served = json!({"key_wraps": [wrap(), large]});
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        path if path.ends_with("/key-wraps") => match request.query.is_empty() {
+            true => Reply::json(served.clone()),
+            false => Reply::json(json!({"key_wraps": []})),
+        },
+        path => Reply::new(200, valid_answer(path)),
+    });
+    let world = World::new();
+    let signer = SignerKeys::Device {
+        device_id: device_id(1),
+        keys: world.state().keys(1),
+    };
+    let client = Client::new(server.origin.clone()).unwrap();
+    let mut session = Session::new(client, world.state().account_id, signer);
+
+    assert_eq!(session.key_wraps(world.space).unwrap(), [wrap()]);
+}

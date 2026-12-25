@@ -418,6 +418,28 @@ fn a_change_knows_its_own_entry_after_a_save_that_wrote_and_failed() {
 }
 
 #[test]
+fn a_change_knows_its_own_entry_after_two_saves_that_failed() {
+    for close in [false, true] {
+        let (world, laptop, old) = account();
+        let (mut changing, _) = changing_on_a_flaky_store(&world, &laptop, &old, 0, true);
+        run(&world, &laptop, &mut changing).unwrap_err();
+        let (keys, me) = (laptop.keys(&world), laptop.member(&world).device_id);
+        add_behind(&mut world.state(), &keys, me);
+        // The entry after the other device's, which never reaches the store.
+        laptop.flows.fail_saves_after(Some(0));
+        run(&world, &laptop, &mut changing).unwrap_err();
+        laptop.flows.fail_saves_after(None);
+
+        if close {
+            changing.close().unwrap();
+            assert!(pending(&world, &laptop).is_none());
+        } else {
+            assert_eq!(run(&world, &laptop, &mut changing), changed(Words::New));
+        }
+    }
+}
+
+#[test]
 fn a_cut_at_any_save_of_a_change_is_told_and_gone_on_with() {
     for wrote in [false, true] {
         for at in 0..2 {

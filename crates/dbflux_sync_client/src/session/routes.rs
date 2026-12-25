@@ -129,7 +129,8 @@ impl Session {
                 return Err(ApiError::Server(ServerFault::Unexpected));
             }
             last = end;
-            wraps.extend(page);
+            // No reader accepts the others, and only these have a bounded size.
+            wraps.extend(page.into_iter().filter(|wrap| wrap.validate().is_ok()));
         }
 
         Err(ApiError::Server(ServerFault::AnswerTooLarge))

@@ -547,15 +547,14 @@ impl Changing {
             entry: entry.clone(),
         };
         let mut own = false;
+        let mut found = None;
         let kept = self.host.update(|saved| {
-            match saved.change.as_ref().map(|held| &held.entry) {
+            found = saved.change.as_ref().map(|held| held.entry.clone());
+            match &found {
                 None if self.stored.is_none() => {}
                 // Its own, also when the save that wrote it said that it failed.
-                Some(held)
-                    if [&self.stored, &self.entry]
-                        .into_iter()
-                        .any(|own| own.as_ref() == Some(held))
-                        || *held == record.entry => {}
+                Some(_) if [&self.stored, &self.entry].contains(&&found) => {}
+                Some(held) if *held == record.entry => {}
                 None => return Err(FlowError::InProgress),
                 Some(_) => return Err(FlowError::ChangePending),
             }
@@ -563,8 +562,9 @@ impl Changing {
             saved.change = Some(record.clone());
             Ok(())
         });
-        // A save that failed may have written.
+        // A save that failed may have written, or have left what was there.
         if own {
+            self.stored = found;
             self.entry = Some(entry.clone());
         }
         kept?;
