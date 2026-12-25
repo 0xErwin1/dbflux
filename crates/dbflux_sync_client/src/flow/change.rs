@@ -17,6 +17,13 @@
 //! Another entry at the place of the saved one means that it can never be
 //! stored. While the words are in memory it is signed again after that entry;
 //! otherwise the present words stay, as [`Words::Old`] says.
+//!
+//! A change that is closed before its outcome can still be stored. Its entry is
+//! kept until the chain is past its place, and meanwhile
+//! [`Changing::earlier_words_may_work`] holds for the changes that follow.
+//!
+//! One value of a change lives at a time in a process, so that none says that
+//! the old words stay while another one signs again.
 
 use dbflux_sync_crypto::{DeviceKeys, RecoveryKeys, RecoveryPhrase, WrapRecipient};
 use dbflux_sync_protocol::{
@@ -26,7 +33,7 @@ use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FlowError, Host, LostKey, Member,
+    FlowError, Host, LostKey, Member, Running,
     build::{Wrapper, author, now_ms},
     create::check_recovery_wraps,
     keys::Wraps,
@@ -72,6 +79,22 @@ pub(crate) struct ChangeRecord {
     entry: IdentityEntry,
 }
 
+impl ChangeRecord {
+    /// Whether the chain can still take the entry, now or later.
+    pub(crate) fn may_be_stored(&self, identity: &IdentityChain) -> bool {
+        identity.head().seq < self.entry.seq
+    }
+}
+
+/// Whether the words that `entry` sets are the ones in force.
+fn sets_words_in_force(entry: &IdentityEntry, identity: &IdentityChain) -> bool {
+    matches!(&entry.op, IdentityOp::SetRecovery {
+        recovery_sign_public,
+        recovery_kem_public,
+        ..
+    } if identity.has_recovery_keys(recovery_sign_public, recovery_kem_public))
+}
+
 struct Phrases {
     present: RecoveryKeys,
     new: RecoveryPhrase,
@@ -83,6 +106,18 @@ pub enum Start {
     Ready(ShowWords<Changing>),
     /// The person is told before anything is made with the new words.
     KeysNotHeld(LoseKeys),
+    /// A change of this process is at work: go on with that value.
+    Running,
+}
+
+/// What [`resumed`] finds.
+#[derive(Debug)]
+pub enum Pending {
+    /// No change is saved.
+    Nothing,
+    /// A change of this process is at work: go on with that value.
+    Running,
+    Change(Box<Changing>),
 }
 
 /// This device cannot open every key. Dropping this changes nothing.
@@ -104,7 +139,8 @@ impl LoseKeys {
 }
 
 /// Takes the present words and pulls. Nothing of the account changes. While an
-/// approval or another change is saved, it does not start.
+/// approval or another change is saved, it does not start. Stopped changes that
+/// the pulled chain is past are forgotten.
 pub fn start<S: CopyStore>(
     host: Host,
     present_words: &str,
@@ -112,8 +148,12 @@ pub fn start<S: CopyStore>(
     replica: &mut Replica<S>,
     session: &mut Session,
 ) -> Result<Start, FlowError> {
+    let member = host.saved()?.member.ok_or(FlowError::NotMember)?;
+    let Some(running) = Running::claim_change(member.device_id) else {
+        return Ok(Start::Running);
+    };
+    // Read after the claim: the value that held it may have just gone on.
     let saved = host.saved()?;
-    let member = saved.member.ok_or(FlowError::NotMember)?;
     if saved.change.is_some() {
         return Err(FlowError::ChangePending);
     }
@@ -133,6 +173,17 @@ pub fn start<S: CopyStore>(
     if !identity.has_recovery_keys(&plan.present_sign, &plan.present_kem) {
         return Err(FlowError::WordsRefused);
     }
+    let mut earlier = saved.stopped;
+    let listed = earlier.len();
+    earlier.retain(|change| change.may_be_stored(identity));
+    if earlier.len() < listed {
+        host.update(|saved| {
+            saved
+                .stopped
+                .retain(|change| change.may_be_stored(identity));
+            Ok(())
+        })?;
+    }
     let told = held_keys(replica, session, member.device_id, &keys)?.lost;
     let changing = Changing {
         host,
@@ -145,6 +196,8 @@ pub fn start<S: CopyStore>(
         stored: None,
         told,
         settled: false,
+        earlier,
+        _running: running,
     };
 
     Ok(if changing.told.is_empty() {
@@ -156,12 +209,19 @@ pub fn start<S: CopyStore>(
 
 /// The change that is saved, if there is one. Call it at start, after
 /// [`resume`](super::resume) gave the member.
-pub fn resumed(host: Host) -> Result<Option<Changing>, FlowError> {
-    let Some(record) = host.saved()?.change else {
-        return Ok(None);
+pub fn resumed(host: Host) -> Result<Pending, FlowError> {
+    let Some(member) = host.saved()?.member else {
+        return Ok(Pending::Nothing);
+    };
+    let Some(running) = Running::claim_change(member.device_id) else {
+        return Ok(Pending::Running);
+    };
+    let saved = host.saved()?;
+    let Some(record) = saved.change else {
+        return Ok(Pending::Nothing);
     };
 
-    Ok(Some(Changing {
+    Ok(Pending::Change(Box::new(Changing {
         host,
         plan: record.plan,
         phrases: None,
@@ -169,7 +229,9 @@ pub fn resumed(host: Host) -> Result<Option<Changing>, FlowError> {
         stored: Some(record.entry),
         told: Vec::new(),
         settled: false,
-    }))
+        earlier: saved.stopped,
+        _running: running,
+    })))
 }
 
 /// The words the verified chain has in force.
@@ -183,13 +245,16 @@ pub enum Words {
     /// Neither: another change was made. A person who did not make it can no
     /// longer recover the account.
     Neither,
+    /// Only the new words of an earlier change, closed before its outcome,
+    /// recover the account. They are not in memory: the person has them.
+    Earlier,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Changed {
     pub words: Words,
-    /// The keys of every space are to be rotated: the old words may have been
-    /// seen.
+    /// The keys of every space are to be rotated: words that are no longer in
+    /// force may have been seen.
     pub rotation_due: bool,
 }
 
@@ -205,6 +270,10 @@ pub struct Changing {
     /// The keys last reported and not given up.
     told: Vec<LostKey>,
     settled: bool,
+    /// Changes closed before their outcome that the chain may still take, or
+    /// whose words it has in force.
+    earlier: Vec<ChangeRecord>,
+    _running: Running,
 }
 
 impl NewWords for Changing {
@@ -231,12 +300,15 @@ impl Changing {
         for round in 0..=ROUNDS {
             let revoked = matches!(replica.pull(session)?, Pulled::Revoked(_));
             let identity = replica.identity().ok_or(FlowError::NotMember)?;
+            self.earlier.retain(|change| {
+                change.may_be_stored(identity) || sets_words_in_force(&change.entry, identity)
+            });
             if let Some(words) = self.in_force(identity, revoked)? {
                 self.settled = true;
                 self.phrases = None;
                 return Ok(Changed {
                     words,
-                    rotation_due: words == Words::New && self.plan.old_may_be_seen,
+                    rotation_due: self.rotation_due(words, identity),
                 });
             }
             if revoked {
@@ -247,6 +319,11 @@ impl Changing {
             }
             match self.send(member, replica, session) {
                 Ok(()) => {}
+                // A revocation says why, and the pull verifies it.
+                Err(FlowError::Api(error @ ApiError::Refused(Refusal::NotAllowed))) => {
+                    pull(replica, session)?;
+                    return Err(error.into());
+                }
                 // The next round sees what another device did.
                 Err(FlowError::Api(
                     error @ (ApiError::PullFirst { .. }
@@ -267,21 +344,23 @@ impl Changing {
         revoked: bool,
     ) -> Result<Option<Words>, FlowError> {
         let present = identity.has_recovery_keys(&self.plan.present_sign, &self.plan.present_kem);
+        let earlier = self
+            .earlier
+            .iter()
+            .any(|change| sets_words_in_force(&change.entry, identity));
         let Some(entry) = &self.entry else {
-            return match present {
-                true => Ok(None),
-                false => Err(FlowError::WordsChanged),
+            return match (present, earlier) {
+                (true, _) => Ok(None),
+                (false, true) => Ok(Some(Words::Earlier)),
+                (false, false) => Err(FlowError::WordsChanged),
             };
         };
-        let new = matches!(&entry.op, IdentityOp::SetRecovery {
-            recovery_sign_public,
-            recovery_kem_public,
-            ..
-        } if identity.has_recovery_keys(recovery_sign_public, recovery_kem_public));
         let dead = identity.head().seq >= entry.seq && (revoked || self.phrases.is_none());
 
-        Ok(if new {
+        Ok(if sets_words_in_force(entry, identity) {
             Some(Words::New)
+        } else if earlier {
+            Some(Words::Earlier)
         } else if !present {
             Some(Words::Neither)
         } else if dead {
@@ -289,6 +368,19 @@ impl Changing {
         } else {
             None
         })
+    }
+
+    fn rotation_due(&self, words: Words, identity: &IdentityChain) -> bool {
+        match words {
+            Words::New => self.plan.old_may_be_seen,
+            Words::Earlier => {
+                self.plan.old_may_be_seen
+                    || self.earlier.iter().any(|change| {
+                        change.plan.old_may_be_seen && sets_words_in_force(&change.entry, identity)
+                    })
+            }
+            Words::Old | Words::Neither => false,
+        }
     }
 
     #[cfg(test)]
@@ -301,6 +393,12 @@ impl Changing {
         self.entry.is_some() && !self.settled
     }
 
+    /// Whether the new words of an earlier change, closed before its outcome,
+    /// may work too, or are the ones that do.
+    pub fn earlier_words_may_work(&self) -> bool {
+        !self.earlier.is_empty()
+    }
+
     /// Gives up the keys of the last [`FlowError::KeysNotHeld`].
     pub fn give_up(&mut self) {
         self.plan.given_up.append(&mut self.told);
@@ -308,16 +406,19 @@ impl Changing {
 
     /// Forgets the change: after its outcome was shown, or because the person
     /// gives up. Before an outcome, a signed entry may still be stored, so both
-    /// sets of words are to be kept.
+    /// sets of words are to be kept, and the entry stays listed as stopped.
     pub fn close(self) -> Result<(), FlowError> {
         let Some(entry) = &self.entry else {
             return Ok(());
         };
 
         self.host.update(|saved| {
-            saved
+            let own = saved
                 .change
                 .take_if(|held| held.entry == *entry || Some(&held.entry) == self.stored.as_ref());
+            if !self.settled {
+                saved.stopped.extend(own);
+            }
             Ok(())
         })
     }

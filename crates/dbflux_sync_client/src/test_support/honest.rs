@@ -506,7 +506,9 @@ impl State {
                 Some(space) => page("entries", &space.entries, request.after()),
                 None => Reply::error(404, "not_found"),
             },
-            ("GET", ["v1", "spaces", space, "key-wraps"]) => self.wraps_for(space, signer),
+            ("GET", ["v1", "spaces", space, "key-wraps"]) => {
+                self.wraps_for(space, &request.query, signer)
+            }
             (method, ["v1", "spaces", space, rest @ ..]) => {
                 let LoginSigner::ActiveDevice(device) = signer else {
                     return Reply::error(403, "not_allowed");

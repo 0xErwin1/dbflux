@@ -9,6 +9,7 @@ mod approve;
 mod change;
 mod create;
 mod join;
+mod outcomes;
 mod recover;
 mod resume;
 mod windows;

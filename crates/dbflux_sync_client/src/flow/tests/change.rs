@@ -9,7 +9,7 @@ use crate::{
     ApiError, Refusal, Remedy,
     flow::{
         KeyFault,
-        change::{Changed, Changing, Start, Words, resumed, start},
+        change::{Changed, Changing, Pending, Start, Words, resumed, start},
     },
     test_support::Reply,
 };
@@ -46,8 +46,13 @@ fn run(world: &World, machine: &Machine, changing: &mut Changing) -> Result<Chan
     changing.run(&mut machine.replica(world), &mut machine.session(world))
 }
 
+/// What a restart finds: no value of the change may live.
 fn pending(world: &World, machine: &Machine) -> Option<Changing> {
-    resumed(machine.host(world)).unwrap()
+    match resumed(machine.host(world)).unwrap() {
+        Pending::Nothing => None,
+        Pending::Change(changing) => Some(*changing),
+        Pending::Running => panic!("a value of the change lives"),
+    }
 }
 
 fn in_force(world: &World, words: &str) -> bool {
@@ -118,12 +123,14 @@ fn deliver_late(world: &World) {
     }
 }
 
-/// `hook` runs on the server between the pull of a run and its append.
+/// `hook` runs on the server between the pull of a run and its append, after
+/// the last page of wraps.
 fn in_the_middle(world: &World, hook: impl FnOnce(&mut State) + Send + 'static) {
     let mut hook = Some(hook);
     world.tamper(move |state, request, reply| {
         if request.method == "GET"
             && request.path.ends_with("/key-wraps")
+            && !request.query.is_empty()
             && let Some(hook) = hook.take()
         {
             hook(state);
@@ -172,6 +179,7 @@ fn words_that_may_have_been_seen_ask_for_a_rotation_also_after_a_restart() {
     let (mut changing, _) = answered_words(shown);
 
     let done = run(&world, &laptop, &mut changing).unwrap();
+    drop(changing);
     let again = run(&world, &laptop, &mut pending(&world, &laptop).unwrap()).unwrap();
 
     assert!(done.rotation_due);
@@ -188,6 +196,7 @@ fn a_change_that_was_not_made_asks_for_no_rotation() {
     not_stored(&world, Reply::dropped());
     run(&world, &laptop, &mut first).unwrap_err();
     world.honest_again();
+    drop(first);
     add_behind(
         &mut world.state(),
         &laptop.keys(&world),
@@ -273,6 +282,7 @@ fn change_under_a_cut(left: usize, done: bool, restart: bool) -> bool {
     if ran.is_err() {
         assert_told(&world, &changing, &old, &context);
         if restart {
+            drop(changing);
             changing = pending(&world, &laptop).expect(&context);
             assert!(changing.both_must_be_kept(), "{context}");
         }
@@ -403,6 +413,7 @@ fn a_cut_at_any_save_of_a_change_is_told_and_gone_on_with() {
                 if ran.is_err() {
                     assert_told(&world, &changing, &old, &context);
                     if restart {
+                        drop(changing);
                         match pending(&world, &laptop) {
                             Some(again) => changing = again,
                             None => {
@@ -467,6 +478,7 @@ fn a_success_the_server_did_not_store_is_not_believed() {
 
     assert!(ran.is_err(), "{ran:?}");
     assert!(changing.both_must_be_kept());
+    drop(changing);
     assert!(pending(&world, &laptop).is_some());
 }
 
@@ -526,6 +538,7 @@ fn words_changed_by_another_device_before_signing_stop_the_change() {
     assert_eq!(error, FlowError::WordsChanged);
     assert_eq!(error.remedy(), Remedy::StartOver);
     assert_eq!(posts(&world), 0);
+    drop(changing);
     assert!(pending(&world, &laptop).is_none());
 }
 
@@ -625,7 +638,7 @@ fn an_unopenable_key_that_appears_later_is_asked_about_before_anything_is_signed
     assert_eq!(error.remedy(), Remedy::DecideAboutKeys);
     assert_eq!(posts(&world), 0);
     assert!(!changing.both_must_be_kept());
-    assert!(pending(&world, &laptop).is_none());
+    assert!(laptop.flows.load().unwrap().change.is_none());
     changing.give_up();
     assert_eq!(run(&world, &laptop, &mut changing), changed(Words::New));
     assert!(in_force(&world, &new));
@@ -645,10 +658,11 @@ fn a_refusal_for_good_leaves_a_way_out() {
         FlowError::Api(ApiError::Refused(Refusal::AccountFull))
     );
     assert!(changing.both_must_be_kept());
+    drop(changing);
     let pending_error = begin(&world, &laptop, &old, false).unwrap_err();
     assert_eq!(pending_error, FlowError::ChangePending);
     assert_eq!(pending_error.remedy(), Remedy::FinishChange);
-    changing.close().unwrap();
+    pending(&world, &laptop).unwrap().close().unwrap();
     assert!(pending(&world, &laptop).is_none());
     assert!(matches!(
         begin(&world, &laptop, &old, false),
@@ -656,24 +670,37 @@ fn a_refusal_for_good_leaves_a_way_out() {
     ));
 }
 
+/// Stands for another process, which the claim of a value does not hold back.
+fn save_behind(machine: &Machine, saved: &Saved) {
+    machine
+        .flows
+        .save(&machine.flows.load().unwrap(), saved)
+        .unwrap();
+}
+
 #[test]
 fn a_value_of_a_dropped_change_neither_sends_nor_drops_a_newer_one() {
     let (world, laptop, old) = account();
-    let (mut first, _) = changing(&world, &laptop, &old);
-    not_stored(&world, Reply::dropped());
-    run(&world, &laptop, &mut first).unwrap_err();
-    world.honest_again();
+    let leave_one = || {
+        let (mut left, _) = changing(&world, &laptop, &old);
+        not_stored(&world, Reply::dropped());
+        run(&world, &laptop, &mut left).unwrap_err();
+        world.honest_again();
+        laptop.flows.load().unwrap()
+    };
+    let first_saved = leave_one();
     pending(&world, &laptop).unwrap().close().unwrap();
+    let dropped = laptop.flows.load().unwrap();
+    let second_saved = leave_one();
+    save_behind(&laptop, &first_saved);
+    let mut first = pending(&world, &laptop).unwrap();
 
+    save_behind(&laptop, &dropped);
     let sent = posts(&world);
     let stale = run(&world, &laptop, &mut first).unwrap_err();
     assert_eq!(stale, FlowError::InProgress);
-    assert_eq!(posts(&world), sent);
 
-    let (mut second, _) = changing(&world, &laptop, &old);
-    not_stored(&world, Reply::dropped());
-    run(&world, &laptop, &mut second).unwrap_err();
-    world.honest_again();
+    save_behind(&laptop, &second_saved);
     let held = laptop.flows.json();
     assert_eq!(
         run(&world, &laptop, &mut first).unwrap_err(),
@@ -681,6 +708,7 @@ fn a_value_of_a_dropped_change_neither_sends_nor_drops_a_newer_one() {
     );
     first.close().unwrap();
 
+    assert_eq!(posts(&world), sent);
     assert_eq!(laptop.flows.json(), held);
     assert!(in_force(&world, &old));
 }
@@ -696,8 +724,9 @@ fn a_change_waits_for_an_approval() {
         .unwrap();
     let sent = posts(&world);
 
-    let started = begin(&world, &laptop, &old, false).unwrap_err();
     let ran = run(&world, &laptop, &mut early).unwrap_err();
+    drop(early);
+    let started = begin(&world, &laptop, &old, false).unwrap_err();
 
     assert_eq!(started, FlowError::ApprovalPending);
     assert_eq!(ran, FlowError::ApprovalPending);
@@ -734,6 +763,29 @@ fn a_device_revoked_with_a_change_pending_ends_it() {
 }
 
 #[test]
+fn a_device_revoked_in_the_middle_of_a_change_is_told_so() {
+    let (world, laptop, old) = account();
+    let phone = join(&world, &laptop);
+    let (mut changing, _) = changing(&world, &laptop, &old);
+    let (keys, me) = (phone.keys(&world), phone.member(&world).device_id);
+    let gone = laptop.member(&world).device_id;
+    in_the_middle(&world, move |state| {
+        let cutoffs = state.cutoffs();
+        let op = IdentityOp::RevokeDevice {
+            device_id: gone,
+            wipe: false,
+            cutoffs,
+        };
+        append_by(state, &keys, me, op);
+    });
+
+    let error = run(&world, &laptop, &mut changing).unwrap_err();
+
+    assert_eq!(error, FlowError::Revoked);
+    assert_eq!(run(&world, &laptop, &mut changing), changed(Words::Old));
+}
+
+#[test]
 fn neither_what_is_saved_nor_debug_shows_the_words_of_a_change() {
     let (world, laptop, old) = account();
     let (mut changing, new) = changing(&world, &laptop, &old);
@@ -741,6 +793,7 @@ fn neither_what_is_saved_nor_debug_shows_the_words_of_a_change() {
     run(&world, &laptop, &mut changing).unwrap_err();
 
     let shown = format!("{}{changing:?}", laptop.flows.json());
+    drop(changing);
 
     assert!(pending(&world, &laptop).is_some());
     for words in [&old, &new] {

@@ -50,7 +50,7 @@ pub fn wrap_missing<S: CopyStore>(
 }
 
 /// One list for each space and recipient, so that a refused one does not keep
-/// back the others.
+/// back the others. Recovery comes first: its wraps count against no quota.
 fn pass<S: CopyStore>(
     member: Member,
     keys: &DeviceKeys,
@@ -69,19 +69,22 @@ fn pass<S: CopyStore>(
         account_id,
         kem_public: identity.recovery_kem_public(),
     };
-    let recipients: Vec<_> = identity
-        .active_devices()
-        .filter(|device| device.device_id != member.device_id)
-        .map(|device| WrapRecipient::Device { account_id, device })
-        .chain([recovery])
+    let recipients: Vec<_> = [recovery]
+        .into_iter()
+        .chain(
+            identity
+                .active_devices()
+                .filter(|device| device.device_id != member.device_id)
+                .map(|device| WrapRecipient::Device { account_id, device }),
+        )
         .collect();
     let mut refused = None;
 
-    for (space_id, opened) in &held.opened {
-        let Some((space, _)) = replica.space(space_id) else {
-            continue;
-        };
-        for recipient in &recipients {
+    for recipient in &recipients {
+        for (space_id, opened) in &held.opened {
+            let Some((space, _)) = replica.space(space_id) else {
+                continue;
+            };
             let wraps = writer.wrap_all(space, opened, *recipient)?;
             match session.put_key_wraps(*space_id, &wraps) {
                 Ok(()) => {}

@@ -233,8 +233,23 @@ impl Creating {
 
     /// Sends what the account has not got yet: the wraps to this device and the
     /// audit key. Another device may have retired a key or changed the words
-    /// since they were made, and the server takes neither as it was then.
+    /// since they were made, and the server takes neither as it was then: what
+    /// is refused for that is built again from one more pull.
     fn publish<S: CopyStore>(
+        &self,
+        record: &CreateRecord,
+        session: &mut Session,
+        replica: &mut Replica<S>,
+    ) -> Result<(), FlowError> {
+        match self.publish_once(record, session, replica) {
+            Err(FlowError::Api(ApiError::Refused(Refusal::Rejected))) => {
+                self.publish_once(record, session, replica)
+            }
+            published => published,
+        }
+    }
+
+    fn publish_once<S: CopyStore>(
         &self,
         record: &CreateRecord,
         session: &mut Session,

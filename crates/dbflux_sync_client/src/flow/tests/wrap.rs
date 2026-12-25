@@ -207,3 +207,63 @@ fn a_list_the_server_refuses_does_not_keep_back_the_others() {
     assert_eq!(error, FlowError::Api(ApiError::Refused(Refusal::Rejected)));
     assert_eq!(wraps_to_recovery(&world), 3);
 }
+
+/// S24: the quota of a day counts wraps to devices, not those to recovery.
+///
+#[test]
+fn a_spent_quota_does_not_keep_recovery_without_its_keys() {
+    let (world, laptop, _) = account();
+    let _phone = join(&world, &laptop);
+    let me = laptop.member(&world).device_id;
+    let to_recovery = |wrap: &KeyWrap| matches!(wrap.recipient, KeyRecipient::Recovery { .. });
+    {
+        let mut state = world.state();
+        let space_id = space_of(&state);
+        state.enrolling.wraps.get_mut(&space_id).unwrap().retain(
+            |wrap| matches!(wrap.recipient, KeyRecipient::Device { device_id, .. } if device_id == me),
+        );
+    }
+    let mut before: Option<State> = None;
+    world.tamper(move |state, request, reply| {
+        if request.method == "POST" && request.path.ends_with("/key-wraps") {
+            let wraps: Vec<KeyWrap> =
+                serde_json::from_value(request.json()["key_wraps"].clone()).unwrap();
+            if !wraps.iter().all(to_recovery) {
+                *state = before.clone().unwrap();
+                return Reply::error(429, "too_many_requests").header("Retry-After", "3000");
+            }
+        }
+        before = Some(state.clone());
+        reply
+    });
+
+    let ran = wrap_missing(
+        &laptop.host(&world),
+        &mut laptop.replica(&world),
+        &mut laptop.session(&world),
+    );
+
+    assert!(
+        matches!(ran, Err(FlowError::Api(ApiError::Wait { .. }))),
+        "{ran:?}"
+    );
+    let state = world.state();
+    let held = wraps_of(&state).iter().filter(|wrap| to_recovery(wrap));
+    assert_eq!(held.count(), 3);
+}
+
+/// S24: a device that holds more wraps than one page of the server reads all of
+/// them, so none of its keys is taken for one it does not hold.
+#[test]
+fn keys_past_the_first_page_of_wraps_are_held() {
+    let (world, laptop, old) = account();
+    let (keys, me) = (laptop.keys(&world), laptop.member(&world).device_id);
+    for _ in 0..499 {
+        introduce_behind(&mut world.state(), &keys, me, &recovery_of(&old), None);
+    }
+    let phone = join(&world, &laptop);
+    assert_eq!(run(&world, &phone).unwrap(), Vec::new());
+
+    // The laptop now has a wrap of every key from each of two senders.
+    assert_eq!(laptop.open_all(&world), (502, 0));
+}

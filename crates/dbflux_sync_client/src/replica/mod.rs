@@ -16,7 +16,7 @@ use crate::copy::{Broken, CopyStore, Marks, StoreError, Verified};
 
 pub use anchor::{Anchor, AnchorError};
 pub use budget::Bound;
-pub(crate) use budget::Budget;
+pub(crate) use budget::{Budget, Meter};
 pub use envelopes::{Envelopes, Unusable};
 pub use pull::{PullError, Pulled};
 

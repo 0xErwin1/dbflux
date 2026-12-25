@@ -15,6 +15,20 @@ use super::{Reply, Request, State, honest::ServerSpace};
 
 pub(crate) const INVITE: &str = "DBF-7Q2M-XKLD";
 
+/// How many wraps one answer holds.
+const WRAPS_PAGE: usize = 1000;
+
+/// A list may not name one key, recipient and sender twice.
+fn repeats(wraps: &[KeyWrap]) -> bool {
+    wraps.iter().enumerate().any(|(at, wrap)| {
+        wraps[..at].iter().any(|other| {
+            other.key_id == wrap.key_id
+                && other.recipient == wrap.recipient
+                && other.sender.device_id == wrap.sender.device_id
+        })
+    })
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Enrolling {
     /// No account was created yet.
@@ -223,9 +237,10 @@ impl State {
                 r#"{"error":"recovery_keys_missing","missing_keys":[]}"#,
             );
         }
-        if !wraps
-            .iter()
-            .all(|wrap| accepts(wrap, &chain, &self.identity))
+        if repeats(&wraps)
+            || !wraps
+                .iter()
+                .all(|wrap| accepts(wrap, &chain, &self.identity))
         {
             return rejected();
         }
@@ -248,9 +263,10 @@ impl State {
         if wraps.iter().any(|wrap| wrap.sender.device_id != device) {
             return Reply::error(403, "not_allowed");
         }
-        if !wraps
-            .iter()
-            .all(|wrap| accepts(wrap, chain, &self.identity))
+        if repeats(&wraps)
+            || !wraps
+                .iter()
+                .all(|wrap| accepts(wrap, chain, &self.identity))
         {
             return rejected();
         }
@@ -299,10 +315,7 @@ impl State {
             if wraps.iter().any(|wrap| wrap.sender.device_id != device) {
                 return Err(Reply::error(403, "not_allowed"));
             }
-            let repeated = wraps
-                .iter()
-                .enumerate()
-                .any(|(at, wrap)| wraps[..at].iter().any(|other| other.key_id == wrap.key_id));
+            let repeated = repeats(&wraps);
             let accepted = wraps
                 .iter()
                 .all(|wrap| verify_key_wrap(wrap, &space.chain, &next, Reader::Recovery).is_ok());
@@ -386,12 +399,13 @@ impl State {
         }
     }
 
-    pub(super) fn wraps_for(&self, space: &str, signer: LoginSigner) -> Reply {
+    /// A page of the wraps for `signer`, after the key and sender of `query`.
+    pub(super) fn wraps_for(&self, space: &str, query: &str, signer: LoginSigner) -> Reply {
         let space_id = SpaceId::new(Uuid::parse_str(space).unwrap());
         let Some(held) = self.spaces.get(&space_id) else {
             return Reply::error(404, "not_found");
         };
-        let wraps: Vec<&KeyWrap> = self
+        let mut wraps: Vec<&KeyWrap> = self
             .enrolling
             .wraps
             .get(&space_id)
@@ -419,6 +433,17 @@ impl State {
                         .any(|(key_id, _)| *key_id == wrap.key_id)
             })
             .collect();
+
+        let at = |wrap: &KeyWrap| (wrap.key_id.to_string(), wrap.sender.device_id.to_string());
+        wraps.sort_by_key(|wrap| at(wrap));
+        if let Some((key_id, device_id)) = query
+            .strip_prefix("after=")
+            .and_then(|cursor| cursor.split_once(':'))
+        {
+            let after = (key_id.to_owned(), device_id.to_owned());
+            wraps.retain(|wrap| at(wrap) > after);
+        }
+        wraps.truncate(WRAPS_PAGE);
 
         Reply::json(json!({ "key_wraps": wraps }))
     }

@@ -89,7 +89,9 @@
 //!
 //! ## Change the words
 //!
-//! A member stays one through all of it. One change is saved at a time.
+//! A member stays one through all of it. One change is saved at a time, and one
+//! value of it lives at a time in a process: meanwhile [`change::start`] and
+//! [`change::resumed`] say that it runs.
 //!
 //! | Cut | Saved | Server | The next start |
 //! |---|---|---|---|
@@ -97,6 +99,7 @@
 //! | Saved, before or at the request | the entry | nothing, or the entry later | Either may be: [`change::resumed`] sends it again with its wraps, no words needed |
 //! | Answer lost | the entry | the entry | The chain has the new words |
 //! | After the outcome, before [`change::Changing::close`] | the entry | the entry | [`change::resumed`] gives the same outcome |
+//! | Closed before an outcome | the entry, as stopped | nothing, or the entry later | A new change says that the words of the stopped one may work too, and [`change::Words::Earlier`] if they do |
 //!
 //! [`wrap::wrap_missing`] saves nothing: after a cut it is run again, and the
 //! server ignores what it already has.
@@ -177,7 +180,9 @@ pub enum FlowError {
     InProgress,
     #[error("another approval is not finished")]
     ApprovalPending,
-    /// See [`change::resumed`].
+    /// A change of the words is saved and its outcome is not known: its
+    /// present words and its new ones are both to be kept, which a second
+    /// window says too. See [`change::resumed`].
     #[error("another change of the 24 words is not finished")]
     ChangePending,
     /// Keys that this device cannot open, so the new words would not open them
@@ -345,6 +350,8 @@ pub struct Saved {
     pub(crate) enrolling: Option<Enrolling>,
     pub(crate) approval: Option<ApprovalRecord>,
     pub(crate) change: Option<change::ChangeRecord>,
+    /// Changes closed before their outcome: see [`change`].
+    pub(crate) stopped: Vec<change::ChangeRecord>,
 }
 
 impl Saved {
@@ -543,7 +550,8 @@ impl Host {
         let holds = saved.member.is_some()
             || saved.enrolling.is_some()
             || saved.approval.is_some()
-            || saved.change.is_some();
+            || saved.change.is_some()
+            || !saved.stopped.is_empty();
         saved.channel = holds.then(|| self.channel.clone());
 
         Ok(self.store.save(&base, &saved)?)
