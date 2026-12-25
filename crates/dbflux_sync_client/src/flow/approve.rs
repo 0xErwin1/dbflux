@@ -271,13 +271,14 @@ impl Adding {
     }
 
     /// Keeps the reply before it is sent, and gives the record whose reply is to
-    /// be sent: the first one kept for this request.
+    /// be sent: the first one kept for this request. A record about another
+    /// device stays as it is, and is what it gives.
     fn keep_reply(&self, record: ApprovalRecord) -> Result<ApprovalRecord, FlowError> {
         let mut kept = record.clone();
         self.host.update(|saved| {
             match &mut saved.approval {
                 Some(held) if held.request_id == record.request_id => {
-                    if held.reply.is_none() {
+                    if held.reply.is_none() && held.device == record.device {
                         *held = record;
                     }
                     kept = held.clone();

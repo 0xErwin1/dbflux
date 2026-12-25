@@ -706,14 +706,16 @@ fn a_join_that_moved_on_before_it_was_claimed_is_not_dropped() {
         let new = Machine::default();
         let host = stale_host(&world, &new, 0, moving_on(&world, &laptop, &new));
 
-        let error = if by_resume {
-            resume(host, &new.copy).map(|_| ()).unwrap_err()
+        if by_resume {
+            let resumed = resume(host, &new.copy).unwrap();
+            assert!(matches!(resumed, Resumed::Join(_)), "{resumed:?}");
         } else {
             let name = DeviceName::new("thinkpad").unwrap();
-            start(host, name, DeviceSystem::Linux, Instant::now(), &new.copy).unwrap_err()
-        };
+            let error =
+                start(host, name, DeviceSystem::Linux, Instant::now(), &new.copy).unwrap_err();
+            assert_eq!(error, FlowError::InProgress);
+        }
 
-        assert_eq!(error, FlowError::InProgress, "resume {by_resume}");
         assert_eq!(new.keyring.names().len(), 1);
         assert!(new.flows.json().contains("Joined"));
         assert!(!new.copy.messages().identity.is_empty());

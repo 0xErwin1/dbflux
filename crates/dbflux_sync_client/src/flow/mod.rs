@@ -241,7 +241,9 @@ impl FlowError {
     pub fn remedy(&self) -> Remedy {
         match self {
             Self::Api(error) | Self::Pull(PullError::Api(error)) => api_remedy(error),
-            Self::Store(_) | Self::Pull(PullError::Store(_)) => Remedy::TryAgain,
+            Self::Store(_) | Self::Pull(PullError::Store(_)) | Self::Open(OpenError::Store(_)) => {
+                Remedy::TryAgain
+            }
             Self::Keyring(_) | Self::KeyringNotKept => Remedy::FixKeyring,
             Self::Crypto(
                 dbflux_sync_crypto::Error::PhraseWordCount { .. }

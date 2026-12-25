@@ -36,13 +36,19 @@ pub enum Resumed {
 /// flow, on the same store. That is for the application to make sure. Inside a
 /// process it leaves alone a flow whose value still lives.
 pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> {
-    let saved = host.saved()?;
-    let Some(enrolling) = saved.enrolling else {
-        return Ok(saved.member.map_or(Resumed::Nothing, Resumed::Member));
+    let Some(found) = host.saved()?.enrolling.map(|flow| flow.device_id()) else {
+        return at_rest(&host);
     };
-    let Some(running) = Running::claim(enrolling.device_id()) else {
+    let Some(running) = Running::claim(found) else {
         return Ok(Resumed::Running);
     };
+    // Read again: the value that held it may have gone on until just now.
+    let Some(enrolling) = host.saved()?.enrolling else {
+        return at_rest(&host);
+    };
+    if enrolling.device_id() != found {
+        return Err(FlowError::InProgress);
+    }
 
     match enrolling {
         Enrolling::Creating(record) => {
@@ -76,4 +82,11 @@ pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> 
             ))))
         }
     }
+}
+
+/// What a store without a flow holds.
+fn at_rest(host: &Host) -> Result<Resumed, FlowError> {
+    let member = host.saved()?.member;
+
+    Ok(member.map_or(Resumed::Nothing, Resumed::Member))
 }
