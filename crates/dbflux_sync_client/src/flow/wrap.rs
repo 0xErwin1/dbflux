@@ -1,0 +1,133 @@
+//! A key can be introduced while another device adds a device or changes the
+//! words, and then lacks a wrap (README "Missing wraps"). [`wrap_missing`] is
+//! a step of its own that any member runs.
+//!
+//! The server shows a device only the wraps addressed to it, so a wrap of every
+//! key goes to every active device and to the newest recovery key. It keeps the
+//! first one of a key, recipient and sender, and ignores the rest.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use dbflux_sync_crypto::{DeviceKeys, SpaceKey, WrapRecipient};
+use dbflux_sync_protocol::{DeviceId, SpaceId};
+
+use super::{
+    FlowError, Host, LostKey, Member,
+    build::{Wrapper, author},
+    keys::{Opener, open_keys},
+    pull,
+};
+use crate::{
+    copy::CopyStore,
+    error::{ApiError, Refusal},
+    replica::Replica,
+    session::Session,
+};
+
+/// How often it is tried again when a key was retired or a device revoked
+/// meanwhile.
+const ROUNDS: usize = 3;
+
+/// Wraps what this device holds. Gives the keys it could not wrap, because it
+/// cannot open them itself; they do not stop the others. After an error, run it
+/// again. A key introduced after its pull is left for the next run.
+pub fn wrap_missing<S: CopyStore>(
+    host: &Host,
+    replica: &mut Replica<S>,
+    session: &mut Session,
+) -> Result<Vec<LostKey>, FlowError> {
+    let member = host.saved()?.member.ok_or(FlowError::NotMember)?;
+    let keys = host.member_keys(member)?;
+
+    for _ in 1..ROUNDS {
+        match pass(member, &keys, replica, session) {
+            Err(FlowError::Api(ApiError::Refused(Refusal::Rejected))) => {}
+            passed => return passed,
+        }
+    }
+
+    pass(member, &keys, replica, session)
+}
+
+/// One list for each space and recipient, so that a refused one does not keep
+/// back the others.
+fn pass<S: CopyStore>(
+    member: Member,
+    keys: &DeviceKeys,
+    replica: &mut Replica<S>,
+    session: &mut Session,
+) -> Result<Vec<LostKey>, FlowError> {
+    pull(replica, session)?;
+    let held = held_keys(replica, session, member.device_id, keys)?;
+    let identity = replica.identity().ok_or(FlowError::NotMember)?;
+    let account_id = identity.account_id();
+    let writer = Wrapper {
+        keys,
+        sender: author(identity, member.device_id),
+    };
+    let recovery = WrapRecipient::Recovery {
+        account_id,
+        kem_public: identity.recovery_kem_public(),
+    };
+    let recipients: Vec<_> = identity
+        .active_devices()
+        .filter(|device| device.device_id != member.device_id)
+        .map(|device| WrapRecipient::Device { account_id, device })
+        .chain([recovery])
+        .collect();
+    let mut refused = None;
+
+    for (space_id, opened) in &held.opened {
+        let Some((space, _)) = replica.space(space_id) else {
+            continue;
+        };
+        for recipient in &recipients {
+            let wraps = writer.wrap_all(space, opened, *recipient)?;
+            match session.put_key_wraps(*space_id, &wraps) {
+                Ok(()) => {}
+                Err(error @ ApiError::Refused(Refusal::Rejected)) => refused = Some(error),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    match refused {
+        Some(error) => Err(error.into()),
+        None => Ok(held.lost),
+    }
+}
+
+/// The keys that are not retired, as this device holds them.
+pub(crate) struct Held {
+    /// Only spaces of which it opened a key.
+    pub(crate) opened: BTreeMap<SpaceId, Vec<SpaceKey>>,
+    pub(crate) lost: Vec<LostKey>,
+}
+
+pub(crate) fn held_keys<S: CopyStore>(
+    replica: &Replica<S>,
+    session: &mut Session,
+    device_id: DeviceId,
+    keys: &DeviceKeys,
+) -> Result<Held, FlowError> {
+    let identity = replica.identity().ok_or(FlowError::NotMember)?;
+    let opener = Opener::Device(device_id, keys);
+    let mut held = Held {
+        opened: BTreeMap::new(),
+        lost: Vec::new(),
+    };
+
+    for space_id in replica.space_ids() {
+        let Some((space, _)) = replica.space(&space_id) else {
+            continue;
+        };
+        let wraps = session.key_wraps(space_id)?;
+        let (opened, lost) = open_keys(&wraps, space, identity, &opener, &BTreeSet::new());
+        held.lost.extend(lost);
+        if !opened.is_empty() {
+            held.opened.insert(space_id, opened);
+        }
+    }
+
+    Ok(held)
+}

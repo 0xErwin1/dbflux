@@ -601,6 +601,14 @@ impl State {
         if adds && !by_recovery && self.identity.active_devices().count() >= 32 {
             return Reply::error(422, "account_full");
         }
+        let device = match signer {
+            LoginSigner::ActiveDevice(device) | LoginSigner::RevokedDevice(device) => device,
+            LoginSigner::Recovery(_) => DeviceId::new(Uuid::nil()),
+        };
+        let wraps = match self.recovery_wraps(&request.json(), &entry, device) {
+            Ok(wraps) => wraps,
+            Err(refused) => return refused,
+        };
         let spaces: Vec<_> = self
             .spaces
             .values()
@@ -613,6 +621,9 @@ impl State {
                     self.spent.insert(token);
                 }
                 self.apply_identity(entry);
+                for (space_id, wraps) in wraps {
+                    self.store_wraps(space_id, wraps);
+                }
                 Reply::new(204, "")
             }
             Err(dbflux_sync_verify::Error::NotNext { .. }) => {

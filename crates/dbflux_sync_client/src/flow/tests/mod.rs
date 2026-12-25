@@ -6,11 +6,13 @@
 )]
 
 mod approve;
+mod change;
 mod create;
 mod join;
 mod recover;
 mod resume;
 mod windows;
+mod wrap;
 
 use std::{
     collections::BTreeSet,
@@ -23,7 +25,8 @@ use std::{
 
 use dbflux_sync_crypto::{DeviceKeys, RecoveryKeys, RecoveryPhrase};
 use dbflux_sync_protocol::{
-    DeviceId, DeviceName, DeviceSystem, KeyCommitment, KeyRecipient, KeyWrap, SpaceId, SpaceOp,
+    DeviceId, DeviceName, DeviceSystem, KeyCommitment, KeyPurpose, KeyRecipient, KeyWrap, Signer,
+    SpaceId, SpaceOp, UnacceptedIdentityEntry, UnacceptedOp,
 };
 
 use super::{
@@ -299,6 +302,63 @@ pub(super) fn introduce_behind(
     key.key_id()
 }
 
+/// Retires the oldest records key behind the back of a flow.
+pub(super) fn retire_records_behind(state: &mut State, keys: &DeviceKeys, device_id: DeviceId) {
+    let space_id = space_of(state);
+    let records = state.spaces[&space_id]
+        .chain
+        .unretired_keys()
+        .into_iter()
+        .find(|(_, purpose)| purpose.id() == KeyPurpose::Records.id())
+        .unwrap()
+        .0;
+    let sender = author(&state.identity, device_id);
+    let head = state.spaces[&space_id].chain.head();
+    let op = SpaceOp::RetireKey { key_id: records };
+    let entry = space_entry(keys, &space_id, sender, head, op).unwrap();
+    let identity = state.identity.clone();
+    let space = state.spaces.get_mut(&space_id).unwrap();
+    space
+        .chain
+        .extend(std::slice::from_ref(&entry), &identity)
+        .unwrap();
+    space.entries.push(entry);
+}
+
+/// Another device changes the words behind the back of a flow. Gives the new
+/// ones. No wrap is made: only the chain changes.
+pub(super) fn change_words_behind(
+    state: &mut State,
+    keys: &DeviceKeys,
+    signer: DeviceId,
+    present: &str,
+) -> String {
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let new = phrase.recovery_keys().unwrap();
+    let account_id = state.account_id;
+    let head = state.identity.head();
+    let authorization = recovery_of(present)
+        .authorize_replacement(&account_id, head, &new)
+        .unwrap();
+    let unaccepted = UnacceptedIdentityEntry {
+        seq: head.seq + 1,
+        prev: head.hash,
+        signer: Signer::Device { device_id: signer },
+        created_at_ms: 0,
+        op: UnacceptedOp::SetRecovery {
+            recovery_sign_public: new.sign_public(),
+            recovery_kem_public: new.kem_public(),
+            recovery_authorization: authorization,
+        },
+    };
+    let acceptance = new.sign(&unaccepted.acceptance_input(&account_id).unwrap());
+    let unsigned = unaccepted.with_acceptance(acceptance);
+    let signature = keys.sign(&unsigned.signature_input(&account_id).unwrap());
+    state.apply_identity(unsigned.with_signature(signature));
+
+    phrase.words().to_string()
+}
+
 pub(super) fn recovery_of(words: &str) -> RecoveryKeys {
     RecoveryPhrase::parse(words)
         .unwrap()
@@ -316,7 +376,7 @@ pub(super) fn append_by(
     let entry = identity_entry(
         &state.account_id,
         state.identity.head(),
-        dbflux_sync_protocol::Signer::Device { device_id: signer },
+        Signer::Device { device_id: signer },
         op,
         |input| keys.sign(input),
     )

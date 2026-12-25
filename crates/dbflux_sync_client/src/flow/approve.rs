@@ -209,7 +209,7 @@ impl Adding {
                 .as_ref()
                 .is_some_and(|confirmed| *confirmed != approval.device)
         {
-            return Err(self.stop_for(replica, session, &approval.device));
+            return Err(self.stop_for(&approval.device));
         }
 
         if let Some(ApprovalRecord {
@@ -233,7 +233,7 @@ impl Adding {
             unopened: Vec::new(),
         };
         if let Some(other) = self.start_record(&record)? {
-            return Err(self.stop_for(replica, session, &other));
+            return Err(self.stop_for(&other));
         }
 
         let keys = self.host.member_keys(self.member)?;
@@ -243,7 +243,7 @@ impl Adding {
         record.reply = Some(self.enrollment.seal_reply(&reply_of(replica)?)?);
         let kept = self.keep_reply(record)?;
         if kept.device != device {
-            return Err(self.stop_for(replica, session, &kept.device));
+            return Err(self.stop_for(&kept.device));
         }
         let reply = kept.reply.ok_or(FlowError::InProgress)?;
 
@@ -315,16 +315,13 @@ impl Adding {
     }
 
     /// Stops because the approval of this code is about `other`, not about the
-    /// device that was confirmed: two devices used the code.
-    fn stop_for<S: CopyStore>(
-        &self,
-        replica: &mut Replica<S>,
-        session: &mut Session,
-        other: &DeviceEntry,
-    ) -> FlowError {
-        // The chain must be fresh to say whether `other` was added.
-        match pull(replica, session) {
-            Ok(()) => self.answered_by_other(replica, other),
+    /// device that was confirmed: two devices used the code. `other` is named
+    /// whether or not the chain has it, as its addition may still arrive.
+    fn stop_for(&self, other: &DeviceEntry) -> FlowError {
+        match end(&self.host, self.enrollment.request_id()) {
+            Ok(()) => FlowError::AnsweredByOther {
+                added: Some(other.device_id),
+            },
             Err(error) => error,
         }
     }

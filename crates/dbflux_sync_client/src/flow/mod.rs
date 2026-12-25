@@ -1,7 +1,9 @@
-//! The flows that make a device part of an account: [`create`], [`join`],
-//! [`approve`] and [`recover`]. They are values that a UI drives with blocking
-//! calls, off its UI thread. A step that needs the person is its own type, so it
-//! cannot be skipped, and it holds the message whose code or words were shown.
+//! The flows that make a device part of an account, [`create`], [`join`],
+//! [`approve`] and [`recover`], and those of a member: [`change`] of the 24
+//! words and [`wrap`] of the keys that lack a wrap. They are values that a UI
+//! drives with blocking calls, off its UI thread. A step that needs the person
+//! is its own type, so it cannot be skipped, and it holds the message whose code
+//! or words were shown.
 //!
 //! # What survives a cut
 //!
@@ -43,7 +45,7 @@
 //! | Account request lost | keys | `Creating`, sent | nothing | The login fails: asks for the email and invite, sends the saved body |
 //! | Account answer lost | keys | `Creating`, sent | account | The login works: goes on without the invite. An email given now must be the account's |
 //! | Keys gone at any of these | nothing | `Creating` | maybe the account | Not sent: drops it. Sent, or keys gone after the resume: [`FlowError::KeysGone`], abandon it |
-//! | Device wraps, audit key or first pull | keys | `Creating`, sent | part or all | Sends the same wraps and entry again, pulls. If another device wrote to the space, its audit key stays, or a new one is introduced |
+//! | Device wraps, audit key or first pull | keys | `Creating`, sent | part or all | Pulls, sends the same wraps and entry again. A key that another device retired is left out. If another device wrote to the space or changed the words, its audit key stays, or a new one is introduced |
 //! | After the member is saved | keys | `member` | all | A member |
 //!
 //! ## Join
@@ -60,8 +62,9 @@
 //! One approval is saved at a time.
 //!
 //! A second device under the code of a saved approval stops it, and names the
-//! first one if the chain has it: a kept reply is sent only for the device that
-//! was confirmed. What ends an approval by itself ends only that one.
+//! first one, also while its addition is on its way: a kept reply is sent only
+//! for the device that was confirmed. What ends an approval by itself ends only
+//! that one.
 //!
 //! | Cut | Saved | Server | The repeat, with the same code |
 //! |---|---|---|---|
@@ -83,6 +86,20 @@
 //! Words that change before the end stop the flow: it is abandoned, which names
 //! the device to revoke, and started again with the new ones. A resumed flow
 //! answers the new ones with [`FlowError::OtherWords`], for the same way out.
+//!
+//! ## Change the words
+//!
+//! A member stays one through all of it. One change is saved at a time.
+//!
+//! | Cut | Saved | Server | The next start |
+//! |---|---|---|---|
+//! | Before the entry is signed | nothing | nothing | The present words are in force: start again |
+//! | Saved, before or at the request | the entry | nothing, or the entry later | Either may be: [`change::resumed`] sends it again with its wraps, no words needed |
+//! | Answer lost | the entry | the entry | The chain has the new words |
+//! | After the outcome, before [`change::Changing::close`] | the entry | the entry | [`change::resumed`] gives the same outcome |
+//!
+//! [`wrap::wrap_missing`] saves nothing: after a cut it is run again, and the
+//! server ignores what it already has.
 
 /// A flow holds secrets: its `Debug` says only what it is.
 macro_rules! opaque_debug {
@@ -97,12 +114,15 @@ macro_rules! opaque_debug {
 
 pub mod approve;
 mod build;
+pub mod change;
 pub mod create;
 pub mod join;
 mod keys;
 pub mod recover;
 mod resume;
 mod running;
+mod words;
+pub mod wrap;
 
 #[cfg(test)]
 mod tests;
@@ -157,6 +177,14 @@ pub enum FlowError {
     InProgress,
     #[error("another approval is not finished")]
     ApprovalPending,
+    /// See [`change::resumed`].
+    #[error("another change of the 24 words is not finished")]
+    ChangePending,
+    /// Keys that this device cannot open, so the new words would not open them
+    /// either: what is under them is lost to recovery if the person goes on.
+    /// Nothing is given up without [`change::Changing::give_up`].
+    #[error("this device does not hold every key of the account")]
+    KeysNotHeld(Vec<LostKey>),
     #[error("sync was set up here by another release channel")]
     OtherChannel,
     #[error("the account was created under the email given before")]
@@ -201,9 +229,9 @@ pub enum FlowError {
     /// ones need a new recovery, after [`recover::Recovering::abandon`].
     #[error("these are not the words this recovery started with")]
     OtherWords,
-    /// [`recover::Recovering::abandon`] gives the device that may have been
-    /// added.
-    #[error("the 24 words changed while this device was recovering")]
+    /// For a recovery, [`recover::Recovering::abandon`] gives the device that
+    /// may have been added.
+    #[error("the 24 words changed meanwhile")]
     WordsChanged,
 }
 
@@ -220,8 +248,8 @@ pub enum Remedy {
     /// Ask for the input again, and also offer what [`Remedy::StartOver`]
     /// does: a flow takes no other words than the ones it started with.
     EnterAgainOrStartOver,
-    /// Drop the flow or close the approval, if there is one, and start over
-    /// with a new code or new words.
+    /// Drop the flow, close the approval or close the change, if there is one,
+    /// and start over with a new code or new words.
     StartOver,
     /// The person fixes the keyring, then the step runs again.
     FixKeyring,
@@ -230,10 +258,15 @@ pub enum Remedy {
     /// Close the approval that is saved, with [`approve::close`], which gives
     /// the device it may have added.
     CloseApproval,
+    /// Call [`change::resumed`] and go on with what it gives.
+    FinishChange,
+    /// Show the keys. The person runs the step on a device that holds them, or
+    /// decides to give them up.
+    DecideAboutKeys,
     /// Revoke this device from an active one.
     Revoke(DeviceId),
-    /// Nothing here helps: tell the person, and drop the flow or close the
-    /// approval if there is one.
+    /// Nothing here helps: tell the person, and drop the flow, close the
+    /// approval or close the change if there is one.
     Stop,
 }
 
@@ -275,6 +308,8 @@ impl FlowError {
             | Self::KeysGone => Remedy::StartOver,
             Self::InProgress => Remedy::Resume,
             Self::ApprovalPending => Remedy::CloseApproval,
+            Self::ChangePending => Remedy::FinishChange,
+            Self::KeysNotHeld(_) => Remedy::DecideAboutKeys,
             _ => Remedy::Stop,
         }
     }
@@ -309,6 +344,7 @@ pub struct Saved {
     pub(crate) member: Option<Member>,
     pub(crate) enrolling: Option<Enrolling>,
     pub(crate) approval: Option<ApprovalRecord>,
+    pub(crate) change: Option<change::ChangeRecord>,
 }
 
 impl Saved {
@@ -504,7 +540,10 @@ impl Host {
         let base = self.saved()?;
         let mut saved = base.clone();
         change(&mut saved)?;
-        let holds = saved.member.is_some() || saved.enrolling.is_some() || saved.approval.is_some();
+        let holds = saved.member.is_some()
+            || saved.enrolling.is_some()
+            || saved.approval.is_some()
+            || saved.change.is_some();
         saved.channel = holds.then(|| self.channel.clone());
 
         Ok(self.store.save(&base, &saved)?)

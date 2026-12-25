@@ -7,8 +7,8 @@
 //! The README of `dbflux_sync_protocol` is normative. Every call blocks, so an
 //! application runs them off its UI thread. Where the copy is kept is up to the
 //! application, through [`CopyStore`], and so are [`FlowStore`] and the
-//! [`Keyring`]. The flows that make a device part of an account are in
-//! [`flow`].
+//! [`Keyring`]. The flows that make a device part of an account, and those that
+//! change it, are in [`flow`].
 
 mod client;
 mod copy;

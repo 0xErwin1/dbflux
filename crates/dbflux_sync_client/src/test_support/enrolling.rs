@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use dbflux_sync_protocol::{
-    AccountId, IdentityEntry, KeyRecipient, KeyWrap, RequestId, SealedEnrollment, SpaceEntry,
-    SpaceId, SpaceOp,
+    AccountId, Head, IdentityEntry, IdentityOp, KeyId, KeyRecipient, KeyWrap, RequestId,
+    SealedEnrollment, SpaceEntry, SpaceId, SpaceOp,
 };
 use dbflux_sync_verify::{Feed, IdentityChain, LoginSigner, Reader, SpaceChain, verify_key_wrap};
 use serde_json::{Value, json};
@@ -259,6 +259,117 @@ impl State {
         done()
     }
 
+    /// What `POST /v1/identity` asks of `set_recovery`: the wraps to the new
+    /// recovery key come with it, and every key that is not retired has one or
+    /// is given up. Gives the wraps to store.
+    pub(super) fn recovery_wraps(
+        &self,
+        body: &Value,
+        entry: &IdentityEntry,
+        device: dbflux_sync_protocol::DeviceId,
+    ) -> Result<Vec<(SpaceId, Vec<KeyWrap>)>, Reply> {
+        let lists: Vec<Value> = match body.get("key_wraps") {
+            Some(_) => field(body, "key_wraps"),
+            None => Vec::new(),
+        };
+        let abandoned: Vec<crate::SpaceKeys> = match body.get("abandoned_keys") {
+            Some(_) => field(body, "abandoned_keys"),
+            None => Vec::new(),
+        };
+        if !matches!(entry.op, IdentityOp::SetRecovery { .. }) {
+            return match lists.is_empty() && abandoned.is_empty() {
+                true => Ok(Vec::new()),
+                false => Err(rejected()),
+            };
+        }
+
+        let mut next = self.identity.clone();
+        next.extend(entry).map_err(|error| match error {
+            dbflux_sync_verify::Error::NotNext { .. } => moved_identity(self.identity.head()),
+            _ => rejected(),
+        })?;
+
+        let mut sent: Vec<(SpaceId, Vec<KeyWrap>)> = Vec::new();
+        for list in &lists {
+            let space_id: SpaceId = field(list, "space_id");
+            let wraps: Vec<KeyWrap> = field(list, "key_wraps");
+            let Some(space) = self.spaces.get(&space_id) else {
+                return Err(Reply::error(404, "not_found"));
+            };
+            if wraps.iter().any(|wrap| wrap.sender.device_id != device) {
+                return Err(Reply::error(403, "not_allowed"));
+            }
+            let repeated = wraps
+                .iter()
+                .enumerate()
+                .any(|(at, wrap)| wraps[..at].iter().any(|other| other.key_id == wrap.key_id));
+            let accepted = wraps
+                .iter()
+                .all(|wrap| verify_key_wrap(wrap, &space.chain, &next, Reader::Recovery).is_ok());
+            if repeated || !accepted || sent.iter().any(|(held, _)| *held == space_id) {
+                return Err(rejected());
+            }
+            sent.push((space_id, wraps));
+        }
+
+        let covered = |space_id: &SpaceId, key_id: &KeyId| {
+            let stored = self.enrolling.wraps.get(space_id).into_iter().flatten();
+            let new = sent
+                .iter()
+                .filter(|(held, _)| held == space_id)
+                .flat_map(|(_, wraps)| wraps);
+
+            stored.chain(new).any(|wrap| {
+                wrap.key_id == *key_id
+                    && next.revocation(&wrap.sender.device_id).is_none()
+                    && matches!(wrap.recipient, KeyRecipient::Recovery { recovery_kem_public, .. }
+                        if recovery_kem_public == next.recovery_kem_public())
+            })
+        };
+        for space in &abandoned {
+            let Some(held) = self.spaces.get(&space.space_id) else {
+                return Err(Reply::error(404, "not_found"));
+            };
+            let unretired = held.chain.unretired_keys();
+            let habit = space.key_ids.iter().any(|key_id| {
+                !unretired.iter().any(|(id, _)| id == key_id) || covered(&space.space_id, key_id)
+            });
+            if habit {
+                return Err(rejected());
+            }
+        }
+
+        let missing: Vec<crate::SpaceKeys> = self
+            .spaces
+            .iter()
+            .filter_map(|(space_id, space)| {
+                let key_ids: Vec<KeyId> = space
+                    .chain
+                    .unretired_keys()
+                    .into_iter()
+                    .map(|(key_id, _)| key_id)
+                    .filter(|key_id| !covered(space_id, key_id))
+                    .filter(|key_id| {
+                        !abandoned.iter().any(|given| {
+                            given.space_id == *space_id && given.key_ids.contains(key_id)
+                        })
+                    })
+                    .collect();
+
+                (!key_ids.is_empty()).then_some(crate::SpaceKeys {
+                    space_id: *space_id,
+                    key_ids,
+                })
+            })
+            .collect();
+        if !missing.is_empty() {
+            let body = json!({"error": "recovery_keys_missing", "missing_keys": missing});
+            return Err(Reply::new(422, serde_json::to_vec(&body).unwrap()));
+        }
+
+        Ok(sent)
+    }
+
     /// One wrap per key, recipient and sender: the first stored stays.
     pub(crate) fn store_wraps(&mut self, space_id: SpaceId, wraps: Vec<KeyWrap>) {
         let held = self.enrolling.wraps.entry(space_id).or_default();
@@ -311,6 +422,12 @@ impl State {
 
         Reply::json(json!({ "key_wraps": wraps }))
     }
+}
+
+fn moved_identity(head: Head) -> Reply {
+    let body = json!({"error": "head_moved", "head": head});
+
+    Reply::new(409, serde_json::to_vec(&body).unwrap())
 }
 
 fn held_message(message: Option<&SealedEnrollment>) -> Reply {
