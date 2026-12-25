@@ -45,7 +45,14 @@ jobs:
           else
             RAW="${GITHUB_REF_NAME}"
           fi
-          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+          VERSION="${RAW#v}"
+          # Every later job puts this value in shell, sed and file names, so
+          # anything outside the characters of a version stops here.
+          if [[ ! "$VERSION" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "::error::The version may only contain letters, digits, '.', '+' and '-'."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Classify channel
         id: classify

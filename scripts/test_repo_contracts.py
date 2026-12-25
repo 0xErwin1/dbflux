@@ -190,6 +190,22 @@ class RepoContractsTest(unittest.TestCase):
 
         self.assert_fails_with(result, "live-integration", "dbflux_driver_mysql", "tests.yml")
 
+    def test_workflow_action_pinned_to_a_tag_fails(self):
+        workflow = """
+            jobs:
+              build:
+                uses: ./.github/workflows/build.yml
+                steps:
+                  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+                  - name: Upload
+                    uses: actions/upload-artifact@v4
+        """
+        result = run_contracts({".github/workflows/web.yml": workflow}, "workflow-actions")
+
+        self.assert_fails_with(
+            result, "web.yml:7: actions/upload-artifact@v4 is not pinned", "repo-contracts: 1 violation(s)"
+        )
+
     def test_driver_without_readme_fails(self):
         result = run_contracts({"crates/dbflux_driver_mysql/Cargo.toml": '[package]\nname = "x"\n'}, "driver-readmes")
 

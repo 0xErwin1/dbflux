@@ -316,8 +316,9 @@ jobs:
           echo "APPIMAGE_ARCH=$ARCH" >> "$GITHUB_ENV"
 
       - name: Create AppImage
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
           BRAND_DIR="resources/branding/${{ inputs.channel }}"
           [ -d "$BRAND_DIR" ] || BRAND_DIR="resources/branding/stable"
 
@@ -446,9 +447,9 @@ jobs:
         run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
 
       - name: Generate packages
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
-
           export VERSION
           export ARCH=${{ matrix.deb_arch }}
           export TARGET=${{ matrix.target }}
@@ -774,8 +775,9 @@ jobs:
           retention-days: 14
 
       - name: Create app bundle
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
           BRAND_DIR="resources/branding/${{ inputs.channel }}"
           [ -d "$BRAND_DIR" ] || BRAND_DIR="resources/branding/stable"
           APP_BUNDLE="$APP_NAME.app"
@@ -860,8 +862,9 @@ jobs:
         run: brew install create-dmg
 
       - name: Create DMG
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
           APP_BUNDLE="$APP_NAME.app"
 
           create-dmg \
