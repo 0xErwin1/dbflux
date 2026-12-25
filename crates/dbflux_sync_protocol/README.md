@@ -26,6 +26,7 @@ cryptography and no I/O, and can be used from another repository.
 - [Identity chain](#identity-chain)
 - [Space chain](#space-chain)
 - [Key wraps](#key-wraps)
+- [Recovery phrase and space keys](#recovery-phrase-and-space-keys)
 - [Login](#login)
 - [Enrollment](#enrollment)
 - [Limits](#limits)
@@ -181,6 +182,10 @@ Labels:
 | `dbflux-sync/v1/enroll-id` | Derivation of a request id |
 | `dbflux-sync/v1/enroll-request` | Derivation of the request key, and associated data of a request |
 | `dbflux-sync/v1/enroll-reply` | Derivation of the reply key, and associated data of a reply |
+| `dbflux-sync/v1/recovery-sign` | Derivation of the recovery signing key from a phrase |
+| `dbflux-sync/v1/recovery-kem` | Derivation of the recovery KEM key from a phrase |
+| `dbflux-sync/v1/record-key` | Derivation of the key that seals records |
+| `dbflux-sync/v1/record-ids-key` | Derivation of the HMAC key of record ids |
 
 The hash of a message is SHA-256 over its hash input, which is the hash label,
 the fields of its signature input (without the signature label) and then the
@@ -234,6 +239,10 @@ and a space, hand the client a key it knows, and read what the client writes
 there.
 
 ## Records
+
+A record body is sealed with XChaCha20-Poly1305 under the key
+[derived](#space-keys) from the records key that `key_id` names, with a random
+24-byte nonce.
 
 A record envelope:
 
@@ -323,8 +332,8 @@ contains its creation time. The `record_id` is derived from it:
 
 1. The input (`record-id`) is `space_id`, `collection` (`string`), `local_id`
    (`string`).
-2. Compute HMAC-SHA256 of the input with the space's key of purpose record
-   ids.
+2. Compute HMAC-SHA256 of the input with the key
+   [derived](#space-keys) from the space's key of purpose record ids.
 3. Take the first 16 bytes, and set the version (`8`) and variant bits of
    RFC 9562.
 
@@ -631,7 +640,8 @@ A symmetric key reaches a device as a key wrap.
 | `signature` | `fixed[64]` | By the sender's device |
 
 `wrapped` is the output of HPKE in base mode to the recipient's KEM key: the
-encapsulated key, then the ciphertext of the 32-byte key. Its `info`
+encapsulated key, then the ciphertext of the 32-byte key, 80 bytes in suite 1.
+The key inside is the space key itself, not one derived from it. Its `info`
 (`key-wrap-info`) is `space_id`, then the fields of the table before `wrapped`,
 and its associated data is empty. A wrap opened as something other than what it
 says therefore fails. Recovery is a recipient like any device, so a device can
@@ -656,6 +666,74 @@ Without the signature a server could hand a device a key of its own and read
 everything that device writes afterwards. Without the check for a later
 revocation, a revoked device and a server acting together could do the same
 with a wrap that claims an older identity chain.
+
+## Recovery phrase and space keys
+
+Every derivation in this section is HKDF-SHA256 with an empty salt and 32 bytes
+of output. Its `info` is a canonical input.
+
+### Space keys
+
+A space key is 32 random bytes with a key id and a purpose. It is what a key
+wrap carries, and it is never used as it is. What is used is derived from it,
+with `info` = the label, `space_id`, `key_id`:
+
+| Purpose | Label | Use of the output |
+|---|---|---|
+| records | `record-key` | Seals records |
+| record ids | `record-ids-key` | HMAC key of [record ids](#record-ids) |
+
+A key of one purpose is never used for another. A key that a server moves to
+another space derives nothing that opens anything there. What an audit key
+derives is still a [draft](#draft-audit-stream).
+
+### Recovery phrase
+
+A recovery phrase encodes 32 random bytes as 24 words of the English list of
+BIP-39: the 256 bits, then the first 8 bits of their SHA-256, cut into 24
+numbers of 11 bits, each the position of a word in the list. This is the
+encoding of BIP-39 for 256 bits of entropy. The seed function of BIP-39 and its
+passphrase are not used.
+
+A reader accepts any ASCII white space between words (space, tab, line feed,
+form feed, carriage return), around them too, and any ASCII case, and nothing
+else. It needs 24 full words. It rejects a phrase with a word that is not in the
+list or with a checksum that does not match, and its error carries no word.
+
+### Recovery keys
+
+The 32 bytes are the input key. `info` is the canonical input that holds only
+the label.
+
+| Label | Output |
+|---|---|
+| `recovery-sign` | The Ed25519 private key (RFC 8032) of `recovery_sign_public` |
+| `recovery-kem` | The X25519 private key (RFC 7748) of `recovery_kem_public` |
+
+### Derivation vectors
+
+The phrase of the 32 bytes `00 01 02 ... 1f` is:
+
+```text
+abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware
+```
+
+| Label | Output for those 32 bytes |
+|---|---|
+| `recovery-sign` | `7da0c9c17fbddf43e9ad06fef0ce5af2def7fe20e48e332db6d93bc672b5cf1b` |
+| `recovery-kem` | `d0c046ad78e15d8320d1b8d80397da37fe9dabea9956f1031cb928228ba66c48` |
+
+For a space key of the bytes `20 21 22 ... 3f`, a `space_id` of 16 bytes `0x11`
+and a `key_id` of 16 bytes `0x33`:
+
+| Label | Output |
+|---|---|
+| `record-key` | `0c93eba38d81898354904839cbcbdacd83c9c8dd5f993606152f75259f93eeec` |
+| `record-ids-key` | `9addc451c4d3bc1c937d22ee0ceb2200b5679ccd25fd9c34b02012437451e68e` |
+
+Under that record-ids key, the record of collection `connection_profile` and
+local id `primary` in that space has the id
+`bf451e4a-a18c-8009-a97e-32e76ea17743`.
 
 ## Login
 
@@ -858,16 +936,16 @@ to it again.
 
 Not implemented in this crate.
 
-**Keys.** A space has a random 32-byte records key, a random 32-byte audit key
-and a random 32-byte record-ids key, each with a key id. The keys that are
-used are derived from them with HKDF and a label per use. The audit key is separate so that
-sharing audit data never gives access to credentials.
+The phrase, the derivation of the recovery keys and of the space keys are
+specified in [Recovery phrase and space keys](#recovery-phrase-and-space-keys).
 
-**Recovery.** A recovery phrase of 24 words encodes 32 random bytes. HKDF
-derives two seeds from it under different labels: one for the Ed25519 key pair
-of `recovery_sign_public`, one for the X25519 key pair of `recovery_kem_public`.
-The keys of the account's spaces are wrapped to the second, so they can be
-rotated without the phrase, and no device keeps anything of it. A phrase is used
+**Keys.** A space has a records key, an audit key and a record-ids key. The
+audit key is separate so that sharing audit data never gives access to
+credentials.
+
+**Recovery.** The keys of the account's spaces are wrapped to
+`recovery_kem_public`, so they can be rotated without the phrase, and no device
+keeps anything of it. A phrase is used
 for one account and one `recovery_sign_public`: an app always generates it and
 never accepts one the user brings to a new account or to `set_recovery`.
 

@@ -1,0 +1,301 @@
+//! What this crate makes is accepted by `dbflux_sync_verify`, and opens on the
+//! other device.
+
+use dbflux_sync_protocol::{
+    AccountId, Author, CommitPush, DeviceId, DeviceName, DeviceSystem, EnrollmentReply,
+    EnrollmentRequest, Hash, Head, IdentityEntry, IdentityOp, KeyWrap, RecordEnvelope,
+    RecordHeader, RecordRef, Signer, SpaceEntry, SpaceHeads, SpaceId, SpaceOp,
+    UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit, UnsignedIdentityEntry,
+    UnsignedSpaceEntry,
+};
+use dbflux_sync_verify::{Feed, IdentityChain, Reader, SpaceChain, verify_join, verify_key_wrap};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{
+    DeviceKeys, EnrollmentKeys, RecordCipher, RecordDraft, RecordIdsKey, RecordsKey,
+    RecoveryPhrase, SpaceKey, WrapRecipient, WrapTo, generate_enrollment_code,
+};
+
+fn sha256(input: &[u8]) -> Hash {
+    Hash::new(Sha256::digest(input).into())
+}
+
+fn uuid(byte: u8) -> Uuid {
+    Uuid::from_bytes([byte; 16])
+}
+
+fn account() -> AccountId {
+    AccountId::new(uuid(0xaa))
+}
+
+fn space_id() -> SpaceId {
+    SpaceId::new(uuid(0x11))
+}
+
+struct Laptop {
+    keys: DeviceKeys,
+    device_id: DeviceId,
+    identity: IdentityChain,
+}
+
+impl Laptop {
+    fn author(&self) -> Author {
+        let head = self.identity.head();
+
+        Author {
+            account_id: account(),
+            device_id: self.device_id,
+            identity_seq: head.seq,
+            identity_head: head.hash,
+        }
+    }
+
+    fn signed(&self, unsigned: UnsignedIdentityEntry) -> IdentityEntry {
+        let input = unsigned.signature_input(&account()).unwrap();
+        unsigned.with_signature(self.keys.sign(&input))
+    }
+}
+
+fn genesis(phrase: &RecoveryPhrase) -> Laptop {
+    let keys = DeviceKeys::generate().unwrap();
+    let device_id = DeviceId::new(uuid(1));
+    let recovery = phrase.recovery_keys().unwrap();
+    let unaccepted = UnacceptedIdentityEntry {
+        seq: 1,
+        prev: Hash::ZERO,
+        signer: Signer::Device { device_id },
+        created_at_ms: 0,
+        op: UnacceptedOp::Genesis {
+            first_device: keys.entry(device_id),
+            recovery_sign_public: recovery.sign_public(),
+            recovery_kem_public: recovery.kem_public(),
+        },
+    };
+    let acceptance = recovery.sign(&unaccepted.acceptance_input(&account()).unwrap());
+    let unsigned = unaccepted.with_acceptance(acceptance);
+    let input = unsigned.signature_input(&account()).unwrap();
+    let entry = unsigned.with_signature(keys.sign(&input));
+    let identity = IdentityChain::genesis(account(), &entry).unwrap();
+
+    Laptop {
+        keys,
+        device_id,
+        identity,
+    }
+}
+
+fn space_of(laptop: &Laptop, records: &RecordsKey, ids: &RecordIdsKey) -> SpaceChain {
+    let ops = [
+        SpaceOp::Create {},
+        SpaceOp::IntroduceKey {
+            key_id: records.key_id(),
+            purpose: dbflux_sync_protocol::KeyPurpose::Records,
+        },
+        SpaceOp::IntroduceKey {
+            key_id: ids.key_id(),
+            purpose: dbflux_sync_protocol::KeyPurpose::RecordIds,
+        },
+    ];
+    let mut entries: Vec<SpaceEntry> = Vec::new();
+    let mut prev = Hash::ZERO;
+
+    for (seq, op) in (1..).zip(ops) {
+        let unsigned = UnsignedSpaceEntry {
+            seq,
+            prev,
+            author: laptop.author(),
+            created_at_ms: 0,
+            op,
+        };
+        let input = unsigned.signature_input(&space_id()).unwrap();
+        let entry = unsigned.with_signature(laptop.keys.sign(&input));
+        prev = sha256(&entry.hash_input(&space_id()).unwrap());
+        entries.push(entry);
+    }
+
+    SpaceChain::open(space_id(), &entries, &laptop.identity).unwrap()
+}
+
+fn sealed(laptop: &Laptop, cipher: &RecordCipher, local_id: &str, deleted: bool) -> RecordEnvelope {
+    let header = RecordHeader {
+        collection: dbflux_sync_protocol::CollectionName::new("snippet").unwrap(),
+        local_id: dbflux_sync_protocol::LocalId::new(local_id).unwrap(),
+        format: 1,
+    };
+    let unsigned = cipher
+        .seal(RecordDraft {
+            header: &header,
+            body: if deleted { b"" } else { b"select 1" },
+            version: 1,
+            deleted,
+            account_id: account(),
+            device_id: laptop.device_id,
+        })
+        .unwrap();
+    let input = unsigned.signature_input(&space_id()).unwrap();
+
+    unsigned.with_signature(laptop.keys.sign(&input))
+}
+
+fn push_of(
+    laptop: &Laptop,
+    space: &SpaceChain,
+    feed: &Feed,
+    records: Vec<RecordEnvelope>,
+) -> CommitPush {
+    let refs = records
+        .iter()
+        .map(|envelope| RecordRef {
+            record_id: envelope.record_id,
+            version: envelope.version,
+            envelope_hash: sha256(&envelope.hash_input(&space_id()).unwrap()),
+        })
+        .collect();
+    let unsigned = UnsignedCommit {
+        seq: feed.head().seq + 1,
+        prev: feed.head().hash,
+        author: laptop.author(),
+        space_seq: space.head().seq,
+        space_head: space.head().hash,
+        created_at_ms: 0,
+        records: refs,
+    };
+    let input = unsigned.signature_input(&space_id()).unwrap();
+
+    CommitPush {
+        commit: unsigned.with_signature(laptop.keys.sign(&input)),
+        records,
+    }
+}
+
+fn wrap_of(
+    laptop: &Laptop,
+    space: &SpaceChain,
+    key: &SpaceKey,
+    recipient: WrapRecipient<'_>,
+) -> KeyWrap {
+    let sender = laptop.author();
+    let to = WrapTo {
+        recipient,
+        sender: &sender,
+        space_head: space.head(),
+    };
+    let unsigned = key.wrap(&space_id(), &to).unwrap();
+    let input = unsigned.signature_input(&space_id()).unwrap();
+
+    unsigned.with_signature(laptop.keys.sign(&input))
+}
+
+#[test]
+fn a_chain_a_commit_wraps_and_an_enrollment_are_accepted() {
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let mut laptop = genesis(&phrase);
+    let records = SpaceKey::Records(RecordsKey::generate().unwrap());
+    let ids = SpaceKey::RecordIds(RecordIdsKey::generate().unwrap());
+    let (SpaceKey::Records(records_key), SpaceKey::RecordIds(ids_key)) = (&records, &ids) else {
+        unreachable!("built as a records key and a record-ids key")
+    };
+    let mut space = space_of(&laptop, records_key, ids_key);
+
+    // A commit with a record and a tombstone.
+    let cipher = RecordCipher::new(space_id(), records_key, ids_key).unwrap();
+    let mut feed = Feed::new(&space);
+    let envelopes = vec![
+        sealed(&laptop, &cipher, "kept", false),
+        sealed(&laptop, &cipher, "removed", true),
+    ];
+    let push = push_of(&laptop, &space, &feed, envelopes);
+    feed.apply_push(&push, &space, &laptop.identity).unwrap();
+
+    // The phone asks to join.
+    let code = generate_enrollment_code().unwrap();
+    let typed = dbflux_sync_protocol::EnrollmentCode::parse(&code.to_code_string()).unwrap();
+    let phone = DeviceKeys::generate().unwrap();
+    let phone_id = DeviceId::new(uuid(2));
+    let phone_session = EnrollmentKeys::from_code(&code).unwrap();
+    let request = phone_session
+        .seal_request(&EnrollmentRequest {
+            device: phone.entry(phone_id),
+            name: DeviceName::new("Phone").unwrap(),
+            system: DeviceSystem::Other,
+        })
+        .unwrap();
+
+    // The laptop approves it, wraps the keys to it and to recovery, and replies.
+    let laptop_session = EnrollmentKeys::from_code(&typed).unwrap();
+    let opened = laptop_session.open_request(&request).unwrap();
+    let head = laptop.identity.head();
+    let entry = laptop.signed(UnsignedIdentityEntry {
+        seq: head.seq + 1,
+        prev: head.hash,
+        signer: Signer::Device {
+            device_id: laptop.device_id,
+        },
+        created_at_ms: 0,
+        op: IdentityOp::AddDevice {
+            device: opened.device.clone(),
+        },
+    });
+    laptop.identity.extend(&entry).unwrap();
+    space.extend(&[], &laptop.identity).unwrap();
+
+    let recovery = phrase.recovery_keys().unwrap();
+    let mut wraps = Vec::new();
+    for key in [&records, &ids] {
+        let to_phone = WrapRecipient::Device {
+            account_id: account(),
+            device: &opened.device,
+        };
+        let to_recovery = WrapRecipient::Recovery {
+            account_id: account(),
+            kem_public: recovery.kem_public(),
+        };
+        wraps.push((
+            wrap_of(&laptop, &space, key, to_phone),
+            wrap_of(&laptop, &space, key, to_recovery),
+        ));
+    }
+
+    let reply = laptop_session
+        .seal_reply(&EnrollmentReply {
+            account_id: account(),
+            identity_head: laptop.identity.head(),
+            spaces: vec![SpaceHeads {
+                space_id: space_id(),
+                space_head: space.head(),
+                feed_head: Head {
+                    seq: feed.head().seq,
+                    hash: feed.head().hash,
+                },
+            }],
+        })
+        .unwrap();
+
+    // The phone checks the reply and every wrap, then reads the record.
+    let reply = phone_session.open_reply(&reply).unwrap();
+    verify_join(
+        &reply,
+        &phone.entry(phone_id),
+        &laptop.identity,
+        &[(&space, &feed)],
+    )
+    .unwrap();
+
+    let mut opened_keys = Vec::new();
+    for (to_phone, to_recovery) in &wraps {
+        verify_key_wrap(to_phone, &space, &laptop.identity, Reader::Device(phone_id)).unwrap();
+        verify_key_wrap(to_recovery, &space, &laptop.identity, Reader::Recovery).unwrap();
+        opened_keys.push(phone.unwrap_key(&space_id(), to_phone).unwrap());
+        recovery.unwrap_key(&space_id(), to_recovery).unwrap();
+    }
+
+    let [SpaceKey::Records(records), SpaceKey::RecordIds(ids)] = opened_keys.as_slice() else {
+        unreachable!("wrapped as a records key and a record-ids key")
+    };
+    let phone_cipher = RecordCipher::new(space_id(), records, ids).unwrap();
+    let record = phone_cipher.open(&push.records[0]).unwrap();
+
+    assert_eq!(record.body.as_slice(), b"select 1");
+    assert!(phone_cipher.open(&push.records[1]).unwrap().body.is_empty());
+}

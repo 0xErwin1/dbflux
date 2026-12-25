@@ -1,0 +1,38 @@
+[package]
+name = "dbflux_sync_crypto"
+publish = false
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+base64.workspace = true
+chacha20poly1305 = { workspace = true, features = ["alloc", "zeroize"] }
+dbflux_sync_protocol.workspace = true
+ed25519-dalek = { workspace = true, features = ["zeroize"] }
+getrandom.workspace = true
+hkdf.workspace = true
+hmac = { workspace = true, features = ["zeroize"] }
+hpke = { workspace = true, features = ["chacha", "x25519"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, features = ["zeroize"] }
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+x25519-dalek = { workspace = true, features = ["static_secrets", "zeroize"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+dbflux_sync_verify.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

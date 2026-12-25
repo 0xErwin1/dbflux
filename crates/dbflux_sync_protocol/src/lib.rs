@@ -27,6 +27,7 @@ mod validate;
 
 pub mod author;
 pub mod bytes;
+pub mod derivation;
 pub mod encoding;
 pub mod enrollment;
 pub mod error;
