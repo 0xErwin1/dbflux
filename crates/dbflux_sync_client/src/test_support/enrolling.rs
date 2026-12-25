@@ -1,0 +1,336 @@
+//! The routes by which an account and its devices come to be, as the API of the
+//! server describes them.
+
+use std::collections::BTreeMap;
+
+use dbflux_sync_protocol::{
+    AccountId, IdentityEntry, KeyRecipient, KeyWrap, RequestId, SealedEnrollment, SpaceEntry,
+    SpaceId, SpaceOp,
+};
+use dbflux_sync_verify::{Feed, IdentityChain, LoginSigner, Reader, SpaceChain, verify_key_wrap};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{Reply, Request, State, honest::ServerSpace};
+
+pub(crate) const INVITE: &str = "DBF-7Q2M-XKLD";
+
+#[derive(Clone, Default)]
+pub(crate) struct Enrolling {
+    /// No account was created yet.
+    pub(crate) unborn: bool,
+    email: String,
+    /// What the account was created with: the same again answers as before.
+    created_with: Option<(String, IdentityEntry)>,
+    pub(crate) wraps: BTreeMap<SpaceId, Vec<KeyWrap>>,
+    pub(crate) requests: BTreeMap<RequestId, SealedEnrollment>,
+    pub(crate) replies: BTreeMap<RequestId, SealedEnrollment>,
+}
+
+fn field<T: serde::de::DeserializeOwned>(body: &Value, name: &str) -> T {
+    serde_json::from_value(body[name].clone()).unwrap()
+}
+
+fn rejected() -> Reply {
+    Reply::error(422, "rejected")
+}
+
+fn done() -> Reply {
+    Reply::new(204, "")
+}
+
+fn request_id(text: &str) -> RequestId {
+    RequestId::new(Uuid::parse_str(text).unwrap())
+}
+
+impl State {
+    pub(super) fn challenged_account(&self, body: &Value) -> AccountId {
+        match body.get("email") {
+            None => field(body, "account_id"),
+            Some(email) if email == self.enrolling.email.as_str() && !self.enrolling.unborn => {
+                self.account_id
+            }
+            Some(_) => AccountId::new(Uuid::from_u128(0x0bad_0000_0000_4000_8000_0000_0000_0001)),
+        }
+    }
+
+    /// The routes that need no session.
+    pub(super) fn answer_open(&mut self, request: &Request) -> Option<Reply> {
+        match (request.method.as_str(), request.segments().as_slice()) {
+            ("POST", ["v1", "invites", "check"]) => Some(self.check_invite(request)),
+            ("POST", ["v1", "accounts"]) => Some(self.create_account(request)),
+            ("PUT", ["v1", "enrollments", id, "request"]) => {
+                let sealed: SealedEnrollment = serde_json::from_slice(&request.body).unwrap();
+                Some(match self.enrolling.requests.get(&request_id(id)) {
+                    Some(held) if *held == sealed => done(),
+                    Some(_) => Reply::error(409, "already_exists"),
+                    None => {
+                        self.enrolling.requests.insert(request_id(id), sealed);
+                        done()
+                    }
+                })
+            }
+            ("GET", ["v1", "enrollments", id, "reply"]) => {
+                Some(held_message(self.enrolling.replies.get(&request_id(id))))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn answer_enrollment(&mut self, request: &Request, signer: LoginSigner) -> Reply {
+        if !matches!(signer, LoginSigner::ActiveDevice(_)) {
+            return Reply::error(403, "not_allowed");
+        }
+
+        match (request.method.as_str(), request.segments().as_slice()) {
+            ("GET", ["v1", "enrollments", id, "request"]) => {
+                held_message(self.enrolling.requests.get(&request_id(id)))
+            }
+            ("PUT", ["v1", "enrollments", id, "reply"]) => {
+                let id = request_id(id);
+                let sealed: SealedEnrollment = serde_json::from_slice(&request.body).unwrap();
+                if !self.enrolling.requests.contains_key(&id) {
+                    return Reply::error(404, "not_found");
+                }
+                match self.enrolling.replies.get(&id) {
+                    Some(held) if *held == sealed => done(),
+                    Some(_) => Reply::error(409, "already_exists"),
+                    None => {
+                        self.enrolling.replies.insert(id, sealed);
+                        done()
+                    }
+                }
+            }
+            _ => Reply::error(404, "not_found"),
+        }
+    }
+
+    fn refusal(&self, invite: &str, email: &str) -> Option<Reply> {
+        if invite != INVITE {
+            Some(Reply::error(403, "invite_invalid"))
+        } else if !self.enrolling.unborn && email == self.enrolling.email {
+            Some(Reply::error(409, "already_exists"))
+        } else {
+            None
+        }
+    }
+
+    fn check_invite(&self, request: &Request) -> Reply {
+        let body = request.json();
+        let invite: String = field(&body, "invite");
+        let email: String = field(&body, "email");
+
+        self.refusal(&invite, &email).unwrap_or_else(done)
+    }
+
+    fn create_account(&mut self, request: &Request) -> Reply {
+        let body = request.json();
+        let invite: String = field(&body, "invite");
+        let genesis: IdentityEntry = field(&body, "genesis");
+        let account_id: AccountId = field(&body, "account_id");
+        let created = Reply::new(
+            201,
+            serde_json::to_vec(&json!({ "account_id": account_id })).unwrap(),
+        );
+
+        if self.enrolling.created_with == Some((invite.clone(), genesis.clone())) {
+            return created;
+        }
+        if let Some(refused) = self.refusal(&invite, &field::<String>(&body, "email")) {
+            return refused;
+        }
+        if !self.enrolling.unborn {
+            return Reply::error(403, "invite_invalid");
+        }
+
+        let space_id: SpaceId = field(&body, "space_id");
+        let entries: Vec<SpaceEntry> = field(&body, "space_entries");
+        let wraps: Vec<KeyWrap> = field(&body, "key_wraps");
+        let Ok(identity) = IdentityChain::genesis(account_id, &genesis) else {
+            return rejected();
+        };
+        let Ok(chain) = SpaceChain::open(space_id, &entries, &identity) else {
+            return rejected();
+        };
+        let all_recovery = wraps
+            .iter()
+            .all(|wrap| verify_key_wrap(wrap, &chain, &identity, Reader::Recovery).is_ok());
+        if entries.len() != 3 || wraps.len() != 2 || !all_recovery {
+            return rejected();
+        }
+
+        self.account_id = account_id;
+        self.identity = identity;
+        self.entries = vec![genesis.clone()];
+        let space = ServerSpace {
+            feed: Feed::new(&chain),
+            chain,
+            entries,
+            log: Vec::new(),
+            envelopes: BTreeMap::new(),
+            records_key: 0,
+        };
+        self.spaces = BTreeMap::from([(space_id, space)]);
+        self.enrolling.wraps = BTreeMap::from([(space_id, wraps)]);
+        self.enrolling.email = field(&body, "email");
+        self.enrolling.created_with = Some((invite, genesis));
+        self.enrolling.unborn = false;
+
+        created
+    }
+
+    pub(super) fn append_space(
+        &mut self,
+        request: &Request,
+        space_id: SpaceId,
+        device: dbflux_sync_protocol::DeviceId,
+    ) -> Reply {
+        let body = request.json();
+        let entry: SpaceEntry = field(&body, "entry");
+        let wraps: Vec<KeyWrap> = match body.get("key_wraps") {
+            Some(_) => field(&body, "key_wraps"),
+            None => Vec::new(),
+        };
+        let Some(space) = self.spaces.get_mut(&space_id) else {
+            return Reply::error(404, "not_found");
+        };
+        if space.entries.contains(&entry) {
+            return done();
+        }
+        if entry.author.device_id != device {
+            return Reply::error(403, "not_allowed");
+        }
+
+        let mut chain = space.chain.clone();
+        match chain.extend(std::slice::from_ref(&entry), &self.identity) {
+            Ok(()) => {}
+            Err(dbflux_sync_verify::Error::NotNext { .. }) => {
+                return Reply::new(
+                    409,
+                    serde_json::to_vec(&json!({"error": "head_moved", "head": chain.head()}))
+                        .unwrap(),
+                );
+            }
+            Err(_) => return rejected(),
+        }
+
+        let to_recovery = wraps
+            .iter()
+            .any(|wrap| matches!(wrap.recipient, KeyRecipient::Recovery { .. }));
+        if matches!(entry.op, SpaceOp::IntroduceKey { .. }) && !to_recovery {
+            return Reply::new(
+                422,
+                r#"{"error":"recovery_keys_missing","missing_keys":[]}"#,
+            );
+        }
+        if !wraps
+            .iter()
+            .all(|wrap| accepts(wrap, &chain, &self.identity))
+        {
+            return rejected();
+        }
+
+        space.chain = chain;
+        space.entries.push(entry);
+        self.store_wraps(space_id, wraps);
+        done()
+    }
+
+    pub(super) fn put_wraps(
+        &mut self,
+        request: &Request,
+        space_id: SpaceId,
+        device: dbflux_sync_protocol::DeviceId,
+    ) -> Reply {
+        let wraps: Vec<KeyWrap> = field(&request.json(), "key_wraps");
+        let chain = &self.spaces[&space_id].chain;
+
+        if wraps.iter().any(|wrap| wrap.sender.device_id != device) {
+            return Reply::error(403, "not_allowed");
+        }
+        if !wraps
+            .iter()
+            .all(|wrap| accepts(wrap, chain, &self.identity))
+        {
+            return rejected();
+        }
+
+        self.store_wraps(space_id, wraps);
+        done()
+    }
+
+    /// One wrap per key, recipient and sender: the first stored stays.
+    pub(crate) fn store_wraps(&mut self, space_id: SpaceId, wraps: Vec<KeyWrap>) {
+        let held = self.enrolling.wraps.entry(space_id).or_default();
+
+        for wrap in wraps {
+            let stored = held.iter().any(|other| {
+                other.key_id == wrap.key_id
+                    && other.recipient == wrap.recipient
+                    && other.sender.device_id == wrap.sender.device_id
+            });
+            if !stored {
+                held.push(wrap);
+            }
+        }
+    }
+
+    pub(super) fn wraps_for(&self, space: &str, signer: LoginSigner) -> Reply {
+        let space_id = SpaceId::new(Uuid::parse_str(space).unwrap());
+        let Some(held) = self.spaces.get(&space_id) else {
+            return Reply::error(404, "not_found");
+        };
+        let wraps: Vec<&KeyWrap> = self
+            .enrolling
+            .wraps
+            .get(&space_id)
+            .into_iter()
+            .flatten()
+            .filter(|wrap| match (&wrap.recipient, signer) {
+                (KeyRecipient::Device { device_id, .. }, LoginSigner::ActiveDevice(reader)) => {
+                    *device_id == reader
+                }
+                (
+                    KeyRecipient::Recovery {
+                        recovery_kem_public,
+                        ..
+                    },
+                    LoginSigner::Recovery(_),
+                ) => *recovery_kem_public == self.identity.recovery_kem_public(),
+                _ => false,
+            })
+            .filter(|wrap| {
+                self.identity.revocation(&wrap.sender.device_id).is_none()
+                    && held
+                        .chain
+                        .unretired_keys()
+                        .iter()
+                        .any(|(key_id, _)| *key_id == wrap.key_id)
+            })
+            .collect();
+
+        Reply::json(json!({ "key_wraps": wraps }))
+    }
+}
+
+fn held_message(message: Option<&SealedEnrollment>) -> Reply {
+    match message {
+        Some(message) => Reply::json(serde_json::to_value(message).unwrap()),
+        None => Reply::error(404, "not_found"),
+    }
+}
+
+/// A wrap the server takes for its own recipient, an active one.
+fn accepts(wrap: &KeyWrap, chain: &SpaceChain, identity: &IdentityChain) -> bool {
+    let reader = match wrap.recipient {
+        KeyRecipient::Device { device_id, .. } => {
+            if identity.revocation(&device_id).is_some() {
+                return false;
+            }
+            Reader::Device(device_id)
+        }
+        KeyRecipient::Recovery { .. } => Reader::Recovery,
+    };
+
+    verify_key_wrap(wrap, chain, identity, reader).is_ok()
+}

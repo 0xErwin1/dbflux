@@ -1,0 +1,298 @@
+//! A new device that another one approves.
+//!
+//! [`start`] gives a [`JoinRequest`]: it is sent, its codes are shown, and it is
+//! polled until a reply comes. [`CompareReply`] holds that reply and its account
+//! code. Only the person's confirmation gives [`Finishing`], which uses it.
+
+use std::time::{Duration, Instant};
+
+use dbflux_sync_crypto::{CheckCode, DeviceKeys, EnrollmentKeys, generate_enrollment_code};
+use dbflux_sync_protocol::{
+    DeviceEntry, DeviceId, DeviceName, DeviceSystem, EnrollmentCode, EnrollmentReply,
+    EnrollmentRequest, SealedEnrollment,
+};
+use dbflux_sync_verify::Error as VerifyError;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{Enrolling, FlowError, Host, Member};
+use crate::{
+    copy::CopyStore,
+    error::{ApiError, Refusal},
+    replica::{Anchor, AnchorError, PullError, Pulled, Replica},
+};
+
+/// How often the reply is asked for, at most.
+pub const POLL_EVERY: Duration = Duration::from_secs(2);
+/// How long a code is waited for.
+pub const CODE_LIFETIME: Duration = Duration::from_secs(600);
+
+/// Makes the keys and the code of a new attempt. Nothing is sent yet.
+pub fn start(
+    host: Host,
+    name: DeviceName,
+    system: DeviceSystem,
+    now: Instant,
+) -> Result<JoinRequest, FlowError> {
+    host.require_free()?;
+
+    let keys = DeviceKeys::generate()?;
+    let device_id = DeviceId::new(Uuid::new_v4());
+    let device = keys.entry(device_id);
+    let code = generate_enrollment_code()?;
+    let enrollment = EnrollmentKeys::from_code(&code)?;
+    let sealed = enrollment.seal_request(&EnrollmentRequest {
+        device: device.clone(),
+        name,
+        system,
+    })?;
+    let check_code = CheckCode::of_new_device(&keys, device_id)?;
+
+    host.update(|state| state.enrolling = Some(Enrolling::Joining { device_id }))?;
+    let key = host.joining_key(device_id);
+    if let Err(error) = host.keep_keys(&key, &keys) {
+        host.forget(&key)?;
+        return Err(error);
+    }
+
+    Ok(JoinRequest {
+        host,
+        device,
+        code,
+        enrollment,
+        sealed,
+        check_code,
+        made: now,
+        next_poll: now,
+        sent: false,
+    })
+}
+
+/// A request and the code the person carries to the other device.
+pub struct JoinRequest {
+    host: Host,
+    device: DeviceEntry,
+    code: EnrollmentCode,
+    enrollment: EnrollmentKeys,
+    sealed: SealedEnrollment,
+    check_code: CheckCode,
+    made: Instant,
+    next_poll: Instant,
+    sent: bool,
+}
+
+/// What a poll found.
+#[derive(Debug)]
+pub enum Poll {
+    /// No reply yet. Poll again after `retry_in`.
+    Waiting {
+        retry_in: Duration,
+        expires_in: Duration,
+    },
+    Answered(Box<CompareReply>),
+}
+
+impl JoinRequest {
+    /// Leaves the request with the server. After an error of the network, send
+    /// it again: it is the same.
+    pub fn send(&mut self, now: Instant) -> Result<(), FlowError> {
+        self.expires_in(now)?;
+
+        match self.host.client.put_enrollment_request(&self.sealed) {
+            Ok(()) => {}
+            Err(ApiError::Refused(Refusal::AlreadyExists)) => return Err(FlowError::CodeTaken),
+            Err(error) => return Err(error.into()),
+        }
+        self.sent = true;
+
+        Ok(())
+    }
+
+    /// The enrollment code and the device check code, to show. `None` until the
+    /// server has stored the request. The first is a secret.
+    pub fn codes(&self) -> Option<(Zeroizing<String>, CheckCode)> {
+        self.sent
+            .then(|| (self.code.to_code_string(), self.check_code.clone()))
+    }
+
+    /// Asks for the reply, if it is time to: it does not wait.
+    pub fn poll(&mut self, now: Instant) -> Result<Poll, FlowError> {
+        if !self.sent {
+            return Err(FlowError::NoRequest);
+        }
+        let expires_in = self.expires_in(now)?;
+        let early = self.next_poll.saturating_duration_since(now);
+        if !early.is_zero() {
+            return Ok(Poll::Waiting {
+                retry_in: early,
+                expires_in,
+            });
+        }
+
+        let mut wait = POLL_EVERY;
+        match self.host.client.enrollment_reply(self.sealed.request_id) {
+            Ok(sealed) => return self.answered(&sealed),
+            Err(ApiError::Refused(Refusal::NotFound)) => {}
+            Err(ApiError::Wait { retry_after }) => {
+                wait = retry_after.map_or(wait, |asked| asked.max(wait));
+            }
+            Err(error) => {
+                self.next_poll = now + wait;
+                return Err(error.into());
+            }
+        }
+        self.next_poll = now + wait;
+
+        Ok(Poll::Waiting {
+            retry_in: wait,
+            expires_in,
+        })
+    }
+
+    fn expires_in(&self, now: Instant) -> Result<Duration, FlowError> {
+        let left = CODE_LIFETIME.saturating_sub(now.saturating_duration_since(self.made));
+
+        if left.is_zero() {
+            return Err(FlowError::Expired);
+        }
+
+        Ok(left)
+    }
+
+    fn answered(&self, sealed: &SealedEnrollment) -> Result<Poll, FlowError> {
+        let reply = self
+            .enrollment
+            .open_reply(sealed)
+            .map_err(|_| FlowError::ReplyRefused)?;
+        let code = CheckCode::of_reply(&reply).map_err(|_| FlowError::ReplyRefused)?;
+
+        Ok(Poll::Answered(Box::new(CompareReply {
+            host: self.host.clone(),
+            device: self.device.clone(),
+            reply,
+            code,
+        })))
+    }
+
+    /// Drops everything made here.
+    pub fn cancel(self) -> Result<(), FlowError> {
+        self.host
+            .forget(&self.host.joining_key(self.device.device_id))
+    }
+}
+
+/// A reply that opened. Nothing of it is used, and nothing was fetched.
+pub struct CompareReply {
+    host: Host,
+    device: DeviceEntry,
+    reply: EnrollmentReply,
+    code: CheckCode,
+}
+
+impl CompareReply {
+    /// The account code, to compare with the one the other device shows.
+    pub fn check_code(&self) -> &CheckCode {
+        &self.code
+    }
+
+    /// The person says both devices show the same code.
+    pub fn codes_match(self) -> Finishing {
+        let member = Member {
+            account_id: self.reply.account_id,
+            device_id: self.device.device_id,
+        };
+
+        Finishing {
+            host: self.host,
+            member,
+            reply: self.reply,
+        }
+    }
+
+    /// They differ, or the person stops: everything made here is dropped.
+    pub fn codes_differ(self) -> Result<(), FlowError> {
+        self.host
+            .forget(&self.host.joining_key(self.device.device_id))
+    }
+}
+
+/// The account was confirmed: its keys are filed and the first pull is made.
+pub struct Finishing {
+    host: Host,
+    member: Member,
+    reply: EnrollmentReply,
+}
+
+impl Finishing {
+    pub(crate) fn resumed(host: Host, member: Member, reply: EnrollmentReply) -> Self {
+        Self {
+            host,
+            member,
+            reply,
+        }
+    }
+
+    /// Pulls the account into `copy`, with the confirmed reply as anchor. After
+    /// an error of the network or the keyring, run it again.
+    pub fn run<S: CopyStore + Clone>(
+        &mut self,
+        copy: &S,
+    ) -> Result<(Member, Replica<S>), FlowError> {
+        let keys = self.file_keys()?;
+        let device = keys.entry(self.member.device_id);
+        let mut session = self.host.device_session(self.member, keys);
+        let anchor = Anchor::joined(self.reply.clone());
+        let mut replica =
+            Replica::open(self.member.account_id, device, Some(anchor), copy.clone())?;
+
+        let refused = match replica.pull(&mut session) {
+            Ok(Pulled::Synced) => None,
+            Ok(Pulled::Revoked(_))
+            | Err(PullError::Anchor(AnchorError::Reply(VerifyError::JoinDeviceRevoked {
+                ..
+            }))) => Some(FlowError::RevokedWhileJoining),
+            Err(PullError::Anchor(AnchorError::Reply(_))) => Some(FlowError::ReplyRefused),
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(refused) = refused {
+            self.host.forget(&self.host.key_of(self.member))?;
+            return Err(refused);
+        }
+        self.host.finish(self.member)?;
+
+        Ok((self.member, replica))
+    }
+
+    /// The person stops, for a pull that keeps failing: the keys and the flow
+    /// are dropped. The other device still lists this one until it revokes it.
+    pub fn cancel(self) -> Result<(), FlowError> {
+        self.host
+            .drop_keys(&self.host.joining_key(self.member.device_id))?;
+        self.host.forget(&self.host.key_of(self.member))
+    }
+
+    /// Saves the reply, then moves the keys to the entry that names the account.
+    fn file_keys(&self) -> Result<DeviceKeys, FlowError> {
+        let joined = Enrolling::Joined {
+            member: self.member,
+            reply: self.reply.clone(),
+        };
+        self.host.update(|state| state.enrolling = Some(joined))?;
+
+        let key = self.host.key_of(self.member);
+        let joining = self.host.joining_key(self.member.device_id);
+        let keys = match self.host.keys(&key) {
+            Err(FlowError::KeysGone) => {
+                let keys = self.host.keys(&joining)?;
+                self.host.keep_keys(&key, &keys)?;
+                keys
+            }
+            held => held?,
+        };
+        self.host.drop_keys(&joining)?;
+
+        Ok(keys)
+    }
+}
+
+opaque_debug!(JoinRequest, CompareReply, Finishing);
