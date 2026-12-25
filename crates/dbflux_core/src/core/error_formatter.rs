@@ -538,6 +538,23 @@ fn userinfo_end(scheme: &str, remainder: &str, authority: &str) -> Option<usize>
 fn redact_url_remainder(scheme: &str, remainder: &str, replacement: &str) -> (String, usize) {
     const DELIMITERS: [char; 4] = ['/', '?', '#', ';'];
 
+    // A sensitive parameter before the first `:`, or before any parameters
+    // start, may be part of the credentials. Hiding its value would also hide
+    // where the password starts or ends, so nothing after that is kept.
+    if let Some(colon) = remainder.find(':')
+        && remainder[colon..].contains('@')
+    {
+        let (user, count) = redact_sensitive_parameters(&remainder[..=colon], replacement);
+        if count > 0 {
+            return (user, count);
+        }
+
+        let parameters = remainder.find(['?', '#', ';']).unwrap_or(remainder.len());
+        if redact_sensitive_parameters(&remainder[..parameters], "").1 > 0 {
+            return (format!("{user}{replacement}"), 1);
+        }
+    }
+
     // First, so that an `@` in a sensitive value is never read as the end of
     // the userinfo, which would leave the rest of that value in view.
     let (redacted, mut redaction_count) = redact_sensitive_parameters(remainder, replacement);
@@ -562,11 +579,6 @@ fn redact_url_remainder(scheme: &str, remainder: &str, replacement: &str) -> (St
         Some((user, password)) if !password.is_empty() => {
             redaction_count += 1;
             format!("{user}:{replacement}{}", &redacted[at..])
-        }
-        // A parameter hidden inside the userinfo may have taken the `:` with it,
-        // so where the password starts is unknown.
-        None if redact_sensitive_parameters(&redacted[..at], "").1 > 0 => {
-            format!("{replacement}{}", &redacted[at..])
         }
         _ => redacted,
     };
