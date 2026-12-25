@@ -372,3 +372,189 @@ fn stray_far_cell_is_refused_instead_of_padded() {
         other => panic!("expected a sheet-too-large error, got {other:?}"),
     }
 }
+
+#[test]
+fn xlsx_cells_far_apart_are_refused_before_the_range_is_built() {
+    // The bounding box is past calamine's own limit, so a `SheetTooLarge`
+    // error proves the check ran before calamine built the range.
+    let bytes = xlsx_bytes(|workbook| {
+        let sheet = workbook.add_worksheet();
+        sheet.write(0, 0, "near")?;
+        sheet.write(1_048_575, 16_383, "far")?;
+        Ok(())
+    });
+
+    let mut workbook = open_bytes(bytes).unwrap();
+
+    assert_sheet_too_large(workbook.read_sheet(0), (1_048_576, 16_384));
+}
+
+#[test]
+fn ods_repeated_rows_are_refused_before_calamine_loads_them() {
+    let rows = format!(
+        "<table:table-row>{CELL}</table:table-row>\
+         <table:table-row table:number-rows-repeated=\"1048574\">\
+         <table:table-cell/></table:table-row>\
+         <table:table-row><table:table-cell table:number-columns-repeated=\"16383\"/>{CELL}\
+         </table:table-row>"
+    );
+
+    assert_sheet_too_large(open_bytes(ods_bytes(&[rows])), (1_048_576, 16_384));
+}
+
+#[test]
+fn ods_padding_of_empty_cells_is_counted_against_the_workbook() {
+    // calamine keeps these empty cells in memory although the sheet has no
+    // value at all.
+    let row = "<table:table-row><table:table-cell table:number-columns-repeated=\"16384\"/>\
+               <table:table-cell/></table:table-row>";
+
+    assert_workbook_too_large(open_bytes(ods_bytes(&[row.repeat(2_500)])));
+}
+
+#[test]
+fn ods_sheets_that_only_together_exceed_the_budget_are_refused() {
+    let rows = format!(
+        "<table:table-row>{CELL}</table:table-row>\
+         <table:table-row table:number-rows-repeated=\"899998\">\
+         <table:table-cell/></table:table-row>\
+         <table:table-row><table:table-cell table:number-columns-repeated=\"9\"/>{CELL}\
+         </table:table-row>"
+    );
+    let sheets = vec![rows; 5];
+
+    assert_workbook_too_large(open_bytes(ods_bytes(&sheets)));
+}
+
+#[test]
+fn encrypted_ods_is_still_reported_as_encrypted() {
+    let manifest = "<manifest:manifest><manifest:file-entry><manifest:encryption-data/>\
+                    </manifest:file-entry></manifest:manifest>";
+    let bytes = ods_package(manifest, "not xml <<<");
+
+    assert!(matches!(
+        open_bytes(bytes),
+        Err(SpreadsheetError::Encrypted)
+    ));
+}
+
+#[test]
+fn xls_cells_far_apart_are_refused_before_calamine_loads_them() {
+    let bytes = xls_bytes(&[(0, 0), (u16::MAX, u16::MAX)]);
+
+    assert_sheet_too_large(open_bytes(bytes), (65_536, 65_536));
+}
+
+#[test]
+fn hand_built_xls_and_ods_within_the_limit_still_read() {
+    let mut xls = open_bytes(xls_bytes(&[(0, 0), (2, 1)])).unwrap();
+    let grid = xls.read_sheet(0).unwrap();
+    assert_eq!((grid.row_count(), grid.column_count()), (3, 2));
+
+    let rows = format!("<table:table-row>{CELL}{CELL}</table:table-row>");
+    let mut ods = open_bytes(ods_bytes(&[rows])).unwrap();
+    let grid = ods.read_sheet(0).unwrap();
+    assert_eq!((grid.row_count(), grid.column_count()), (1, 2));
+}
+
+const CELL: &str = "<table:table-cell office:value-type=\"float\" office:value=\"1\"/>";
+
+fn assert_sheet_too_large<T: std::fmt::Debug>(
+    result: Result<T, SpreadsheetError>,
+    expected: (usize, usize),
+) {
+    match result {
+        Err(SpreadsheetError::SheetTooLarge { rows, columns, .. }) => {
+            assert_eq!((rows, columns), expected);
+        }
+        other => panic!("expected a sheet-too-large error, got {other:?}"),
+    }
+}
+
+fn assert_workbook_too_large<T: std::fmt::Debug>(result: Result<T, SpreadsheetError>) {
+    match result {
+        Err(SpreadsheetError::Malformed { message }) => {
+            assert!(message.contains("across its sheets"), "{message}");
+        }
+        other => panic!("expected a workbook-too-large error, got {other:?}"),
+    }
+}
+
+/// Builds an ods package with one table per entry of `sheets`, each entry
+/// being the table's row elements.
+fn ods_bytes(sheets: &[String]) -> Vec<u8> {
+    let tables: String = sheets
+        .iter()
+        .enumerate()
+        .map(|(index, rows)| {
+            format!("<table:table table:name=\"Sheet{index}\">{rows}</table:table>")
+        })
+        .collect();
+    let content = format!(
+        "<?xml version=\"1.0\"?><office:document-content><office:body><office:spreadsheet>\
+         {tables}</office:spreadsheet></office:body></office:document-content>"
+    );
+
+    ods_package("<manifest:manifest/>", &content)
+}
+
+fn ods_package(manifest: &str, content: &str) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+
+    for (name, body) in [
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+        ("META-INF/manifest.xml", manifest),
+        ("content.xml", content),
+    ] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(body.as_bytes()).unwrap();
+    }
+
+    writer.finish().unwrap().into_inner()
+}
+
+/// Builds a BIFF8 xls with one sheet holding a number at each position.
+fn xls_bytes(cells: &[(u16, u16)]) -> Vec<u8> {
+    fn record(stream: &mut Vec<u8>, kind: u16, data: &[u8]) {
+        stream.extend_from_slice(&kind.to_le_bytes());
+        stream.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
+        stream.extend_from_slice(data);
+    }
+
+    fn bof(stream: &mut Vec<u8>, substream: u16) {
+        let mut data = vec![0; 16];
+        data[..2].copy_from_slice(&0x0600_u16.to_le_bytes());
+        data[2..4].copy_from_slice(&substream.to_le_bytes());
+        record(stream, 0x0809, &data);
+    }
+
+    let mut stream = Vec::new();
+    bof(&mut stream, 0x0005);
+
+    let position_at = stream.len() + 4;
+    record(&mut stream, 0x0085, &[0, 0, 0, 0, 0, 0, 1, 0, b'S']);
+    record(&mut stream, 0x000A, &[]);
+
+    let sheet_start = u32::try_from(stream.len()).unwrap();
+    stream[position_at..position_at + 4].copy_from_slice(&sheet_start.to_le_bytes());
+
+    bof(&mut stream, 0x0010);
+    for (row, column) in cells {
+        let mut data = Vec::new();
+        data.extend_from_slice(&row.to_le_bytes());
+        data.extend_from_slice(&column.to_le_bytes());
+        data.extend_from_slice(&0_u16.to_le_bytes());
+        data.extend_from_slice(&1.0_f64.to_le_bytes());
+        record(&mut stream, 0x0203, &data);
+    }
+    record(&mut stream, 0x000A, &[]);
+
+    let mut file = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+    file.create_stream("Workbook")
+        .unwrap()
+        .write_all(&stream)
+        .unwrap();
+    file.flush().unwrap();
+    file.into_inner().into_inner()
+}

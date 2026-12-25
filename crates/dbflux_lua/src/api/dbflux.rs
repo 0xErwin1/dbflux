@@ -36,11 +36,13 @@ pub(crate) fn register_logging_api(lua: &Lua, state: LuaRuntimeState) -> LuaResu
 
 /// IPC auth-token env-var names that must never be returned to Lua scripts, even
 /// when env_read is enabled. These map to dbflux_ipc::{DRIVER_RPC_AUTH_TOKEN_ENV,
-/// APP_CONTROL_AUTH_TOKEN_ENV, AUTH_PROVIDER_RPC_AUTH_TOKEN_ENV}.
+/// APP_CONTROL_AUTH_TOKEN_ENV, AUTH_PROVIDER_RPC_AUTH_TOKEN_ENV,
+/// SECRET_PROVIDER_RPC_AUTH_TOKEN_ENV}.
 const BLOCKED_ENV_VARS: &[&str] = &[
     "DBFLUX_DRIVER_IPC_TOKEN",
     "DBFLUX_IPC_TOKEN",
     "DBFLUX_AUTH_PROVIDER_IPC_TOKEN",
+    "DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN",
 ];
 
 pub(crate) fn register_env_api(lua: &Lua) -> LuaResult<()> {
@@ -743,6 +745,49 @@ mod tests {
             .unwrap();
         unsafe { std::env::remove_var("DBFLUX_TEST_SAFE_VAR_12345") };
         assert_eq!(value.as_deref(), Some("visible"));
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "set_var/remove_var are unsafe since edition 2024; nextest runs each test in its own process"
+    )]
+    #[test]
+    fn secret_provider_token_is_hidden_from_env_get() {
+        unsafe { std::env::set_var("DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN", "should-be-blocked") };
+        let lua = make_env_lua();
+        let value: Option<String> = lua
+            .load("return dbflux.env.get('DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN')")
+            .eval()
+            .unwrap();
+        unsafe { std::env::remove_var("DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN") };
+
+        assert_eq!(value, None);
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "set_var/remove_var are unsafe since edition 2024; nextest runs each test in its own process"
+    )]
+    #[test]
+    fn secret_provider_token_is_not_passed_to_processes() {
+        unsafe { std::env::set_var("DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN", "should-be-blocked") };
+        let lua = Lua::new();
+        let state = test_state(None, Instant::now(), None);
+        let options = process_options(&lua, python_program()).unwrap();
+        let args = lua.create_table().unwrap();
+        args.set(1, "-c").unwrap();
+        args.set(
+            2,
+            "import os; print(os.environ.get('DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN', 'absent'))",
+        )
+        .unwrap();
+        options.set("args", args).unwrap();
+        options.set("timeout_ms", 30000_i64).unwrap();
+
+        let result = run_process(&lua, &state, options).unwrap();
+        unsafe { std::env::remove_var("DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN") };
+
+        assert_eq!(result.get::<String>("stdout").unwrap().trim(), "absent");
     }
 
     // --- SEC2-3: PATH resolution helper ---

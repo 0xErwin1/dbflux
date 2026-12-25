@@ -3,9 +3,9 @@
 /// text because no connection field this importer reads uses them.
 use std::collections::HashMap;
 
-use quick_xml::Reader;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
+use quick_xml::{Reader, XmlVersion};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum PlistValue {
@@ -171,12 +171,12 @@ impl Parser<'_> {
                 Event::Empty(start) => Token::Empty(element_name(start.name().as_ref())),
                 Event::End(end) => Token::End(element_name(end.name().as_ref())),
                 Event::Text(text) => Token::Text(
-                    text.xml_content()
+                    text.xml_content(XmlVersion::Implicit1_0)
                         .map_err(|error| error.to_string())?
                         .into_owned(),
                 ),
                 Event::CData(data) => Token::Text(
-                    data.xml_content()
+                    data.xml_content(XmlVersion::Implicit1_0)
                         .map_err(|error| error.to_string())?
                         .into_owned(),
                 ),
