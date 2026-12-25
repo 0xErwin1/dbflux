@@ -84,7 +84,7 @@
       "title": "Change the 24 words",
       "tradeoff": "A device alone cannot replace the words, but someone who lost them must start a new account.",
       "width": 1600,
-      "height": 2625
+      "height": 2643
     },
     {
       "file": "13-isl-light-editor-offline.html",
@@ -106,6 +106,34 @@
       "tradeoff": "Turning off asks first; turning on asks only when the devices differ.",
       "width": 1360,
       "height": 2252
+    },
+    {
+      "file": "16-isl-light-section-unfinished.html",
+      "title": "Unfinished setup and keyring states",
+      "tradeoff": "The status block alone, one per state, as in 08.",
+      "width": 1920,
+      "height": 922
+    },
+    {
+      "file": "17-isl-light-approve-unfinished.html",
+      "title": "Unfinished or answered approval",
+      "tradeoff": "The device is named by its id: the name is not kept with an approval.",
+      "width": 1360,
+      "height": 1388
+    },
+    {
+      "file": "18-isl-light-change-words-unfinished.html",
+      "title": "Word change: pending, outcomes, missing keys",
+      "tradeoff": "One more decision before the new words when this device lacks keys.",
+      "width": 1360,
+      "height": 1384
+    },
+    {
+      "file": "19-isl-light-recover-other-words.html",
+      "title": "Recovery: other words",
+      "tradeoff": "Starting over may leave the first attempt in the device list.",
+      "width": 1600,
+      "height": 732
     }
   ]
 }
