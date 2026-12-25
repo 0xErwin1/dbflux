@@ -26,6 +26,7 @@ cryptography and no I/O, and can be used from another repository.
 - [Identity chain](#identity-chain)
 - [Space chain](#space-chain)
 - [Key wraps](#key-wraps)
+- [Recovery phrase and space keys](#recovery-phrase-and-space-keys)
 - [Login](#login)
 - [Enrollment](#enrollment)
 - [Limits](#limits)
@@ -65,7 +66,9 @@ cryptography and no I/O, and can be used from another repository.
   with the cutoffs.
 - **Spaces:** which accounts and devices write to which spaces, the ids and
   purposes of keys, when they were introduced and retired, and who wrapped a
-  key to whom.
+  key to whom. Each introduced key comes with its
+  [commitment](#key-commitment), which gives no way to find a key of 32 random
+  bytes.
 - **Records:** opaque record ids, versions, the device behind each version,
   the key that sealed it, which records are written together, which are
   deleted, sizes rounded up by padding, and timestamps.
@@ -181,6 +184,11 @@ Labels:
 | `dbflux-sync/v1/enroll-id` | Derivation of a request id |
 | `dbflux-sync/v1/enroll-request` | Derivation of the request key, and associated data of a request |
 | `dbflux-sync/v1/enroll-reply` | Derivation of the reply key, and associated data of a reply |
+| `dbflux-sync/v1/recovery-sign` | Derivation of the recovery signing key from a phrase |
+| `dbflux-sync/v1/recovery-kem` | Derivation of the recovery KEM key from a phrase |
+| `dbflux-sync/v1/record-key` | Derivation of the key that seals records |
+| `dbflux-sync/v1/record-ids-key` | Derivation of the HMAC key of record ids |
+| `dbflux-sync/v1/key-commitment` | Derivation of the commitment to a space key |
 
 The hash of a message is SHA-256 over its hash input, which is the hash label,
 the fields of its signature input (without the signature label) and then the
@@ -235,6 +243,11 @@ there.
 
 ## Records
 
+A record body is sealed with XChaCha20-Poly1305 under the key
+[derived](#space-keys) from the records key that `key_id` names, with a random
+24-byte nonce. Every sealing draws a new nonce, also when a rotation or a retry
+seals the same bytes again.
+
 A record envelope:
 
 | Field | Type | Meaning |
@@ -262,10 +275,12 @@ or later version.
 `account_id`, `device_id`, `nonce`, `ciphertext`.
 
 **Plaintext.** The sealed plaintext is `u32` header length, the header, `u32`
-body length, the body, then zero bytes up to the next multiple of 256. The
+body length, the body, then zero bytes up to the next multiple of 256, and none
+if what comes before is already a multiple of 256. The
 padding hides the exact size of a body; without it the length of a ciphertext
 reveals, for example, the length of a password. A receiver rejects a plaintext
-whose padding is not zero or whose length fields do not fit.
+whose padding is not zero or whose length fields do not fit, and one with more
+padding than that: it is invalid even if every extra byte is zero.
 
 A ciphertext is therefore the 16-byte tag plus a non-zero multiple of 256
 bytes. A receiver rejects any other length before it tries to open it.
@@ -277,6 +292,11 @@ bytes. A receiver rejects any other length before it tries to open it.
 | `collection` | `string` | Collection name |
 | `local_id` | `string` | Id of the record in its collection, 1 to 128 bytes |
 | `format` | `u32` | Version of the body layout of this collection |
+
+A receiver accepts any JSON form of a header that the strict parser of
+[Wire format](#wire-format) accepts: the order of the fields, white space and
+string escapes are free. A rotation therefore keeps the bytes it found, not the
+ones it would have written.
 
 A tombstone carries its header, so a device learns which local record to
 delete. A client that does not know a collection keeps the record and never
@@ -323,8 +343,8 @@ contains its creation time. The `record_id` is derived from it:
 
 1. The input (`record-id`) is `space_id`, `collection` (`string`), `local_id`
    (`string`).
-2. Compute HMAC-SHA256 of the input with the space's key of purpose record
-   ids.
+2. Compute HMAC-SHA256 of the input with the key
+   [derived](#space-keys) from the space's key of purpose record ids.
 3. Take the first 16 bytes, and set the version (`8`) and variant bits of
    RFC 9562.
 
@@ -587,10 +607,15 @@ Operations:
 | Tag | Operation | Fields | Allowed |
 |---|---|---|---|
 | `1` | `create` | none | Only at `seq` 1 |
-| `2` | `introduce_key` | `key_id`, `purpose` (`u8`) | After `seq` 1 |
+| `2` | `introduce_key` | `key_id`, `purpose` (`u8`), `commitment` (`fixed[32]`) | After `seq` 1 |
 | `3` | `retire_key` | `key_id` | After `seq` 1 |
 
 Key purposes: `1` records, `2` audit, `3` record ids.
+
+`commitment` is the [key commitment](#key-commitment) of the key being
+introduced. It is part of the operation, so the signature and the hash of the
+entry cover it. A chain verifier has no key: it takes the 32 bytes as they are
+and hands them to whoever unwraps the key.
 
 **Signature input** (`space-sig`): `space_id`, then the fields above in order,
 without the signature.
@@ -631,7 +656,8 @@ A symmetric key reaches a device as a key wrap.
 | `signature` | `fixed[64]` | By the sender's device |
 
 `wrapped` is the output of HPKE in base mode to the recipient's KEM key: the
-encapsulated key, then the ciphertext of the 32-byte key. Its `info`
+encapsulated key, then the ciphertext of the 32-byte key, 80 bytes in suite 1.
+The key inside is the space key itself, not one derived from it. Its `info`
 (`key-wrap-info`) is `space_id`, then the fields of the table before `wrapped`,
 and its associated data is empty. A wrap opened as something other than what it
 says therefore fails. Recovery is a recipient like any device, so a device can
@@ -652,10 +678,112 @@ A recipient accepts a wrap only if:
   newest identity chain the recipient has verified;
 - the signature is valid.
 
+A wrap that passes these checks is then opened, and the key inside is used only
+if it matches the [commitment](#key-commitment) of its `key_id`.
+
 Without the signature a server could hand a device a key of its own and read
 everything that device writes afterwards. Without the check for a later
 revocation, a revoked device and a server acting together could do the same
 with a wrap that claims an older identity chain.
+
+## Recovery phrase and space keys
+
+Every derivation in this section is HKDF-SHA256 with an empty salt and 32 bytes
+of output. Its `info` is a canonical input.
+
+### Space keys
+
+A space key is 32 random bytes with a key id and a purpose. It is what a key
+wrap carries, and it is never used as it is. What is used is derived from it,
+with `info` = the label, `space_id`, `key_id`:
+
+| Purpose | Label | Use of the output |
+|---|---|---|
+| records | `record-key` | Seals records |
+| record ids | `record-ids-key` | HMAC key of [record ids](#record-ids) |
+
+A key of one purpose is never used for another. A key that a server moves to
+another space derives nothing that opens anything there. What an audit key
+derives is still a [draft](#draft-audit-stream).
+
+### Key commitment
+
+The `commitment` of `introduce_key` is derived from the space key itself, with
+`info` = `key-commitment`, `space_id`, `key_id`, `purpose` (`u8`). It ties a
+`key_id` to the bytes of one key, so that whoever opens a wrap knows it got the
+key the chain introduced. A space key is 32 random bytes, so the commitment
+gives no way to find it. The server stores it and cannot check it.
+
+A reader that opens a wrap derives the commitment of what it got and compares
+it, in constant time, with that of the entry that introduced `key_id`, before it
+uses or stores the key. On a mismatch it does not use the key, and reports it:
+an enrolled device signed something wrong. A device that holds the right key may
+wrap it again to that recipient, and otherwise it may introduce a new key and
+rotate. If the commitment in the entry is the wrong part, every wrap of that key
+fails and only a new key helps. The record-ids key cannot be replaced, so a
+space whose record-ids commitment is wrong cannot be written to.
+
+A wrap to recovery opens only with the phrase. A client that has the phrase
+opens those wraps and checks each commitment before it trusts that recovery
+holds the keys: when it sets the recovery keys of an account, and when it uses
+them. A device without the phrase cannot check them, so a faulty sender can
+still leave recovery without a key, which shows when the phrase is next used.
+
+### Recovery phrase
+
+A recovery phrase encodes 32 random bytes as 24 words of the English list of
+BIP-39: the 256 bits, then the first 8 bits of their SHA-256, cut into 24
+numbers of 11 bits, each the position of a word in the list. This is the
+encoding of BIP-39 for 256 bits of entropy. The seed function of BIP-39 and its
+passphrase are not used.
+
+A reader accepts any ASCII white space between words (space, tab, line feed,
+form feed, carriage return), around them too, and any ASCII case, and nothing
+else. It needs 24 full words. It rejects a phrase with a word that is not in the
+list or with a checksum that does not match, and its error carries no word.
+
+### Recovery keys
+
+The 32 bytes are the input key. `info` is the canonical input that holds only
+the label.
+
+| Label | Output |
+|---|---|
+| `recovery-sign` | The Ed25519 private key (RFC 8032) of `recovery_sign_public` |
+| `recovery-kem` | The X25519 private key (RFC 7748) of `recovery_kem_public` |
+
+### Derivation vectors
+
+The phrase of the 32 bytes `00 01 02 ... 1f` is:
+
+```text
+abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware
+```
+
+| Label | Output for those 32 bytes |
+|---|---|
+| `recovery-sign` | `7da0c9c17fbddf43e9ad06fef0ce5af2def7fe20e48e332db6d93bc672b5cf1b` |
+| `recovery-kem` | `d0c046ad78e15d8320d1b8d80397da37fe9dabea9956f1031cb928228ba66c48` |
+
+For a space key of the bytes `20 21 22 ... 3f`, a `space_id` of 16 bytes `0x11`
+and a `key_id` of 16 bytes `0x33`:
+
+| Label | Output |
+|---|---|
+| `record-key` | `0c93eba38d81898354904839cbcbdacd83c9c8dd5f993606152f75259f93eeec` |
+| `record-ids-key` | `9addc451c4d3bc1c937d22ee0ceb2200b5679ccd25fd9c34b02012437451e68e` |
+
+The `key-commitment` of the same key, space and key id:
+
+| `purpose` | Commitment |
+|---|---|
+| `1` records | `0a37d6c92920e566859314e18d114a3da23e36ab07f62f45291d32a0cdd36ca0` |
+| `2` audit | `a86e7e14210eb26ab0973a085d82fee5165a09e29e71784b0f44e16a884c2f89` |
+| `3` record ids | `979b8be1b23d23c52c06ca56f236d6e2483091553e1ac995eab1a6de46623b3c` |
+
+Under that record-ids key, the record of collection `connection_profile` and
+local id `primary` in that space has the id
+`bf451e4a-a18c-8009-a97e-32e76ea17743`.
 
 ## Login
 
@@ -764,14 +892,16 @@ length field does not fit.
 
 The sender writes the JSON in UTF-8 without white space between tokens and
 escapes only `"` and `\`. Every valid request then fits in the 512 bytes; with
-other escapes, such as `\u003c` for `<`, a long name might not.
+other escapes, such as `\u003c` for `<`, a long name might not. A receiver
+accepts any JSON form that the strict parser of [Wire format](#wire-format)
+accepts.
 
 The name must not contain control characters, start or end with white space, or
 contain U+00AD, U+061C, U+180E, U+200B to U+200F, U+2028 to U+202E, U+2060 to
 U+206F, U+FEFF, U+FFF9 to U+FFFB or U+E0000 to U+E007F. Those are invisible or
 change how the text around them reads, and an app shows the name where a person
-decides whether to trust the device. A receiver rejects a request that breaks
-these rules.
+decides whether to trust the device. A receiver rejects a request whose name or
+system breaks these rules.
 
 The new device leaves its request with the server, without a login. The server stores at most one request and one reply
 per `request_id`, does not replace either, and deletes both after 10 minutes.
@@ -858,16 +988,16 @@ to it again.
 
 Not implemented in this crate.
 
-**Keys.** A space has a random 32-byte records key, a random 32-byte audit key
-and a random 32-byte record-ids key, each with a key id. The keys that are
-used are derived from them with HKDF and a label per use. The audit key is separate so that
-sharing audit data never gives access to credentials.
+The phrase, the derivation of the recovery keys and of the space keys are
+specified in [Recovery phrase and space keys](#recovery-phrase-and-space-keys).
 
-**Recovery.** A recovery phrase of 24 words encodes 32 random bytes. HKDF
-derives two seeds from it under different labels: one for the Ed25519 key pair
-of `recovery_sign_public`, one for the X25519 key pair of `recovery_kem_public`.
-The keys of the account's spaces are wrapped to the second, so they can be
-rotated without the phrase, and no device keeps anything of it. A phrase is used
+**Keys.** A space has a records key, an audit key and a record-ids key. The
+audit key is separate so that sharing audit data never gives access to
+credentials.
+
+**Recovery.** The keys of the account's spaces are wrapped to
+`recovery_kem_public`, so they can be rotated without the phrase, and no device
+keeps anything of it. A phrase is used
 for one account and one `recovery_sign_public`: an app always generates it and
 never accepts one the user brings to a new account or to `set_recovery`.
 
@@ -878,7 +1008,8 @@ seen, it rotates the keys of every space afterwards.
 **Adding a device with the recovery phrase.** The device derives the recovery
 keys, verifies the identity chain from genesis, checks that the newest
 `recovery_sign_public` is the derived one, appends `add_device` signed by
-recovery, and unwraps the keys of its spaces.
+recovery, and unwraps the keys of its spaces, checking each against its
+commitment.
 
 **Rotation.** For one space, a device appends `introduce_key`, wraps the new
 key to every active device and to recovery, and rewrites under it every record

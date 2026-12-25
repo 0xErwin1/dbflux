@@ -39,7 +39,10 @@ fn parsed(text: &str) -> Result<[u8; 16], Error> {
 #[test]
 fn code_vectors_format_and_parse() {
     for (bytes, text) in VECTORS {
-        assert_eq!(EnrollmentCode::from_bytes(bytes).to_code_string(), text);
+        assert_eq!(
+            EnrollmentCode::from_bytes(bytes).to_code_string().as_str(),
+            text
+        );
         assert_eq!(parsed(text), Ok(bytes), "{text}");
     }
 }
@@ -613,4 +616,9 @@ fn reply_and_space_heads_json_are_pinned_and_strict() {
             ("spaces", spaces),
         ],
     );
+}
+
+#[test]
+fn a_code_has_something_to_do_when_it_is_dropped() {
+    assert!(std::mem::needs_drop::<EnrollmentCode>());
 }

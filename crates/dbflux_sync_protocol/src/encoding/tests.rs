@@ -35,6 +35,10 @@ fn label_constants_match_the_readme_table() {
     assert_eq!(labels::ENROLL_ID, "dbflux-sync/v1/enroll-id");
     assert_eq!(labels::ENROLL_REQUEST, "dbflux-sync/v1/enroll-request");
     assert_eq!(labels::ENROLL_REPLY, "dbflux-sync/v1/enroll-reply");
+    assert_eq!(labels::RECOVERY_SIGN, "dbflux-sync/v1/recovery-sign");
+    assert_eq!(labels::RECOVERY_KEM, "dbflux-sync/v1/recovery-kem");
+    assert_eq!(labels::RECORD_KEY, "dbflux-sync/v1/record-key");
+    assert_eq!(labels::RECORD_IDS_KEY, "dbflux-sync/v1/record-ids-key");
 }
 
 #[test]

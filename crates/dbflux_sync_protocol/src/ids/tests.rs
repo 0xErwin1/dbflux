@@ -153,3 +153,15 @@ fn local_id_is_validated_on_deserialize() {
         assert!(serde_json::from_str::<LocalId>(text).is_err(), "{text}");
     }
 }
+
+#[test]
+fn the_debug_of_a_local_id_shows_no_value() {
+    let header = crate::RecordHeader {
+        collection: CollectionName::new("secret").unwrap(),
+        local_id: LocalId::new("database-password").unwrap(),
+        format: 1,
+    };
+
+    assert_eq!(format!("{:?}", header.local_id), "LocalId(redacted)");
+    assert!(!format!("{header:?}").contains("database-password"));
+}
