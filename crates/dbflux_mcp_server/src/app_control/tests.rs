@@ -27,7 +27,7 @@ fn ping() -> IpcMessage {
     IpcMessage::Ping
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_reply_carries_the_request_id_and_an_app_control_version() {
     let (stream, mut peer) = tokio::io::duplex(4096);
     let client = AppControlClient::fixture(vec![stream]);
@@ -51,7 +51,7 @@ async fn a_reply_carries_the_request_id_and_an_app_control_version() {
     assert!(matches!(reply, Some(IpcResponse::Pong { .. })));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_gui_that_speaks_an_older_minor_is_not_visible() {
     for (minor, visible) in [(0, false), (1, false), (2, true)] {
         let (stream, mut peer) = tokio::io::duplex(4096);
@@ -461,10 +461,13 @@ async fn request_to_socket(
             .expect("write reply");
         received
     };
-    let client = request_within(
-        async { Ok(TOKEN.into()) },
+    // A loaded machine can take longer than `TRANSACTION_TIMEOUT` over a real
+    // socket, and these tests are about the owner, not about the deadline.
+    let client = transaction(
         connect_to(name, owner),
+        Some(TOKEN.into()),
         ping(),
+        tokio::time::Instant::now() + Duration::from_secs(60),
         1,
     );
 
