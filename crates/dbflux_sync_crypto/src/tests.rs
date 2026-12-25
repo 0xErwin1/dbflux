@@ -454,6 +454,54 @@ fn only_the_words_in_force_let_a_device_set_others() {
     assert_eq!(laptop.identity.extend(&with_the_words), Ok(()));
 }
 
+// The chain refuses a key that is not in its canonical encoding or is of small
+// order, so none of those the crate makes may be either.
+#[test]
+fn every_generated_key_is_accepted_by_the_chain() {
+    let first = RecoveryPhrase::generate().unwrap();
+    let mut laptop = genesis(&first);
+    let mut in_force = first.recovery_keys().unwrap();
+
+    for index in 0..64_u128 {
+        let device = DeviceKeys::generate()
+            .unwrap()
+            .entry(DeviceId::new(Uuid::from_u128(index)));
+        let replacement = RecoveryPhrase::generate().unwrap().recovery_keys().unwrap();
+        let head = laptop.identity.head();
+        let added = laptop.signed(UnsignedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Device {
+                device_id: laptop.device_id,
+            },
+            created_at_ms: 0,
+            op: IdentityOp::AddDevice { device },
+        });
+        laptop.identity.extend(&added).unwrap();
+
+        let head = laptop.identity.head();
+        let unaccepted = UnacceptedIdentityEntry {
+            seq: head.seq + 1,
+            prev: head.hash,
+            signer: Signer::Device {
+                device_id: laptop.device_id,
+            },
+            created_at_ms: 0,
+            op: UnacceptedOp::SetRecovery {
+                recovery_sign_public: replacement.sign_public(),
+                recovery_kem_public: replacement.kem_public(),
+                recovery_authorization: in_force
+                    .authorize_replacement(&account(), head, &replacement)
+                    .unwrap(),
+            },
+        };
+        let acceptance = replacement.sign(&unaccepted.acceptance_input(&account()).unwrap());
+        let replaced = laptop.signed(unaccepted.with_acceptance(acceptance));
+        laptop.identity.extend(&replaced).unwrap();
+        in_force = replacement;
+    }
+}
+
 // Made with Python from the README alone (hmac, hashlib, X25519, ChaCha20-Poly1305
 // and XChaCha20-Poly1305 of other libraries). The header and body and their
 // lengths take exactly 256 bytes, so there is no padding.

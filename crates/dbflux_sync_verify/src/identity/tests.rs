@@ -5,6 +5,8 @@ use dbflux_sync_protocol::{
     Signature, Signer, UnacceptedOp, UnsignedIdentityEntry, recovery_authorization_input,
 };
 
+use ed25519_dalek::Verifier as _;
+
 use super::IdentityChain;
 use crate::{
     error::{Error, Subject},
@@ -712,7 +714,8 @@ fn the_chain_says_who_added_each_device_and_who_set_the_phrase() {
     assert_eq!(chain.added_by(&LAPTOP.id()), Some(laptop.clone()));
     assert_eq!(chain.added_by(&PHONE.id()), Some(laptop.clone()));
     assert_eq!(chain.added_by(&TABLET.id()), None);
-    assert_eq!(chain.recovery_set_by(), laptop);
+    // The genesis set the first recovery key: there was no phrase before it.
+    assert_eq!(chain.recovery_set_by(), None);
 
     append(&mut chain, By::Recovery(RECOVERY_SEED), add(TABLET));
     append(&mut chain, By::Device(PHONE), set_recovery(91));
@@ -724,7 +727,7 @@ fn the_chain_says_who_added_each_device_and_who_set_the_phrase() {
 
     assert_eq!(chain.added_by(&TABLET.id()), Some(Signer::Recovery));
     assert_eq!(chain.added_by(&PHONE.id()), Some(laptop));
-    assert_eq!(chain.recovery_set_by(), phone);
+    assert_eq!(chain.recovery_set_by(), Some(phone));
 }
 
 /// The encodings of the points of small order, as libsodium lists them in
@@ -964,4 +967,214 @@ fn an_authorization_holds_only_for_its_place_and_keys() {
 
         assert_rejected(&chain, &entry, Error::BadRecoveryAuthorization { seq: 3 });
     }
+}
+
+#[test]
+fn a_device_that_recovery_adds_needs_good_keys_too() {
+    for kem_public in small_order(SMALL_ORDER_KEM) {
+        let mut chain = laptop_chain();
+        let device = DeviceEntry {
+            kem_public,
+            ..PHONE.entry()
+        };
+        let entry = next_entry(
+            &chain,
+            By::Recovery(RECOVERY_SEED),
+            IdentityOp::AddDevice { device },
+        );
+
+        assert_eq!(chain.extend(&entry), Err(small_order_at(2, "kem_public")));
+    }
+}
+
+#[test]
+fn the_new_rules_hold_at_any_place_in_the_chain() {
+    let mut chain = two_device_chain();
+    append(&mut chain, By::Device(LAPTOP), add(TABLET));
+
+    let unauthorized = next_entry(&chain, By::Device(LAPTOP), replace_recovery(91, 91));
+    assert_rejected(
+        &chain,
+        &unauthorized,
+        Error::BadRecoveryAuthorization { seq: 4 },
+    );
+
+    let device = DeviceEntry {
+        device_id: dbflux_sync_protocol::DeviceId::new(uuid(4)),
+        sign_public: PublicKey::new([0; 32]),
+        ..PHONE.entry()
+    };
+    let weak = next_entry(&chain, By::Device(LAPTOP), IdentityOp::AddDevice { device });
+    assert_rejected(&chain, &weak, small_order_at(4, "sign_public"));
+}
+
+/// `first`, then 30 bytes of `0xff`, then `last`: the values around 2^255 - 19.
+fn near_prime(first: u8, last: u8) -> PublicKey {
+    let mut bytes = [0xff; 32];
+    bytes[0] = first;
+    bytes[31] = last;
+
+    PublicKey::new(bytes)
+}
+
+/// Keys of no small order that are not in their canonical encoding: `u` = 2 and
+/// `u` = 18 written from 2^255 - 19 up, and a key with the top bit set.
+fn non_canonical_kem() -> [PublicKey; 3] {
+    let mut top_bit = *PHONE.entry().kem_public.as_bytes();
+    top_bit[31] |= 0x80;
+
+    [
+        near_prime(0xef, 0x7f),
+        near_prime(0xff, 0x7f),
+        PublicKey::new(top_bit),
+    ]
+}
+
+/// `y` = 3 written from 2^255 - 19 up, which is a point, and `y` = 2, which no
+/// point has.
+fn non_canonical_sign() -> [PublicKey; 2] {
+    let mut no_point = [0; 32];
+    no_point[0] = 2;
+
+    [near_prime(0xf0, 0x7f), PublicKey::new(no_point)]
+}
+
+fn non_canonical_at(seq: u64, field: &'static str) -> Error {
+    Error::NonCanonicalKey { seq, field }
+}
+
+#[test]
+fn a_device_with_a_key_in_another_encoding_is_not_added() {
+    let kem = non_canonical_kem().map(|kem_public| {
+        let device = DeviceEntry {
+            kem_public,
+            ..PHONE.entry()
+        };
+        (device, "kem_public")
+    });
+    let sign = non_canonical_sign().map(|sign_public| {
+        let device = DeviceEntry {
+            sign_public,
+            ..PHONE.entry()
+        };
+        (device, "sign_public")
+    });
+
+    for (device, field) in kem.into_iter().chain(sign) {
+        let chain = laptop_chain();
+        for by in [By::Device(LAPTOP), By::Recovery(RECOVERY_SEED)] {
+            let op = IdentityOp::AddDevice {
+                device: device.clone(),
+            };
+            let entry = next_entry(&chain, by, op);
+
+            assert_rejected(&chain, &entry, non_canonical_at(2, field));
+        }
+    }
+}
+
+#[test]
+fn a_genesis_with_a_key_in_another_encoding_is_refused() {
+    let honest_sign = public(&key(RECOVERY_SEED));
+    let honest_kem = recovery_kem(RECOVERY_SEED);
+    let genesis = |first_device, recovery_sign_public, recovery_kem_public| {
+        let change = Change::Accepted {
+            op: UnacceptedOp::Genesis {
+                first_device,
+                recovery_sign_public,
+                recovery_kem_public,
+            },
+            by_seed: RECOVERY_SEED,
+        };
+        signed_entry(account(), 1, Hash::ZERO, By::Device(LAPTOP), change)
+    };
+    let mut cases = Vec::new();
+    for kem_public in non_canonical_kem() {
+        let device = DeviceEntry {
+            kem_public,
+            ..LAPTOP.entry()
+        };
+        cases.push((genesis(device, honest_sign, honest_kem), "kem_public"));
+        cases.push((
+            genesis(LAPTOP.entry(), honest_sign, kem_public),
+            "recovery_kem_public",
+        ));
+    }
+    for sign_public in non_canonical_sign() {
+        let device = DeviceEntry {
+            sign_public,
+            ..LAPTOP.entry()
+        };
+        cases.push((genesis(device, honest_sign, honest_kem), "sign_public"));
+        cases.push((
+            genesis(LAPTOP.entry(), sign_public, honest_kem),
+            "recovery_sign_public",
+        ));
+    }
+
+    for (entry, field) in cases {
+        assert_eq!(
+            IdentityChain::genesis(account(), &entry),
+            Err(non_canonical_at(1, field))
+        );
+    }
+}
+
+#[test]
+fn a_recovery_key_in_another_encoding_is_not_set() {
+    let kem =
+        non_canonical_kem().map(|kem_public| (public(&key(91)), kem_public, "recovery_kem_public"));
+    let sign = non_canonical_sign()
+        .map(|sign_public| (sign_public, recovery_kem(91), "recovery_sign_public"));
+
+    for (recovery_sign_public, recovery_kem_public, field) in kem.into_iter().chain(sign) {
+        let chain = laptop_chain();
+        let change = Change::Replacement {
+            from_seed: RECOVERY_SEED,
+            recovery_sign_public,
+            recovery_kem_public,
+            by_seed: 91,
+        };
+        let entry = next_entry(&chain, By::Device(LAPTOP), change);
+
+        assert_rejected(&chain, &entry, non_canonical_at(2, field));
+    }
+}
+
+/// A signature whose `R` is the neutral point and whose `S` is `k * a`: the lax
+/// equation holds for it, and only the strict check refuses an `R` of small
+/// order. Made with Python from the signing seed of the phrase in force.
+#[test]
+fn an_authorization_is_checked_strictly() {
+    const S: &str = "fa5041cdadc35e4738b1002f590291cda77460f8a6ebc8900c1290f40904240b";
+    let chain = laptop_chain();
+    let head = chain.head();
+    let input = recovery_authorization_input(
+        &account(),
+        head.seq + 1,
+        &head.hash,
+        &public(&key(91)),
+        &recovery_kem(91),
+    )
+    .unwrap();
+    let mut bytes = [0; 64];
+    bytes[0] = 1;
+    for (index, byte) in bytes[32..].iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&S[index * 2..index * 2 + 2], 16).unwrap();
+    }
+
+    // Without this the test would pass on any wrong signature.
+    let lax = ed25519_dalek::Signature::from_bytes(&bytes);
+    assert!(
+        key(RECOVERY_SEED)
+            .verifying_key()
+            .verify(&input, &lax)
+            .is_ok()
+    );
+
+    assert_rejected(
+        &chain,
+        &replacing_with(&chain, Signature::new(bytes)),
+        Error::BadRecoveryAuthorization { seq: 2 },
+    );
 }

@@ -503,14 +503,22 @@ Operations:
 `DeviceEntry`: `device_id` (`uuid`), `sign_public` (`fixed[32]`), `kem_public`
 (`fixed[32]`), `role` (`u8`; `1` is a full device).
 
-**Keys of small order.** An entry is rejected when the `sign_public` or
-`kem_public` of its `DeviceEntry`, or the recovery key it names, is a point of
-small order, in any encoding, also a non-canonical one. A wrap to such an X25519
-key always fails, so no rotation could finish while the entry is in the chain.
-For X25519 these are the keys that give an all-zero result with any clamped
-scalar (RFC 7748). A `recovery_sign_public` of small order, and the
-`sign_public` of a genesis, already fail the strict signature check of
-[Suite](#suite).
+**Public keys.** An entry is rejected when the `sign_public` or `kem_public` of
+its `DeviceEntry`, or a recovery key it names, breaks one of two rules:
+
+- **Canonical encoding.** An X25519 key, read as a 256-bit little-endian number
+  with the top bit included, is below 2^255 - 19. An Ed25519 key is the canonical
+  encoding of a point of the curve (RFC 8032 section 5.1.3), as for the
+  signatures of [Suite](#suite). RFC 7748 takes other encodings of an X25519 key
+  too, but a key wrap binds the bytes, so what is wrapped to such a key may not
+  open.
+- **No small order**, in any encoding, also a non-canonical one. A wrap to such
+  an X25519 key always fails, so no rotation could finish while the entry is in
+  the chain. For X25519 these are the keys that give an all-zero result with any
+  clamped scalar (RFC 7748).
+
+A `recovery_sign_public` of small order, and the `sign_public` of a genesis of
+small order, already fail the strict signature check.
 
 `SpaceCutoff`: `space_id` (`uuid`), `last_space_seq` (`u64`, at least 1),
 `last_space_head` (`fixed[32]`), `last_feed_seq` (`u64`), `last_feed_head`
@@ -570,10 +578,12 @@ a correct server this does not happen.
 **What a device left.** The chain says who signed the entry that added each
 device and the one that set the recovery key in force, so a client that revokes
 a device shows the devices it added that are still active: whoever held it can
-use them after the revocation. A device that set the recovery key in force did it
-with the phrase before it, and whoever used it chose the words in force. A client
-says so: if the user did not make that change, their words no longer open the
-account, and they [move to another one](#draft-keys-recovery-and-rotation).
+use them after the revocation. A device that signed the `set_recovery` in force
+did it with the phrase before it, and whoever used it chose the words in force. A
+client says so: if the user did not make that change, their words no longer open
+the account, and they [move to another one](#draft-keys-recovery-and-rotation).
+The genesis also sets a recovery key, with no phrase before it, so revoking the
+first device says nothing of the kind while no `set_recovery` followed.
 
 **Wipe.** With `wipe` set, the revoked device deletes what it synced; see
 [Revocation](#revocation).
@@ -948,8 +958,9 @@ per `request_id`, does not replace either, and deletes both after 10 minutes.
 **Check codes.** The person compares two codes, one before the new device is
 added and one before it uploads anything. A check code is the first 80 bits of
 the SHA-256 of a canonical input, written as 16 characters of the alphabet of
-the enrollment code, in uppercase and without separators; an app groups them by
-four. It is not a secret.
+the enrollment code, in uppercase and without separators, five bits to a
+character starting at the most significant one; an app groups them by four. It is
+not a secret.
 
 | Code | Input | The active device computes it from | The new device computes it from |
 |---|---|---|---|
@@ -985,19 +996,39 @@ appends nothing, wraps nothing and leaves no reply. If they differ, the request
 is not the new device's: someone has the code and can change what the server
 shows. The active device stops, and the user starts again with a new code.
 
-Then the device appends `add_device` with that `DeviceEntry`, wraps the keys of
-every space of the account to it, leaves the reply, and, once the server has
-stored it, shows the account code of that reply. It keeps the sealed reply on
-its own storage from before it sends it until the approval ends.
+A confirmation holds only for the message whose code was shown: the active
+device adds the `DeviceEntry` of that request, and the new device joins with that
+reply. A message fetched again that differs has its own code, which is compared
+anew.
 
-An approval that was interrupted is repeated with the same code: a device that
-is already active with exactly that `DeviceEntry` is not added again, and the
-reply that was kept is sent again as it is. A stored reply is the active
-device's own only if it is that one, byte for byte. Any other, also one that
-names this account, means that someone else answered: the approval failed, and
-the device offers to revoke the device it may have added. A device that no
-longer has the reply it kept does not go on either; the user starts again with a
-new code. The new device uses a new `device_id` and new keys with each new code.
+Then the device appends `add_device` with that `DeviceEntry`, wraps the keys of
+every space of the account to it, seals the reply, keeps the sealed reply on its
+own storage, sends it, and, once the server has stored it, shows the account code
+of that reply.
+
+**Repeating an approval.** An approval that was interrupted is repeated with the
+same code, which the user enters again.
+
+| Cut | What the repeat does | What it asks the user again |
+|---|---|---|
+| Before `add_device` | Starts from the request | To compare the device codes |
+| After `add_device`, before a reply was kept | Fetches the request. The device, already active with exactly that `DeviceEntry`, is not added again. Wraps what is missing, then seals, keeps and sends a reply | To compare the device codes |
+| After a reply was kept | Sends the kept reply again as it is | Nothing before the account codes |
+
+Without a kept reply the repeat needs the request. If the server no longer has
+it, the user starts again with a new code and can [revoke](#revocation) a device
+that was already added.
+
+A reply that the server holds is the active device's own only if its `suite`,
+`request_id`, `nonce` and `ciphertext` equal those of the kept one; the JSON text
+is not compared. Any other, also one that names this account, and any at all
+while the device has kept none, means that someone else answered: the approval
+failed, and the device offers to revoke the device it may have added.
+
+The approval ends when the server has stored the reply and the user has closed
+the dialog that shows the account code, when it fails, or when the user gives it
+up. Until then the device keeps the reply. The new device uses a new `device_id`
+and new keys with each new code.
 
 **Reply.** The JSON of:
 
@@ -1026,11 +1057,11 @@ shows only if:
 
 These checks bind the chains to the reply the code was computed from: a server
 cannot show other chains under the same code, and what the reply does not name,
-the code does not cover. The new device shows the account code, and before it
-uploads anything or mixes in data it already had, it asks the user whether the
-active device shows the same one, and it uploads nothing until the user confirms
-it. If the codes differ, or the active device shows none, the new device drops
-what it fetched and the keys it generated, the active device offers to
+the code does not cover. The new device shows the account code and asks the user
+whether the active device shows the same one. Until the user confirms it, the new
+device applies nothing it fetched and uses none of it, and uploads nothing. If
+the codes differ, or the active device shows none, the new device drops what it
+fetched and the keys it generated, the active device offers to
 [revoke](#revocation) the device it added, and the user starts again with a new
 code.
 
@@ -1065,9 +1096,13 @@ With both codes compared whole, that attacker can still:
   device, the account id, the identity head, and the ids and heads of the spaces;
 - make the enrollment fail, or change the name and the system that the active
   device shows;
-- hold back what was written after the reply, as a server can from any device
-  ([open questions](#open-questions) 1 and 2). Up to the heads that the reply
-  names nothing can be left out, because the account code covers them.
+- hold back writes, as a server can from any device
+  ([open questions](#open-questions) 1 and 2): those made after the reply, and
+  those the active device had not seen when it made it, such as a revocation
+  written by another device. Chains and commits up to the heads that the reply
+  names cannot be left out or changed without being noticed, because the account
+  code covers those heads. An envelope can be withheld, which the new device
+  notices, because the commits say which one is missing.
 
 The new device shows the enrollment code only after the server has stored its
 request, and gives up if the server refuses it. The app says that a code is
@@ -1117,6 +1152,11 @@ device signs the [recovery authorization](#identity-chain) with the key it
 derives. Before it appends `set_recovery`, the device wraps every key that is not
 retired to the new recovery key. If the old phrase may have been seen, it
 rotates the keys of every space afterwards.
+
+A server can store a signed `set_recovery` later than it seems, for example after
+reporting a failure. So the new words are kept safe before the entry is signed:
+the user saves them first, and until the chain shows which phrase is in force the
+app says that either may be, and that both are to be kept.
 
 Whoever has a device but not the words in force, because they are lost or someone
 else changed them, cannot set others. They create another account and upload

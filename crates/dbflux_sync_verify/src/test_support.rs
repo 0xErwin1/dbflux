@@ -49,7 +49,7 @@ impl Dev {
         DeviceEntry {
             device_id: self.id(),
             sign_public: public(&self.signing_key()),
-            kem_public: PublicKey::new([self.0; 32]),
+            kem_public: kem_bytes(self.0),
             role: DeviceRole::Full,
         }
     }
@@ -63,7 +63,15 @@ pub(crate) const RECOVERY_SEED: u8 = 90;
 
 /// The KEM half of the phrase that `seed` stands for. Nothing is sealed to it.
 pub(crate) fn recovery_kem(seed: u8) -> PublicKey {
-    PublicKey::new([seed ^ 0x80; 32])
+    kem_bytes(seed ^ 0x80)
+}
+
+/// `byte` repeated, as an X25519 key in its canonical encoding.
+fn kem_bytes(byte: u8) -> PublicKey {
+    let mut bytes = [byte; 32];
+    bytes[31] &= 0x7f;
+
+    PublicKey::new(bytes)
 }
 
 pub(crate) fn account() -> AccountId {

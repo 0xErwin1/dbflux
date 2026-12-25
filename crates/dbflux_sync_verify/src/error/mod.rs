@@ -58,6 +58,9 @@ pub enum Error {
     #[error("identity entry at seq {seq}: the recovery key in force did not authorize the new one")]
     BadRecoveryAuthorization { seq: u64 },
 
+    #[error("identity entry at seq {seq}: its {field} is not a key in its canonical encoding")]
+    NonCanonicalKey { seq: u64, field: &'static str },
+
     #[error("the login is malformed: {source}")]
     MalformedLogin { source: dbflux_sync_protocol::Error },
 

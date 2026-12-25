@@ -38,7 +38,7 @@ pub struct IdentityChain {
     devices: BTreeMap<DeviceId, Device>,
     recovery_sign_public: PublicKey,
     recovery_kem_public: PublicKey,
-    recovery_set_by: Signer,
+    recovery_set_by: Option<Signer>,
 }
 
 fn entry_hash(account_id: &AccountId, entry: &IdentityEntry) -> Result<Hash, Error> {
@@ -122,44 +122,84 @@ fn check_authorization(
     Ok(())
 }
 
-/// No entry names a key of small order (README "Identity chain"): every wrap to
-/// such a key fails, so no rotation could finish while it is in the chain.
-fn check_keys(entry: &IdentityEntry) -> Result<(), Error> {
-    let (device, recovery_kem_public) = match &entry.op {
+/// A public key an entry names, with the name of its field.
+type NamedKey<'a> = Option<(&'static str, &'a PublicKey)>;
+
+/// The Ed25519 keys and the X25519 keys of an entry.
+fn named_keys(op: &IdentityOp) -> ([NamedKey<'_>; 2], [NamedKey<'_>; 2]) {
+    let (device, recovery) = match op {
         IdentityOp::Genesis {
             first_device,
+            recovery_sign_public,
             recovery_kem_public,
             ..
-        } => (Some(first_device), Some(recovery_kem_public)),
+        } => (
+            Some(first_device),
+            Some((recovery_sign_public, recovery_kem_public)),
+        ),
         IdentityOp::AddDevice { device } => (Some(device), None),
         IdentityOp::SetRecovery {
+            recovery_sign_public,
             recovery_kem_public,
             ..
-        } => (None, Some(recovery_kem_public)),
+        } => (None, Some((recovery_sign_public, recovery_kem_public))),
         IdentityOp::RevokeDevice { .. } => (None, None),
     };
-    let refused = |field| {
-        Err(Error::SmallOrderKey {
+
+    (
+        [
+            device.map(|device| ("sign_public", &device.sign_public)),
+            recovery.map(|(sign, _)| ("recovery_sign_public", sign)),
+        ],
+        [
+            device.map(|device| ("kem_public", &device.kem_public)),
+            recovery.map(|(_, kem)| ("recovery_kem_public", kem)),
+        ],
+    )
+}
+
+/// Every key is in its canonical encoding (README "Identity chain"). A key of
+/// small order is left to [`check_small_order`], whatever its encoding. This
+/// comes before the signatures, which would refuse an odd signing key of the
+/// entry's own without saying why.
+fn check_encodings(entry: &IdentityEntry) -> Result<(), Error> {
+    let (sign, kem) = named_keys(&entry.op);
+    let odd_sign = sign.into_iter().flatten().find(|(_, key)| {
+        !crypto::is_canonical_sign_key(key) && !crypto::is_small_order_sign_key(key)
+    });
+    let odd_kem = kem.into_iter().flatten().find(|(_, key)| {
+        !crypto::is_canonical_kem_key(key) && !crypto::is_small_order_kem_key(key)
+    });
+
+    match odd_sign.or(odd_kem) {
+        Some((field, _)) => Err(Error::NonCanonicalKey {
             seq: entry.seq,
             field,
-        })
-    };
-
-    if let Some(device) = device {
-        if crypto::is_small_order_sign_key(&device.sign_public) {
-            return refused("sign_public");
-        }
-
-        if crypto::is_small_order_kem_key(&device.kem_public) {
-            return refused("kem_public");
-        }
+        }),
+        None => Ok(()),
     }
+}
 
-    if recovery_kem_public.is_some_and(crypto::is_small_order_kem_key) {
-        return refused("recovery_kem_public");
+/// No entry names a key of small order (README "Identity chain"): every wrap to
+/// such a key fails, so no rotation could finish while it is in the chain.
+fn check_small_order(entry: &IdentityEntry) -> Result<(), Error> {
+    let (sign, kem) = named_keys(&entry.op);
+    let weak_sign = sign
+        .into_iter()
+        .flatten()
+        .find(|(_, key)| crypto::is_small_order_sign_key(key));
+    let weak_kem = kem
+        .into_iter()
+        .flatten()
+        .find(|(_, key)| crypto::is_small_order_kem_key(key));
+
+    match weak_sign.or(weak_kem) {
+        Some((field, _)) => Err(Error::SmallOrderKey {
+            seq: entry.seq,
+            field,
+        }),
+        None => Ok(()),
     }
-
-    Ok(())
 }
 
 fn malformed(seq: u64, source: dbflux_sync_protocol::Error) -> Error {
@@ -191,9 +231,10 @@ impl IdentityChain {
             });
         };
 
+        check_encodings(entry)?;
         check_signature(&account_id, entry, &first_device.sign_public)?;
         check_acceptance(&account_id, entry)?;
-        check_keys(entry)?;
+        check_small_order(entry)?;
 
         let mut chain = Self {
             account_id,
@@ -201,7 +242,7 @@ impl IdentityChain {
             devices: BTreeMap::new(),
             recovery_sign_public: *recovery_sign_public,
             recovery_kem_public: *recovery_kem_public,
-            recovery_set_by: entry.signer.clone(),
+            recovery_set_by: None,
         };
         chain.insert_device(first_device, 1, &entry.signer);
 
@@ -218,10 +259,11 @@ impl IdentityChain {
     /// [`Feed::check_cutoffs`]: crate::Feed::check_cutoffs
     pub fn extend(&mut self, entry: &IdentityEntry) -> Result<(), Error> {
         self.check_link(entry)?;
+        check_encodings(entry)?;
         check_signature(&self.account_id, entry, &self.signer_key(entry)?)?;
         check_acceptance(&self.account_id, entry)?;
         check_authorization(&self.account_id, entry, &self.recovery_sign_public)?;
-        check_keys(entry)?;
+        check_small_order(entry)?;
         self.check_op(entry)?;
 
         let hash = entry_hash(&self.account_id, entry)?;
@@ -318,7 +360,7 @@ impl IdentityChain {
             } => {
                 self.recovery_sign_public = *recovery_sign_public;
                 self.recovery_kem_public = *recovery_kem_public;
-                self.recovery_set_by = entry.signer.clone();
+                self.recovery_set_by = Some(entry.signer.clone());
             }
         }
     }
@@ -382,8 +424,9 @@ impl IdentityChain {
             .map(|device| device.added_by.clone())
     }
 
-    /// Who signed the entry that set the recovery keys in force.
-    pub fn recovery_set_by(&self) -> Signer {
+    /// Who signed the `set_recovery` in force, and so held the phrase before it.
+    /// `None` while the recovery keys are those of the genesis.
+    pub fn recovery_set_by(&self) -> Option<Signer> {
         self.recovery_set_by.clone()
     }
 

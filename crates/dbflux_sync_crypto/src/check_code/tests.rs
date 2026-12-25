@@ -189,6 +189,15 @@ fn a_reply_that_is_not_valid_gives_no_code() {
     }
 }
 
+// `0xcc` sorts after `0x22` as an unsigned byte and before it as a signed one.
+#[test]
+fn space_ids_are_ordered_as_unsigned_bytes() {
+    let mut high = reply();
+    high.spaces[0].space_id = SpaceId::new(uuid(0xcc));
+
+    assert_eq!(of_reply(&high), "0CYNTGZVWQXKSSC7");
+}
+
 #[test]
 fn a_code_is_16_characters_of_the_enrollment_alphabet_in_uppercase() {
     for text in [of_request(&request()), of_reply(&reply())] {

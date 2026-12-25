@@ -1,4 +1,5 @@
-//! SHA-256, strict Ed25519 verification (README "Suite") and keys of small order.
+//! SHA-256, strict Ed25519 verification (README "Suite") and the rules of public
+//! keys (README "Identity chain").
 
 use dbflux_sync_protocol::{Hash, PublicKey, Signature};
 use ed25519_dalek::VerifyingKey;
@@ -14,6 +15,26 @@ fn verifying_key(public: &PublicKey) -> Option<VerifyingKey> {
     let key = VerifyingKey::from_bytes(public.as_bytes()).ok()?;
 
     (key.to_edwards().compress().as_bytes() == public.as_bytes()).then_some(key)
+}
+
+/// The prime 2^255 - 19, little-endian.
+const FIELD_PRIME: [u8; 32] = {
+    let mut bytes = [0xff; 32];
+    bytes[0] = 0xed;
+    bytes[31] = 0x7f;
+    bytes
+};
+
+/// Whether `public` is the canonical encoding of an Ed25519 point, as a
+/// signature check requires.
+pub(crate) fn is_canonical_sign_key(public: &PublicKey) -> bool {
+    verifying_key(public).is_some()
+}
+
+/// Whether `public`, read as a whole 256-bit number, is below the field prime.
+/// X25519 also takes the other encodings, but a key wrap binds the bytes.
+pub(crate) fn is_canonical_kem_key(public: &PublicKey) -> bool {
+    public.as_bytes().iter().rev().lt(FIELD_PRIME.iter().rev())
 }
 
 /// Whether `public`, as an Ed25519 key, is a point of small order in any
