@@ -6,6 +6,7 @@ use crate::{CopyStore, Marks, Messages, StoreError};
 struct Held {
     messages: Messages,
     fail_appends: bool,
+    fail_clears: bool,
     appends: usize,
 }
 
@@ -24,6 +25,10 @@ impl MemoryStore {
 
     pub(crate) fn fail_appends(&self, fail: bool) {
         self.0.lock().unwrap().fail_appends = fail;
+    }
+
+    pub(crate) fn fail_clears(&self, fail: bool) {
+        self.0.lock().unwrap().fail_clears = fail;
     }
 
     pub(crate) fn appends(&self) -> usize {
@@ -53,6 +58,16 @@ impl CopyStore for MemoryStore {
                 .any(|space| !space.entries.is_empty() || !space.commits.is_empty());
         held.messages.append(added);
         held.appends += usize::from(wrote);
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), StoreError> {
+        let mut held = self.0.lock().unwrap();
+
+        if held.fail_clears {
+            return Err(StoreError::Failed("disk full".to_owned()));
+        }
+        held.messages = Messages::default();
         Ok(())
     }
 }

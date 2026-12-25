@@ -6,11 +6,15 @@
 //!
 //! The README of `dbflux_sync_protocol` is normative. Every call blocks, so an
 //! application runs them off its UI thread. Where the copy is kept is up to the
-//! application, through [`CopyStore`].
+//! application, through [`CopyStore`], and so are [`FlowStore`] and the
+//! [`Keyring`]. The flows that make a device part of an account are in
+//! [`flow`].
 
 mod client;
 mod copy;
 mod error;
+pub mod flow;
+mod keyring;
 mod replica;
 mod session;
 
@@ -22,6 +26,8 @@ pub use client::{
 };
 pub use copy::{Broken, Chain, CopyStore, Marks, Messages, SpaceMessages, StoreError};
 pub use error::{ApiError, Moved, NetworkFault, Refusal, ServerFault, SpaceKeys};
+pub use flow::{FlowError, FlowStore, Host, KeyFault, LostKey, Member, Remedy, Saved};
+pub use keyring::{KeyRef, Keyring, KeyringError};
 pub use replica::{
     Anchor, AnchorError, Bound, Envelopes, OpenError, PullError, Pulled, Replica, Unusable,
 };

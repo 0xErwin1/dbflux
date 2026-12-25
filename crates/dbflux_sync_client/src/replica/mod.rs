@@ -39,6 +39,12 @@ pub struct Replica<S> {
     marks: Marks,
 }
 
+impl<S> std::fmt::Debug for Replica<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Replica").finish_non_exhaustive()
+    }
+}
+
 impl<S: CopyStore> Replica<S> {
     /// Verifies every saved message again, from the first one. This takes time
     /// that grows with the copy: call it off the UI thread.
