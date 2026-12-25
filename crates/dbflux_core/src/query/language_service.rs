@@ -392,8 +392,10 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
         return ExecutionClassification::Metadata;
     }
 
+    let calls = mask_mongo_strings(&normalized);
+
     // An arbitrary command document can do anything, as the driver rates it.
-    if normalized.contains(".runcommand(") || normalized.contains(".admincommand(") {
+    if calls.contains(".runcommand(") || calls.contains(".admincommand(") {
         return ExecutionClassification::AdminDestructive;
     }
 
@@ -405,7 +407,7 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
         return ExecutionClassification::Destructive;
     }
 
-    if normalized.contains(".createcollection(") {
+    if calls.contains(".createcollection(") {
         return ExecutionClassification::AdminSafe;
     }
 
@@ -452,6 +454,36 @@ fn classify_mongo_query(query: &str) -> ExecutionClassification {
     }
 
     ExecutionClassification::Write
+}
+
+/// `query` without the contents of its quoted strings, so a method name written
+/// there is not read as a call.
+///
+/// A `/` or a backtick outside a string (comment, regex or template literal) or
+/// an open string leaves the quoting unclear, and the text is then returned as
+/// written, which rates it as if nothing were quoted.
+fn mask_mongo_strings(query: &str) -> Cow<'_, str> {
+    let mut code = String::with_capacity(query.len());
+    let mut chars = query.chars();
+
+    while let Some(character) = chars.next() {
+        match character {
+            '\'' | '"' => loop {
+                match chars.next() {
+                    Some('\\') => {
+                        chars.next();
+                    }
+                    Some(end) if end == character => break,
+                    Some('\n' | '\r') | None => return Cow::Borrowed(query),
+                    Some(_) => {}
+                }
+            },
+            '/' | '`' => return Cow::Borrowed(query),
+            _ => code.push(character),
+        }
+    }
+
+    Cow::Owned(code)
 }
 
 /// Rates the command both as written and as the Redis driver parses it, so

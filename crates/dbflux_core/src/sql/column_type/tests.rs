@@ -791,3 +791,19 @@ fn a_one_word_statement_is_not_a_type_name() {
         );
     }
 }
+
+#[test]
+fn accepts_national_text_and_floating_point() {
+    for value in ["national text", "NATIONAL TEXT", "floating point"] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+    for value in ["int text", "int point", "national point", "floating text"] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}

@@ -202,7 +202,7 @@ MCP clients can never approve or reject: `approve_execution` and `reject_executi
 
 ### Read scripts run read-only
 
-`execute_script` derives its class from the script body. The body is rated by the query language of the connection that runs it, whatever the file extension is, and if that connection cannot be opened the call returns the connection error and runs nothing. A script classified `read` or `metadata` runs with read-only enforcement: the driver runs it in a session where the database itself rejects data modification (on MongoDB and Redis, DBFlux rejects it, as the table shows), and the call is governed and audited as `read` or `metadata`.
+`execute_script` derives its class from the script body. The body is rated by the query language of the connection that runs it, whatever the file extension is. The script runs on the same connection that rated it. If that connection cannot be opened, nothing runs: the script is rated by the profile's language alone, the policy and approvals still apply to that class, the connection error is returned only to a client allowed to run it, and the attempt is audited as an `execute_script` event. An approval queued this way covers only a run that the connection rates the same. A script classified `read` or `metadata` runs with read-only enforcement: the driver runs it in a session where the database itself rejects data modification (on MongoDB and Redis, DBFlux rejects it, as the table shows), and the call is governed and audited as `read` or `metadata`.
 
 | Driver | How the session is made read-only |
 |--------|-----------------------------------|

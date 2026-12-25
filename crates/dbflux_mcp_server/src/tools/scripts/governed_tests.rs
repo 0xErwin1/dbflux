@@ -653,3 +653,112 @@ async fn an_ordinary_script_with_the_matching_extension_runs_under_a_write_polic
         assert_eq!(fixture.executed(), 1, "{name}");
     }
 }
+
+#[tokio::test]
+async fn a_failed_connection_neither_skips_the_policy_nor_the_audit() {
+    let fixture = Fixture::with_tsql(usize::MAX).await;
+    write_only_policy(&fixture).await;
+    fixture.write("denied.sql", "DROP TABLE users");
+    fixture.write("allowed.sql", WRITE_SCRIPT);
+
+    for (name, sees_driver_text) in [("denied.sql", false), ("allowed.sql", true)] {
+        let before = audit_events(&fixture.state).await.len();
+
+        let error = fixture.execute(name).await.expect_err("nothing can run");
+
+        assert_eq!(
+            error.message.contains("first connection refused"),
+            sees_driver_text,
+            "{name}: {error:?}"
+        );
+        let events = audit_events(&fixture.state).await;
+        assert!(
+            events[before..]
+                .iter()
+                .any(|event| event.object_id.as_deref() == Some("execute_script")),
+            "{name}: {events:#?}"
+        );
+    }
+
+    assert_eq!(fixture.executed(), 0);
+}
+
+async fn write_needs_approval_policy(fixture: &Fixture) {
+    let mut runtime = fixture.state.runtime.write().await;
+    let mut policy = runtime
+        .list_policies()
+        .expect("policies")
+        .into_iter()
+        .find(|policy| policy.id == "builtin/admin")
+        .expect("policy");
+    policy.allowed_classes = vec!["metadata".into(), "read".into()];
+    policy.approval_classes = vec!["write".into()];
+    runtime
+        .upsert_policy_mut(policy)
+        .expect("write-approval policy");
+}
+
+#[tokio::test]
+async fn a_failed_connection_queues_a_call_that_needs_approval() {
+    let fixture = Fixture::with_tsql(1).await;
+    write_needs_approval_policy(&fixture).await;
+    fixture.write("a.sql", WRITE_SCRIPT);
+
+    let queued = fixture.execute("a.sql").await.expect("the call is queued");
+    let pending_id = queued_pending_id(&queued);
+    assert!(
+        !format!("{queued:?}").contains("first connection refused"),
+        "{queued:?}"
+    );
+    assert_eq!(fixture.executed(), 0);
+
+    approve_as_person(&fixture.state, &pending_id).await;
+    fixture
+        .execute("a.sql")
+        .await
+        .expect("the approved write runs");
+    assert_eq!(fixture.executed(), 1);
+}
+
+#[tokio::test]
+async fn an_approval_given_without_a_connection_does_not_cover_a_higher_rating() {
+    let fixture = Fixture::with_tsql(1).await;
+    write_needs_approval_policy(&fixture).await;
+    fixture.write("a.sql", TSQL_BATCH);
+
+    let queued = fixture.execute("a.sql").await.expect("the call is queued");
+    approve_as_person(&fixture.state, &queued_pending_id(&queued)).await;
+
+    fixture
+        .execute("a.sql")
+        .await
+        .expect_err("the connection rates it above the approved class");
+    assert_eq!(fixture.executed(), 0);
+}
+
+#[tokio::test]
+async fn a_script_runs_on_the_connection_that_rated_it() {
+    let fixture = Fixture::new().await;
+    write_only_policy(&fixture).await;
+    fixture.write("a.sql", WRITE_SCRIPT);
+
+    // Authorization takes the runtime for writing, so holding it for reading
+    // stops the call between the rating and the execution.
+    let authorization_gate = fixture.state.runtime.clone().read_owned().await;
+    let (result, ()) = tokio::join!(fixture.execute("a.sql"), async {
+        while !fixture
+            .state
+            .connection_cache
+            .write()
+            .await
+            .remove(&fixture.connection_id)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(authorization_gate);
+    });
+
+    result.expect("the script runs");
+    assert_eq!(fixture.executed(), 1);
+    assert_eq!(fixture.counting.connects(), 1);
+}

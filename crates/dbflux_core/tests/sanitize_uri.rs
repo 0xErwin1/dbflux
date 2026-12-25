@@ -1,0 +1,65 @@
+use dbflux_core::sanitize_uri;
+
+#[test]
+fn redacts_a_password_that_contains_an_unencoded_delimiter() {
+    let cases = [
+        (
+            "postgresql://app:hun/ter2@db:5432/x",
+            "postgresql://app:***@db:5432/x",
+        ),
+        (
+            "mysql://app:hun/ter2@db:3306/x",
+            "mysql://app:***@db:3306/x",
+        ),
+        ("redis://:hun#ter2@db:6379/0", "redis://:***@db:6379/0"),
+        ("mongodb://app:hun?ter2@db/x", "mongodb://app:***@db/x"),
+        (
+            "postgres://app:12/ter2@db:5432/x",
+            "postgres://app:***@db:5432/x",
+        ),
+        ("mysql://app:hu@n/ter2@db/x", "mysql://app:***@db/x"),
+    ];
+
+    for (input, expected) in cases {
+        assert_eq!(sanitize_uri(input), expected, "input: {input}");
+    }
+}
+
+#[test]
+fn redacts_the_password_of_the_keyword_form() {
+    let cases = [
+        (
+            "host=db port=5432 user=app password=hunter2 dbname=x",
+            "host=db port=5432 user=app password=*** dbname=x",
+        ),
+        (
+            "password = 'hun ter\\' 2' host=db",
+            "password = *** host=db",
+        ),
+        ("host=db sslpassword=hunter2", "host=db sslpassword=***"),
+        (
+            "host=db password='' user=app",
+            "host=db password='' user=app",
+        ),
+        ("host=db password=a://hunter2", "host=db password=***"),
+    ];
+
+    for (input, expected) in cases {
+        assert_eq!(sanitize_uri(input), expected, "input: {input}");
+    }
+}
+
+#[test]
+fn keeps_well_formed_uris_readable() {
+    for input in [
+        "postgresql://app@db:5432/x",
+        "mongodb://h1:27017,h2:27017/db?appName=me@corp",
+        "postgresql://db:5432/x?user=me@corp",
+        "http://db:8086/api/a@b",
+        "https://example.com/a@b",
+        "redis://[::1]:6379/0",
+        "/tmp/app.db",
+    ] {
+        assert_eq!(sanitize_uri(input), input);
+    }
+}

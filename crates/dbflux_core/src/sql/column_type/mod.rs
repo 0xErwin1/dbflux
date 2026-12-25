@@ -64,6 +64,14 @@ const TYPE_CONTINUATIONS: &[&str] = &[
     "SPARSE",
 ];
 
+/// Words that continue one type name only, so they are not accepted after any
+/// other word.
+const PAIRED_CONTINUATIONS: &[(&str, &str)] = &[("NATIONAL", "TEXT"), ("FLOATING", "POINT")];
+
+fn continues_type(previous: &str, word: &str) -> bool {
+    TYPE_CONTINUATIONS.contains(&word) || PAIRED_CONTINUATIONS.contains(&(previous, word))
+}
+
 /// Words that start a new clause or action. A type never contains them, and
 /// accepting one would let a type name carry extra DDL.
 const CLAUSE_KEYWORDS: &[&str] = &[
@@ -224,7 +232,7 @@ impl<'a> ColumnTypeParser<'a> {
 
             if words > 0
                 && !names_collation_or_charset
-                && (qualified || !TYPE_CONTINUATIONS.contains(&word.as_str()))
+                && (qualified || !continues_type(&previous, &word))
             {
                 return Err(
                     "only known type words and modifiers may follow a type name".to_string()

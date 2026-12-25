@@ -311,10 +311,12 @@ impl DbFluxServer {
 
         // Refuse a client that cannot run this before a connection is opened,
         // which runs PreConnect hooks and reads the keyring.
+        let profile_driver = Self::profile_driver_rating(&state, &params.connection_id).await;
         let gate_classes = if runs_on_connection {
-            let profile_language =
-                Self::profile_query_language(&state, &params.connection_id).await;
-            preliminary_classifications(profile_language.as_ref(), &content)
+            preliminary_classifications(
+                profile_driver.as_ref().map(|(language, _)| language),
+                &content,
+            )
         } else {
             vec![ExecutionClassification::Admin]
         };
@@ -322,14 +324,27 @@ impl DbFluxServer {
             .refuse_before_connect("execute_script", &params.connection_id, &gate_classes)
             .await?;
 
-        // A connection that cannot be opened is an error: without it the script
-        // cannot be rated, and it must not run on a later connection.
         let connection_for_classification = if runs_on_connection {
-            Some(
-                Self::get_or_connect(state.clone(), &params.connection_id)
-                    .await
-                    .map_err(|e| e.into_error_data())?,
-            )
+            match Self::get_or_connect(state.clone(), &params.connection_id).await {
+                Ok(connection) => Some(connection),
+                Err(error) => {
+                    let enforces_read_only = profile_driver.is_some_and(|(_, enforces)| enforces);
+                    let preliminary = gate_classes
+                        .first()
+                        .copied()
+                        .unwrap_or(ExecutionClassification::AdminDestructive);
+                    let (classification, _) = govern_read_only(preliminary, enforces_read_only);
+
+                    return self
+                        .fail_unconnected_script(
+                            &params.connection_id,
+                            script_binding(&params.path, &content_sha256, classification),
+                            classification,
+                            error,
+                        )
+                        .await;
+                }
+            }
         } else {
             None
         };
@@ -357,6 +372,7 @@ impl DbFluxServer {
                 governance,
                 BoundScript {
                     state: state.clone(),
+                    connection: connection_for_classification.clone(),
                     content: content.clone(),
                     language: language.clone(),
                     connection_id: connection_id.to_string(),
@@ -374,6 +390,8 @@ impl DbFluxServer {
 /// and hashed, and the binding its approval and audit record carry.
 struct BoundScript {
     state: ServerState,
+    /// The connection that rated the script, and the only one it may run on.
+    connection: Option<Arc<dyn Connection>>,
     content: String,
     language: QueryLanguage,
     connection_id: String,
@@ -381,6 +399,31 @@ struct BoundScript {
 }
 
 impl DbFluxServer {
+    /// Answers for a script whose connection could not be opened: it is
+    /// authorized with the class the profile's language gives it and recorded
+    /// as a failed execution, so `error` reaches only a client allowed to run
+    /// it, and nothing runs.
+    ///
+    /// A call queued for approval binds that class, so the approval never
+    /// covers a run that the connection later rates differently.
+    async fn fail_unconnected_script(
+        &self,
+        connection_id: &str,
+        binding: CallBinding,
+        classification: ExecutionClassification,
+        error: String,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.governance
+            .authorize_and_execute_bound(
+                "execute_script",
+                Some(connection_id),
+                classification,
+                binding,
+                move || async move { Err(error.into_error_data()) },
+            )
+            .await
+    }
+
     /// Authorizes one attempt at a script with its binding and, when allowed,
     /// runs it. A read-only refusal from the driver is returned as
     /// [`ScriptAttempt::ReadOnlyRefused`] instead of an error, so the caller
@@ -393,6 +436,7 @@ impl DbFluxServer {
     ) -> ScriptAttempt {
         let BoundScript {
             state,
+            connection,
             content,
             language,
             connection_id,
@@ -400,7 +444,6 @@ impl DbFluxServer {
         } = script;
         let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let handler_refusal = refusal.clone();
-        let handler_connection_id = connection_id.clone();
 
         let result = governance
             .authorize_and_execute_bound(
@@ -411,8 +454,8 @@ impl DbFluxServer {
                 move || async move {
                     let outcome = Self::execute_script_impl(
                         state,
+                        connection,
                         &content,
-                        &handler_connection_id,
                         &language,
                         classification,
                         read_only,
@@ -1082,10 +1125,12 @@ impl DbFluxServer {
         classify_query_for_governance(language, content, service)
     }
 
-    async fn profile_query_language(
+    /// The query language of the profile's driver and whether it enforces
+    /// read-only execution, known without connecting.
+    async fn profile_driver_rating(
         state: &ServerState,
         connection_id: &str,
-    ) -> Option<QueryLanguage> {
+    ) -> Option<(QueryLanguage, bool)> {
         let profile_id = uuid::Uuid::parse_str(connection_id).ok()?;
         let driver_id = state
             .profile_manager
@@ -1094,17 +1139,20 @@ impl DbFluxServer {
             .find_by_id(profile_id)?
             .driver_id();
 
-        state
-            .driver_registry
-            .get(&driver_id)
-            .map(|driver| driver.metadata().query_language.clone())
+        state.driver_registry.get(&driver_id).map(|driver| {
+            let metadata = driver.metadata();
+            (
+                metadata.query_language.clone(),
+                metadata.enforces_read_only(),
+            )
+        })
     }
 
     #[allow(dead_code)]
     async fn execute_script_impl(
         state: ServerState,
+        connection: Option<Arc<dyn Connection>>,
         content: &str,
-        connection_id: &str,
         language: &QueryLanguage,
         classification: dbflux_policy::ExecutionClassification,
         read_only: ReadOnlyEnforcement,
@@ -1121,15 +1169,10 @@ impl DbFluxServer {
             | QueryLanguage::Cypher
             | QueryLanguage::InfluxQuery
             | QueryLanguage::Flux => {
-                // Execute as query
-                Self::execute_query_content(
-                    state,
-                    connection_id,
-                    content,
-                    classification,
-                    read_only,
-                )
-                .await
+                state.refuse_if_closing()?;
+                let connection = connection.ok_or("The script has no rated connection")?;
+
+                run_script_query(connection, content, classification, read_only).await
             }
             QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash => Err(
                 "Script language not supported for execution (only database queries)".to_string(),
@@ -1138,19 +1181,6 @@ impl DbFluxServer {
                 Err("Custom language not supported for execution".to_string())
             }
         }
-    }
-
-    #[allow(dead_code)]
-    async fn execute_query_content(
-        state: ServerState,
-        connection_id: &str,
-        query: &str,
-        classification: dbflux_policy::ExecutionClassification,
-        read_only: ReadOnlyEnforcement,
-    ) -> Result<ScriptOutcome, String> {
-        let conn = Self::get_or_connect(state, connection_id).await?;
-
-        run_script_query(conn, query, classification, read_only).await
     }
 }
 
