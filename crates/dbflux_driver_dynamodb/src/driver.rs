@@ -31,9 +31,9 @@ use dbflux_core::{
     DriverCapabilities, DriverFormDef, DriverLimits, DriverMetadata, EditorDiagnostic,
     EditorLanguageProfile, ExecutionClassification, FieldInfo, FormFieldKind, FormSection, FormTab,
     FormValues, FormattedError, Icon, IndexData, IndexDirection, KeyValueConnection,
-    LanguageService, MutationCapabilities, Pagination, PaginationStyle, QueryCapabilities,
-    QueryErrorFormatter, QueryGenerator, QueryLanguage, QueryRequest, QueryResult,
-    RelationalConnection, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind,
+    LanguageService, LocalAccess, MutationCapabilities, Pagination, PaginationStyle,
+    QueryCapabilities, QueryErrorFormatter, QueryGenerator, QueryLanguage, QueryRequest,
+    QueryResult, RelationalConnection, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind,
     SchemaSnapshot, SemanticFieldRef, SemanticFilter, SemanticPlan, SemanticPlanKind,
     SemanticRequest, SqlDialect, TableInfo, TextPosition, TextPositionRange,
     TransactionCapabilities, TransferFamily, ValidationResult, Value, WhereOperator, field,
@@ -485,6 +485,15 @@ impl DbDriver for DynamoDriver {
 
     fn form_definition(&self) -> &DriverFormDef {
         &DYNAMODB_FORM
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("endpoint")
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|_| ("endpoint", LocalAccess::CustomEndpoint))
+            .into_iter()
+            .collect()
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {

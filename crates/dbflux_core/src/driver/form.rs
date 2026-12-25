@@ -243,6 +243,55 @@ pub enum FieldExportTransform {
     },
 }
 
+/// How filling a connection field reaches this machine beyond the server the
+/// connection names. A value that arrives with an import needs the user's
+/// permission before it is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAccess {
+    /// Its content runs or loads something when the connection opens. A driver
+    /// declares it by placing the field in a `FormSectionIcon::Startup` section.
+    RunsOnConnect,
+    /// It names an auth profile whose credentials this machine holds.
+    AuthProfile,
+    /// Connecting signs in with credentials this machine holds (the AWS SDK
+    /// chain or a named profile, a workload identity, a Kerberos ticket).
+    MachineCredentials,
+    /// It replaces a cloud service endpoint, which then receives requests signed
+    /// with credentials of this machine.
+    CustomEndpoint,
+    /// It is a file path that is not an ordinary local file: a scheme, a remote
+    /// URL or a network share.
+    NotALocalFile,
+}
+
+/// Whether Windows may open `path` by signing in to another host with the
+/// user's credentials: a network share (`\\host\share`, `//host/share`) or a
+/// device path (`\\?\`, `\\.\`, `\??\`), which can name one in many ways.
+///
+/// The only device path that counts as local is a drive (`\\?\C:\file`) without
+/// `..`, because `\\.\C:\..\UNC\host\share` leaves the drive.
+pub fn is_network_share_path(path: &str) -> bool {
+    let normalized = path.trim().replace('/', "\\");
+
+    let device_path = ["\\\\?\\", "\\\\.\\", "\\??\\"]
+        .iter()
+        .find_map(|prefix| normalized.strip_prefix(prefix));
+    let Some(device_path) = device_path else {
+        return normalized.starts_with("\\\\");
+    };
+
+    let starts_with_drive = matches!(
+        device_path.as_bytes(),
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()
+    );
+    // Windows ignores dots and spaces at the end of a component.
+    let leaves_the_drive = device_path
+        .split('\\')
+        .any(|component| component.contains('.') && component.trim_matches(['.', ' ']).is_empty());
+
+    !starts_with_drive || leaves_the_drive
+}
+
 // ---------------------------------------------------------------------------
 // Builder helpers — keep form definitions concise
 // ---------------------------------------------------------------------------
@@ -407,6 +456,26 @@ impl DriverFormDef {
         self.tabs.iter().any(|t| t.id == "ssh")
     }
 
+    /// What filling `field_id` reaches on this machine, if anything.
+    pub fn local_access(&self, field_id: &str) -> Option<LocalAccess> {
+        let (section, field) =
+            self.tabs
+                .iter()
+                .flat_map(|tab| &tab.sections)
+                .find_map(|section| {
+                    let field = section.fields.iter().find(|field| field.id == field_id)?;
+                    Some((section, field))
+                })?;
+
+        if section.icon == Some(FormSectionIcon::Startup) {
+            Some(LocalAccess::RunsOnConnect)
+        } else if matches!(field.kind, FormFieldKind::AuthProfileRef { .. }) {
+            Some(LocalAccess::AuthProfile)
+        } else {
+            None
+        }
+    }
+
     pub fn uses_file_form(&self) -> bool {
         self.tabs
             .iter()
@@ -427,6 +496,41 @@ impl DriverFormDef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_shares_are_recognised_in_every_spelling() {
+        for path in [
+            r"\\host\share",
+            "//host/share",
+            r"\??\UNC\host\share",
+            r"\??\unc\host\share",
+            "/??/Unc/host/share",
+            r"\\?\UNC\host\share",
+            r"\\?\C",
+            r"\\.\C:\..\UNC\host\share",
+            r"\\?\C:\..\..\UNC\host\share",
+            r"\\.\C:\.. \UNC\host\share",
+            r"\\.\C:\..\GLOBALROOT\Device\Mup\host\share",
+            "//./C:/../UNC/host/share",
+            r"\??\C:\..\UNC\host\share",
+            r"\??\GLOBAL\UNC\host\share",
+            r"\??\GLOBALROOT\Device\Mup\host\share",
+        ] {
+            assert!(is_network_share_path(path), "{path}");
+        }
+        for path in [
+            r"\??\C:\x.db",
+            r"\\?\C:\a..b\.config\x.db",
+            r"C:\..\x.db",
+            r"\\?\C:\x.db",
+            r"\\.\d:\x.db",
+            "//?/C:/x.db",
+            "/tmp/x.db",
+            r"C:\x.db",
+        ] {
+            assert!(!is_network_share_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn dynamic_select_round_trips_via_serde() {

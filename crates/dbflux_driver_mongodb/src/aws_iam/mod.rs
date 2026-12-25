@@ -18,6 +18,31 @@ pub(super) fn requested(uri: &str) -> bool {
     })
 }
 
+/// Whether connecting with `uri` signs in with an identity this machine holds.
+/// It reads the URI as the client does; one the client refuses counts when it
+/// names such a mechanism.
+pub(super) fn uses_machine_credentials(uri: &str) -> bool {
+    const MECHANISMS: [&str; 3] = ["MONGODB-AWS", "MONGODB-OIDC", "GSSAPI"];
+
+    if requested(uri) {
+        return true;
+    }
+    match ConnectionString::parse(uri) {
+        Ok(parsed) => parsed
+            .credential
+            .and_then(|credential| credential.mechanism)
+            .is_some_and(|mechanism| MECHANISMS.contains(&mechanism.as_str())),
+        Err(_) => {
+            let decoded = urlencoding::decode(uri)
+                .map(|decoded| decoded.to_ascii_uppercase())
+                .unwrap_or_else(|_| uri.to_ascii_uppercase());
+            MECHANISMS
+                .iter()
+                .any(|mechanism| decoded.contains(mechanism))
+        }
+    }
+}
+
 pub(super) fn profile_uri(profile: &ConnectionProfile) -> Option<&str> {
     match &profile.config {
         DbConfig::MongoDB {

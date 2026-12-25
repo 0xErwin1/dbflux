@@ -117,6 +117,7 @@ consumidores usan este kind semántico; no lo infieren de un driver ID ni de
   embeberlos en los valores de formulario persistidos.
 - [ ] Implementa el parseo/construcción de URI o los overrides de campos de
   export solo cuando aplique.
+- [ ] Implementa `imported_local_access()` cuando un valor del formulario pueda llegar a esta máquina o a sus credenciales (un esquema en una ruta de archivo, una opción de inicio de sesión con identidad, un endpoint de nube). Lista cada uno de esos valores, pueda el controlador leerlo o no; debe ser pura. La importación descarta esos valores salvo que el usuario los permita.
 
 ### 4. Conexiones, errores y resultados
 

@@ -75,6 +75,7 @@ Base de datos embebida basada en archivos.
 
 ## Limitaciones
 
+- Una conexión importada cuya ruta está en un recurso compartido de red (`\\host\share`, o una URI `file:` que nombra otro host) solo la conserva si lo permites en la vista previa de la importación.
 - Driver solo de archivo local; sin transporte de red, túnel SSH, ni modo
   TLS/SSL.
 - El límite de filas solicitado es un tope de retención, no un límite del

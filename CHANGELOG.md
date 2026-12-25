@@ -24,6 +24,10 @@ All notable changes to DBFlux will be documented in this file.
 - S3: opening an object in an external application uses a private folder and a safe file name, no longer goes through the Windows command interpreter, and refuses files the system would run as programs
 - Export and import: a schema or table name can no longer place an exported file outside the chosen folder or overwrite another table's file, and a manifest entry that is not a plain file name is refused. That includes the few exports made on Linux from tables whose name has a `\`, or a `:` after a single letter
 
+### Security
+
+* **An imported connection asks before it reads local values, runs startup statements or uses credentials on your machine** — A connection bundle could carry references to a local file, a dotenv entry, an environment variable or a secret manager, statements that run on connect (DuckDB Init SQL and DuckLake catalog), a binding to an auth profile, either a local one or one the bundle brings that can name credentials on your machine, or values that the driver says reach this machine or its credentials (a DuckDB or SQLite path that is not an ordinary local file, PostgreSQL RDS IAM, MongoDB AWS, OIDC or Kerberos sign-in, a custom AWS endpoint). Paths of certificates, keys and local database files are imported without asking. The import preview now lists them with one checkbox per connection, unchecked by default. Without it the connection is imported without them, whatever the driver requires, and the result lists the fields left empty, the driver defaults used and the references it could not read. Entries that shared an id in a bundle are now stored separately, and what you typed for one bundle is cleared when you load another. See `docs/CONNECTIONS.md` § Importing a connection bundle.
+
 ## [0.13.0] - 2026-12-24
 
 ### Added

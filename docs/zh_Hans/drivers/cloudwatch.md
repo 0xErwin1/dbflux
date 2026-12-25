@@ -35,6 +35,7 @@ AWS CloudWatch Logs Insights 查询，源上下文由编辑器管理。
 
 ## 限制
 
+- 导入的连接只有在导入预览中获得你的允许，才会保留命名配置文件或自定义端点，因为发往该端点的请求会用 AWS 凭据签名。
 - `execute` 在分派前，对语句超时以及指标查询上的行数上限返回 `NotSupported`。大于 10,000 的 Logs Insights 行数上限最多保留 10,000 行，即一页 `GetQueryResults` 的大小。不带行数上限的查询最多返回 1000 行，且从不标记为已截断。没有默认超时，也不保证服务端工作量受到限制。
 - `profile` 字段（AWS 具名配置文件）是一个 `AuthProfileRef` 表单字段。通用的可移植性接缝（`DbDriver::export_field_hint`）把所有 `AuthProfileRef` 字段映射为 `RequiredOnImport`，因此该字段值不会出现在任何导出的包中，接收方必须在导入时提供或创建匹配的认证配置文件。无需为此做针对特定驱动程序的覆盖。
 - 未实现查询取消；`cancel()` 返回 `NotSupported`。

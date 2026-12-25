@@ -22,10 +22,11 @@ use dbflux_core::{
     BucketSizeEstimate, Connection, ConnectionExt, ConnectionProfile, DatabaseCategory, DbConfig,
     DbDriver, DbError, DbKind, DeploymentClass, DocumentConnection, DriverCapabilities,
     DriverFormDef, DriverMetadata, FormFieldKind, FormSection, FormTab, FormValues, Icon,
-    KeyValueConnection, ObjectListingPage, ObjectMetadata, ObjectStoreConnection, ObjectSummary,
-    ObjectVersionSummary, PresignMethod, PublicAccessStatus, QueryHandle, QueryLanguage,
-    QueryRequest, QueryResult, RelationalConnection, RootSectionSource, SchemaLoadingStrategy,
-    SchemaSnapshot, SqlDialect, TransferFamily, VersioningStatus, field, field_required,
+    KeyValueConnection, LocalAccess, ObjectListingPage, ObjectMetadata, ObjectStoreConnection,
+    ObjectSummary, ObjectVersionSummary, PresignMethod, PublicAccessStatus, QueryHandle,
+    QueryLanguage, QueryRequest, QueryResult, RelationalConnection, RootSectionSource,
+    SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, TransferFamily, VersioningStatus, field,
+    field_required,
 };
 
 use crate::error_formatter::{
@@ -185,6 +186,15 @@ impl DbDriver for S3Driver {
 
     fn secret_field_label(&self, _values: &FormValues) -> Option<String> {
         Some("Secret Access Key".to_string())
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("endpoint")
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|_| ("endpoint", LocalAccess::CustomEndpoint))
+            .into_iter()
+            .collect()
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {

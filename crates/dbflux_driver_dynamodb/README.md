@@ -30,6 +30,7 @@ AWS DynamoDB driver for DBFlux, built on the [`aws-sdk-dynamodb`](https://crates
 
 ## Limitations
 
+- An imported connection keeps a named profile or a custom endpoint only if you allow it in the import preview, because requests to that endpoint are signed with AWS credentials.
 - The `profile` field (AWS named profile) is an `AuthProfileRef` form field. The generic portability seam (`DbDriver::export_field_hint`) maps all `AuthProfileRef` fields to `RequiredOnImport`, so the field value is omitted from any exported bundle and recipients must supply or create a matching auth profile at import time. No driver-specific override is required.
 - Explicit statement timeouts are rejected before execution, including zero-duration timeouts. Query cancellation is not supported; the driver returns `NotSupported` for cancel requests.
 - The request row limit is not sent as DynamoDB `Limit`, which counts evaluated items. PartiQL `SELECT` and Scan/Query envelopes cut the returned items locally and mark the result truncated only when the limit dropped items; a truncated result carries no pagination token. Writes accept and ignore the limit.

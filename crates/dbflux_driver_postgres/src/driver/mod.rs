@@ -19,7 +19,7 @@ use dbflux_core::{
     DriverMetadata, DropColumnRequest, DropForeignKeyRequest, DropIndexRequest, DropTypeRequest,
     ErrorLocation, ExecutionSourceContext, ExplainRequest, FieldExportTransform, ForeignKeyBuilder,
     ForeignKeyInfo, FormFieldKind, FormSection, FormTab, FormValues, FormattedError, Icon,
-    IndexData, IndexInfo, InstanceCatalog, IsolationLevel, KeyValueConnection,
+    IndexData, IndexInfo, InstanceCatalog, IsolationLevel, KeyValueConnection, LocalAccess,
     MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
     QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
     ReindexRequest, RelationalConnection, RelationalSchema, RenameColumnRequest, RoutineInfo,
@@ -980,6 +980,22 @@ impl DbDriver for PostgresDriver {
 
     fn form_definition(&self) -> &DriverFormDef {
         &POSTGRES_FORM
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        let mut access = Vec::new();
+
+        if values.get("rds_iam").is_some_and(|v| v == "true") {
+            access.push(("rds_iam", LocalAccess::MachineCredentials));
+        }
+        if values
+            .get("uri")
+            .is_some_and(|uri| RdsIamEndpoint::requested_in_uri(uri))
+        {
+            access.push(("uri", LocalAccess::MachineCredentials));
+        }
+
+        access
     }
 
     fn export_field_transform(&self, field_id: &str, values: &FormValues) -> FieldExportTransform {
@@ -7430,6 +7446,46 @@ mod tests {
 
     use super::{POSTGRES_FORM, SentStatement, sent_byte_position};
     use postgres::error::ErrorPosition;
+
+    #[test]
+    fn rds_iam_is_listed_on_import_and_other_uris_are_quiet() {
+        use dbflux_core::{DbDriver as _, LocalAccess};
+
+        let listed = |field: &str, value: &str| {
+            let values = std::collections::HashMap::from([(field.to_string(), value.to_string())]);
+            super::PostgresDriver::new().imported_local_access(&values)
+        };
+        let credentials = |field: &'static str| vec![(field, LocalAccess::MachineCredentials)];
+
+        assert_eq!(listed("rds_iam", "true"), credentials("rds_iam"));
+        for uri in [
+            "postgres://u@h/d?dbfluxAuth=rds-iam&awsProfile=work",
+            "postgresql://u@h/d?DBFLUXAUTH=RDS%2DIAM",
+            "not a uri ?dbfluxAuth=rds-iam",
+        ] {
+            assert_eq!(listed("uri", uri), credentials("uri"), "{uri}");
+        }
+        for uri in [
+            "postgres://u@h/d",
+            "postgres://u@h/d?sslrootcert=/tmp/ca.pem&sslkey=/tmp/k.pem",
+            "host=h user=u",
+        ] {
+            assert!(listed("uri", uri).is_empty(), "{uri}");
+        }
+    }
+
+    /// Why `service` and `passfile` need no import permission: the client that
+    /// reads a connection string refuses them.
+    #[test]
+    fn the_client_refuses_service_and_password_files() {
+        for uri in [
+            "postgres://u@h/d?service=mine",
+            "postgres://u@h/d?passfile=/tmp/pgpass",
+            "host=h service=mine",
+        ] {
+            assert!(uri.parse::<postgres::Config>().is_err(), "{uri}");
+        }
+    }
 
     #[test]
     fn an_original_position_becomes_a_byte_offset_in_the_sent_text() {

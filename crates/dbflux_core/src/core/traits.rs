@@ -9,9 +9,9 @@ use crate::{
     ConnectionProfile, CrudResult, CustomTypeInfo, DatabaseInfo, DbConfig, DbError, DbKind,
     DbSchemaInfo, DescribeRequest, DocumentDelete, DocumentInsert, DocumentUpdate,
     DriverCapabilities, DriverFormDef, DriverMetadata, EventPage, EventQuery, ExplainRequest,
-    ExportFieldHint, FormFieldKind, FormValues, LanguageService, NoOpCodeGenerator, QueryHandle,
-    QueryLanguage, QueryRequest, QueryResult, RelationRef, RoutineInfo, RowDelete, RowInsert,
-    RowPatch, SchemaColumnInfo, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaSnapshot,
+    ExportFieldHint, FormFieldKind, FormValues, LanguageService, LocalAccess, NoOpCodeGenerator,
+    QueryHandle, QueryLanguage, QueryRequest, QueryResult, RelationRef, RoutineInfo, RowDelete,
+    RowInsert, RowPatch, SchemaColumnInfo, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaSnapshot,
     SemanticPlan, SemanticPlanner, SemanticRequest, SqlDialect, SqlGenerationRequest,
     SqlLanguageService, TableAlterPlanner, TableBrowseRequest, TableCountRequest,
     TableCreationMetadata, TableInfo, Value, ViewInfo,
@@ -418,6 +418,20 @@ pub trait DbDriver: Send + Sync {
     ///
     /// Used when loading a saved connection profile into the form.
     fn extract_values(&self, config: &crate::DbConfig) -> FormValues;
+
+    /// The values of an imported connection that reach this machine or its
+    /// credentials beyond the server they name, with the way each does.
+    ///
+    /// The import asks before keeping them and drops them otherwise. Fields the
+    /// form already declares (a `FormSectionIcon::Startup` section or an
+    /// `AuthProfileRef`) need no entry, and neither do the paths of
+    /// certificates, keys and plain database files.
+    ///
+    /// Must be pure (no I/O, no network, no file access) and fail closed: a
+    /// value the driver cannot read is listed when it may carry such access.
+    fn imported_local_access(&self, _values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        Vec::new()
+    }
 
     /// Returns how a single form field value should travel in an export bundle.
     ///

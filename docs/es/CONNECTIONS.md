@@ -543,15 +543,47 @@ lista antes de guardar nada:
   paquete siempre se importa **desactivado**, diga lo que diga el paquete. No se
   ejecuta nada hasta que lo leas y lo actives en la pestaña Hooks de la
   conexión.
-- Las **referencias de valores** se listan por conexión con el campo que
-  rellenan, su origen (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` o
-  `literal`) y lo que leen: la variable, la ruta del archivo, la clave de dotenv
-  o el proveedor y el localizador. Al conectar, cada una se lee en esta máquina,
-  y la referencia que rellena la contraseña se envía al host que usa la
-  conexión, que la vista previa muestra cuando el paquete lo fija.
+- Las **referencias de valores** que leen fuera del paquete (`env`, `file`,
+  `dotenv`, `secret`, `parameter` y `auth`) se listan por conexión con el campo
+  que rellenan y lo que leen: la variable, la ruta del archivo, la clave de
+  dotenv o el proveedor y el localizador. Una conexión permitida lee cada una en
+  esta máquina al conectar, y la referencia que rellena la contraseña se envía
+  al host que usa la conexión, que la vista previa muestra cuando el paquete lo
+  fija.
+- Los **campos que se ejecutan al conectar**, como Init SQL y el catálogo
+  DuckLake de DuckDB, se listan con su texto, recortado si es largo. El
+  controlador declara cuáles son.
+- Los **valores que llegan a esta máquina o a sus credenciales** se listan con
+  la forma en que lo hacen. Los declara cada controlador: una ruta de base de
+  datos de DuckDB que no sea un archivo local común (`ducklake:`, `md:`,
+  `https://`, `s3://`, un recurso compartido de red), una ruta de SQLite en un
+  recurso compartido de red, RDS IAM de PostgreSQL (la casilla, o
+  `dbfluxAuth=rds-iam` en una URI), el inicio de sesión `MONGODB-AWS`,
+  `MONGODB-OIDC` y `GSSAPI` de MongoDB, y un endpoint personalizado de los
+  controladores de DynamoDB, CloudWatch Logs, S3 y AWS Secrets Manager. Las
+  rutas de certificados, claves y archivos de base de datos locales no se
+  listan.
+- Se listan los **perfiles de autenticación** que el paquete vincula por sí
+  mismo: uno local nombrado en un campo de la conexión, en los ajustes de acceso
+  o como referencia, y uno que trae el propio paquete, mostrado con su proveedor
+  y sus ajustes, porque puede nombrar credenciales que ya están en esta máquina.
+  El perfil del paquete se importa en ambos casos y no hace nada hasta que algo
+  lo usa. Un perfil que eliges tú en el diálogo de importación no necesita otro
+  permiso.
 
-Importa solo paquetes de personas de confianza y lee la vista previa antes de
-continuar.
+Debajo de cada lista, una casilla permite que esa conexión los use. Está
+desmarcada por defecto. Una conexión que no permitas se importa igualmente, sin
+ninguno de ellos, y el resultado lista lo que cambió: los campos que quedaron
+vacíos, los campos que tomaron el valor predeterminado del controlador (como un
+puerto) y las referencias que DBFlux no pudo leer. Completa lo que necesites en
+el Connection Manager antes de conectar. Los valores literales de otros campos
+no se ven afectados, salvo que el controlador los rechace sin los que se
+dejaron fuera: entonces también quedan vacíos y se listan.
+
+Una conexión cuyo controlador no está instalado no se importa.
+
+Permite esto solo en paquetes de personas de confianza y lee la vista previa
+antes de continuar.
 
 ---
 

@@ -35,6 +35,7 @@ AWS CloudWatch Logs driver for DBFlux, built on the [`aws-sdk-cloudwatchlogs`](h
 
 ## Limitations
 
+- An imported connection keeps a named profile or a custom endpoint only if you allow it in the import preview, because requests to that endpoint are signed with AWS credentials.
 - `execute` rejects a statement timeout, and a row limit on metric queries, with `NotSupported` before dispatch. A Logs Insights row limit above 10,000 keeps at most 10,000 rows, the size of one `GetQueryResults` page. Queries without a row limit return at most 1000 rows and are never marked truncated. There is no default timeout or guarantee on server-side work.
 - The `profile` field (AWS named profile) is an `AuthProfileRef` form field. The generic portability seam (`DbDriver::export_field_hint`) maps all `AuthProfileRef` fields to `RequiredOnImport`, so the field value is omitted from any exported bundle and recipients must supply or create a matching auth profile at import time. No driver-specific override is required.
 - Query cancellation is not implemented; `cancel()` returns `NotSupported`.

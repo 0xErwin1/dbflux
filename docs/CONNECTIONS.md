@@ -507,9 +507,9 @@ variables in paths, so enter the expanded absolute path.
 ## Importing a connection bundle
 
 **Import connections** in the Connection Manager reads a connection bundle
-file. A bundle can carry hooks and value references, and both act on your
-machine when you connect, so the import preview lists them before anything is
-saved:
+file. A bundle can carry hooks, value references, statements and auth bindings
+that act on your machine when you connect, so the import preview lists them
+before anything is saved:
 
 - **Hooks** are listed per connection with their phase and the command and
   arguments they run (or the script or Lua source). For a hook whose script or
@@ -517,15 +517,43 @@ saved:
   contents: open that file and read it before you enable the hook. A hook from a
   bundle is always imported **disabled**, whatever the bundle says. Nothing runs
   until you read it and enable it in the connection's Hooks tab.
-- **Value references** are listed per connection with the field they fill, their
-  source (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` or `literal`)
-  and what they read: the variable, the file path, the dotenv key, or the
-  provider and locator. When you connect, each one is read on this machine, and
-  the reference that fills the password is sent to the host the connection uses,
-  which the preview shows when the bundle fixes it.
+- **Value references** that read outside the bundle (`env`, `file`, `dotenv`,
+  `secret`, `parameter` and `auth`) are listed per connection with the field
+  they fill and what they read: the variable, the file path, the dotenv key, or
+  the provider and locator. An allowed connection reads each one on this
+  machine when it connects, and the reference that fills the password is sent to
+  the host the connection uses, which the preview shows when the bundle fixes
+  it.
+- **Fields that run on connect**, such as DuckDB's Init SQL and DuckLake
+  catalog, are listed with their text, shortened when it is long. The driver
+  declares which fields these are.
+- **Values that reach this machine or its credentials** are listed with the way
+  they do. Each driver declares them: a DuckDB database path that is not an
+  ordinary local file (`ducklake:`, `md:`, `https://`, `s3://`, a network
+  share), a SQLite path on a network share, PostgreSQL RDS IAM (the checkbox, or
+  `dbfluxAuth=rds-iam` in a URI), MongoDB `MONGODB-AWS`, `MONGODB-OIDC` and
+  `GSSAPI` sign-in, and a custom endpoint of the DynamoDB, CloudWatch Logs, S3
+  and AWS Secrets Manager drivers. Paths of certificates, keys and local
+  database files are not listed.
+- **Auth profiles** the bundle binds by itself are listed: a local one named in
+  a connection field, in the access settings or as a reference, and one the
+  bundle brings, shown with its provider and settings, because it can name
+  credentials already on this machine. The bundle's auth profile is imported
+  either way and does nothing until something uses it. A profile you pick
+  yourself in the import dialog needs no further permission.
 
-Import only bundles from people you trust, and read the preview before you
-continue.
+Under each list, a checkbox allows that connection to use them. It is unchecked
+by default. A connection you do not allow is still imported, without any of
+them, and the result lists what changed: the fields left empty, the fields set
+to a driver default instead (such as a port), and references DBFlux could not
+read. Fill what you need in the Connection Manager before you connect. Literal
+values in other fields are not affected, unless the driver refuses them without
+the ones left out: those are then left empty too, and listed.
+
+A connection whose driver is not installed is not imported.
+
+Allow this only for bundles from people you trust, and read the preview before
+you continue.
 
 ---
 
