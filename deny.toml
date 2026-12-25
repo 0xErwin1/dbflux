@@ -1,7 +1,7 @@
 # cargo-deny configuration. The "Supply-chain advisories" job of style.yml fails
 # on any error reported here: a known vulnerability, an unsound crate, an
-# unmaintained direct dependency, or a license that is not in the list below. Yanked and duplicate crates
-# only warn.
+# unmaintained direct dependency, or a license that is not in the list below.
+# Yanked and duplicate crates only warn.
 #
 # When the job fails on an advisory:
 #   1. Update the crate (`cargo update -p <crate>`) if a patched version fits.
