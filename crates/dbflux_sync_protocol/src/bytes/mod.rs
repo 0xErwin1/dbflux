@@ -150,6 +150,13 @@ fixed_bytes!(
     32
 );
 
+fixed_bytes!(
+    /// What `introduce_key` says about the bytes of its key (README "Key
+    /// commitment").
+    KeyCommitment,
+    32
+);
+
 variable_bytes!(
     /// Sealed bytes including their 16-byte tag.
     Ciphertext

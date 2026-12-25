@@ -1,6 +1,6 @@
 use dbflux_sync_protocol::{
-    AccountId, Author, DeviceEntry, DeviceId, Hash, Head, KeyId, KeyPurpose, KeyRecipient, KeyWrap,
-    PublicKey, Signature, SpaceId, Suite, WrappedKey,
+    AccountId, Author, DeviceEntry, DeviceId, Hash, Head, KeyCommitment, KeyId, KeyPurpose,
+    KeyRecipient, KeyWrap, PublicKey, Signature, SpaceId, Suite, WrappedKey,
 };
 use uuid::Uuid;
 
@@ -12,6 +12,7 @@ use crate::{
     random::tests::Script,
     recovery::RecoveryKeys,
     space_key::{AuditKey, RecordIdsKey, RecordsKey, SpaceKey},
+    wiped::Wiped,
 };
 
 fn uuid(byte: u8) -> Uuid {
@@ -93,6 +94,12 @@ fn to_recovery(key: &SpaceKey, recovery: &RecoveryKeys) -> KeyWrap {
     )
 }
 
+fn commitment_of(key: &SpaceKey) -> KeyCommitment {
+    key.commitment(&space_id()).unwrap()
+}
+
+/// The commitment the chain holds for the key a test wraps. A wrap that is
+/// refused earlier gets it too, so the refusal is not about the commitment.
 fn records_key() -> SpaceKey {
     SpaceKey::Records(RecordsKey::generate().unwrap())
 }
@@ -144,7 +151,7 @@ fn a_key_of_every_purpose_is_opened_by_its_device() {
         SpaceKey::RecordIds(RecordIdsKey::generate().unwrap()),
     ] {
         let opened = keys
-            .unwrap_key(&space_id(), &to_device(&key, &entry))
+            .unwrap_key(&space_id(), &to_device(&key, &entry), &commitment_of(&key))
             .unwrap();
 
         assert_eq!(opened.purpose(), key.purpose());
@@ -158,7 +165,11 @@ fn a_wrap_to_recovery_is_opened_by_the_phrase() {
     let recovery = recovery();
     let key = records_key();
     let opened = recovery
-        .unwrap_key(&space_id(), &to_recovery(&key, &recovery))
+        .unwrap_key(
+            &space_id(),
+            &to_recovery(&key, &recovery),
+            &commitment_of(&key),
+        )
         .unwrap();
 
     assert_eq!(opened.key_id(), key.key_id());
@@ -218,20 +229,25 @@ fn another_recipient_cannot_open() {
     let recovery_wrap = to_recovery(&key, &phrase_keys);
 
     assert_eq!(
-        other_keys.unwrap_key(&space_id(), &wrap).err(),
+        other_keys
+            .unwrap_key(&space_id(), &wrap, &commitment_of(&key))
+            .err(),
         Some(Error::Decryption)
     );
     assert_eq!(
-        keys.unwrap_key(&space_id(), &recovery_wrap).err(),
+        keys.unwrap_key(&space_id(), &recovery_wrap, &commitment_of(&key))
+            .err(),
         Some(Error::WrongRecipient)
     );
     assert_eq!(
-        phrase_keys.unwrap_key(&space_id(), &wrap).err(),
+        phrase_keys
+            .unwrap_key(&space_id(), &wrap, &commitment_of(&key))
+            .err(),
         Some(Error::WrongRecipient)
     );
     assert_eq!(
         other_phrase_keys
-            .unwrap_key(&space_id(), &recovery_wrap)
+            .unwrap_key(&space_id(), &recovery_wrap, &commitment_of(&key))
             .err(),
         Some(Error::WrongRecipient)
     );
@@ -240,7 +256,9 @@ fn another_recipient_cannot_open() {
 #[test]
 fn a_wrap_opened_as_something_else_than_it_says_fails() {
     let (keys, entry) = device();
-    let wrap = to_device(&records_key(), &entry);
+    let key = records_key();
+    let wrap = to_device(&key, &entry);
+    let commitment = commitment_of(&key);
     let mut cases = Vec::new();
 
     for (name, position) in [("encapsulated key", 0), ("ciphertext", 32), ("tag", 79)] {
@@ -279,25 +297,27 @@ fn a_wrap_opened_as_something_else_than_it_says_fails() {
     cases.push(("space head", changed));
 
     for (name, changed) in cases {
-        let result = keys.unwrap_key(&space_id(), &changed);
+        let result = keys.unwrap_key(&space_id(), &changed, &commitment);
         assert_eq!(result.err(), Some(Error::Decryption), "{name}");
     }
 
-    let other_space = keys.unwrap_key(&SpaceId::new(uuid(0x12)), &wrap);
+    let other_space = keys.unwrap_key(&SpaceId::new(uuid(0x12)), &wrap, &commitment);
     assert_eq!(other_space.err(), Some(Error::Decryption));
 }
 
 #[test]
 fn a_wrapped_key_of_another_length_is_refused() {
     let (keys, entry) = device();
-    let wrap = to_device(&records_key(), &entry);
+    let key = records_key();
+    let wrap = to_device(&key, &entry);
+    let commitment = commitment_of(&key);
 
     for length in [1, 79, 81] {
         let mut changed = wrap.clone();
         let mut bytes = changed.wrapped.as_bytes().to_vec();
         bytes.resize(length, 0);
         changed.wrapped = WrappedKey::new(bytes);
-        let result = keys.unwrap_key(&space_id(), &changed);
+        let result = keys.unwrap_key(&space_id(), &changed, &commitment);
 
         assert_eq!(result.err(), Some(Error::WrappedKeyLength), "{length}");
     }
@@ -305,7 +325,7 @@ fn a_wrapped_key_of_another_length_is_refused() {
     let mut empty = wrap;
     empty.wrapped = WrappedKey::new(Vec::new());
     assert_eq!(
-        keys.unwrap_key(&space_id(), &empty).err(),
+        keys.unwrap_key(&space_id(), &empty, &commitment).err(),
         Some(Error::Protocol(
             dbflux_sync_protocol::Error::WrappedKeyEmpty
         ))
@@ -367,4 +387,69 @@ fn a_failure_of_the_randomness_is_an_error() {
     );
 
     assert_eq!(result.err(), Some(Error::Randomness));
+}
+
+/// The commitments that are not the one of `key` in this space.
+fn wrong_commitments(key: &RecordsKey) -> Vec<(&'static str, KeyCommitment)> {
+    let bytes = || {
+        let mut copy = Wiped::zeroed();
+        *copy.expose_mut() = *key.bytes();
+        copy
+    };
+    let own = key.commitment(&space_id()).unwrap();
+    let mut changed = *own.as_bytes();
+    changed[31] ^= 1;
+
+    vec![
+        ("changed byte", KeyCommitment::new(changed)),
+        (
+            "another key",
+            RecordsKey::generate()
+                .unwrap()
+                .commitment(&space_id())
+                .unwrap(),
+        ),
+        (
+            "another key id",
+            RecordsKey::from_parts(KeyId::new(uuid(9)), bytes())
+                .commitment(&space_id())
+                .unwrap(),
+        ),
+        (
+            "another space",
+            key.commitment(&SpaceId::new(uuid(0x12))).unwrap(),
+        ),
+        (
+            "another purpose",
+            AuditKey::from_parts(key.key_id(), bytes())
+                .commitment(&space_id())
+                .unwrap(),
+        ),
+    ]
+}
+
+#[test]
+fn a_key_that_does_not_match_the_commitment_is_not_given() {
+    let (keys, entry) = device();
+    let phrase_keys = recovery();
+    let records = RecordsKey::generate().unwrap();
+    let wrong = wrong_commitments(&records);
+    let key = SpaceKey::Records(records);
+    let wrap = to_device(&key, &entry);
+    let recovery_wrap = to_recovery(&key, &phrase_keys);
+
+    for (name, commitment) in wrong {
+        assert_eq!(
+            keys.unwrap_key(&space_id(), &wrap, &commitment).err(),
+            Some(Error::CommitmentMismatch),
+            "device, {name}"
+        );
+        assert_eq!(
+            phrase_keys
+                .unwrap_key(&space_id(), &recovery_wrap, &commitment)
+                .err(),
+            Some(Error::CommitmentMismatch),
+            "recovery, {name}"
+        );
+    }
 }

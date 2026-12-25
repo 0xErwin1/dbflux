@@ -159,3 +159,37 @@ fn debug_shows_nothing_but_the_type() {
 
     assert_eq!(format!("{key:?}"), "RecordIds(RecordIdsKey(redacted))");
 }
+
+// Computed with Python's `hmac`, `hashlib` and `struct`, as the keys above,
+// with `info` = label, space id, key id and purpose.
+#[test]
+fn the_commitment_of_a_key_is_derived_under_its_label_space_key_id_and_purpose() {
+    let cases = [
+        (
+            SpaceKey::Records(RecordsKey::from_parts(key_id(0x33), bytes())),
+            "0a37d6c92920e566859314e18d114a3da23e36ab07f62f45291d32a0cdd36ca0",
+        ),
+        (
+            SpaceKey::Audit(AuditKey::from_parts(key_id(0x33), bytes())),
+            "a86e7e14210eb26ab0973a085d82fee5165a09e29e71784b0f44e16a884c2f89",
+        ),
+        (
+            SpaceKey::RecordIds(ids_key(0x33)),
+            "979b8be1b23d23c52c06ca56f236d6e2483091553e1ac995eab1a6de46623b3c",
+        ),
+    ];
+
+    for (key, expected) in cases {
+        let commitment = key.commitment(&space_id(0x11)).unwrap();
+
+        assert_eq!(hex::encode(commitment.as_bytes()), expected);
+    }
+
+    let typed = RecordsKey::from_parts(key_id(0x33), bytes());
+    assert_eq!(
+        typed.commitment(&space_id(0x11)).unwrap(),
+        SpaceKey::Records(typed)
+            .commitment(&space_id(0x11))
+            .unwrap()
+    );
+}

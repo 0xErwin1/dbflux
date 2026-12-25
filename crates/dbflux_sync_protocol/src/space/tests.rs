@@ -7,7 +7,7 @@
 
 use super::{KeyPurpose, SpaceEntry, SpaceOp, UnsignedSpaceEntry};
 use crate::{
-    AccountId, Author, DeviceId, Error, Hash, KeyId, Signature, SpaceId,
+    AccountId, Author, DeviceId, Error, Hash, KeyCommitment, KeyId, Signature, SpaceId,
     test_support::{
         author, author_bytes, be64, bei64, cat, hash, hex_of, key_id, positional, signature, space,
         string, uuid, uuid_bytes, wire,
@@ -35,7 +35,12 @@ fn introduce(purpose: KeyPurpose) -> SpaceOp {
     SpaceOp::IntroduceKey {
         key_id: key_id(),
         purpose,
+        commitment: commitment(),
     }
+}
+
+fn commitment() -> KeyCommitment {
+    KeyCommitment::new([0x77; 32])
 }
 
 fn retire() -> SpaceOp {
@@ -95,7 +100,7 @@ fn introduce_key_vector_for_every_purpose() {
         (KeyPurpose::Audit, 2),
         (KeyPurpose::RecordIds, 3),
     ] {
-        let op = cat(vec![vec![2], uuid_bytes(0x33), vec![byte]]);
+        let op = cat(vec![vec![2], uuid_bytes(0x33), vec![byte], vec![0x77; 32]]);
         assert_signature_input(&entry(2, introduce(purpose)), body(2, 0x88, op));
     }
 }
@@ -157,8 +162,14 @@ fn every_field_changes_the_signature_input() {
         with_op(SpaceOp::IntroduceKey {
             key_id: KeyId::new(uuid(0x34)),
             purpose: KeyPurpose::Records,
+            commitment: commitment(),
         }),
         with_op(introduce(KeyPurpose::Audit)),
+        with_op(SpaceOp::IntroduceKey {
+            key_id: key_id(),
+            purpose: KeyPurpose::Records,
+            commitment: KeyCommitment::new([0x78; 32]),
+        }),
         // Same key id as the base: only the operation tag tells them apart.
         with_op(retire()),
     ];
@@ -284,7 +295,7 @@ const PREV_JSON: &str = "iIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIg=";
 const SIGNATURE_JSON: &str =
     "ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZg==";
 const CREATE_OP_JSON: &str = "{\"type\":\"create\"}";
-const INTRODUCE_OP_JSON: &str = "{\"type\":\"introduce_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"purpose\":3}";
+const INTRODUCE_OP_JSON: &str = "{\"type\":\"introduce_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\",\"purpose\":3,\"commitment\":\"d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c=\"}";
 const RETIRE_OP_JSON: &str =
     "{\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\"}";
 
@@ -312,7 +323,17 @@ fn json_wire_shapes_are_pinned() {
 #[test]
 fn json_is_strict() {
     let ok = entry_json(2, PREV_JSON, RETIRE_OP_JSON);
+    let introduce_json = entry_json(2, PREV_JSON, INTRODUCE_OP_JSON);
+    let without_commitment = introduce_json.replacen(
+        ",\"commitment\":\"d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c=\"",
+        "",
+        1,
+    );
+    assert_ne!(without_commitment, introduce_json);
+
     let rejected = [
+        without_commitment,
+        introduce_json.replacen("d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c=", "d3d3", 1),
         ok.replacen('{', "{\"x\":1,", 1),
         ok.replacen("\"created_at_ms\":1700000000000,", "", 1),
         ok.replacen("retire_key", "destroy_everything", 1),
@@ -381,6 +402,7 @@ fn distinct_byte_introduce_key_signature_input_vector() {
         op: SpaceOp::IntroduceKey {
             key_id: KeyId::new(id(0x80)),
             purpose: KeyPurpose::Audit,
+            commitment: KeyCommitment::try_from(distinct(0xa0, 32).as_slice()).unwrap(),
         },
         signature: signature(),
     };
@@ -400,7 +422,17 @@ fn distinct_byte_introduce_key_signature_input_vector() {
         "02",
         "808182838485868788898a8b8c8d8e8f",
         "02",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
     );
     let actual = value.signature_input(&SpaceId::new(id(0x90))).unwrap();
     assert_eq!(hex_of(&actual), expected);
+
+    // The same fields under the hash label, then the signature.
+    let hashed = value.hash_input(&SpaceId::new(id(0x90))).unwrap();
+    let fields = &expected[(4 + "dbflux-sync/v1/space-sig".len()) * 2..];
+    let label = "000000196462666c75782d73796e632f76312f73706163652d68617368";
+    assert_eq!(
+        hex_of(&hashed),
+        format!("{label}{fields}{}", "66".repeat(64))
+    );
 }

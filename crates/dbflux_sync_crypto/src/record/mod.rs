@@ -37,6 +37,10 @@ pub struct RecordDraft<'a> {
 pub struct OpenedRecord {
     pub header: RecordHeader,
     pub body: Zeroizing<Vec<u8>>,
+    deleted: bool,
+    /// As it was sealed, for [`RecordCipher::reseal`]. Private, so sealing
+    /// again takes neither other bytes nor changes to the fields above.
+    plaintext: Zeroizing<Vec<u8>>,
 }
 
 impl fmt::Debug for OpenedRecord {
@@ -78,15 +82,57 @@ impl RecordCipher {
             return Err(Error::TombstoneWithBody);
         }
 
-        let mut plaintext = plaintext_of(draft.header, draft.body)?;
-        let mut envelope = UnsignedRecordEnvelope {
-            suite: Suite::V1,
-            record_id: record_id_under(&self.ids, &self.space_id, draft.header)?,
+        let plaintext = plaintext_of(draft.header, draft.body)?;
+        let slot = Slot {
+            header: draft.header,
             version: draft.version,
-            key_id: self.key_id,
             deleted: draft.deleted,
             account_id: draft.account_id,
             device_id: draft.device_id,
+        };
+
+        self.seal_plaintext(entropy, slot, plaintext)
+    }
+
+    /// Seals an opened record again, as a rotation does: the same header and
+    /// body bytes, whatever they hold, under the key of this cipher and a new
+    /// nonce. A tombstone stays one.
+    pub fn reseal(
+        &self,
+        record: &OpenedRecord,
+        version: u64,
+        account_id: AccountId,
+        device_id: DeviceId,
+    ) -> Result<UnsignedRecordEnvelope, Error> {
+        let (header, _) = read_plaintext(&record.plaintext)?;
+        let slot = Slot {
+            header: &header,
+            version,
+            deleted: record.deleted,
+            account_id,
+            device_id,
+        };
+        let plaintext = Zeroizing::new(record.plaintext.to_vec());
+
+        self.seal_plaintext(&mut OsEntropy, slot, plaintext)
+    }
+
+    /// `plaintext` holds `slot.header`, so the record id is the one of its
+    /// header.
+    fn seal_plaintext(
+        &self,
+        entropy: &mut impl Entropy,
+        slot: Slot<'_>,
+        mut plaintext: Zeroizing<Vec<u8>>,
+    ) -> Result<UnsignedRecordEnvelope, Error> {
+        let mut envelope = UnsignedRecordEnvelope {
+            suite: Suite::V1,
+            record_id: record_id_under(&self.ids, &self.space_id, slot.header)?,
+            version: slot.version,
+            key_id: self.key_id,
+            deleted: slot.deleted,
+            account_id: slot.account_id,
+            device_id: slot.device_id,
             nonce: fresh_nonce(entropy)?,
             ciphertext: Ciphertext::new(Vec::new()),
         };
@@ -121,14 +167,7 @@ impl RecordCipher {
             envelope.ciphertext.as_bytes(),
         )?;
 
-        let ([header, body], used) = split_fields::<2>(&plaintext).ok_or(Error::PlaintextLayout)?;
-
-        if used.checked_next_multiple_of(PADDING_BLOCK_BYTES) != Some(plaintext.len()) {
-            return Err(Error::PlaintextLayout);
-        }
-
-        let header: RecordHeader =
-            serde_json::from_slice(header).map_err(|_| Error::RecordHeader)?;
+        let (header, body) = read_plaintext(&plaintext)?;
 
         if envelope.deleted && !body.is_empty() {
             return Err(Error::TombstoneWithBody);
@@ -138,11 +177,37 @@ impl RecordCipher {
             return Err(Error::RecordIdMismatch);
         }
 
+        let body = Zeroizing::new(body.to_vec());
+
         Ok(OpenedRecord {
             header,
-            body: Zeroizing::new(body.to_vec()),
+            body,
+            deleted: envelope.deleted,
+            plaintext,
         })
     }
+}
+
+/// The fields of a new envelope that do not come from the cipher.
+struct Slot<'a> {
+    header: &'a RecordHeader,
+    version: u64,
+    deleted: bool,
+    account_id: AccountId,
+    device_id: DeviceId,
+}
+
+/// The header and body of a padded plaintext, if it follows the layout.
+fn read_plaintext(plaintext: &[u8]) -> Result<(RecordHeader, &[u8]), Error> {
+    let ([header, body], used) = split_fields::<2>(plaintext).ok_or(Error::PlaintextLayout)?;
+
+    if used.checked_next_multiple_of(PADDING_BLOCK_BYTES) != Some(plaintext.len()) {
+        return Err(Error::PlaintextLayout);
+    }
+
+    let header = serde_json::from_slice(header).map_err(|_| Error::RecordHeader)?;
+
+    Ok((header, body))
 }
 
 /// The padded plaintext of a record, refused if its sealed form would exceed

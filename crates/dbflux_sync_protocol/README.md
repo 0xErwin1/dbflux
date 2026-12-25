@@ -66,7 +66,9 @@ cryptography and no I/O, and can be used from another repository.
   with the cutoffs.
 - **Spaces:** which accounts and devices write to which spaces, the ids and
   purposes of keys, when they were introduced and retired, and who wrapped a
-  key to whom.
+  key to whom. Each introduced key comes with its
+  [commitment](#key-commitment), which gives no way to find a key of 32 random
+  bytes.
 - **Records:** opaque record ids, versions, the device behind each version,
   the key that sealed it, which records are written together, which are
   deleted, sizes rounded up by padding, and timestamps.
@@ -186,6 +188,7 @@ Labels:
 | `dbflux-sync/v1/recovery-kem` | Derivation of the recovery KEM key from a phrase |
 | `dbflux-sync/v1/record-key` | Derivation of the key that seals records |
 | `dbflux-sync/v1/record-ids-key` | Derivation of the HMAC key of record ids |
+| `dbflux-sync/v1/key-commitment` | Derivation of the commitment to a space key |
 
 The hash of a message is SHA-256 over its hash input, which is the hash label,
 the fields of its signature input (without the signature label) and then the
@@ -242,7 +245,8 @@ there.
 
 A record body is sealed with XChaCha20-Poly1305 under the key
 [derived](#space-keys) from the records key that `key_id` names, with a random
-24-byte nonce.
+24-byte nonce. Every sealing draws a new nonce, also when a rotation or a retry
+seals the same bytes again.
 
 A record envelope:
 
@@ -274,7 +278,8 @@ or later version.
 body length, the body, then zero bytes up to the next multiple of 256. The
 padding hides the exact size of a body; without it the length of a ciphertext
 reveals, for example, the length of a password. A receiver rejects a plaintext
-whose padding is not zero or whose length fields do not fit.
+whose padding is not zero or whose length fields do not fit, and one with more
+padding than that: it is invalid even if every extra byte is zero.
 
 A ciphertext is therefore the 16-byte tag plus a non-zero multiple of 256
 bytes. A receiver rejects any other length before it tries to open it.
@@ -286,6 +291,11 @@ bytes. A receiver rejects any other length before it tries to open it.
 | `collection` | `string` | Collection name |
 | `local_id` | `string` | Id of the record in its collection, 1 to 128 bytes |
 | `format` | `u32` | Version of the body layout of this collection |
+
+A receiver accepts any JSON form of a header that the strict parser of
+[Wire format](#wire-format) accepts: the order of the fields, white space and
+string escapes are free. A rotation therefore keeps the bytes it found, not the
+ones it would have written.
 
 A tombstone carries its header, so a device learns which local record to
 delete. A client that does not know a collection keeps the record and never
@@ -596,10 +606,15 @@ Operations:
 | Tag | Operation | Fields | Allowed |
 |---|---|---|---|
 | `1` | `create` | none | Only at `seq` 1 |
-| `2` | `introduce_key` | `key_id`, `purpose` (`u8`) | After `seq` 1 |
+| `2` | `introduce_key` | `key_id`, `purpose` (`u8`), `commitment` (`fixed[32]`) | After `seq` 1 |
 | `3` | `retire_key` | `key_id` | After `seq` 1 |
 
 Key purposes: `1` records, `2` audit, `3` record ids.
+
+`commitment` is the [key commitment](#key-commitment) of the key being
+introduced. It is part of the operation, so the signature and the hash of the
+entry cover it. A chain verifier has no key: it takes the 32 bytes as they are
+and hands them to whoever unwraps the key.
 
 **Signature input** (`space-sig`): `space_id`, then the fields above in order,
 without the signature.
@@ -662,6 +677,9 @@ A recipient accepts a wrap only if:
   newest identity chain the recipient has verified;
 - the signature is valid.
 
+A wrap that passes these checks is then opened, and the key inside is used only
+if it matches the [commitment](#key-commitment) of its `key_id`.
+
 Without the signature a server could hand a device a key of its own and read
 everything that device writes afterwards. Without the check for a later
 revocation, a revoked device and a server acting together could do the same
@@ -686,6 +704,29 @@ with `info` = the label, `space_id`, `key_id`:
 A key of one purpose is never used for another. A key that a server moves to
 another space derives nothing that opens anything there. What an audit key
 derives is still a [draft](#draft-audit-stream).
+
+### Key commitment
+
+The `commitment` of `introduce_key` is derived from the space key itself, with
+`info` = `key-commitment`, `space_id`, `key_id`, `purpose` (`u8`). It ties a
+`key_id` to the bytes of one key, so that whoever opens a wrap knows it got the
+key the chain introduced. A space key is 32 random bytes, so the commitment
+gives no way to find it. The server stores it and cannot check it.
+
+A reader that opens a wrap derives the commitment of what it got and compares
+it, in constant time, with that of the entry that introduced `key_id`, before it
+uses or stores the key. On a mismatch it does not use the key, and reports it:
+an enrolled device signed something wrong. A device that holds the right key may
+wrap it again to that recipient, and otherwise it may introduce a new key and
+rotate. If the commitment in the entry is the wrong part, every wrap of that key
+fails and only a new key helps. The record-ids key cannot be replaced, so a
+space whose record-ids commitment is wrong cannot be written to.
+
+A wrap to recovery opens only with the phrase. A client that has the phrase
+opens those wraps and checks each commitment before it trusts that recovery
+holds the keys: when it sets the recovery keys of an account, and when it uses
+them. A device without the phrase cannot check them, so a faulty sender can
+still leave recovery without a key, which shows when the phrase is next used.
 
 ### Recovery phrase
 
@@ -730,6 +771,14 @@ and a `key_id` of 16 bytes `0x33`:
 |---|---|
 | `record-key` | `0c93eba38d81898354904839cbcbdacd83c9c8dd5f993606152f75259f93eeec` |
 | `record-ids-key` | `9addc451c4d3bc1c937d22ee0ceb2200b5679ccd25fd9c34b02012437451e68e` |
+
+The `key-commitment` of the same key, space and key id:
+
+| `purpose` | Commitment |
+|---|---|
+| `1` records | `0a37d6c92920e566859314e18d114a3da23e36ab07f62f45291d32a0cdd36ca0` |
+| `2` audit | `a86e7e14210eb26ab0973a085d82fee5165a09e29e71784b0f44e16a884c2f89` |
+| `3` record ids | `979b8be1b23d23c52c06ca56f236d6e2483091553e1ac995eab1a6de46623b3c` |
 
 Under that record-ids key, the record of collection `connection_profile` and
 local id `primary` in that space has the id
@@ -956,7 +1005,8 @@ seen, it rotates the keys of every space afterwards.
 **Adding a device with the recovery phrase.** The device derives the recovery
 keys, verifies the identity chain from genesis, checks that the newest
 `recovery_sign_public` is the derived one, appends `add_device` signed by
-recovery, and unwraps the keys of its spaces.
+recovery, and unwraps the keys of its spaces, checking each against its
+commitment.
 
 **Rotation.** For one space, a device appends `introduce_key`, wraps the new
 key to every active device and to recovery, and rewrites under it every record

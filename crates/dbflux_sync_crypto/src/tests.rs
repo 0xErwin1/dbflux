@@ -3,8 +3,8 @@
 
 use dbflux_sync_protocol::{
     AccountId, Author, CommitPush, DeviceId, DeviceName, DeviceSystem, EnrollmentReply,
-    EnrollmentRequest, Hash, Head, IdentityEntry, IdentityOp, KeyWrap, RecordEnvelope,
-    RecordHeader, RecordRef, Signer, SpaceEntry, SpaceHeads, SpaceId, SpaceOp,
+    EnrollmentRequest, Hash, Head, IdentityEntry, IdentityOp, KeyCommitment, KeyWrap,
+    RecordEnvelope, RecordHeader, RecordRef, Signer, SpaceEntry, SpaceHeads, SpaceId, SpaceOp,
     UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit, UnsignedIdentityEntry,
     UnsignedSpaceEntry,
 };
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    DeviceKeys, EnrollmentKeys, RecordCipher, RecordDraft, RecordIdsKey, RecordsKey,
+    DeviceKeys, EnrollmentKeys, Error, RecordCipher, RecordDraft, RecordIdsKey, RecordsKey,
     RecoveryPhrase, SpaceKey, WrapRecipient, WrapTo, generate_enrollment_code,
 };
 
@@ -91,10 +91,12 @@ fn space_of(laptop: &Laptop, records: &RecordsKey, ids: &RecordIdsKey) -> SpaceC
         SpaceOp::IntroduceKey {
             key_id: records.key_id(),
             purpose: dbflux_sync_protocol::KeyPurpose::Records,
+            commitment: records.commitment(&space_id()).unwrap(),
         },
         SpaceOp::IntroduceKey {
             key_id: ids.key_id(),
             purpose: dbflux_sync_protocol::KeyPurpose::RecordIds,
+            commitment: ids.commitment(&space_id()).unwrap(),
         },
     ];
     let mut entries: Vec<SpaceEntry> = Vec::new();
@@ -185,6 +187,17 @@ fn wrap_of(
     let input = unsigned.signature_input(&space_id()).unwrap();
 
     unsigned.with_signature(laptop.keys.sign(&input))
+}
+
+/// The key of `wrap`, checked against the commitment the verified chain holds.
+fn unwrapped(
+    space: &SpaceChain,
+    wrap: &KeyWrap,
+    open: impl Fn(&KeyWrap, &KeyCommitment) -> Result<SpaceKey, Error>,
+) -> SpaceKey {
+    let commitment = space.key_commitment(&wrap.key_id).unwrap();
+
+    open(wrap, &commitment).unwrap()
 }
 
 #[test]
@@ -286,8 +299,12 @@ fn a_chain_a_commit_wraps_and_an_enrollment_are_accepted() {
     for (to_phone, to_recovery) in &wraps {
         verify_key_wrap(to_phone, &space, &laptop.identity, Reader::Device(phone_id)).unwrap();
         verify_key_wrap(to_recovery, &space, &laptop.identity, Reader::Recovery).unwrap();
-        opened_keys.push(phone.unwrap_key(&space_id(), to_phone).unwrap());
-        recovery.unwrap_key(&space_id(), to_recovery).unwrap();
+        opened_keys.push(unwrapped(&space, to_phone, |wrap, commitment| {
+            phone.unwrap_key(&space_id(), wrap, commitment)
+        }));
+        unwrapped(&space, to_recovery, |wrap, commitment| {
+            recovery.unwrap_key(&space_id(), wrap, commitment)
+        });
     }
 
     let [SpaceKey::Records(records), SpaceKey::RecordIds(ids)] = opened_keys.as_slice() else {

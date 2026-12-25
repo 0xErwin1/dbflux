@@ -29,6 +29,7 @@ pub mod labels {
     pub const RECOVERY_KEM: &str = "dbflux-sync/v1/recovery-kem";
     pub const RECORD_KEY: &str = "dbflux-sync/v1/record-key";
     pub const RECORD_IDS_KEY: &str = "dbflux-sync/v1/record-ids-key";
+    pub const KEY_COMMITMENT: &str = "dbflux-sync/v1/key-commitment";
 }
 
 /// Builds one canonical byte string. It starts with the label as a `string`.

@@ -59,6 +59,11 @@ pub enum Error {
     #[error("the record id is not the one of its header")]
     RecordIdMismatch,
 
+    /// The key a wrap carried is not the one its space chain committed to.
+    /// It was not given out.
+    #[error("the key does not match the commitment of its space chain entry")]
+    CommitmentMismatch,
+
     #[error("a wrapped key of suite 1 is 80 bytes")]
     WrappedKeyLength,
 

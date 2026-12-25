@@ -189,9 +189,10 @@ impl From<LocalId> for String {
     }
 }
 
+/// A local id can say what a record is, so it is not printed.
 impl fmt::Debug for LocalId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "LocalId({})", self.0)
+        formatter.write_str("LocalId(redacted)")
     }
 }
 

@@ -11,7 +11,7 @@
 //! ```
 
 use dbflux_sync_protocol::{
-    KeyId, KeyPurpose, RecordHeader, RecordId, SpaceId, UnsignedKeyWrap, derivation,
+    KeyCommitment, KeyId, KeyPurpose, RecordHeader, RecordId, SpaceId, UnsignedKeyWrap, derivation,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -53,6 +53,11 @@ macro_rules! space_key {
 
             pub fn key_id(&self) -> KeyId {
                 self.key_id
+            }
+
+            /// What the `introduce_key` entry of `space_id` says about this key.
+            pub fn commitment(&self, space_id: &SpaceId) -> Result<KeyCommitment, Error> {
+                commitment_of(self.bytes(), space_id, &self.key_id, $purpose)
             }
 
             /// The key sealed to a recipient, as an unsigned wrap of `space_id`.
@@ -111,6 +116,19 @@ impl RecordIdsKey {
     }
 }
 
+/// The commitment to a space key of `bytes` (README "Key commitment").
+pub(crate) fn commitment_of(
+    bytes: &[u8; 32],
+    space_id: &SpaceId,
+    key_id: &KeyId,
+    purpose: KeyPurpose,
+) -> Result<KeyCommitment, Error> {
+    let info = derivation::key_commitment_info(space_id, key_id, purpose)?;
+    let commitment = derive_key(bytes, &info)?;
+
+    Ok(KeyCommitment::new(*commitment.expose()))
+}
+
 /// HMAC-SHA256 of the record-id input, cut to a UUID of version 8.
 pub(crate) fn record_id_under(
     hmac_key: &Wiped<32>,
@@ -151,6 +169,15 @@ impl SpaceKey {
             SpaceKey::Records(key) => key.key_id(),
             SpaceKey::Audit(key) => key.key_id(),
             SpaceKey::RecordIds(key) => key.key_id(),
+        }
+    }
+
+    /// What the `introduce_key` entry of `space_id` says about this key.
+    pub fn commitment(&self, space_id: &SpaceId) -> Result<KeyCommitment, Error> {
+        match self {
+            SpaceKey::Records(key) => key.commitment(space_id),
+            SpaceKey::Audit(key) => key.commitment(space_id),
+            SpaceKey::RecordIds(key) => key.commitment(space_id),
         }
     }
 

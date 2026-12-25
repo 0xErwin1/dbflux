@@ -3,7 +3,6 @@ use dbflux_sync_protocol::{
     RecordHeader, RecordId, Signature, SpaceId, Suite,
 };
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use super::{OpenedRecord, RecordCipher, RecordDraft};
 use crate::{
@@ -402,11 +401,119 @@ fn the_longest_header_is_sealed() {
 
 #[test]
 fn debug_shows_neither_the_keys_nor_the_content() {
-    let opened = OpenedRecord {
-        header: header(),
-        body: Zeroizing::new(b"hunter2".to_vec()),
-    };
+    let opened = cipher()
+        .open(&signed(&cipher(), b"hunter2", false))
+        .unwrap();
 
     assert_eq!(format!("{:?}", cipher()), "RecordCipher(redacted)");
     assert_eq!(format!("{opened:?}"), "OpenedRecord(redacted)");
+}
+
+/// The same space and record-ids key under a newer records key.
+fn newer_cipher() -> RecordCipher {
+    cipher_of(0x11, 0x34, 0x77)
+}
+
+fn plaintext_under(cipher: &RecordCipher, envelope: &RecordEnvelope) -> Vec<u8> {
+    let associated_data = envelope.associated_data(&cipher.space_id).unwrap();
+
+    aead::open(
+        &cipher.sealing,
+        &envelope.nonce,
+        &associated_data,
+        envelope.ciphertext.as_bytes(),
+    )
+    .unwrap()
+    .to_vec()
+}
+
+fn resealed(cipher: &RecordCipher, record: &OpenedRecord) -> RecordEnvelope {
+    cipher
+        .reseal(
+            record,
+            4,
+            AccountId::new(uuid(0xab)),
+            DeviceId::new(uuid(0xde)),
+        )
+        .unwrap()
+        .with_signature(Signature::new([0; 64]))
+}
+
+#[test]
+fn a_record_sealed_again_keeps_its_bytes_under_the_newer_key() {
+    // Another field order, white space and an escape: still a header the
+    // strict parser accepts, and not what this crate would write.
+    let unusual =
+        r#" { "format" : 2, "local_id":"database-password", "collection":"\u0073ecret" } "#;
+    let bytes = plaintext(unusual.as_bytes(), b"hunter2", 256);
+    let old = forge(&bytes, false);
+    let record = cipher().open(&old).unwrap();
+
+    let new = resealed(&newer_cipher(), &record);
+
+    assert_eq!(plaintext_under(&newer_cipher(), &new), bytes);
+    assert_eq!(new.record_id, old.record_id);
+    assert_eq!(new.key_id, KeyId::new(uuid(0x34)));
+    assert_eq!(new.version, 4);
+    assert_eq!(new.account_id, AccountId::new(uuid(0xab)));
+    assert_eq!(new.device_id, DeviceId::new(uuid(0xde)));
+    assert!(!new.deleted);
+    assert_eq!(newer_cipher().open(&new).unwrap().header, header());
+
+    let still = cipher().open(&old).unwrap();
+    assert_eq!(still.body.as_slice(), b"hunter2");
+}
+
+#[test]
+fn a_record_sealed_again_ignores_changes_to_what_was_opened() {
+    let mut record = cipher()
+        .open(&signed(&cipher(), b"hunter2", false))
+        .unwrap();
+    record.header.local_id = LocalId::new("other").unwrap();
+    record.body = zeroize::Zeroizing::new(b"changed".to_vec());
+
+    let new = resealed(&newer_cipher(), &record);
+    let opened = newer_cipher().open(&new).unwrap();
+
+    assert_eq!(opened.header, header());
+    assert_eq!(opened.body.as_slice(), b"hunter2");
+}
+
+#[test]
+fn a_tombstone_sealed_again_stays_a_tombstone() {
+    let record = cipher().open(&signed(&cipher(), b"", true)).unwrap();
+
+    let new = resealed(&newer_cipher(), &record);
+
+    assert!(new.deleted);
+    assert!(newer_cipher().open(&new).unwrap().body.is_empty());
+}
+
+#[test]
+fn sealing_again_draws_a_new_nonce_each_time() {
+    let envelope = signed(&cipher(), b"hunter2", false);
+    let record = cipher().open(&envelope).unwrap();
+
+    let first = resealed(&cipher(), &record);
+    let second = resealed(&cipher(), &record);
+
+    assert_ne!(first.nonce, envelope.nonce);
+    assert_ne!(first.nonce, second.nonce);
+    assert_ne!(first.ciphertext, second.ciphertext);
+}
+
+#[test]
+fn a_record_is_not_sealed_again_with_a_version_outside_the_wire_range() {
+    let record = cipher().open(&signed(&cipher(), b"", false)).unwrap();
+
+    for version in [0, 1 << 53] {
+        let result = cipher().reseal(
+            &record,
+            version,
+            AccountId::new(uuid(0xaa)),
+            DeviceId::new(uuid(0xdd)),
+        );
+
+        assert!(matches!(result, Err(Error::Protocol(_))), "{version}");
+    }
 }

@@ -5,10 +5,10 @@
 
 use dbflux_sync_protocol::{
     AccountId, Author, Ciphertext, Commit, CommitPush, DeviceEntry, DeviceId, DeviceRole, Hash,
-    Head, IdentityEntry, IdentityOp, KeyId, KeyPurpose, KeyRecipient, KeyWrap, Nonce, PublicKey,
-    RecordEnvelope, RecordId, RecordRef, Signature, Signer, SpaceCutoff, SpaceEntry, SpaceId,
-    SpaceOp, Suite, UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit, UnsignedIdentityEntry,
-    UnsignedKeyWrap, UnsignedRecordEnvelope, UnsignedSpaceEntry, WrappedKey,
+    Head, IdentityEntry, IdentityOp, KeyCommitment, KeyId, KeyPurpose, KeyRecipient, KeyWrap,
+    Nonce, PublicKey, RecordEnvelope, RecordId, RecordRef, Signature, Signer, SpaceCutoff,
+    SpaceEntry, SpaceId, SpaceOp, Suite, UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit,
+    UnsignedIdentityEntry, UnsignedKeyWrap, UnsignedRecordEnvelope, UnsignedSpaceEntry, WrappedKey,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 use uuid::Uuid;
@@ -237,7 +237,13 @@ pub(crate) fn introduce(key: u8, purpose: KeyPurpose) -> SpaceOp {
     SpaceOp::IntroduceKey {
         key_id: key_id(key),
         purpose,
+        commitment: commitment(key),
     }
+}
+
+/// The verifier does not look inside a commitment, so any bytes serve.
+pub(crate) fn commitment(key: u8) -> KeyCommitment {
+    KeyCommitment::new([key; 32])
 }
 
 pub(crate) fn retire(key: u8) -> SpaceOp {
@@ -458,6 +464,7 @@ impl World {
         if let SpaceOp::IntroduceKey {
             key_id,
             purpose: KeyPurpose::Records,
+            ..
         } = op
         {
             self.records_key = key_id.as_uuid().as_bytes()[0];
