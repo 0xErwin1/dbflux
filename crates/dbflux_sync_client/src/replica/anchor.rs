@@ -64,6 +64,12 @@ impl Anchor {
         })
     }
 
+    /// [`Anchor::recovered`] from the public keys, for a recovery that goes on
+    /// after its words are no longer needed.
+    pub(crate) fn recovered_public(sign: PublicKey, kem: PublicKey) -> Self {
+        Self(Kind::Phrase { sign, kem })
+    }
+
     /// `first` and `verified` are what a pull into an empty copy read and
     /// verified, before it stores any of it.
     pub(crate) fn check(

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{MemoryStore, Reply, Request, TestServer};
+use super::{Enrolling, MemoryStore, Reply, Request, TestServer};
 use crate::{Anchor, Client, Replica, Session, SignerKeys};
 
 pub(crate) const RECORDS_KEY: u8 = 0x51;
@@ -63,6 +63,7 @@ pub(crate) struct State {
     pub(crate) held: BTreeSet<DeviceId>,
     /// Recovery sessions that appended their one entry.
     spent: BTreeSet<String>,
+    pub(crate) enrolling: Enrolling,
 }
 
 pub(crate) fn device_id(device: u8) -> DeviceId {
@@ -106,6 +107,7 @@ impl State {
             challenges: BTreeSet::new(),
             held: BTreeSet::new(),
             spent: BTreeSet::new(),
+            enrolling: Enrolling::default(),
         }
     }
 
@@ -148,7 +150,7 @@ impl State {
         self.apply_identity(entry);
     }
 
-    fn apply_identity(&mut self, entry: IdentityEntry) {
+    pub(crate) fn apply_identity(&mut self, entry: IdentityEntry) {
         match &entry.op {
             IdentityOp::RevokeDevice { device_id, .. } => {
                 let revoked = LoginSigner::ActiveDevice(*device_id);
@@ -438,14 +440,15 @@ impl State {
         space.log.push(push);
     }
 
-    fn challenge(&mut self) -> Reply {
+    fn challenge(&mut self, request: &Request) -> Reply {
+        let account_id = self.challenged_account(&request.json());
         self.issued += 1;
         let mut challenge = [0; 32];
         challenge[..8].copy_from_slice(&self.issued.to_be_bytes());
         self.challenges.insert(challenge);
 
         Reply::json(json!({
-            "account_id": self.account_id,
+            "account_id": account_id,
             "challenge": Challenge::new(challenge),
         }))
     }
@@ -473,9 +476,11 @@ impl State {
 
     fn answer(&mut self, request: &Request, origin: &dbflux_sync_protocol::Origin) -> Reply {
         match (request.method.as_str(), request.segments().as_slice()) {
-            ("POST", ["v1", "challenges"]) => self.challenge(),
+            ("POST", ["v1", "challenges"]) => self.challenge(request),
             ("POST", ["v1", "sessions"]) => self.login(request, origin),
-            _ => self.answer_session(request),
+            _ => self
+                .answer_open(request)
+                .unwrap_or_else(|| self.answer_session(request)),
         }
     }
 
@@ -495,11 +500,13 @@ impl State {
                 Reply::error(403, "not_allowed")
             }
             ("POST", ["v1", "identity"]) => self.append(request, signer, token),
+            (_, ["v1", "enrollments", ..]) => self.answer_enrollment(request, signer),
             ("GET", ["v1", "heads"]) => self.heads(),
             ("GET", ["v1", "spaces", space, "entries"]) => match self.space(space) {
                 Some(space) => page("entries", &space.entries, request.after()),
                 None => Reply::error(404, "not_found"),
             },
+            ("GET", ["v1", "spaces", space, "key-wraps"]) => self.wraps_for(space, signer),
             (method, ["v1", "spaces", space, rest @ ..]) => {
                 let LoginSigner::ActiveDevice(device) = signer else {
                     return Reply::error(403, "not_allowed");
@@ -542,6 +549,8 @@ impl State {
                 Reply::error(429, "too_many_requests").header("Retry-After", "30")
             }
             ("POST", ["commits"]) => self.push(request, space_id, device),
+            ("POST", ["entries"]) => self.append_space(request, space_id, device),
+            ("POST", ["key-wraps"]) => self.put_wraps(request, space_id, device),
             _ => Reply::error(404, "not_found"),
         }
     }
@@ -575,6 +584,9 @@ impl State {
     /// which it does once per session.
     fn append(&mut self, request: &Request, signer: LoginSigner, token: String) -> Reply {
         let entry: IdentityEntry = serde_json::from_value(request.json()["entry"].clone()).unwrap();
+        if self.entries.contains(&entry) {
+            return Reply::new(204, "");
+        }
         let adds = matches!(entry.op, IdentityOp::AddDevice { .. });
         let by_recovery = matches!(signer, LoginSigner::Recovery(_));
         let own = match signer {
@@ -657,6 +669,14 @@ type Tamper = Box<dyn FnMut(&mut State, &Request, Reply) -> Reply + Send>;
 pub(crate) struct Honest {
     pub(crate) state: Arc<Mutex<State>>,
     tamper: Arc<Mutex<Option<Tamper>>>,
+    cut: Arc<Mutex<Option<Cut>>>,
+}
+
+/// The connection lost at one request: after `left` more of them, and either
+/// after or before the server did what it asked.
+pub(crate) struct Cut {
+    left: usize,
+    done: bool,
 }
 
 pub(crate) struct World {
@@ -664,6 +684,8 @@ pub(crate) struct World {
     pub(crate) honest: Honest,
     pub(crate) space: SpaceId,
     pub(crate) store: MemoryStore,
+    /// One client for the whole test: building one is slow.
+    pub(crate) client: Client,
 }
 
 impl World {
@@ -672,15 +694,39 @@ impl World {
         let mut state = State::new(1);
         state.add_device(2);
         let space = state.create_space(0x11);
+
+        Self::serving(state, space)
+    }
+
+    /// A server with no account yet: the flows create it.
+    pub(crate) fn empty() -> Self {
+        let mut state = State::new(1);
+        state.enrolling.unborn = true;
+
+        Self::serving(state, SpaceId::new(id(0)))
+    }
+
+    fn serving(state: State, space: SpaceId) -> Self {
         let honest = Honest {
             state: Arc::new(Mutex::new(state)),
             tamper: Arc::default(),
+            cut: Arc::default(),
         };
         let double = honest.clone();
         let origin = Arc::new(std::sync::OnceLock::new());
         let bound = Arc::clone(&origin);
         let server = TestServer::start(move |request| {
             let mut state = double.state.lock().unwrap();
+            let mut cut = double.cut.lock().unwrap();
+            if cut.as_ref().is_some_and(|cut| cut.left == 0) {
+                if cut.take().is_some_and(|cut| cut.done) {
+                    state.answer(request, bound.get().unwrap());
+                }
+                return Reply::dropped();
+            }
+            if let Some(cut) = cut.as_mut() {
+                cut.left -= 1;
+            }
             let reply = state.answer(request, bound.get().unwrap());
             match double.tamper.lock().unwrap().as_mut() {
                 Some(tamper) => tamper(&mut state, request, reply),
@@ -688,8 +734,10 @@ impl World {
             }
         });
         origin.set(server.origin.clone()).unwrap();
+        let client = Client::new(server.origin.clone()).unwrap();
 
         Self {
+            client,
             server,
             honest,
             space,
@@ -706,6 +754,16 @@ impl World {
         tamper: impl FnMut(&mut State, &Request, Reply) -> Reply + Send + 'static,
     ) {
         *self.honest.tamper.lock().unwrap() = Some(Box::new(tamper));
+    }
+
+    /// Loses the connection at the request after the next `left`, once.
+    pub(crate) fn cut_after(&self, left: usize, done: bool) {
+        *self.honest.cut.lock().unwrap() = Some(Cut { left, done });
+    }
+
+    /// Whether the cut was not reached.
+    pub(crate) fn cut_pending(&self) -> bool {
+        self.honest.cut.lock().unwrap().take().is_some()
     }
 
     pub(crate) fn honest_again(&self) {

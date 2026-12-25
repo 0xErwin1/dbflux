@@ -5841,6 +5841,82 @@ mod sqlserver_ssl_tests {
         }
     }
 
+    fn edit_form_ssl_mode(config: DbConfig, cx: &mut TestAppContext) -> String {
+        let profile = ConnectionProfile::new("saved", config);
+        let app_state = test_app_state(cx);
+        let window = cx
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            }))
+            .expect("connection manager edit window opens");
+
+        window
+            .update(cx, |manager, _, _| manager.form.selected_ssl_mode.clone())
+            .expect("read the SSL mode")
+    }
+
+    #[gpui::test]
+    fn a_new_sql_connection_starts_with_the_mode_its_driver_declares(cx: &mut TestAppContext) {
+        let _toast_host = init_test_runtime(cx);
+        let app_state = test_app_state(cx);
+        let window = open_sqlserver_form_window(app_state, cx);
+
+        for (driver, mode) in [
+            ("postgres", "prefer"),
+            ("mysql", "PREFERRED"),
+            ("mariadb", "PREFERRED"),
+            ("mssql", "on"),
+            ("redis", "off"),
+        ] {
+            let selected = window
+                .update(cx, |manager, window, cx| {
+                    manager.select_driver(driver, window, cx);
+                    manager.form.selected_ssl_mode.clone()
+                })
+                .expect("select the driver");
+            assert_eq!(selected, mode, "{driver}");
+        }
+    }
+
+    /// A profile saved without a mode keeps showing what it showed before the
+    /// new-connection default changed.
+    #[gpui::test]
+    fn editing_a_profile_saved_without_an_ssl_mode_keeps_the_first_mode(cx: &mut TestAppContext) {
+        let _toast_host = init_test_runtime(cx);
+
+        for (mut config, mode) in [
+            (DbConfig::default_postgres(), "disable"),
+            (DbConfig::default_mysql(), "DISABLED"),
+            (DbConfig::default_sqlserver(), "off"),
+        ] {
+            if let DbConfig::Postgres { ssl_mode, .. }
+            | DbConfig::MySQL { ssl_mode, .. }
+            | DbConfig::SqlServer { ssl_mode, .. } = &mut config
+            {
+                *ssl_mode = None;
+            }
+            assert_eq!(edit_form_ssl_mode(config, cx), mode);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_saved_redshift_ssl_mode_reaches_the_form() {
+        let mut config = DbConfig::default_redshift();
+        if let DbConfig::Redshift { ssl_mode, .. } = &mut config {
+            *ssl_mode = Some("require".to_string());
+        }
+
+        assert_eq!(
+            super::super::ssl_mode_from_config(&config).as_deref(),
+            Some("require")
+        );
+    }
+
     /// Editing a saved SQL Server profile must restore its saved mode, not
     /// silently reset it to the driver's first declared mode (`off`).
     #[gpui::test]
