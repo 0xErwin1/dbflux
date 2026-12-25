@@ -40,9 +40,7 @@ jobs:
           # so a shallow clone cannot build anything but the current branch.
           fetch-depth: 0
 
-      # TODO: pin by full SHA (v4); it could not be resolved offline and no other
-      # workflow in this or the sibling repositories pins this version.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4
         with:
           version: 11
 
@@ -50,8 +48,7 @@ jobs:
       # near-identical ~170 MB entry that pushes the repository past its 10 GB
       # cache limit and evicts the Rust build caches. A frozen install from the
       # registry takes seconds.
-      # TODO: pin by full SHA (v4); not resolvable offline, see pnpm/action-setup.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: 24
 
