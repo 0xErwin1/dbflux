@@ -3691,6 +3691,7 @@ document:
       dialog_filter_all_files: All Files
       error:
         fallback_dir_failed: "File dialog unavailable and the fallback directory could not be created: %{error}"
+        executable_type: "%{name} is a type of file this system runs as a program, so DBFlux does not open it. Download it instead."
       toast:
         saved: "Saved %{name} (%{size}) to %{path}"
         opened: "Opened %{name} in the system viewer"

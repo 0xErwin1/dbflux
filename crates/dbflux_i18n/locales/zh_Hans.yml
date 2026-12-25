@@ -3691,6 +3691,7 @@ document:
       dialog_filter_all_files: 所有文件
       error:
         fallback_dir_failed: "文件对话框不可用且无法创建回退目录：%{error}"
+        executable_type: "%{name} 是此系统会作为程序运行的文件类型，因此 DBFlux 不会打开它。请改为下载。"
       toast:
         saved: "已将 %{name}（%{size}）保存到 %{path}"
         opened: "已在系统查看器中打开 %{name}"

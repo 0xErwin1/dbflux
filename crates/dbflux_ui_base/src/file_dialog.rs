@@ -224,8 +224,11 @@ pub fn fallback_export_dir() -> Result<PathBuf, String> {
 
 /// Builds a non-clobbering path inside `dir` for `filename`. If the file
 /// already exists, suffixes `-2`, `-3`, ... before the extension until a free
-/// slot is found.
+/// slot is found. `filename` is reduced to one file name component first, so
+/// the result is always directly inside `dir`.
 pub fn unique_path_in(dir: &std::path::Path, filename: &str) -> PathBuf {
+    let filename = dbflux_core::safe_file_name(filename, "file");
+    let filename = filename.as_str();
     let initial = dir.join(filename);
     if !initial.exists() {
         return initial;
@@ -417,7 +420,7 @@ mod tests {
 
     use super::{
         OpenTargetOutcome, file_picker_unavailable_error, folder_picker_unavailable_error,
-        resolve_open_target_with,
+        resolve_open_target_with, unique_path_in,
     };
     use crate::user_error::ErrorKind;
 
@@ -707,5 +710,32 @@ mod tests {
         assert!(!file_error.summary.is_empty());
         assert_eq!(folder_error.kind, ErrorKind::Config);
         assert!(!folder_error.summary.is_empty());
+    }
+
+    #[test]
+    fn a_hostile_name_stays_inside_the_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        for name in ["../../x", "..\\..\\x", "/home/u/x", ".."] {
+            let path = unique_path_in(dir.path(), name);
+
+            assert_eq!(path.parent(), Some(dir.path()), "{name}");
+            let leaf = path.file_name().expect("a file name").to_string_lossy();
+            assert!(!leaf.contains(['/', '\\']), "{leaf}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_name_is_unchanged_and_numbered_when_taken() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let first = unique_path_in(dir.path(), "report (1).csv");
+        assert_eq!(first, dir.path().join("report (1).csv"));
+
+        std::fs::write(&first, "x").expect("write");
+        assert_eq!(
+            unique_path_in(dir.path(), "report (1).csv"),
+            dir.path().join("report (1)-2.csv")
+        );
     }
 }

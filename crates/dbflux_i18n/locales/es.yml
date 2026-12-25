@@ -3691,6 +3691,7 @@ document:
       dialog_filter_all_files: Todos los archivos
       error:
         fallback_dir_failed: "El selector de archivos no está disponible y no se pudo crear el directorio alternativo: %{error}"
+        executable_type: "%{name} es un tipo de archivo que este sistema ejecuta como programa, así que DBFlux no lo abre. Descárgalo en su lugar."
       toast:
         saved: "Guardado %{name} (%{size}) en %{path}"
         opened: "Se abrió %{name} en el visor del sistema"
