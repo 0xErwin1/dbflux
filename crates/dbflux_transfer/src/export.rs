@@ -14,8 +14,11 @@
 //! responsible for wiring it to real task-progress reporting, and for
 //! dispatching this synchronous, blocking work onto a background thread.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+
+use unicode_normalization::UnicodeNormalization;
 
 use dbflux_core::{CancelToken, Connection, TransferColumn};
 use dbflux_export::FormatOptions;
@@ -104,6 +107,51 @@ fn script_column_traits(
     })
 }
 
+/// One distinct file name per table, in table order. Names that need no change
+/// are claimed first, so a sanitised name never takes one of them.
+fn table_file_names(tables: &[ExportTable], format: FileFormat) -> Vec<String> {
+    let mut wanted: Vec<(usize, bool, String)> = tables
+        .iter()
+        .enumerate()
+        .map(|(index, table)| {
+            let sink = FileSink::new("", table.schema.clone(), table.name.clone(), format);
+            let name = sink.file_name();
+            (index, name != sink.unsanitized_file_name(), name)
+        })
+        .collect();
+    wanted.sort_by_key(|(_, changed, _)| *changed);
+
+    let mut taken = HashSet::from(["manifest.json".to_string()]);
+    let mut claimed: Vec<(usize, String)> = wanted
+        .into_iter()
+        .map(|(index, _, name)| (index, claim_file_name(name, format, &mut taken)))
+        .collect();
+    claimed.sort_by_key(|(index, _)| *index);
+
+    claimed.into_iter().map(|(_, name)| name).collect()
+}
+
+/// `name`, numbered `-2`, `-3`, ... while it is taken. Case is ignored, as the
+/// default macOS and Windows filesystems ignore it, and so is how an accented
+/// letter is composed, as macOS ignores that too.
+fn claim_file_name(name: String, format: FileFormat, taken: &mut HashSet<String>) -> String {
+    let extension = format.extension();
+    let stem = name
+        .strip_suffix(extension)
+        .and_then(|stem| stem.strip_suffix('.'))
+        .unwrap_or(&name)
+        .to_string();
+
+    let mut candidate = name;
+    let mut number = 1_usize;
+    while !taken.insert(candidate.to_lowercase().nfc().collect()) {
+        number += 1;
+        candidate = format!("{stem}-{number}.{extension}");
+    }
+
+    candidate
+}
+
 /// Exports every table in `tables` from `connection` into `output_dir`,
 /// writing one `schema.table.<ext>` file per table plus a `manifest.json`
 /// (unless cancelled or a table failed), and returns the outcome.
@@ -137,8 +185,9 @@ pub fn run_export(
         .collect();
 
     let format_options = options.format.applicable_options(&options.format_options);
+    let file_names = table_file_names(tables, options.format);
 
-    for (index, table) in tables.iter().enumerate() {
+    for ((index, table), file_name) in tables.iter().enumerate().zip(&file_names) {
         if cancel.is_cancelled() {
             break;
         }
@@ -161,6 +210,7 @@ pub fn run_export(
             table.name.clone(),
             options.format,
         )
+        .writing_as(file_name)
         .with_options(format_options.clone())
         .with_connection(Arc::clone(connection));
         if options.format == FileFormat::Sql {
@@ -230,7 +280,7 @@ pub fn run_export(
         manifest_tables.push(ManifestTable {
             schema: table.schema.clone(),
             name: table.name.clone(),
-            file: sink.file_name(),
+            file: file_name.clone(),
             format: options.format.extension().to_string(),
             columns: table.columns.clone(),
             row_count: report.rows_transferred,
@@ -934,5 +984,141 @@ mod tests {
         );
 
         assert!(manifest.tables[0].options.is_default());
+    }
+
+    /// Exports one one-row table per `(schema, name)` as CSV into `output` and
+    /// returns the manifest's file names.
+    fn export_named(tables: &[(Option<&str>, &str)], output: &Path) -> Vec<String> {
+        let pages = tables
+            .iter()
+            .enumerate()
+            .map(|(index, (_, name))| {
+                let rows = vec![vec![
+                    Value::Int(index as i64),
+                    Value::Text(name.to_string()),
+                ]];
+                (name.to_string(), vec![rows])
+            })
+            .collect();
+        let connection: Arc<dyn Connection> = Arc::new(FakeConnection::new(pages));
+        let tables: Vec<ExportTable> = tables
+            .iter()
+            .map(|(schema, name)| ExportTable {
+                schema: schema.map(str::to_string),
+                name: name.to_string(),
+                columns: vec![pk_column("id"), typed_column("name", "text")],
+                estimated_total: None,
+            })
+            .collect();
+
+        let outcome = run_export(
+            &connection,
+            &tables,
+            output,
+            &ExportOptions {
+                format: FileFormat::Csv,
+                segment_size: 100,
+                driver_id: "fake",
+                database: "app",
+                format_options: FormatOptions::default(),
+            },
+            &CancelToken::new(),
+            |_, _, _| {},
+        )
+        .expect("export");
+
+        outcome
+            .manifest
+            .expect("manifest")
+            .tables
+            .into_iter()
+            .map(|table| table.file)
+            .collect()
+    }
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dbflux_transfer_export_names_{label}_{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn assert_each_file_holds_its_table(output: &Path, files: &[String], names: &[&str]) {
+        for (file, name) in files.iter().zip(names) {
+            let contents = std::fs::read_to_string(output.join(file)).expect(file);
+            assert!(contents.contains(name), "{file}: {contents}");
+        }
+    }
+
+    #[test]
+    fn hostile_schema_and_table_names_stay_inside_the_folder() {
+        let root = scratch("hostile");
+        let output = root.join("a").join("b");
+        let tables = [
+            (None, "../../x"),
+            (Some("/home/u"), "y"),
+            (Some(".."), "..\\z"),
+        ];
+
+        let files = export_named(&tables, &output);
+
+        assert_eq!(files, [".._.._x.csv", "_home_u.y.csv", "....._z.csv"]);
+        assert_each_file_holds_its_table(&output, &files, &["../../x", "y", "..\\z"]);
+        assert_eq!(std::fs::read_dir(&root).expect("read root").count(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tables_with_the_same_safe_name_do_not_overwrite_each_other() {
+        let output = scratch("collision");
+        let names = ["a/b", "a_b", "A_B", "a:b"];
+
+        let files = export_named(&names.map(|name| (None, name)), &output);
+
+        assert_eq!(files, ["a_b-3.csv", "a_b.csv", "A_B-2.csv", "a_b-4.csv"]);
+        assert_each_file_holds_its_table(&output, &files, &names);
+        std::fs::remove_dir_all(&output).ok();
+    }
+
+    #[test]
+    fn composed_and_decomposed_letters_do_not_share_a_file() {
+        let output = scratch("unicode");
+
+        let files = export_named(&[(None, "caf\u{e9}"), (None, "cafe\u{301}")], &output);
+
+        assert_eq!(files, ["caf\u{e9}.csv", "cafe\u{301}-2.csv"]);
+        std::fs::remove_dir_all(&output).ok();
+    }
+
+    #[test]
+    fn ordinary_names_are_written_unchanged() {
+        let output = scratch("ordinary");
+
+        let files = export_named(
+            &[(Some("public"), "users"), (None, "Order Items (2)")],
+            &output,
+        );
+
+        assert_eq!(files, ["public.users.csv", "Order Items (2).csv"]);
+        std::fs::remove_dir_all(&output).ok();
+    }
+
+    #[test]
+    fn a_table_file_never_takes_the_manifest_name() {
+        assert_eq!(
+            table_file_names(
+                &[ExportTable {
+                    schema: None,
+                    name: "Manifest".to_string(),
+                    columns: Vec::new(),
+                    estimated_total: None,
+                }],
+                FileFormat::Json,
+            ),
+            ["Manifest-2.json"]
+        );
     }
 }

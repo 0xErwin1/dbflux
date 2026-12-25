@@ -23,7 +23,7 @@ def step_blocks(workflow):
 class WindowsSigningTests(unittest.TestCase):
     def setUp(self):
         self.build = BUILD.read_text(encoding="utf-8")
-        self.windows = self.build.split("  build-windows:\n", 1)[1]
+        self.windows = self.build.split("  build-windows:\n", 1)[1].split("\n  sign:\n", 1)[0]
         self.steps = step_blocks(self.windows)
 
     def test_stable_and_rc_signing_use_raw_pe_artifacts_and_downloads_signed_files(self):
@@ -65,9 +65,8 @@ class WindowsSigningTests(unittest.TestCase):
             ("Verify signed Windows executable", "Create portable package"),
             ("Verify signed Windows executable", "Prepare installer files"),
             ("Build installer", "Upload unsigned Windows installer"),
-            ("Verify signed Windows installer", "Sign artifacts"),
             ("Verify signed Windows installer", "Generate checksums"),
-            ("Generate checksums", "Upload artifacts"),
+            ("Generate checksums", "Upload unsigned artifacts"),
         ):
             self.assertLess(names.index(earlier), names.index(later))
 
@@ -102,13 +101,12 @@ class WindowsSigningTests(unittest.TestCase):
                 self.assertIn("artifacts/windows-*/*.zip", text)
                 self.assertIn("artifacts/windows-*/*-setup.exe", text)
 
-    def test_nightly_keeps_existing_packaging_gpg_and_checksums(self):
-        for name in ("Build DBFlux", "Create portable package", "Prepare installer files", "Build installer", "Sign artifacts", "Generate checksums"):
+    def test_nightly_keeps_existing_packaging_and_checksums(self):
+        for name in ("Build DBFlux", "Create portable package", "Prepare installer files", "Build installer", "Generate checksums"):
             self.assertNotIn(SIGNED_GATE, self.steps[name])
         self.assertIn("Copy-Item target/x86_64-pc-windows-msvc/release/dbflux.exe pkg/dbflux.exe", self.steps["Create portable package"])
         self.assertIn("Copy-Item target/x86_64-pc-windows-msvc/release/dbflux.exe installer/dbflux.exe", self.steps["Prepare installer files"])
         for artifact in ("dbflux-windows-amd64.zip", "dbflux-windows-amd64-setup.exe"):
-            self.assertIn(f"gpg --armor --detach-sign {artifact}", self.steps["Sign artifacts"])
             self.assertIn(f"Get-FileHash -Algorithm SHA256 {artifact}", self.steps["Generate checksums"])
         before_windows = self.build.split("  build-windows:\n", 1)[0]
         self.assertNotIn("uses: signpath/", before_windows)

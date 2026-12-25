@@ -332,6 +332,10 @@ controls:
     summary_all: "%{name} · 全部"
     summary_count: "%{name} · %{count}"
 connection_manager:
+  tls_notice:
+    unencrypted: "此模式以未加密方式传输数据。选择 %{mode} 可加密数据并验证服务器。"
+    not_verified: "此模式不保证与正确服务器建立加密连接。选择 %{mode} 可确保这一点。"
+    host_name_not_verified: "此模式会验证服务器证书，但不验证主机名。选择 %{mode} 可同时验证两者。"
   tab_badge:
     mcp_clients:
       many: "%{count} 个客户端"
@@ -3687,6 +3691,7 @@ document:
       dialog_filter_all_files: 所有文件
       error:
         fallback_dir_failed: "文件对话框不可用且无法创建回退目录：%{error}"
+        executable_type: "%{name} 是此系统会作为程序运行的文件类型，因此 DBFlux 不会打开它。请改为下载。"
       toast:
         saved: "已将 %{name}（%{size}）保存到 %{path}"
         opened: "已在系统查看器中打开 %{name}"

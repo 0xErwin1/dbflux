@@ -119,16 +119,17 @@ class WorkflowTests(unittest.TestCase):
 
     def test_stable_package_names_are_made_after_checksums_and_uploaded(self):
         build = self.read(".github/workflows/build.yml")
+        sign = build[build.index("\n  sign:\n"):]
 
-        checksums = build.index("- name: Generate checksums")
-        stable_names = build.index("- name: Add stable names for the Linux packages")
-        upload = build.index("- name: Upload artifacts")
+        checksums = sign.index("- name: Generate checksums")
+        stable_names = sign.index("- name: Add stable names for the Linux packages")
+        upload = sign.index("- name: Upload artifacts")
 
         self.assertLess(checksums, stable_names)
         self.assertLess(stable_names, upload)
-        self.assertIn('stable_name="dbflux-linux-${{ matrix.arch }}.$extension"', build)
-        for extension in ("deb", "rpm"):
-            self.assertIn(f"dbflux-linux-${{{{ matrix.arch }}}}.{extension}.sha256", build[upload:])
+        self.assertIn('stable_name="dbflux-linux-$ARCH.$extension"', sign)
+        self.assertIn('sha256sum "$stable_name" > "$stable_name.sha256"', sign)
+        self.assertIn("path: dist/", sign[upload:])
 
     def test_release_and_nightly_check_links_before_publishing(self):
         for workflow in (".github/workflows/release.yml", ".github/workflows/nightly.yml"):

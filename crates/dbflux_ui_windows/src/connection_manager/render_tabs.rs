@@ -1,6 +1,6 @@
 use crate::environment_labels::environment_name;
 use crate::settings::layout;
-use crate::tokens::ConnectionFormMetrics;
+use crate::tokens::{ConnectionFormMetrics, FormMetrics};
 use dbflux_components::components::form_renderer;
 use dbflux_components::composites::{inline_tab, inline_tab_bar};
 use dbflux_components::controls::Checkbox;
@@ -544,10 +544,17 @@ impl ConnectionManagerWindow {
             .child(ssl_control)
             .child(div().flex_1());
 
+        let ssl_field = div()
+            .flex()
+            .flex_col()
+            .gap(FormMetrics::HELP_GAP)
+            .child(ssl_control_row)
+            .children(self.render_tls_notice(cx));
+
         let ssl_row = Self::field_row_cm(
             dbflux_i18n::t!("connection_manager.field.ssl_mode"),
             false,
-            ssl_control_row,
+            ssl_field,
             None::<&str>,
             cx,
         );

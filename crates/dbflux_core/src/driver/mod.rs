@@ -1,5 +1,6 @@
 pub(crate) mod capabilities;
 pub(crate) mod form;
+mod tls;
 
 pub use capabilities::{
     DatabaseCategory, DdlCapabilities, DeploymentClass, DriverCapabilities, DriverLimits,
@@ -15,3 +16,4 @@ pub use form::{
     field_file_path, field_password, field_required, field_use_uri, ssh_tab, when_checked,
     when_field_equals, when_unchecked, with_default, with_help,
 };
+pub use tls::{ServerVerification, TlsNotice, tls_notice};

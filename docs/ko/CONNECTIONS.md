@@ -114,6 +114,21 @@ DBFlux 창을 닫으면 해당 연결 이름과 함께 같은 질문을 하며, 
 
 ---
 
+## TLS 모드와 서버 검증
+
+연결을 암호화하는 것만으로는 어느 서버가 응답했는지 증명되지 않습니다. 각 모드의 동작은 다음과 같습니다.
+
+| 드라이버 | 암호화, 인증서와 호스트 이름 확인 | 인증서만 확인, 호스트 이름은 확인 안 함 | 서버를 확인하지 않고 암호화도 보장 안 함 | 암호화 안 함 |
+|---|---|---|---|---|
+| PostgreSQL, Redshift | `verify-full` | `verify-ca` | `allow`, `prefer`, `require` | `disable` |
+| MySQL, MariaDB | `verify-identity` | `verify-ca` | `preferred`, `required` | `disabled` |
+| SQL Server | `required (validate cert)` | — | `off`, `on (accept self-signed)` | — |
+| MongoDB, Redis | `verify` | — | `on` | `off` |
+
+`allow`, `prefer`, `preferred`는 TLS를 협상할 수 없으면 평문으로 전환합니다. SQL Server의 `off`는 서버가 암호화를 강제하지 않는 한 로그인만 암호화합니다. 연결 관리자의 새 연결은 목록의 첫 번째 모드(`disable`, `disabled`, `off`)로 시작합니다.
+
+호스트가 이 컴퓨터가 아니고 선택한 모드가 둘 다 확인하지 않으면, 연결 관리자가 **SSL 모드** 아래에 이를 알리고 확인하는 모드의 이름을 표시합니다. 모드를 대신 바꾸지는 않습니다. Connection URI 모드, 호스트의 값 소스가 Literal이 아닌 경우, SSH 터널·프록시·SSM을 거치는 경우에는 드라이버가 무엇을 검증할지 양식이 알 수 없으므로 이 안내가 나타나지 않습니다.
+
 ## SSH 터널
 
 SSH 터널은 두 가지 방식으로 사용할 수 있습니다:

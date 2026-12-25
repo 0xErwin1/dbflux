@@ -329,6 +329,10 @@ controls:
     summary_all: "%{name} · todos"
     summary_count: "%{name} · %{count}"
 connection_manager:
+  tls_notice:
+    unencrypted: "Este modo envia os dados sem criptografia. Escolha %{mode} para criptografá-los e verificar o servidor."
+    not_verified: "Este modo não garante uma conexão criptografada com o servidor certo. Escolha %{mode} para garantir isso."
+    host_name_not_verified: "Este modo verifica o certificado do servidor, não o nome do host. Escolha %{mode} para verificar ambos."
   tab_badge:
     mcp_clients:
       many: "%{count} clientes"
@@ -3624,6 +3628,7 @@ document:
       dialog_filter_all_files: Todos os arquivos
       error:
         fallback_dir_failed: "A caixa de diálogo de arquivo não está disponível e o diretório alternativo não pôde ser criado: %{error}"
+        executable_type: "%{name} é um tipo de arquivo que este sistema executa como programa, por isso o DBFlux não o abre. Em vez disso, baixe-o."
       toast:
         saved: "%{name} (%{size}) salvo em %{path}"
         opened: "%{name} aberto no visualizador do sistema"

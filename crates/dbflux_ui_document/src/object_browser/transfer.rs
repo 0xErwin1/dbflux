@@ -8,7 +8,7 @@
 use super::ObjectBrowserDocument;
 use super::preview_content::PreviewContentState;
 use crate::buckets_table::format_bytes;
-use dbflux_core::DbError;
+use dbflux_core::{DbError, safe_file_name, safe_launch_file_name};
 use dbflux_ui_base::toast::{Toast, now_hms};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use dbflux_ui_base::{file_dialog, open_external};
@@ -43,6 +43,8 @@ enum TransferError {
     /// `Result` in this module oversized.
     Driver(Box<DbError>),
     Local(String),
+    /// The object is a kind of file that is never opened.
+    Refused(String),
 }
 
 impl TransferError {
@@ -57,31 +59,55 @@ impl TransferError {
             TransferError::Local(message) => {
                 UserFacingError::new(ErrorKind::Storage, message.clone())
             }
+            TransferError::Refused(message) => {
+                UserFacingError::new(ErrorKind::User, message.clone())
+            }
         }
     }
 
     fn message(&self) -> String {
         match self {
             TransferError::Driver(err) => err.to_string(),
-            TransferError::Local(message) => message.clone(),
+            TransferError::Local(message) | TransferError::Refused(message) => message.clone(),
         }
     }
 }
 
-/// Last path segment of a key, used as the suggested local file name.
-pub(super) fn object_file_name(key: &str) -> String {
-    let name = key
-        .trim_end_matches('/')
+/// Last path segment of a key, trimmed.
+fn key_leaf(key: &str) -> &str {
+    key.trim_end_matches('/')
         .rsplit_once('/')
         .map(|(_, name)| name)
         .unwrap_or(key)
-        .trim();
+        .trim()
+}
 
-    if name.is_empty() {
-        "object".to_string()
-    } else {
-        name.to_string()
+/// The key's leaf as one safe file name, used as the suggested local name.
+pub(super) fn object_file_name(key: &str) -> String {
+    safe_file_name(key_leaf(key), "object")
+}
+
+/// The local name for a key opened externally, or why it is not opened.
+fn external_file_name(key: &str) -> Result<String, String> {
+    let name = safe_launch_file_name(key_leaf(key), "object");
+
+    if open_external::runs_as_program(&name) {
+        return Err(dbflux_i18n::t!(
+            "document.object_browser.transfer.error.executable_type",
+            name = name.as_str()
+        ));
     }
+
+    Ok(name)
+}
+
+/// Where a file opened externally is written: inside this run's private
+/// directory.
+fn external_destination(key: &str) -> Result<PathBuf, TransferError> {
+    let name = external_file_name(key).map_err(TransferError::Refused)?;
+    let dir = open_external::external_open_dir().map_err(TransferError::Local)?;
+
+    Ok(file_dialog::unique_path_in(&dir, &name))
 }
 
 impl ObjectBrowserDocument {
@@ -146,10 +172,9 @@ impl ObjectBrowserDocument {
                         }
                     }
                 }
-                TransferPurpose::OpenExternally => match open_external::external_open_dir() {
-                    Ok(dir) => file_dialog::unique_path_in(&dir, &suggested_name),
-                    Err(message) => {
-                        let error = TransferError::Local(message);
+                TransferPurpose::OpenExternally => match external_destination(&key) {
+                    Ok(path) => path,
+                    Err(error) => {
                         record_transfer_audit(
                             &audit_service,
                             purpose,
@@ -332,7 +357,31 @@ fn record_transfer_audit(
 
 #[cfg(test)]
 mod tests {
-    use super::{TransferPurpose, object_file_name};
+    use super::{TransferPurpose, external_file_name, object_file_name};
+
+    #[test]
+    fn a_hostile_key_gives_a_single_file_name() {
+        assert_eq!(object_file_name("a/..\\..\\x"), ".._.._x");
+        assert_eq!(object_file_name("a/.."), "object");
+    }
+
+    #[test]
+    fn a_name_opened_externally_has_no_shell_metacharacters() {
+        assert_eq!(
+            external_file_name("in/a&calc.exe&.txt"),
+            Ok("a_calc.exe_.txt".to_string())
+        );
+        assert_eq!(external_file_name("in/q1.pdf"), Ok("q1.pdf".to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_is_not_opened_and_the_message_suggests_downloading() {
+        let message = external_file_name("in/evil.desktop").expect_err("refused");
+
+        assert!(message.contains("evil.desktop"), "{message}");
+        assert!(message.contains("Download"), "{message}");
+    }
 
     /// T32: the suggested local name is the object's leaf, never the full key.
     #[test]

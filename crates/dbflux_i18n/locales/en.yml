@@ -332,6 +332,10 @@ controls:
     summary_all: "%{name} · all"
     summary_count: "%{name} · %{count}"
 connection_manager:
+  tls_notice:
+    unencrypted: "This mode sends data unencrypted. Choose %{mode} to encrypt it and check the server."
+    not_verified: "This mode does not guarantee an encrypted connection to the right server. Choose %{mode} for that."
+    host_name_not_verified: "This mode checks the server's certificate, not the host name. Choose %{mode} to check both."
   tab_badge:
     mcp_clients:
       many: "%{count} clients"
@@ -3687,6 +3691,7 @@ document:
       dialog_filter_all_files: All Files
       error:
         fallback_dir_failed: "File dialog unavailable and the fallback directory could not be created: %{error}"
+        executable_type: "%{name} is a type of file this system runs as a program, so DBFlux does not open it. Download it instead."
       toast:
         saved: "Saved %{name} (%{size}) to %{path}"
         opened: "Opened %{name} in the system viewer"

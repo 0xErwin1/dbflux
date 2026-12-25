@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::error::Error;
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -11,7 +13,7 @@ const CODE_CHARACTERS: usize = 26;
 
 /// 16 random bytes the user carries between two devices. It is a secret: it has
 /// no `Display` or `Serialize`, its `Debug` is redacted, and writing it out
-/// takes a call to [`EnrollmentCode::to_code_string`].
+/// takes a call to [`EnrollmentCode::to_code_string`]. It is wiped when dropped.
 pub struct EnrollmentCode([u8; 16]);
 
 impl EnrollmentCode {
@@ -27,11 +29,15 @@ impl EnrollmentCode {
     /// Reads a typed code: hyphens, spaces and case are ignored, `O` is `0`,
     /// and `I` and `L` are `1`.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let values = text
+        // Sized for the whole text, so it never grows and leaves a copy behind.
+        let mut values = Zeroizing::new(Vec::with_capacity(text.len()));
+
+        for character in text
             .chars()
             .filter(|character| !matches!(character, '-' | ' '))
-            .map(value_of)
-            .collect::<Result<Vec<u8>, Error>>()?;
+        {
+            values.push(value_of(character)?);
+        }
 
         if values.len() != CODE_CHARACTERS {
             return Err(Error::EnrollmentCodeLength { len: values.len() });
@@ -46,7 +52,7 @@ impl EnrollmentCode {
         let mut pending: u16 = 0;
         let mut bits = 0;
 
-        for value in values {
+        for &value in values.iter() {
             pending = (pending << 5) | u16::from(value);
             bits += 5;
 
@@ -65,8 +71,8 @@ impl EnrollmentCode {
     }
 
     /// The 26 characters to show to the user, uppercase and ungrouped.
-    pub fn to_code_string(&self) -> String {
-        let mut text = String::with_capacity(CODE_CHARACTERS);
+    pub fn to_code_string(&self) -> Zeroizing<String> {
+        let mut text = Zeroizing::new(String::with_capacity(CODE_CHARACTERS));
         let mut pending: u16 = 0;
         let mut bits = 0;
 
@@ -108,6 +114,12 @@ fn value_of(character: char) -> Result<u8, Error> {
 )]
 fn character_of(value: u16) -> char {
     char::from(ALPHABET[usize::from(value & 0b1_1111)])
+}
+
+impl Drop for EnrollmentCode {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl fmt::Debug for EnrollmentCode {

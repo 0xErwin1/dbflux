@@ -332,6 +332,10 @@ controls:
     summary_all: "%{name} · 전체"
     summary_count: "%{name} · %{count}"
 connection_manager:
+  tls_notice:
+    unencrypted: "이 모드는 데이터를 암호화하지 않고 전송합니다. 암호화하고 서버를 확인하려면 %{mode}을(를) 선택하세요."
+    not_verified: "이 모드는 올바른 서버와의 암호화된 연결을 보장하지 않습니다. 보장하려면 %{mode}을(를) 선택하세요."
+    host_name_not_verified: "이 모드는 서버 인증서는 확인하지만 호스트 이름은 확인하지 않습니다. 둘 다 확인하려면 %{mode}을(를) 선택하세요."
   tab_badge:
     mcp_clients:
       many: "클라이언트 %{count}개"
@@ -3687,6 +3691,7 @@ document:
       dialog_filter_all_files: 모든 파일
       error:
         fallback_dir_failed: "파일 대화 상자를 사용할 수 없고 대체 디렉터리를 만들지 못했습니다: %{error}"
+        executable_type: "%{name}은(는) 이 시스템이 프로그램으로 실행하는 파일 형식이므로 DBFlux에서 열지 않습니다. 대신 다운로드하세요."
       toast:
         saved: "%{name} (%{size})을(를) %{path}에 저장했습니다"
         opened: "%{name}을(를) 시스템 뷰어에서 열었습니다"
