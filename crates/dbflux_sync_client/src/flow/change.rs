@@ -644,7 +644,7 @@ impl Changing {
     }
 }
 
-fn by_space(keys: &[LostKey]) -> Vec<SpaceKeys> {
+pub(super) fn by_space(keys: &[LostKey]) -> Vec<SpaceKeys> {
     let mut spaces: Vec<SpaceKeys> = Vec::new();
 
     for key in keys {

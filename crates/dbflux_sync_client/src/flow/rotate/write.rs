@@ -5,8 +5,8 @@ use dbflux_sync_crypto::{
     AuditKey, DeviceKeys, OpenedRecord, RecordCipher, RecordsKey, SpaceKey, WrapRecipient,
 };
 use dbflux_sync_protocol::{
-    CommitPush, Hash, Head, KeyId, KeyPurpose, RecordEnvelope, RecordId, RecordRef, SpaceId,
-    SpaceOp, UnsignedCommit,
+    CommitPush, DeviceId, Hash, Head, KeyId, KeyPurpose, RecordEnvelope, RecordId, RecordRef,
+    SpaceId, SpaceOp, UnsignedCommit,
 };
 use dbflux_sync_verify::IdentityChain;
 use sha2::{Digest, Sha256};
@@ -74,6 +74,8 @@ pub(super) struct Writer<'a> {
     pub(super) member: Member,
     pub(super) keys: &'a DeviceKeys,
     pub(super) held: &'a Held,
+    /// The device whose revocation is saved: it gets no new key.
+    pub(super) revoking: Option<DeviceId>,
 }
 
 impl Writer<'_> {
@@ -142,8 +144,10 @@ impl Writer<'_> {
             account_id,
             kem_public: identity.recovery_kem_public(),
         };
+        let revoking = self.revoking;
         let devices = identity
             .active_devices()
+            .filter(|device| Some(device.device_id) != revoking)
             .map(|device| WrapRecipient::Device { account_id, device });
         let wraps = [recovery]
             .into_iter()

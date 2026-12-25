@@ -9,7 +9,7 @@ mod pull;
 #[cfg(test)]
 mod tests;
 
-use dbflux_sync_protocol::{AccountId, DeviceEntry, RecordId, SpaceId};
+use dbflux_sync_protocol::{AccountId, DeviceEntry, IdentityEntry, RecordId, SpaceId};
 use dbflux_sync_verify::{Feed, IdentityChain, Revocation, SpaceChain};
 
 use crate::copy::{Broken, CopyStore, Marks, StoreError, Verified};
@@ -94,6 +94,14 @@ impl<S: CopyStore> Replica<S> {
             .get(space_id)
             .into_iter()
             .flat_map(|space| space.records.iter().copied())
+    }
+
+    /// A verified identity entry, as the copy keeps it.
+    pub(crate) fn identity_entry(&self, seq: u64) -> Result<Option<IdentityEntry>, StoreError> {
+        let mut entries = self.store.load()?.identity;
+        entries.retain(|entry| entry.seq == seq);
+
+        Ok(entries.pop())
     }
 
     /// The revocation of this device, if the copy verified one.

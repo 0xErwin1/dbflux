@@ -8,6 +8,7 @@ use super::{
     Enrolling, FlowError, Host, Member, Running,
     create::Creating,
     join::{Finishing, drop_unconfirmed},
+    leave,
     recover::Recovering,
 };
 
@@ -36,7 +37,14 @@ pub enum Resumed {
 /// flow, on the same store. That is for the application to make sure. Inside a
 /// process it leaves alone a flow whose value still lives.
 pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> {
-    let Some(found) = host.saved()?.enrolling.map(|flow| flow.device_id()) else {
+    let saved = host.saved()?;
+    if saved.leaving
+        && let Some(member) = saved.member
+    {
+        leave::delete(&host, member, copy)?;
+        return Ok(Resumed::Nothing);
+    }
+    let Some(found) = saved.enrolling.map(|flow| flow.device_id()) else {
         return at_rest(&host);
     };
     let Some(running) = Running::claim(found) else {

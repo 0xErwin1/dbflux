@@ -203,13 +203,18 @@ impl Adding {
         {
             return Err(FlowError::ApprovalPending);
         }
+        if let (Some(revoking), Some(device)) = (self.host.saved()?.revocation, &self.device)
+            && revoking.target == device.device_id
+        {
+            return Err(FlowError::RevocationPending);
+        }
         if let Some(approval) = &held
             && self
                 .device
                 .as_ref()
                 .is_some_and(|confirmed| *confirmed != approval.device)
         {
-            return Err(self.stop_for(&approval.device));
+            return Err(self.stop_for(replica, &approval.device));
         }
 
         if let Some(ApprovalRecord {
@@ -233,7 +238,7 @@ impl Adding {
             unopened: Vec::new(),
         };
         if let Some(other) = self.start_record(&record)? {
-            return Err(self.stop_for(&other));
+            return Err(self.stop_for(replica, &other));
         }
 
         let keys = self.host.member_keys(self.member)?;
@@ -243,7 +248,7 @@ impl Adding {
         record.reply = Some(self.enrollment.seal_reply(&reply_of(replica)?)?);
         let kept = self.keep_reply(record)?;
         if kept.device != device {
-            return Err(self.stop_for(&kept.device));
+            return Err(self.stop_for(replica, &kept.device));
         }
         let reply = kept.reply.ok_or(FlowError::InProgress)?;
 
@@ -316,11 +321,23 @@ impl Adding {
 
     /// Stops because the approval of this code is about `other`, not about the
     /// device that was confirmed: two devices used the code. `other` is named
-    /// whether or not the chain has it, as its addition may still arrive.
-    fn stop_for(&self, other: &DeviceEntry) -> FlowError {
+    /// whether or not the chain has it, as its addition may still arrive, and
+    /// the confirmed one too if the chain has it.
+    fn stop_for<S: CopyStore>(&self, replica: &Replica<S>, other: &DeviceEntry) -> FlowError {
+        let also = self
+            .device
+            .as_ref()
+            .filter(|mine| *mine != other)
+            .and_then(|mine| {
+                let identity = replica.identity()?;
+                identity.device_entry(&mine.device_id)?;
+                Some(mine.device_id)
+            });
+
         match end(&self.host, self.enrollment.request_id()) {
             Ok(()) => FlowError::AnsweredByOther {
                 added: Some(other.device_id),
+                also,
             },
             Err(error) => error,
         }
@@ -338,7 +355,7 @@ impl Adding {
             .map(|_| device.device_id);
 
         match end(&self.host, self.enrollment.request_id()) {
-            Ok(()) => FlowError::AnsweredByOther { added },
+            Ok(()) => FlowError::AnsweredByOther { added, also: None },
             Err(error) => error,
         }
     }
@@ -489,6 +506,7 @@ impl Adding {
                     end(&self.host, reply.request_id)?;
                     return Err(FlowError::AnsweredByOther {
                         added: Some(device_id),
+                        also: None,
                     });
                 }
             }

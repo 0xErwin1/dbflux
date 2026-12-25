@@ -49,7 +49,13 @@ fn a_reply_someone_else_left_fails_the_approval_and_adds_nothing() {
 
     let error = run(&world, &laptop, &mut compare.codes_match()).unwrap_err();
 
-    assert_eq!(error, FlowError::AnsweredByOther { added: None });
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: None,
+            also: None
+        }
+    );
     assert_eq!(posts(&world, "/v1/identity"), 0);
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }
@@ -76,7 +82,13 @@ fn a_stored_reply_that_is_not_the_kept_one_offers_to_revoke_the_device() {
         .into_iter()
         .find(|id| *id != laptop.member(&world).device_id)
         .unwrap();
-    assert_eq!(error, FlowError::AnsweredByOther { added: Some(added) });
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: Some(added),
+            also: None
+        }
+    );
     assert_eq!(error.remedy(), Remedy::Revoke(added));
 }
 
@@ -245,7 +257,13 @@ fn a_foreign_reply_names_the_device_an_earlier_run_added() {
 
     let error = run(&world, &laptop, &mut compare.codes_match()).unwrap_err();
 
-    assert_eq!(error, FlowError::AnsweredByOther { added: Some(added) });
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: Some(added),
+            also: None
+        }
+    );
 }
 
 /// Loses the answer to the reply, so that it stays kept.
@@ -485,7 +503,13 @@ fn a_second_device_under_one_code_stops_the_approval_and_names_the_first() {
     )
     .unwrap_err();
 
-    assert_eq!(error, FlowError::AnsweredByOther { added: Some(first) });
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: Some(first),
+            also: None
+        }
+    );
     assert_eq!(error.remedy(), Remedy::Revoke(first));
     assert!(!devices(&world).contains(&second));
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
@@ -506,7 +530,13 @@ fn a_kept_reply_about_another_device_is_not_sent() {
 
     let error = run(&world, &laptop, &mut second_adding).unwrap_err();
 
-    assert_eq!(error, FlowError::AnsweredByOther { added: Some(first) });
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: Some(first),
+            also: None
+        }
+    );
     assert_eq!(world.server.count("PUT", &reply_path(&world)), replies);
     assert!(!devices(&world).contains(&second));
 }
@@ -585,6 +615,7 @@ fn another_window_that_approved_another_device_stops_this_one() {
     for append in 0..2 {
         let (world, laptop, _) = account();
         let (_request, code) = requesting(&world, &Machine::default());
+        let before = devices(&world);
         let world = std::sync::Arc::new(world);
         let laptop = std::sync::Arc::new(laptop);
         let other = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -604,9 +635,17 @@ fn another_window_that_approved_another_device_stops_this_one() {
         .unwrap_err();
 
         let other = other.lock().unwrap().as_ref().unwrap().device_id;
+        // Once this window added its device, it is named too.
+        let also = devices(&world)
+            .into_iter()
+            .find(|device| *device != other && !before.contains(device));
+        assert_eq!(also.is_some(), append == 1);
         assert_eq!(
             error,
-            FlowError::AnsweredByOther { added: Some(other) },
+            FlowError::AnsweredByOther {
+                added: Some(other),
+                also
+            },
             "append {append}"
         );
         assert!(
@@ -747,7 +786,13 @@ fn a_second_device_under_one_code_names_the_first_that_the_chain_has_not_yet() {
     )
     .unwrap_err();
 
-    assert_eq!(error, FlowError::AnsweredByOther { added: Some(first) });
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: Some(first),
+            also: None
+        }
+    );
     assert_eq!(error.remedy(), Remedy::Revoke(first));
     assert!(!devices(&world).contains(&second));
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());

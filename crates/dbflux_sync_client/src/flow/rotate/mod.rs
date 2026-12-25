@@ -251,6 +251,7 @@ impl Rotating {
                 member,
                 keys: &keys,
                 held: &held,
+                revoking: self.host.saved()?.revocation.map(|held| held.target),
             };
             match writer.take(step, replica, session, &mut seen) {
                 Ok(written) => {
