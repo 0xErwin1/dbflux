@@ -691,7 +691,10 @@ fn opens_network_share(path: &str) -> bool {
         .replace("%5c", "\\")
         .replace("%3F", "?")
         .replace("%3f", "?");
-    is_network_share_path(&decoded)
+
+    // Local device paths are not told apart here: `%2E%2E` could hide a `..`.
+    let slashes = decoded.replace('\\', "/");
+    slashes.starts_with("//") || slashes.starts_with("/??/")
 }
 
 pub(crate) struct SqliteConnectionState {
@@ -3237,6 +3240,10 @@ mod tests {
             "file://host/x.db",
             "FILE:////host/share/x.db",
             "file:%2F%2Fhost/share/x.db",
+            "file:////./C:/../UNC/host/share/x.db",
+            "file:////./C:/%2E%2E/UNC/host/share/x.db",
+            "file:/%3F%3F/C:/%2e%2e/UNC/host/share/x.db",
+            r"\\.\C:\..\UNC\host\share\x.db",
         ] {
             assert!(listed(path), "{path:?}");
         }

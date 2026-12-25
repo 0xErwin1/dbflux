@@ -264,26 +264,32 @@ pub enum LocalAccess {
     NotALocalFile,
 }
 
-/// Whether `path` names a network share (`\\host\share`, `//host/share`,
-/// `\??\UNC\host\share`), which Windows opens by signing in to `host` with the
-/// user's credentials. `\\?\C:\file` is an ordinary local file.
+/// Whether Windows may open `path` by signing in to another host with the
+/// user's credentials: a network share (`\\host\share`, `//host/share`) or a
+/// device path (`\\?\`, `\\.\`, `\??\`), which can name one in many ways.
+///
+/// The only device path that counts as local is a drive (`\\?\C:\file`) without
+/// `..`, because `\\.\C:\..\UNC\host\share` leaves the drive.
 pub fn is_network_share_path(path: &str) -> bool {
     let normalized = path.trim().replace('/', "\\");
 
-    let names_a_local_drive = normalized
-        .strip_prefix("\\\\?\\")
-        .or_else(|| normalized.strip_prefix("\\\\.\\"))
-        .is_some_and(|rest| {
-            matches!(rest.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
-        });
-    if names_a_local_drive {
-        return false;
-    }
+    let device_path = ["\\\\?\\", "\\\\.\\", "\\??\\"]
+        .iter()
+        .find_map(|prefix| normalized.strip_prefix(prefix));
+    let Some(device_path) = device_path else {
+        return normalized.starts_with("\\\\");
+    };
 
-    normalized.starts_with("\\\\")
-        || normalized
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("\\??\\UNC\\"))
+    let starts_with_drive = matches!(
+        device_path.as_bytes(),
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()
+    );
+    // Windows ignores dots and spaces at the end of a component.
+    let leaves_the_drive = device_path
+        .split('\\')
+        .any(|component| component.contains('.') && component.trim_matches(['.', ' ']).is_empty());
+
+    !starts_with_drive || leaves_the_drive
 }
 
 // ---------------------------------------------------------------------------
@@ -501,12 +507,21 @@ mod tests {
             "/??/Unc/host/share",
             r"\\?\UNC\host\share",
             r"\\?\C",
+            r"\\.\C:\..\UNC\host\share",
+            r"\\?\C:\..\..\UNC\host\share",
+            r"\\.\C:\.. \UNC\host\share",
+            r"\\.\C:\..\GLOBALROOT\Device\Mup\host\share",
+            "//./C:/../UNC/host/share",
+            r"\??\C:\..\UNC\host\share",
+            r"\??\GLOBAL\UNC\host\share",
+            r"\??\GLOBALROOT\Device\Mup\host\share",
         ] {
             assert!(is_network_share_path(path), "{path}");
         }
         for path in [
             r"\??\C:\x.db",
-            r"\??\UNCLE\x.db",
+            r"\\?\C:\a..b\.config\x.db",
+            r"C:\..\x.db",
             r"\\?\C:\x.db",
             r"\\.\d:\x.db",
             "//?/C:/x.db",
