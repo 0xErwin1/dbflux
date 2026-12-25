@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex};
 use dbflux_core::DbError;
 use dbflux_ipc::{
     DRIVER_RPC_AUTH_TOKEN_ENV, DRIVER_RPC_VERSION, ExternalAuditEmitter, ExternalAuditSource,
-    ProtocolVersion, RpcApiFamily,
+    ProtocolVersion, RpcApiFamily, ServerOwner, connect_verified,
     driver_protocol::{
         DriverCapability, DriverHelloRequest, DriverHelloResponse, DriverRequestBody,
         DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope,
     },
     driver_rpc_supported_versions, framing, process_auth_token,
 };
-use interprocess::local_socket::{Name, Stream as IpcStream, prelude::*};
+use interprocess::local_socket::{Name, Stream as IpcStream};
 use uuid::Uuid;
 
 /// Holds the mutable transport state protected by a single mutex.
@@ -147,8 +147,17 @@ impl RpcClient {
         socket_id: String,
         audit_emitter: Option<Arc<dyn ExternalAuditEmitter>>,
     ) -> Result<Self, RpcError> {
+        Self::connect_owned_by(name, ServerOwner::CURRENT_USER, socket_id, audit_emitter)
+    }
+
+    fn connect_owned_by(
+        name: Name<'_>,
+        owner: ServerOwner,
+        socket_id: String,
+        audit_emitter: Option<Arc<dyn ExternalAuditEmitter>>,
+    ) -> Result<Self, RpcError> {
         let stream =
-            IpcStream::connect(name).map_err(|e| RpcError::ConnectionFailed(e.to_string()))?;
+            connect_verified(name, owner).map_err(|e| RpcError::ConnectionFailed(e.to_string()))?;
 
         let mut inner = RpcClientInner { stream, next_id: 0 };
         let hello = Self::perform_hello(&mut inner)?;
@@ -1909,5 +1918,38 @@ mod tests {
             matches!(failure, dbflux_core::DbError::PermissionDenied(_)),
             "{failure:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_host_owned_by_another_user_receives_nothing() {
+        use interprocess::local_socket::traits::Listener;
+        use interprocess::local_socket::{ListenerNonblockingMode::Neither, ListenerOptions};
+        use std::io::Read;
+
+        let name = driver_socket_name(&format!("drv-foreign-{}", std::process::id()))
+            .expect("socket name");
+        let listener = ListenerOptions::new()
+            .name(name.borrow())
+            .nonblocking(Neither)
+            .create_sync()
+            .expect("bind test listener");
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept");
+            let mut buffer = [0u8; 4096];
+            stream.read(&mut buffer).expect("read")
+        });
+
+        let another_user =
+            dbflux_ipc::ServerOwner::uid(dbflux_ipc::daemon_socket::current_uid().wrapping_add(1));
+        let error = RpcClient::connect_owned_by(name, another_user, String::new(), None)
+            .err()
+            .expect("another user's driver host must be refused");
+
+        assert!(
+            error.to_string().contains("belongs to another user"),
+            "{error}"
+        );
+        assert_eq!(server.join().expect("server thread"), 0);
     }
 }

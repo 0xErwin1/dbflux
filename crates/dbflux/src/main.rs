@@ -338,6 +338,12 @@ fn exit_if_instance_running() {
             eprintln!("A running DBFlux instance did not respond ({error}); not replacing it.");
             std::process::exit(1);
         }
+        // The name is taken by something that is not provably this user's
+        // DBFlux, so binding it would fail too, after the token was replaced.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("DBFlux cannot start: {error}");
+            std::process::exit(1);
+        }
         Err(_) => {}
     }
 }

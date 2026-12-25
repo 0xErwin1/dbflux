@@ -815,3 +815,42 @@ fn managed_launch_requires_an_explicit_command() {
 fn shutdown_without_managed_hosts_stops_nothing() {
     assert_eq!(shutdown_managed_secret_provider_hosts(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn another_users_secret_provider_receives_nothing_on_hello_or_request() {
+    use crate::peer_owner::tests::{another_user, received, recording_listener};
+
+    let server = FakeServer::start(manifest(), SECRET_PROVIDER_RPC_V1_0, answer_with_secret());
+    let provider = server.probe().expect("this user's provider answers");
+
+    let socket_id = format!("foreign-secret-{}", std::process::id());
+    let listener =
+        recording_listener(secret_provider_socket_name(&socket_id).expect("socket name"));
+
+    let error = RpcSecretProvider::probe_owned_by(
+        &socket_id,
+        None,
+        &BUILT_IN_SECRET_PROVIDER_IDS,
+        another_user(),
+    )
+    .err()
+    .expect("another user's provider must be refused at Hello");
+    assert!(
+        error.to_string().contains("belongs to another user"),
+        "{error}"
+    );
+
+    let foreign = provider
+        .with_socket_id_for_test(&socket_id)
+        .with_owner_for_test(another_user());
+    let error = futures::executor::block_on(foreign.get_secret("db/password", None))
+        .expect_err("another user's provider must be refused on a request");
+    assert!(
+        error.to_string().contains("belongs to another user"),
+        "{error}"
+    );
+
+    // Each call opens a liveness probe and then the channel itself.
+    assert_eq!(received(&listener, 4), [0; 4]);
+}
