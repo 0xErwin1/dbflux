@@ -508,7 +508,17 @@ fn userinfo_end(scheme: &str, remainder: &str, authority: &str) -> Option<usize>
     let in_authority = authority.rfind('@');
 
     if in_authority.is_none() && !is_host_list(authority) {
-        return remainder.rfind('@');
+        let parameters = remainder.find(['?', '#', ';']).unwrap_or(remainder.len());
+        let (url, tail) = remainder.split_at(parameters);
+
+        // An `@` in the value of a sensitive parameter would split that value
+        // and leave its end in place of the host.
+        let has_sensitive_parameter = redact_sensitive_parameters(tail, "").1 > 0;
+        return if has_sensitive_parameter {
+            url.rfind('@')
+        } else {
+            remainder.rfind('@')
+        };
     }
 
     let is_web = ["http", "https", "ws", "wss"]

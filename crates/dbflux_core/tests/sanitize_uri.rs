@@ -18,6 +18,14 @@ fn redacts_a_password_that_contains_an_unencoded_delimiter() {
             "postgres://app:***@db:5432/x",
         ),
         ("mysql://app:hu@n/ter2@db/x", "mysql://app:***@db/x"),
+        (
+            "mysql://db:bad/app?password=hun@ter2",
+            "mysql://db:bad/app?password=***",
+        ),
+        (
+            "mysql://app:hun/ter2@db/x?password=a@b",
+            "mysql://app:***@db/x?password=***",
+        ),
     ];
 
     for (input, expected) in cases {

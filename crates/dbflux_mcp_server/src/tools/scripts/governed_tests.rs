@@ -661,7 +661,10 @@ async fn a_failed_connection_neither_skips_the_policy_nor_the_audit() {
     fixture.write("denied.sql", "DROP TABLE users");
     fixture.write("allowed.sql", WRITE_SCRIPT);
 
-    for (name, sees_driver_text) in [("denied.sql", false), ("allowed.sql", true)] {
+    for (name, sees_driver_text, failure) in [
+        ("denied.sql", false, "mcp_authorize"),
+        ("allowed.sql", true, "script_execute_failed"),
+    ] {
         let before = audit_events(&fixture.state).await.len();
 
         let error = fixture.execute(name).await.expect_err("nothing can run");
@@ -675,7 +678,9 @@ async fn a_failed_connection_neither_skips_the_policy_nor_the_audit() {
         assert!(
             events[before..]
                 .iter()
-                .any(|event| event.object_id.as_deref() == Some("execute_script")),
+                .any(|event| event.object_id.as_deref() == Some("execute_script")
+                    && event.action.as_deref() == Some(failure)
+                    && event.outcome.as_deref() == Some("failure")),
             "{name}: {events:#?}"
         );
     }
@@ -684,6 +689,10 @@ async fn a_failed_connection_neither_skips_the_policy_nor_the_audit() {
 }
 
 async fn write_needs_approval_policy(fixture: &Fixture) {
+    needs_approval_policy(fixture, &["write"]).await;
+}
+
+async fn needs_approval_policy(fixture: &Fixture, classes: &[&str]) {
     let mut runtime = fixture.state.runtime.write().await;
     let mut policy = runtime
         .list_policies()
@@ -692,7 +701,7 @@ async fn write_needs_approval_policy(fixture: &Fixture) {
         .find(|policy| policy.id == "builtin/admin")
         .expect("policy");
     policy.allowed_classes = vec!["metadata".into(), "read".into()];
-    policy.approval_classes = vec!["write".into()];
+    policy.approval_classes = classes.iter().map(|class| (*class).into()).collect();
     runtime
         .upsert_policy_mut(policy)
         .expect("write-approval policy");
@@ -723,16 +732,22 @@ async fn a_failed_connection_queues_a_call_that_needs_approval() {
 #[tokio::test]
 async fn an_approval_given_without_a_connection_does_not_cover_a_higher_rating() {
     let fixture = Fixture::with_tsql(1).await;
-    write_needs_approval_policy(&fixture).await;
+    needs_approval_policy(
+        &fixture,
+        &["write", "admin", "destructive", "admin_destructive"],
+    )
+    .await;
     fixture.write("a.sql", TSQL_BATCH);
 
     let queued = fixture.execute("a.sql").await.expect("the call is queued");
-    approve_as_person(&fixture.state, &queued_pending_id(&queued)).await;
+    let approved = queued_pending_id(&queued);
+    approve_as_person(&fixture.state, &approved).await;
 
-    fixture
+    let queued = fixture
         .execute("a.sql")
         .await
-        .expect_err("the connection rates it above the approved class");
+        .expect("the connection rates it higher, so it is queued again");
+    assert_ne!(queued_pending_id(&queued), approved);
     assert_eq!(fixture.executed(), 0);
 }
 
