@@ -22,6 +22,7 @@ use crate::auth_provider_protocol::{
 };
 use crate::envelope::{AUTH_PROVIDER_RPC_API_CONTRACT, AUTH_PROVIDER_RPC_V1_2, ProtocolVersion};
 use crate::framing;
+use crate::peer_owner::{ServerOwner, connect_verified};
 use crate::socket::auth_provider_socket_name;
 use crate::{RpcApiFamily, auth_provider_rpc_supported_versions, negotiate_highest_mutual_version};
 
@@ -51,6 +52,7 @@ pub struct RpcAuthProvider {
     /// Sanitizing sink for audit frames emitted by this provider.
     audit_emitter: Option<Arc<dyn ExternalAuditEmitter>>,
     launch: Option<IpcServiceLaunchConfig>,
+    owner: ServerOwner,
 }
 
 #[derive(Debug)]
@@ -118,9 +120,18 @@ impl RpcAuthProvider {
 
     #[allow(clippy::result_large_err)]
     pub fn probe(socket_id: &str, launch: Option<IpcServiceLaunchConfig>) -> Result<Self, DbError> {
+        Self::probe_owned_by(socket_id, launch, ServerOwner::CURRENT_USER)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn probe_owned_by(
+        socket_id: &str,
+        launch: Option<IpcServiceLaunchConfig>,
+        owner: ServerOwner,
+    ) -> Result<Self, DbError> {
         validate_socket_id(socket_id)?;
 
-        let hello = Self::perform_hello(socket_id, launch.as_ref())?;
+        let hello = Self::perform_hello(socket_id, launch.as_ref(), owner)?;
 
         Ok(Self {
             socket_id: socket_id.to_string(),
@@ -133,6 +144,7 @@ impl RpcAuthProvider {
             audit_emit_opt_in: hello.audit_emit_opt_in,
             audit_emitter: None,
             launch,
+            owner,
         })
     }
 
@@ -167,6 +179,7 @@ impl RpcAuthProvider {
             audit_emit_opt_in,
             audit_emitter,
             launch: None,
+            owner: ServerOwner::CURRENT_USER,
         }
     }
 
@@ -177,20 +190,22 @@ impl RpcAuthProvider {
         let name = auth_provider_socket_name(&self.socket_id)
             .map_err(|error| DbError::connection_failed(error.to_string()))?;
 
-        IpcStream::connect(name).map_err(|error| DbError::connection_failed(error.to_string()))
+        connect_verified(name, self.owner)
+            .map_err(|error| DbError::connection_failed(error.to_string()))
     }
 
     #[allow(clippy::result_large_err)]
     fn perform_hello(
         socket_id: &str,
         launch: Option<&IpcServiceLaunchConfig>,
+        owner: ServerOwner,
     ) -> Result<NormalizedAuthProviderHelloResponse, DbError> {
         ensure_host_running_for(socket_id, launch)?;
 
         let name = auth_provider_socket_name(socket_id)
             .map_err(|error| DbError::connection_failed(error.to_string()))?;
 
-        let mut stream = IpcStream::connect(name)
+        let mut stream = connect_verified(name, owner)
             .map_err(|error| DbError::connection_failed(error.to_string()))?;
 
         // The process-global store is the primary source; the caller-supplied
@@ -1562,5 +1577,41 @@ mod tests {
             ),
             "terminal response must be LoginResult"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_users_provider_receives_nothing_on_hello_or_request() {
+        use crate::peer_owner::tests::{another_user, received, recording_listener};
+
+        let socket_id = format!("foreign-auth-{}", std::process::id());
+        let listener =
+            recording_listener(auth_provider_socket_name(&socket_id).expect("socket name"));
+
+        let error = RpcAuthProvider::probe_owned_by(&socket_id, None, another_user())
+            .err()
+            .expect("another user's provider must be refused at Hello");
+        assert!(
+            error.to_string().contains("belongs to another user"),
+            "{error}"
+        );
+
+        let mut provider = RpcAuthProvider::new_for_test(&socket_id, "foreign", false, None);
+        provider.owner = another_user();
+        let error = provider
+            .send_request(AuthProviderRequestBody::Hello(AuthProviderHelloRequest {
+                client_name: "test".to_string(),
+                client_version: "0".to_string(),
+                supported_versions: Vec::new(),
+                auth_token: Some("private-token".to_string()),
+            }))
+            .expect_err("another user's provider must be refused on a request");
+        assert!(
+            error.to_string().contains("belongs to another user"),
+            "{error}"
+        );
+
+        // Each call opens a liveness probe and then the channel itself.
+        assert_eq!(received(&listener, 4), [0; 4]);
     }
 }

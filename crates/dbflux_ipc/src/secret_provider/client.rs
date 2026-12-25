@@ -23,6 +23,7 @@ use crate::envelope::{
     negotiate_highest_mutual_version, secret_provider_rpc_supported_versions,
 };
 use crate::framing;
+use crate::peer_owner::ServerOwner;
 
 const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 5_000;
 const MIN_STARTUP_TIMEOUT_MS: u64 = 1;
@@ -70,6 +71,7 @@ pub struct RpcSecretProvider {
     selected_version: ProtocolVersion,
     manifest: ValidatedManifest,
     next_request_id: AtomicU64,
+    owner: ServerOwner,
 }
 
 /// Result of one blocking exchange; the secret value is wrapped before it leaves the worker.
@@ -136,10 +138,20 @@ impl RpcSecretProvider {
         launch: Option<IpcServiceLaunchConfig>,
         reserved_ids: &[&str],
     ) -> Result<Self, DbError> {
+        Self::probe_owned_by(socket_id, launch, reserved_ids, ServerOwner::CURRENT_USER)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn probe_owned_by(
+        socket_id: &str,
+        launch: Option<IpcServiceLaunchConfig>,
+        reserved_ids: &[&str],
+        owner: ServerOwner,
+    ) -> Result<Self, DbError> {
         validate_socket_id(socket_id)?;
         ensure_host_running_for(socket_id, launch.as_ref())?;
 
-        let mut stream = connect(socket_id)?;
+        let mut stream = connect(socket_id, owner)?;
         let request = SecretProviderRequestEnvelope::new(
             SECRET_PROVIDER_RPC_API_CONTRACT.version,
             0,
@@ -193,6 +205,7 @@ impl RpcSecretProvider {
             selected_version: hello.selected_version,
             manifest,
             next_request_id: AtomicU64::new(1),
+            owner,
         })
     }
 
@@ -204,7 +217,14 @@ impl RpcSecretProvider {
             selected_version: self.selected_version,
             manifest: self.manifest.clone(),
             next_request_id: AtomicU64::new(1),
+            owner: self.owner,
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn with_owner_for_test(mut self, owner: ServerOwner) -> Self {
+        self.owner = owner;
+        self
     }
 
     pub fn socket_id(&self) -> &str {
@@ -324,6 +344,7 @@ impl RpcSecretProvider {
         let timer_sender = sender.clone();
         let socket_id = self.socket_id.clone();
         let launch = self.launch.clone();
+        let owner = self.owner;
         let envelope = SecretProviderRequestEnvelope::new(
             self.selected_version,
             self.next_request_id.fetch_add(1, Ordering::Relaxed),
@@ -333,7 +354,7 @@ impl RpcSecretProvider {
         let spawned = thread::Builder::new()
             .name(format!("dbflux-secret-provider-{socket_id}"))
             .spawn(move || {
-                let outcome = exchange(&socket_id, launch.as_ref(), &envelope);
+                let outcome = exchange(&socket_id, launch.as_ref(), &envelope, owner);
                 if sender.try_send(Some(outcome)).is_err() {
                     log::debug!("Secret-provider request on '{socket_id}' was abandoned");
                 }
@@ -472,12 +493,13 @@ fn exchange(
     socket_id: &str,
     launch: Option<&IpcServiceLaunchConfig>,
     envelope: &SecretProviderRequestEnvelope,
+    owner: ServerOwner,
 ) -> ExchangeOutcome {
     if let Err(error) = ensure_host_running_for(socket_id, launch) {
         return ExchangeOutcome::Transport(error.to_string());
     }
 
-    let mut stream = match connect(socket_id) {
+    let mut stream = match connect(socket_id, owner) {
         Ok(stream) => stream,
         Err(error) => return ExchangeOutcome::Transport(error.to_string()),
     };
