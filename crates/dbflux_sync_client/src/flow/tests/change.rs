@@ -121,9 +121,11 @@ pub(super) fn deliver_late(world: &World) {
         .server
         .seen()
         .into_iter()
-        .find(|request| request.method == "POST" && request.path == "/v1/identity")
-        .unwrap()
-        .json();
+        .filter(|request| request.method == "POST" && request.path == "/v1/identity")
+        .map(|request| request.json())
+        // Only a change of the words carries wraps: an addition does not.
+        .find(|body| body["key_wraps"].is_array())
+        .unwrap();
     let entry: IdentityEntry = serde_json::from_value(body["entry"].clone()).unwrap();
     let mut state = world.state();
     state.apply_identity(entry);

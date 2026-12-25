@@ -1,9 +1,10 @@
 //! The records and audit keys of a space are replaced (README "Rotation").
 //!
 //! [`start`] saves which spaces are due and gives [`Rotating`], which introduces
-//! the new keys with their wraps to every active device and to recovery, seals
-//! every record again under the new records key, byte for byte, and only then
-//! retires the old keys. The record-ids key stays.
+//! the new keys of every space with their wraps to every active device and to
+//! recovery, seals every record again under the new records key, byte for byte,
+//! and only then retires the old keys. The record-ids key stays. A space whose
+//! chain takes no new key stops the run only after the others have theirs.
 //!
 //! Only public data is saved, and no counter: what is old is read in the
 //! verified chains and feeds, so [`resumed`] goes on after a restart. A change
@@ -13,8 +14,9 @@
 //! it was in the space chain at that time. Other devices may write, rotate or
 //! revoke meanwhile: each step follows a pull.
 //!
-//! A record is sealed again only from the version the verified feed knows, so a
-//! newer one is never overwritten. A key is retired only when this device holds
+//! A run ends only if no head moved after the pull it planned from. A record is
+//! sealed again only from the version the verified feed knows, so a newer one is
+//! never overwritten. A key is retired only when this device holds
 //! it and no current record is under it but ones that were given and do not
 //! open. What cannot be done is in [`Rotated`] and stays saved.
 
@@ -27,8 +29,8 @@ use dbflux_sync_protocol::{KeyId, RecordId, SpaceId};
 use serde::{Deserialize, Serialize};
 
 use self::{
-    plan::{Plan, Seen, plan},
-    write::{Writer, Wrote},
+    plan::{Plan, Seen, Step, plan},
+    write::{Writer, Wrote, all_heads},
 };
 use super::{
     FlowError, Host, pull,
@@ -41,8 +43,9 @@ use crate::{
     session::Session,
 };
 
-/// How often in a row a write is built again after the server refused it, and
-/// how many keys one run introduces at most for one space and purpose.
+/// How often in a row a write is built again after the server refused it, how
+/// many keys one run introduces at most for one space and purpose, and how
+/// often it plans again because a head moved while it was ending.
 const ROUNDS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +97,8 @@ pub struct KeptKey {
 #[serde(deny_unknown_fields)]
 pub struct Rotated {
     /// Records that this device cannot open. They were not sealed again, and
-    /// stay unusable once their key is retired.
+    /// stay unusable once their key is retired. Also the current ones under a
+    /// key that is retired already.
     pub unopened: Vec<RecordAt>,
     /// Records whose current envelope the server did not give as the feed has
     /// it.
@@ -187,9 +191,10 @@ impl Rotating {
         self.left.as_ref()
     }
 
-    /// Goes on until nothing is left that can be done. `on_progress` is told
-    /// after each pull. After an error, run it again: [`ApiError::Wait`] says
-    /// when.
+    /// Goes on until nothing is left that can be done, as its last pull read
+    /// it. `on_progress` is told after each pull. After an error, run it again:
+    /// [`ApiError::Wait`] says when. A push that does not arrive is followed by
+    /// smaller ones, down to one record.
     pub fn run<S: CopyStore>(
         &mut self,
         replica: &mut Replica<S>,
@@ -201,6 +206,7 @@ impl Rotating {
         let mut seen = Seen::default();
         let mut wrote: Option<Wrote> = None;
         let mut refused = 0;
+        let mut moved = 0;
 
         loop {
             pull(replica, session)?;
@@ -218,13 +224,28 @@ impl Rotating {
                 left,
             } = plan(replica, &record, &held, &seen)?;
             on_progress(progress);
+            // The other spaces have their new keys by now.
+            if !seen.full.is_empty() && !matches!(step, Some(Step::Introduce(..))) {
+                return Err(ApiError::Refused(Refusal::SpaceFull).into());
+            }
 
             let Some(step) = step else {
+                let planned = all_heads(replica);
                 wrap_missing(&self.host, replica, session)?;
-                if self.finish(&record, &left)? {
+                // The plan is of what was read before the last wraps.
+                if all_heads(replica) != planned {
+                    moved += 1;
+                    if moved > ROUNDS {
+                        return Err(FlowError::StillChanging);
+                    }
+                } else if self.finish(&record, &left)? {
                     return Ok(left);
                 }
                 continue;
+            };
+            let introducing = match step {
+                Step::Introduce(space_id, _) => Some(space_id),
+                _ => None,
             };
             let writer = Writer {
                 member,
@@ -235,6 +256,11 @@ impl Rotating {
                 Ok(written) => {
                     wrote = written;
                     refused = 0;
+                }
+                Err(FlowError::Api(ApiError::Refused(Refusal::SpaceFull)))
+                    if introducing.is_some() =>
+                {
+                    seen.full.extend(introducing);
                 }
                 // The next round sees what another device did.
                 Err(FlowError::Api(
@@ -275,12 +301,17 @@ impl Rotating {
     }
 
     /// Forgets what the last run that ended could not do: the old keys stay.
-    /// A rotation that no run ended is kept.
-    pub fn close(self) -> Result<(), FlowError> {
+    /// A rotation that no run ended is not forgotten. `false` if a rotation is
+    /// still saved.
+    pub fn close(self) -> Result<bool, FlowError> {
+        let mut stays = false;
         self.host.update(|saved| {
             saved.rotation.take_if(|record| record.left.is_some());
+            stays = saved.rotation.is_some();
             Ok(())
-        })
+        })?;
+
+        Ok(!stays)
     }
 }
 

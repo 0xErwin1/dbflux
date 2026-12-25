@@ -167,9 +167,10 @@ fn the_revoked_device_check_has_the_same_bounds() {
 #[test]
 fn the_default_bounds_hold_a_space_at_the_server_limits() {
     let budget = Budget::default();
-    let commits = 50_000 * (256 + 64 * 256);
+    // The commits of a space and the reserve of its rewrites and deletions.
+    let commits = 60_000 * (256 + 64 * 256);
     let identity = 2_000 * 256 + 1_000 * 256 * 128 / 100;
-    let pages = 500 + 10 + 20;
+    let pages = 600 + 10 + 20;
 
     assert!(commits + identity + 1_000 * 256 < budget.bytes);
     assert!(pages < budget.requests);

@@ -8,6 +8,7 @@ use dbflux_sync_protocol::{
     CommitPush, Hash, Head, KeyId, KeyPurpose, RecordEnvelope, RecordId, RecordRef, SpaceId,
     SpaceOp, UnsignedCommit,
 };
+use dbflux_sync_verify::IdentityChain;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -44,6 +45,18 @@ impl Wrote {
     pub(super) fn shows<S: CopyStore>(&self, replica: &Replica<S>) -> bool {
         heads(replica, self.space_id) != Some(self.heads)
     }
+}
+
+/// What the last pull read, to tell whether a later one read more.
+pub(super) fn all_heads<S: CopyStore>(
+    replica: &Replica<S>,
+) -> (Option<Head>, Vec<Option<(Head, Head)>>) {
+    let spaces = replica
+        .space_ids()
+        .map(|space_id| heads(replica, space_id))
+        .collect();
+
+    (replica.identity().map(IdentityChain::head), spaces)
 }
 
 fn heads<S: CopyStore>(replica: &Replica<S>, space_id: SpaceId) -> Option<(Head, Head)> {
@@ -167,6 +180,7 @@ impl Writer<'_> {
             }
         }
 
+        let most = seen.most.unwrap_or(PUSH_ENVELOPES);
         let mut records = Vec::new();
         let mut size = 0;
         for envelope in &answer.accepted {
@@ -174,13 +188,14 @@ impl Writer<'_> {
                 seen.set_aside(at(envelope.record_id), envelope.version, Aside::Unopened);
                 continue;
             };
-            size += serde_json::to_vec(&sealed)
+            let length = serde_json::to_vec(&sealed)
                 .map_err(|_| ApiError::Request)?
                 .len()
                 + 1;
-            if size > PUSH_ENVELOPES && !records.is_empty() {
+            if size + length > most && !records.is_empty() {
                 break;
             }
+            size += length;
             records.push(sealed);
         }
         if records.is_empty() {
@@ -215,9 +230,16 @@ impl Writer<'_> {
         };
 
         let wrote = Wrote::to(replica, space_id);
-        session.push(space_id, &push)?;
 
-        Ok(wrote)
+        match session.push(space_id, &push) {
+            Ok(()) => Ok(wrote),
+            // A slow link sends less at a time: the next pull says what arrived.
+            Err(ApiError::Network(_)) if push.records.len() > 1 => {
+                seen.most = Some(size / 2);
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The next version of an accepted record under `target`, with the same

@@ -44,7 +44,7 @@ fn heads_beyond_what_a_server_holds_are_not_followed() {
     for (field, limit) in [
         ("identity_head", 2_000),
         ("space_head", 1_000),
-        ("feed_head", 50_000),
+        ("feed_head", 100_000),
     ] {
         for (seq, followed) in [(limit, true), (limit + 1, false)] {
             let (world, mut device) = pulled(1);

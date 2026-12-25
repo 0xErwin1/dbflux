@@ -4,7 +4,7 @@ use dbflux_sync_protocol::SpaceEntry;
 
 use super::*;
 use crate::{
-    ApiError, Refusal, Remedy,
+    ApiError, NetworkFault, Refusal, Remedy,
     flow::rotate::{Kept, KeptKey, RecordAt},
     test_support::Reply,
 };
@@ -226,8 +226,11 @@ fn a_full_space_or_account_stops_the_run_and_keeps_the_rotation() {
 
         let error = rotate(&world, &laptop).unwrap_err();
 
+        // Dropping the rotation would leave the old keys writing.
+        let full = refusal == Refusal::SpaceFull;
         assert_eq!(error, FlowError::Api(ApiError::Refused(refusal)), "{code}");
-        assert_eq!(error.remedy(), Remedy::Stop);
+        let remedy = if full { Remedy::MakeRoom } else { Remedy::Stop };
+        assert_eq!(error.remedy(), remedy, "{code}");
         world.honest_again();
         let mut again = pending(&world, &laptop).unwrap();
         assert_eq!(run(&world, &laptop, &mut again), Ok(Rotated::default()));
@@ -293,14 +296,206 @@ fn closing_forgets_only_what_a_run_could_not_do() {
     let (world, laptop, _, writer) = filled();
     writer.write(&world, &[("bad", Write::Junk)]);
 
-    begin(&world, &laptop, Scope::Account)
-        .unwrap()
-        .close()
-        .unwrap();
+    let closed = begin(&world, &laptop, Scope::Account).unwrap().close();
+    assert_eq!(closed, Ok(false));
     let mut due = pending(&world, &laptop).unwrap();
     assert_eq!(due.left(), None);
     run(&world, &laptop, &mut due).unwrap();
-    pending(&world, &laptop).unwrap().close().unwrap();
+    assert_eq!(pending(&world, &laptop).unwrap().close(), Ok(true));
 
     assert!(pending(&world, &laptop).is_none());
+}
+
+/// The server hides a commit under the old key until that key is retired.
+#[test]
+fn a_record_under_a_retired_key_is_told_as_unopened() {
+    let (world, laptop, _) = account();
+    let writer = Writer::of(&world, &laptop);
+    let mut fork = world.state().clone();
+    assert_eq!(rotate(&world, &laptop), Ok(Rotated::default()));
+    let space = world.space_of();
+    writer.push(&mut fork, space, &[("ghost", Write::Body(b"ghost"))]);
+    let ghost = writer.record_id(space, "ghost");
+    {
+        let hidden = fork.spaces.remove(&space).unwrap();
+        let mut state = world.state();
+        let shown = state.spaces.get_mut(&space).unwrap();
+        shown.feed = hidden.feed;
+        shown.log = hidden.log;
+        shown.envelopes = hidden.envelopes;
+    }
+
+    let done = rotate(&world, &laptop).unwrap();
+
+    assert_eq!(done.unopened, vec![at(&world, ghost)]);
+}
+
+/// Commits of `count` records of one byte each.
+fn commits(world: &World, writer: &Writer, count: usize) {
+    for number in 0..count {
+        writer.write(world, &[(&format!("c{number}"), Write::Body(b"x"))]);
+    }
+}
+
+#[test]
+fn a_space_full_of_commits_is_rotated_in_the_reserve() {
+    let (world, laptop, _, writer) = filled();
+    commits(&world, &writer, 3);
+    world.state().limits.space_commits = Some(5);
+    let space = world.space_of();
+    let before = rotated_keys(&world.state(), space);
+    let held = read(&world, &laptop);
+
+    let done = rotate(&world, &laptop);
+
+    assert_eq!(done, Ok(Rotated::default()));
+    assert_eq!(world.state().spaces[&space].log.len(), 6);
+    assert_rotated(&world, &laptop, &before, &held, "reserve");
+}
+
+#[test]
+fn a_full_space_is_kept_until_there_is_room_again() {
+    let (world, laptop, _, _) = filled();
+    // No commit and no reserve is left.
+    world.state().limits.space_commits = Some(1);
+    let space = world.space_of();
+    let before = rotated_keys(&world.state(), space);
+    let held = read(&world, &laptop);
+    let mut rotating = begin(&world, &laptop, Scope::Account).unwrap();
+
+    let error = run(&world, &laptop, &mut rotating).unwrap_err();
+
+    assert_eq!(error, FlowError::Api(ApiError::Refused(Refusal::SpaceFull)));
+    assert_eq!(error.remedy(), Remedy::MakeRoom);
+    // Not forgotten: the old keys would go on writing.
+    let closed = pending(&world, &laptop).unwrap().close();
+    assert_eq!(closed, Ok(false));
+    assert!(pending(&world, &laptop).is_some());
+    world.state().limits.space_commits = None;
+    assert_eq!(run(&world, &laptop, &mut rotating), Ok(Rotated::default()));
+    assert_rotated(&world, &laptop, &before, &held, "room again");
+}
+
+#[test]
+fn the_quota_of_a_day_is_waited_for() {
+    let (world, laptop, _, _) = filled();
+    world.state().limits.daily_commits = Some(0);
+    let mut rotating = begin(&world, &laptop, Scope::Account).unwrap();
+
+    let error = run(&world, &laptop, &mut rotating).unwrap_err();
+
+    let wait = std::time::Duration::from_secs(3000);
+    assert_eq!(error.remedy(), Remedy::TryAfter(wait));
+    world.state().limits.daily_commits = None;
+    assert_eq!(run(&world, &laptop, &mut rotating), Ok(Rotated::default()));
+}
+
+/// The records of each commit that was sent.
+fn sent(world: &World) -> Vec<usize> {
+    pushes(world)
+        .iter()
+        .map(|push| push.records.len())
+        .collect()
+}
+
+/// Eight records of one size, in one commit.
+fn eight() -> (World, Machine) {
+    let (world, laptop, _) = account();
+    let writer = Writer::of(&world, &laptop);
+    let names: Vec<String> = (0..8).map(|number| format!("n{number}")).collect();
+    let records: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), Write::Body(b"x")))
+        .collect();
+    writer.write(&world, &records);
+
+    (world, laptop)
+}
+
+#[test]
+fn a_push_that_does_not_arrive_in_time_is_followed_by_smaller_ones() {
+    let (world, laptop) = eight();
+    // Room for two of the records, not for four.
+    world.state().limits.slow_above = Some(3000);
+    let space = world.space_of();
+    let before = rotated_keys(&world.state(), space);
+    let held = read(&world, &laptop);
+
+    let done = rotate(&world, &laptop);
+
+    assert_eq!(done, Ok(Rotated::default()), "{:?}", sent(&world));
+    assert_eq!(sent(&world)[..3], [8, 4, 2]);
+    assert!(sent(&world)[3..].iter().all(|count| *count <= 2));
+    assert_rotated(&world, &laptop, &before, &held, "slow link");
+}
+
+#[test]
+fn a_push_whose_connection_breaks_is_followed_by_a_smaller_one() {
+    let (world, laptop) = eight();
+    let mut before: Option<State> = None;
+    let mut once = true;
+    world.tamper(move |state, request, reply| {
+        if once && request.method == "POST" && request.path.ends_with("/commits") {
+            once = false;
+            *state = before.clone().unwrap();
+            return Reply::dropped();
+        }
+        before = Some(state.clone());
+        reply
+    });
+
+    let done = rotate(&world, &laptop);
+
+    assert_eq!(done, Ok(Rotated::default()));
+    assert_eq!(sent(&world)[..2], [8, 4]);
+}
+
+#[test]
+fn a_push_of_one_record_that_does_not_arrive_ends_the_run() {
+    let (world, laptop) = eight();
+    world.state().limits.slow_above = Some(100);
+    let mut rotating = begin(&world, &laptop, Scope::Account).unwrap();
+
+    let error = run(&world, &laptop, &mut rotating).unwrap_err();
+
+    assert_eq!(
+        error,
+        FlowError::Api(ApiError::Network(NetworkFault::Timeout))
+    );
+    assert_eq!(sent(&world), [8, 4, 2, 1]);
+    assert!(pending(&world, &laptop).is_some());
+}
+
+/// The first space in the order of a run cannot take `path_end`.
+#[test]
+fn a_stuck_space_does_not_keep_the_others_from_their_new_keys() {
+    for path_end in ["/commits", "/entries"] {
+        let (world, laptop, words, _) = filled();
+        let a = world.space_of();
+        let b = second_space(&world, &laptop, &words);
+        let (stuck, other) = if a < b { (a, b) } else { (b, a) };
+        let before = rotated_keys(&world.state(), other);
+        let mut kept: Option<State> = None;
+        world.tamper(move |state, request, reply| {
+            let full = request.method == "POST"
+                && request.path.ends_with(path_end)
+                && request.path.contains(&stuck.to_string());
+            if full {
+                *state = kept.clone().unwrap();
+                return Reply::error(422, "space_full");
+            }
+            kept = Some(state.clone());
+            reply
+        });
+
+        let done = rotate(&world, &laptop);
+
+        assert_eq!(
+            done,
+            Err(FlowError::Api(ApiError::Refused(Refusal::SpaceFull))),
+            "{path_end}"
+        );
+        let now = rotated_keys(&world.state(), other);
+        assert!(now.iter().any(|key| !before.contains(key)), "{path_end}");
+    }
 }

@@ -24,7 +24,11 @@ fn each_code_says_what_to_do_next() {
         (403, "not_allowed", refused(Refusal::NotAllowed)),
         (403, "invite_invalid", refused(Refusal::InviteInvalid)),
         (404, "not_found", refused(Refusal::NotFound)),
-        (408, "request_timeout", wait.clone()),
+        (
+            408,
+            "request_timeout",
+            ApiError::Network(NetworkFault::Timeout),
+        ),
         (409, "already_exists", refused(Refusal::AlreadyExists)),
         (413, "body_too_large", refused(Refusal::BodyTooLarge)),
         (422, "rejected", refused(Refusal::Rejected)),

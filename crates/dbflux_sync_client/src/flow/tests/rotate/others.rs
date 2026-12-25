@@ -234,8 +234,8 @@ fn a_device_revoked_in_the_middle_of_its_rotation_is_told() {
     let done = rotate(&world, &laptop);
 
     assert_eq!(done, Err(FlowError::Revoked));
-    // The new records key is there, and nothing was retired.
-    assert_eq!(rotated_keys(&world.state(), space).len(), 3);
+    // The new records and audit keys are there, and nothing was retired.
+    assert_eq!(rotated_keys(&world.state(), space).len(), 4);
     assert!(pending(&world, &laptop).is_some());
 }
 
@@ -261,8 +261,9 @@ fn a_write_the_server_takes_and_never_shows_stops_the_run() {
             Err(FlowError::Api(ApiError::Server(ServerFault::Unexpected))),
             "{path_end}"
         );
+        // The audit key of the account, the new keys and one commit.
         assert!(
-            entry_posts(&world) + pushes(&world).len() <= 3,
+            entry_posts(&world) + pushes(&world).len() <= 4,
             "{path_end}"
         );
         assert!(pending(&world, &laptop).is_some());
@@ -422,4 +423,171 @@ fn what_becomes_due_while_a_run_ends_is_done_too() {
     // Two keys introduced and two retired, twice.
     assert_eq!(entry_posts(&world) - posted, 8);
     assert!(pending(&world, &laptop).is_none());
+}
+
+/// The other rotation ends between a pull and the read of the wraps, where the
+/// wraps of the keys it retired are not given any more.
+#[test]
+fn another_device_that_ends_the_same_rotation_leaves_nothing_told_unreadable() {
+    for pull in 1..=9 {
+        let (world, laptop, _, _) = filled();
+        let phone = join(&world, &laptop);
+        let mut theirs = begin(&world, &phone, Scope::Account).unwrap();
+        let world = shared(world);
+        let other = Arc::clone(&world);
+
+        let done = rotate_while(&world, &laptop, pull, move || {
+            assert_eq!(run(&other, &phone, &mut theirs), Ok(Rotated::default()));
+        });
+
+        assert_eq!(done, Ok(Rotated::default()), "pull {pull}");
+        assert!(pending(&world, &laptop).is_none(), "pull {pull}");
+    }
+}
+
+/// Also one that only the last pull of the run brings.
+#[test]
+fn a_run_ends_with_no_key_older_than_a_revocation_it_has_read() {
+    for pull in 1..=9 {
+        let (world, laptop, _, _) = filled();
+        let phone = join(&world, &laptop);
+        let space = world.space_of();
+        let (keys, me) = (laptop.keys(&world), laptop.member(&world).device_id);
+        let gone = phone.member(&world).device_id;
+        let mut rotating = begin(&world, &laptop, Scope::Account).unwrap();
+        let world = shared(world);
+        let other = Arc::clone(&world);
+        let copy = HookedCopy::new(laptop.copy.clone(), At::Append(pull - 1), move || {
+            revoke_behind(&mut other.state(), &keys, me, gone);
+        });
+        let mut replica = laptop
+            .host(&world)
+            .replica(laptop.member(&world), copy)
+            .unwrap();
+
+        let done = rotating.run(&mut replica, &mut laptop.session(&world), |_| {});
+
+        assert_eq!(done, Ok(Rotated::default()), "pull {pull}");
+        let identity = replica.identity().unwrap();
+        let Some(revocation) = identity.newest_revocation_seq() else {
+            continue;
+        };
+        let state = world.state();
+        for (key_id, _) in rotated_keys(&state, space) {
+            let introduced = state.spaces[&space].chain.introducing_identity_seq(&key_id);
+            assert!(introduced.unwrap() >= revocation, "pull {pull}");
+        }
+    }
+}
+
+#[test]
+fn a_server_whose_heads_move_for_ever_ends_the_run() {
+    let (world, laptop, _, writer) = filled();
+    let space = world.space_of();
+    let mut rotating = begin(&world, &laptop, Scope::Account).unwrap();
+    let before = rotated_keys(&world.state(), space);
+    let mut written = 0;
+    world.tamper(move |state, request, reply| {
+        // Once the old keys are retired, so that no write of the run is refused.
+        let ending = !rotated_keys(state, space)
+            .iter()
+            .any(|key| before.contains(key));
+        // The server gives up after many, so that a run that never ends fails.
+        if ending && request.path == "/v1/heads" && written < 40 {
+            written += 1;
+            let writer = Writer {
+                device: writer.device,
+                keys: DeviceKeys::import(&writer.keys.export()).unwrap(),
+                spaces: opened(state, writer.device, &writer.keys),
+            };
+            writer.push(
+                state,
+                space,
+                &[(&format!("new{written}"), Write::Body(b"x"))],
+            );
+        }
+        reply
+    });
+
+    let error = run(&world, &laptop, &mut rotating).unwrap_err();
+
+    assert_eq!(error, FlowError::StillChanging);
+    assert_eq!(error.remedy(), crate::Remedy::TryAgain);
+    assert!(pending(&world, &laptop).is_some());
+    world.honest_again();
+    assert_eq!(run(&world, &laptop, &mut rotating), Ok(Rotated::default()));
+}
+
+/// The server answers the first read of envelopes with one of `record` that
+/// does not pass, and `then` happens.
+fn spoil_once(world: &World, record: RecordId, then: impl FnOnce(&mut State) + Send + 'static) {
+    let mut then = Some(then);
+    world.tamper(move |state, request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        let Some(then) = then.take() else {
+            return reply;
+        };
+        let mut body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        let id = serde_json::to_value(record).unwrap();
+        for envelope in body["records"].as_array_mut().unwrap() {
+            if envelope["record_id"] == id {
+                let nonce = dbflux_sync_protocol::Nonce::new([1; 24]);
+                envelope["nonce"] = serde_json::to_value(nonce).unwrap();
+            }
+        }
+        then(state);
+        Reply::json(body)
+    });
+}
+
+/// Writes the next version of "one" as the server has the keys now.
+fn write_one(state: &mut State, writer: Writer, space: SpaceId) {
+    let writer = Writer {
+        spaces: opened(state, writer.device, &writer.keys),
+        ..writer
+    };
+    writer.push(state, space, &[("one", Write::Body(b"next"))]);
+}
+
+#[test]
+fn a_version_that_was_withheld_and_replaced_is_not_told() {
+    let (world, laptop, _, writer) = filled();
+    let space = world.space_of();
+    let record = writer.record_id(space, "one");
+    spoil_once(&world, record, move |state| write_one(state, writer, space));
+
+    let done = rotate(&world, &laptop);
+
+    assert_eq!(done, Ok(Rotated::default()));
+    assert!(pending(&world, &laptop).is_none());
+}
+
+/// What is set aside is one version: a newer one is sealed again when its key
+/// becomes old too.
+#[test]
+fn a_newer_version_of_a_record_set_aside_is_sealed_again() {
+    let (world, laptop, _, writer) = filled();
+    let space = world.space_of();
+    let before = rotated_keys(&world.state(), space);
+    let record = writer.record_id(space, "one");
+    let host = laptop.host(&world);
+    spoil_once(&world, record, move |state| {
+        write_one(state, writer, space);
+        let head = state.spaces[&space].chain.head().seq;
+        host.update(|saved| {
+            saved.rotation.as_mut().unwrap().space(space, head);
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let done = rotate(&world, &laptop);
+
+    assert_eq!(done, Ok(Rotated::default()));
+    world.honest_again();
+    let held = read(&world, &laptop);
+    assert_eq!(held[&record].clone().unwrap().2, b"next");
+    assert_rotated(&world, &laptop, &before, &held, "replaced");
 }

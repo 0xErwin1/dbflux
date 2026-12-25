@@ -33,6 +33,10 @@ pub(super) struct Seen {
     pub(super) in_use: BTreeMap<(SpaceId, KeyId), u64>,
     /// Keys introduced, by space and purpose.
     pub(super) introduced: BTreeMap<(SpaceId, u8), usize>,
+    /// Spaces whose chain takes no new key.
+    pub(super) full: BTreeSet<SpaceId>,
+    /// The most bytes of envelopes of a push, after one that did not arrive.
+    pub(super) most: Option<usize>,
 }
 
 impl Seen {
@@ -103,7 +107,7 @@ pub(super) fn plan<S: CopyStore>(
         space.plan(replica.record_ids(&space_id), seen, &mut planned);
     }
 
-    Ok(planned.end(seen))
+    Ok(planned.end(replica, seen))
 }
 
 #[derive(Default)]
@@ -116,9 +120,16 @@ struct Planned {
 }
 
 impl Planned {
-    fn end(mut self, seen: &Seen) -> Plan {
+    fn end<S: CopyStore>(mut self, replica: &Replica<S>, seen: &Seen) -> Plan {
         // Also those whose key the server retired since.
-        for (record, (_, why)) in &seen.aside {
+        for (record, (version, why)) in &seen.aside {
+            let current = replica
+                .space(&record.space_id)
+                .and_then(|(_, feed)| feed.record(&record.record_id))
+                .is_some_and(|state| state.version == *version);
+            if !current {
+                continue;
+            }
             match why {
                 Aside::Unopened => self.unopened.insert(*record),
                 Aside::Withheld => self.withheld.insert(*record),
@@ -183,13 +194,24 @@ impl Space<'_> {
             }
         }
 
+        let unretired = self.chain.unretired_keys();
+        // Under a retired key no device is given a wrap to open it with.
+        for (key_id, under) in &by_key {
+            if !unretired.iter().any(|(held, _)| held == key_id) {
+                planned
+                    .unopened
+                    .extend(under.iter().map(|&(record_id, _)| RecordAt {
+                        space_id: self.space_id,
+                        record_id,
+                    }));
+            }
+        }
+
         for purpose in [KeyPurpose::Records, KeyPurpose::Audit] {
-            let keys: Vec<KeyId> = self
-                .chain
-                .unretired_keys()
-                .into_iter()
+            let keys: Vec<KeyId> = unretired
+                .iter()
                 .filter(|(_, held)| *held == purpose)
-                .map(|(key_id, _)| key_id)
+                .map(|(key_id, _)| *key_id)
                 .collect();
             // A space has a records key to write with; an audit key only if it
             // was given one.
@@ -208,11 +230,14 @@ impl Space<'_> {
                     planned.progress.done +=
                         by_key.get(&target).map_or(0, |under| under.len() as u64);
                 }
-                None => {
-                    planned
-                        .step
-                        .get_or_insert(Step::Introduce(self.space_id, purpose));
+                // Before any other step, so that a space that is stuck later
+                // does not leave the others writing under an old key.
+                None if !seen.full.contains(&self.space_id)
+                    && !matches!(planned.step, Some(Step::Introduce(..))) =>
+                {
+                    planned.step = Some(Step::Introduce(self.space_id, purpose));
                 }
+                None => {}
             }
             for old in keys.into_iter().filter(|key_id| Some(*key_id) != target) {
                 let under = by_key.get(&old).map_or(&[][..], Vec::as_slice);
