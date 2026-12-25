@@ -8,6 +8,10 @@ overrides:
   'katex@<0.18.2': ^0.18.2
   'sharp@0.35.2': ^0.35.4
   'js-yaml@>=4.0.0 <4.3.2': ^4.3.2
+  # css-what and domutils advisories (GHSA-4x64-245j-54h4, GHSA-42h4-gpjh-8xhf
+  # among others): svgo 4.1.0 pins older majors. Drop both once svgo moves.
+  'svgo@4.1.0>css-select': ^7.0.0
+  'svgo@4.1.0>css-what': ^8.1.0
 allowBuilds:
   esbuild: true
   workerd: true
