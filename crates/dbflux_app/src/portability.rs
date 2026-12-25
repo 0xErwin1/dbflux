@@ -553,10 +553,12 @@ fn persist_connections(
 /// Removes the values and references of the fields that reach this machine, the
 /// same ones the preview lists, and returns those fields.
 fn drop_local_access_fields(profile: &mut ConnectionProfile, driver: &dyn DbDriver) -> Vec<String> {
-    let dropped: Vec<String> = local_access_values(profile, driver)
+    let mut dropped: Vec<String> = local_access_values(profile, driver)
         .into_iter()
         .map(|found| found.field)
         .collect();
+    // Sorted by field; one with two values is dropped and reported once.
+    dropped.dedup();
 
     for field in &dropped {
         if let DbConfig::External { values, .. } = &mut profile.config {

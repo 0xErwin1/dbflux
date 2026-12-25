@@ -266,9 +266,20 @@ pub enum LocalAccess {
 
 /// Whether `path` names a network share (`\\host\share`, `//host/share`,
 /// `\??\UNC\host\share`), which Windows opens by signing in to `host` with the
-/// user's credentials.
+/// user's credentials. `\\?\C:\file` is an ordinary local file.
 pub fn is_network_share_path(path: &str) -> bool {
     let normalized = path.trim().replace('/', "\\");
+
+    let names_a_local_drive = normalized
+        .strip_prefix("\\\\?\\")
+        .or_else(|| normalized.strip_prefix("\\\\.\\"))
+        .is_some_and(|rest| {
+            matches!(rest.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
+        });
+    if names_a_local_drive {
+        return false;
+    }
+
     normalized.starts_with("\\\\")
         || normalized
             .get(..8)
@@ -488,10 +499,20 @@ mod tests {
             r"\??\UNC\host\share",
             r"\??\unc\host\share",
             "/??/Unc/host/share",
+            r"\\?\UNC\host\share",
+            r"\\?\C",
         ] {
             assert!(is_network_share_path(path), "{path}");
         }
-        for path in [r"\??\C:\x.db", r"\??\UNCLE\x.db", "/tmp/x.db", r"C:\x.db"] {
+        for path in [
+            r"\??\C:\x.db",
+            r"\??\UNCLE\x.db",
+            r"\\?\C:\x.db",
+            r"\\.\d:\x.db",
+            "//?/C:/x.db",
+            "/tmp/x.db",
+            r"C:\x.db",
+        ] {
             assert!(!is_network_share_path(path), "{path}");
         }
     }

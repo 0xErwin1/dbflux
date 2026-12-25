@@ -98,7 +98,8 @@ pub struct LocalAccessValue {
 /// these and the import drops them from a connection that was not allowed.
 ///
 /// A literal reference replaces its field when the connection opens, but not
-/// every field is replaced, so both the field and the reference are checked.
+/// every field is replaced, so both the field and the reference are checked, and
+/// a field whose two values differ is listed with each of them.
 pub fn local_access_values(
     profile: &ConnectionProfile,
     driver: &dyn DbDriver,
@@ -129,15 +130,17 @@ pub fn local_access_values(
 
     let mut found = std::collections::BTreeMap::new();
     for (field, access, view) in declared_by_form.chain(declared_by_driver) {
-        found
-            .entry(field.to_string())
-            .or_insert_with(|| LocalAccessValue {
-                field: field.to_string(),
-                access,
-                value: view.get(field).cloned().unwrap_or_default(),
-            });
+        let value = view.get(field).cloned().unwrap_or_default();
+        found.entry((field.to_string(), value)).or_insert(access);
     }
-    found.into_values().collect()
+    found
+        .into_iter()
+        .map(|((field, value), access)| LocalAccessValue {
+            field,
+            access,
+            value,
+        })
+        .collect()
 }
 
 /// Lists, per connection of the bundle, everything an import would restore that

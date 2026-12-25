@@ -721,7 +721,7 @@ fn restore_connection(source: &ConnectionSource<'_>, allowed: bool) -> Option<Re
     profile.set_kind(kind);
     profile.auth_profile_id = auth_profile_id;
     profile.access_kind = access_kind;
-    clear_managed_params(&mut profile, &omitted_refs);
+    clear_managed_params(&mut profile, omitted_refs.iter().chain(&malformed));
 
     // proxy_profile_id is a legacy field; keep it in sync with access_kind when applicable.
     if let Some(dbflux_core::AccessKind::Proxy { proxy_profile_id }) = &profile.access_kind {
@@ -996,12 +996,12 @@ fn remove_outside_refs(
 
 /// Empties the managed-access parameters whose reference was omitted. A reference
 /// for parameter `<name>` is stored under the field `ssm_<name>`.
-fn clear_managed_params(profile: &mut dbflux_core::ConnectionProfile, omitted: &[String]) {
+fn clear_managed_params<'a>(
+    profile: &mut dbflux_core::ConnectionProfile,
+    left_out: impl Iterator<Item = &'a String>,
+) {
     if let Some(dbflux_core::AccessKind::Managed { params, .. }) = &mut profile.access_kind {
-        for name in omitted
-            .iter()
-            .filter_map(|field| field.strip_prefix("ssm_"))
-        {
+        for name in left_out.filter_map(|field| field.strip_prefix("ssm_")) {
             params.remove(name);
         }
     }

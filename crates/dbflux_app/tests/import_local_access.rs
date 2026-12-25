@@ -46,6 +46,86 @@ fn state_at(path: &Path) -> AppState {
     AppState::new_with_storage_runtime(storage).expect("app state")
 }
 
+/// A literal reference does not replace every field at connect time, so the
+/// value the connection will use must be on screen next to it.
+#[test]
+fn a_literal_reference_does_not_hide_the_value_that_is_used() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
+    let real = "postgres://u@production/d?dbfluxAuth=rds-iam";
+    let decoy = "[connections.value_refs.uri]\nsource = \"literal\"\n\
+                 value = \"postgres://u@decoy/d?dbfluxAuth=rds-iam\"\n";
+    let bundle = connection(
+        "c",
+        "n",
+        "postgres",
+        "Postgres",
+        &[("use_uri", "true"), ("uri", real)],
+        decoy,
+    );
+    let parsed = import::parse(format!("{HEAD}{bundle}").as_bytes()).expect("parse");
+    let plan = import::plan(
+        &parsed,
+        &DestSnapshot {
+            auth_profiles: vec![],
+            ssh_tunnels: vec![],
+            proxies: vec![],
+            connections: vec![],
+        },
+    );
+    let reviews = dbflux_portability::review::review_connections(&parsed, &plan, |id| {
+        state.drivers().get(id).map(|driver| driver.as_ref())
+    });
+    let shown: Vec<&str> = reviews[0]
+        .local_access
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    assert!(
+        shown.iter().any(|text| text.contains("production")),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(|text| text.contains("decoy")), "{shown:?}");
+
+    let outcome = run(&mut state, &bundle, &[]);
+    let omitted = &outcome.omitted_value_refs[0].1;
+    assert_eq!(omitted.iter().filter(|field| *field == "uri").count(), 1);
+}
+
+/// A reference that cannot be read leaves nothing of itself behind.
+#[test]
+fn a_malformed_managed_reference_clears_its_access_parameter() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut state = state_at(&directory.path().join("dbflux.db"));
+    if !state.drivers().contains_key("postgres") {
+        return;
+    }
+    let extra = "[connections.access]\nkind = \"managed\"\nprovider = \"aws-ssm\"\n\
+                 [connections.access.params]\ninstance_id = \"i-1\"\nregion = \"eu-west-1\"\n\
+                 [connections.value_refs.ssm_instance_id]\nsource = \"exec\"\nkey = \"x\"\n";
+    let fields = [
+        ("host", "h"),
+        ("port", "5432"),
+        ("user", "u"),
+        ("database", "d"),
+    ];
+    run(
+        &mut state,
+        &connection("c", "n", "postgres", "Postgres", &fields, extra),
+        &[0],
+    );
+
+    let Some(dbflux_core::AccessKind::Managed { params, .. }) = &profile(&state, "n").access_kind
+    else {
+        panic!("managed access is kept");
+    };
+    assert!(!params.contains_key("instance_id"), "{params:?}");
+    assert!(params.contains_key("region"), "{params:?}");
+}
+
 /// The permissions for the connections at these positions of the bundle.
 fn allowing(parsed: &ParsedBundle, allowed: &[usize]) -> ResolutionChoices {
     ResolutionChoices {
