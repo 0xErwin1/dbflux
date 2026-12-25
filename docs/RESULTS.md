@@ -351,6 +351,12 @@ stay in the folder, a failed run writes no `manifest.json`, so the folder cannot
 be imported as a whole, and each completed CSV or JSON file can still be
 imported with **Choose File…**.
 
+Each file is named `<schema>.<table>.<extension>`. Path separators, `:` and
+control characters in a schema or table name become `_`, a Windows device name
+such as `CON` gets a `_` prefix, and two tables that would share a file name are
+numbered `-2`, `-3`, ...; the manifest records the name each file got. Importing
+a folder refuses a manifest that names a file anywhere but directly inside it.
+
 The defaults write exactly what earlier versions wrote. The manifest records
 the options that shaped a file, so importing the folder reads it back the same
 way; a manifest without them means the defaults. **Export all rows to file**

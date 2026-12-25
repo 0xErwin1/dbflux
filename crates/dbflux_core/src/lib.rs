@@ -153,6 +153,7 @@ pub use core::{
     VersioningStatus, byte_offset_to_line_column, char_position_to_byte_offset,
     redact_uri_credentials, sanitize_uri,
 };
+pub use core::{safe_file_name, safe_launch_file_name};
 
 pub use data::{AggregatePipelineError, CollectionAggregateRequest, parse_aggregate_pipeline};
 pub use data::{

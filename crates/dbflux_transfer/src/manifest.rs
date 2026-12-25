@@ -85,7 +85,32 @@ pub fn read_manifest(path: &Path) -> Result<TransferManifest, TransferError> {
         )));
     }
 
+    if let Some(table) = manifest
+        .tables
+        .iter()
+        .find(|table| !is_plain_file_name(&table.file))
+    {
+        return Err(TransferError::Source(format!(
+            "{}: invalid manifest: table '{}' names '{}', which is not a file name inside the export folder",
+            path.display(),
+            table.name,
+            table.file.escape_debug()
+        )));
+    }
+
     Ok(manifest)
+}
+
+/// Whether `name` is one file name that stays in the folder it is joined to, on
+/// Unix and on Windows. Export never writes subfolders.
+fn is_plain_file_name(name: &str) -> bool {
+    let has_drive_prefix =
+        matches!(name.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.contains(char::is_control)
+        && !has_drive_prefix
 }
 
 #[cfg(test)]
@@ -279,5 +304,57 @@ mod tests {
         let parsed: TransferManifest = serde_json::from_str(&json).unwrap();
 
         assert_eq!(parsed, manifest);
+    }
+
+    fn write_with_file(label: &str, file: &str) -> std::path::PathBuf {
+        let path = temp_manifest_path(label);
+        let mut manifest = sample_manifest();
+        manifest.tables[0].file = file.to_string();
+        std::fs::write(
+            &path,
+            serde_json::to_string(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+        path
+    }
+
+    fn read_with_file(label: &str, file: &str) -> Result<TransferManifest, TransferError> {
+        let path = write_with_file(label, file);
+        let result = read_manifest(&path);
+        std::fs::remove_file(&path).ok();
+        result
+    }
+
+    #[test]
+    fn read_manifest_refuses_a_file_outside_the_folder() {
+        for file in [
+            "../../x",
+            "..\\x",
+            "/home/u/x",
+            "\\\\server\\share\\x",
+            "C:\\x",
+            "C:x",
+            "sub/x.csv",
+            "..",
+            ".",
+            "",
+            "a\0b",
+        ] {
+            let error = read_with_file("outside", file).expect_err(file);
+
+            assert!(error.to_string().contains("file name"), "{error}");
+        }
+    }
+
+    #[test]
+    fn read_manifest_accepts_the_names_export_writes() {
+        for file in [
+            "public.users.csv",
+            "Report (1).data.json",
+            "...csv",
+            "a&b.csv",
+        ] {
+            assert!(read_with_file("inside", file).is_ok(), "{file}");
+        }
     }
 }

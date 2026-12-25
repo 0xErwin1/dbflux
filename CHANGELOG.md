@@ -7,6 +7,8 @@ All notable changes to DBFlux will be documented in this file.
 ### Fixed
 
 - The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
+- S3: opening an object in an external application uses a private folder and a safe file name, no longer goes through the Windows command interpreter, and refuses files the system would run as programs
+- Export and import: a schema or table name can no longer place an exported file outside the chosen folder or overwrite another table's file, and a manifest that names a file outside its folder is refused
 
 ## [0.13.0] - 2026-12-24
 

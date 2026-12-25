@@ -382,6 +382,13 @@ permanecen en la carpeta, una ejecución fallida no escribe `manifest.json`, as�
 que la carpeta no se puede importar completa, y cada archivo CSV o JSON
 terminado todavía se puede importar con **Elegir archivo…**.
 
+Cada archivo se llama `<schema>.<table>.<extension>`. Los separadores de ruta,
+`:` y los caracteres de control de un nombre de esquema o de tabla se convierten
+en `_`, un nombre de dispositivo de Windows como `CON` recibe el prefijo `_`, y
+dos tablas que compartirían un nombre de archivo se numeran `-2`, `-3`, ...; el
+manifiesto registra el nombre que recibió cada archivo. Al importar una carpeta
+se rechaza un manifiesto que nombre un archivo que no esté directamente en ella.
+
 Los valores por defecto escriben exactamente lo que escribían las versiones
 anteriores. El manifiesto registra las opciones que dieron forma a un archivo,
 de modo que importar la carpeta lo lee igual; un manifiesto sin ellas significa
