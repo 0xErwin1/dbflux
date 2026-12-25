@@ -21,7 +21,7 @@
 
 use dbflux_sync_protocol::{DeviceId, IdentityOp, Signer};
 
-use super::{FlowError, Host, LostKey, Member, Saved, wrap::wrap_missing};
+use super::{FlowError, Host, LostKey, Member, Running, Saved, wrap::wrap_missing};
 use crate::{copy::CopyStore, replica::Replica, session::Session};
 
 /// What is saved of other flows and is forgotten with the account.
@@ -173,11 +173,17 @@ fn listed(copy: &impl CopyStore, own: DeviceId) -> Option<bool> {
 
 /// Takes back a [`Leaving::finish`] that did not end. `false` if the keys are
 /// gone already: then only deleting the rest is left, which [`resume`] does.
+/// [`FlowError::InProgress`] at once while they are being deleted.
 ///
 /// [`resume`]: super::resume
 pub fn cancel(host: &Host) -> Result<bool, FlowError> {
+    let member = host.saved()?.member.ok_or(FlowError::NotMember)?;
+    let _step = Running::claim_step(member.device_id).ok_or(FlowError::InProgress)?;
+    // Read after the claim: a deletion may have just ended.
     let saved = host.saved()?;
-    let member = saved.member.ok_or(FlowError::NotMember)?;
+    if saved.member != Some(member) {
+        return Err(FlowError::NotMember);
+    }
     if !saved.leaving {
         return Ok(true);
     }
@@ -230,8 +236,14 @@ impl Leaving {
     }
 }
 
-/// Once [`Saved::leaving`] is set.
+/// Once [`Saved::leaving`] is set. It and [`cancel`] exclude each other, and what
+/// was cancelled just before is not deleted.
 pub(super) fn delete(host: &Host, member: Member, copy: &impl CopyStore) -> Result<(), FlowError> {
+    let _step = Running::claim_step(member.device_id).ok_or(FlowError::InProgress)?;
+    let saved = host.saved()?;
+    if saved.member != Some(member) || !saved.leaving {
+        return Err(FlowError::InProgress);
+    }
     host.drop_keys(&host.key_of(member))?;
     copy.clear()?;
 

@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// The target holds a key of its own, which the laptop cannot open.
-fn lone_key(world: &World, phone: &Machine, words: &str) {
+pub(super) fn lone_key(world: &World, phone: &Machine, words: &str) {
     let device = id_of(world, phone);
     introduce_behind(
         &mut world.state(),

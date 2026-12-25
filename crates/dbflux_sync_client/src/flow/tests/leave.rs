@@ -3,14 +3,14 @@ use super::{
     *,
 };
 use crate::{
-    ApiError, Remedy,
+    ApiError, KeyRef, Keyring, KeyringError, Remedy,
     flow::{
         change,
         leave::{Leaving, cancel, forget, revoked, turn_off},
         resume::{Resumed, resume},
         rotate,
     },
-    test_support::{Fault, Reply},
+    test_support::{Fault, MemoryKeyring, Reply},
 };
 
 fn turning_off(world: &World, machine: &Machine) -> Result<Leaving, FlowError> {
@@ -528,5 +528,52 @@ fn a_stopped_change_is_part_of_what_the_person_is_told() {
     let again = forget(laptop.host(&world), &laptop.copy).unwrap();
     assert!(again.unfinished.stopped_change);
     again.finish(&laptop.copy).unwrap();
+    assert_nothing_left(&world, &laptop);
+}
+
+/// A keyring that acts before it deletes, as one that waits to be unlocked.
+struct SlowKeyring {
+    inner: Arc<MemoryKeyring>,
+    meanwhile: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Keyring for SlowKeyring {
+    fn store(&self, key: &KeyRef, secret: &str) -> Result<(), KeyringError> {
+        self.inner.store(key, secret)
+    }
+
+    fn load(&self, key: &KeyRef) -> Result<zeroize::Zeroizing<String>, KeyringError> {
+        self.inner.load(key)
+    }
+
+    fn delete(&self, key: &KeyRef) -> Result<(), KeyringError> {
+        (self.meanwhile)();
+        self.inner.delete(key)
+    }
+}
+
+#[test]
+fn another_window_cannot_cancel_while_the_account_is_being_deleted() {
+    let (world, laptop, _) = account();
+    let (other, said) = (laptop.host(&world), Arc::new(Mutex::new(None)));
+    let heard = said.clone();
+    let keyring = SlowKeyring {
+        inner: laptop.keyring.clone(),
+        meanwhile: Box::new(move || *heard.lock().unwrap() = Some(cancel(&other))),
+    };
+    let host = Host::new(
+        world.client.clone(),
+        "stable",
+        Arc::new(keyring),
+        laptop.flows.clone(),
+    );
+
+    let ended = forget(host, &laptop.copy).unwrap().finish(&laptop.copy);
+
+    assert_eq!(
+        said.lock().unwrap().take(),
+        Some(Err(FlowError::InProgress))
+    );
+    assert_eq!(ended, Ok(()));
     assert_nothing_left(&world, &laptop);
 }

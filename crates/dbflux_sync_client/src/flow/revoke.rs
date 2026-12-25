@@ -30,8 +30,12 @@
 //!
 //! One value of a revocation lives at a time in a process.
 
+use std::collections::BTreeMap;
+
 use dbflux_sync_crypto::DeviceKeys;
-use dbflux_sync_protocol::{DeviceId, IdentityEntry, IdentityOp, Signer, SpaceCutoff};
+use dbflux_sync_protocol::{
+    DeviceId, Head, IdentityEntry, IdentityOp, Signer, SpaceCutoff, SpaceId,
+};
 use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
@@ -316,15 +320,22 @@ impl Revoking {
         session: &mut Session,
     ) -> Result<(), FlowError> {
         let target = self.record.target;
+        let wrapped_at: BTreeMap<SpaceId, Head> = replica
+            .space_ids()
+            .filter_map(|space_id| {
+                let (chain, _) = replica.space(&space_id)?;
+                Some((space_id, chain.head()))
+            })
+            .collect();
         let held = wrap_before_revoking(self.member, keys, target, replica, session)?;
-        // The cutoffs are of what is read now, with nothing between the pull
+        // The feeds are cut at what is read now, with nothing between the pull
         // and the entry: the target can hardly write in between.
         pull(replica, session)?;
         let identity = replica.identity().ok_or(FlowError::NotMember)?;
         if identity.revocation(&target).is_some() {
             return Ok(());
         }
-        let entry = self.sign(replica, identity, keys)?;
+        let entry = self.sign(replica, identity, keys, &wrapped_at)?;
         identity.clone().extend(&entry)?;
         // Keys this device cannot open may have a wrap to recovery from another
         // device, which only the server knows: it names those that have none.
@@ -371,20 +382,24 @@ impl Revoking {
         Ok(appended?)
     }
 
-    /// `revoke_device` after the head, with a cutoff for every space at the
-    /// heads this device has verified.
+    /// `revoke_device` after the head, with a cutoff for every space: its feed at
+    /// the head this device has verified, and its chain where it was when the
+    /// keys were wrapped. A key the target introduced since has no wrap of this
+    /// device, so it is a late write, for which the server holds the target.
     fn sign<S: CopyStore>(
         &self,
         replica: &Replica<S>,
         identity: &IdentityChain,
         keys: &DeviceKeys,
+        wrapped_at: &BTreeMap<SpaceId, Head>,
     ) -> Result<IdentityEntry, FlowError> {
         let member = self.member;
         let cutoffs = replica
             .space_ids()
             .filter_map(|space_id| {
                 replica.space(&space_id).map(|(chain, feed)| {
-                    let (chain, feed) = (chain.head(), feed.head());
+                    let chain = wrapped_at.get(&space_id).copied().unwrap_or(chain.head());
+                    let feed = feed.head();
                     SpaceCutoff {
                         space_id,
                         last_space_seq: chain.seq,
@@ -418,15 +433,22 @@ impl Revoking {
 
     /// Saves what may be stored: the entry about to be sent, or none.
     fn keep(&mut self, sent: Option<u64>) -> Result<(), FlowError> {
-        self.record.sent = sent;
+        let record = RevocationRecord {
+            sent,
+            ..self.record.clone()
+        };
         self.host
             .update_member(self.member, |saved| match &mut saved.revocation {
-                Some(held) if held.target == self.record.target => {
-                    *held = self.record.clone();
+                Some(held) if held.target == record.target => {
+                    *held = record.clone();
                     Ok(())
                 }
                 _ => Err(FlowError::InProgress),
-            })
+            })?;
+        // Only now: an entry whose save failed is not sent.
+        self.record = record;
+
+        Ok(())
     }
 
     /// The end, once the verified chain revokes the target.
