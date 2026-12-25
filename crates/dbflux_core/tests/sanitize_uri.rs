@@ -25,12 +25,24 @@ fn redacts_a_password_that_contains_an_unencoded_delimiter() {
             "mysql://app:hun#ter2@db/x?password=extra",
             "mysql://app:***@db/x?password=***",
         ),
-        ("postgresql://app:hun ter2@db/x", "postgresql://app:***@db/x"),
-        ("postgresql://app:hun\"ter2@db/x", "postgresql://app:***@db/x"),
+        (
+            "postgresql://app:hun ter2@db/x",
+            "postgresql://app:***@db/x",
+        ),
+        (
+            "postgresql://app:hun\"ter2@db/x",
+            "postgresql://app:***@db/x",
+        ),
         ("postgresql://app:12?ter2@db/x", "postgresql://app:***@db/x"),
         ("postgresql://app:12#ter2@db/x", "postgresql://app:***@db/x"),
-        ("postgresql://app:hu@n?ter2@db/x", "postgresql://app:***@db/x"),
-        ("postgresql://team/app:hunter2@db/x", "postgresql://team/app:***@db/x"),
+        (
+            "postgresql://app:hu@n?ter2@db/x",
+            "postgresql://app:***@db/x",
+        ),
+        (
+            "postgresql://team/app:hunter2@db/x",
+            "postgresql://team/app:***@db/x",
+        ),
         (
             "postgresql://app@db/x?sslpassword=hunter2",
             "postgresql://app@db/x?sslpassword=***",
