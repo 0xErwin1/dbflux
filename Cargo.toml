@@ -356,6 +356,11 @@ overflow-checks = false
 [profile.test.package."*"]
 opt-level = 0
 
+# One small crate that takes nearly all the time of the sync tests, which sign
+# and verify thousands of messages. Unoptimized it makes them minutes long.
+[profile.test.package."curve25519-dalek@5"]
+opt-level = 2
+
 # Release build profile tuned for binary size and runtime speed.
 # `panic` is intentionally left at the default `unwind`: switching to `abort` is a
 # separate decision that loses `catch_unwind` and may break GPUI internals that
