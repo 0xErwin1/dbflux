@@ -699,3 +699,37 @@ fn ordinary_statements_keep_their_rating_next_to_escaped_names() {
         ExecutionClassification::Write
     );
 }
+
+/// PostgreSQL, DuckDB, Trino and Presto end a line comment at a carriage return
+/// too; MySQL, SQLite and ClickHouse only at a line feed. Neither reading may
+/// hide a statement that the other one runs.
+#[test]
+fn a_carriage_return_in_a_line_comment_hides_nothing() {
+    for (sql, visible) in [
+        ("-- c\rDELETE FROM t", "DELETE FROM t"),
+        ("SELECT 1 -- c\r; DELETE FROM t", "SELECT 1; DELETE FROM t"),
+        ("SELECT 1 -- c\r; DROP TABLE t", "SELECT 1; DROP TABLE t"),
+        ("# c\rDROP TABLE t", "DROP TABLE t"),
+        (
+            "SELECT 1 -- c\r/*\n; DROP TABLE t -- */",
+            "SELECT 1; DROP TABLE t",
+        ),
+    ] {
+        let rated = classify_sql_execution(sql);
+        assert_eq!(rated.max(classify_sql_execution(visible)), rated, "{sql:?}");
+        assert!(!is_safe_read_query(sql), "{sql:?}");
+    }
+
+    for sql in [
+        "SELECT 1 -- note\r\nFROM t",
+        "SELECT 1\rFROM t",
+        "SELECT 'a\rDELETE FROM t'",
+    ] {
+        assert_eq!(
+            classify_sql_execution(sql),
+            ExecutionClassification::Read,
+            "{sql:?}"
+        );
+        assert!(is_safe_read_query(sql), "{sql:?}");
+    }
+}
