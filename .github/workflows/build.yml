@@ -294,8 +294,8 @@ jobs:
 
       - name: Download appimagetool
         # Pinned to a tagged release (not the rolling `continuous`) and verified
-        # by sha256 before exec. appimagetool runs right before the AppImage is
-        # GPG-signed, so a compromised binary would be signed as ours.
+        # by sha256 before exec. appimagetool produces the AppImage that the sign
+        # job signs, so a compromised binary would be signed as ours.
         env:
           APPIMAGETOOL_VERSION: "1.9.1"
           SHA256_X86_64: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
@@ -443,7 +443,8 @@ jobs:
           go-version: stable
 
       - name: Install nfpm
-        # Pinned: @latest would silently pull a new nfpm into the signing job.
+        # Pinned: @latest would silently pull a new nfpm into the packages the
+        # sign job signs.
         run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
 
       - name: Generate packages
@@ -463,120 +464,33 @@ jobs:
           envsubst < packaging/nfpm.rpm.yaml > nfpm.rpm.yaml
           ~/go/bin/nfpm package --packager rpm --config nfpm.rpm.yaml --target ${PKG_NAME}-${VERSION}-1.${{ matrix.rpm_arch }}.rpm
 
-      - name: Install signing tools
-        run: sudo apt-get install -y rpm debsigs
-
-      - name: Import GPG key
-        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd  # v7.0.0
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
-
-      - name: Sign .deb packages
-        run: |
-          GPG_KEY_ID=$(gpg --list-keys --keyid-format long | grep -A1 'pub' | tail -1 | awk '{print $1}')
-          for deb in *.deb; do
-            debsigs --sign=origin -k "$GPG_KEY_ID" "$deb"
-          done
-
-      - name: Configure RPM signing
-        run: |
-          GPG_KEY_ID=$(gpg --list-keys --keyid-format long | grep -A1 'pub' | tail -1 | awk '{print $1}')
-          {
-            echo "%_gpg_name $GPG_KEY_ID"
-            echo "%__gpg /usr/bin/gpg"
-            echo "%__gpg_sign_cmd %{__gpg} gpg --batch --no-armor --passphrase-fd 3 --no-secmem-warning -u '%{_gpg_name}' -sbo %{__signature_filename} %{__plaintext_filename}"
-          } > ~/.rpmmacros
-
-      - name: Sign .rpm packages
-        env:
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          for rpm in *.rpm; do
-            rpm --addsign "$rpm" 3< <(printf '%s' "$GPG_PASSPHRASE")
-          done
-
-      - name: Sign artifacts
-        run: |
-          gpg --armor --detach-sign dbflux-linux-${{ matrix.arch }}.tar.gz
-          gpg --armor --detach-sign dbflux-${{ matrix.rpm_arch }}.AppImage
-          gpg --armor --detach-sign *.deb
-          gpg --armor --detach-sign *.rpm
-
-      - name: Generate checksums
-        run: |
-          sha256sum dbflux-linux-${{ matrix.arch }}.tar.gz > dbflux-linux-${{ matrix.arch }}.tar.gz.sha256
-          sha256sum dbflux-${{ matrix.rpm_arch }}.AppImage > dbflux-${{ matrix.rpm_arch }}.AppImage.sha256
-          sha256sum *.deb > dbflux_${{ matrix.arch }}.deb.sha256
-          sha256sum *.rpm > dbflux_${{ matrix.arch }}.rpm.sha256
-
-      - name: Add stable names for the Linux packages
-        # The .deb and .rpm names carry the version, so a
-        # releases/latest/download/ link to them can never resolve. Publish
-        # byte-identical copies under fixed names, which docs/INSTALL.md links
-        # to. They are made after signing and checksumming so the versioned
-        # packages' .sha256 files keep a single entry; the detached signature
-        # does not depend on the file name, so it is copied as is.
-        run: |
-          for extension in deb rpm; do
-            packages=(*."$extension")
-            if [ "${#packages[@]}" -ne 1 ] || [ ! -f "${packages[0]}" ]; then
-              echo "::error::Expected exactly one .$extension package, found: ${packages[*]}"
-              exit 1
-            fi
-
-            stable_name="dbflux-linux-${{ matrix.arch }}.$extension"
-            cp "${packages[0]}" "$stable_name"
-            cp "${packages[0]}.asc" "$stable_name.asc"
-            sha256sum "$stable_name" > "$stable_name.sha256"
-          done
-
-      - name: Upload artifacts
+      - name: Upload unsigned artifacts
         if: env.ACT != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: linux-${{ matrix.arch }}
+          name: unsigned-linux-${{ matrix.arch }}
           path: |
             dbflux-linux-${{ matrix.arch }}.tar.gz
-            dbflux-linux-${{ matrix.arch }}.tar.gz.sha256
-            dbflux-linux-${{ matrix.arch }}.tar.gz.asc
             dbflux-${{ matrix.rpm_arch }}.AppImage
-            dbflux-${{ matrix.rpm_arch }}.AppImage.sha256
-            dbflux-${{ matrix.rpm_arch }}.AppImage.asc
             dbflux-${{ matrix.rpm_arch }}.AppImage.zsync
             *.deb
-            *.deb.asc
-            dbflux_${{ matrix.arch }}.deb.sha256
-            dbflux-linux-${{ matrix.arch }}.deb.sha256
             *.rpm
-            *.rpm.asc
-            dbflux_${{ matrix.arch }}.rpm.sha256
-            dbflux-linux-${{ matrix.arch }}.rpm.sha256
-          retention-days: 90
+          if-no-files-found: error
+          retention-days: 7
 
       - name: (act) Store artifacts locally
         if: env.ACT == 'true'
         run: |
-          mkdir -p /tmp/artifacts/linux-${{ matrix.arch }}
-          cp dbflux-linux-${{ matrix.arch }}.tar.gz /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux-linux-${{ matrix.arch }}.tar.gz.sha256 /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux-linux-${{ matrix.arch }}.tar.gz.asc /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux-${{ matrix.rpm_arch }}.AppImage /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux-${{ matrix.rpm_arch }}.AppImage.sha256 /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux-${{ matrix.rpm_arch }}.AppImage.asc /tmp/artifacts/linux-${{ matrix.arch }}/
+          mkdir -p /tmp/artifacts/unsigned-linux-${{ matrix.arch }}
+          cp dbflux-linux-${{ matrix.arch }}.tar.gz /tmp/artifacts/unsigned-linux-${{ matrix.arch }}/
+          cp dbflux-${{ matrix.rpm_arch }}.AppImage /tmp/artifacts/unsigned-linux-${{ matrix.arch }}/
           # RC ships no sidecar; stable/nightly sidecars are fail-closed by the
           # verify step, so this conditional cannot mask a missing output.
           if [ "${{ inputs.channel }}" != "rc" ]; then
-            cp dbflux-${{ matrix.rpm_arch }}.AppImage.zsync /tmp/artifacts/linux-${{ matrix.arch }}/
+            cp dbflux-${{ matrix.rpm_arch }}.AppImage.zsync /tmp/artifacts/unsigned-linux-${{ matrix.arch }}/
           fi
-          cp *.deb /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp *.deb.asc /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux_${{ matrix.arch }}.deb.sha256 /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux-linux-${{ matrix.arch }}.deb.sha256 /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp *.rpm /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp *.rpm.asc /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux_${{ matrix.arch }}.rpm.sha256 /tmp/artifacts/linux-${{ matrix.arch }}/
-          cp dbflux-linux-${{ matrix.arch }}.rpm.sha256 /tmp/artifacts/linux-${{ matrix.arch }}/
+          cp *.deb /tmp/artifacts/unsigned-linux-${{ matrix.arch }}/
+          cp *.rpm /tmp/artifacts/unsigned-linux-${{ matrix.arch }}/
 
   build-macos:
     name: Build macOS ${{ matrix.arch }}
@@ -880,37 +794,26 @@ jobs:
             dbflux-macos-${{ matrix.arch }}.dmg \
             "$APP_BUNDLE"
 
-      - name: Import GPG key
-        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd  # v7.0.0
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
-
-      - name: Sign artifacts
-        run: |
-          gpg --armor --detach-sign dbflux-macos-${{ matrix.arch }}.dmg
-
       - name: Generate checksum
         run: shasum -a 256 dbflux-macos-${{ matrix.arch }}.dmg > dbflux-macos-${{ matrix.arch }}.dmg.sha256
 
-      - name: Upload artifacts
+      - name: Upload unsigned artifacts
         if: env.ACT != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: macos-${{ matrix.arch }}
+          name: unsigned-macos-${{ matrix.arch }}
           path: |
             dbflux-macos-${{ matrix.arch }}.dmg
             dbflux-macos-${{ matrix.arch }}.dmg.sha256
-            dbflux-macos-${{ matrix.arch }}.dmg.asc
-          retention-days: 90
+          if-no-files-found: error
+          retention-days: 7
 
       - name: (act) Store artifacts locally
         if: env.ACT == 'true'
         run: |
-          mkdir -p /tmp/artifacts/macos-${{ matrix.arch }}
-          cp dbflux-macos-${{ matrix.arch }}.dmg /tmp/artifacts/macos-${{ matrix.arch }}/
-          cp dbflux-macos-${{ matrix.arch }}.dmg.sha256 /tmp/artifacts/macos-${{ matrix.arch }}/
-          cp dbflux-macos-${{ matrix.arch }}.dmg.asc /tmp/artifacts/macos-${{ matrix.arch }}/
+          mkdir -p /tmp/artifacts/unsigned-macos-${{ matrix.arch }}
+          cp dbflux-macos-${{ matrix.arch }}.dmg /tmp/artifacts/unsigned-macos-${{ matrix.arch }}/
+          cp dbflux-macos-${{ matrix.arch }}.dmg.sha256 /tmp/artifacts/unsigned-macos-${{ matrix.arch }}/
 
   build-windows:
     name: Build Windows amd64
@@ -1177,17 +1080,6 @@ jobs:
           }
           Copy-Item signed-installer/dbflux-windows-amd64-setup.exe dbflux-windows-amd64-setup.exe -Force
 
-      - name: Import GPG key
-        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd  # v7.0.0
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
-
-      - name: Sign artifacts
-        run: |
-          gpg --armor --detach-sign dbflux-windows-amd64.zip
-          gpg --armor --detach-sign dbflux-windows-amd64-setup.exe
-
       - name: Generate checksums
         run: |
           $hashZip = (Get-FileHash -Algorithm SHA256 dbflux-windows-amd64.zip).Hash.ToLower()
@@ -1196,28 +1088,291 @@ jobs:
           $hashExe = (Get-FileHash -Algorithm SHA256 dbflux-windows-amd64-setup.exe).Hash.ToLower()
           "$hashExe  dbflux-windows-amd64-setup.exe" | Out-File -FilePath dbflux-windows-amd64-setup.exe.sha256 -Encoding ascii
 
-      - name: Upload artifacts
+      - name: Upload unsigned artifacts
         if: env.ACT != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: windows-amd64
+          name: unsigned-windows-amd64
           path: |
             dbflux-windows-amd64.zip
             dbflux-windows-amd64.zip.sha256
-            dbflux-windows-amd64.zip.asc
             dbflux-windows-amd64-setup.exe
             dbflux-windows-amd64-setup.exe.sha256
-            dbflux-windows-amd64-setup.exe.asc
-          retention-days: 90
+          if-no-files-found: error
+          retention-days: 7
 
       - name: (act) Store artifacts locally
         if: env.ACT == 'true'
         shell: pwsh
         run: |
-          New-Item -Path C:\tmp\artifacts\windows-amd64 -ItemType Directory -Force | Out-Null
-          Copy-Item dbflux-windows-amd64.zip C:\tmp\artifacts\windows-amd64\
-          Copy-Item dbflux-windows-amd64.zip.sha256 C:\tmp\artifacts\windows-amd64\
-          Copy-Item dbflux-windows-amd64.zip.asc C:\tmp\artifacts\windows-amd64\
-          Copy-Item dbflux-windows-amd64-setup.exe C:\tmp\artifacts\windows-amd64\
-          Copy-Item dbflux-windows-amd64-setup.exe.sha256 C:\tmp\artifacts\windows-amd64\
-          Copy-Item dbflux-windows-amd64-setup.exe.asc C:\tmp\artifacts\windows-amd64\
+          New-Item -Path C:\tmp\artifacts\unsigned-windows-amd64 -ItemType Directory -Force | Out-Null
+          Copy-Item dbflux-windows-amd64.zip C:\tmp\artifacts\unsigned-windows-amd64\
+          Copy-Item dbflux-windows-amd64.zip.sha256 C:\tmp\artifacts\unsigned-windows-amd64\
+          Copy-Item dbflux-windows-amd64-setup.exe C:\tmp\artifacts\unsigned-windows-amd64\
+          Copy-Item dbflux-windows-amd64-setup.exe.sha256 C:\tmp\artifacts\unsigned-windows-amd64\
+
+  # The only job that holds the release GPG key. It compiles nothing and runs no
+  # third-party build tool: it takes the finished files of the build jobs as
+  # data, signs them and uploads them under the artifact names release.yml and
+  # nightly.yml download. Everything computed over a file that signing rewrites
+  # (.deb and .rpm) is computed here, after the signature.
+  sign:
+    name: Sign ${{ matrix.platform }}
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            arch: amd64
+            rpm_arch: x86_64
+          - platform: linux-arm64
+            arch: arm64
+            rpm_arch: aarch64
+          - platform: macos-amd64
+          - platform: macos-arm64
+          - platform: windows-amd64
+
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      RPM_ARCH: ${{ matrix.rpm_arch }}
+      CHANNEL: ${{ inputs.channel }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Download the unsigned artifacts
+        if: env.ACT != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: unsigned-${{ matrix.platform }}
+          path: dist
+
+      - name: (act) Load artifacts locally
+        if: env.ACT == 'true'
+        run: |
+          mkdir -p dist
+          cp /tmp/artifacts/unsigned-"$PLATFORM"/* dist/
+
+      # The files come from jobs that ran third-party code. Anything missing or
+      # extra stops here, so nothing unexpected is signed or published.
+      - name: Check the files to sign
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd dist
+          case "$PLATFORM" in
+            linux-*)
+              debs=(*.deb)
+              rpms=(*.rpm)
+              if [ "${#debs[@]}" -ne 1 ] || [ "${#rpms[@]}" -ne 1 ]; then
+                echo "::error::Expected exactly one .deb and one .rpm, found: ${debs[*]} ${rpms[*]}"
+                exit 1
+              fi
+              expected=("dbflux-linux-$ARCH.tar.gz" "dbflux-$RPM_ARCH.AppImage" "${debs[0]}" "${rpms[0]}")
+              # RC publishes no zsync sidecar.
+              zsync="dbflux-$RPM_ARCH.AppImage.zsync"
+              if [ "$CHANNEL" != "rc" ] || [ -f "$zsync" ]; then
+                expected+=("$zsync")
+              fi
+              ;;
+            macos-*)
+              expected=("dbflux-$PLATFORM.dmg" "dbflux-$PLATFORM.dmg.sha256")
+              ;;
+            windows-*)
+              expected=(
+                dbflux-windows-amd64.zip dbflux-windows-amd64.zip.sha256
+                dbflux-windows-amd64-setup.exe dbflux-windows-amd64-setup.exe.sha256
+              )
+              ;;
+            *) echo "::error::Unsupported platform '$PLATFORM'"; exit 1 ;;
+          esac
+          if ! diff <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort) <(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort); then
+            echo "::error::The downloaded files are not the expected set for $PLATFORM."
+            exit 1
+          fi
+
+      - name: Install signing tools
+        if: startsWith(matrix.platform, 'linux-')
+        run: sudo apt-get update && sudo apt-get install -y rpm debsigs
+
+      - name: Import GPG key
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd  # v7.0.0
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      - name: Sign .deb packages
+        if: startsWith(matrix.platform, 'linux-')
+        working-directory: dist
+        run: |
+          GPG_KEY_ID=$(gpg --list-keys --keyid-format long | grep -A1 'pub' | tail -1 | awk '{print $1}')
+          for deb in *.deb; do
+            debsigs --sign=origin -k "$GPG_KEY_ID" "$deb"
+          done
+
+      - name: Configure RPM signing
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          GPG_KEY_ID=$(gpg --list-keys --keyid-format long | grep -A1 'pub' | tail -1 | awk '{print $1}')
+          {
+            echo "%_gpg_name $GPG_KEY_ID"
+            echo "%__gpg /usr/bin/gpg"
+            echo "%__gpg_sign_cmd %{__gpg} gpg --batch --no-armor --passphrase-fd 3 --no-secmem-warning -u '%{_gpg_name}' -sbo %{__signature_filename} %{__plaintext_filename}"
+          } > ~/.rpmmacros
+
+      - name: Sign .rpm packages
+        if: startsWith(matrix.platform, 'linux-')
+        working-directory: dist
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          for rpm in *.rpm; do
+            rpm --addsign "$rpm" 3< <(printf '%s' "$GPG_PASSPHRASE")
+          done
+
+      - name: Sign artifacts
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            linux-*) files=("dbflux-linux-$ARCH.tar.gz" "dbflux-$RPM_ARCH.AppImage" *.deb *.rpm) ;;
+            macos-*) files=("dbflux-$PLATFORM.dmg") ;;
+            windows-*) files=(dbflux-windows-amd64.zip dbflux-windows-amd64-setup.exe) ;;
+          esac
+          for file in "${files[@]}"; do
+            gpg --armor --detach-sign "$file"
+          done
+
+      # macOS and Windows write their .sha256 files in the build job: GPG leaves
+      # those files untouched. The .deb and .rpm were just rewritten.
+      - name: Generate checksums
+        if: startsWith(matrix.platform, 'linux-')
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum "dbflux-linux-$ARCH.tar.gz" > "dbflux-linux-$ARCH.tar.gz.sha256"
+          sha256sum "dbflux-$RPM_ARCH.AppImage" > "dbflux-$RPM_ARCH.AppImage.sha256"
+          sha256sum *.deb > "dbflux_$ARCH.deb.sha256"
+          sha256sum *.rpm > "dbflux_$ARCH.rpm.sha256"
+
+      - name: Add stable names for the Linux packages
+        if: startsWith(matrix.platform, 'linux-')
+        working-directory: dist
+        # The .deb and .rpm names carry the version, so a
+        # releases/latest/download/ link to them can never resolve. Publish
+        # byte-identical copies under fixed names, which docs/INSTALL.md links
+        # to. They are made after signing and checksumming so the versioned
+        # packages' .sha256 files keep a single entry; the detached signature
+        # does not depend on the file name, so it is copied as is.
+        run: |
+          set -euo pipefail
+          for extension in deb rpm; do
+            packages=(*."$extension")
+            if [ "${#packages[@]}" -ne 1 ] || [ ! -f "${packages[0]}" ]; then
+              echo "::error::Expected exactly one .$extension package, found: ${packages[*]}"
+              exit 1
+            fi
+
+            stable_name="dbflux-linux-$ARCH.$extension"
+            cp "${packages[0]}" "$stable_name"
+            cp "${packages[0]}.asc" "$stable_name.asc"
+            sha256sum "$stable_name" > "$stable_name.sha256"
+          done
+
+      # Checked against the public half alone, in a keyring of its own. In the
+      # canonical repository the signer must also be the key install.sh pins.
+      - name: Verify every signature with the public key
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          scratch="$(mktemp -d "$RUNNER_TEMP/verify-signatures.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+
+          GPG_KEY_ID=$(gpg --list-keys --keyid-format long | grep -A1 'pub' | tail -1 | awk '{print $1}')
+          gpg --batch --armor --export "$GPG_KEY_ID" > "$scratch/public.asc"
+          gpg --batch --dearmor --output "$scratch/public.gpg" "$scratch/public.asc"
+
+          pinned="$(sed -n 's/^GPG_KEY_FINGERPRINT="\([0-9A-F]\{40\}\)"$/\1/p' scripts/install.sh)"
+          if [ -z "$pinned" ]; then
+            echo "::error::scripts/install.sh has no GPG_KEY_FINGERPRINT to check the signer against."
+            exit 1
+          fi
+
+          # verify SIGNATURE FILE
+          verify() {
+            if ! gpgv --status-fd 1 --keyring "$scratch/public.gpg" "$1" "$2" > "$scratch/status"; then
+              echo "::error::The signature of $2 does not verify."
+              exit 1
+            fi
+            if [ "$GITHUB_REPOSITORY" = "0xErwin1/dbflux" ] \
+              && ! awk '$2 == "VALIDSIG" { print $3; print $NF }' "$scratch/status" | grep -qx "$pinned"; then
+              echo "::error::$2 is not signed by the release key $pinned."
+              exit 1
+            fi
+          }
+
+          cd dist
+          for file in *; do
+            case "$file" in
+              *.asc | *.sha256 | *.zsync) continue ;;
+            esac
+            if [ ! -f "$file.asc" ]; then
+              echo "::error::$file has no signature."
+              exit 1
+            fi
+            verify "$file.asc" "$file"
+          done
+
+          for deb in *.deb; do
+            members="$(ar t "$deb")"
+            control="$(grep '^control\.tar' <<<"$members")"
+            data="$(grep '^data\.tar' <<<"$members")"
+            ar p "$deb" _gpgorigin > "$scratch/origin.sig"
+            ar p "$deb" debian-binary > "$scratch/signed-content"
+            ar p "$deb" "$control" >> "$scratch/signed-content"
+            ar p "$deb" "$data" >> "$scratch/signed-content"
+            verify "$scratch/origin.sig" "$scratch/signed-content"
+          done
+
+          rpms=(*.rpm)
+          if [ "${#rpms[@]}" -gt 0 ]; then
+            mkdir "$scratch/rpmdb"
+            rpmkeys --define "_dbpath $scratch/rpmdb" --import "$scratch/public.asc"
+            for rpm in "${rpms[@]}"; do
+              # An unsigned package passes --checksig with "digests OK" only.
+              result="$(rpmkeys --define "_dbpath $scratch/rpmdb" --checksig "$rpm")" || {
+                echo "::error::$result"
+                exit 1
+              }
+              if ! grep -q 'signatures OK' <<<"$result"; then
+                echo "::error::$rpm carries no embedded signature: $result"
+                exit 1
+              fi
+            done
+          fi
+
+      - name: Upload artifacts
+        if: env.ACT != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: (act) Store artifacts locally
+        if: env.ACT == 'true'
+        run: |
+          mkdir -p "/tmp/artifacts/$PLATFORM"
+          cp dist/* "/tmp/artifacts/$PLATFORM/"
