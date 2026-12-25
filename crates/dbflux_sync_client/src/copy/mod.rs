@@ -61,7 +61,7 @@ impl Messages {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     /// The store no longer holds what `append` named: another writer was first.
-    #[error("the copy changed since it was read")]
+    #[error("the store changed since it was read")]
     Changed,
     #[error("the copy could not be read or written: {0}")]
     Failed(String),
@@ -77,6 +77,11 @@ pub trait CopyStore {
     /// the same transaction as the writes. Every pull that ends well calls it,
     /// also with nothing to add, and relies on that comparison.
     fn append(&self, base: &Marks, added: &Messages) -> Result<(), StoreError>;
+
+    /// Removes every message, all of it or nothing. A flow that is dropped runs
+    /// it, so that the next one starts from an empty copy. It never runs on the
+    /// copy of a member.
+    fn clear(&self) -> Result<(), StoreError>;
 }
 
 /// The chain or feed something was found in.

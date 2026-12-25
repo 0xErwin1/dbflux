@@ -203,7 +203,8 @@ fn join_under_a_cut(left: usize, done: bool, restart: bool) -> bool {
     let now = Instant::now();
     let name = DeviceName::new("thinkpad").unwrap();
     let mut request =
-        crate::flow::join::start(new.host(&world), name, DeviceSystem::Linux, now).unwrap();
+        crate::flow::join::start(new.host(&world), name, DeviceSystem::Linux, now, &new.copy)
+            .unwrap();
     world.cut_after(left, done);
 
     request.send(now).or_else(|_| request.send(now)).unwrap();
@@ -434,7 +435,13 @@ fn a_reply_after_the_request_is_gone_says_the_code_expired() {
 
     let error = run(&world, &laptop, &mut compare.codes_match()).unwrap_err();
 
-    assert_eq!(error, FlowError::Expired);
+    let added = devices(&world)
+        .into_iter()
+        .find(|id| *id != laptop.member(&world).device_id)
+        .unwrap();
+    assert_eq!(error, FlowError::Expired { added: Some(added) });
+    assert_eq!(error.remedy(), Remedy::Revoke(added));
+    assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }
 
 #[test]
@@ -471,6 +478,8 @@ fn a_request_for_a_device_id_the_chain_has_is_refused() {
 fn codes_that_differ_leave_the_approval_of_another_code_alone() {
     let (world, laptop, _) = account();
     let (_first, first) = requesting(&world, &Machine::default());
+    let (_second, second) = requesting(&world, &Machine::default());
+    let compare = comparing(&world, &laptop, &second);
     run(
         &world,
         &laptop,
@@ -478,9 +487,8 @@ fn codes_that_differ_leave_the_approval_of_another_code_alone() {
     )
     .unwrap();
     let held = laptop.host(&world).saved().unwrap().approval();
-    let (_second, second) = requesting(&world, &Machine::default());
 
-    let differ = comparing(&world, &laptop, &second).codes_differ();
+    let differ = compare.codes_differ();
 
     assert_eq!(differ, Ok(None));
     assert_eq!(laptop.host(&world).saved().unwrap().approval(), held);
@@ -511,4 +519,218 @@ fn a_foreign_reply_names_the_device_an_earlier_run_added() {
     let error = run(&world, &laptop, &mut compare.codes_match()).unwrap_err();
 
     assert_eq!(error, FlowError::AnsweredByOther { added: Some(added) });
+}
+
+/// Loses the answer to the reply, so that it stays kept.
+fn drop_the_reply(world: &World) {
+    world.tamper(|_, request, reply| {
+        match (request.method.as_str(), request.path.ends_with("/reply")) {
+            ("PUT", true) => Reply::dropped(),
+            _ => reply,
+        }
+    });
+}
+
+#[test]
+fn lost_keys_are_told_when_the_kept_reply_is_sent_again() {
+    let (world, laptop, words) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let bad = introduce_behind(
+        &mut world.state(),
+        &laptop.keys(&world),
+        laptop.member(&world).device_id,
+        &recovery_of(&words),
+        Some(KeyCommitment::new([9; 32])),
+    );
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    drop_the_reply(&world);
+    run(&world, &laptop, &mut adding).unwrap_err();
+    world.honest_again();
+
+    let Approve::Resend(mut again) = begin(&world, &laptop, &code).unwrap() else {
+        panic!("expected the kept reply to be sent again");
+    };
+    let added = run(&world, &laptop, &mut again).unwrap();
+
+    assert_eq!(added.unopened.len(), 1);
+    assert_eq!(added.unopened[0].key_id, bad);
+}
+
+#[test]
+fn a_second_approval_waits_for_the_first() {
+    let (world, laptop, _) = account();
+    let (_first, first) = requesting(&world, &Machine::default());
+    let (_second, second) = requesting(&world, &Machine::default());
+    let early = comparing(&world, &laptop, &second);
+    let mut adding = comparing(&world, &laptop, &first).codes_match();
+    drop_the_reply(&world);
+    run(&world, &laptop, &mut adding).unwrap_err();
+    world.honest_again();
+    let held = laptop.host(&world).saved().unwrap().approval();
+
+    let refused = begin(&world, &laptop, &second).unwrap_err();
+    let ran = run(&world, &laptop, &mut early.codes_match()).unwrap_err();
+
+    assert_eq!(refused, FlowError::ApprovalPending);
+    assert_eq!(ran, FlowError::ApprovalPending);
+    assert_eq!(refused.remedy(), Remedy::CloseApproval);
+    assert_eq!(laptop.host(&world).saved().unwrap().approval(), held);
+    assert_eq!(devices(&world).len(), 2);
+    run(&world, &laptop, &mut adding).unwrap();
+    assert_eq!(close(&laptop.host(&world)), Ok(held.map(|held| held.1)));
+    comparing(&world, &laptop, &second);
+}
+
+/// Runs `at_save` just before the save number `at`, counted from 0.
+struct Raced {
+    inner: std::sync::Arc<MemoryFlows>,
+    saves: std::sync::atomic::AtomicUsize,
+    at: usize,
+    at_save: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl crate::FlowStore for Raced {
+    fn load(&self) -> Result<crate::Saved, crate::StoreError> {
+        self.inner.load()
+    }
+
+    fn save(&self, base: &crate::Saved, saved: &crate::Saved) -> Result<(), crate::StoreError> {
+        if self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == self.at {
+            let hook = self.at_save.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        self.inner.save(base, saved)
+    }
+}
+
+#[test]
+fn two_windows_on_one_code_send_one_reply() {
+    for at in 0..2 {
+        let (world, laptop, _) = account();
+        let (_request, code) = requesting(&world, &Machine::default());
+        let world = std::sync::Arc::new(world);
+        let laptop = std::sync::Arc::new(laptop);
+        let second = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (w, l, c, out) = (world.clone(), laptop.clone(), code.clone(), second.clone());
+        let store = std::sync::Arc::new(Raced {
+            inner: laptop.flows.clone(),
+            saves: Default::default(),
+            at,
+            at_save: std::sync::Mutex::new(Some(Box::new(move || {
+                let added = run(&w, &l, &mut comparing(&w, &l, &c).codes_match()).unwrap();
+                *out.lock().unwrap() = Some(added.check_code.to_string());
+            }))),
+        });
+        let host = Host::new(
+            world.client.clone(),
+            "stable",
+            laptop.keyring.clone(),
+            store,
+        );
+        let mut session = laptop.session(&world);
+        let Approve::Compare(compare) = start(host, &mut session, &code).unwrap() else {
+            panic!("expected a request to compare");
+        };
+        let mut adding = compare.codes_match();
+        let mut replica = laptop.replica(&world);
+
+        let first = adding.run(&mut replica, &mut session).or_else(|error| {
+            assert!(matches!(error, FlowError::Store(_)), "{at}: {error:?}");
+            adding.run(&mut laptop.replica(&world), &mut session)
+        });
+
+        let second = second.lock().unwrap().clone();
+        assert_eq!(Some(first.unwrap().check_code.to_string()), second, "{at}");
+        assert_eq!(devices(&world).len(), 2);
+    }
+}
+
+#[test]
+fn a_key_introduced_in_every_round_is_passed_or_told() {
+    let (world, laptop, words) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let (keys, me) = (laptop.keys(&world), laptop.member(&world).device_id);
+    let recovery = recovery_of(&words);
+    let compare = comparing(&world, &laptop, &code);
+    world.tamper(move |state, request, reply| {
+        if request.method == "POST" && request.path.ends_with("/key-wraps") {
+            introduce_behind(state, &keys, me, &recovery, None);
+        }
+        reply
+    });
+
+    let added = run(&world, &laptop, &mut compare.codes_match()).unwrap();
+
+    let state = world.state();
+    let total = state.spaces[&space_of(&state)].chain.unretired_keys().len();
+    let passed = wraps_to_device(&state, added.device_id);
+    assert_eq!(total, passed + added.unopened.len());
+    assert!(
+        added
+            .unopened
+            .iter()
+            .all(|lost| lost.fault == KeyFault::NotPassed)
+    );
+}
+
+/// Revokes `device_id` in the name of the laptop.
+fn revoke(world: &World, laptop: &Machine, device_id: DeviceId) {
+    let keys = laptop.keys(world);
+    let me = laptop.member(world).device_id;
+    let mut state = world.state();
+    let cutoffs = state.cutoffs();
+    let op = IdentityOp::RevokeDevice {
+        device_id,
+        wipe: false,
+        cutoffs,
+    };
+    append_by(&mut state, &keys, me, op);
+}
+
+#[test]
+fn a_device_revoked_between_two_runs_gets_no_reply() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    world.tamper(
+        |_, request, reply| match request.path.ends_with("/key-wraps") {
+            true => Reply::error(503, "busy"),
+            false => reply,
+        },
+    );
+    run(&world, &laptop, &mut adding).unwrap_err();
+    world.honest_again();
+    let device_id = laptop.host(&world).saved().unwrap().approval().unwrap().1;
+    revoke(&world, &laptop, device_id);
+
+    let error = run(&world, &laptop, &mut adding).unwrap_err();
+
+    assert_eq!(error, FlowError::DeviceRefused);
+    assert_eq!(error.remedy(), Remedy::StartOver);
+    assert_eq!(world.state().enrolling.replies.len(), 0);
+}
+
+#[test]
+fn a_request_gone_after_the_device_was_added_names_it() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    world.tamper(
+        |_, request, reply| match request.path.ends_with("/key-wraps") {
+            true => Reply::error(503, "busy"),
+            false => reply,
+        },
+    );
+    run(&world, &laptop, &mut adding).unwrap_err();
+    world.honest_again();
+    world.state().enrolling.requests.clear();
+    let added = laptop.host(&world).saved().unwrap().approval().unwrap().1;
+
+    let error = begin(&world, &laptop, &code).unwrap_err();
+
+    assert_eq!(error, FlowError::Expired { added: Some(added) });
+    assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }

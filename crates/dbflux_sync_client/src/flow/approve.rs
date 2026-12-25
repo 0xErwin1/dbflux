@@ -13,15 +13,16 @@ use dbflux_sync_protocol::{
 };
 
 use super::{
-    ApprovalRecord, FlowError, Host, LostKey, Member,
+    ApprovalRecord, FlowError, Host, KeyFault, LostKey, Member,
     build::{Wrapper, add_device, author, identity_entry},
     keys::{Opener, Wraps, open_keys},
+    pull,
 };
 use crate::{
     client::IdentityAppend,
     copy::CopyStore,
     error::{ApiError, Refusal, ServerFault},
-    replica::{Pulled, Replica},
+    replica::Replica,
     session::Session,
 };
 
@@ -37,18 +38,26 @@ pub enum Approve {
     Resend(Adding),
 }
 
-/// Fetches and opens what the code names.
+/// Fetches and opens what the code names. While the approval of another code is
+/// saved, it gives [`FlowError::ApprovalPending`]: [`close`] ends that one.
 pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, FlowError> {
     let saved = host.saved()?;
     let member = saved.member.ok_or(FlowError::NotMember)?;
     let code = EnrollmentCode::parse(code)?;
     let enrollment = EnrollmentKeys::from_code(&code)?;
     let request_id = enrollment.request_id();
-    let kept = saved
-        .approval
-        .is_some_and(|approval| approval.request_id == request_id && approval.reply.is_some());
+    let held = saved.approval;
+    if held
+        .as_ref()
+        .is_some_and(|approval| approval.request_id != request_id)
+    {
+        return Err(FlowError::ApprovalPending);
+    }
 
-    if kept {
+    if held
+        .as_ref()
+        .is_some_and(|approval| approval.reply.is_some())
+    {
         return Ok(Approve::Resend(Adding {
             host,
             member,
@@ -58,7 +67,17 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
     }
 
     let sealed = match session.enrollment_request(request_id) {
-        Err(ApiError::Refused(Refusal::NotFound)) => return Err(FlowError::NoRequest),
+        Err(ApiError::Refused(Refusal::NotFound)) => {
+            // Without a kept reply the repeat needs the request.
+            let Some(approval) = held else {
+                return Err(FlowError::NoRequest);
+            };
+            close(&host)?;
+
+            return Err(FlowError::Expired {
+                added: Some(approval.device.device_id),
+            });
+        }
         sealed => sealed?,
     };
     let request = enrollment
@@ -126,7 +145,10 @@ impl CompareRequest {
 /// Gives the device it was about.
 pub fn close(host: &Host) -> Result<Option<DeviceId>, FlowError> {
     let device = host.saved()?.approval().map(|(_, device)| device);
-    host.update(|state| state.approval = None)?;
+    host.update(|state| {
+        state.approval = None;
+        Ok(())
+    })?;
 
     Ok(device)
 }
@@ -137,7 +159,7 @@ pub struct Added {
     /// The account code of the reply that was sent.
     pub check_code: CheckCode,
     pub device_id: DeviceId,
-    /// Keys the new device did not get, because this one could not open them.
+    /// Keys the new device did not get.
     pub unopened: Vec<LostKey>,
 }
 
@@ -158,19 +180,22 @@ impl Adding {
         session: &mut Session,
     ) -> Result<Added, FlowError> {
         let request_id = self.enrollment.request_id();
-        let held = self
-            .host
-            .saved()?
-            .approval
-            .filter(|approval| approval.request_id == request_id);
+        let held = self.host.saved()?.approval;
+        if held
+            .as_ref()
+            .is_some_and(|approval| approval.request_id != request_id)
+        {
+            return Err(FlowError::ApprovalPending);
+        }
 
         if let Some(ApprovalRecord {
             reply: Some(reply),
             device,
+            unopened,
             ..
         }) = &held
         {
-            return self.send(session, device.device_id, reply, Vec::new());
+            return self.send(session, device.device_id, reply, unopened.clone());
         }
 
         let device = self.device.clone().ok_or(FlowError::NoRequest)?;
@@ -182,48 +207,83 @@ impl Adding {
             request_id,
             device: device.clone(),
             reply: None,
+            unopened: Vec::new(),
         };
-        self.save(&record)?;
+        self.start_record(&record)?;
 
-        let keys = self.host.keys(&self.host.key_of(self.member))?;
+        let keys = self.host.member_keys(self.member)?;
         self.add(replica, session, &keys, &device)?;
-        let unopened = self.pass_keys(replica, session, &keys, &device)?;
+        record.unopened = self.pass_keys(replica, session, &keys, &device)?;
 
-        let reply = self.enrollment.seal_reply(&reply_of(replica)?)?;
-        record.reply = Some(reply.clone());
-        self.save(&record)?;
+        record.reply = Some(self.enrollment.seal_reply(&reply_of(replica)?)?);
+        let kept = self.keep_reply(record)?;
+        let reply = kept.reply.ok_or(FlowError::InProgress)?;
 
-        self.send(session, device.device_id, &reply, unopened)
+        self.send(session, kept.device.device_id, &reply, kept.unopened)
     }
 
-    fn save(&self, record: &ApprovalRecord) -> Result<(), FlowError> {
-        let record = record.clone();
-        self.host.update(|state| state.approval = Some(record))
+    /// Saved before the device is added. A reply that another window kept for
+    /// the same request stays.
+    fn start_record(&self, record: &ApprovalRecord) -> Result<(), FlowError> {
+        self.host.update(|saved| {
+            match &saved.approval {
+                Some(held) if held.request_id != record.request_id => {
+                    return Err(FlowError::ApprovalPending);
+                }
+                Some(held) if held.reply.is_some() => {}
+                _ => saved.approval = Some(record.clone()),
+            }
+            Ok(())
+        })
     }
 
-    /// This device kept no reply, so any the server holds is someone else's.
+    /// Keeps the reply before it is sent, and gives the record whose reply is to
+    /// be sent: the first one kept for this request.
+    fn keep_reply(&self, record: ApprovalRecord) -> Result<ApprovalRecord, FlowError> {
+        let mut kept = record.clone();
+        self.host.update(|saved| {
+            match &mut saved.approval {
+                Some(held) if held.request_id == record.request_id => {
+                    if held.reply.is_none() {
+                        *held = record;
+                    }
+                    kept = held.clone();
+                }
+                // It was closed meanwhile.
+                _ => return Err(FlowError::InProgress),
+            }
+            Ok(())
+        })?;
+
+        Ok(kept)
+    }
+
+    /// Any reply the server holds is someone else's, unless it is the one this
+    /// device has kept meanwhile.
     fn refuse_a_reply<S: CopyStore>(
         &self,
         replica: &Replica<S>,
         device: &DeviceEntry,
     ) -> Result<(), FlowError> {
-        match self
-            .host
-            .client
-            .enrollment_reply(self.enrollment.request_id())
-        {
-            Err(ApiError::Refused(Refusal::NotFound)) => Ok(()),
-            Ok(_) => {
-                let added = replica
-                    .identity()
-                    .and_then(|identity| identity.device_entry(&device.device_id))
-                    .map(|_| device.device_id);
-                close(&self.host)?;
-
-                Err(FlowError::AnsweredByOther { added })
-            }
-            Err(error) => Err(error.into()),
+        let request_id = self.enrollment.request_id();
+        let theirs = match self.host.client.enrollment_reply(request_id) {
+            Err(ApiError::Refused(Refusal::NotFound)) => return Ok(()),
+            theirs => theirs?,
+        };
+        let own = self.host.saved()?.approval.is_some_and(|held| {
+            held.request_id == request_id && held.reply.as_ref() == Some(&theirs)
+        });
+        if own {
+            return Ok(());
         }
+
+        let added = replica
+            .identity()
+            .and_then(|identity| identity.device_entry(&device.device_id))
+            .map(|_| device.device_id);
+        close(&self.host)?;
+
+        Err(FlowError::AnsweredByOther { added })
     }
 
     /// Appends `add_device` with exactly the confirmed entry, unless the chain
@@ -295,7 +355,7 @@ impl Adding {
             let (wraps, unopened) = self.wrap_missing(replica, &held, &passed, keys, device)?;
             lost = unopened;
             if wraps.is_empty() {
-                break;
+                return Ok(lost);
             }
 
             for (space_id, wraps) in wraps {
@@ -311,6 +371,9 @@ impl Adding {
             }
             pull(replica, session)?;
         }
+
+        let late = not_passed(replica, &passed, &lost);
+        lost.extend(late);
 
         Ok(lost)
     }
@@ -372,7 +435,12 @@ impl Adding {
                     });
                 }
             }
-            Err(ApiError::Refused(Refusal::NotFound)) => return Err(FlowError::Expired),
+            Err(ApiError::Refused(Refusal::NotFound)) => {
+                close(&self.host)?;
+                return Err(FlowError::Expired {
+                    added: Some(device_id),
+                });
+            }
             Err(error) => return Err(error.into()),
         }
         let check_code = CheckCode::of_reply(&self.enrollment.open_reply(reply)?)?;
@@ -385,11 +453,34 @@ impl Adding {
     }
 }
 
-fn pull<S: CopyStore>(replica: &mut Replica<S>, session: &mut Session) -> Result<(), FlowError> {
-    match replica.pull(session)? {
-        Pulled::Synced => Ok(()),
-        Pulled::Revoked(_) => Err(FlowError::Revoked),
+/// The keys that appeared after the last round and so were not wrapped.
+fn not_passed<S: CopyStore>(
+    replica: &Replica<S>,
+    passed: &BTreeMap<SpaceId, BTreeSet<KeyId>>,
+    lost: &[LostKey],
+) -> Vec<LostKey> {
+    let mut late = Vec::new();
+
+    for space_id in replica.space_ids() {
+        let Some((space, _)) = replica.space(&space_id) else {
+            continue;
+        };
+        for (key_id, _) in space.unretired_keys() {
+            let told = passed
+                .get(&space_id)
+                .is_some_and(|keys| keys.contains(&key_id))
+                || lost.iter().any(|key| key.key_id == key_id);
+            if !told {
+                late.push(LostKey {
+                    space_id,
+                    key_id,
+                    fault: KeyFault::NotPassed,
+                });
+            }
+        }
     }
+
+    late
 }
 
 /// Every space of the account at the heads this device has verified.

@@ -13,15 +13,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Enrolling, FlowError, Host, LostKey, Member,
+    Enrolling, FlowError, Host, LostKey, Member, Running,
     build::{Wrapper, add_device, author, identity_entry},
     keys::{Opener, open_keys},
+    pull,
 };
 use crate::{
     client::{ChallengeFor, IdentityAppend},
     copy::CopyStore,
-    error::{ApiError, ServerFault},
-    replica::{Anchor, AnchorError, PullError, Pulled, Replica},
+    error::{ApiError, Refusal, ServerFault},
+    replica::{Anchor, AnchorError, PullError, Replica},
     session::{Session, SignerKeys},
 };
 
@@ -110,6 +111,7 @@ pub fn start(host: Host, email: &str, words: &str) -> Result<Recovering, FlowErr
         account_id,
         phrase: Some(phrase),
         record: None,
+        running: None,
     })
 }
 
@@ -118,16 +120,24 @@ pub struct Recovering {
     account_id: AccountId,
     phrase: Option<RecoveryPhrase>,
     record: Option<RecoverRecord>,
+    /// Held while `record` is saved.
+    running: Option<Running>,
 }
 
 impl Recovering {
-    pub(crate) fn resumed(host: Host, record: RecoverRecord) -> Self {
+    pub(crate) fn resumed(host: Host, record: RecoverRecord, running: Running) -> Self {
         Self {
             host,
             account_id: record.member.account_id,
             phrase: None,
             record: Some(record),
+            running: Some(running),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_phrase(&self) -> bool {
+        self.phrase.is_some()
     }
 
     /// Whether [`Recovering::run`] will ask for the words.
@@ -159,10 +169,7 @@ impl Recovering {
     /// Adds this device, wraps the keys to it and makes the first pull. After an
     /// error of the network or the keyring, run it again.
     pub fn run<S: CopyStore + Clone>(&mut self, copy: &S) -> Result<Recovered<S>, FlowError> {
-        let mut record = match &self.record {
-            Some(record) => record.clone(),
-            None => self.begin()?,
-        };
+        let mut record = self.record_to_run(copy)?;
         let member = record.member;
         let keys = self.host.keys(&self.host.key_of(member))?;
 
@@ -179,17 +186,19 @@ impl Recovering {
         )?;
         let device_keys = self.host.keys(&self.host.key_of(member))?;
         let mut session = self.host.device_session(member, device_keys);
-        match replica.pull(&mut session) {
-            Ok(Pulled::Synced) => {}
-            Ok(Pulled::Revoked(_)) => return Err(FlowError::Revoked),
-            Err(PullError::Anchor(AnchorError::Phrase)) => return Err(FlowError::WordsChanged),
-            Err(error) => return Err(error.into()),
+        match pull(&mut replica, &mut session) {
+            Err(FlowError::Pull(PullError::Anchor(AnchorError::Phrase))) => {
+                return Err(FlowError::WordsChanged);
+            }
+            pulled => pulled?,
         }
 
         if !record.wraps_stored {
-            record.unopened = self.pass_keys(&record, &replica, &mut session, &keys)?;
+            record.unopened =
+                self.pass_until_settled(&record, &mut replica, &mut session, &keys)?;
             record.wraps_stored = true;
             self.save(&record)?;
+            self.phrase = None;
         }
         self.host.finish(member)?;
 
@@ -203,25 +212,47 @@ impl Recovering {
 
     /// Drops the keys and the saved state. Gives the device that may have been
     /// added, to revoke.
-    pub fn abandon(self) -> Result<Option<DeviceId>, FlowError> {
-        let Some(record) = self.record else {
+    pub fn abandon(mut self, copy: &impl CopyStore) -> Result<Option<DeviceId>, FlowError> {
+        let Some(record) = &self.record else {
             return Ok(None);
         };
-        self.host.forget(&self.host.key_of(record.member))?;
+        let (member, added) = (record.member, record.entry.is_some());
+        self.drop_record(member, copy)?;
 
-        Ok(record.entry.map(|_| record.member.device_id))
+        Ok(added.then_some(member.device_id))
+    }
+
+    /// The saved record, or a new one when none is saved. One whose keys never
+    /// reached the keyring is dropped first.
+    fn record_to_run(&mut self, copy: &impl CopyStore) -> Result<RecoverRecord, FlowError> {
+        if let Some(record) = &self.record {
+            if record.entry.is_some() || !self.host.keys_are_gone(record.member)? {
+                return Ok(record.clone());
+            }
+            self.drop_record(record.member, copy)?;
+        }
+
+        self.begin(copy)
+    }
+
+    fn drop_record(&mut self, member: Member, copy: &impl CopyStore) -> Result<(), FlowError> {
+        self.host.forget(&self.host.key_of(member), copy)?;
+        self.record = None;
+        self.running = None;
+
+        Ok(())
     }
 
     fn save(&mut self, record: &RecoverRecord) -> Result<(), FlowError> {
-        let saved = Enrolling::Recovering(Box::new(record.clone()));
-        self.host.update(|state| state.enrolling = Some(saved))?;
+        self.host
+            .advance(Enrolling::Recovering(Box::new(record.clone())))?;
         self.record = Some(record.clone());
 
         Ok(())
     }
 
     /// Makes the keys of this device and stores them before anything is sent.
-    fn begin(&mut self) -> Result<RecoverRecord, FlowError> {
+    fn begin(&mut self, copy: &impl CopyStore) -> Result<RecoverRecord, FlowError> {
         let phrase = self.phrase.as_ref().ok_or(FlowError::NeedsPhrase)?;
         let recovery = phrase.recovery_keys()?;
         let keys = DeviceKeys::generate()?;
@@ -238,12 +269,15 @@ impl Recovering {
             wraps_stored: false,
             unopened: Vec::new(),
         };
-        self.save(&record)?;
+        let running = Running::claim(device_id).ok_or(FlowError::InProgress)?;
+        self.host
+            .begin(Enrolling::Recovering(Box::new(record.clone())))?;
+        self.record = Some(record.clone());
+        self.running = Some(running);
 
-        let key = self.host.key_of(record.member);
-        if let Err(error) = self.host.keep_keys(&key, &keys) {
-            self.record = None;
-            self.host.forget(&key)?;
+        if let Err(error) = self.host.keep_keys(&self.host.key_of(record.member), &keys) {
+            // If this fails too, the record stays and keeps naming the keys.
+            self.drop_record(record.member, copy)?;
             return Err(error);
         }
 
@@ -324,6 +358,26 @@ impl Recovering {
         self.save(record)?;
 
         Ok(entry)
+    }
+
+    /// [`Recovering::pass_keys`], again when a key was retired meanwhile.
+    fn pass_until_settled<S: CopyStore>(
+        &self,
+        record: &RecoverRecord,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+        keys: &DeviceKeys,
+    ) -> Result<Vec<LostKey>, FlowError> {
+        for _ in 1..ROUNDS {
+            match self.pass_keys(record, replica, session, keys) {
+                Err(FlowError::Api(ApiError::Refused(Refusal::Rejected))) => {
+                    pull(replica, session)?;
+                }
+                passed => return passed,
+            }
+        }
+
+        self.pass_keys(record, replica, session, keys)
     }
 
     /// Opens every wrap to recovery and wraps what opens to this device.

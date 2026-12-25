@@ -18,7 +18,14 @@ use crate::{
 
 fn new_request(world: &World, machine: &Machine, now: Instant) -> JoinRequest {
     let name = DeviceName::new("thinkpad").unwrap();
-    start(machine.host(world), name, DeviceSystem::Linux, now).unwrap()
+    start(
+        machine.host(world),
+        name,
+        DeviceSystem::Linux,
+        now,
+        &machine.copy,
+    )
+    .unwrap()
 }
 
 fn approve_code(world: &World, active: &Machine, code: &str) -> String {
@@ -78,7 +85,7 @@ fn nothing_is_fetched_or_used_before_the_account_codes_are_confirmed() {
     assert_eq!(new.copy.appends(), 0);
     assert!(new.keyring.names()[0].contains(":joining:"));
 
-    reply.codes_differ().unwrap();
+    reply.codes_differ(&new.copy).unwrap();
     assert!(new.keyring.names().is_empty());
     assert!(!new.flows.json().contains("Joining"));
     assert_eq!(world.server.seen().len(), before + 1);
@@ -117,7 +124,7 @@ fn a_request_the_server_refuses_because_one_exists_shows_no_code() {
     assert_eq!(error, FlowError::CodeTaken);
     assert_eq!(error.remedy(), Remedy::StartOver);
     assert!(request.codes().is_none());
-    request.cancel().unwrap();
+    request.cancel(&new.copy).unwrap();
     assert!(new.keyring.names().is_empty());
 }
 
@@ -160,9 +167,12 @@ fn polling_keeps_its_interval_and_ends_with_the_code() {
     assert_eq!(polls(), 3);
 
     let late = request.poll(now + CODE_LIFETIME).unwrap_err();
-    assert_eq!(late, FlowError::Expired);
+    assert_eq!(late, FlowError::Expired { added: None });
     assert_eq!(polls(), 3);
-    assert_eq!(request.send(now + CODE_LIFETIME), Err(FlowError::Expired));
+    assert_eq!(
+        request.send(now + CODE_LIFETIME),
+        Err(FlowError::Expired { added: None })
+    );
 }
 
 /// A reply sealed by someone who has the code: it opens, so only the person can
@@ -211,8 +221,10 @@ fn a_replaced_reply_is_refused_or_has_another_code() {
     // Confirmed all the same, the chains do not reach what it names.
     let mut finishing = reply.codes_match();
     let error = finishing.run(&new.copy).unwrap_err();
-    assert!(matches!(error, FlowError::Pull(_)), "{error:?}");
+    assert_eq!(error, FlowError::ReplyRefused);
+    assert_eq!(error.remedy(), Remedy::StartOver);
     assert_eq!(new.copy.appends(), 0, "{}", replies(&world));
+    assert!(new.keyring.names().is_empty());
 }
 
 #[test]
@@ -233,11 +245,11 @@ fn a_reply_of_another_account_stores_nothing_and_drops_the_keys() {
 
     let error = reply.codes_match().run(&new.copy).unwrap_err();
 
-    assert!(
-        matches!(error, FlowError::Pull(_) | FlowError::Api(_)),
-        "{error:?}"
-    );
+    assert_eq!(error, FlowError::ReplyRefused);
+    assert_eq!(error.remedy(), Remedy::StartOver);
     assert_eq!(new.copy.appends(), 0);
+    assert!(new.keyring.names().is_empty());
+    assert!(!new.flows.json().contains("Joined"));
 }
 
 #[test]
@@ -277,14 +289,14 @@ fn a_restart_before_the_confirmation_drops_the_join() {
     approve_code(&world, &laptop, &code);
     drop(request);
 
-    let Resumed::JoinDropped { device_id } = resume(new.host(&world)).unwrap() else {
+    let Resumed::JoinDropped { device_id } = resume(new.host(&world), &new.copy).unwrap() else {
         panic!("expected the join to be dropped");
     };
 
     assert!(devices(&world).contains(&device_id));
     assert!(new.keyring.names().is_empty());
     assert!(matches!(
-        resume(new.host(&world)).unwrap(),
+        resume(new.host(&world), &new.copy).unwrap(),
         Resumed::Nothing
     ));
 }
@@ -300,10 +312,11 @@ fn a_cut_after_the_confirmation_is_resumed_with_the_reply_as_anchor() {
             let mut finishing = answered(&mut request).codes_match();
             world.cut_after(left, done);
             let first = finishing.run(&new.copy);
-            drop(finishing);
+            drop((request, finishing));
 
             if first.is_err() {
-                let Resumed::Join(mut finishing) = resume(new.host(&world)).unwrap() else {
+                let Resumed::Join(mut finishing) = resume(new.host(&world), &new.copy).unwrap()
+                else {
                     panic!("expected the join to resume");
                 };
                 finishing.run(&new.copy).unwrap();
@@ -333,7 +346,14 @@ fn a_keyring_that_fails_stops_a_join_before_anything_is_sent() {
         new.keyring.fail_after(0, fault);
         let name = DeviceName::new("thinkpad").unwrap();
 
-        let error = start(new.host(&world), name, DeviceSystem::Linux, Instant::now()).unwrap_err();
+        let error = start(
+            new.host(&world),
+            name,
+            DeviceSystem::Linux,
+            Instant::now(),
+            &new.copy,
+        )
+        .unwrap_err();
 
         assert_eq!(error, expected);
         assert!(world.server.seen().is_empty());
@@ -353,11 +373,12 @@ fn a_keyring_that_fails_while_filing_the_keys_is_tried_again() {
             let before = world.server.seen().len();
 
             let first = finishing.run(&new.copy);
-            drop(finishing);
+            drop((request, finishing));
             if first.is_err() {
                 assert_eq!(world.server.seen().len(), before, "{fault:?} at {left}");
                 new.keyring.heal();
-                let Resumed::Join(mut finishing) = resume(new.host(&world)).unwrap() else {
+                let Resumed::Join(mut finishing) = resume(new.host(&world), &new.copy).unwrap()
+                else {
                     panic!("expected the join to resume");
                 };
                 finishing.run(&new.copy).unwrap();
@@ -396,11 +417,128 @@ fn a_confirmed_join_that_cannot_finish_can_be_dropped() {
     world.tamper(|_, _, _| Reply::error(503, "busy"));
     finishing.run(&new.copy).unwrap_err();
 
-    finishing.cancel().unwrap();
+    finishing.cancel(&new.copy).unwrap();
 
     assert!(new.keyring.names().is_empty());
     assert!(matches!(
-        resume(new.host(&world)).unwrap(),
+        resume(new.host(&world), &new.copy).unwrap(),
         Resumed::Nothing
     ));
+}
+
+#[test]
+fn a_join_can_start_again_once_the_keyring_is_fixed() {
+    for fault in [Fault::Locked, Fault::LosesWrites] {
+        for left in 0..2 {
+            let world = World::empty();
+            let new = Machine::default();
+            new.keyring.fail_after(left, fault);
+            let now = Instant::now();
+            let name = || DeviceName::new("thinkpad").unwrap();
+            let host = || new.host(&world);
+            if start(host(), name(), DeviceSystem::Linux, now, &new.copy).is_ok() {
+                continue;
+            }
+            new.keyring.heal();
+
+            start(host(), name(), DeviceSystem::Linux, now, &new.copy).unwrap();
+
+            assert_eq!(new.keyring.names().len(), 1, "{fault:?} at {left}");
+        }
+    }
+}
+
+/// A join that was approved and whose first pull was stored, and then could not
+/// be finished.
+fn joined_and_pulled(world: &World, laptop: &Machine) -> (Machine, crate::flow::join::Finishing) {
+    let new = Machine::default();
+    let (mut request, code) = requesting(world, &new);
+    approve_code(world, laptop, &code);
+    let mut finishing = answered(&mut request).codes_match();
+    new.flows.fail_saves_after(Some(1));
+    finishing.run(&new.copy).unwrap_err();
+    new.flows.fail_saves_after(None);
+    assert!(new.copy.appends() > 0);
+
+    (new, finishing)
+}
+
+#[test]
+fn a_join_cancelled_after_its_pull_leaves_an_empty_copy() {
+    let (world, laptop, _) = account();
+    let (new, finishing) = joined_and_pulled(&world, &laptop);
+
+    finishing.cancel(&new.copy).unwrap();
+
+    assert_eq!(new.copy.messages(), crate::Messages::default());
+    assert!(new.keyring.names().is_empty());
+    let (mut request, code) = requesting(&world, &new);
+    approve_code(&world, &laptop, &code);
+    answered(&mut request).codes_match().run(&new.copy).unwrap();
+    assert_eq!(new.open_all(&world), (3, 0));
+}
+
+#[test]
+fn a_copy_that_cannot_be_cleared_keeps_the_record() {
+    let (world, laptop, _) = account();
+    let (new, finishing) = joined_and_pulled(&world, &laptop);
+    new.copy.fail_clears(true);
+
+    let error = finishing.cancel(&new.copy).unwrap_err();
+
+    assert!(matches!(error, FlowError::Store(_)));
+    assert!(new.keyring.names().is_empty());
+    assert!(new.flows.json().contains("Joined"));
+    new.copy.fail_clears(false);
+    let Resumed::Join(finishing) = resume(new.host(&world), &new.copy).unwrap() else {
+        panic!("expected the join to resume");
+    };
+    finishing.cancel(&new.copy).unwrap();
+    assert!(!new.flows.json().contains("Joined"));
+}
+
+#[test]
+fn a_member_is_never_dropped() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (mut request, code) = requesting(&world, &new);
+    approve_code(&world, &laptop, &code);
+    let mut finishing = answered(&mut request).codes_match();
+    finishing.run(&new.copy).unwrap();
+    let (keys, copy) = (new.keyring.names(), new.copy.messages());
+
+    let error = finishing.cancel(&new.copy).unwrap_err();
+
+    assert_eq!(error, FlowError::InProgress);
+    assert_eq!(new.keyring.names(), keys);
+    assert_eq!(new.copy.messages(), copy);
+}
+
+#[test]
+fn a_refused_join_run_again_does_not_take_the_copy() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (mut request, code) = requesting(&world, &new);
+    approve_code(&world, &laptop, &code);
+    let keys = laptop.keys(&world);
+    let signer = laptop.member(&world).device_id;
+    let target = *devices(&world).iter().find(|id| **id != signer).unwrap();
+    {
+        let mut state = world.state();
+        let cutoffs = state.cutoffs();
+        let op = IdentityOp::RevokeDevice {
+            device_id: target,
+            wipe: false,
+            cutoffs,
+        };
+        append_by(&mut state, &keys, signer, op);
+    }
+    let mut finishing = answered(&mut request).codes_match();
+    finishing.run(&new.copy).unwrap_err();
+
+    let again = finishing.run(&new.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(again, FlowError::InProgress);
+    assert!(!new.flows.json().contains("Joined"));
+    requesting(&world, &new);
 }

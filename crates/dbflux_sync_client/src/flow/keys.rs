@@ -16,6 +16,8 @@ pub enum KeyFault {
     Refused,
     /// A device wrapped another key than the one the chain committed to.
     Commitment,
+    /// It was introduced while the keys were being passed on, and was not.
+    NotPassed,
 }
 
 /// A key that is not retired and could not be opened.

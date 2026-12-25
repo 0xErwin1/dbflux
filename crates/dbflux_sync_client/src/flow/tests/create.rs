@@ -1,4 +1,6 @@
-use dbflux_sync_protocol::{KeyCommitment, KeyPurpose};
+use std::collections::BTreeSet;
+
+use dbflux_sync_protocol::{KeyCommitment, KeyPurpose, SpaceOp};
 use dbflux_sync_verify::IdentityChain;
 
 use super::*;
@@ -149,7 +151,9 @@ fn a_restart_after_any_cut_of_create_ends_in_the_same_account() {
 
             if first.is_err() {
                 let exists = !world.state().enrolling.unborn;
-                let Resumed::Create(mut creating) = resume(machine.host(&world)).unwrap() else {
+                let Resumed::Create(mut creating) =
+                    resume(machine.host(&world), &machine.copy).unwrap()
+                else {
                     panic!("expected a create to resume");
                 };
                 let resumed = creating.run(&machine.copy).map(|_| ());
@@ -166,7 +170,7 @@ fn a_restart_after_any_cut_of_create_ends_in_the_same_account() {
             let unreached = world.cut_pending();
             assert_created(&world, &machine);
             assert!(matches!(
-                resume(machine.host(&world)).unwrap(),
+                resume(machine.host(&world), &machine.copy).unwrap(),
                 Resumed::Member(_)
             ));
             if unreached {
@@ -270,7 +274,7 @@ fn a_store_that_cannot_save_stops_create_before_anything_is_sent() {
         assert!(matches!(error, FlowError::Store(_)));
         assert_eq!(world.server.seen().len(), 1);
         machine.flows.fail_saves_after(None);
-        match resume(machine.host(&world)).unwrap() {
+        match resume(machine.host(&world), &machine.copy).unwrap() {
             // Nothing was saved, so nothing is resumed.
             Resumed::Nothing => assert_eq!(left, 0),
             // The keys and the messages were, and the account never asked for.
@@ -296,14 +300,15 @@ fn a_create_cut_before_its_keys_were_stored_is_dropped() {
     machine.keyring.fail_after(0, Fault::Locked);
     creating.run(&machine.copy).unwrap_err();
 
+    drop(creating);
     // The keyring stayed locked, so the flow could not clean up either.
     assert!(machine.flows.json().contains("Creating"));
-    let locked = resume(machine.host(&world)).unwrap_err();
+    let locked = resume(machine.host(&world), &machine.copy).unwrap_err();
     assert_eq!(locked, FlowError::Keyring(KeyringError::Locked));
     machine.keyring.heal();
 
     assert!(matches!(
-        resume(machine.host(&world)).unwrap(),
+        resume(machine.host(&world), &machine.copy).unwrap(),
         Resumed::Nothing
     ));
     assert!(!machine.flows.json().contains("Creating"));
@@ -371,13 +376,13 @@ fn an_abandoned_create_leaves_nothing_and_says_if_the_account_may_exist() {
     let world = World::empty();
     let machine = Machine::default();
     let (creating, _) = confirmed(machine.host(&world)).unwrap();
-    assert_eq!(creating.abandon(), Ok(false));
+    assert_eq!(creating.abandon(&machine.copy), Ok(false));
 
     let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
     world.cut_after(0, true);
     creating.run(&machine.copy).unwrap_err();
 
-    assert_eq!(creating.abandon(), Ok(true));
+    assert_eq!(creating.abandon(&machine.copy), Ok(true));
     assert!(machine.keyring.names().is_empty());
     assert!(!machine.flows.json().contains("Creating"));
 }
@@ -389,4 +394,258 @@ fn a_new_flow_is_refused_on_a_copy_that_has_one() {
     let error = start(machine.host(&world), "other@example.com", INVITE).unwrap_err();
 
     assert_eq!(error, FlowError::InProgress);
+}
+
+#[test]
+fn a_keyring_locked_during_the_start_leaves_no_keys_behind_after_the_retry() {
+    for left in 0..3 {
+        let world = World::empty();
+        let machine = Machine::default();
+        let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+        machine.keyring.fail_after(left, Fault::Locked);
+        creating.run(&machine.copy).unwrap_err();
+        machine.keyring.heal();
+
+        creating.run(&machine.copy).unwrap();
+
+        assert_created(&world, &machine);
+    }
+}
+
+#[test]
+fn abandon_after_a_failed_start_frees_the_copy() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+    machine.keyring.fail_after(1, Fault::Locked);
+    creating.run(&machine.copy).unwrap_err();
+    // The record stays while the keys could not be deleted.
+    assert!(machine.flows.json().contains("Creating"));
+    machine.keyring.heal();
+
+    assert_eq!(creating.abandon(&machine.copy), Ok(false));
+
+    assert!(machine.keyring.names().is_empty());
+    assert!(!machine.flows.json().contains("Creating"));
+    start(machine.host(&world), EMAIL, INVITE).unwrap();
+}
+
+#[test]
+fn a_second_creation_does_not_take_the_place_of_the_first() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut first, _) = confirmed(machine.host(&world)).unwrap();
+    let (mut second, _) = confirmed(machine.host(&world)).unwrap();
+    world.cut_after(0, false);
+    first.run(&machine.copy).unwrap_err();
+
+    let refused = second.run(&machine.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(refused, FlowError::InProgress);
+    assert_eq!(refused.remedy(), Remedy::Resume);
+    assert_eq!(machine.keyring.names().len(), 1);
+    first.run(&machine.copy).unwrap();
+    assert_created(&world, &machine);
+}
+
+#[test]
+fn a_new_flow_is_refused_while_another_is_pending() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut creating, words) = confirmed(machine.host(&world)).unwrap();
+    let _request = requesting(&world, &machine);
+    let keys = machine.keyring.names();
+
+    let ran = creating.run(&machine.copy).map(|_| ()).unwrap_err();
+    let create = start(machine.host(&world), EMAIL, INVITE).unwrap_err();
+    let recover = crate::flow::recover::start(machine.host(&world), EMAIL, &words).unwrap_err();
+
+    assert_eq!(
+        [ran, create, recover],
+        [
+            FlowError::InProgress,
+            FlowError::InProgress,
+            FlowError::InProgress
+        ]
+    );
+    assert_eq!(machine.keyring.names(), keys);
+    assert!(machine.flows.json().contains("Joining"));
+}
+
+/// The account exists and the wraps to this device do not.
+fn cut_after_the_account(world: &World) -> (Machine, Machine, String) {
+    let machine = Machine::default();
+    let (mut creating, words) = confirmed(machine.host(world)).unwrap();
+    world.cut_after(1, false);
+    creating.run(&machine.copy).unwrap_err();
+    let other = Machine::default();
+    crate::flow::recover::start(other.host(world), EMAIL, &words)
+        .unwrap()
+        .run(&other.copy)
+        .unwrap();
+
+    (machine, other, words)
+}
+
+fn resumed_create(world: &World, machine: &Machine) -> Creating {
+    let Resumed::Create(creating) = resume(machine.host(world), &machine.copy).unwrap() else {
+        panic!("expected a create to resume");
+    };
+
+    *creating
+}
+
+#[test]
+fn a_cut_creation_goes_on_after_another_device_introduced_the_audit_key() {
+    let world = World::empty();
+    let (machine, other, words) = cut_after_the_account(&world);
+    introduce_behind(
+        &mut world.state(),
+        &other.keys(&world),
+        other.member(&world).device_id,
+        &recovery_of(&words),
+        None,
+    );
+
+    resumed_create(&world, &machine).run(&machine.copy).unwrap();
+
+    let state = world.state();
+    let chain = &state.spaces[&space_of(&state)].chain;
+    assert_eq!(chain.unretired_keys().len(), 3);
+}
+
+#[test]
+fn a_cut_creation_introduces_its_audit_key_after_what_another_device_wrote() {
+    let world = World::empty();
+    let (machine, other, _) = cut_after_the_account(&world);
+    {
+        let mut state = world.state();
+        let space_id = space_of(&state);
+        let keys = other.keys(&world);
+        let sender = author(&state.identity, other.member(&world).device_id);
+        let key = dbflux_sync_crypto::SpaceKey::Records(
+            dbflux_sync_crypto::RecordsKey::generate().unwrap(),
+        );
+        let op = SpaceOp::IntroduceKey {
+            key_id: key.key_id(),
+            purpose: key.purpose(),
+            commitment: key.commitment(&space_id).unwrap(),
+        };
+        let head = state.spaces[&space_id].chain.head();
+        let entry = space_entry(&keys, &space_id, sender, head, op).unwrap();
+        let identity = state.identity.clone();
+        let space = state.spaces.get_mut(&space_id).unwrap();
+        space
+            .chain
+            .extend(std::slice::from_ref(&entry), &identity)
+            .unwrap();
+        space.entries.push(entry);
+    }
+
+    resumed_create(&world, &machine).run(&machine.copy).unwrap();
+
+    let state = world.state();
+    let chain = &state.spaces[&space_of(&state)].chain;
+    let audit = chain
+        .unretired_keys()
+        .iter()
+        .filter(|key| key.1.id() == KeyPurpose::Audit.id())
+        .count();
+    assert_eq!(audit, 1);
+}
+
+#[test]
+fn a_creator_revoked_before_it_finished_is_told() {
+    let world = World::empty();
+    let (machine, other, _) = cut_after_the_account(&world);
+    {
+        let mut state = world.state();
+        let me = other.member(&world).device_id;
+        let device_id = state
+            .identity
+            .active_devices()
+            .map(|device| device.device_id)
+            .find(|id| *id != me)
+            .unwrap();
+        let cutoffs = state.cutoffs();
+        let op = dbflux_sync_protocol::IdentityOp::RevokeDevice {
+            device_id,
+            wipe: false,
+            cutoffs,
+        };
+        append_by(&mut state, &other.keys(&world), me, op);
+    }
+    let mut creating = resumed_create(&world, &machine);
+
+    let error = creating.run(&machine.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::Revoked);
+    creating.abandon(&machine.copy).unwrap();
+    assert!(machine.keyring.names().is_empty());
+    assert_eq!(machine.copy.messages(), crate::Messages::default());
+}
+
+#[test]
+fn another_email_after_a_lost_answer_is_told() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+    world.cut_after(0, true);
+    creating.run(&machine.copy).unwrap_err();
+    creating.set_invite("other@example.com", INVITE);
+
+    let error = creating.run(&machine.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::OtherEmail);
+    assert_eq!(error.remedy(), Remedy::EnterAgain);
+    assert!(machine.host(&world).saved().unwrap().member().is_none());
+    creating.set_invite(EMAIL, INVITE);
+    creating.run(&machine.copy).unwrap();
+    assert_created(&world, &machine);
+}
+
+#[test]
+fn the_positions_asked_back_are_drawn_anew() {
+    let world = World::empty();
+    let machine = Machine::default();
+
+    let drawn: BTreeSet<[usize; 3]> = (0..4)
+        .map(|_| {
+            let shown = start(machine.host(&world), EMAIL, INVITE).unwrap();
+            shown.written().positions()
+        })
+        .collect();
+
+    assert!(drawn.len() > 1, "{drawn:?}");
+}
+
+#[test]
+fn the_phrase_is_dropped_once_the_account_exists() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+    world.cut_after(1, false);
+
+    creating.run(&machine.copy).unwrap_err();
+
+    assert!(!world.state().enrolling.unborn);
+    assert!(!creating.holds_phrase());
+}
+
+#[test]
+fn a_login_that_fails_otherwise_does_not_ask_for_the_account_again() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+    world.cut_after(0, true);
+    creating.run(&machine.copy).unwrap_err();
+    world.tamper(|_, request, reply| match request.path.as_str() {
+        "/v1/sessions" => Reply::error(503, "busy"),
+        _ => reply,
+    });
+
+    let error = creating.run(&machine.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::Api(ApiError::Wait { retry_after: None }));
+    assert_eq!(world.server.count("POST", "/v1/accounts"), 1);
 }

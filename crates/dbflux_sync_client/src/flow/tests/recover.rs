@@ -1,6 +1,7 @@
 use dbflux_sync_crypto::RecoveryPhrase;
 use dbflux_sync_protocol::{
-    Hash, IdentityOp, KeyCommitment, Signer, UnacceptedIdentityEntry, UnacceptedOp,
+    Hash, IdentityOp, KeyCommitment, KeyPurpose, Signer, SpaceOp, UnacceptedIdentityEntry,
+    UnacceptedOp,
 };
 
 use super::*;
@@ -99,7 +100,8 @@ fn a_restarted_recovery_asks_for_the_words_again_and_adds_one_device() {
             drop(flow);
 
             if first.is_err() {
-                let Resumed::Recover(mut flow) = resume(new.host(&world)).unwrap() else {
+                let Resumed::Recover(mut flow) = resume(new.host(&world), &new.copy).unwrap()
+                else {
                     panic!("expected a recovery to resume");
                 };
                 assert!(flow.needs_phrase());
@@ -161,7 +163,7 @@ fn a_recovery_whose_wraps_are_stored_needs_no_words() {
     new.flows.fail_saves_after(None);
     let before = world.server.count("POST", "/v1/identity");
 
-    let Resumed::Recover(mut flow) = resume(new.host(&world)).unwrap() else {
+    let Resumed::Recover(mut flow) = resume(new.host(&world), &new.copy).unwrap() else {
         panic!("expected a recovery to resume");
     };
     assert!(!flow.needs_phrase());
@@ -222,7 +224,7 @@ fn words_that_changed_meanwhile_add_nothing() {
 
         assert_eq!(error, FlowError::WordsChanged, "during: {during}");
         assert_eq!(devices(&world).len(), 1, "during: {during}");
-        flow.abandon().unwrap();
+        flow.abandon(&new.copy).unwrap();
         assert!(new.keyring.names().is_empty());
     }
 }
@@ -306,10 +308,11 @@ fn a_recovery_cut_before_its_keys_were_stored_is_dropped() {
     let mut flow = begin(&world, &new, &words).unwrap();
     new.keyring.fail_after(0, Fault::Locked);
     flow.run(&new.copy).map(|_| ()).unwrap_err();
+    drop(flow);
     new.keyring.heal();
 
     assert!(matches!(
-        resume(new.host(&world)).unwrap(),
+        resume(new.host(&world), &new.copy).unwrap(),
         Resumed::Nothing
     ));
     assert_eq!(devices(&world).len(), 1);
@@ -403,4 +406,293 @@ fn a_server_that_still_takes_the_old_words_gets_no_device_added() {
 
     assert_eq!(error, FlowError::WordsChanged);
     assert_eq!(world.server.count("POST", "/v1/identity"), 0);
+}
+
+#[test]
+fn a_keyring_locked_during_a_recovery_start_leaves_one_set_of_keys() {
+    for left in 0..2 {
+        let (world, _, words) = account();
+        let new = Machine::default();
+        let mut flow = begin(&world, &new, &words).unwrap();
+        new.keyring.fail_after(left, Fault::Locked);
+        flow.run(&new.copy).map(|_| ()).unwrap_err();
+        new.keyring.heal();
+
+        flow.run(&new.copy).unwrap();
+
+        assert_recovered(&world, &new, &format!("left {left}"));
+    }
+}
+
+/// A recovery cut after its first pull.
+fn pulled_and_cut(world: &World, machine: &Machine, words: &str) -> Recovering {
+    let mut flow = begin(world, machine, words).unwrap();
+    world.tamper(
+        |_, request, reply| match request.path.ends_with("/key-wraps") {
+            true => Reply::error(503, "busy"),
+            false => reply,
+        },
+    );
+    flow.run(&machine.copy).map(|_| ()).unwrap_err();
+    world.honest_again();
+    assert!(machine.copy.appends() > 0);
+
+    flow
+}
+
+#[test]
+fn a_recovery_abandoned_after_its_first_pull_can_start_again() {
+    let (world, _, words) = account();
+    let new = Machine::default();
+    let flow = pulled_and_cut(&world, &new, &words);
+
+    let added = flow.abandon(&new.copy).unwrap();
+
+    assert!(added.is_some());
+    assert_eq!(new.copy.messages(), crate::Messages::default());
+    begin(&world, &new, &words).unwrap().run(&new.copy).unwrap();
+    assert_eq!(new.open_all(&world), (3, 0));
+}
+
+#[test]
+fn another_account_can_be_created_after_an_abandoned_recovery() {
+    let (world, _, words) = account();
+    let new = Machine::default();
+    pulled_and_cut(&world, &new, &words)
+        .abandon(&new.copy)
+        .unwrap();
+
+    let other = World::empty();
+    create(&other, &new);
+
+    assert_eq!(new.open_all(&other), (3, 0));
+}
+
+#[test]
+fn words_that_changed_lead_to_a_new_start_at_any_cut() {
+    for cut in [0, 5, 6, 9] {
+        let (world, laptop, words) = account();
+        let new = Machine::default();
+        let mut flow = begin(&world, &new, &words).unwrap();
+        world.cut_after(cut, true);
+        flow.run(&new.copy).map(|_| ()).unwrap_err();
+        let keys = laptop.keys(&world);
+        let me = laptop.member(&world).device_id;
+        change_words(&mut world.state(), &keys, me, &words);
+
+        let error = flow.run(&new.copy).map(|_| ()).unwrap_err();
+
+        assert_eq!(error, FlowError::WordsChanged, "cut {cut}");
+        assert_eq!(error.remedy(), Remedy::StartOver, "cut {cut}");
+        let added = flow.abandon(&new.copy).unwrap();
+        assert_eq!(
+            added.is_some_and(|added| devices(&world).contains(&added)),
+            devices(&world).len() == 2,
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn a_mistyped_input_is_asked_for_again() {
+    let (world, laptop, words) = account();
+    let new = Machine::default();
+    let mut list: Vec<&str> = words.split(' ').collect();
+    list[10] = "harbro";
+    let unknown = begin(&world, &new, &list.join(" ")).unwrap_err();
+    let short = begin(&world, &new, "orbit velvet").unwrap_err();
+    let code = |code: &str| {
+        crate::flow::approve::start(laptop.host(&world), &mut laptop.session(&world), code)
+            .unwrap_err()
+    };
+
+    for error in [
+        unknown,
+        short,
+        code("7KQ4 M9XT"),
+        code("!!!!!!!!!!!!!!!!!!!!!!!!!!"),
+        code("0000000000000000000000000Z"),
+    ] {
+        assert_eq!(error.remedy(), Remedy::EnterAgain, "{error:?}");
+    }
+}
+
+#[test]
+fn a_key_retired_during_a_recovery_is_passed_over() {
+    let (world, laptop, words) = account();
+    let new = Machine::default();
+    let mut flow = begin(&world, &new, &words).unwrap();
+    let (keys, me) = (laptop.keys(&world), laptop.member(&world).device_id);
+    let mut once = true;
+    world.tamper(move |state, request, reply| {
+        if once && request.method == "GET" && request.path.ends_with("/key-wraps") {
+            once = false;
+            let space_id = space_of(state);
+            let sender = author(&state.identity, me);
+            let chain = &state.spaces[&space_id].chain;
+            let audit = chain
+                .unretired_keys()
+                .iter()
+                .find(|key| key.1.id() == KeyPurpose::Audit.id())
+                .unwrap()
+                .0;
+            let op = SpaceOp::RetireKey { key_id: audit };
+            let entry = space_entry(&keys, &space_id, sender, chain.head(), op).unwrap();
+            let identity = state.identity.clone();
+            let space = state.spaces.get_mut(&space_id).unwrap();
+            space
+                .chain
+                .extend(std::slice::from_ref(&entry), &identity)
+                .unwrap();
+            space.entries.push(entry);
+        }
+        reply
+    });
+
+    let done = flow.run(&new.copy).unwrap();
+
+    assert_eq!(done.unopened, []);
+    assert_eq!(new.open_all(&world), (2, 0));
+}
+
+#[test]
+fn keys_that_were_lost_are_told_after_a_restart() {
+    let (world, laptop, words) = account();
+    let bad = introduce_behind(
+        &mut world.state(),
+        &laptop.keys(&world),
+        laptop.member(&world).device_id,
+        &recovery_of(&words),
+        Some(KeyCommitment::new([9; 32])),
+    );
+    let new = Machine::default();
+    let mut flow = begin(&world, &new, &words).unwrap();
+    new.flows.fail_saves_after(Some(3));
+    flow.run(&new.copy).map(|_| ()).unwrap_err();
+    assert!(!flow.holds_phrase());
+    drop(flow);
+    new.flows.fail_saves_after(None);
+    let Resumed::Recover(mut flow) = resume(new.host(&world), &new.copy).unwrap() else {
+        panic!("expected a recovery to resume");
+    };
+
+    let done = flow.run(&new.copy).unwrap();
+
+    assert_eq!(done.unopened.len(), 1);
+    assert_eq!(done.unopened[0].key_id, bad);
+}
+
+#[test]
+fn another_key_under_the_id_of_this_device_is_refused() {
+    let (world, laptop, words) = account();
+    let new = Machine::default();
+    let mut flow = begin(&world, &new, &words).unwrap();
+    world.cut_after(0, false);
+    flow.run(&new.copy).map(|_| ()).unwrap_err();
+    let device_id = match new.host(&world).saved().unwrap().enrolling {
+        Some(crate::flow::Enrolling::Recovering(record)) => record.member().device_id,
+        other => panic!("{other:?}"),
+    };
+    let device = DeviceKeys::generate().unwrap().entry(device_id);
+    append_by(
+        &mut world.state(),
+        &laptop.keys(&world),
+        laptop.member(&world).device_id,
+        IdentityOp::AddDevice { device },
+    );
+
+    let error = flow.run(&new.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::DeviceRefused);
+    assert_eq!(world.server.count("POST", "/v1/identity"), 0);
+}
+
+#[test]
+fn a_server_that_logs_in_words_of_another_account_is_not_believed() {
+    let (world, laptop, words) = account();
+    let new = Machine::default();
+    let mut moved = world.state().clone();
+    let me = laptop.member(&world).device_id;
+    change_words(&mut moved, &laptop.keys(&world), me, &words);
+    world.tamper(move |_, request, reply| {
+        if request.path != "/v1/identity" || request.method != "GET" {
+            return reply;
+        }
+        let entries = moved
+            .entries
+            .get(request.after() as usize..)
+            .unwrap_or_default();
+        Reply::json(serde_json::json!({ "entries": entries }))
+    });
+
+    let error = begin(&world, &new, &words).unwrap_err();
+
+    assert_eq!(error, FlowError::WordsRefused);
+}
+
+/// The words change after the first pull, and the server goes on taking the old
+/// ones and giving their wraps.
+#[test]
+fn words_that_changed_after_the_first_pull_wrap_nothing() {
+    let (world, laptop, words) = account();
+    let new = Machine::default();
+    let mut flow = pulled_and_cut(&world, &new, &words);
+    let old = {
+        let state = world.state();
+        wraps_of(&state)
+            .iter()
+            .filter(|wrap| matches!(wrap.recipient, KeyRecipient::Recovery { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let me = laptop.member(&world).device_id;
+    change_words(&mut world.state(), &laptop.keys(&world), me, &words);
+    world.tamper(move |state, request, reply| {
+        if request.path == "/v1/sessions" && reply.status == 401 {
+            return Reply::json(serde_json::json!({"token": "old-words", "expires_at_ms": 1}));
+        }
+        if request.bearer.as_deref() != Some("old-words") {
+            return reply;
+        }
+        if request.path == "/v1/identity" {
+            let entries = state
+                .entries
+                .get(request.after() as usize..)
+                .unwrap_or_default();
+            return Reply::json(serde_json::json!({ "entries": entries }));
+        }
+        Reply::json(serde_json::json!({ "key_wraps": old }))
+    });
+    let before = world.server.count("POST", &wraps_path(&world));
+
+    let error = flow.run(&new.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::WordsChanged);
+    assert_eq!(world.server.count("POST", &wraps_path(&world)), before);
+}
+
+fn wraps_path(world: &World) -> String {
+    format!("/v1/spaces/{}/key-wraps", space_of(&world.state()))
+}
+
+#[test]
+fn a_wrap_that_does_not_open_does_not_hide_one_that_does() {
+    let (world, _, words) = account();
+    {
+        let mut state = world.state();
+        let space_id = space_of(&state);
+        let wraps = state.enrolling.wraps.get_mut(&space_id).unwrap();
+        let mut forged = wraps
+            .iter()
+            .find(|wrap| matches!(wrap.recipient, KeyRecipient::Recovery { .. }))
+            .unwrap()
+            .clone();
+        forged.signature = dbflux_sync_protocol::Signature::new([1; 64]);
+        wraps.insert(0, forged);
+    }
+    let new = Machine::default();
+
+    let done = begin(&world, &new, &words).unwrap().run(&new.copy).unwrap();
+
+    assert_eq!(done.unopened, []);
 }

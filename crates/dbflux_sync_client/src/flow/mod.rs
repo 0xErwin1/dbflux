@@ -6,12 +6,24 @@
 //! # What survives a cut
 //!
 //! [`Saved`], in the [`FlowStore`] next to the copy, holds only public and sealed
-//! data. The keyring holds the device keys and nothing else. The phrase, the
-//! enrollment code, the space keys and the session token stay in memory.
-//! [`resume`] is what the next start calls.
+//! data, and the release channel that wrote it: another channel gets
+//! [`FlowError::OtherChannel`] and changes nothing. The keyring holds the device
+//! keys and nothing else. The phrase, the enrollment code, the space keys and the
+//! session token stay in memory. [`resume`] is what the next start calls.
 //!
 //! Without a restart, the same value is run again: what the server may have
 //! stored is sent again byte for byte, or found in the chain and not repeated.
+//!
+//! A flow is saved before its keys are stored, and both before a request that
+//! needs them. It is dropped in this order: keys, copy, record. A drop that
+//! fails part way leaves the record, which still names what is left, and is
+//! done again by the same value, by [`resume`] or, for a join that was not
+//! confirmed, by [`join::start`]. A member is never dropped.
+//!
+//! One flow holds a copy at a time, and a step is saved only while the record is
+//! its own. Only one process at a time may run flows or [`resume`] on a store:
+//! nothing here locks it. Inside a process, [`resume`] gives
+//! [`Resumed::Running`] for a flow whose value lives.
 //!
 //! ## Create
 //!
@@ -21,8 +33,8 @@
 //! | Before the keys are stored | nothing | `Creating`, not sent | nothing | Drops it: nothing was sent |
 //! | Before the account request | keys | `Creating`, not sent | nothing | Asks for the email and invite, sends the saved body |
 //! | Account request lost | keys | `Creating`, sent | nothing | The login fails: asks for the email and invite, sends the saved body |
-//! | Account answer lost | keys | `Creating`, sent | account | The login works: goes on without the invite |
-//! | Device wraps, audit key or first pull | keys | `Creating`, sent | part or all | Sends the same wraps and entry again, pulls |
+//! | Account answer lost | keys | `Creating`, sent | account | The login works: goes on without the invite. An email given now must be the account's |
+//! | Device wraps, audit key or first pull | keys | `Creating`, sent | part or all | Sends the same wraps and entry again, pulls. If another device wrote to the space, its audit key stays, or a new one is introduced |
 //! | After the member is saved | keys | `member` | all | A member |
 //!
 //! ## Join
@@ -31,16 +43,18 @@
 //! |---|---|---|---|---|
 //! | Before [`join::Finishing::run`] saved the confirmed reply | keys, as `joining` | `Joining` | maybe the request, maybe the device | Drops the keys: the code is gone. The person revokes the device if it was added |
 //! | After the confirmation, before the keys have their account name | keys, as `joining` | `Joined` with the reply | device | Files the keys under the account, goes on |
-//! | Login or first pull | keys | `Joined` with the reply | device | Pulls with the reply as anchor |
+//! | Login or first pull | keys | `Joined` with the reply | device | Pulls with the reply as anchor. A refused login, or an account that does not hold the reply, drops it |
 //! | After the member is saved | keys | `member` | device | A member |
 //!
 //! ## Approve
 //!
+//! One approval is saved at a time.
+//!
 //! | Cut | Saved | Server | The repeat, with the same code |
 //! |---|---|---|---|
 //! | Before `add_device` | nothing, or the request and its device | request | Compares the device codes again |
-//! | After `add_device`, or in the wraps | the device | device, some wraps | Compares again, does not add it twice, wraps what is missing |
-//! | After the reply is kept | the reply | maybe the reply | Sends the kept reply again, asks nothing before the account codes |
+//! | After `add_device`, or in the wraps | the device | device, some wraps | Compares again, does not add it twice, wraps what is missing. If the request is gone, names the device to revoke |
+//! | After the reply is kept | the reply and the keys it lacks | maybe the reply | Sends the kept reply again, asks nothing before the account codes |
 //! | After the person closed the code | nothing | device, reply | The approval is over |
 //!
 //! ## Recover
@@ -52,6 +66,9 @@
 //! | After `add_device`, before the wraps to this device are stored | keys | `Recovering` | device | Asks for the words: only they open the space keys, which are stored nowhere |
 //! | After those wraps are stored | keys | `Recovering`, wraps stored | device, wraps | No words needed: pulls |
 //! | After the member is saved | keys | `member` | all | A member |
+//!
+//! Words that change before the end stop the flow: it is abandoned, which names
+//! the device to revoke, and started again with the new ones.
 
 /// A flow holds secrets: its `Debug` says only what it is.
 macro_rules! opaque_debug {
@@ -71,6 +88,7 @@ pub mod join;
 mod keys;
 pub mod recover;
 mod resume;
+mod running;
 
 #[cfg(test)]
 mod tests;
@@ -86,14 +104,15 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client::Client,
     copy::{CopyStore, StoreError},
-    error::ApiError,
+    error::{ApiError, Refusal},
     keyring::{KeyRef, Keyring, KeyringError},
-    replica::{OpenError, PullError, Replica},
+    replica::{OpenError, PullError, Pulled, Replica},
     session::{Session, SignerKeys},
 };
 
 pub use keys::{KeyFault, LostKey};
 pub use resume::{Resumed, resume};
+pub(crate) use running::Running;
 
 /// What went wrong. No variant carries a phrase, a code, a key, an email or an
 /// invite.
@@ -118,8 +137,19 @@ pub enum FlowError {
     /// What the server shows, or what was about to be sent, breaks a rule.
     #[error(transparent)]
     Verify(#[from] dbflux_sync_verify::Error),
+    /// An account or another flow holds this copy, or the flow of this value
+    /// is no longer the saved one.
     #[error("sync is already set up or being set up on this copy")]
     InProgress,
+    #[error("another approval is not finished")]
+    ApprovalPending,
+    #[error("sync was set up here by another release channel")]
+    OtherChannel,
+    #[error("the account was created under the email given before")]
+    OtherEmail,
+    /// The keys of a member are no longer in the keyring.
+    #[error("the keys of this member device are gone")]
+    MemberKeysGone,
     #[error("this device is not part of an account")]
     NotMember,
     #[error("the email and the invite are needed to create the account")]
@@ -129,8 +159,9 @@ pub enum FlowError {
     /// The keys this flow or account needs are no longer in the keyring.
     #[error("the keys of this device are gone")]
     KeysGone,
+    /// `added` is the device an approval may have added, to revoke.
     #[error("the code expired")]
-    Expired,
+    Expired { added: Option<DeviceId> },
     #[error("the server already holds another request under this code")]
     CodeTaken,
     #[error("there is no request for this code: it is mistyped or expired")]
@@ -151,6 +182,8 @@ pub enum FlowError {
     DeviceRefused,
     #[error("these words do not open this account")]
     WordsRefused,
+    /// [`recover::Recovering::abandon`] gives the device that may have been
+    /// added.
     #[error("the 24 words changed while this device was recovering")]
     WordsChanged,
 }
@@ -162,49 +195,73 @@ pub enum Remedy {
     TryAgain,
     /// Run it again after this long.
     TryAfter(Duration),
-    /// Ask the person for the input again: invite, words or code.
+    /// Ask the person for the input again: invite, email, words or code.
     EnterAgain,
-    /// Drop the flow and start over, with a new code or new words.
+    /// Drop the flow or close the approval, if there is one, and start over
+    /// with a new code or new words.
     StartOver,
     /// The person fixes the keyring, then the step runs again.
     FixKeyring,
+    /// Call [`resume`] and show what it gives.
+    Resume,
+    /// Close the approval that is saved, with [`approve::close`], which gives
+    /// the device it may have added.
+    CloseApproval,
     /// Revoke this device from an active one.
     Revoke(DeviceId),
-    /// Nothing here helps: tell the person.
+    /// Nothing here helps: tell the person, and drop the flow or close the
+    /// approval if there is one.
     Stop,
 }
 
 impl FlowError {
     pub fn remedy(&self) -> Remedy {
         match self {
-            Self::Api(error) | Self::Pull(PullError::Api(error)) => match error {
-                ApiError::Network(_) | ApiError::SessionEnded => Remedy::TryAgain,
-                ApiError::Wait {
-                    retry_after: Some(wait),
-                } => Remedy::TryAfter(*wait),
-                ApiError::Wait { retry_after: None } | ApiError::PullFirst { .. } => {
-                    Remedy::TryAgain
-                }
-                ApiError::Refused(crate::Refusal::InviteInvalid)
-                | ApiError::Refused(crate::Refusal::AlreadyExists) => Remedy::EnterAgain,
-                _ => Remedy::Stop,
-            },
-            Self::Pull(PullError::Anchor(crate::AnchorError::ReplyNotReached(_)))
-            | Self::Store(_)
-            | Self::Pull(PullError::Store(_)) => Remedy::TryAgain,
+            Self::Api(error) | Self::Pull(PullError::Api(error)) => api_remedy(error),
+            Self::Store(_) | Self::Pull(PullError::Store(_)) => Remedy::TryAgain,
             Self::Keyring(_) | Self::KeyringNotKept => Remedy::FixKeyring,
-            Self::NeedsInvite
+            Self::Crypto(
+                dbflux_sync_crypto::Error::PhraseWordCount { .. }
+                | dbflux_sync_crypto::Error::PhraseUnknownWords { .. }
+                | dbflux_sync_crypto::Error::PhraseChecksum,
+            )
+            | Self::Protocol(
+                dbflux_sync_protocol::Error::EnrollmentCodeCharacter
+                | dbflux_sync_protocol::Error::EnrollmentCodeLength { .. }
+                | dbflux_sync_protocol::Error::EnrollmentCodeTrailingBits,
+            )
+            | Self::NeedsInvite
             | Self::NeedsPhrase
             | Self::NoRequest
             | Self::NotThisCode
             | Self::WordsRefused
-            | Self::WordsChanged => Remedy::EnterAgain,
-            Self::Expired | Self::CodeTaken | Self::ReplyRefused | Self::RevokedWhileJoining => {
-                Remedy::StartOver
+            | Self::OtherEmail => Remedy::EnterAgain,
+            Self::Expired { added: Some(added) } | Self::AnsweredByOther { added: Some(added) } => {
+                Remedy::Revoke(*added)
             }
-            Self::AnsweredByOther { added: Some(added) } => Remedy::Revoke(*added),
+            Self::Expired { added: None }
+            | Self::AnsweredByOther { added: None }
+            | Self::CodeTaken
+            | Self::ReplyRefused
+            | Self::RevokedWhileJoining
+            | Self::DeviceRefused
+            | Self::WordsChanged
+            | Self::KeysGone => Remedy::StartOver,
+            Self::InProgress => Remedy::Resume,
+            Self::ApprovalPending => Remedy::CloseApproval,
             _ => Remedy::Stop,
         }
+    }
+}
+
+fn api_remedy(error: &ApiError) -> Remedy {
+    match error {
+        ApiError::Network(_) | ApiError::SessionEnded | ApiError::PullFirst { .. } => {
+            Remedy::TryAgain
+        }
+        ApiError::Wait { retry_after } => retry_after.map_or(Remedy::TryAgain, Remedy::TryAfter),
+        ApiError::Refused(Refusal::InviteInvalid | Refusal::AlreadyExists) => Remedy::EnterAgain,
+        _ => Remedy::Stop,
     }
 }
 
@@ -221,6 +278,8 @@ pub struct Member {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Saved {
+    /// The release channel that wrote it, `None` while it holds nothing.
+    pub(crate) channel: Option<String>,
     pub(crate) member: Option<Member>,
     pub(crate) enrolling: Option<Enrolling>,
     pub(crate) approval: Option<ApprovalRecord>,
@@ -257,6 +316,17 @@ pub(crate) enum Enrolling {
     Recovering(Box<recover::RecoverRecord>),
 }
 
+impl Enrolling {
+    pub(crate) fn device_id(&self) -> DeviceId {
+        match self {
+            Self::Creating(record) => record.member().device_id,
+            Self::Joining { device_id } => *device_id,
+            Self::Joined { member, .. } => member.device_id,
+            Self::Recovering(record) => record.member().device_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApprovalRecord {
@@ -264,6 +334,8 @@ pub(crate) struct ApprovalRecord {
     pub(crate) device: DeviceEntry,
     /// Kept before it is sent: only this one is this device's own.
     pub(crate) reply: Option<SealedEnrollment>,
+    /// The keys the reply could not pass on.
+    pub(crate) unopened: Vec<LostKey>,
 }
 
 /// Where [`Saved`] is kept, next to the copy. One account per store.
@@ -271,8 +343,11 @@ pub trait FlowStore: Send + Sync {
     /// The last saved value, or the default before the first.
     fn load(&self) -> Result<Saved, StoreError>;
 
-    /// Replaces the saved value, all or nothing. It is durable on return.
-    fn save(&self, saved: &Saved) -> Result<(), StoreError>;
+    /// Replaces `base` with `saved`, all or nothing, and is durable on return.
+    /// It fails with [`StoreError::Changed`] unless the store holds `base`,
+    /// compared as a value in the same transaction as the write. A store that
+    /// holds nothing holds the default.
+    fn save(&self, base: &Saved, saved: &Saved) -> Result<(), StoreError>;
 }
 
 /// What the flows work with: the server, the keyring and the saved state.
@@ -301,20 +376,27 @@ impl Host {
         }
     }
 
+    /// Fails with [`FlowError::OtherChannel`] on what another release channel
+    /// saved, and so does every step that reads or writes it.
     pub fn saved(&self) -> Result<Saved, FlowError> {
-        Ok(self.store.load()?)
+        let saved = self.store.load()?;
+
+        match &saved.channel {
+            Some(channel) if *channel != self.channel => Err(FlowError::OtherChannel),
+            _ => Ok(saved),
+        }
     }
 
     /// A session of this device, with its keys from the keyring.
     pub fn session(&self, member: Member) -> Result<Session, FlowError> {
-        let keys = self.keys(&self.key_of(member))?;
+        let keys = self.member_keys(member)?;
 
         Ok(self.device_session(member, keys))
     }
 
     /// The verified copy of a member. It takes a time that grows with the copy.
     pub fn replica<S: CopyStore>(&self, member: Member, copy: S) -> Result<Replica<S>, FlowError> {
-        let device = self.keys(&self.key_of(member))?.entry(member.device_id);
+        let device = self.member_keys(member)?.entry(member.device_id);
 
         Ok(Replica::open(member.account_id, device, None, copy)?)
     }
@@ -357,6 +439,13 @@ impl Host {
         }
     }
 
+    pub(crate) fn member_keys(&self, member: Member) -> Result<DeviceKeys, FlowError> {
+        match self.keys(&self.key_of(member)) {
+            Err(FlowError::KeysGone) => Err(FlowError::MemberKeysGone),
+            keys => keys,
+        }
+    }
+
     pub(crate) fn drop_keys(&self, key: &KeyRef) -> Result<(), FlowError> {
         match self.keyring.delete(key) {
             Ok(()) | Err(KeyringError::NotFound) => Ok(()),
@@ -364,11 +453,28 @@ impl Host {
         }
     }
 
-    pub(crate) fn update(&self, change: impl FnOnce(&mut Saved)) -> Result<(), FlowError> {
-        let mut saved = self.store.load()?;
-        change(&mut saved);
+    /// Changes what is saved. It fails when the store no longer holds what the
+    /// change was computed from.
+    pub(crate) fn update(
+        &self,
+        change: impl FnOnce(&mut Saved) -> Result<(), FlowError>,
+    ) -> Result<(), FlowError> {
+        let base = self.saved()?;
+        let mut saved = base.clone();
+        change(&mut saved)?;
+        let holds = saved.member.is_some() || saved.enrolling.is_some() || saved.approval.is_some();
+        saved.channel = holds.then(|| self.channel.clone());
 
-        Ok(self.store.save(&saved)?)
+        Ok(self.store.save(&base, &saved)?)
+    }
+
+    /// A locked or missing keyring is an error, and nothing is dropped then.
+    pub(crate) fn keys_are_gone(&self, member: Member) -> Result<bool, FlowError> {
+        match self.keys(&self.key_of(member)) {
+            Ok(_) => Ok(false),
+            Err(FlowError::KeysGone) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     /// A new flow starts only on a copy with no account and no other flow.
@@ -382,18 +488,80 @@ impl Host {
         Ok(())
     }
 
-    /// The flow ended well: from now on this device is a member.
-    pub(crate) fn finish(&self, member: Member) -> Result<(), FlowError> {
+    /// Saves a new flow, if the copy is still free.
+    pub(crate) fn begin(&self, flow: Enrolling) -> Result<(), FlowError> {
         self.update(|saved| {
-            saved.member = Some(member);
-            saved.enrolling = None;
+            if saved.member.is_some() || saved.enrolling.is_some() {
+                return Err(FlowError::InProgress);
+            }
+            saved.enrolling = Some(flow);
+            Ok(())
         })
     }
 
-    /// Removes the keys of a flow that will not end, then the flow itself.
-    pub(crate) fn forget(&self, key: &KeyRef) -> Result<(), FlowError> {
+    /// Saves the next step of a flow, if the saved one is still its own.
+    pub(crate) fn advance(&self, flow: Enrolling) -> Result<(), FlowError> {
+        self.update(|saved| {
+            if !holds_flow(saved, flow.device_id()) {
+                return Err(FlowError::InProgress);
+            }
+            saved.enrolling = Some(flow);
+            Ok(())
+        })
+    }
+
+    /// The flow ended well: from now on this device is a member.
+    pub(crate) fn finish(&self, member: Member) -> Result<(), FlowError> {
+        self.update(|saved| {
+            if saved.member != Some(member) && !holds_flow(saved, member.device_id) {
+                return Err(FlowError::InProgress);
+            }
+            saved.member = Some(member);
+            saved.enrolling = None;
+            Ok(())
+        })
+    }
+
+    /// Drops a flow that will not end: its keys, then the copy, then its
+    /// record, so that what is left after a failure is still named by the
+    /// record. A member is never dropped, and the copy of another flow is left
+    /// alone.
+    pub(crate) fn forget(&self, key: &KeyRef, copy: &impl CopyStore) -> Result<(), FlowError> {
+        let saved = self.saved()?;
+        let device_id = key.device_id();
+        if saved
+            .member
+            .is_some_and(|member| member.device_id == device_id)
+        {
+            return Err(FlowError::InProgress);
+        }
         self.drop_keys(key)?;
-        self.update(|saved| saved.enrolling = None)
+
+        if saved.member.is_none() && holds_flow(&saved, device_id) {
+            copy.clear()?;
+            self.update(|saved| {
+                if holds_flow(saved, device_id) {
+                    saved.enrolling = None;
+                }
+                Ok(())
+            })?;
+        }
+
+        Ok(())
+    }
+}
+
+fn holds_flow(saved: &Saved, device_id: DeviceId) -> bool {
+    saved
+        .enrolling
+        .as_ref()
+        .is_some_and(|flow| flow.device_id() == device_id)
+}
+
+fn pull<S: CopyStore>(replica: &mut Replica<S>, session: &mut Session) -> Result<(), FlowError> {
+    match replica.pull(session)? {
+        Pulled::Synced => Ok(()),
+        Pulled::Revoked(_) => Err(FlowError::Revoked),
     }
 }
 

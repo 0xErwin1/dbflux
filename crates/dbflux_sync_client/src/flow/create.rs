@@ -9,8 +9,8 @@ use dbflux_sync_crypto::{
     WrapRecipient,
 };
 use dbflux_sync_protocol::{
-    AccountId, DeviceEntry, DeviceId, Hash, Head, IdentityEntry, KeyWrap, Signer, SpaceEntry,
-    SpaceId, SpaceOp, UnacceptedIdentityEntry, UnacceptedOp,
+    AccountId, DeviceEntry, DeviceId, Hash, Head, IdentityEntry, KeyPurpose, KeyWrap, PublicKey,
+    Signer, SpaceEntry, SpaceId, SpaceOp, UnacceptedIdentityEntry, UnacceptedOp,
 };
 use dbflux_sync_verify::{IdentityChain, SpaceChain};
 use serde::{Deserialize, Serialize};
@@ -18,14 +18,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    Enrolling, FlowError, Host, Member,
+    Enrolling, FlowError, Host, Member, Running,
     build::{Wrapper, author, now_ms, space_entry},
     keys::Opener,
+    pull,
 };
 use crate::{
-    client::NewAccount,
+    client::{ChallengeFor, NewAccount},
     copy::CopyStore,
-    error::ApiError,
+    error::{ApiError, Refusal},
     replica::{Anchor, Replica},
     session::Session,
 };
@@ -73,6 +74,7 @@ pub fn start(host: Host, email: &str, invite: &str) -> Result<ShowWords, FlowErr
         host,
         phrase: Some(RecoveryPhrase::generate()?),
         record: None,
+        running: None,
         invite: None,
     };
     creating.set_invite(email, invite);
@@ -172,17 +174,25 @@ pub struct Creating {
     /// Until the account exists. `None` after a restart.
     phrase: Option<RecoveryPhrase>,
     record: Option<CreateRecord>,
+    /// Held while `record` is saved.
+    running: Option<Running>,
     invite: Option<(String, Zeroizing<String>)>,
 }
 
 impl Creating {
-    pub(crate) fn resumed(host: Host, record: CreateRecord) -> Self {
+    pub(crate) fn resumed(host: Host, record: CreateRecord, running: Running) -> Self {
         Self {
             host,
             phrase: None,
             record: Some(record),
+            running: Some(running),
             invite: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_phrase(&self) -> bool {
+        self.phrase.is_some()
     }
 
     /// Another email or invite, after one was refused or after a restart.
@@ -196,21 +206,17 @@ impl Creating {
         &mut self,
         copy: &S,
     ) -> Result<(Member, Replica<S>), FlowError> {
-        let record = match &self.record {
-            Some(record) => record.clone(),
-            None => self.begin()?,
-        };
+        let record = self.record_to_run(copy)?;
         let member = record.member();
         let keys = self.host.keys(&self.host.key_of(member))?;
         let mut session = self.host.device_session(member, keys);
 
-        if !record.sent || !account_exists(&mut session)? {
+        if record.sent && account_exists(&mut session)? {
+            self.confirm_email(record.account_id)?;
+        } else {
             self.send_account(record.clone())?;
         }
         self.phrase = None;
-
-        session.put_key_wraps(record.space_id, &record.device_wraps)?;
-        session.append_space_entry(record.space_id, &record.audit_entry, &record.audit_wraps)?;
 
         let anchor = Anchor::created(record.genesis.clone());
         let mut replica = Replica::open(
@@ -219,26 +225,51 @@ impl Creating {
             Some(anchor),
             copy.clone(),
         )?;
-        replica.pull(&mut session)?;
+        self.publish(&record, &mut session, &mut replica)?;
+        pull(&mut replica, &mut session)?;
         self.host.finish(member)?;
 
         Ok((member, replica))
     }
 
+    /// The saved record, or a new one when none is saved. One whose keys never
+    /// reached the keyring is dropped first.
+    fn record_to_run(&mut self, copy: &impl CopyStore) -> Result<CreateRecord, FlowError> {
+        if let Some(record) = &self.record {
+            if record.sent || !self.host.keys_are_gone(record.member())? {
+                return Ok(record.clone());
+            }
+            self.drop_record(record.member(), copy)?;
+        }
+
+        self.begin(copy)
+    }
+
+    fn drop_record(&mut self, member: Member, copy: &impl CopyStore) -> Result<(), FlowError> {
+        self.host.forget(&self.host.key_of(member), copy)?;
+        self.record = None;
+        self.running = None;
+
+        Ok(())
+    }
+
     /// Makes the keys and the messages, and stores them before anything is
     /// sent.
-    fn begin(&mut self) -> Result<CreateRecord, FlowError> {
+    fn begin(&mut self, copy: &impl CopyStore) -> Result<CreateRecord, FlowError> {
         let phrase = self.phrase.as_ref().ok_or(FlowError::NeedsPhrase)?;
         let (record, keys) = build_account(&phrase.recovery_keys()?)?;
-        let saved = Enrolling::Creating(Box::new(record.clone()));
-        self.host.update(|state| state.enrolling = Some(saved))?;
+        let running = Running::claim(record.device_id).ok_or(FlowError::InProgress)?;
+        self.host
+            .begin(Enrolling::Creating(Box::new(record.clone())))?;
+        self.record = Some(record.clone());
+        self.running = Some(running);
 
-        let key = self.host.key_of(record.member());
-        if let Err(error) = self.host.keep_keys(&key, &keys) {
-            self.host.forget(&key)?;
+        let member = record.member();
+        if let Err(error) = self.host.keep_keys(&self.host.key_of(member), &keys) {
+            // If this fails too, the record stays and keeps naming the keys.
+            self.drop_record(member, copy)?;
             return Err(error);
         }
-        self.record = Some(record.clone());
 
         Ok(record)
     }
@@ -247,8 +278,8 @@ impl Creating {
         let (email, invite) = self.invite.as_ref().ok_or(FlowError::NeedsInvite)?;
 
         record.sent = true;
-        let saved = Enrolling::Creating(Box::new(record.clone()));
-        self.host.update(|state| state.enrolling = Some(saved))?;
+        self.host
+            .advance(Enrolling::Creating(Box::new(record.clone())))?;
         self.record = Some(record.clone());
 
         self.host.client.create_account(&NewAccount {
@@ -264,15 +295,99 @@ impl Creating {
         Ok(())
     }
 
+    /// An account that was made already keeps the email it was asked for with.
+    fn confirm_email(&self, account_id: AccountId) -> Result<(), FlowError> {
+        let Some((email, _)) = &self.invite else {
+            return Ok(());
+        };
+        let challenged = self.host.client.challenge(&ChallengeFor::Email(email))?;
+
+        if challenged.account_id != account_id {
+            return Err(FlowError::OtherEmail);
+        }
+
+        Ok(())
+    }
+
+    /// Sends what the account has not got yet: the wraps to this device and the
+    /// audit key.
+    fn publish<S: CopyStore>(
+        &self,
+        record: &CreateRecord,
+        session: &mut Session,
+        replica: &mut Replica<S>,
+    ) -> Result<(), FlowError> {
+        let sent = session
+            .put_key_wraps(record.space_id, &record.device_wraps)
+            .and_then(|()| {
+                session.append_space_entry(
+                    record.space_id,
+                    &record.audit_entry,
+                    &record.audit_wraps,
+                )
+            });
+
+        match sent {
+            Ok(()) => Ok(()),
+            // A revocation says why, and the pull verifies it.
+            Err(refused @ ApiError::Refused(Refusal::NotAllowed)) => {
+                pull(replica, session)?;
+                Err(refused.into())
+            }
+            Err(ApiError::PullFirst { .. }) => {
+                pull(replica, session)?;
+                self.introduce_audit_again(record, session, replica)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Another device wrote to the space: unless it left an audit key there, a
+    /// new one is introduced after what it wrote.
+    fn introduce_audit_again<S: CopyStore>(
+        &self,
+        record: &CreateRecord,
+        session: &mut Session,
+        replica: &Replica<S>,
+    ) -> Result<(), FlowError> {
+        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+        let (space, _) = replica
+            .space(&record.space_id)
+            .ok_or(FlowError::NotMember)?;
+        let held = space
+            .unretired_keys()
+            .iter()
+            .any(|(_, purpose)| purpose.id() == KeyPurpose::Audit.id());
+        if held {
+            return Ok(());
+        }
+
+        let keys = self.host.keys(&self.host.key_of(record.member()))?;
+        let writer = Wrapper {
+            keys: &keys,
+            sender: author(identity, record.device_id),
+        };
+        let (entry, wraps) = audit_key(
+            &writer,
+            &mut space.clone(),
+            identity,
+            &record.device,
+            identity.recovery_kem_public(),
+        )?;
+
+        Ok(session.append_space_entry(record.space_id, &entry, &wraps)?)
+    }
+
     /// Drops the keys and the saved state. `true` if the account may exist all
     /// the same: then only the words open it.
-    pub fn abandon(self) -> Result<bool, FlowError> {
-        let Some(record) = self.record else {
+    pub fn abandon(mut self, copy: &impl CopyStore) -> Result<bool, FlowError> {
+        let Some(record) = &self.record else {
             return Ok(false);
         };
-        self.host.forget(&self.host.key_of(record.member()))?;
+        let (member, sent) = (record.member(), record.sent);
+        self.drop_record(member, copy)?;
 
-        Ok(record.sent)
+        Ok(sent)
     }
 }
 
@@ -324,20 +439,13 @@ fn build_account(recovery: &RecoveryKeys) -> Result<(CreateRecord, DeviceKeys), 
     let (recovery_wraps, device_wraps) =
         wrap_first_keys(&writer, &chain, &first, account_id, &device, recovery)?;
 
-    let audit = SpaceKey::Audit(AuditKey::generate()?);
-    let audit_entry = introduce(&writer, &mut chain, &identity, &audit)?;
-    let to_recovery = WrapRecipient::Recovery {
-        account_id,
-        kem_public: recovery.kem_public(),
-    };
-    let to_device = WrapRecipient::Device {
-        account_id,
-        device: &device,
-    };
-    let audit_wraps = vec![
-        writer.wrap(&chain, &audit, to_recovery)?,
-        writer.wrap(&chain, &audit, to_device)?,
-    ];
+    let (audit_entry, audit_wraps) = audit_key(
+        &writer,
+        &mut chain,
+        &identity,
+        &device,
+        recovery.kem_public(),
+    )?;
 
     let to_check = recovery_wraps.iter().chain(audit_wraps.first());
     check_recovery_wraps(to_check, &chain, &identity, recovery)?;
@@ -357,6 +465,31 @@ fn build_account(recovery: &RecoveryKeys) -> Result<(CreateRecord, DeviceKeys), 
     };
 
     Ok((record, keys))
+}
+
+/// A new audit key as the next entry of `chain`, and its wraps to recovery and
+/// to `device`, in that order.
+fn audit_key(
+    writer: &Wrapper<'_>,
+    chain: &mut SpaceChain,
+    identity: &IdentityChain,
+    device: &DeviceEntry,
+    recovery_kem: PublicKey,
+) -> Result<(SpaceEntry, Vec<KeyWrap>), FlowError> {
+    let audit = SpaceKey::Audit(AuditKey::generate()?);
+    let entry = introduce(writer, chain, identity, &audit)?;
+    let account_id = identity.account_id();
+    let to_recovery = WrapRecipient::Recovery {
+        account_id,
+        kem_public: recovery_kem,
+    };
+    let to_device = WrapRecipient::Device { account_id, device };
+    let wraps = vec![
+        writer.wrap(chain, &audit, to_recovery)?,
+        writer.wrap(chain, &audit, to_device)?,
+    ];
+
+    Ok((entry, wraps))
 }
 
 fn wrap_first_keys(

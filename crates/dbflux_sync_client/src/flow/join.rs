@@ -4,7 +4,10 @@
 //! polled until a reply comes. [`CompareReply`] holds that reply and its account
 //! code. Only the person's confirmation gives [`Finishing`], which uses it.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dbflux_sync_crypto::{CheckCode, DeviceKeys, EnrollmentKeys, generate_enrollment_code};
 use dbflux_sync_protocol::{
@@ -15,7 +18,7 @@ use dbflux_sync_verify::Error as VerifyError;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Enrolling, FlowError, Host, Member};
+use super::{Enrolling, FlowError, Host, Member, Running};
 use crate::{
     copy::CopyStore,
     error::{ApiError, Refusal},
@@ -33,7 +36,9 @@ pub fn start(
     name: DeviceName,
     system: DeviceSystem,
     now: Instant,
+    copy: &impl CopyStore,
 ) -> Result<JoinRequest, FlowError> {
+    drop_left_over(&host, copy)?;
     host.require_free()?;
 
     let keys = DeviceKeys::generate()?;
@@ -48,10 +53,13 @@ pub fn start(
     })?;
     let check_code = CheckCode::of_new_device(&keys, device_id)?;
 
-    host.update(|state| state.enrolling = Some(Enrolling::Joining { device_id }))?;
+    let running = Running::claim(device_id).ok_or(FlowError::InProgress)?;
+
+    host.begin(Enrolling::Joining { device_id })?;
     let key = host.joining_key(device_id);
     if let Err(error) = host.keep_keys(&key, &keys) {
-        host.forget(&key)?;
+        // If this fails too, the record stays and the next start drops it.
+        host.forget(&key, copy)?;
         return Err(error);
     }
 
@@ -65,7 +73,20 @@ pub fn start(
         made: now,
         next_poll: now,
         sent: false,
+        _running: Arc::new(running),
     })
+}
+
+/// A join that nothing runs any more has lost its code: it is dropped before
+/// another one starts.
+fn drop_left_over(host: &Host, copy: &impl CopyStore) -> Result<(), FlowError> {
+    if let Some(Enrolling::Joining { device_id }) = host.saved()?.enrolling
+        && let Some(_running) = Running::claim(device_id)
+    {
+        host.forget(&host.joining_key(device_id), copy)?;
+    }
+
+    Ok(())
 }
 
 /// A request and the code the person carries to the other device.
@@ -79,6 +100,7 @@ pub struct JoinRequest {
     made: Instant,
     next_poll: Instant,
     sent: bool,
+    _running: Arc<Running>,
 }
 
 /// What a poll found.
@@ -153,7 +175,7 @@ impl JoinRequest {
         let left = CODE_LIFETIME.saturating_sub(now.saturating_duration_since(self.made));
 
         if left.is_zero() {
-            return Err(FlowError::Expired);
+            return Err(FlowError::Expired { added: None });
         }
 
         Ok(left)
@@ -171,13 +193,14 @@ impl JoinRequest {
             device: self.device.clone(),
             reply,
             code,
+            _running: Arc::clone(&self._running),
         })))
     }
 
     /// Drops everything made here.
-    pub fn cancel(self) -> Result<(), FlowError> {
+    pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
         self.host
-            .forget(&self.host.joining_key(self.device.device_id))
+            .forget(&self.host.joining_key(self.device.device_id), copy)
     }
 }
 
@@ -187,6 +210,7 @@ pub struct CompareReply {
     device: DeviceEntry,
     reply: EnrollmentReply,
     code: CheckCode,
+    _running: Arc<Running>,
 }
 
 impl CompareReply {
@@ -206,13 +230,14 @@ impl CompareReply {
             host: self.host,
             member,
             reply: self.reply,
+            _running: self._running,
         }
     }
 
     /// They differ, or the person stops: everything made here is dropped.
-    pub fn codes_differ(self) -> Result<(), FlowError> {
+    pub fn codes_differ(self, copy: &impl CopyStore) -> Result<(), FlowError> {
         self.host
-            .forget(&self.host.joining_key(self.device.device_id))
+            .forget(&self.host.joining_key(self.device.device_id), copy)
     }
 }
 
@@ -221,14 +246,21 @@ pub struct Finishing {
     host: Host,
     member: Member,
     reply: EnrollmentReply,
+    _running: Arc<Running>,
 }
 
 impl Finishing {
-    pub(crate) fn resumed(host: Host, member: Member, reply: EnrollmentReply) -> Self {
+    pub(crate) fn resumed(
+        host: Host,
+        member: Member,
+        reply: EnrollmentReply,
+        running: Running,
+    ) -> Self {
         Self {
             host,
             member,
             reply,
+            _running: Arc::new(running),
         }
     }
 
@@ -245,17 +277,29 @@ impl Finishing {
         let mut replica =
             Replica::open(self.member.account_id, device, Some(anchor), copy.clone())?;
 
-        let refused = match replica.pull(&mut session) {
+        let mut pulled = replica.pull(&mut session);
+        // A chain that still ends before the reply after fetching again fails.
+        if matches!(
+            pulled,
+            Err(PullError::Anchor(AnchorError::ReplyNotReached(_)))
+        ) {
+            pulled = replica.pull(&mut session);
+        }
+        let refused = match pulled {
             Ok(Pulled::Synced) => None,
             Ok(Pulled::Revoked(_))
             | Err(PullError::Anchor(AnchorError::Reply(VerifyError::JoinDeviceRevoked {
                 ..
             }))) => Some(FlowError::RevokedWhileJoining),
-            Err(PullError::Anchor(AnchorError::Reply(_))) => Some(FlowError::ReplyRefused),
+            // The account of the reply does not take this device.
+            Err(
+                PullError::Anchor(AnchorError::Reply(_) | AnchorError::ReplyNotReached(_))
+                | PullError::Api(ApiError::LoginFailed),
+            ) => Some(FlowError::ReplyRefused),
             Err(error) => return Err(error.into()),
         };
         if let Some(refused) = refused {
-            self.host.forget(&self.host.key_of(self.member))?;
+            self.host.forget(&self.host.key_of(self.member), copy)?;
             return Err(refused);
         }
         self.host.finish(self.member)?;
@@ -265,10 +309,10 @@ impl Finishing {
 
     /// The person stops, for a pull that keeps failing: the keys and the flow
     /// are dropped. The other device still lists this one until it revokes it.
-    pub fn cancel(self) -> Result<(), FlowError> {
+    pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
         self.host
             .drop_keys(&self.host.joining_key(self.member.device_id))?;
-        self.host.forget(&self.host.key_of(self.member))
+        self.host.forget(&self.host.key_of(self.member), copy)
     }
 
     /// Saves the reply, then moves the keys to the entry that names the account.
@@ -277,7 +321,7 @@ impl Finishing {
             member: self.member,
             reply: self.reply.clone(),
         };
-        self.host.update(|state| state.enrolling = Some(joined))?;
+        self.host.advance(joined)?;
 
         let key = self.host.key_of(self.member);
         let joining = self.host.joining_key(self.member.device_id);

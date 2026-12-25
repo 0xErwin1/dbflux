@@ -129,8 +129,16 @@ impl FlowStore for MemoryFlows {
             .unwrap_or_default())
     }
 
-    fn save(&self, saved: &Saved) -> Result<(), StoreError> {
+    fn save(&self, base: &Saved, saved: &Saved) -> Result<(), StoreError> {
         let mut held = self.0.lock().unwrap();
+        let current: Saved = held
+            .json
+            .as_deref()
+            .map(|json| serde_json::from_str(json).unwrap())
+            .unwrap_or_default();
+        if current != *base {
+            return Err(StoreError::Changed);
+        }
 
         match &mut held.fail_after {
             Some(0) => return Err(StoreError::Failed("disk full".to_owned())),

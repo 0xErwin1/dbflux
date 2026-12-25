@@ -9,6 +9,7 @@ mod approve;
 mod create;
 mod join;
 mod recover;
+mod resume;
 
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
@@ -143,8 +144,14 @@ pub(super) fn account() -> (World, Machine, String) {
 pub(super) fn requesting(world: &World, machine: &Machine) -> (JoinRequest, String) {
     let now = Instant::now();
     let name = DeviceName::new("thinkpad").unwrap();
-    let mut request =
-        super::join::start(machine.host(world), name, DeviceSystem::Linux, now).unwrap();
+    let mut request = super::join::start(
+        machine.host(world),
+        name,
+        DeviceSystem::Linux,
+        now,
+        &machine.copy,
+    )
+    .unwrap();
     request.send(now).unwrap();
     let code = request.codes().unwrap().0.to_string();
 

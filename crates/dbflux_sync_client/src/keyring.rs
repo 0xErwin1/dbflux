@@ -31,6 +31,10 @@ impl KeyRef {
         }
     }
 
+    pub(crate) fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
     /// The text to file the entry under.
     pub fn name(&self) -> String {
         let account = self
