@@ -668,3 +668,121 @@ fn an_account_is_not_asked_for_with_keys_that_are_not_its_device() {
     assert_eq!(error.remedy(), Remedy::StartOver);
     assert_eq!(world.server.count("POST", "/v1/accounts"), 0);
 }
+
+/// A creation whose keys were stored and whose account was never asked for.
+fn cut_before_the_account(world: &World, machine: &Machine) {
+    let (mut creating, _) = confirmed(machine.host(world)).unwrap();
+    machine.flows.fail_saves_after(Some(1));
+    creating.run(&machine.copy).map(|_| ()).unwrap_err();
+    machine.flows.fail_saves_after(None);
+}
+
+#[test]
+fn an_entry_that_does_not_import_counts_as_gone() {
+    let world = World::empty();
+    let machine = Machine::default();
+    cut_before_the_account(&world, &machine);
+    machine.keyring.replace_all("damaged");
+
+    let blocked = start(machine.host(&world), EMAIL, INVITE).unwrap_err();
+    assert_eq!(blocked.remedy(), Remedy::Resume);
+    let resumed = resume(machine.host(&world), &machine.copy).unwrap();
+
+    assert!(matches!(resumed, Resumed::Nothing), "{resumed:?}");
+    assert!(machine.keyring.names().is_empty());
+    create(&world, &machine);
+}
+
+#[test]
+fn a_member_with_an_entry_that_does_not_import_has_no_keys() {
+    let (world, machine, _) = account();
+    let member = machine.member(&world);
+    machine.keyring.replace_all("damaged");
+
+    let error = machine
+        .host(&world)
+        .session(member)
+        .map(|_| ())
+        .unwrap_err();
+
+    assert_eq!(error, FlowError::MemberKeysGone);
+}
+
+#[test]
+fn a_resumed_creation_whose_keys_are_gone_says_so() {
+    let world = World::empty();
+    let machine = Machine::default();
+    cut_before_the_account(&world, &machine);
+    let Resumed::Create(mut creating) = resume(machine.host(&world), &machine.copy).unwrap() else {
+        panic!("expected the creation to resume");
+    };
+    let host = machine.host(&world);
+    let Some(crate::flow::Enrolling::Creating(record)) = host.saved().unwrap().enrolling else {
+        panic!("expected a saved creation");
+    };
+    host.drop_keys(&host.key_of(record.member())).unwrap();
+    creating.set_invite(EMAIL, INVITE);
+
+    for _ in 0..2 {
+        let error = creating.run(&machine.copy).map(|_| ()).unwrap_err();
+
+        assert_eq!(error, FlowError::KeysGone);
+        assert_eq!(error.remedy(), Remedy::StartOver);
+    }
+    assert_eq!(creating.abandon(&machine.copy), Ok(false));
+    create(&world, &machine);
+}
+
+#[test]
+fn a_step_computed_from_a_state_that_changed_is_not_saved() {
+    let world = World::empty();
+    let machine = std::sync::Arc::new(Machine::default());
+    let (other, shared) = (world.client.clone(), machine.clone());
+    // `start` reads once: the next read is the one `run` saves from.
+    let host = stale_host(&world, &machine, 1, move || {
+        let host = Host::new(
+            other,
+            "stable",
+            shared.keyring.clone(),
+            shared.flows.clone(),
+        );
+        host.begin(crate::flow::Enrolling::Joining {
+            device_id: DeviceId::new(uuid::Uuid::new_v4()),
+        })
+        .unwrap();
+    });
+    let (mut creating, _) = confirmed(host).unwrap();
+
+    let error = creating.run(&machine.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::Store(crate::StoreError::Changed));
+    assert_eq!(error.remedy(), Remedy::TryAgain);
+    assert!(machine.flows.json().contains("Joining"));
+    assert!(machine.keyring.names().is_empty());
+}
+
+#[test]
+fn a_creation_that_lost_its_record_does_not_make_a_member() {
+    let world = World::empty();
+    let machine = std::sync::Arc::new(Machine::default());
+    let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+    let (client, shared) = (world.client.clone(), machine.clone());
+    let copy = HookedCopy::new(machine.copy.clone(), At::Append(0), move || {
+        let host = Host::new(
+            client,
+            "stable",
+            shared.keyring.clone(),
+            shared.flows.clone(),
+        );
+        host.update(|saved| {
+            saved.enrolling = None;
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let error = creating.run(&copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::InProgress);
+    assert!(machine.host(&world).saved().unwrap().member().is_none());
+}

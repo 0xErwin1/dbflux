@@ -734,3 +734,259 @@ fn a_request_gone_after_the_device_was_added_names_it() {
     assert_eq!(error, FlowError::Expired { added: Some(added) });
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }
+
+#[test]
+fn a_second_device_under_one_code_stops_the_approval_and_names_the_first() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    world.tamper(
+        |_, request, reply| match request.path.ends_with("/key-wraps") {
+            true => Reply::error(503, "busy"),
+            false => reply,
+        },
+    );
+    run(&world, &laptop, &mut adding).unwrap_err();
+    world.honest_again();
+    let first = laptop.host(&world).saved().unwrap().approval().unwrap().1;
+    let (_, second) = other_request(&world, &code);
+
+    let error = run(
+        &world,
+        &laptop,
+        &mut comparing(&world, &laptop, &code).codes_match(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error, FlowError::AnsweredByOther { added: Some(first) });
+    assert_eq!(error.remedy(), Remedy::Revoke(first));
+    assert!(!devices(&world).contains(&second));
+    assert!(laptop.host(&world).saved().unwrap().approval().is_none());
+}
+
+#[test]
+fn a_kept_reply_about_another_device_is_not_sent() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let mut first_adding = comparing(&world, &laptop, &code).codes_match();
+    let (_, second) = other_request(&world, &code);
+    let mut second_adding = comparing(&world, &laptop, &code).codes_match();
+    drop_the_reply(&world);
+    run(&world, &laptop, &mut first_adding).unwrap_err();
+    world.honest_again();
+    let first = laptop.host(&world).saved().unwrap().approval().unwrap().1;
+    let replies = world.server.count("PUT", &reply_path(&world));
+
+    let error = run(&world, &laptop, &mut second_adding).unwrap_err();
+
+    assert_eq!(error, FlowError::AnsweredByOther { added: Some(first) });
+    assert_eq!(world.server.count("PUT", &reply_path(&world)), replies);
+    assert!(!devices(&world).contains(&second));
+}
+
+/// Where the reply of the only request is put.
+fn reply_path(world: &World) -> String {
+    world
+        .server
+        .seen()
+        .into_iter()
+        .map(|request| request.path)
+        .find(|path| path.ends_with("/reply"))
+        .unwrap()
+}
+
+/// Approves the request under `code` in another window, up to the sent reply.
+fn approve_in_another_window(world: &World, laptop: &Machine, code: &str) -> Added {
+    run(
+        world,
+        laptop,
+        &mut comparing(world, laptop, code).codes_match(),
+    )
+    .unwrap()
+}
+
+/// Runs `adding` while `hook` acts at one append of its copy, which is its own,
+/// so that only the flow store is shared with the hook. The first append is the
+/// pull before the approval is saved, the second the one after the device was
+/// added.
+fn overtaken_at(
+    world: &World,
+    laptop: &Machine,
+    append: usize,
+    adding: &mut Adding,
+    hook: impl FnOnce() + Send + 'static,
+) -> Result<Added, FlowError> {
+    let own = MemoryStore::default();
+    own.set(laptop.copy.messages());
+    let copy = HookedCopy::new(own, At::Append(append), hook);
+    let mut replica = laptop
+        .host(world)
+        .replica(laptop.member(world), copy)
+        .unwrap();
+
+    adding.run(&mut replica, &mut laptop.session(world))
+}
+
+#[test]
+fn a_reply_that_another_window_kept_is_the_one_that_stays() {
+    for append in 0..2 {
+        let (world, laptop, _) = account();
+        let (_request, code) = requesting(&world, &Machine::default());
+        let world = std::sync::Arc::new(world);
+        let laptop = std::sync::Arc::new(laptop);
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut adding = comparing(&world, &laptop, &code).codes_match();
+        let (w, l, c, out) = (world.clone(), laptop.clone(), code.clone(), shown.clone());
+
+        let added = overtaken_at(&world, &laptop, append, &mut adding, move || {
+            let added = approve_in_another_window(&w, &l, &c);
+            *out.lock().unwrap() = Some(added.check_code.to_string());
+        });
+
+        let shown = shown.lock().unwrap().clone();
+        assert_eq!(
+            added.map(|added| Some(added.check_code.to_string())),
+            Ok(shown),
+            "append {append}"
+        );
+        assert_eq!(devices(&world).len(), 2);
+    }
+}
+
+#[test]
+fn another_window_that_approved_another_device_stops_this_one() {
+    for append in 0..2 {
+        let (world, laptop, _) = account();
+        let (_request, code) = requesting(&world, &Machine::default());
+        let world = std::sync::Arc::new(world);
+        let laptop = std::sync::Arc::new(laptop);
+        let other = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut adding = comparing(&world, &laptop, &code).codes_match();
+        let (w, l, c, out) = (world.clone(), laptop.clone(), code.clone(), other.clone());
+
+        let error = overtaken_at(&world, &laptop, append, &mut adding, move || {
+            if append > 0 {
+                // What this window saved is closed there first.
+                close(&l.host(&w)).unwrap();
+            }
+            other_request(&w, &c);
+            *out.lock().unwrap() = Some(approve_in_another_window(&w, &l, &c));
+            // The server takes the reply of this window, if it sends one.
+            w.state().enrolling.replies.clear();
+        })
+        .unwrap_err();
+
+        let other = other.lock().unwrap().as_ref().unwrap().device_id;
+        assert_eq!(
+            error,
+            FlowError::AnsweredByOther { added: Some(other) },
+            "append {append}"
+        );
+        assert!(
+            world.state().enrolling.replies.is_empty(),
+            "append {append}"
+        );
+        assert_eq!(devices(&world).len(), 2 + append, "append {append}");
+    }
+}
+
+/// An approval of another code, as another window would save it.
+fn saved_meanwhile(world: &World) -> crate::flow::ApprovalRecord {
+    let (_request, code) = requesting(world, &Machine::default());
+    let code = EnrollmentCode::parse(&code).unwrap();
+
+    crate::flow::ApprovalRecord {
+        request_id: EnrollmentKeys::from_code(&code).unwrap().request_id(),
+        device: DeviceKeys::generate()
+            .unwrap()
+            .entry(DeviceId::new(Uuid::new_v4())),
+        reply: None,
+        unopened: Vec::new(),
+    }
+}
+
+/// Saves `record` over whatever approval is held.
+fn replace_approval(host: &Host, record: crate::flow::ApprovalRecord) {
+    host.update(|saved| {
+        saved.approval = Some(record);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClosedBy {
+    RequestGone,
+    ForeignReply,
+    ReplyRefused,
+    ReplyExists,
+}
+
+#[test]
+fn an_approval_that_ends_by_itself_leaves_another_one_alone() {
+    for by in [
+        ClosedBy::RequestGone,
+        ClosedBy::ForeignReply,
+        ClosedBy::ReplyRefused,
+        ClosedBy::ReplyExists,
+    ] {
+        let (world, laptop, _) = account();
+        let (_request, code) = requesting(&world, &Machine::default());
+        let other = saved_meanwhile(&world);
+        let mut adding = comparing(&world, &laptop, &code).codes_match();
+        if matches!(by, ClosedBy::RequestGone) {
+            world.tamper(
+                |_, request, reply| match request.path.ends_with("/key-wraps") {
+                    true => Reply::error(503, "busy"),
+                    false => reply,
+                },
+            );
+            run(&world, &laptop, &mut adding).unwrap_err();
+            world.honest_again();
+            world.state().enrolling.requests.clear();
+        }
+        let host = laptop.host(&world);
+        let meanwhile = other.clone();
+        world.tamper(move |state, request, reply| {
+            let at_reply = request.path.ends_with("/reply");
+            let answer = match (by, request.method.as_str(), at_reply) {
+                (ClosedBy::RequestGone, "GET", false) if request.path.contains("/enrollments/") => {
+                    reply
+                }
+                (ClosedBy::ForeignReply, "GET", true) => {
+                    let theirs = state.enrolling.requests.values().next().unwrap();
+                    Reply::json(serde_json::to_value(theirs).unwrap())
+                }
+                (ClosedBy::ReplyRefused, "PUT", true) => Reply::error(404, "not_found"),
+                (ClosedBy::ReplyExists, "PUT", true) => {
+                    let theirs = state.enrolling.requests.values().next().unwrap().clone();
+                    for kept in state.enrolling.replies.values_mut() {
+                        *kept = theirs.clone();
+                    }
+                    Reply::error(409, "already_exists")
+                }
+                _ => return reply,
+            };
+            replace_approval(&host, meanwhile.clone());
+            answer
+        });
+
+        let error = match by {
+            ClosedBy::RequestGone => begin(&world, &laptop, &code).map(|_| ()).unwrap_err(),
+            _ => run(&world, &laptop, &mut adding).map(|_| ()).unwrap_err(),
+        };
+
+        assert!(
+            matches!(
+                error,
+                FlowError::Expired { .. } | FlowError::AnsweredByOther { .. }
+            ),
+            "{by:?}: {error:?}"
+        );
+        assert_eq!(
+            laptop.host(&world).saved().unwrap().approval(),
+            Some((other.request_id, other.device.device_id)),
+            "{by:?}"
+        );
+    }
+}

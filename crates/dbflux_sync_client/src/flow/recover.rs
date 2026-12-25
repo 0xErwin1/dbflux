@@ -149,7 +149,8 @@ impl Recovering {
                 .is_some_and(|record| record.wraps_stored)
     }
 
-    /// The words again, after a restart. They must be the ones it started with.
+    /// The words again, after a restart. They must be the ones it started with,
+    /// or it gives [`FlowError::OtherWords`].
     pub fn give_phrase(&mut self, words: &str) -> Result<(), FlowError> {
         let phrase = RecoveryPhrase::parse(words)?;
 
@@ -158,7 +159,7 @@ impl Recovering {
             if keys.sign_public() != record.recovery_sign
                 || keys.kem_public() != record.recovery_kem
             {
-                return Err(FlowError::WordsRefused);
+                return Err(FlowError::OtherWords);
             }
         }
         self.phrase = Some(phrase);

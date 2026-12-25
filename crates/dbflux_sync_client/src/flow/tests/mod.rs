@@ -11,7 +11,14 @@ mod join;
 mod recover;
 mod resume;
 
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 use dbflux_sync_crypto::{DeviceKeys, RecoveryKeys, RecoveryPhrase};
 use dbflux_sync_protocol::{
@@ -27,7 +34,7 @@ use super::{
     keys::{Opener, open_keys},
 };
 use crate::{
-    Replica, Session,
+    CopyStore, FlowStore, Marks, Messages, Replica, Saved, Session, StoreError,
     test_support::{INVITE, MemoryFlows, MemoryKeyring, MemoryStore, State, World},
 };
 
@@ -314,4 +321,113 @@ pub(super) fn append_by(
     )
     .unwrap();
     state.apply_identity(entry);
+}
+
+/// Something another writer does in the middle of a call.
+pub(super) type Hook = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum At {
+    /// The append of this number, counted from 0, before it writes.
+    Append(usize),
+    Clear,
+}
+
+/// A copy that runs a hook at one of its calls.
+#[derive(Clone)]
+pub(super) struct HookedCopy {
+    inner: MemoryStore,
+    at: At,
+    appends: Arc<AtomicUsize>,
+    hook: Arc<Mutex<Option<Hook>>>,
+}
+
+impl HookedCopy {
+    pub(super) fn new(inner: MemoryStore, at: At, hook: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            inner,
+            at,
+            appends: Arc::default(),
+            hook: Arc::new(Mutex::new(Some(Box::new(hook)))),
+        }
+    }
+
+    fn reached(&self, call: At) {
+        if call != self.at {
+            return;
+        }
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+impl CopyStore for HookedCopy {
+    fn load(&self) -> Result<Messages, StoreError> {
+        self.inner.load()
+    }
+
+    fn append(&self, base: &Marks, added: &Messages) -> Result<(), StoreError> {
+        self.reached(At::Append(self.appends.fetch_add(1, Ordering::SeqCst)));
+        self.inner.append(base, added)
+    }
+
+    fn clear(&self) -> Result<(), StoreError> {
+        self.reached(At::Clear);
+        self.inner.clear()
+    }
+}
+
+/// A flow store that runs a hook after one load has read, so that what its
+/// caller got is stale.
+pub(super) struct StaleFlows {
+    inner: Arc<MemoryFlows>,
+    skip: AtomicUsize,
+    hook: Mutex<Option<Hook>>,
+}
+
+impl FlowStore for StaleFlows {
+    fn load(&self) -> Result<Saved, StoreError> {
+        let read = self.inner.load()?;
+        let skipped = self
+            .skip
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if skipped.is_err() {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        Ok(read)
+    }
+
+    fn save(&self, base: &Saved, saved: &Saved) -> Result<(), StoreError> {
+        self.inner.save(base, saved)
+    }
+}
+
+/// The host of `machine`, whose read of the saved state after `skip` others is
+/// overtaken.
+pub(super) fn stale_host(
+    world: &World,
+    machine: &Machine,
+    skip: usize,
+    hook: impl FnOnce() + Send + 'static,
+) -> Host {
+    let store = Arc::new(StaleFlows {
+        inner: machine.flows.clone(),
+        skip: AtomicUsize::new(skip),
+        hook: Mutex::new(Some(Box::new(hook))),
+    });
+
+    Host::new(
+        world.client.clone(),
+        "stable",
+        machine.keyring.clone(),
+        store,
+    )
 }

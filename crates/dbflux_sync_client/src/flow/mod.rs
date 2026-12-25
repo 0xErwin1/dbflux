@@ -15,10 +15,18 @@
 //! stored is sent again byte for byte, or found in the chain and not repeated.
 //!
 //! A flow is saved before its keys are stored, and both before a request that
-//! needs them. It is dropped in this order: keys, copy, record. A drop that
-//! fails part way leaves the record, which still names what is left, and is
-//! done again by the same value, by [`resume`] or, for a join that was not
-//! confirmed, by [`join::start`]. A member is never dropped.
+//! needs them. An entry of the keyring that does not import counts as gone.
+//!
+//! It is dropped in this order: keys, copy, record. A drop that fails part way
+//! leaves the record, which still names what is left, and is done again by the
+//! same value, by [`resume`] or, for a join that was not confirmed, by
+//! [`join::start`]. A member is never dropped.
+//!
+//! The values of one join can be held apart: an older request or reply only
+//! drops a join that is still not confirmed, and dropping one and
+//! [`join::Finishing::run`] exclude each other. The one that comes second gets
+//! [`FlowError::InProgress`] at once: it never waits for the other, which may
+//! be in a request.
 //!
 //! One flow holds a copy at a time, and a step is saved only while the record is
 //! its own. Only one process at a time may run flows or [`resume`] on a store:
@@ -34,6 +42,7 @@
 //! | Before the account request | keys | `Creating`, not sent | nothing | Asks for the email and invite, sends the saved body |
 //! | Account request lost | keys | `Creating`, sent | nothing | The login fails: asks for the email and invite, sends the saved body |
 //! | Account answer lost | keys | `Creating`, sent | account | The login works: goes on without the invite. An email given now must be the account's |
+//! | Keys gone at any of these | nothing | `Creating` | maybe the account | Not sent: drops it. Sent, or keys gone after the resume: [`FlowError::KeysGone`], abandon it |
 //! | Device wraps, audit key or first pull | keys | `Creating`, sent | part or all | Sends the same wraps and entry again, pulls. If another device wrote to the space, its audit key stays, or a new one is introduced |
 //! | After the member is saved | keys | `member` | all | A member |
 //!
@@ -49,6 +58,10 @@
 //! ## Approve
 //!
 //! One approval is saved at a time.
+//!
+//! A second device under the code of a saved approval stops it, and names the
+//! first one if the chain has it: a kept reply is sent only for the device that
+//! was confirmed. What ends an approval by itself ends only that one.
 //!
 //! | Cut | Saved | Server | The repeat, with the same code |
 //! |---|---|---|---|
@@ -68,7 +81,8 @@
 //! | After the member is saved | keys | `member` | all | A member |
 //!
 //! Words that change before the end stop the flow: it is abandoned, which names
-//! the device to revoke, and started again with the new ones.
+//! the device to revoke, and started again with the new ones. A resumed flow
+//! answers the new ones with [`FlowError::OtherWords`], for the same way out.
 
 /// A flow holds secrets: its `Debug` says only what it is.
 macro_rules! opaque_debug {
@@ -137,8 +151,8 @@ pub enum FlowError {
     /// What the server shows, or what was about to be sent, breaks a rule.
     #[error(transparent)]
     Verify(#[from] dbflux_sync_verify::Error),
-    /// An account or another flow holds this copy, or the flow of this value
-    /// is no longer the saved one.
+    /// An account or another flow holds this copy, the flow of this value is
+    /// no longer the saved one, or another call is finishing or dropping it.
     #[error("sync is already set up or being set up on this copy")]
     InProgress,
     #[error("another approval is not finished")]
@@ -174,14 +188,19 @@ pub enum FlowError {
     RevokedWhileJoining,
     #[error("this device is revoked")]
     Revoked,
-    /// The server holds a reply that this device did not write. `added` is the
-    /// device this approval may have added, to revoke.
+    /// The server holds a reply that this device did not write, or a second
+    /// device used the code of this approval. `added` is the device this
+    /// approval may have added, to revoke.
     #[error("another device answered this code")]
     AnsweredByOther { added: Option<DeviceId> },
     #[error("the account already has another device under the id of the request")]
     DeviceRefused,
     #[error("these words do not open this account")]
     WordsRefused,
+    /// A recovery takes no other words than the ones it started with. New
+    /// ones need a new recovery, after [`recover::Recovering::abandon`].
+    #[error("these are not the words this recovery started with")]
+    OtherWords,
     /// [`recover::Recovering::abandon`] gives the device that may have been
     /// added.
     #[error("the 24 words changed while this device was recovering")]
@@ -191,12 +210,16 @@ pub enum FlowError {
 /// What a screen offers after a [`FlowError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remedy {
-    /// Run the same step again.
+    /// Run the same step again. After [`StoreError::Changed`] from the copy,
+    /// on a replica that was opened again.
     TryAgain,
     /// Run it again after this long.
     TryAfter(Duration),
     /// Ask the person for the input again: invite, email, words or code.
     EnterAgain,
+    /// Ask for the input again, and also offer what [`Remedy::StartOver`]
+    /// does: a flow takes no other words than the ones it started with.
+    EnterAgainOrStartOver,
     /// Drop the flow or close the approval, if there is one, and start over
     /// with a new code or new words.
     StartOver,
@@ -236,6 +259,7 @@ impl FlowError {
             | Self::NotThisCode
             | Self::WordsRefused
             | Self::OtherEmail => Remedy::EnterAgain,
+            Self::OtherWords => Remedy::EnterAgainOrStartOver,
             Self::Expired { added: Some(added) } | Self::AnsweredByOther { added: Some(added) } => {
                 Remedy::Revoke(*added)
             }
@@ -433,7 +457,8 @@ impl Host {
 
     pub(crate) fn keys(&self, key: &KeyRef) -> Result<DeviceKeys, FlowError> {
         match self.keyring.load(key) {
-            Ok(text) => Ok(DeviceKeys::import(&text)?),
+            // An entry that does not import is as good as none.
+            Ok(text) => DeviceKeys::import(&text).map_err(|_| FlowError::KeysGone),
             Err(KeyringError::NotFound) => Err(FlowError::KeysGone),
             Err(error) => Err(error.into()),
         }

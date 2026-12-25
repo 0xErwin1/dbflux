@@ -571,3 +571,190 @@ fn joining_device(machine: &Machine) -> DeviceId {
         other => panic!("{other:?}"),
     }
 }
+
+/// A join whose codes matched, approved, and cut in the first pull. The request
+/// that started it still lives.
+fn cut_join(
+    world: &World,
+    laptop: &Machine,
+    new: &Machine,
+) -> (JoinRequest, crate::flow::join::Finishing) {
+    let (mut request, code) = requesting(world, new);
+    approve_code(world, laptop, &code);
+    let mut finishing = answered(&mut request).codes_match();
+    world.cut_after(0, false);
+    finishing.run(&new.copy).unwrap_err();
+
+    (request, finishing)
+}
+
+#[test]
+fn an_old_request_cancelled_after_the_join_went_on_drops_nothing() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (request, mut finishing) = cut_join(&world, &laptop, &new);
+    let (saved, keys) = (new.flows.json(), new.keyring.names());
+
+    let error = request.cancel(&new.copy).unwrap_err();
+
+    assert_eq!(error, FlowError::InProgress);
+    assert_eq!(error.remedy(), Remedy::Resume);
+    assert_eq!((new.flows.json(), new.keyring.names()), (saved, keys));
+    finishing.run(&new.copy).unwrap();
+    assert_eq!(new.open_all(&world), (3, 0));
+}
+
+#[test]
+fn an_old_reply_that_differs_after_the_join_went_on_drops_nothing() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (mut request, code) = requesting(&world, &new);
+    approve_code(&world, &laptop, &code);
+    let old = answered(&mut request);
+    let mut finishing = answered(&mut request).codes_match();
+    world.cut_after(0, false);
+    finishing.run(&new.copy).unwrap_err();
+    let (saved, keys) = (new.flows.json(), new.keyring.names());
+
+    let error = old.codes_differ(&new.copy).unwrap_err();
+
+    assert_eq!(error, FlowError::InProgress);
+    assert_eq!((new.flows.json(), new.keyring.names()), (saved, keys));
+    finishing.run(&new.copy).unwrap();
+    assert_eq!(new.open_all(&world), (3, 0));
+}
+
+#[test]
+fn a_join_cannot_finish_while_it_is_being_dropped() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (mut request, code) = requesting(&world, &new);
+    approve_code(&world, &laptop, &code);
+    let mut finishing = answered(&mut request).codes_match();
+    let ran = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (out, copy) = (ran.clone(), new.copy.clone());
+    let dropping = HookedCopy::new(new.copy.clone(), At::Clear, move || {
+        *out.lock().unwrap() = Some(finishing.run(&copy).map(|_| ()));
+    });
+
+    request.cancel(&dropping).unwrap();
+
+    assert_eq!(*ran.lock().unwrap(), Some(Err(FlowError::InProgress)));
+    assert!(new.host(&world).saved().unwrap().member().is_none());
+    assert!(new.keyring.names().is_empty());
+    assert_eq!(new.copy.messages(), crate::Messages::default());
+}
+
+#[test]
+fn a_cancel_while_the_join_is_finishing_answers_at_once() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (mut request, code) = requesting(&world, &new);
+    approve_code(&world, &laptop, &code);
+    let differs = answered(&mut request);
+    let cancelled = answered(&mut request).codes_match();
+    let mut second = answered(&mut request).codes_match();
+    let mut finishing = answered(&mut request).codes_match();
+    let (at_append, appending) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    let copy = HookedCopy::new(new.copy.clone(), At::Append(0), move || {
+        at_append.send(()).unwrap();
+        // A bound, so that a call that waits for this run fails the test.
+        may_go_on.recv_timeout(Duration::from_secs(60)).ok();
+    });
+
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| finishing.run(&copy).map(|(member, _)| member));
+        appending.recv_timeout(Duration::from_secs(60)).unwrap();
+
+        assert_eq!(request.cancel(&new.copy), Err(FlowError::InProgress));
+        assert_eq!(differs.codes_differ(&new.copy), Err(FlowError::InProgress));
+        assert_eq!(cancelled.cancel(&new.copy), Err(FlowError::InProgress));
+        assert_eq!(
+            second.run(&new.copy).map(|_| ()),
+            Err(FlowError::InProgress)
+        );
+        assert!(!running.is_finished());
+
+        go_on.send(()).unwrap();
+        running.join().unwrap().unwrap();
+    });
+
+    assert_eq!(new.keyring.names().len(), 1);
+    assert_eq!(new.open_all(&world), (3, 0));
+}
+
+/// Moves a join past `Joining` and lets go of it.
+fn moving_on(world: &World, laptop: &Machine, new: &Machine) -> impl FnOnce() + Send + use<> {
+    let (mut request, code) = requesting(world, new);
+    approve_code(world, laptop, &code);
+    let mut finishing = answered(&mut request).codes_match();
+    let (copy, flows) = (new.copy.clone(), new.flows.clone());
+
+    move || {
+        flows.fail_saves_after(Some(1));
+        finishing.run(&copy).map(|_| ()).unwrap_err();
+        flows.fail_saves_after(None);
+        drop(request);
+    }
+}
+
+#[test]
+fn a_join_that_moved_on_before_it_was_claimed_is_not_dropped() {
+    for by_resume in [true, false] {
+        let (world, laptop, _) = account();
+        let new = Machine::default();
+        let host = stale_host(&world, &new, 0, moving_on(&world, &laptop, &new));
+
+        let error = if by_resume {
+            resume(host, &new.copy).map(|_| ()).unwrap_err()
+        } else {
+            let name = DeviceName::new("thinkpad").unwrap();
+            start(host, name, DeviceSystem::Linux, Instant::now(), &new.copy).unwrap_err()
+        };
+
+        assert_eq!(error, FlowError::InProgress, "resume {by_resume}");
+        assert_eq!(new.keyring.names().len(), 1);
+        assert!(new.flows.json().contains("Joined"));
+        assert!(!new.copy.messages().identity.is_empty());
+        let Resumed::Join(mut finishing) = resume(new.host(&world), &new.copy).unwrap() else {
+            panic!("expected the join to resume");
+        };
+        finishing.run(&new.copy).unwrap();
+    }
+}
+
+#[test]
+fn a_first_pull_behind_the_reply_is_fetched_again() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (mut request, code) = requesting(&world, &new);
+    approve_code(&world, &laptop, &code);
+    let mut finishing = answered(&mut request).codes_match();
+    let mut stale = true;
+    world.tamper(move |state, request, reply| {
+        if !stale || request.path != "/v1/heads" {
+            return reply;
+        }
+        stale = false;
+        let space_id = space_of(state);
+        let chain = &state.spaces[&space_id].chain;
+        let earlier = chain.head().seq - 1;
+        let space_head = dbflux_sync_protocol::Head {
+            seq: earlier,
+            hash: chain.hash_at(earlier).unwrap(),
+        };
+        Reply::json(serde_json::json!({
+            "identity_head": state.identity.head(),
+            "spaces": [{
+                "space_id": space_id,
+                "space_head": space_head,
+                "feed_head": state.spaces[&space_id].feed.head(),
+            }],
+        }))
+    });
+
+    finishing.run(&new.copy).unwrap();
+
+    assert_eq!(new.open_all(&world), (3, 0));
+}

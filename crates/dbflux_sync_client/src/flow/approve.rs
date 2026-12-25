@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use dbflux_sync_crypto::{CheckCode, DeviceKeys, EnrollmentKeys, WrapRecipient};
 use dbflux_sync_protocol::{
     DeviceEntry, DeviceId, DeviceName, DeviceSystem, EnrollmentCode, EnrollmentReply,
-    EnrollmentRequest, KeyId, SealedEnrollment, Signer, SpaceHeads, SpaceId,
+    EnrollmentRequest, KeyId, RequestId, SealedEnrollment, Signer, SpaceHeads, SpaceId,
 };
 
 use super::{
@@ -72,7 +72,7 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
             let Some(approval) = held else {
                 return Err(FlowError::NoRequest);
             };
-            close(&host)?;
+            end(&host, request_id)?;
 
             return Err(FlowError::Expired {
                 added: Some(approval.device.device_id),
@@ -135,7 +135,10 @@ impl CompareRequest {
     pub fn codes_differ(self) -> Result<Option<DeviceId>, FlowError> {
         let request_id = self.enrollment.request_id();
         match self.host.saved()?.approval() {
-            Some((held, _)) if held == request_id => close(&self.host),
+            Some((held, device)) if held == request_id => {
+                end(&self.host, request_id)?;
+                Ok(Some(device))
+            }
             _ => Ok(None),
         }
     }
@@ -151,6 +154,17 @@ pub fn close(host: &Host) -> Result<Option<DeviceId>, FlowError> {
     })?;
 
     Ok(device)
+}
+
+/// Ends the approval of `request_id`. One of another request that was saved
+/// meanwhile stays.
+fn end(host: &Host, request_id: RequestId) -> Result<(), FlowError> {
+    host.update(|saved| {
+        saved
+            .approval
+            .take_if(|approval| approval.request_id == request_id);
+        Ok(())
+    })
 }
 
 /// What the person sees once the reply is stored.
@@ -173,7 +187,9 @@ pub struct Adding {
 }
 
 impl Adding {
-    /// After an error, run it again, or start over with the same code.
+    /// After an error, run it again, or start over with the same code. After
+    /// [`StoreError::Changed`](crate::StoreError::Changed) from the copy,
+    /// `replica` is behind its store: open it again first.
     pub fn run<S: CopyStore>(
         &mut self,
         replica: &mut Replica<S>,
@@ -186,6 +202,14 @@ impl Adding {
             .is_some_and(|approval| approval.request_id != request_id)
         {
             return Err(FlowError::ApprovalPending);
+        }
+        if let Some(approval) = &held
+            && self
+                .device
+                .as_ref()
+                .is_some_and(|confirmed| *confirmed != approval.device)
+        {
+            return Err(self.stop_for(replica, session, &approval.device));
         }
 
         if let Some(ApprovalRecord {
@@ -200,8 +224,7 @@ impl Adding {
 
         let device = self.device.clone().ok_or(FlowError::NoRequest)?;
         pull(replica, session)?;
-        let earlier = held.as_ref().map_or(&device, |approval| &approval.device);
-        self.refuse_a_reply(replica, earlier)?;
+        self.refuse_a_reply(replica, &device)?;
 
         let mut record = ApprovalRecord {
             request_id,
@@ -209,7 +232,9 @@ impl Adding {
             reply: None,
             unopened: Vec::new(),
         };
-        self.start_record(&record)?;
+        if let Some(other) = self.start_record(&record)? {
+            return Err(self.stop_for(replica, session, &other));
+        }
 
         let keys = self.host.member_keys(self.member)?;
         self.add(replica, session, &keys, &device)?;
@@ -217,24 +242,32 @@ impl Adding {
 
         record.reply = Some(self.enrollment.seal_reply(&reply_of(replica)?)?);
         let kept = self.keep_reply(record)?;
+        if kept.device != device {
+            return Err(self.stop_for(replica, session, &kept.device));
+        }
         let reply = kept.reply.ok_or(FlowError::InProgress)?;
 
         self.send(session, kept.device.device_id, &reply, kept.unopened)
     }
 
     /// Saved before the device is added. A reply that another window kept for
-    /// the same request stays.
-    fn start_record(&self, record: &ApprovalRecord) -> Result<(), FlowError> {
+    /// the same request stays. If the approval of this request is about another
+    /// device, nothing changes and it gives that one.
+    fn start_record(&self, record: &ApprovalRecord) -> Result<Option<DeviceEntry>, FlowError> {
+        let mut other = None;
         self.host.update(|saved| {
             match &saved.approval {
                 Some(held) if held.request_id != record.request_id => {
                     return Err(FlowError::ApprovalPending);
                 }
+                Some(held) if held.device != record.device => other = Some(held.device.clone()),
                 Some(held) if held.reply.is_some() => {}
                 _ => saved.approval = Some(record.clone()),
             }
             Ok(())
-        })
+        })?;
+
+        Ok(other)
     }
 
     /// Keeps the reply before it is sent, and gives the record whose reply is to
@@ -277,13 +310,39 @@ impl Adding {
             return Ok(());
         }
 
+        Err(self.answered_by_other(replica, device))
+    }
+
+    /// Stops because the approval of this code is about `other`, not about the
+    /// device that was confirmed: two devices used the code.
+    fn stop_for<S: CopyStore>(
+        &self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+        other: &DeviceEntry,
+    ) -> FlowError {
+        // The chain must be fresh to say whether `other` was added.
+        match pull(replica, session) {
+            Ok(()) => self.answered_by_other(replica, other),
+            Err(error) => error,
+        }
+    }
+
+    /// Ends the approval of this code and names `device` if the chain has it.
+    fn answered_by_other<S: CopyStore>(
+        &self,
+        replica: &Replica<S>,
+        device: &DeviceEntry,
+    ) -> FlowError {
         let added = replica
             .identity()
             .and_then(|identity| identity.device_entry(&device.device_id))
             .map(|_| device.device_id);
-        close(&self.host)?;
 
-        Err(FlowError::AnsweredByOther { added })
+        match end(&self.host, self.enrollment.request_id()) {
+            Ok(()) => FlowError::AnsweredByOther { added },
+            Err(error) => error,
+        }
     }
 
     /// Appends `add_device` with exactly the confirmed entry, unless the chain
@@ -429,14 +488,14 @@ impl Adding {
             Ok(()) => {}
             Err(ApiError::Refused(Refusal::AlreadyExists)) => {
                 if self.host.client.enrollment_reply(reply.request_id)? != *reply {
-                    close(&self.host)?;
+                    end(&self.host, reply.request_id)?;
                     return Err(FlowError::AnsweredByOther {
                         added: Some(device_id),
                     });
                 }
             }
             Err(ApiError::Refused(Refusal::NotFound)) => {
-                close(&self.host)?;
+                end(&self.host, reply.request_id)?;
                 return Err(FlowError::Expired {
                     added: Some(device_id),
                 });

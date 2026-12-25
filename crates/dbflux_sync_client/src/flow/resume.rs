@@ -5,7 +5,9 @@ use dbflux_sync_protocol::DeviceId;
 use crate::copy::CopyStore;
 
 use super::{
-    Enrolling, FlowError, Host, Member, Running, create::Creating, join::Finishing,
+    Enrolling, FlowError, Host, Member, Running,
+    create::Creating,
+    join::{Finishing, drop_unconfirmed},
     recover::Recovering,
 };
 
@@ -55,7 +57,7 @@ pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> 
             ))))
         }
         Enrolling::Joining { device_id } => {
-            host.forget(&host.joining_key(device_id), copy)?;
+            drop_unconfirmed(&host, device_id, copy)?;
 
             Ok(Resumed::JoinDropped { device_id })
         }

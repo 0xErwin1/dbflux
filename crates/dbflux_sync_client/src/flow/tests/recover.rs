@@ -110,7 +110,7 @@ fn a_restarted_recovery_asks_for_the_words_again_and_adds_one_device() {
                     FlowError::NeedsPhrase
                 );
                 let other = RecoveryPhrase::generate().unwrap().words().to_string();
-                assert_eq!(flow.give_phrase(&other), Err(FlowError::WordsRefused));
+                assert_eq!(flow.give_phrase(&other), Err(FlowError::OtherWords));
                 flow.give_phrase(&words).unwrap();
                 flow.run(&new.copy).unwrap();
             }
@@ -175,7 +175,18 @@ fn a_recovery_whose_wraps_are_stored_needs_no_words() {
 
 /// The laptop sets another phrase, authorized by the words in force.
 fn change_words(state: &mut State, keys: &DeviceKeys, device: DeviceId, words: &str) {
-    let next = RecoveryPhrase::generate().unwrap().recovery_keys().unwrap();
+    let next = RecoveryPhrase::generate().unwrap();
+    change_words_to(state, keys, device, words, &next);
+}
+
+fn change_words_to(
+    state: &mut State,
+    keys: &DeviceKeys,
+    device: DeviceId,
+    words: &str,
+    next: &RecoveryPhrase,
+) {
+    let next = next.recovery_keys().unwrap();
     let head = state.identity.head();
     let account_id = state.account_id;
     let entry = UnacceptedIdentityEntry {
@@ -711,4 +722,34 @@ fn keys_that_are_not_the_ones_of_the_recovery_add_no_device() {
 
     assert_eq!(error, FlowError::KeysGone);
     assert_eq!(devices(&world).len(), 1);
+}
+
+#[test]
+fn a_resumed_recovery_given_other_words_can_start_over() {
+    let (world, laptop, words) = account();
+    let new = Machine::default();
+    let mut flow = begin(&world, &new, &words).unwrap();
+    world.cut_after(6, true);
+    flow.run(&new.copy).map(|_| ()).unwrap_err();
+    drop(flow);
+    let next = RecoveryPhrase::generate().unwrap();
+    let keys = laptop.keys(&world);
+    let me = laptop.member(&world).device_id;
+    change_words_to(&mut world.state(), &keys, me, &words, &next);
+    let Resumed::Recover(mut flow) =
+        crate::flow::resume::resume(new.host(&world), &new.copy).unwrap()
+    else {
+        panic!("expected the recovery to resume");
+    };
+
+    let error = flow.give_phrase(&next.words()).unwrap_err();
+
+    assert_eq!(error, FlowError::OtherWords);
+    assert_eq!(error.remedy(), Remedy::EnterAgainOrStartOver);
+    flow.abandon(&new.copy).unwrap();
+    begin(&world, &new, &next.words())
+        .unwrap()
+        .run(&new.copy)
+        .unwrap();
+    assert_eq!(new.keyring.names().len(), 1);
 }

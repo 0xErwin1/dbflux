@@ -258,7 +258,9 @@ impl Creating {
     /// Makes the keys and the messages, and stores them before anything is
     /// sent.
     fn begin(&mut self, copy: &impl CopyStore) -> Result<CreateRecord, FlowError> {
-        let phrase = self.phrase.as_ref().ok_or(FlowError::NeedsPhrase)?;
+        // Only a creation that was resumed has no words left here: the keys it
+        // saved are gone, and nothing of it can be made again.
+        let phrase = self.phrase.as_ref().ok_or(FlowError::KeysGone)?;
         let (record, keys) = build_account(&phrase.recovery_keys()?)?;
         let running = Running::claim(record.device_id).ok_or(FlowError::InProgress)?;
         self.host

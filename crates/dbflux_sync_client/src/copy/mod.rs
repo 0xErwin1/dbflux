@@ -61,6 +61,7 @@ impl Messages {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     /// The store no longer holds what `append` named: another writer was first.
+    /// A replica that got it from its copy is behind it: open it again.
     #[error("the store changed since it was read")]
     Changed,
     #[error("the copy could not be read or written: {0}")]

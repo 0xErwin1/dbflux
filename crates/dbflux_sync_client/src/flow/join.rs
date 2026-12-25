@@ -83,10 +83,28 @@ fn drop_left_over(host: &Host, copy: &impl CopyStore) -> Result<(), FlowError> {
     if let Some(Enrolling::Joining { device_id }) = host.saved()?.enrolling
         && let Some(_running) = Running::claim(device_id)
     {
-        host.forget(&host.joining_key(device_id), copy)?;
+        drop_unconfirmed(host, device_id, copy)?;
     }
 
     Ok(())
+}
+
+/// Drops a join whose codes were not confirmed, if the saved one is still that:
+/// it is read again here, where nothing else finishes or drops it. It gives
+/// [`FlowError::InProgress`] otherwise, and at once while another call does.
+pub(super) fn drop_unconfirmed(
+    host: &Host,
+    device_id: DeviceId,
+    copy: &impl CopyStore,
+) -> Result<(), FlowError> {
+    let _step = Running::claim_step(device_id).ok_or(FlowError::InProgress)?;
+
+    match host.saved()?.enrolling {
+        Some(Enrolling::Joining { device_id: held }) if held == device_id => {
+            host.forget(&host.joining_key(device_id), copy)
+        }
+        _ => Err(FlowError::InProgress),
+    }
 }
 
 /// A request and the code the person carries to the other device.
@@ -199,10 +217,11 @@ impl JoinRequest {
         })))
     }
 
-    /// Drops everything made here.
+    /// Drops everything made here. A join that was confirmed meanwhile, or
+    /// is not there any more, is left as it is: [`FlowError::InProgress`]. It
+    /// never waits for a [`Finishing::run`].
     pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
-        self.host
-            .forget(&self.host.joining_key(self.device.device_id), copy)
+        drop_unconfirmed(&self.host, self.device.device_id, copy)
     }
 }
 
@@ -236,10 +255,10 @@ impl CompareReply {
         }
     }
 
-    /// They differ, or the person stops: everything made here is dropped.
+    /// They differ, or the person stops: everything made here is dropped, as
+    /// [`JoinRequest::cancel`] does and with the same errors.
     pub fn codes_differ(self, copy: &impl CopyStore) -> Result<(), FlowError> {
-        self.host
-            .forget(&self.host.joining_key(self.device.device_id), copy)
+        drop_unconfirmed(&self.host, self.device.device_id, copy)
     }
 }
 
@@ -267,11 +286,14 @@ impl Finishing {
     }
 
     /// Pulls the account into `copy`, with the confirmed reply as anchor. After
-    /// an error of the network or the keyring, run it again.
+    /// an error of the network or the keyring, run it again. It gives
+    /// [`FlowError::InProgress`] at once while another value of this join is
+    /// finishing or dropping it.
     pub fn run<S: CopyStore + Clone>(
         &mut self,
         copy: &S,
     ) -> Result<(Member, Replica<S>), FlowError> {
+        let _step = Running::claim_step(self.member.device_id).ok_or(FlowError::InProgress)?;
         let keys = self.file_keys()?;
         let device = keys.entry(self.member.device_id);
         let mut session = self.host.device_session(self.member, keys);
@@ -311,7 +333,10 @@ impl Finishing {
 
     /// The person stops, for a pull that keeps failing: the keys and the flow
     /// are dropped. The other device still lists this one until it revokes it.
+    /// While another value of this join runs, it gives
+    /// [`FlowError::InProgress`] at once.
     pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
+        let _step = Running::claim_step(self.member.device_id).ok_or(FlowError::InProgress)?;
         self.host
             .drop_keys(&self.host.joining_key(self.member.device_id))?;
         self.host.forget(&self.host.key_of(self.member), copy)
