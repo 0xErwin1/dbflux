@@ -207,7 +207,10 @@ fn the_routes_that_write_send_exactly_what_the_api_names() {
                     login["signer"],
                     json!({"type": "device", "device_id": device_id(1)})
                 );
-                let keys: Vec<_> = login.as_object().unwrap().keys().collect();
+                // In any order: `serde_json` keeps the one of the text when
+                // another crate of the build asks it to.
+                let mut keys: Vec<_> = login.as_object().unwrap().keys().collect();
+                keys.sort();
                 assert_eq!(keys, ["account_id", "challenge", "signature", "signer"]);
             }
             "/v1/sessions/current" => assert!(request.body.is_empty()),
