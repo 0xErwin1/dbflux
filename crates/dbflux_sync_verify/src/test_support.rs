@@ -9,6 +9,7 @@ use dbflux_sync_protocol::{
     Nonce, PublicKey, RecordEnvelope, RecordId, RecordRef, Signature, Signer, SpaceCutoff,
     SpaceEntry, SpaceId, SpaceOp, Suite, UnacceptedIdentityEntry, UnacceptedOp, UnsignedCommit,
     UnsignedIdentityEntry, UnsignedKeyWrap, UnsignedRecordEnvelope, UnsignedSpaceEntry, WrappedKey,
+    recovery_authorization_input,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 use uuid::Uuid;
@@ -105,6 +106,14 @@ pub(crate) enum Change {
         op: UnacceptedOp,
         by_seed: u8,
     },
+    /// A `set_recovery` authorized by the phrase of `from_seed` and accepted by
+    /// that of `by_seed`, both for the place the entry ends up in.
+    Replacement {
+        from_seed: u8,
+        recovery_sign_public: PublicKey,
+        recovery_kem_public: PublicKey,
+        by_seed: u8,
+    },
 }
 
 impl From<IdentityOp> for Change {
@@ -121,7 +130,34 @@ pub(crate) fn signed_entry(
     change: impl Into<Change>,
 ) -> IdentityEntry {
     let signer = by.signer();
-    let unsigned = match change.into() {
+    let change = match change.into() {
+        Change::Replacement {
+            from_seed,
+            recovery_sign_public,
+            recovery_kem_public,
+            by_seed,
+        } => {
+            let input = recovery_authorization_input(
+                &account_id,
+                seq,
+                &prev,
+                &recovery_sign_public,
+                &recovery_kem_public,
+            )
+            .unwrap();
+
+            Change::Accepted {
+                op: UnacceptedOp::SetRecovery {
+                    recovery_sign_public,
+                    recovery_kem_public,
+                    recovery_authorization: sign(&key(from_seed), &input),
+                },
+                by_seed,
+            }
+        }
+        change => change,
+    };
+    let unsigned = match change {
         Change::Op(op) => UnsignedIdentityEntry {
             seq,
             prev,
@@ -141,6 +177,7 @@ pub(crate) fn signed_entry(
 
             unaccepted.with_acceptance(sign(&key(by_seed), &input))
         }
+        Change::Replacement { .. } => unreachable!("turned into an accepted change above"),
     };
     let input = unsigned.signature_input(&account_id).unwrap();
 
@@ -207,12 +244,16 @@ pub(crate) fn revoke(dev: Dev, wipe: bool, cutoffs: Vec<SpaceCutoff>) -> Identit
     }
 }
 
+/// Replaces the first phrase with that of `seed`.
 pub(crate) fn set_recovery(seed: u8) -> Change {
-    Change::Accepted {
-        op: UnacceptedOp::SetRecovery {
-            recovery_sign_public: public(&key(seed)),
-            recovery_kem_public: recovery_kem(seed),
-        },
+    replace_recovery(RECOVERY_SEED, seed)
+}
+
+pub(crate) fn replace_recovery(from_seed: u8, seed: u8) -> Change {
+    Change::Replacement {
+        from_seed,
+        recovery_sign_public: public(&key(seed)),
+        recovery_kem_public: recovery_kem(seed),
         by_seed: seed,
     }
 }

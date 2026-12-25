@@ -96,6 +96,72 @@ fn check_acceptance(account_id: &AccountId, entry: &IdentityEntry) -> Result<(),
     Ok(())
 }
 
+/// A `set_recovery` is also signed by the recovery key it replaces (README
+/// "Recovery authorization"), so no device can replace the phrase on its own.
+fn check_authorization(
+    account_id: &AccountId,
+    entry: &IdentityEntry,
+    in_force: &PublicKey,
+) -> Result<(), Error> {
+    let IdentityOp::SetRecovery {
+        recovery_authorization,
+        ..
+    } = &entry.op
+    else {
+        return Ok(());
+    };
+
+    let input = entry
+        .authorization_input(account_id)
+        .map_err(|source| malformed(entry.seq, source))?;
+
+    if !input.is_some_and(|input| crypto::verify(in_force, &input, recovery_authorization)) {
+        return Err(Error::BadRecoveryAuthorization { seq: entry.seq });
+    }
+
+    Ok(())
+}
+
+/// No entry names a key of small order (README "Identity chain"): every wrap to
+/// such a key fails, so no rotation could finish while it is in the chain.
+fn check_keys(entry: &IdentityEntry) -> Result<(), Error> {
+    let (device, recovery_kem_public) = match &entry.op {
+        IdentityOp::Genesis {
+            first_device,
+            recovery_kem_public,
+            ..
+        } => (Some(first_device), Some(recovery_kem_public)),
+        IdentityOp::AddDevice { device } => (Some(device), None),
+        IdentityOp::SetRecovery {
+            recovery_kem_public,
+            ..
+        } => (None, Some(recovery_kem_public)),
+        IdentityOp::RevokeDevice { .. } => (None, None),
+    };
+    let refused = |field| {
+        Err(Error::SmallOrderKey {
+            seq: entry.seq,
+            field,
+        })
+    };
+
+    if let Some(device) = device {
+        if crypto::is_small_order_sign_key(&device.sign_public) {
+            return refused("sign_public");
+        }
+
+        if crypto::is_small_order_kem_key(&device.kem_public) {
+            return refused("kem_public");
+        }
+    }
+
+    if recovery_kem_public.is_some_and(crypto::is_small_order_kem_key) {
+        return refused("recovery_kem_public");
+    }
+
+    Ok(())
+}
+
 fn malformed(seq: u64, source: dbflux_sync_protocol::Error) -> Error {
     Error::Malformed {
         subject: Subject::IdentityEntry,
@@ -127,6 +193,7 @@ impl IdentityChain {
 
         check_signature(&account_id, entry, &first_device.sign_public)?;
         check_acceptance(&account_id, entry)?;
+        check_keys(entry)?;
 
         let mut chain = Self {
             account_id,
@@ -153,6 +220,8 @@ impl IdentityChain {
         self.check_link(entry)?;
         check_signature(&self.account_id, entry, &self.signer_key(entry)?)?;
         check_acceptance(&self.account_id, entry)?;
+        check_authorization(&self.account_id, entry, &self.recovery_sign_public)?;
+        check_keys(entry)?;
         self.check_op(entry)?;
 
         let hash = entry_hash(&self.account_id, entry)?;

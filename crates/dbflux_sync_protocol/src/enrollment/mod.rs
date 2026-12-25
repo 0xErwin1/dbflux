@@ -3,7 +3,7 @@
 mod code;
 mod device;
 
-pub use code::EnrollmentCode;
+pub use code::{EnrollmentCode, check_code_text};
 pub use device::{DeviceName, DeviceSystem};
 
 use std::collections::HashSet;
@@ -150,6 +150,15 @@ object_struct! {
 }
 
 impl EnrollmentReply {
+    /// The canonical input of the account check code (README "Check codes").
+    pub fn check_input(&self) -> Result<Vec<u8>, Error> {
+        let mut writer = Writer::new(labels::CHECK_ACCOUNT)?;
+        writer.uuid(self.account_id.as_uuid());
+        writer.u64(self.identity_head.seq);
+        writer.fixed(self.identity_head.hash.as_bytes());
+        Ok(writer.finish())
+    }
+
     /// Shape only; whether the heads match what the server shows needs the chains.
     pub fn validate(&self) -> Result<(), Error> {
         check_chain_head("identity_head", &self.identity_head)?;

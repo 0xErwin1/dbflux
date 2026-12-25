@@ -12,8 +12,9 @@ use crate::{
 /// generated, and `spaces` the chains and feeds it verified.
 ///
 /// A chain that ends before a named head gives
-/// [`Error::JoinHeadNotReached`]: fetch and check again. Before uploading
-/// anything the new device still asks the user whether it was added.
+/// [`Error::JoinHeadNotReached`]: fetch and check again. Passing does not say
+/// whose account this is: before uploading anything the new device still has the
+/// user compare the account check code with the active device's.
 pub fn verify_join(
     reply: &EnrollmentReply,
     device: &DeviceEntry,

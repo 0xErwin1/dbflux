@@ -73,24 +73,37 @@ impl EnrollmentCode {
     /// The 26 characters to show to the user, uppercase and ungrouped.
     pub fn to_code_string(&self) -> Zeroizing<String> {
         let mut text = Zeroizing::new(String::with_capacity(CODE_CHARACTERS));
-        let mut pending: u16 = 0;
-        let mut bits = 0;
+        push_base32(&self.0, &mut text);
+        text
+    }
+}
 
-        for byte in self.0 {
-            pending = (pending << 8) | u16::from(byte);
-            bits += 8;
+/// The 16 characters of an 80-bit check code. It is not a secret.
+pub fn check_code_text(prefix: &[u8; 10]) -> String {
+    let mut text = String::with_capacity(prefix.len() * 8 / 5);
+    push_base32(prefix, &mut text);
+    text
+}
 
-            while bits >= 5 {
-                bits -= 5;
-                text.push(character_of(pending >> bits));
-            }
+/// Five bits to a character, with zero bits after the last to fill it.
+fn push_base32(bytes: &[u8], text: &mut String) {
+    let mut pending: u16 = 0;
+    let mut bits = 0;
 
-            pending &= (1 << bits) - 1;
+    for &byte in bytes {
+        pending = (pending << 8) | u16::from(byte);
+        bits += 8;
+
+        while bits >= 5 {
+            bits -= 5;
+            text.push(character_of(pending >> bits));
         }
 
-        // Three bits are left: the two zero bits complete the last character.
+        pending &= (1 << bits) - 1;
+    }
+
+    if bits > 0 {
         text.push(character_of(pending << (5 - bits)));
-        text
     }
 }
 

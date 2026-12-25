@@ -1,17 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use dbflux_sync_protocol::{
-    AccountId, Error as ProtocolError, Hash, IdentityEntry, IdentityOp, PublicKey, Signature,
-    Signer, UnsignedIdentityEntry,
+    AccountId, DeviceEntry, Error as ProtocolError, Hash, IdentityEntry, IdentityOp, PublicKey,
+    Signature, Signer, UnacceptedOp, UnsignedIdentityEntry, recovery_authorization_input,
 };
 
 use super::IdentityChain;
 use crate::{
     error::{Error, Subject},
     test_support::{
-        By, Dev, LAPTOP, PHONE, RECOVERY_SEED, TABLET, account, add, append, genesis_entry, key,
-        laptop_chain, next_entry, public, recovery_kem, revoke, set_recovery, sign, signed_entry,
-        two_device_chain, uuid,
+        By, Change, Dev, LAPTOP, PHONE, RECOVERY_SEED, TABLET, account, add, append, genesis_entry,
+        key, laptop_chain, next_entry, public, recovery_kem, replace_recovery, revoke,
+        set_recovery, sign, signed_entry, two_device_chain, uuid,
     },
 };
 
@@ -415,6 +415,7 @@ fn victim_set_recovery_op(recovery_acceptance: Signature) -> IdentityOp {
     IdentityOp::SetRecovery {
         recovery_sign_public: victim_recovery(),
         recovery_kem_public: recovery_kem(RECOVERY_SEED),
+        recovery_authorization: Signature::new([7; 64]),
         recovery_acceptance,
     }
 }
@@ -612,6 +613,7 @@ fn a_small_order_recovery_key_accepts_nothing() {
         IdentityOp::SetRecovery {
             recovery_sign_public: PublicKey::new(neutral),
             recovery_kem_public: recovery_kem(RECOVERY_SEED),
+            recovery_authorization: Signature::new([7; 64]),
             recovery_acceptance: Signature::new(signature),
         },
     );
@@ -723,4 +725,243 @@ fn the_chain_says_who_added_each_device_and_who_set_the_phrase() {
     assert_eq!(chain.added_by(&TABLET.id()), Some(Signer::Recovery));
     assert_eq!(chain.added_by(&PHONE.id()), Some(laptop));
     assert_eq!(chain.recovery_set_by(), phone);
+}
+
+/// The encodings of the points of small order, as libsodium lists them in
+/// `has_small_order`: of the X25519 `u` coordinate and of an Ed25519 point. Each
+/// also counts with the top bit set.
+const SMALL_ORDER_KEM: [&str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
+const SMALL_ORDER_SIGN: [&str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
+fn small_order(list: [&str; 7]) -> impl Iterator<Item = PublicKey> {
+    list.into_iter().flat_map(|hex| {
+        let bytes: [u8; 32] = std::array::from_fn(|index| {
+            u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap()
+        });
+        let mut high = bytes;
+        high[31] |= 0x80;
+
+        [PublicKey::new(bytes), PublicKey::new(high)]
+    })
+}
+
+fn small_order_at(seq: u64, field: &'static str) -> Error {
+    Error::SmallOrderKey { seq, field }
+}
+
+#[test]
+fn a_device_with_a_small_order_kem_key_is_not_added() {
+    for kem_public in small_order(SMALL_ORDER_KEM) {
+        let mut chain = laptop_chain();
+        let before = chain.clone();
+        let device = DeviceEntry {
+            kem_public,
+            ..PHONE.entry()
+        };
+        let entry = next_entry(&chain, By::Device(LAPTOP), IdentityOp::AddDevice { device });
+
+        assert_eq!(chain.extend(&entry), Err(small_order_at(2, "kem_public")));
+        assert_eq!(chain, before);
+    }
+}
+
+#[test]
+fn a_device_with_a_small_order_sign_key_is_not_added() {
+    for sign_public in small_order(SMALL_ORDER_SIGN) {
+        let mut chain = laptop_chain();
+        let before = chain.clone();
+        let device = DeviceEntry {
+            sign_public,
+            ..PHONE.entry()
+        };
+        let entry = next_entry(&chain, By::Device(LAPTOP), IdentityOp::AddDevice { device });
+
+        assert_eq!(chain.extend(&entry), Err(small_order_at(2, "sign_public")));
+        assert_eq!(chain, before);
+    }
+}
+
+fn genesis_with(first_device: DeviceEntry, recovery_kem_public: PublicKey) -> IdentityEntry {
+    let change = Change::Accepted {
+        op: UnacceptedOp::Genesis {
+            first_device,
+            recovery_sign_public: public(&key(RECOVERY_SEED)),
+            recovery_kem_public,
+        },
+        by_seed: RECOVERY_SEED,
+    };
+
+    signed_entry(account(), 1, Hash::ZERO, By::Device(LAPTOP), change)
+}
+
+#[test]
+fn a_genesis_whose_device_has_a_small_order_kem_key_is_refused() {
+    for kem_public in small_order(SMALL_ORDER_KEM) {
+        let device = DeviceEntry {
+            kem_public,
+            ..LAPTOP.entry()
+        };
+        let entry = genesis_with(device, recovery_kem(RECOVERY_SEED));
+
+        assert_eq!(
+            IdentityChain::genesis(account(), &entry),
+            Err(small_order_at(1, "kem_public"))
+        );
+    }
+}
+
+#[test]
+fn a_genesis_with_a_small_order_recovery_kem_key_is_refused() {
+    for recovery_kem_public in small_order(SMALL_ORDER_KEM) {
+        let entry = genesis_with(LAPTOP.entry(), recovery_kem_public);
+
+        assert_eq!(
+            IdentityChain::genesis(account(), &entry),
+            Err(small_order_at(1, "recovery_kem_public"))
+        );
+    }
+}
+
+#[test]
+fn a_small_order_recovery_kem_key_is_not_set() {
+    for recovery_kem_public in small_order(SMALL_ORDER_KEM) {
+        let mut chain = laptop_chain();
+        let before = chain.clone();
+        let change = Change::Replacement {
+            from_seed: RECOVERY_SEED,
+            recovery_sign_public: public(&key(91)),
+            recovery_kem_public,
+            by_seed: 91,
+        };
+        let entry = next_entry(&chain, By::Device(LAPTOP), change);
+
+        assert_eq!(
+            chain.extend(&entry),
+            Err(small_order_at(2, "recovery_kem_public"))
+        );
+        assert_eq!(chain, before);
+    }
+}
+
+// The recovery signing key has to sign its own acceptance, and the strict check
+// of that signature already refuses a key of small order.
+#[test]
+fn a_small_order_recovery_sign_key_cannot_accept() {
+    for recovery_sign_public in small_order(SMALL_ORDER_SIGN) {
+        let mut chain = laptop_chain();
+        let change = Change::Replacement {
+            from_seed: RECOVERY_SEED,
+            recovery_sign_public,
+            recovery_kem_public: recovery_kem(91),
+            by_seed: 91,
+        };
+        let entry = next_entry(&chain, By::Device(LAPTOP), change);
+
+        assert_eq!(
+            chain.extend(&entry),
+            Err(Error::BadRecoveryAcceptance { seq: 2 })
+        );
+    }
+}
+
+/// A `set_recovery` to the phrase of 91, accepted by it, with `authorization`.
+fn replacing_with(chain: &IdentityChain, authorization: Signature) -> IdentityEntry {
+    let change = Change::Accepted {
+        op: UnacceptedOp::SetRecovery {
+            recovery_sign_public: public(&key(91)),
+            recovery_kem_public: recovery_kem(91),
+            recovery_authorization: authorization,
+        },
+        by_seed: 91,
+    };
+
+    next_entry(chain, By::Device(LAPTOP), change)
+}
+
+#[test]
+fn a_device_without_the_phrase_in_force_cannot_set_another() {
+    let chain = two_device_chain();
+    let head = chain.head();
+    let input = recovery_authorization_input(
+        &account(),
+        head.seq + 1,
+        &head.hash,
+        &public(&key(91)),
+        &recovery_kem(91),
+    )
+    .unwrap();
+    // The signing device, another one, the new phrase and nothing at all.
+    let others = [
+        sign(&LAPTOP.signing_key(), &input),
+        sign(&PHONE.signing_key(), &input),
+        sign(&key(91), &input),
+        Signature::new([0; 64]),
+    ];
+
+    for authorization in others {
+        assert_rejected(
+            &chain,
+            &replacing_with(&chain, authorization),
+            Error::BadRecoveryAuthorization { seq: 3 },
+        );
+    }
+
+    let honest = replacing_with(&chain, sign(&key(RECOVERY_SEED), &input));
+    assert_eq!(chain.clone().extend(&honest), Ok(()));
+}
+
+#[test]
+fn a_replaced_phrase_authorizes_nothing() {
+    let mut chain = laptop_chain();
+    append(&mut chain, By::Device(LAPTOP), set_recovery(91));
+
+    let stale = next_entry(
+        &chain,
+        By::Device(LAPTOP),
+        replace_recovery(RECOVERY_SEED, 92),
+    );
+    assert_rejected(&chain, &stale, Error::BadRecoveryAuthorization { seq: 3 });
+
+    append(&mut chain, By::Device(LAPTOP), replace_recovery(91, 92));
+}
+
+#[test]
+fn an_authorization_holds_only_for_its_place_and_keys() {
+    let chain = two_device_chain();
+    let head = chain.head();
+    let (account_id, seq, prev) = (account(), head.seq + 1, head.hash);
+    let (new_sign, new_kem) = (public(&key(91)), recovery_kem(91));
+    let elsewhere = [
+        (AccountId::new(uuid(0xbb)), seq, prev, new_sign, new_kem),
+        (account_id, seq + 1, prev, new_sign, new_kem),
+        (account_id, seq, Hash::new([9; 32]), new_sign, new_kem),
+        (account_id, seq, prev, public(&key(92)), new_kem),
+        (account_id, seq, prev, new_sign, recovery_kem(92)),
+    ];
+
+    for (account_id, seq, prev, sign_public, kem_public) in elsewhere {
+        let input =
+            recovery_authorization_input(&account_id, seq, &prev, &sign_public, &kem_public)
+                .unwrap();
+        let entry = replacing_with(&chain, sign(&key(RECOVERY_SEED), &input));
+
+        assert_rejected(&chain, &entry, Error::BadRecoveryAuthorization { seq: 3 });
+    }
 }

@@ -51,6 +51,13 @@ pub enum Error {
     #[error("identity entry at seq {seq}: the recovery key it names did not accept it")]
     BadRecoveryAcceptance { seq: u64 },
 
+    /// `field` is the key of the entry that is of small order.
+    #[error("identity entry at seq {seq}: its {field} is a key of small order")]
+    SmallOrderKey { seq: u64, field: &'static str },
+
+    #[error("identity entry at seq {seq}: the recovery key in force did not authorize the new one")]
+    BadRecoveryAuthorization { seq: u64 },
+
     #[error("the login is malformed: {source}")]
     MalformedLogin { source: dbflux_sync_protocol::Error },
 
