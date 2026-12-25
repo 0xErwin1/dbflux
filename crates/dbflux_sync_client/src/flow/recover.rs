@@ -171,7 +171,9 @@ impl Recovering {
     pub fn run<S: CopyStore + Clone>(&mut self, copy: &S) -> Result<Recovered<S>, FlowError> {
         let mut record = self.record_to_run(copy)?;
         let member = record.member;
-        let keys = self.host.keys(&self.host.key_of(member))?;
+        let keys = self
+            .host
+            .keys_of(&self.host.key_of(member), &record.device)?;
 
         if !record.wraps_stored {
             self.add(&mut record, &keys)?;
@@ -184,7 +186,9 @@ impl Recovering {
             Some(anchor),
             copy.clone(),
         )?;
-        let device_keys = self.host.keys(&self.host.key_of(member))?;
+        let device_keys = self
+            .host
+            .keys_of(&self.host.key_of(member), &record.device)?;
         let mut session = self.host.device_session(member, device_keys);
         match pull(&mut replica, &mut session) {
             Err(FlowError::Pull(PullError::Anchor(AnchorError::Phrase))) => {

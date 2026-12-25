@@ -439,6 +439,21 @@ impl Host {
         }
     }
 
+    /// The keys of `device`. An entry that holds other ones does not serve.
+    pub(crate) fn keys_of(
+        &self,
+        key: &KeyRef,
+        device: &DeviceEntry,
+    ) -> Result<DeviceKeys, FlowError> {
+        let keys = self.keys(key)?;
+
+        if keys.entry(device.device_id) != *device {
+            return Err(FlowError::KeysGone);
+        }
+
+        Ok(keys)
+    }
+
     pub(crate) fn member_keys(&self, member: Member) -> Result<DeviceKeys, FlowError> {
         match self.keys(&self.key_of(member)) {
             Err(FlowError::KeysGone) => Err(FlowError::MemberKeysGone),

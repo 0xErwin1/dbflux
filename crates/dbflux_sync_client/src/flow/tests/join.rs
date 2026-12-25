@@ -7,7 +7,7 @@ use dbflux_sync_protocol::{
 
 use super::*;
 use crate::{
-    KeyringError, Remedy,
+    Keyring, KeyringError, Remedy,
     flow::{
         approve::close,
         join::{CODE_LIFETIME, POLL_EVERY, start},
@@ -541,4 +541,33 @@ fn a_refused_join_run_again_does_not_take_the_copy() {
     assert_eq!(again, FlowError::InProgress);
     assert!(!new.flows.json().contains("Joined"));
     requesting(&world, &new);
+}
+
+#[test]
+fn a_request_is_not_sent_without_the_keys_it_names() {
+    let world = World::empty();
+    let now = Instant::now();
+    let gone = Machine::default();
+    let mut without = new_request(&world, &gone, now);
+    gone.keyring
+        .delete(&gone.host(&world).joining_key(joining_device(&gone)))
+        .unwrap();
+    let other = Machine::default();
+    let mut replaced = new_request(&world, &other, now);
+    other
+        .keyring
+        .replace_all(&DeviceKeys::generate().unwrap().export());
+
+    for request in [&mut without, &mut replaced] {
+        assert_eq!(request.send(now), Err(FlowError::KeysGone));
+        assert!(request.codes().is_none());
+    }
+    assert!(world.server.seen().is_empty());
+}
+
+fn joining_device(machine: &Machine) -> DeviceId {
+    match crate::FlowStore::load(&*machine.flows).unwrap().enrolling {
+        Some(crate::flow::Enrolling::Joining { device_id }) => device_id,
+        other => panic!("{other:?}"),
+    }
 }

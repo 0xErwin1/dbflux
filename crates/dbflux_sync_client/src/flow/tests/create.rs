@@ -649,3 +649,22 @@ fn a_login_that_fails_otherwise_does_not_ask_for_the_account_again() {
     assert_eq!(error, FlowError::Api(ApiError::Wait { retry_after: None }));
     assert_eq!(world.server.count("POST", "/v1/accounts"), 1);
 }
+
+#[test]
+fn an_account_is_not_asked_for_with_keys_that_are_not_its_device() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+    machine.flows.fail_saves_after(Some(1));
+    creating.run(&machine.copy).unwrap_err();
+    machine.flows.fail_saves_after(None);
+    machine
+        .keyring
+        .replace_all(&DeviceKeys::generate().unwrap().export());
+
+    let error = creating.run(&machine.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::KeysGone);
+    assert_eq!(error.remedy(), Remedy::StartOver);
+    assert_eq!(world.server.count("POST", "/v1/accounts"), 0);
+}

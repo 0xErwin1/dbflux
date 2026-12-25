@@ -44,6 +44,13 @@ impl MemoryKeyring {
         self.0.lock().unwrap().entries.values().cloned().collect()
     }
 
+    /// Puts the same value under every name.
+    pub(crate) fn replace_all(&self, value: &str) {
+        for held in self.0.lock().unwrap().entries.values_mut() {
+            *held = value.to_owned();
+        }
+    }
+
     fn call(&self) -> Result<(std::sync::MutexGuard<'_, Ring>, Option<Fault>), KeyringError> {
         let mut ring = self.0.lock().unwrap();
         let fault = match &mut ring.fault {

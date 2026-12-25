@@ -696,3 +696,19 @@ fn a_wrap_that_does_not_open_does_not_hide_one_that_does() {
 
     assert_eq!(done.unopened, []);
 }
+
+#[test]
+fn keys_that_are_not_the_ones_of_the_recovery_add_no_device() {
+    let (world, _, words) = account();
+    let new = Machine::default();
+    let mut flow = begin(&world, &new, &words).unwrap();
+    world.cut_after(0, false);
+    flow.run(&new.copy).unwrap_err();
+    new.keyring
+        .replace_all(&DeviceKeys::generate().unwrap().export());
+
+    let error = flow.run(&new.copy).map(|_| ()).unwrap_err();
+
+    assert_eq!(error, FlowError::KeysGone);
+    assert_eq!(devices(&world).len(), 1);
+}

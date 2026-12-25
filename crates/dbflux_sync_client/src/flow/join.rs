@@ -119,6 +119,8 @@ impl JoinRequest {
     /// it again: it is the same.
     pub fn send(&mut self, now: Instant) -> Result<(), FlowError> {
         self.expires_in(now)?;
+        let key = self.host.joining_key(self.device.device_id);
+        self.host.keys_of(&key, &self.device)?;
 
         match self.host.client.put_enrollment_request(&self.sealed) {
             Ok(()) => {}

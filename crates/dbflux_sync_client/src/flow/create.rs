@@ -208,7 +208,9 @@ impl Creating {
     ) -> Result<(Member, Replica<S>), FlowError> {
         let record = self.record_to_run(copy)?;
         let member = record.member();
-        let keys = self.host.keys(&self.host.key_of(member))?;
+        let keys = self
+            .host
+            .keys_of(&self.host.key_of(member), &record.device)?;
         let mut session = self.host.device_session(member, keys);
 
         if record.sent && account_exists(&mut session)? {
@@ -362,7 +364,9 @@ impl Creating {
             return Ok(());
         }
 
-        let keys = self.host.keys(&self.host.key_of(record.member()))?;
+        let keys = self
+            .host
+            .keys_of(&self.host.key_of(record.member()), &record.device)?;
         let writer = Wrapper {
             keys: &keys,
             sender: author(identity, record.device_id),
