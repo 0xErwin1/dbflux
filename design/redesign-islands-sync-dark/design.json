@@ -1,0 +1,111 @@
+{
+  "title": "DBFlux redesign: Sync · dark",
+  "brief": "DBFlux Sync for one person with several devices. Optional and off by default, in Settings as a section. The server cannot read what is synced; it sees the email, device ids, sizes and times. A device is added with a one-time code of 26 characters, the app asks some of the 24 recovery words back before the account exists, and accounts are created with an invite. Rules: crates/dbflux_sync_protocol/README.md.",
+  "artboards": [
+    {
+      "file": "01-isl-sync-off.html",
+      "title": "Settings › Sync, off",
+      "tradeoff": "Off and ready, then the same window with no system keyring: two windows on one board.",
+      "width": 1320,
+      "height": 1948
+    },
+    {
+      "file": "02-isl-create-account.html",
+      "title": "Create an account",
+      "tradeoff": "The invite is checked before the words are made; that needs a server check the protocol draft does not define.",
+      "width": 1360,
+      "height": 1192
+    },
+    {
+      "file": "03-isl-recovery-words.html",
+      "title": "24 words and asking some back",
+      "tradeoff": "No Back and no copy button: safer, but a slip while writing means starting again.",
+      "width": 1360,
+      "height": 1884
+    },
+    {
+      "file": "04-isl-device-joins.html",
+      "title": "This device joins",
+      "tradeoff": "A 26-character code to type and a shorter check code to compare; two comparisons, so one more step for the person.",
+      "width": 1360,
+      "height": 2083
+    },
+    {
+      "file": "05-isl-approve-device.html",
+      "title": "Add a device from an active one",
+      "tradeoff": "The check code is compared before adding and again after; the device id is gone from the decision.",
+      "width": 1360,
+      "height": 1674
+    },
+    {
+      "file": "06-isl-first-sync.html",
+      "title": "First sync preview",
+      "tradeoff": "Conflicts are renamed automatically, not chosen one by one.",
+      "width": 1360,
+      "height": 1393
+    },
+    {
+      "file": "07-isl-sync-on.html",
+      "title": "Settings › Sync, on",
+      "tradeoff": "On, then the same window while the keyring is not available. The second window keeps only Turn off enabled.",
+      "width": 1320,
+      "height": 2168
+    },
+    {
+      "file": "08-isl-section-states.html",
+      "title": "Section states and status bar item",
+      "tradeoff": "States are shown as the status block alone, not inside the whole window.",
+      "width": 1920,
+      "height": 840
+    },
+    {
+      "file": "09-isl-revoke-device.html",
+      "title": "Revoke a device, or turn sync off here",
+      "tradeoff": "The extra question appears only when the device added others; up to two dialogs to revoke one device.",
+      "width": 1360,
+      "height": 2684
+    },
+    {
+      "file": "10-isl-revoked.html",
+      "title": "This device was revoked",
+      "tradeoff": "A one-time dialog that lists what happened to the data.",
+      "width": 1360,
+      "height": 923
+    },
+    {
+      "file": "11-isl-recover.html",
+      "title": "Recover with the 24 words",
+      "tradeoff": "Twenty-four boxes show which word is wrong; the dialog is tall.",
+      "width": 1600,
+      "height": 1762
+    },
+    {
+      "file": "12-isl-change-words.html",
+      "title": "Change the 24 words",
+      "tradeoff": "A device alone cannot replace the words, but someone who lost them must start a new account.",
+      "width": 1600,
+      "height": 2625
+    },
+    {
+      "file": "13-isl-editor-offline.html",
+      "title": "Offline: status bar item and read-only saved queries",
+      "tradeoff": "One notice at the top of the history panel and a lock on each entry.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "14-isl-snippet-offline.html",
+      "title": "Offline: one of your snippets is read-only",
+      "tradeoff": "Only your snippets carry a lock; built-ins look and behave as today.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "15-isl-sync-kinds.html",
+      "title": "Choose what is synced",
+      "tradeoff": "Turning off asks first; turning on asks only when the devices differ.",
+      "width": 1360,
+      "height": 2252
+    }
+  ]
+}
