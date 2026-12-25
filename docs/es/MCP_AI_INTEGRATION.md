@@ -207,10 +207,12 @@ clase de ejecución una decisión:
 | `destructive`       | DELETE, DROP, TRUNCATE y otras operaciones irreversibles                          |
 | `admin_safe`        | Operaciones DDL seguras como cambios de schema aditivos y creación de índices     |
 | `admin`             | Operaciones DDL riesgosas, export de audit y acciones privilegiadas               |
-| `admin_destructive` | Operaciones admin irreversibles, como eliminar o truncar objetos de schema        |
+| `admin_destructive` | Operaciones admin irreversibles, como eliminar objetos de schema                  |
 
 `metadata` y `read` solo leen. Las otras cinco clases modifican datos o schema y
 más abajo se llaman clases que modifican datos.
+
+Toda sentencia que elimina filas o documentos almacenados es `destructive`, nunca `write`: el `DELETE` de SQL (también dentro de una CTE o como acción de un `MERGE`) y `deleteOne`, `deleteMany` y sus equivalentes de MongoDB. Una política que cubre `write` pero no `destructive`, como la política integrada Write, las deniega. SQL Server es más estricto: una sentencia que no empieza por `SELECT` o `WITH`, incluido un `DELETE` simple, se clasifica como `admin`.
 
 ### Cómo se combinan las policies
 

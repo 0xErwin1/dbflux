@@ -386,6 +386,64 @@ pub fn classify_query_for_language_with_service(
 }
 
 fn classify_mongo_query(query: &str) -> ExecutionClassification {
+    let rated = classify_mongo_text(query);
+
+    if deletes_mongo_documents(query) {
+        rated.max(ExecutionClassification::Destructive)
+    } else {
+        rated
+    }
+}
+
+/// Whether the text calls a method that deletes documents, directly, through a
+/// bulk operation or through `findAndModify` with `remove`.
+fn deletes_mongo_documents(query: &str) -> bool {
+    const DELETE_METHODS: [&str; 7] = [
+        "deleteone",
+        "deletemany",
+        "findoneanddelete",
+        "findoneandremove",
+        "remove",
+        "removeone",
+        "delete",
+    ];
+
+    let normalized = query.to_ascii_lowercase();
+    let calls = mask_mongo_strings(&normalized);
+    let calls_method = |method: &str| {
+        calls.match_indices('.').any(|(index, dot)| {
+            calls[index + dot.len()..]
+                .trim_start()
+                .strip_prefix(method)
+                .is_some_and(|rest| rest.trim_start().starts_with('('))
+        })
+    };
+
+    // The operations of a bulk write are keys, which may be quoted.
+    let bulk_deletes = calls_method("bulkwrite")
+        && (normalized.contains("deleteone") || normalized.contains("deletemany"));
+    let removes_on_modify = calls_method("findandmodify") && has_key(&normalized, "remove");
+
+    bulk_deletes || removes_on_modify || DELETE_METHODS.iter().any(|method| calls_method(method))
+}
+
+/// Whether `text` names `key` as an object key, quoted, computed or shorthand,
+/// and not as part of a longer word.
+fn has_key(text: &str, key: &str) -> bool {
+    let is_identifier = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+
+    text.match_indices(key).any(|(index, _)| {
+        let before = &text[..index];
+        let after = &text[index + key.len()..];
+        let rest = after.trim_start_matches(['"', '\'', ']', ' ', '\t', '\r', '\n']);
+        let is_shorthand =
+            before.trim_end().ends_with(['{', ',']) && after.trim_start().starts_with([',', '}']);
+
+        !before.ends_with(is_identifier) && (rest.starts_with([':', '/']) || is_shorthand)
+    })
+}
+
+fn classify_mongo_text(query: &str) -> ExecutionClassification {
     let normalized = query.trim().to_ascii_lowercase();
 
     if normalized.is_empty() {
@@ -2624,12 +2682,80 @@ END $$;"#;
         );
         assert_eq!(
             classify("db.users.deleteOne({a: 1})"),
-            ExecutionClassification::Write
+            ExecutionClassification::Destructive
         );
         assert_eq!(
             classify("db.users.insertOne({a: 1})"),
             ExecutionClassification::Write
         );
+    }
+
+    #[test]
+    fn mongo_calls_that_delete_documents_are_destructive() {
+        let classify = |query: &str| classify_query_for_language(&QueryLanguage::MongoQuery, query);
+
+        for query in [
+            "db.users.deleteOne({a: 1})",
+            "db.users.deleteMany({})",
+            "db.users.deleteMany({a: 1})",
+            "db.users.DeleteMany ({a: 1})",
+            "db.users.findOneAndDelete({a: 1})",
+            "db.users.findOneAndRemove({a: 1})",
+            "db.users.findAndModify({query: {a: 1}, remove: true})",
+            "db.users.findAndModify({query: {a: 1}, \"remove\": true})",
+            "db.users.findAndModify({query: {a: 1}, 'remove' : true})",
+            "db.users.findAndModify({query: {a: 1}, [\"remove\"]: true})",
+            "db.users.findAndModify({query: {a: 1}, remove})",
+            "db.users.remove({a: 1})",
+            "db.users.bulkWrite([{deleteOne: {filter: {a: 1}}}])",
+            "db.users.bulkWrite([{\"deleteMany\": {\"filter\": {}}}])",
+            "db.users.initializeOrderedBulkOp().find({a: 1}).removeOne()",
+            "db.users.initializeOrderedBulkOp().find({a: 1}).delete()",
+            "db.users.find({}).forEach(d => db.users.deleteOne({_id: d._id}))",
+        ] {
+            assert_eq!(
+                classify(query),
+                ExecutionClassification::Destructive,
+                "{query}"
+            );
+        }
+
+        for (query, expected) in [
+            (
+                "db.users.find({note: \".deleteOne(\"})",
+                ExecutionClassification::Read,
+            ),
+            (
+                "db.users.updateMany({}, {$set: {removed: true}})",
+                ExecutionClassification::Write,
+            ),
+            (
+                "db.users.bulkWrite([{insertOne: {document: {a: 1}}}])",
+                ExecutionClassification::Write,
+            ),
+            (
+                "db.users.findAndModify({query: {a: 1}, update: {a: 2}})",
+                ExecutionClassification::Write,
+            ),
+            (
+                "db.users.findAndModify({query: {a: 1}, update: {$set: {removed: true}}})",
+                ExecutionClassification::Write,
+            ),
+            (
+                "db.users.findAndModify({query: {a: 1}, update: {$set: {note: \"remove\"}}})",
+                ExecutionClassification::Write,
+            ),
+            (
+                "db.users.deleteOne({}); db.revokeRolesFromUser('a', [])",
+                ExecutionClassification::Destructive,
+            ),
+            (
+                "db.users.remove({}); db.revokeRolesFromUser('a', [])",
+                ExecutionClassification::Admin,
+            ),
+        ] {
+            assert_eq!(classify(query), expected, "{query}");
+        }
     }
 
     #[test]
@@ -2941,7 +3067,7 @@ END $$;"#;
                 "DELETE FROM t",
                 Some(&AlwaysRead),
             ),
-            ExecutionClassification::Write
+            ExecutionClassification::Destructive
         );
     }
 

@@ -4,8 +4,6 @@ use dbflux_core::{
 };
 use dbflux_js::StaticScanOutcome;
 
-use crate::driver::MongoOperation;
-
 /// MongoDB language service with lightweight syntax/language checks.
 pub struct MongoLanguageService;
 
@@ -71,9 +69,8 @@ impl LanguageService for MongoLanguageService {
     /// (`classify_query_for_language_with_service`).
     ///
     /// A parsed single operation classifies as the higher of the core text
-    /// heuristic and the driver's own rating, except that `deleteOne` and
-    /// `deleteMany` count as writes. Text that does not parse returns `None`,
-    /// leaving it to the core heuristic. A
+    /// heuristic and the driver's own rating. Text that does not parse returns
+    /// `None`, leaving it to the core heuristic. A
     /// JS-looking script's ceiling comes from the same conservative static
     /// scan `detect_dangerous` uses: proven read-only classifies as `Read`,
     /// unproven scripts containing `runCommand` classify as `AdminDestructive`,
@@ -82,13 +79,7 @@ impl LanguageService for MongoLanguageService {
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         if !crate::query_parser::is_script_input(query) {
             let operation = crate::query_parser::parse_query(query).ok()?.operation;
-            let rated = match operation {
-                // Deletes rate like SQL DELETE, not like the driver's ceiling.
-                MongoOperation::DeleteOne { .. } | MongoOperation::DeleteMany { .. } => {
-                    ExecutionClassification::Write
-                }
-                operation => crate::driver::mongo_operation_classification(&operation),
-            };
+            let rated = crate::driver::mongo_operation_classification(&operation);
 
             return Some(rated.max(dbflux_core::classify_query_for_language(
                 &QueryLanguage::MongoQuery,
@@ -413,8 +404,18 @@ mod tests {
             ),
             ("db.users.drop()", ExecutionClassification::Destructive),
             ("db.dropDatabase()", ExecutionClassification::Destructive),
-            ("db.users.deleteOne({a: 1})", ExecutionClassification::Write),
-            ("db.users.deleteMany({})", ExecutionClassification::Write),
+            (
+                "db.users.deleteOne({a: 1})",
+                ExecutionClassification::Destructive,
+            ),
+            (
+                "db.users.deleteMany({})",
+                ExecutionClassification::Destructive,
+            ),
+            (
+                "db.users.updateOne({a: 1}, {$set: {a: 2}})",
+                ExecutionClassification::Write,
+            ),
         ] {
             assert_eq!(classify(query), Some(expected), "{query}");
         }

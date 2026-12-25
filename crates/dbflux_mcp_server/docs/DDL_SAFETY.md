@@ -63,7 +63,8 @@ DBFlux uses `ExecutionClassification` to categorize operations by risk:
 **AdminDestructive** — Schema changes that destroy data irreversibly:
 - `DROP TABLE`
 - `DROP DATABASE`
-- `TRUNCATE TABLE`
+
+`TRUNCATE TABLE` is `Destructive`, both as the `truncate_table` tool and inside a script.
 
 ### Classification Algorithm
 
@@ -225,7 +226,7 @@ The `condition` of an `ADD_CONSTRAINT` `CHECK` is free-form SQL, so `validate_ch
 | `CREATE TABLE IF NOT EXISTS` | `AdminSafe` | Yes | None | Idempotent, safe to retry |
 | `DROP TABLE` | `AdminDestructive` | No | Data loss | Backup before dropping |
 | `DROP TABLE IF EXISTS` | `AdminDestructive` | No | Data loss | Idempotent, still destructive |
-| `TRUNCATE TABLE` | `AdminDestructive` | No | Data loss | Use `DELETE` if recovery needed |
+| `TRUNCATE TABLE` | `Destructive` | No | Data loss | Use `DELETE` if recovery needed |
 | `CREATE INDEX` | `AdminSafe` | Yes (drop index) | Table lock (PostgreSQL < 11) | Use `CONCURRENTLY` if available |
 | `DROP INDEX` | `Admin` | Yes (re-create) | Query performance loss | Verify index not in use |
 
@@ -648,7 +649,7 @@ If `confirm` does not match `table`, operation is rejected:
 }
 ```
 
-**Classification:** `AdminDestructive`
+**Classification:** `Destructive`
 
 **Risks:**
 - All data deleted (irreversible)

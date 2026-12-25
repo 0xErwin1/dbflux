@@ -417,7 +417,75 @@ fn classify_statement_head(tokens: &[Token]) -> ExecutionClassification {
         _ => classify_leading_keyword(keyword),
     };
 
+    let classification = if deletes_rows(tokens) {
+        classification.max(ExecutionClassification::Destructive)
+    } else {
+        classification
+    };
+
     classification.max(function_call_class(tokens))
+}
+
+/// Whether `DELETE` appears as code anywhere in the statement, so a `MERGE`
+/// action, or a T-SQL statement that follows another without `;`, counts too.
+fn deletes_rows(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        token.word() == Some("DELETE")
+            && !is_used_as_name(tokens, index)
+            && can_start_a_deletion(tokens, index)
+    })
+}
+
+/// Whether the tokens around the `DELETE` at `index` leave room for a deletion.
+/// No dialect runs one after `-`, `,` or `=`, or before `,`, `=` or a `)` that
+/// does not close a `MERGE` action: there it is a column name, or a word of a
+/// comment that this dialect reads as code.
+fn can_start_a_deletion(tokens: &[Token], index: usize) -> bool {
+    let previous = index
+        .checked_sub(1)
+        .and_then(|previous| tokens.get(previous));
+    let next = tokens.get(index + 1);
+    let is_any = |token: Option<&Token>, symbols: &[char]| {
+        token.is_some_and(|token| symbols.iter().any(|symbol| token.is_symbol(*symbol)))
+    };
+
+    // T-SQL may accept `#` as a name, so only a `#` that opens the statement
+    // is known to be a comment mark.
+    let follows_opening_hash = index == 1 && is_any(previous, &['#']);
+    let closes_without_merge =
+        is_any(next, &[')']) && previous.and_then(Token::word) != Some("THEN");
+
+    !(follows_opening_hash
+        || closes_without_merge
+        || is_any(previous, &['-', ',', '='])
+        || is_any(next, &[',', '=']))
+}
+
+/// Whether the word at `index` is a name, not a keyword: qualified
+/// (`t.delete`) or alone in brackets (`[delete]`).
+fn is_used_as_name(tokens: &[Token], index: usize) -> bool {
+    let previous = index
+        .checked_sub(1)
+        .and_then(|previous| tokens.get(previous));
+    let qualifier = index
+        .checked_sub(2)
+        .and_then(|qualifier| tokens.get(qualifier));
+
+    // `1.` is a numeric literal, so a word after it is not a qualified name.
+    let is_qualified_name = previous.is_some_and(|previous| previous.is_symbol('.'))
+        && qualifier.is_some_and(|qualifier| match &qualifier.kind {
+            TokenKind::Word(word) => {
+                !word.starts_with(|character: char| character.is_ascii_digit())
+            }
+            TokenKind::Quoted => true,
+            TokenKind::Symbol(_) => false,
+        });
+    let is_lone_bracketed_name = previous.is_some_and(|previous| previous.is_symbol('['))
+        && tokens
+            .get(index + 1)
+            .is_some_and(|next| next.is_symbol(']'));
+
+    is_qualified_name || is_lone_bracketed_name
 }
 
 /// Whether `COPY` reads from or writes to a shell command (`FROM PROGRAM`).
@@ -787,23 +855,7 @@ fn classify_read_body(tokens: &[Token]) -> ExecutionClassification {
             }
         }
 
-        let qualifier = index
-            .checked_sub(2)
-            .and_then(|qualifier| tokens.get(qualifier));
-
-        // `1.` is a numeric literal, so a word after it is not a qualified name.
-        let is_qualified_name = previous.is_some_and(|previous| previous.is_symbol('.'))
-            && qualifier.is_some_and(|qualifier| match &qualifier.kind {
-                TokenKind::Word(word) => {
-                    !word.starts_with(|character: char| character.is_ascii_digit())
-                }
-                TokenKind::Quoted => true,
-                TokenKind::Symbol(_) => false,
-            });
-        let is_lone_bracketed_name = previous.is_some_and(|previous| previous.is_symbol('['))
-            && next.is_some_and(|next| next.is_symbol(']'));
-
-        if is_qualified_name || is_lone_bracketed_name {
+        if is_used_as_name(tokens, index) {
             continue;
         }
 

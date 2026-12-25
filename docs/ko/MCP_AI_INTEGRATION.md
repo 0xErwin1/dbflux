@@ -171,9 +171,11 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 | `destructive` | DELETE, DROP, TRUNCATE 및 기타 되돌릴 수 없는 작업 |
 | `admin_safe` | 추가 스키마 변경, 인덱스 생성 같은 안전한 DDL 작업 |
 | `admin` | 위험한 DDL 작업, 감사 내보내기, 특권 작업 |
-| `admin_destructive` | 스키마 개체 삭제나 자르기 같은 되돌릴 수 없는 관리 작업 |
+| `admin_destructive` | 스키마 개체 삭제 같은 되돌릴 수 없는 관리 작업 |
 
 `metadata`와 `read`는 읽기만 합니다. 나머지 다섯 클래스는 데이터나 스키마를 변경하며, 아래에서는 변경 클래스라고 부릅니다.
+
+저장된 행이나 문서를 삭제하는 모든 구문은 `write`가 아니라 `destructive`입니다: SQL `DELETE`(CTE 안이나 `MERGE` 동작인 경우 포함), MongoDB `deleteOne`, `deleteMany` 및 이에 해당하는 작업. 기본 제공 Write 정책처럼 `write`는 다루지만 `destructive`는 다루지 않는 정책은 이를 거부합니다. SQL Server는 더 엄격합니다: `SELECT`나 `WITH`로 시작하지 않는 구문은 단순 `DELETE`를 포함해 `admin`으로 분류됩니다.
 
 ### 정책이 결합되는 방식
 

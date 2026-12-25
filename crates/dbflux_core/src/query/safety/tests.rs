@@ -138,14 +138,103 @@ fn assert_safe_reads(queries: &[&str]) {
 fn data_modifying_statements_inside_a_cte_are_writes() {
     assert_classified(
         &[
-            "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d",
             "with i as (insert into t (id) values (1) returning id) select id from i",
             "WITH u AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM u",
             "WITH m AS (MERGE INTO t USING s ON t.id = s.id \
-             WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM m",
-            "WITH x AS (SELECT 1) , d AS (DELETE FROM t RETURNING 1) SELECT * FROM x",
+             WHEN MATCHED THEN UPDATE SET a = 1 RETURNING *) SELECT * FROM m",
         ],
         ExecutionClassification::Write,
+    );
+}
+
+#[test]
+fn statements_that_delete_rows_are_destructive() {
+    assert_classified(
+        &[
+            "DELETE FROM t",
+            "delete from t where id = 1",
+            "/* note */ DELETE FROM t WHERE id = 1 RETURNING *",
+            "(DELETE FROM t)",
+            "DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id",
+            "DELETE TOP (1) FROM dbo.t",
+            "DELETE FROM t; INSERT INTO t VALUES (1)",
+            "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d",
+            "WITH x AS (SELECT 1) , d AS (DELETE FROM t RETURNING 1) SELECT * FROM x",
+            "WITH x AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT * FROM x)",
+            "WITH d AS (DELETE FROM t RETURNING *) INSERT INTO archive SELECT * FROM d",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1 \
+             WHEN NOT MATCHED BY SOURCE THEN DELETE",
+            "WITH m AS (MERGE INTO t USING s ON t.id = s.id \
+             WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM m",
+            "INSERT INTO t VALUES (1)\nDELETE FROM t",
+            "UPDATE t SET a = 1 DELETE FROM t",
+            "IF 1 = 1 DELETE FROM t",
+            "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+            "EXPLAIN (ANALYZE true, BUFFERS) DELETE FROM t",
+            "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t",
+            "EXPLAIN ANALYZE VERBOSE WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "EXPLAIN (\"analyze\") DELETE FROM t",
+            "EXPLAIN (FORMAT JSON, \"analyze\" true) DELETE FROM t",
+        ],
+        ExecutionClassification::Destructive,
+    );
+}
+
+#[test]
+fn statements_that_delete_no_row_keep_their_rating() {
+    assert_classified(
+        &[
+            "INSERT INTO t (a) VALUES ('delete')",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2",
+            "REPLACE INTO t (a) VALUES (1)",
+            "UPDATE t SET deleted_at = now() WHERE id = 1",
+            "UPDATE t SET [delete] = 1",
+            "UPDATE t SET t.delete = 1",
+            "UPDATE \"delete\" SET a = 1 -- DELETE FROM t",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1",
+        ],
+        ExecutionClassification::Write,
+    );
+}
+
+#[test]
+fn a_delete_that_cannot_start_a_deletion_is_not_destructive() {
+    assert_classified(
+        &[
+            "--DELETE FROM t\nINSERT INTO t VALUES (1)",
+            "INSERT INTO t VALUES (1) --delete later",
+            "# delete old rows\nINSERT INTO t VALUES (1)",
+            "INSERT INTO t VALUES (1);\n# delete old rows\nINSERT INTO t VALUES (2)",
+            "INSERT INTO t (delete) VALUES (1)",
+            "INSERT INTO t (delete, a) VALUES (1, 2)",
+            "INSERT INTO t (a, delete) VALUES (1, 2)",
+            "UPDATE t SET delete = 1",
+            "UPDATE t SET a = 1, delete = 2",
+            "SELECT delete, a FROM t",
+        ],
+        ExecutionClassification::Write,
+    );
+}
+
+#[test]
+fn a_deletion_next_to_comment_marks_and_punctuation_stays_destructive() {
+    assert_classified(
+        &[
+            "--\nDELETE FROM t",
+            "SELECT 1\n# note\nDELETE FROM t",
+            "SELECT 1 AS # DELETE FROM t",
+            "WITH m AS (MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE) SELECT 1",
+            "SELECT * DELETE FROM t",
+            "SELECT 1 DELETE FROM t",
+        ],
+        ExecutionClassification::Destructive,
+    );
+
+    // Some dialect reads each of these comments as code with a head that already rates higher.
+    assert_classified(
+        &["--1 ) DELETE FROM t", "# note\nDELETE FROM t"],
+        ExecutionClassification::Admin,
     );
 }
 
@@ -153,18 +242,12 @@ fn data_modifying_statements_inside_a_cte_are_writes() {
 fn explain_analyze_is_classified_by_the_explained_statement() {
     assert_classified(
         &[
-            "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
             "explain analyse update t set a = 1",
             "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)",
-            "EXPLAIN (ANALYZE true, BUFFERS) DELETE FROM t",
-            "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t",
-            "EXPLAIN ANALYZE VERBOSE WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
             "EXPLAIN ANALYZE FORMAT=TREE UPDATE t SET a = 1",
             "DESCRIBE ANALYZE UPDATE t SET a = 1",
             "EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1",
             // PostgreSQL accepts a quoted identifier as an option name.
-            "EXPLAIN (\"analyze\") DELETE FROM t",
-            "EXPLAIN (FORMAT JSON, \"analyze\" true) DELETE FROM t",
             "EXPLAIN ANALYZE (EXPLAIN ANALYZE (SELECT 1))",
             "EXPLAIN (ANALYZE) (EXPLAIN (ANALYZE) SELECT 1)",
         ],
@@ -243,11 +326,11 @@ fn every_statement_of_a_batch_is_classified() {
     );
     assert_eq!(
         classify_sql_execution("SHOW TABLES; DELETE FROM users"),
-        ExecutionClassification::Write
+        ExecutionClassification::Destructive
     );
     assert_eq!(
         classify_sql_execution("EXPLAIN SELECT 1; DELETE FROM users"),
-        ExecutionClassification::Write
+        ExecutionClassification::Destructive
     );
     assert_eq!(
         classify_sql_execution("SELECT 1; SELECT 2"),

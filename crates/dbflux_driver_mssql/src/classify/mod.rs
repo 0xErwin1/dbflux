@@ -275,7 +275,6 @@ const STATEMENT_KEYWORDS: &[&str] = &[
 /// (`SELECT ... INTO`, a data-modifying statement after a `WITH` clause).
 const WRITE_KEYWORDS: &[&str] = &[
     "BULK",
-    "DELETE",
     "INSERT",
     "INTO",
     "MERGE",
@@ -289,7 +288,7 @@ const ADMIN_FUNCTIONS: &[&str] = &["OPENDATASOURCE", "OPENQUERY", "OPENROWSET"];
 
 fn classify_word(word: &str, next: Option<&Token>) -> ExecutionClassification {
     match word {
-        "DROP" | "TRUNCATE" | "ALTER" => ExecutionClassification::Destructive,
+        "DELETE" | "DROP" | "TRUNCATE" | "ALTER" => ExecutionClassification::Destructive,
         "NEXT" if matches!(next, Some(Token::Word(value)) if value == "VALUE") => {
             ExecutionClassification::Write
         }

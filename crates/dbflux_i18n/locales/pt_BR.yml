@@ -5875,7 +5875,7 @@ settings:
         description: "Alterações de schema arriscadas (DROP COLUMN, RENAME, ALTER COLUMN), exportação de logs de auditoria e ações privilegiadas"
       admin_destructive:
         label: "Admin (destrutiva)"
-        description: "DROP TABLE, DROP DATABASE, TRUNCATE TABLE e outras alterações de schema irreversíveis"
+        description: "DROP TABLE, DROP DATABASE e outras alterações de schema irreversíveis"
     group:
       policy: "Política"
       role: "Função"

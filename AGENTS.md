@@ -606,11 +606,11 @@ DBFlux supports the Model Context Protocol (MCP) for AI client integration with 
 **Classification**: Operations are classified by impact level via `ExecutionClassification`:
 - `Metadata` — Schema introspection (list tables, describe object)
 - `Read` — SELECT queries, data browsing, read-only previews
-- `Write` — INSERT/UPDATE, mutations
-- `Destructive` — DELETE, DROP, TRUNCATE
+- `Write` — INSERT/UPDATE and other mutations that delete no rows or documents
+- `Destructive` — every delete of stored rows or documents (SQL `DELETE`, also in a CTE or `MERGE` action; MongoDB `deleteOne`/`deleteMany` and equivalents), DROP, TRUNCATE
 - `AdminSafe` — Safe DDL operations (CREATE TABLE, CREATE INDEX, ADD COLUMN with default/nullable)
 - `Admin` — Risky DDL operations (DROP COLUMN, RENAME COLUMN, ALTER COLUMN, DROP INDEX) and privileged admin flows
-- `AdminDestructive` — Irreversible DDL operations (DROP TABLE, DROP DATABASE, TRUNCATE TABLE)
+- `AdminDestructive` — Irreversible DDL operations (DROP TABLE, DROP DATABASE)
 
 **Policy Engine** (`dbflux_policy`):
 - `PolicyEngine::evaluate()` takes actor, connection, tool, and classification
@@ -740,7 +740,7 @@ MCP provides a preview-before-execute workflow for schema changes:
 - `ADD CONSTRAINT` (validation) → `AdminSafe`
 - `ADD CONSTRAINT` (FK with CASCADE DELETE) → `Admin`
 - `DROP CONSTRAINT`, `DROP INDEX` → `Admin`
-- `DROP TABLE`, `TRUNCATE TABLE`, `DROP DATABASE` → `AdminDestructive`
+- `DROP TABLE`, `DROP DATABASE` → `AdminDestructive`; `TRUNCATE TABLE` → `Destructive`
 
 **ALTER TABLE Safety Rules**:
 - Safe operations: `ADD COLUMN` (nullable), `CREATE INDEX`, validation constraints

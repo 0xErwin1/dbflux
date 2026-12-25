@@ -171,9 +171,11 @@ Policies gate tools at two levels: the tool ID itself and the execution classifi
 | `destructive` | DELETE, DROP, TRUNCATE and other irreversible operations |
 | `admin_safe` | Safe DDL operations such as additive schema changes and index creation |
 | `admin` | Risky DDL operations, audit export, and privileged actions |
-| `admin_destructive` | Irreversible admin operations such as dropping or truncating schema objects |
+| `admin_destructive` | Irreversible admin operations such as dropping schema objects |
 
 `metadata` and `read` only read. The other five classes change data or schema and are called mutating classes below.
+
+Every statement that deletes stored rows or documents is `destructive`, never `write`: SQL `DELETE` (also inside a CTE or as a `MERGE` action) and MongoDB `deleteOne`, `deleteMany` and their equivalents. A policy that covers `write` but not `destructive`, such as the built-in Write policy, denies them. SQL Server is stricter: a statement that does not start with `SELECT` or `WITH`, a plain `DELETE` included, is rated `admin`.
 
 ### How policies combine
 

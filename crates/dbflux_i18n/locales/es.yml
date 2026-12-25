@@ -5942,7 +5942,7 @@ settings:
         description: "Cambios de esquema riesgosos (DROP COLUMN, RENAME, ALTER COLUMN), exportar registros de auditoría y acciones privilegiadas"
       admin_destructive:
         label: "Administración (destructiva)"
-        description: "DROP TABLE, DROP DATABASE, TRUNCATE TABLE y otros cambios de esquema irreversibles"
+        description: "DROP TABLE, DROP DATABASE y otros cambios de esquema irreversibles"
     group:
       policy: "Política"
       role: "Rol"
