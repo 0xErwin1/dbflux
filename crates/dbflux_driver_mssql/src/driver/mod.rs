@@ -281,14 +281,17 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         dbflux_core::SslModeOption {
             id: "off",
             label: "off",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "on",
             label: "on (accept self-signed)",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "required",
             label: "required (validate cert)",
+            verifies: dbflux_core::ServerVerification::CertificateAndHost,
         },
     ]),
     ssl_cert_fields: Some(dbflux_core::SslCertFields {
@@ -6063,6 +6066,30 @@ fn dependents_from_rows(rows: Vec<(String, String, String)>) -> Vec<dbflux_core:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssl_modes_declare_what_they_verify() {
+        use dbflux_core::ServerVerification as V;
+
+        let metadata = &*super::METADATA;
+        let declared: Vec<_> = metadata
+            .ssl_modes
+            .into_iter()
+            .flatten()
+            .map(|mode| (mode.id, mode.verifies))
+            .collect();
+
+        assert_eq!(
+            declared,
+            [
+                ("off", V::Unverified),
+                ("on", V::Unverified),
+                ("required", V::CertificateAndHost),
+            ],
+            "{}",
+            metadata.id
+        );
+    }
+
     #[test]
     fn mssql_declares_bracket_quoted_identifiers_for_check_conditions() {
         use dbflux_core::SqlDialect as _;

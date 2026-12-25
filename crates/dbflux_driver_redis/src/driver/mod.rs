@@ -306,14 +306,17 @@ pub static REDIS_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMet
         dbflux_core::SslModeOption {
             id: "off",
             label: "off",
+            verifies: dbflux_core::ServerVerification::Unencrypted,
         },
         dbflux_core::SslModeOption {
             id: "on",
             label: "on",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "verify",
             label: "verify",
+            verifies: dbflux_core::ServerVerification::CertificateAndHost,
         },
     ]),
     ssl_cert_fields: Some(dbflux_core::SslCertFields {
@@ -4547,6 +4550,30 @@ pub(crate) fn redis_first_line_range(query: &str) -> TextPositionRange {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssl_modes_declare_what_they_verify() {
+        use dbflux_core::ServerVerification as V;
+
+        let metadata = &*super::REDIS_METADATA;
+        let declared: Vec<_> = metadata
+            .ssl_modes
+            .into_iter()
+            .flatten()
+            .map(|mode| (mode.id, mode.verifies))
+            .collect();
+
+        assert_eq!(
+            declared,
+            [
+                ("off", V::Unencrypted),
+                ("on", V::Unverified),
+                ("verify", V::CertificateAndHost),
+            ],
+            "{}",
+            metadata.id
+        );
+    }
+
     use super::*;
     use dbflux_core::{
         DatabaseCategory, DbDriver, KeySetRequest, MutationRequest, QueryLanguage,

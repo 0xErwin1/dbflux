@@ -27,6 +27,7 @@ mod validate;
 
 pub mod author;
 pub mod bytes;
+pub mod derivation;
 pub mod encoding;
 pub mod enrollment;
 pub mod error;
@@ -44,7 +45,9 @@ pub mod suite;
 mod test_support;
 
 pub use author::Author;
-pub use bytes::{Challenge, Ciphertext, Hash, Nonce, PublicKey, Signature, WrappedKey};
+pub use bytes::{
+    Challenge, Ciphertext, Hash, KeyCommitment, Nonce, PublicKey, Signature, WrappedKey,
+};
 pub use enrollment::{
     DeviceName, DeviceSystem, EnrollmentCode, EnrollmentKind, EnrollmentReply, EnrollmentRequest,
     SealedEnrollment, SpaceHeads,

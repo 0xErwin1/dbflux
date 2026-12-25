@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use dbflux_sync_protocol::{
-    AccountId, DeviceId, Hash, Head, KeyId, KeyPurpose, SpaceEntry, SpaceId, SpaceOp,
+    AccountId, DeviceId, Hash, Head, KeyCommitment, KeyId, KeyPurpose, SpaceEntry, SpaceId, SpaceOp,
 };
 
 use crate::{
@@ -22,6 +22,7 @@ struct Applied {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Introduced {
     purpose: KeyPurpose,
+    commitment: KeyCommitment,
     seq: u64,
     /// `identity_seq` of the entry that introduced the key.
     identity_seq: u64,
@@ -207,7 +208,11 @@ impl SpaceChain {
         match entry.op {
             // `validate` allows `create` at seq 1 and nowhere else.
             SpaceOp::Create {} => {}
-            SpaceOp::IntroduceKey { key_id, purpose } => {
+            SpaceOp::IntroduceKey {
+                key_id,
+                purpose,
+                commitment,
+            } => {
                 if self.introduced.contains_key(&key_id) {
                     return Err(Error::KeyIdReused { seq, key_id });
                 }
@@ -218,6 +223,7 @@ impl SpaceChain {
 
                 let key = Introduced {
                     purpose,
+                    commitment,
                     seq,
                     identity_seq: entry.author.identity_seq,
                     retired: None,
@@ -384,6 +390,12 @@ impl SpaceChain {
         self.introduced
             .values()
             .any(|key| key.purpose == KeyPurpose::RecordIds && key.seq <= seq)
+    }
+
+    /// What the entry that introduced `key_id` committed to. The chain cannot
+    /// check it: whoever unwraps the key compares it (README "Key commitment").
+    pub fn key_commitment(&self, key_id: &KeyId) -> Option<KeyCommitment> {
+        self.introduced.get(key_id).map(|key| key.commitment)
     }
 
     /// The `identity_seq` of the entry that introduced `key_id`.

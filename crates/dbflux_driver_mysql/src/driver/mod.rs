@@ -181,22 +181,27 @@ pub static MYSQL_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMet
         dbflux_core::SslModeOption {
             id: "DISABLED",
             label: "disabled",
+            verifies: dbflux_core::ServerVerification::Unencrypted,
         },
         dbflux_core::SslModeOption {
             id: "PREFERRED",
             label: "preferred",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "REQUIRED",
             label: "required",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "VERIFY_CA",
             label: "verify-ca",
+            verifies: dbflux_core::ServerVerification::Certificate,
         },
         dbflux_core::SslModeOption {
             id: "VERIFY_IDENTITY",
             label: "verify-identity",
+            verifies: dbflux_core::ServerVerification::CertificateAndHost,
         },
     ]),
     ssl_cert_fields: Some(dbflux_core::SslCertFields {
@@ -350,22 +355,27 @@ pub static MARIADB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
         dbflux_core::SslModeOption {
             id: "DISABLED",
             label: "disabled",
+            verifies: dbflux_core::ServerVerification::Unencrypted,
         },
         dbflux_core::SslModeOption {
             id: "PREFERRED",
             label: "preferred",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "REQUIRED",
             label: "required",
+            verifies: dbflux_core::ServerVerification::Unverified,
         },
         dbflux_core::SslModeOption {
             id: "VERIFY_CA",
             label: "verify-ca",
+            verifies: dbflux_core::ServerVerification::Certificate,
         },
         dbflux_core::SslModeOption {
             id: "VERIFY_IDENTITY",
             label: "verify-identity",
+            verifies: dbflux_core::ServerVerification::CertificateAndHost,
         },
     ]),
     ssl_cert_fields: Some(dbflux_core::SslCertFields {
@@ -5579,6 +5589,33 @@ fn resolve_write_privilege(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssl_modes_declare_what_they_verify() {
+        use dbflux_core::ServerVerification as V;
+
+        for metadata in [&*super::MYSQL_METADATA, &*super::MARIADB_METADATA] {
+            let declared: Vec<_> = metadata
+                .ssl_modes
+                .into_iter()
+                .flatten()
+                .map(|mode| (mode.id, mode.verifies))
+                .collect();
+
+            assert_eq!(
+                declared,
+                [
+                    ("DISABLED", V::Unencrypted),
+                    ("PREFERRED", V::Unverified),
+                    ("REQUIRED", V::Unverified),
+                    ("VERIFY_CA", V::Certificate),
+                    ("VERIFY_IDENTITY", V::CertificateAndHost),
+                ],
+                "{}",
+                metadata.id
+            );
+        }
+    }
+
     #[test]
     fn use_database_statement_escapes_backticks() {
         assert_eq!(

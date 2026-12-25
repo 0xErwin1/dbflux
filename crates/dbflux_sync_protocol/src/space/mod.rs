@@ -2,7 +2,7 @@
 
 use crate::{
     author::Author,
-    bytes::{Hash, Signature},
+    bytes::{Hash, KeyCommitment, Signature},
     encoding::{Writer, labels},
     error::Error,
     ids::{KeyId, SpaceId},
@@ -27,6 +27,7 @@ object_enum! {
         IntroduceKey {
             key_id: KeyId,
             purpose: KeyPurpose,
+            commitment: KeyCommitment,
         },
         RetireKey {
             key_id: KeyId,
@@ -38,10 +39,15 @@ impl SpaceOp {
     fn write(&self, writer: &mut Writer) {
         match self {
             SpaceOp::Create {} => writer.tag(1),
-            SpaceOp::IntroduceKey { key_id, purpose } => {
+            SpaceOp::IntroduceKey {
+                key_id,
+                purpose,
+                commitment,
+            } => {
                 writer.tag(2);
                 writer.uuid(key_id.as_uuid());
                 writer.u8(purpose.id());
+                writer.fixed(commitment.as_bytes());
             }
             SpaceOp::RetireKey { key_id } => {
                 writer.tag(3);

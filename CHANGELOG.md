@@ -4,9 +4,15 @@ All notable changes to DBFlux will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+* **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
+
 ### Fixed
 
 - The Linux installer now stops when it cannot verify the release signature (no `gpg`, no signature file, or no signing key) instead of warning and installing anyway. `--skip-verify` installs without the check; `--skip-gpg-verify` still works
+- S3: opening an object in an external application uses a private folder and a safe file name, no longer goes through the Windows command interpreter, and refuses files the system would run as programs
+- Export and import: a schema or table name can no longer place an exported file outside the chosen folder or overwrite another table's file, and a manifest entry that is not a plain file name is refused. That includes the few exports made on Linux from tables whose name has a `\`, or a `:` after a single letter
 
 ### Security
 

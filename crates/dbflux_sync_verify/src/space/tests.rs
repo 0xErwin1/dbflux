@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use dbflux_sync_protocol::{AccountId, Hash, Head, KeyPurpose, SpaceEntry, SpaceOp};
+use dbflux_sync_protocol::{AccountId, Hash, Head, KeyCommitment, KeyPurpose, SpaceEntry, SpaceOp};
 
 use super::SpaceChain;
 use crate::{
@@ -8,8 +8,8 @@ use crate::{
     error::{Error, Subject},
     test_support::{
         By, IDS_KEY, LAPTOP, NEW_KEY, PHONE, RECORDS_KEY, TABLET, World, account, add, append,
-        author, claiming, cutoff, genesis_entry, head_after, introduce, key_id, new_space_entries,
-        retire, space_entry, space_id, uuid,
+        author, claiming, commitment, cutoff, genesis_entry, head_after, introduce, key_id,
+        new_space_entries, retire, space_entry, space_id, uuid,
     },
 };
 
@@ -492,4 +492,52 @@ fn the_lists_a_rotation_needs() {
         crate::test_support::retire(NEW_KEY),
     );
     assert_eq!(world.space.newest_records_key(6), None);
+}
+
+#[test]
+fn a_reader_is_given_the_commitment_of_each_introduced_key() {
+    let mut world = World::new();
+
+    for key in [RECORDS_KEY, IDS_KEY] {
+        assert_eq!(
+            world.space.key_commitment(&key_id(key)),
+            Some(commitment(key))
+        );
+    }
+    assert_eq!(world.space.key_commitment(&key_id(NEW_KEY)), None);
+
+    world.space_op(LAPTOP, introduce(NEW_KEY, KeyPurpose::Records));
+    world.space_op(LAPTOP, retire(RECORDS_KEY));
+
+    assert_eq!(
+        world.space.key_commitment(&key_id(NEW_KEY)),
+        Some(commitment(NEW_KEY))
+    );
+    assert_eq!(
+        world.space.key_commitment(&key_id(RECORDS_KEY)),
+        Some(commitment(RECORDS_KEY))
+    );
+}
+
+#[test]
+fn a_changed_commitment_breaks_the_signature_and_the_hash() {
+    let world = World::new();
+    let entry = world.next_space(LAPTOP, introduce(NEW_KEY, KeyPurpose::Records));
+    let mut changed = entry.clone();
+    let SpaceOp::IntroduceKey { commitment, .. } = &mut changed.op else {
+        unreachable!("built as introduce_key")
+    };
+    let mut bytes = *commitment.as_bytes();
+    bytes[31] ^= 1;
+    *commitment = KeyCommitment::new(bytes);
+
+    assert_ne!(head_after(&changed), head_after(&entry));
+    assert_rejected(
+        &world,
+        &[changed],
+        Error::BadSignature {
+            subject: SUBJECT,
+            seq: 4,
+        },
+    );
 }

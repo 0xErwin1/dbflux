@@ -22,6 +22,7 @@ dbflux_byte_source.workspace = true
 dbflux_spreadsheet.workspace = true
 quick-xml.workspace = true
 thiserror = "2"
+unicode-normalization = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 csv.workspace = true

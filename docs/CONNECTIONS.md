@@ -124,6 +124,21 @@ connections, with **Quit anyway** in place of **Disconnect anyway**.
 
 ---
 
+## TLS modes and server verification
+
+Encrypting a connection does not by itself prove which server answered. What each mode does:
+
+| Driver | Encrypted, certificate and host name checked | Certificate checked, host name not | Server not checked, encryption not guaranteed | Unencrypted |
+|---|---|---|---|---|
+| PostgreSQL, Redshift | `verify-full` | `verify-ca` | `allow`, `prefer`, `require` | `disable` |
+| MySQL, MariaDB | `verify-identity` | `verify-ca` | `preferred`, `required` | `disabled` |
+| SQL Server | `required (validate cert)` | — | `off`, `on (accept self-signed)` | — |
+| MongoDB, Redis | `verify` | — | `on` | `off` |
+
+`allow`, `prefer` and `preferred` fall back to plain text when TLS cannot be negotiated. SQL Server `off` encrypts only the sign-in, unless the server forces encryption. A new connection in the Connection Manager starts at the first mode of its list (`disable`, `disabled` or `off`).
+
+When the host is not this machine and the selected mode does not check both, the Connection Manager says so under **SSL mode** and names the mode that does. It does not change the mode for you. No line appears in Connection URI mode, with a value source other than Literal for the host, or over an SSH tunnel, proxy or SSM, because the form cannot tell there what the driver will verify.
+
 ## SSH tunnels
 
 You can use an SSH tunnel in two ways:

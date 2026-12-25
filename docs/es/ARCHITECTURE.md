@@ -618,6 +618,7 @@ crates/
     src/sql.rs              # SQL DDL export: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (same 3 scopes)
   dbflux_sync_protocol/      # Contrato de transporte de la función experimental de sincronización (mensajes, codificación canónica, vectores de prueba); la aplicación todavía no lo usa
   dbflux_sync_verify/        # Verificación de las reglas de varios mensajes de ese contrato (cadenas, feed, envoltorios de claves) con sus hashes y firmas; la aplicación todavía no lo usa
+  dbflux_sync_crypto/        # Cifrado y claves de ese contrato (claves de dispositivo y de espacio, frase de recuperación, registros, envoltorios de claves, alta de dispositivos); la aplicación todavía no lo usa
   dbflux_test_support/       # Docker containers and fixtures for integration tests
     src/containers.rs       # Docker container lifecycle (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # Test fixture helpers

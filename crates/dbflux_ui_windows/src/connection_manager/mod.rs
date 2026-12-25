@@ -11,6 +11,7 @@ mod render;
 mod render_driver_select;
 mod render_tabs;
 mod ssh_test;
+mod tls_notice;
 
 pub use export_modal::{ExportBundleModal, ExportBundleModalEvent, ExportTarget};
 
