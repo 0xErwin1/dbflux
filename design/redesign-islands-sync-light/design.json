@@ -61,9 +61,9 @@
     {
       "file": "09-isl-light-revoke-device.html",
       "title": "Revoke a device, or turn sync off here",
-      "tradeoff": "The extra questions appear only when the device added others or set the words; up to three dialogs to revoke one device.",
+      "tradeoff": "The extra question appears only when the device added others; up to two dialogs to revoke one device.",
       "width": 1360,
-      "height": 3014
+      "height": 2684
     },
     {
       "file": "10-isl-light-revoked.html",
@@ -82,16 +82,9 @@
     {
       "file": "12-isl-light-change-words.html",
       "title": "Change the 24 words",
-      "tradeoff": "Rotating keys is an opt-in checkbox rather than automatic.",
-      "width": 1360,
-      "height": 1855
-    },
-    {
-      "file": "12b-isl-light-change-words-present-first.html",
-      "title": "Change the 24 words, present words first (proposal)",
       "tradeoff": "A device alone cannot replace the words, but someone who lost them must start a new account.",
       "width": 1600,
-      "height": 2646
+      "height": 2625
     },
     {
       "file": "13-isl-light-editor-offline.html",
