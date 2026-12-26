@@ -31,7 +31,7 @@ fn closing_goes_by_what_is_saved_and_not_by_what_the_value_remembers() {
     sent.revocation.as_mut().unwrap().sent = Some(world.state().identity.head().seq + 1);
     laptop.flows.save(&base, &sent).unwrap();
 
-    let forgot = revoking.close(&laptop.pulled(&world)).unwrap();
+    let forgot = close(&world, &laptop, revoking).unwrap();
 
     assert!(!forgot, "a sent revocation was forgotten");
     assert!(pending(&world, &laptop));
@@ -67,7 +67,7 @@ fn a_refused_entry_does_not_hide_an_earlier_one_that_got_no_answer() {
     run(&world, &laptop, &mut revoking).unwrap_err();
     world.honest_again();
 
-    assert!(!revoking.close(&laptop.pulled(&world)).unwrap());
+    assert!(!close(&world, &laptop, revoking).unwrap());
 
     let entry = late.lock().unwrap().take().unwrap();
     world.state().apply_identity(entry);
@@ -165,7 +165,9 @@ fn values_of_a_forgotten_account_write_nothing_into_the_next_one() {
         rotating.run(&mut replica, &mut session, |_| {}).map(drop),
         rotating.close().map(drop),
         revoking.run(&mut replica, &mut session).map(drop),
-        revoking.close(&replica).map(drop),
+        revoking
+            .close(&mut replica, &mut laptop.session(&world))
+            .map(drop),
         adding.run(&mut replica, &mut session).map(drop),
     ];
 

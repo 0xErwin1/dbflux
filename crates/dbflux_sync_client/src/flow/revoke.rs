@@ -20,7 +20,9 @@
 //!
 //! A server can store an entry whose answer never arrived, so a revocation that
 //! was sent and not refused is forgotten only once the chain is past its place.
-//! A refused one can be cancelled.
+//! A refused one can be cancelled. While the decision is saved, this device
+//! passes the target no key, so a cancel passes it the ones it missed: see
+//! [`Revoking::close`].
 //!
 //! A run is bounded. If others wrote while it ran, it ends in
 //! [`FlowError::StillChanging`] and is run again: a target that writes is held
@@ -40,12 +42,12 @@ use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FlowError, Host, LostKey, Member, Running,
+    FlowError, Host, LostKey, Member, Notice, Running,
     build::identity_entry,
     change::by_space,
     pull,
     rotate::all_heads,
-    wrap::{held_keys, wrap_before_revoking},
+    wrap::{held_keys, wrap_before_revoking, wrap_held_back},
 };
 use crate::{
     client::IdentityAppend,
@@ -97,7 +99,8 @@ pub struct Revoked {
     /// What the chain orders, which another device may have decided.
     pub wipe: bool,
     pub left: Left,
-    /// Keys that are not retired and this device cannot open.
+    /// Keys that are not retired and this device cannot open. Also saved as a
+    /// [`Notice::KeysNotOpened`].
     pub unopened: Vec<LostKey>,
 }
 
@@ -130,9 +133,7 @@ impl Asking {
             if saved.revocation.is_some() {
                 return Err(FlowError::RevocationPending);
             }
-            saved
-                .approval
-                .take_if(|approval| approval.device.device_id == record.target);
+            saved.end_approval(|approval| approval.device.device_id == record.target);
             saved.revocation = Some(record.clone());
             Ok(())
         })?;
@@ -156,6 +157,7 @@ pub fn start<S: CopyStore>(
 ) -> Result<Asking, FlowError> {
     let saved = host.saved()?;
     let member = saved.staying()?;
+    Host::require_own(member, replica, session)?;
     if target == member.device_id {
         return Err(FlowError::OwnDevice);
     }
@@ -244,15 +246,20 @@ impl Revoking {
     }
 
     /// Goes on until the verified chain has the revocation. After an error, run
-    /// it again. While the person is asked about [`FlowError::KeysNotHeld`],
-    /// running it again every 20 seconds keeps the server holding the writes of
-    /// the target.
+    /// it again. A value that ended gives [`FlowError::AlreadyRevoked`]. While
+    /// the person is asked about [`FlowError::KeysNotHeld`], running it again
+    /// every 20 seconds keeps the server holding the writes of the target.
     pub fn run<S: CopyStore>(
         &mut self,
         replica: &mut Replica<S>,
         session: &mut Session,
     ) -> Result<Revoked, FlowError> {
         self.host.saved_for(self.member)?;
+        Host::require_own(self.member, replica, session)?;
+        // Its end again would bring back what was shown and closed since.
+        if self.running.is_none() {
+            return Err(FlowError::AlreadyRevoked);
+        }
         let keys = self.host.member_keys(self.member)?;
         let mut naming = Naming {
             missing: Vec::new(),
@@ -473,6 +480,12 @@ impl Revoking {
         self.host.update_member(self.member, |saved| {
             saved.revocation.take_if(|held| held.target == target);
             saved.rotation.get_or_insert_default().account(seq);
+            if !unopened.is_empty() {
+                saved.tell(Notice::KeysNotOpened {
+                    account_id: self.member.account_id,
+                    keys: unopened.clone(),
+                });
+            }
             Ok(())
         })?;
         self.running = None;
@@ -490,20 +503,41 @@ impl Revoking {
         self.record.given_up.append(&mut self.told);
     }
 
-    /// Forgets the revocation, if it cannot happen any more without a new run:
-    /// nothing that was sent may still be stored, or `replica` is past its
-    /// place. `false` if it stays saved.
-    pub fn close<S: CopyStore>(self, replica: &Replica<S>) -> Result<bool, FlowError> {
-        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+    /// Cancels the revocation, if it cannot happen any more without a new run:
+    /// nothing that was sent may still be stored, or the chain is past its
+    /// place. `false` if it stays saved, also when another device revoked the
+    /// target meanwhile: [`Revoking::run`] then ends it.
+    ///
+    /// The target stays a device of the account, so it is first given the keys
+    /// that were kept from it while the decision was saved. The decision is
+    /// forgotten last: after an error it is still saved, and this is done again.
+    pub fn close<S: CopyStore>(
+        self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+    ) -> Result<bool, FlowError> {
+        let saved = self.host.saved_for(self.member)?;
+        Host::require_own(self.member, replica, session)?;
         let target = self.record.target;
-        let in_chain = identity.revocation(&target).is_some();
-        let head = identity.head().seq;
+        // What is saved says what was sent, not what this value remembers.
+        let Some(held) = saved.revocation.filter(|held| held.target == target) else {
+            return Ok(true);
+        };
+        pull(replica, session)?;
+        if !cancellable(replica, target)?(held.sent) {
+            return Ok(false);
+        }
+        let keys = self.host.member_keys(self.member)?;
+        wrap_held_back(self.member, &keys, target, replica, session)?;
+        // Another device may have revoked the target meanwhile: no cancel then.
+        pull(replica, session)?;
+        let over = cancellable(replica, target)?;
+
         let mut stays = false;
         self.host.update_member(self.member, |saved| {
-            // What is saved says what was sent, not what this value remembers.
-            saved.revocation.take_if(|held| {
-                held.target == target && !in_chain && held.sent.is_none_or(|seq| head >= seq)
-            });
+            saved
+                .revocation
+                .take_if(|held| held.target == target && over(held.sent));
             stays = saved
                 .revocation
                 .as_ref()
@@ -513,6 +547,19 @@ impl Revoking {
 
         Ok(!stays)
     }
+}
+
+/// By the chain of `replica`: whether it does not revoke `target` and, for an
+/// entry sent at that seq, is past its place.
+fn cancellable<S: CopyStore>(
+    replica: &Replica<S>,
+    target: DeviceId,
+) -> Result<impl Fn(Option<u64>) -> bool + use<S>, FlowError> {
+    let identity = replica.identity().ok_or(FlowError::NotMember)?;
+    let in_chain = identity.revocation(&target).is_some();
+    let head = identity.head().seq;
+
+    Ok(move |sent: Option<u64>| !in_chain && sent.is_none_or(|seq| head >= seq))
 }
 
 fn names(listed: &[SpaceKeys], key: &LostKey) -> bool {

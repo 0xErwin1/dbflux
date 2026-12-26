@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Enrolling, FlowError, Host, LostKey, Member, Running,
+    Enrolling, FlowError, Host, LostKey, Member, Notice, Running,
     build::{Wrapper, add_device, author, identity_entry},
     keys::{Opener, open_keys},
     pull,
@@ -205,7 +205,11 @@ impl Recovering {
             self.save(&record)?;
             self.phrase = None;
         }
-        self.host.finish(member)?;
+        let notice = (!record.unopened.is_empty()).then(|| Notice::KeysNotOpened {
+            account_id: member.account_id,
+            keys: record.unopened.clone(),
+        });
+        self.host.finish(member, notice)?;
 
         Ok(Recovered {
             member,
@@ -222,9 +226,14 @@ impl Recovering {
             return Ok(None);
         };
         let (member, added) = (record.member, record.entry.is_some());
-        self.drop_record(member, copy)?;
+        let added = added.then_some(member.device_id);
+        let notice = added.map(|device_id| Notice::RecoveryAbandoned {
+            account_id: member.account_id,
+            device_id,
+        });
+        self.drop_record(member, copy, notice)?;
 
-        Ok(added.then_some(member.device_id))
+        Ok(added)
     }
 
     /// The saved record, or a new one when none is saved. One whose keys never
@@ -234,14 +243,19 @@ impl Recovering {
             if record.entry.is_some() || !self.host.keys_are_gone(record.member)? {
                 return Ok(record.clone());
             }
-            self.drop_record(record.member, copy)?;
+            self.drop_record(record.member, copy, None)?;
         }
 
         self.begin(copy)
     }
 
-    fn drop_record(&mut self, member: Member, copy: &impl CopyStore) -> Result<(), FlowError> {
-        self.host.forget(&self.host.key_of(member), copy)?;
+    fn drop_record(
+        &mut self,
+        member: Member,
+        copy: &impl CopyStore,
+        notice: Option<Notice>,
+    ) -> Result<(), FlowError> {
+        self.host.forget(&self.host.key_of(member), copy, notice)?;
         self.record = None;
         self.running = None;
 
@@ -282,7 +296,7 @@ impl Recovering {
 
         if let Err(error) = self.host.keep_keys(&self.host.key_of(record.member), &keys) {
             // If this fails too, the record stays and keeps naming the keys.
-            self.drop_record(record.member, copy)?;
+            self.drop_record(record.member, copy, None)?;
             return Err(error);
         }
 

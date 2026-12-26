@@ -5,6 +5,7 @@
     clippy::indexing_slicing
 )]
 
+mod binding;
 mod blocked;
 mod pushing;
 mod reading;

@@ -18,6 +18,9 @@
 //! Without a restart, the same value is run again: what the server may have
 //! stored is sent again byte for byte, or found in the chain and not repeated.
 //!
+//! A save that forgets a flow also saves what the person has to act on because
+//! of it, as a [`Notice`]: see [`Saved::notices`].
+//!
 //! A flow is saved before its keys are stored, and both before a request that
 //! needs them. An entry of the keyring that does not import counts as gone.
 //!
@@ -62,6 +65,10 @@
 //! ## Approve
 //!
 //! One approval is saved at a time.
+//!
+//! A value of an approval that was started before an approval ended does
+//! nothing: it gets [`FlowError::ApprovalStopped`], and the person starts over
+//! with the code.
 //!
 //! A second device under the code of a saved approval stops it, and names the
 //! first one, also while its addition is on its way: a kept reply is sent only
@@ -124,7 +131,7 @@
 //! | At a commit | what is old | some records under the new key | Reads the feed, seals again what is still under an old key. The same run does so after a commit that did not arrive, with half as much |
 //! | At the retiring of a key | what is old | the key retired or not | Retires it if it is not |
 //! | At the wraps at the end | what is old | every key replaced | Passes the wraps again |
-//! | After the end | nothing, or what could not be done | all | Nothing, or tries the old keys that are left |
+//! | After the end | nothing, or what could not be done until it is closed | all | Nothing, or tries the old keys that are left |
 //!
 //! ## Revoke
 //!
@@ -140,7 +147,9 @@
 //! | Saved, at the entry | the decision, the entry's seq | maybe the revocation | Pulls: done if the chain has it, else signs again with new cutoffs |
 //! | The entry was refused | the decision, and the seq of an earlier unanswered one | nothing of this one | Signs again |
 //! | After the chain has it | the decision, or the rotation | revoked | One save forgets the decision and makes the rotation due. [`revoke::left_by`] says again what the device left |
-//! | [`revoke::Revoking::close`] | nothing, or the decision while an unanswered entry may still be stored | unchanged | The same |
+//! | [`revoke::Revoking::close`], cut | the decision | maybe some wraps to the target | [`revoke::resumed`] gives it: cancel or run it again |
+//! | [`revoke::Revoking::close`], overtaken by a revocation of the target | the decision | revoked | [`revoke::resumed`] gives it: run it to its end |
+//! | [`revoke::Revoking::close`] | nothing, or the decision while an unanswered entry may still be stored | the wraps the target missed | The same |
 //!
 //! ## Turn off
 //!
@@ -177,6 +186,7 @@ pub mod create;
 pub mod join;
 mod keys;
 pub mod leave;
+mod notice;
 pub mod recover;
 mod resume;
 pub mod revoke;
@@ -206,6 +216,7 @@ use crate::{
 };
 
 pub use keys::{KeyFault, LostKey};
+pub use notice::Notice;
 pub use resume::{Resumed, resume};
 pub(crate) use running::Running;
 
@@ -242,6 +253,10 @@ pub enum FlowError {
     StillChanging,
     #[error("another approval is not finished")]
     ApprovalPending,
+    /// An approval was closed or ended since this one was started: enter the
+    /// code again.
+    #[error("an approval was ended meanwhile: enter the code again")]
+    ApprovalStopped,
     /// A change of the words is saved and its outcome is not known: its
     /// present words and its new ones are both to be kept, which a second
     /// window says too. See [`change::resumed`].
@@ -404,6 +419,7 @@ impl FlowError {
             )
             | Self::NeedsInvite
             | Self::NeedsPhrase
+            | Self::ApprovalStopped
             | Self::NoRequest
             | Self::NotThisCode
             | Self::WordsRefused
@@ -468,6 +484,9 @@ pub struct Saved {
     pub(crate) member: Option<Member>,
     pub(crate) enrolling: Option<Enrolling>,
     pub(crate) approval: Option<ApprovalRecord>,
+    /// Counts the approvals that ended, so that a value made before one of them
+    /// did takes none up again.
+    pub(crate) approvals_ended: u64,
     pub(crate) change: Option<change::ChangeRecord>,
     /// Changes closed before their outcome: see [`change`].
     pub(crate) stopped: Vec<change::ChangeRecord>,
@@ -477,6 +496,8 @@ pub struct Saved {
     pub(crate) revocation: Option<revoke::RevocationRecord>,
     /// This device is deleting what it has of the account: see [`leave`].
     pub(crate) leaving: bool,
+    /// What the person was not yet shown: see [`Saved::notices`].
+    pub(crate) notices: Vec<Notice>,
 }
 
 impl Saved {
@@ -501,6 +522,17 @@ impl Saved {
         }
 
         Ok(())
+    }
+
+    /// Gives the device of the approval it ended.
+    pub(crate) fn end_approval(
+        &mut self,
+        ends: impl FnOnce(&ApprovalRecord) -> bool,
+    ) -> Option<DeviceId> {
+        let ended = self.approval.take_if(|approval| ends(approval))?;
+        self.approvals_ended += 1;
+
+        Some(ended.device.device_id)
     }
 
     /// The request of an approval that was not finished, and the device it may
@@ -690,6 +722,29 @@ impl Host {
         Ok(saved)
     }
 
+    /// What a flow reads through them says what is done only when both are the
+    /// member's own. Every public call that takes them runs it.
+    pub(crate) fn require_own<S: CopyStore>(
+        member: Member,
+        replica: &Replica<S>,
+        session: &Session,
+    ) -> Result<(), FlowError> {
+        if !replica.is_of(member.account_id, member.device_id) {
+            return Err(FlowError::NotMember);
+        }
+
+        Self::require_own_session(member, session)
+    }
+
+    /// [`Host::require_own`] for a call that takes no replica.
+    pub(crate) fn require_own_session(member: Member, session: &Session) -> Result<(), FlowError> {
+        if !session.is_of(member.account_id, member.device_id) {
+            return Err(FlowError::NotMember);
+        }
+
+        Ok(())
+    }
+
     /// [`Host::update`] for a flow of a member: it writes nothing into a store
     /// whose member is another one or none.
     pub(crate) fn update_member(
@@ -720,6 +775,7 @@ impl Host {
             || saved.rotation.is_some()
             || saved.revocation.is_some()
             || saved.leaving;
+        // Notices alone belong to no release channel: they keep none out.
         saved.channel = holds.then(|| self.channel.clone());
 
         Ok(self.store.save(&base, &saved)?)
@@ -767,14 +823,19 @@ impl Host {
         })
     }
 
-    /// The flow ended well: from now on this device is a member.
-    pub(crate) fn finish(&self, member: Member) -> Result<(), FlowError> {
+    /// The flow ended well: from now on this device is a member. `notice` is
+    /// saved with it, once: not when the flow had ended before.
+    pub(crate) fn finish(&self, member: Member, notice: Option<Notice>) -> Result<(), FlowError> {
         self.update(|saved| {
             if saved.member != Some(member) && !holds_flow(saved, member.device_id) {
                 return Err(FlowError::InProgress);
             }
+            let ends = holds_flow(saved, member.device_id);
             saved.member = Some(member);
             saved.enrolling = None;
+            if let Some(notice) = notice.filter(|_| ends) {
+                saved.tell(notice);
+            }
             Ok(())
         })
     }
@@ -782,8 +843,13 @@ impl Host {
     /// Drops a flow that will not end: its keys, then the copy, then its
     /// record, so that what is left after a failure is still named by the
     /// record. A member is never dropped, and the copy of another flow is left
-    /// alone.
-    pub(crate) fn forget(&self, key: &KeyRef, copy: &impl CopyStore) -> Result<(), FlowError> {
+    /// alone. `notice` is saved by the save that drops the record.
+    pub(crate) fn forget(
+        &self,
+        key: &KeyRef,
+        copy: &impl CopyStore,
+        notice: Option<Notice>,
+    ) -> Result<(), FlowError> {
         let saved = self.saved()?;
         let device_id = key.device_id();
         if saved
@@ -799,6 +865,9 @@ impl Host {
             self.update(|saved| {
                 if holds_flow(saved, device_id) {
                     saved.enrolling = None;
+                    if let Some(notice) = notice {
+                        saved.tell(notice);
+                    }
                 }
                 Ok(())
             })?;

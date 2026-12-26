@@ -15,7 +15,7 @@ use crate::{
     copy::CopyStore,
     error::{ApiError, Moved, Refusal, ServerFault},
     flow::{
-        FlowError, LostKey,
+        FlowError, Host, LostKey,
         build::{author, commit_push, push_bytes, signed_record},
         pull,
         wrap::Held,
@@ -274,6 +274,7 @@ impl Records {
             changes,
             size,
         } = outgoing;
+        Host::require_own(self.member, replica, session)?;
         self.still_allowed(replica, pending.space_id, &push)?;
 
         if let Err(error) = session.push(pending.space_id, &push) {

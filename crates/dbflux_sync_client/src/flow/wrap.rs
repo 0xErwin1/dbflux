@@ -39,6 +39,7 @@ pub fn wrap_missing<S: CopyStore>(
     session: &mut Session,
 ) -> Result<Vec<LostKey>, FlowError> {
     let member = host.saved()?.staying()?;
+    Host::require_own(member, replica, session)?;
     let keys = host.member_keys(member)?;
 
     for _ in 1..ROUNDS {
@@ -127,6 +128,49 @@ fn put_wraps<S: CopyStore>(
         return Ok(());
     };
     session.put_key_wraps(space_id, &writer.wrap_all(space, keys, recipient)?)?;
+
+    Ok(())
+}
+
+/// Every key this device holds, to `target`, which was passed none while its
+/// revocation was saved. The caller has pulled, and the chain does not revoke
+/// it.
+pub(crate) fn wrap_held_back<S: CopyStore>(
+    member: Member,
+    keys: &DeviceKeys,
+    target: DeviceId,
+    replica: &mut Replica<S>,
+    session: &mut Session,
+) -> Result<(), FlowError> {
+    for round in 1.. {
+        let held = held_keys(replica, session, member.device_id, keys)?;
+        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+        let Some(device) = identity
+            .active_devices()
+            .find(|device| device.device_id == target)
+        else {
+            break;
+        };
+        let writer = Wrapper {
+            keys,
+            sender: author(identity, member.device_id),
+        };
+        let recipient = WrapRecipient::Device {
+            account_id: identity.account_id(),
+            device,
+        };
+        let passed = held.opened.iter().try_for_each(|(space_id, opened)| {
+            put_wraps(&writer, replica, session, *space_id, opened, recipient)
+        });
+
+        match passed {
+            // A key was retired meanwhile: the next round sees it.
+            Err(FlowError::Api(ApiError::Refused(Refusal::Rejected))) if round < ROUNDS => {
+                pull(replica, session)?;
+            }
+            passed => return passed,
+        }
+    }
 
     Ok(())
 }

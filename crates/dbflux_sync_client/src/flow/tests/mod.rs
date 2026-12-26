@@ -6,10 +6,12 @@
 )]
 
 mod approve;
+mod binding;
 mod change;
 mod create;
 mod join;
 mod leave;
+mod notices;
 mod outcomes;
 mod recover;
 mod resume;
