@@ -21,15 +21,17 @@ mod property;
 mod simulation;
 mod table;
 
-pub(super) const SPACE: &str = "space-a";
-pub(super) const QUERY: SyncCollection = SyncCollection::SavedSqlQuery;
-pub(super) const SNIPPET: SyncCollection = SyncCollection::Snippet;
+pub(crate) use simulation::Book;
 
-pub(super) fn query_body(name: &str, sql: &str) -> Body {
+pub(crate) const SPACE: &str = "space-a";
+pub(crate) const QUERY: SyncCollection = SyncCollection::SavedSqlQuery;
+pub(crate) const SNIPPET: SyncCollection = SyncCollection::Snippet;
+
+pub(crate) fn query_body(name: &str, sql: &str) -> Body {
     Body::Item(query_content(name, sql))
 }
 
-pub(super) fn query_content(name: &str, sql: &str) -> RecordContent {
+pub(crate) fn query_content(name: &str, sql: &str) -> RecordContent {
     RecordContent::SavedSqlQuery(SavedQueryContent {
         name: name.into(),
         sql: sql.into(),
@@ -38,7 +40,7 @@ pub(super) fn query_content(name: &str, sql: &str) -> RecordContent {
     })
 }
 
-pub(super) fn snippet_content(name: &str, prefix: &str, body: &str) -> RecordContent {
+pub(crate) fn snippet_content(name: &str, prefix: &str, body: &str) -> RecordContent {
     RecordContent::Snippet(SnippetDraft {
         name: name.into(),
         prefix: prefix.into(),
@@ -47,7 +49,7 @@ pub(super) fn snippet_content(name: &str, prefix: &str, body: &str) -> RecordCon
     })
 }
 
-pub(super) fn snippet_body(name: &str, prefix: &str, body: &str) -> Body {
+pub(crate) fn snippet_body(name: &str, prefix: &str, body: &str) -> Body {
     Body::Item(snippet_content(name, prefix, body))
 }
 
@@ -59,7 +61,7 @@ fn record_id(collection: &str, id: &str) -> RecordId {
     RecordId::new(Uuid::from_bytes(bytes))
 }
 
-pub(super) fn raw_record(
+pub(crate) fn raw_record(
     collection: &str,
     id: &str,
     format: u32,
@@ -80,17 +82,17 @@ pub(super) fn raw_record(
     }
 }
 
-pub(super) fn record(id: &str, version: u64, body: &Body) -> Record {
+pub(crate) fn record(id: &str, version: u64, body: &Body) -> Record {
     let bytes = body.encode().expect("encode");
     raw_record(body.collection(), id, FORMAT, version, Some(&bytes))
 }
 
-pub(super) fn tombstone(collection: SyncCollection, id: &str, version: u64) -> Record {
+pub(crate) fn tombstone(collection: SyncCollection, id: &str, version: u64) -> Record {
     raw_record(collection.name(), id, FORMAT, version, None)
 }
 
 /// What storage keeps of the preferences record at `version`.
-pub(super) fn saved_choice(version: i64, body: &Body) -> PreferencesState {
+pub(crate) fn saved_choice(version: i64, body: &Body) -> PreferencesState {
     PreferencesState {
         version,
         digest: body.digest().expect("digest"),
@@ -98,32 +100,32 @@ pub(super) fn saved_choice(version: i64, body: &Body) -> PreferencesState {
     }
 }
 
-pub(super) fn record_of(collection: &str, id: &str) -> String {
+pub(crate) fn record_of(collection: &str, id: &str) -> String {
     record_id(collection, id).to_string()
 }
 
 /// A deterministic generator (xorshift).
-pub(super) struct Dice(pub(super) u64);
+pub(crate) struct Dice(pub(crate) u64);
 
 impl Dice {
-    pub(super) fn below(&mut self, limit: usize) -> usize {
+    pub(crate) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         ((self.0 >> 11) % limit as u64) as usize
     }
 
-    pub(super) fn chance(&mut self, percent: usize) -> bool {
+    pub(crate) fn chance(&mut self, percent: usize) -> bool {
         self.below(100) < percent
     }
 
-    pub(super) fn one<'a>(&mut self, of: &[&'a str]) -> &'a str {
+    pub(crate) fn one<'a>(&mut self, of: &[&'a str]) -> &'a str {
         of[self.below(of.len())]
     }
 }
 
 /// Empties a device, so that one database serves many cases.
-pub(super) fn reset(device: &Device) {
+pub(crate) fn reset(device: &Device) {
     for collection in SyncCollection::ALL {
         device.tracking.disable(collection).expect("disable");
     }
@@ -132,7 +134,7 @@ pub(super) fn reset(device: &Device) {
 }
 
 /// Every item of a device, tracked or not.
-pub(super) fn contents(device: &Device) -> BTreeMap<(SyncCollection, String), RecordContent> {
+pub(crate) fn contents(device: &Device) -> BTreeMap<(SyncCollection, String), RecordContent> {
     SyncCollection::ALL
         .into_iter()
         .flat_map(|kind| device.tracking.rows(kind).expect("rows"))
@@ -141,15 +143,15 @@ pub(super) fn contents(device: &Device) -> BTreeMap<(SyncCollection, String), Re
 }
 
 /// One installation, on its own database.
-pub(super) struct Device {
-    pub(super) runtime: StorageRuntime,
-    pub(super) tracking: ChangeTracking,
-    pub(super) name: &'static str,
+pub(crate) struct Device {
+    pub(crate) runtime: StorageRuntime,
+    pub(crate) tracking: ChangeTracking,
+    pub(crate) name: &'static str,
     ids: u32,
 }
 
 impl Device {
-    pub(super) fn off(name: &'static str) -> Self {
+    pub(crate) fn off(name: &'static str) -> Self {
         let runtime = StorageRuntime::in_memory().expect("runtime");
         let tracking = runtime.change_tracking().expect("tracking");
         let device = Self {
@@ -164,25 +166,25 @@ impl Device {
     }
 
     /// Both kinds on, their first sync finished.
-    pub(super) fn on() -> Self {
+    pub(crate) fn on() -> Self {
         let device = Self::first_sync();
         device.finish_first_sync();
         device
     }
 
-    pub(super) fn first_sync() -> Self {
+    pub(crate) fn first_sync() -> Self {
         let device = Self::off("laptop");
         device.enable();
         device
     }
 
-    pub(super) fn enable(&self) {
+    pub(crate) fn enable(&self) {
         for collection in SyncCollection::ALL {
             self.tracking.enable(SPACE, collection, 0).expect("enable");
         }
     }
 
-    pub(super) fn finish_first_sync(&self) {
+    pub(crate) fn finish_first_sync(&self) {
         let enabled = self.tracking.enabled().expect("enabled");
         self.apply(&RemoteBatch {
             space_id: SPACE.into(),
@@ -194,16 +196,16 @@ impl Device {
         });
     }
 
-    pub(super) fn apply(&self, batch: &RemoteBatch) {
+    pub(crate) fn apply(&self, batch: &RemoteBatch) {
         self.tracking.apply(batch).expect("apply");
     }
 
-    pub(super) fn sql(&self, sql: &str, values: &[&str]) {
+    pub(crate) fn sql(&self, sql: &str, values: &[&str]) {
         let values: Vec<SqlValue> = values.iter().map(|value| SqlValue::from(*value)).collect();
         test_support::execute(&self.runtime, sql, &values).expect("sql");
     }
 
-    pub(super) fn query(&self, id: &str, name: &str, sql: &str) {
+    pub(crate) fn query(&self, id: &str, name: &str, sql: &str) {
         self.sql(
             "INSERT INTO st_saved_queries (id, name, sql, created_at)
              VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z')",
@@ -211,18 +213,18 @@ impl Device {
         );
     }
 
-    pub(super) fn set_sql(&self, id: &str, sql: &str) {
+    pub(crate) fn set_sql(&self, id: &str, sql: &str) {
         self.sql(
             "UPDATE st_saved_queries SET sql = ?2 WHERE id = ?1",
             &[id, sql],
         );
     }
 
-    pub(super) fn delete_query(&self, id: &str) {
+    pub(crate) fn delete_query(&self, id: &str) {
         self.sql("DELETE FROM st_saved_queries WHERE id = ?1", &[id]);
     }
 
-    pub(super) fn snippet(&self, id: &str, name: &str, prefix: &str, body: &str) {
+    pub(crate) fn snippet(&self, id: &str, name: &str, prefix: &str, body: &str) {
         self.sql(
             "INSERT INTO snp_snippets
                  (id, name, prefix, language, body, created_at, updated_at)
@@ -231,7 +233,7 @@ impl Device {
         );
     }
 
-    pub(super) fn built_in(&self, id: &str, prefix: &str) {
+    pub(crate) fn built_in(&self, id: &str, prefix: &str) {
         self.sql(
             "INSERT INTO snp_snippets
                  (id, name, prefix, language, body, builtin_key, created_at, updated_at)
@@ -241,7 +243,7 @@ impl Device {
     }
 
     /// Stores `content` as version `version` of the account.
-    pub(super) fn synced(&self, id: &str, version: i64, content: RecordContent) {
+    pub(crate) fn synced(&self, id: &str, version: i64, content: RecordContent) {
         let digest = Body::Item(content.clone()).digest().expect("digest");
         self.apply(&RemoteBatch {
             space_id: SPACE.into(),
@@ -257,15 +259,15 @@ impl Device {
         });
     }
 
-    pub(super) fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         self.tracking.snapshot(&[]).expect("snapshot")
     }
 
-    pub(super) fn plan_of(&mut self, records: &[Record], unread: &[Unread], position: u64) -> Plan {
+    pub(crate) fn plan_of(&mut self, records: &[Record], unread: &[Unread], position: u64) -> Plan {
         self.plan_with(records, unread, position, true)
     }
 
-    pub(super) fn plan_with(
+    pub(crate) fn plan_with(
         &mut self,
         records: &[Record],
         unread: &[Unread],
@@ -299,14 +301,14 @@ impl Device {
     }
 
     /// Plans and applies, as the engine does.
-    pub(super) fn pull(&mut self, records: &[Record]) -> Plan {
+    pub(crate) fn pull(&mut self, records: &[Record]) -> Plan {
         let plan = self.plan_of(records, &[], 7);
         self.apply(&plan.batch);
         plan
     }
 
     /// `(name, sql)` of each saved query by id.
-    pub(super) fn queries(&self) -> BTreeMap<String, (String, String)> {
+    pub(crate) fn queries(&self) -> BTreeMap<String, (String, String)> {
         self.tracking
             .rows(QUERY)
             .expect("rows")
@@ -319,7 +321,7 @@ impl Device {
     }
 
     /// The prefix of each snippet by id, built-in ones included.
-    pub(super) fn prefixes(&self) -> BTreeMap<String, String> {
+    pub(crate) fn prefixes(&self) -> BTreeMap<String, String> {
         let column = |sql| {
             test_support::query_column(&self.runtime, sql, &[])
                 .expect("column")
@@ -337,7 +339,7 @@ impl Device {
             .collect()
     }
 
-    pub(super) fn dirty(&self, collection: SyncCollection, id: &str) -> bool {
+    pub(crate) fn dirty(&self, collection: SyncCollection, id: &str) -> bool {
         self.tracking
             .state(collection, id)
             .expect("state")

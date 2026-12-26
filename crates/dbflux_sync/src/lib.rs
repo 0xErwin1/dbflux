@@ -1,18 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! The part of the sync engine that decides, as pure functions: no disk, no
-//! network, no clock and no interface code. The engine that runs it reads the
-//! feed with `dbflux_sync_client` and the local items with
-//! `dbflux_storage::change_tracking`, and writes what comes out of [`plan`].
+//! The sync engine, with no interface code. What decides is pure: no disk, no
+//! network and no clock, see [`plan`]. [`Engine`] runs it: it reads the feed
+//! with `dbflux_sync_client` and the local items with
+//! `dbflux_storage::change_tracking`, one round at a time. [`SyncStore`] keeps
+//! what the client needs between runs in the database of DBFlux.
 
 mod body;
 mod choice;
 mod plan;
 mod push;
+mod round;
 mod stores;
 
 pub use body::{Body, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
 pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
 pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};
+pub use round::{Engine, Held, HeldWhy, Round, RoundError, Stopped};
 pub use stores::SyncStore;

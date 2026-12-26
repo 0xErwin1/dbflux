@@ -800,6 +800,7 @@ fn page<T: serde::Serialize>(name: &str, list: &[T], after: u64) -> Reply {
 }
 
 type Tamper = Box<dyn FnMut(&mut State, &Request, Reply) -> Reply + Send>;
+type Instead = Box<dyn FnMut(&Request) -> Option<Reply> + Send>;
 
 /// The double: honest state behind HTTP, and a hook that makes it lie.
 #[derive(Clone)]
@@ -807,6 +808,7 @@ pub(crate) struct Honest {
     pub(crate) state: Arc<Mutex<State>>,
     tamper: Arc<Mutex<Option<Tamper>>>,
     cut: Arc<Mutex<Option<Cut>>>,
+    pub(super) instead: Arc<Mutex<Option<Instead>>>,
 }
 
 /// The connection lost at one request: after `left` more of them, and either
@@ -816,7 +818,7 @@ pub(crate) struct Cut {
     done: bool,
 }
 
-pub(crate) struct World {
+pub struct World {
     pub(crate) server: TestServer,
     pub(crate) honest: Honest,
     pub(crate) space: SpaceId,
@@ -848,6 +850,7 @@ impl World {
             state: Arc::new(Mutex::new(state)),
             tamper: Arc::default(),
             cut: Arc::default(),
+            instead: Arc::default(),
         };
         let double = honest.clone();
         let origin = Arc::new(std::sync::OnceLock::new());
@@ -863,6 +866,11 @@ impl World {
             }
             if let Some(cut) = cut.as_mut() {
                 cut.left -= 1;
+            }
+            if let Some(instead) = double.instead.lock().unwrap().as_mut()
+                && let Some(reply) = instead(request)
+            {
+                return reply;
             }
             let reply = state.answer(request, bound.get().unwrap());
             match double.tamper.lock().unwrap().as_mut() {
@@ -894,17 +902,18 @@ impl World {
     }
 
     /// Loses the connection at the request after the next `left`, once.
-    pub(crate) fn cut_after(&self, left: usize, done: bool) {
+    pub fn cut_after(&self, left: usize, done: bool) {
         *self.honest.cut.lock().unwrap() = Some(Cut { left, done });
     }
 
     /// Whether the cut was not reached.
-    pub(crate) fn cut_pending(&self) -> bool {
+    pub fn cut_pending(&self) -> bool {
         self.honest.cut.lock().unwrap().take().is_some()
     }
 
-    pub(crate) fn honest_again(&self) {
+    pub fn honest_again(&self) {
         *self.honest.tamper.lock().unwrap() = None;
+        *self.honest.instead.lock().unwrap() = None;
     }
 
     pub(crate) fn commit(&self, writer: u8, record: u32) {

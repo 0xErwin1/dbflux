@@ -16,14 +16,17 @@ path = "src/lib.rs"
 dbflux_storage.workspace = true
 dbflux_sync_client.workspace = true
 dbflux_sync_protocol.workspace = true
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 dbflux_storage = { workspace = true, features = ["test-support"] }
+dbflux_sync_client = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

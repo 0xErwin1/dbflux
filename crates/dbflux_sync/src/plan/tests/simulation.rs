@@ -303,26 +303,24 @@ fn delete_local(device: &Device, key: &Key) {
     }
 }
 
-struct World {
-    feed: Feed,
-    peers: Vec<Peer>,
+/// What the people of a simulation wrote, and what they replaced or deleted
+/// since.
+#[derive(Default)]
+pub(crate) struct Book {
     next: usize,
-    /// What was written, and what a person replaced or deleted since.
     written: BTreeSet<String>,
     dead: BTreeSet<String>,
 }
 
-impl World {
-    fn new(devices: Vec<Device>) -> Self {
-        Self {
-            feed: Feed::default(),
-            peers: devices.into_iter().map(Peer::new).collect(),
-            next: 0,
-            written: BTreeSet::new(),
-            dead: BTreeSet::new(),
-        }
-    }
+fn free_prefix(device: &Device, dice: &mut Dice) -> Option<&'static str> {
+    let taken: BTreeSet<String> = device.prefixes().into_values().collect();
+    let start = dice.below(PREFIXES.len());
+    (0..PREFIXES.len())
+        .map(|step| PREFIXES[(start + step) % PREFIXES.len()])
+        .find(|prefix| !taken.contains(*prefix))
+}
 
+impl Book {
     fn fresh(&mut self) -> String {
         self.next += 1;
         let token = format!("t{}", self.next);
@@ -330,22 +328,20 @@ impl World {
         token
     }
 
-    fn free_prefix(&self, at: usize, dice: &mut Dice) -> Option<&'static str> {
-        let taken: BTreeSet<String> = self.peers[at].device.prefixes().into_values().collect();
-        let start = dice.below(PREFIXES.len());
-        (0..PREFIXES.len())
-            .map(|step| PREFIXES[(start + step) % PREFIXES.len()])
-            .find(|prefix| !taken.contains(*prefix))
-    }
-
     /// A new item, or with `equal` one that another device may hold too.
-    fn create(&mut self, at: usize, dice: &mut Dice, equal: Option<(&str, &str, &str)>) {
+    pub(crate) fn create(
+        &mut self,
+        device: &Device,
+        by_person: &mut BTreeSet<Key>,
+        dice: &mut Dice,
+        equal: Option<(&str, &str, &str)>,
+    ) {
         let kind = SyncCollection::ALL[dice.below(2)];
         self.next += 1;
         let key = (kind, format!("{:02}-{}", dice.below(90), self.next));
         let (name, prefix, token) = match equal {
             Some((name, prefix, token)) => {
-                let prefixes = self.peers[at].device.prefixes();
+                let prefixes = device.prefixes();
                 if kind == SNIPPET && prefixes.values().any(|taken| taken == prefix) {
                     return;
                 }
@@ -353,21 +349,21 @@ impl World {
                 (name, prefix, token.to_string())
             }
             None => {
-                let Some(prefix) = self.free_prefix(at, dice) else {
+                let Some(prefix) = free_prefix(device, dice) else {
                     return;
                 };
                 ("n", prefix, self.fresh())
             }
         };
-        put_local(&self.peers[at].device, &key, name, prefix, &token);
-        self.peers[at].by_person.insert(key);
+        put_local(device, &key, name, prefix, &token);
+        by_person.insert(key);
     }
 
     /// One change a person makes.
-    fn act(&mut self, at: usize, dice: &mut Dice) {
-        let items: Vec<_> = contents(&self.peers[at].device).into_iter().collect();
+    pub(crate) fn act(&mut self, device: &Device, by_person: &mut BTreeSet<Key>, dice: &mut Dice) {
+        let items: Vec<_> = contents(device).into_iter().collect();
         if items.is_empty() || dice.chance(15) {
-            return self.create(at, dice, None);
+            return self.create(device, by_person, dice, None);
         }
         let (key, content) = items[dice.below(items.len())].clone();
         match dice.below(7) {
@@ -379,62 +375,94 @@ impl World {
                 } else {
                     "UPDATE snp_snippets SET body = ?2 WHERE id = ?1"
                 };
-                self.peers[at].device.sql(sql, &[&key.1, &token]);
+                device.sql(sql, &[&key.1, &token]);
             }
             2 => {
                 self.dead.insert(token(&content));
-                delete_local(&self.peers[at].device, &key);
+                delete_local(device, &key);
             }
             // Deleted and made again under its id.
             3 => {
                 self.dead.insert(token(&content));
-                delete_local(&self.peers[at].device, &key);
-                let Some(prefix) = self.free_prefix(at, dice) else {
+                delete_local(device, &key);
+                let Some(prefix) = free_prefix(device, dice) else {
                     return;
                 };
                 let token = self.fresh();
-                put_local(
-                    &self.peers[at].device,
-                    &key,
-                    &name(&content),
-                    prefix,
-                    &token,
-                );
+                put_local(device, &key, &name(&content), prefix, &token);
             }
             4 if key.0 == SNIPPET => {
-                let Some(prefix) = self.free_prefix(at, dice) else {
+                let Some(prefix) = free_prefix(device, dice) else {
                     return;
                 };
                 let set = "UPDATE snp_snippets SET prefix = ?2 WHERE id = ?1";
-                self.peers[at].device.sql(set, &[&key.1, prefix]);
+                device.sql(set, &[&key.1, prefix]);
             }
-            5 if key.0 == SNIPPET => return self.trade_prefixes(at, &items, &key, &content),
+            5 if key.0 == SNIPPET => {
+                return trade_prefixes(device, by_person, &items, &key, &content);
+            }
             _ => return,
         }
-        self.peers[at].by_person.insert(key);
+        by_person.insert(key);
     }
 
-    fn trade_prefixes(
-        &mut self,
-        at: usize,
-        items: &[(Key, RecordContent)],
-        key: &Key,
-        content: &RecordContent,
-    ) {
-        let other = items.iter().find(|(k, _)| k.0 == SNIPPET && k != key);
-        let (Some((other, RecordContent::Snippet(theirs))), RecordContent::Snippet(mine)) =
-            (other, content)
-        else {
-            return;
-        };
-        let set = "UPDATE snp_snippets SET prefix = ?2 WHERE id = ?1";
-        let device = &self.peers[at].device;
-        device.sql(set, &[&key.1, "tmp"]);
-        device.sql(set, &[&other.1, &mine.prefix]);
-        device.sql(set, &[&key.1, &theirs.prefix]);
-        self.peers[at]
-            .by_person
-            .extend([key.clone(), other.clone()]);
+    /// Every body that was written is on a device, unless a person replaced or
+    /// deleted it.
+    pub(crate) fn require_nothing_lost(&self, held: &[BTreeMap<Key, RecordContent>]) {
+        let present: BTreeSet<String> = held.iter().flat_map(|h| h.values().map(token)).collect();
+        for token in &self.written {
+            assert!(
+                self.dead.contains(token) || present.contains(token),
+                "lost {token}"
+            );
+        }
+    }
+}
+
+fn trade_prefixes(
+    device: &Device,
+    by_person: &mut BTreeSet<Key>,
+    items: &[(Key, RecordContent)],
+    key: &Key,
+    content: &RecordContent,
+) {
+    let other = items.iter().find(|(k, _)| k.0 == SNIPPET && k != key);
+    let (Some((other, RecordContent::Snippet(theirs))), RecordContent::Snippet(mine)) =
+        (other, content)
+    else {
+        return;
+    };
+    let set = "UPDATE snp_snippets SET prefix = ?2 WHERE id = ?1";
+    device.sql(set, &[&key.1, "tmp"]);
+    device.sql(set, &[&other.1, &mine.prefix]);
+    device.sql(set, &[&key.1, &theirs.prefix]);
+    by_person.extend([key.clone(), other.clone()]);
+}
+
+struct World {
+    feed: Feed,
+    peers: Vec<Peer>,
+    book: Book,
+}
+
+impl World {
+    fn new(devices: Vec<Device>) -> Self {
+        Self {
+            feed: Feed::default(),
+            peers: devices.into_iter().map(Peer::new).collect(),
+            book: Book::default(),
+        }
+    }
+
+    fn create(&mut self, at: usize, dice: &mut Dice, equal: Option<(&str, &str, &str)>) {
+        let peer = &mut self.peers[at];
+        self.book
+            .create(&peer.device, &mut peer.by_person, dice, equal);
+    }
+
+    fn act(&mut self, at: usize, dice: &mut Dice) {
+        let peer = &mut self.peers[at];
+        self.book.act(&peer.device, &mut peer.by_person, dice);
     }
 
     fn rotate(&mut self) {
@@ -517,13 +545,7 @@ impl World {
                 );
             }
         }
-        let present: BTreeSet<String> = held.iter().flat_map(|h| h.values().map(token)).collect();
-        for token in &self.written {
-            assert!(
-                self.dead.contains(token) || present.contains(token),
-                "lost {token}"
-            );
-        }
+        self.book.require_nothing_lost(&held);
     }
 
     fn run(&mut self, dice: &mut Dice, faults: Faults, kinds: bool) {

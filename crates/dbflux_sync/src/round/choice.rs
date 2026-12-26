@@ -1,0 +1,101 @@
+//! H1 and H3: the account's choice of kinds.
+
+use dbflux_storage::{KindChoice, Snapshot};
+use dbflux_sync_client::CopyStore;
+
+use super::{RoundError, Run};
+use crate::choice::{KindStep, Preferences};
+use crate::plan::{AccountChoice, Incoming, Local, Notice, plan};
+
+impl<S: CopyStore> Run<'_, S> {
+    /// Asks the choice the account has now, at a head no older than the copy's,
+    /// and follows a newer one. The caller has pulled.
+    pub(super) fn ask_choice(&mut self) -> Result<(), RoundError> {
+        let Some(record_id) = self.choice_id else {
+            return Ok(());
+        };
+        // Only this tells an account without a choice from a server that
+        // withholds it.
+        let in_feed = self
+            .replica
+            .space(&self.space_id)
+            .is_some_and(|(_, feed)| feed.record(&record_id).is_some());
+        if !in_feed {
+            self.choice_understood = true;
+            self.account = None;
+            return Ok(());
+        }
+
+        let (records, unread) = self
+            .records
+            .again(self.replica, self.session, &[record_id])?;
+        // Before the choice is followed: a commit of this device may have
+        // carried it.
+        self.settle()?;
+        let enabled = self.tracking.enabled()?;
+        let stored = self.tracking.preferences()?;
+        let space_id = self.space_id.to_string();
+        let answer = plan(
+            &Incoming {
+                space_id: &space_id,
+                records: &records,
+                unread: &unread,
+                position: 0,
+                choice_understood: true,
+            },
+            &Local {
+                snapshot: &Snapshot::default(),
+                enabled: &enabled,
+                preferences: stored.as_ref(),
+                device_name: self.device_name,
+            },
+            &mut *self.new_id,
+        )?;
+
+        // What is told of this record is why it cannot be used.
+        self.choice_understood = answer.notices.is_empty() && !records.is_empty();
+        self.unread.remove(&record_id.to_string());
+        for notice in answer.notices {
+            if let Notice::Unread { record_id, .. } | Notice::NotUnderstood { record_id, .. } =
+                &notice
+            {
+                self.unread.insert(record_id.clone(), notice);
+            }
+        }
+        if !self.choice_understood {
+            return Ok(());
+        }
+
+        match answer.account {
+            Some(account) => self.follow(account)?,
+            None => {
+                // Not newer than what is saved, which another build may have
+                // written.
+                let saved = stored.as_ref().map(Preferences::from_saved).transpose();
+                match saved {
+                    Ok(saved) => self.account = saved,
+                    Err(_) => self.choice_understood = false,
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Saves a newer choice with the kinds it turns off, in one write.
+    fn follow(&mut self, account: AccountChoice) -> Result<(), RoundError> {
+        let choices: Vec<KindChoice> = account
+            .steps
+            .iter()
+            .filter(|(_, step)| *step == KindStep::TurnOff)
+            .map(|(collection, _)| KindChoice::Disable {
+                collection: *collection,
+            })
+            .collect();
+        self.tracking
+            .choose(&self.space_id.to_string(), &choices, Some(account.record))?;
+        self.account = Some(account.preferences);
+
+        Ok(())
+    }
+}

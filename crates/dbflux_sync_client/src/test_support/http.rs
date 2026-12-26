@@ -9,9 +9,9 @@ use std::{
 use dbflux_sync_protocol::Origin;
 
 #[derive(Debug, Clone)]
-pub(crate) struct Request {
-    pub(crate) method: String,
-    pub(crate) path: String,
+pub struct Request {
+    pub method: String,
+    pub path: String,
     pub(crate) query: String,
     pub(crate) bearer: Option<String>,
     pub(crate) body: Vec<u8>,
@@ -37,7 +37,7 @@ impl Request {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Reply {
+pub struct Reply {
     pub(crate) status: u16,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
@@ -48,7 +48,11 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
-    pub(crate) fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
             headers: Vec::new(),
@@ -65,11 +69,11 @@ impl Reply {
         }
     }
 
-    pub(crate) fn json(value: serde_json::Value) -> Self {
+    pub fn json(value: serde_json::Value) -> Self {
         Self::new(200, serde_json::to_vec(&value).unwrap())
     }
 
-    pub(crate) fn error(status: u16, code: &str) -> Self {
+    pub fn error(status: u16, code: &str) -> Self {
         Self::new(status, format!(r#"{{"error":"{code}"}}"#))
     }
 

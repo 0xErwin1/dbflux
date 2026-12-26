@@ -12,7 +12,7 @@ struct Held {
 
 /// Clones share one copy.
 #[derive(Clone, Default)]
-pub(crate) struct MemoryStore(Arc<Mutex<Held>>);
+pub struct MemoryStore(Arc<Mutex<Held>>);
 
 impl MemoryStore {
     pub(crate) fn messages(&self) -> Messages {
