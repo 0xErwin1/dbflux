@@ -6,17 +6,23 @@
 //! database file counts.
 
 mod apply;
+mod choice;
 mod collections;
 mod records;
+mod sent;
+mod unread;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+pub use self::choice::{KindChoice, PreferencesState};
 pub use self::collections::SyncCollection;
 use self::collections::Trigger;
 pub use self::records::{
-    EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp,
-    SavedQueryContent, Snapshot,
+    BuiltInPrefix, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp,
+    SavedQueryContent, Snapshot, TrackedItem,
 };
+use self::sent::{Pushed, acknowledge};
+pub use self::sent::{SentChange, SentCommit};
 use crate::error::StorageError;
 
 /// The shape of the tables and triggers. Every build keeps `syn_meta.format`,
@@ -25,17 +31,20 @@ const FORMAT: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE syn_meta (
-    id              INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
-    space_id        TEXT    NOT NULL,
-    applying_remote INTEGER NOT NULL DEFAULT 0,
-    format          INTEGER NOT NULL,
-    feed_position   INTEGER NOT NULL DEFAULT 0
+    id                  INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+    space_id            TEXT    NOT NULL,
+    applying_remote     INTEGER NOT NULL DEFAULT 0,
+    format              INTEGER NOT NULL,
+    feed_position       INTEGER NOT NULL DEFAULT 0,
+    preferences_version INTEGER,
+    preferences_digest  BLOB
 );
 
 CREATE TABLE syn_kinds (
-    collection TEXT    NOT NULL PRIMARY KEY,
-    generation INTEGER NOT NULL,
-    life       INTEGER NOT NULL
+    collection      TEXT    NOT NULL PRIMARY KEY,
+    generation      INTEGER NOT NULL,
+    life            INTEGER NOT NULL,
+    first_sync_done INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE syn_records (
@@ -43,10 +52,34 @@ CREATE TABLE syn_records (
     collection     TEXT    NOT NULL,
     record_id      TEXT    NOT NULL,
     synced_version INTEGER NOT NULL DEFAULT 0,
+    digest         BLOB,
     dirty          INTEGER NOT NULL,
     deleted        INTEGER NOT NULL,
     change_counter INTEGER NOT NULL,
     PRIMARY KEY (space_id, collection, record_id)
+);
+
+CREATE TABLE syn_unread (
+    record_id TEXT NOT NULL PRIMARY KEY
+);
+
+-- A late settle or drop names an id, so none is ever used again: it is random,
+-- and `place` keeps the order.
+CREATE TABLE syn_sent (
+    place       INTEGER NOT NULL PRIMARY KEY,
+    id          INTEGER NOT NULL UNIQUE,
+    commit_text TEXT    NOT NULL
+);
+
+CREATE TABLE syn_sent_changes (
+    sent_id        INTEGER NOT NULL,
+    collection     TEXT    NOT NULL,
+    record_id      TEXT    NOT NULL,
+    version        INTEGER NOT NULL,
+    digest         BLOB,
+    change_counter INTEGER NOT NULL,
+    life           INTEGER NOT NULL,
+    PRIMARY KEY (sent_id, collection, record_id)
 );
 ";
 
@@ -54,13 +87,28 @@ CREATE TABLE syn_records (
 const UPGRADE_FROM_1: &str = "
 ALTER TABLE syn_meta ADD COLUMN format INTEGER NOT NULL DEFAULT 2;
 ALTER TABLE syn_meta ADD COLUMN feed_position INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE syn_meta ADD COLUMN preferences_version INTEGER;
+ALTER TABLE syn_meta ADD COLUMN preferences_digest BLOB;
+ALTER TABLE syn_records ADD COLUMN digest BLOB;
 CREATE TABLE syn_kinds (
-    collection TEXT    NOT NULL PRIMARY KEY,
-    generation INTEGER NOT NULL,
-    life       INTEGER NOT NULL
+    collection      TEXT    NOT NULL PRIMARY KEY,
+    generation      INTEGER NOT NULL,
+    life            INTEGER NOT NULL,
+    first_sync_done INTEGER NOT NULL DEFAULT 0
 );
-INSERT INTO syn_kinds VALUES ('saved_sql_query', 0, random()), ('snippet', 0, random());
+INSERT INTO syn_kinds (collection, generation, life)
+    VALUES ('saved_sql_query', 0, random()), ('snippet', 0, random());
+CREATE TABLE syn_unread (record_id TEXT NOT NULL PRIMARY KEY);
+CREATE TABLE syn_sent (
+    place INTEGER NOT NULL PRIMARY KEY, id INTEGER NOT NULL UNIQUE, commit_text TEXT NOT NULL);
+CREATE TABLE syn_sent_changes (
+    sent_id INTEGER NOT NULL, collection TEXT NOT NULL, record_id TEXT NOT NULL,
+    version INTEGER NOT NULL, digest BLOB, change_counter INTEGER NOT NULL,
+    life INTEGER NOT NULL, PRIMARY KEY (sent_id, collection, record_id));
 ";
+
+/// A hash of the content of a record, which storage keeps and never reads.
+pub type Digest = [u8; 32];
 
 /// A record with local changes that have not been synced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +117,9 @@ pub struct PendingChange {
     pub record_id: String,
     /// The last synced version, 0 if the record was never synced.
     pub synced_version: i64,
+    /// Of the content at `synced_version`, `None` at version 0 and if that
+    /// version is a deletion.
+    pub digest: Option<Digest>,
     pub deleted: bool,
     /// Grows on every tracked change of the record.
     pub change_counter: i64,
@@ -89,117 +140,6 @@ pub struct ChangeTracking {
 impl ChangeTracking {
     pub(crate) fn new(conn: Connection) -> Self {
         Self { conn }
-    }
-
-    /// Starts tracking `collection` for `space_id` and records its rows as
-    /// changed. Enabling it again changes nothing.
-    pub fn enable(
-        &self,
-        space_id: &str,
-        collection: SyncCollection,
-        generation: i64,
-    ) -> Result<(), StorageError> {
-        let tx = immediate(&self.conn)?;
-
-        if is_on(&tx)? {
-            let enabled: String =
-                tx.query_row("SELECT space_id FROM syn_meta", [], |row| row.get(0))?;
-
-            if enabled != space_id {
-                return Err(StorageError::TrackingSpaceMismatch {
-                    enabled,
-                    requested: space_id.to_string(),
-                });
-            }
-        } else {
-            tx.execute_batch(SCHEMA)?;
-            tx.execute(
-                "INSERT INTO syn_meta (id, space_id, format) VALUES (1, ?1, ?2)",
-                params![space_id, FORMAT],
-            )?;
-        }
-
-        let added = tx.execute(
-            "INSERT OR IGNORE INTO syn_kinds (collection, generation, life)
-             VALUES (?1, ?2, random())",
-            params![collection.name(), generation],
-        )?;
-
-        if added == 0 {
-            return Ok(());
-        }
-
-        restore_triggers_in(&tx)?;
-        record_existing_rows(&tx, collection)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Stops tracking `collection` and drops its state. The last one takes the
-    /// tracking tables with it.
-    pub fn disable(&self, collection: SyncCollection) -> Result<(), StorageError> {
-        let tx = immediate(&self.conn)?;
-
-        if !is_on(&tx)? {
-            return Ok(());
-        }
-
-        for name in collection.definition().trigger_names() {
-            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))?;
-        }
-
-        tx.execute(
-            "DELETE FROM syn_kinds WHERE collection = ?1",
-            [collection.name()],
-        )?;
-        tx.execute(
-            "DELETE FROM syn_records WHERE collection = ?1",
-            [collection.name()],
-        )?;
-
-        let remaining: i64 =
-            tx.query_row("SELECT COUNT(*) FROM syn_kinds", [], |row| row.get(0))?;
-        if remaining == 0 {
-            tx.execute_batch("DROP TABLE syn_records; DROP TABLE syn_kinds; DROP TABLE syn_meta")?;
-        }
-
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Drops what is known about the feed for a tracked collection, keeping
-    /// the items: versions and delete marks go, and every item is pending as
-    /// never synced, also one that had no state. Does nothing when the
-    /// collection is off.
-    pub fn forget(&self, collection: SyncCollection, generation: i64) -> Result<(), StorageError> {
-        let tx = immediate(&self.conn)?;
-
-        if !is_on(&tx)? {
-            return Ok(());
-        }
-
-        let tracked = tx.execute(
-            "UPDATE syn_kinds SET generation = ?2, life = random() WHERE collection = ?1",
-            params![collection.name(), generation],
-        )?;
-        if tracked == 0 {
-            return Ok(());
-        }
-
-        tx.execute(
-            "DELETE FROM syn_records WHERE collection = ?1 AND deleted = 1",
-            [collection.name()],
-        )?;
-        tx.execute(
-            "UPDATE syn_records
-             SET synced_version = 0, dirty = 1, change_counter = change_counter + 1
-             WHERE collection = ?1",
-            [collection.name()],
-        )?;
-        record_existing_rows(&tx, collection)?;
-
-        tx.commit()?;
-        Ok(())
     }
 
     /// The tracked collections with their choice counters.
@@ -225,13 +165,18 @@ impl ChangeTracking {
         }
 
         let mut items = Vec::new();
+        let mut built_ins = Vec::new();
         for enabled in enabled_collections(&tx)? {
-            items.extend(records::read(&tx, enabled.collection)?);
+            items.extend(records::read_tracked(&tx, enabled.collection)?);
+            if enabled.collection == SyncCollection::Snippet {
+                built_ins = records::read_built_ins(&tx)?;
+            }
         }
 
         Ok(Snapshot {
             items,
             pending: pending_changes(&tx)?,
+            built_ins,
         })
     }
 
@@ -262,6 +207,8 @@ impl ChangeTracking {
     }
 
     /// How far into the feed the applied changes go, 0 while tracking is off.
+    /// One position for every kind: forgetting or enabling a kind leaves it
+    /// where it is, so the first sync of that kind has to read from 0 itself.
     pub fn feed_position(&self) -> Result<i64, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
 
@@ -272,38 +219,34 @@ impl ChangeTracking {
         Ok(tx.query_row("SELECT feed_position FROM syn_meta", [], |row| row.get(0))?)
     }
 
-    /// Applies what one pull brought, with its versions, delete marks and feed
-    /// position, all or nothing. None of it is recorded as a local change.
+    /// Applies what one pull brought, with its versions, delete marks, feed
+    /// position, unread records and finished first syncs, all or nothing. None
+    /// of it is recorded as a local change. The position never goes back, so a
+    /// batch below it, as of a first sync, is applied and leaves it.
     pub fn apply(&self, batch: &RemoteBatch) -> Result<(), StorageError> {
         self.apply_remote(|conn| apply::batch(conn, batch))
     }
 
-    /// Stores `version` for a pushed change. The record stays pending if it
-    /// changed again after `change` was read, and an older version never
-    /// replaces a newer one. Fails with [`StorageError::StaleChange`] when
-    /// `change` matches no record any more.
-    pub fn mark_synced(&self, change: &PendingChange, version: i64) -> Result<(), StorageError> {
+    /// Stores `version` for a pushed change, with the digest of the content
+    /// that was pushed, `None` for a deletion. The record stays pending if it
+    /// changed again after `change` was read, and an older version replaces
+    /// neither. Fails with [`StorageError::StaleChange`] when `change` matches
+    /// no record any more.
+    pub fn mark_synced(
+        &self,
+        change: &PendingChange,
+        version: i64,
+        digest: Option<Digest>,
+    ) -> Result<(), StorageError> {
         let tx = immediate(&self.conn)?;
-
-        let updated = if is_on(&tx)? && is_of_this_life(&tx, change)? {
-            tx.execute(
-                "UPDATE syn_records
-                 SET synced_version = MAX(synced_version, ?1),
-                     dirty = CASE WHEN change_counter = ?2 THEN 0 ELSE dirty END
-                 WHERE space_id = (SELECT space_id FROM syn_meta)
-                   AND collection = ?3 AND record_id = ?4",
-                params![
-                    version,
-                    change.change_counter,
-                    change.collection.name(),
-                    change.record_id
-                ],
-            )?
-        } else {
-            0
+        let pushed = Pushed {
+            collection: change.collection.name(),
+            record_id: &change.record_id,
+            change_counter: change.change_counter,
+            life: change.life,
         };
 
-        if updated == 0 {
+        if !is_on(&tx)? || !acknowledge(&tx, &pushed, version, digest)? {
             return Err(StorageError::StaleChange {
                 collection: change.collection.name(),
                 id: change.record_id.clone(),
@@ -428,14 +371,16 @@ fn collection_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Sync
 }
 
 fn enabled_collections(conn: &Connection) -> Result<Vec<EnabledCollection>, StorageError> {
-    let mut statement =
-        conn.prepare("SELECT collection, generation FROM syn_kinds ORDER BY collection")?;
+    let mut statement = conn.prepare(
+        "SELECT collection, generation, first_sync_done FROM syn_kinds ORDER BY collection",
+    )?;
 
     let enabled = statement
         .query_map([], |row| {
             Ok(EnabledCollection {
                 collection: collection_at(row, 0)?,
                 generation: row.get(1)?,
+                first_sync_done: row.get(2)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -445,7 +390,7 @@ fn enabled_collections(conn: &Connection) -> Result<Vec<EnabledCollection>, Stor
 
 fn pending_changes(conn: &Connection) -> Result<Vec<PendingChange>, StorageError> {
     let mut statement = conn.prepare(
-        "SELECT collection, record_id, synced_version, deleted, change_counter, life
+        "SELECT collection, record_id, synced_version, deleted, change_counter, life, digest
          FROM syn_records JOIN syn_meta USING (space_id) JOIN syn_kinds USING (collection)
          WHERE dirty = 1
          ORDER BY collection, record_id",
@@ -457,6 +402,7 @@ fn pending_changes(conn: &Connection) -> Result<Vec<PendingChange>, StorageError
                 collection: collection_at(row, 0)?,
                 record_id: row.get(1)?,
                 synced_version: row.get(2)?,
+                digest: row.get(6)?,
                 deleted: row.get(3)?,
                 change_counter: row.get(4)?,
                 life: row.get(5)?,
@@ -467,11 +413,11 @@ fn pending_changes(conn: &Connection) -> Result<Vec<PendingChange>, StorageError
     Ok(changes)
 }
 
-/// Whether `change` was read in the current life of its collection.
-fn is_of_this_life(conn: &Connection, change: &PendingChange) -> Result<bool, StorageError> {
+/// Whether `life` is the current one of `collection`.
+fn is_of_this_life(conn: &Connection, collection: &str, life: i64) -> Result<bool, StorageError> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM syn_kinds WHERE collection = ?1 AND life = ?2)",
-        params![change.collection.name(), change.life],
+        rusqlite::params![collection, life],
         |row| row.get(0),
     )?)
 }
@@ -483,13 +429,14 @@ fn record_state(
 ) -> Result<Option<RecordState>, StorageError> {
     let state = conn
         .query_row(
-            "SELECT synced_version, dirty, deleted, change_counter
+            "SELECT synced_version, dirty, deleted, change_counter, digest
              FROM syn_records JOIN syn_meta USING (space_id)
              WHERE collection = ?1 AND record_id = ?2",
             [collection.name(), record_id],
             |row| {
                 Ok(RecordState {
                     synced_version: row.get(0)?,
+                    digest: row.get(4)?,
                     dirty: row.get(1)?,
                     deleted: row.get(2)?,
                     change_counter: row.get(3)?,
@@ -539,10 +486,7 @@ fn outdated_triggers(conn: &Connection) -> Result<Vec<Trigger>, StorageError> {
 }
 
 /// Records as never synced every item that has no state yet.
-fn record_existing_rows(
-    tx: &Transaction<'_>,
-    collection: SyncCollection,
-) -> Result<(), StorageError> {
+fn record_existing_rows(tx: &Connection, collection: SyncCollection) -> Result<(), StorageError> {
     let collection = collection.definition();
     let sql = format!(
         "INSERT OR IGNORE INTO syn_records

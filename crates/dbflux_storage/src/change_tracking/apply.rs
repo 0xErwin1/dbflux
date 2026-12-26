@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{RecordContent, RemoteBatch, RemoteOp, SyncCollection};
+use super::{
+    Digest, EnabledCollection, RecordContent, RemoteBatch, RemoteOp, SyncCollection, unread,
+};
 use crate::error::StorageError;
 use crate::repositories::snp_snippets::{SnippetDraft, now_millis, validate};
 
@@ -32,10 +34,17 @@ pub(super) fn batch(conn: &Connection, batch: &RemoteBatch) -> Result<(), Storag
                 id,
                 version,
                 content,
+                digest,
                 upload,
             } => {
                 store(conn, id, content)?;
-                set_state(conn, content.collection(), id, *version, *upload, false)?;
+                let state = NewState {
+                    version: *version,
+                    digest: *digest,
+                    dirty: *upload,
+                    deleted: false,
+                };
+                set_state(conn, content.collection(), id, state)?;
             }
             RemoteOp::Delete {
                 collection,
@@ -43,13 +52,25 @@ pub(super) fn batch(conn: &Connection, batch: &RemoteBatch) -> Result<(), Storag
                 version,
             } => {
                 delete(conn, *collection, id)?;
-                set_state(conn, *collection, id, *version, false, true)?;
+                let state = NewState {
+                    version: *version,
+                    digest: None,
+                    dirty: false,
+                    deleted: true,
+                };
+                set_state(conn, *collection, id, state)?;
             }
             RemoteOp::Add {
                 id,
                 content,
                 local_values_of,
             } => add(conn, id, content, local_values_of.as_deref())?,
+            RemoteOp::Raise {
+                collection,
+                id,
+                version,
+                digest,
+            } => raise(conn, *collection, id, *version, *digest)?,
             RemoteOp::Rename { .. } | RemoteOp::RenameBuiltIn { .. } => {}
         }
     }
@@ -58,6 +79,13 @@ pub(super) fn batch(conn: &Connection, batch: &RemoteBatch) -> Result<(), Storag
         "UPDATE syn_meta SET feed_position = MAX(feed_position, ?1)",
         [batch.feed_position],
     )?;
+    unread::write(conn, &batch.unread, &batch.settled)?;
+    for (collection, _) in &batch.first_sync_done {
+        conn.execute(
+            "UPDATE syn_kinds SET first_sync_done = 1 WHERE collection = ?1",
+            [collection.name()],
+        )?;
+    }
     Ok(())
 }
 
@@ -81,14 +109,21 @@ fn check(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
     require_single_targets(&batch.operations)?;
 
     let enabled = super::enabled_collections(conn)?;
+    let require_on = |collection: SyncCollection| {
+        if enabled.iter().any(|kind| kind.collection == collection) {
+            return Ok(());
+        }
+        Err(StorageError::TrackingOff {
+            collection: collection.name(),
+        })
+    };
+    for &(collection, generation) in &batch.first_sync_done {
+        require_on(collection)?;
+        require_generation(&enabled, collection, generation)?;
+    }
     for operation in &batch.operations {
         let (collection, id, taken) = operation.targets();
-
-        if !enabled.iter().any(|kind| kind.collection == collection) {
-            return Err(StorageError::TrackingOff {
-                collection: collection.name(),
-            });
-        }
+        require_on(collection)?;
 
         match operation {
             RemoteOp::Put { version, .. } => {
@@ -107,11 +142,36 @@ fn check(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
                 }
             }
             RemoteOp::Add { .. } => check_record(conn, batch, collection, id, None)?,
-            RemoteOp::RenameBuiltIn { .. } => {}
+            RemoteOp::Raise { version, .. } => check_raise(conn, collection, id, *version)?,
+            // Checked against what is stored before the batch, so that no
+            // built-in takes a prefix another leaves, whatever their order.
+            RemoteOp::RenameBuiltIn { id, prefix } => {
+                renamed_built_in(conn, id, prefix)?;
+            }
         }
     }
 
     Ok(())
+}
+
+/// A first sync read before the kind was forgotten did not sync what it is now.
+fn require_generation(
+    enabled: &[EnabledCollection],
+    collection: SyncCollection,
+    generation: i64,
+) -> Result<(), StorageError> {
+    let current = enabled.iter().find(|kind| kind.collection == collection);
+
+    match current {
+        Some(kind) if kind.generation != generation => {
+            Err(StorageError::TrackingGenerationMismatch {
+                collection: collection.name(),
+                enabled: kind.generation,
+                requested: generation,
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 fn require_single_targets(operations: &[RemoteOp]) -> Result<(), StorageError> {
@@ -204,9 +264,7 @@ fn check_record(
     id: &str,
     version: Option<i64>,
 ) -> Result<(), StorageError> {
-    if collection == SyncCollection::Snippet && is_built_in(conn, id)? {
-        return Err(StorageError::BuiltInSnippet { id: id.to_string() });
-    }
+    require_own(conn, collection, id)?;
 
     let Some(state) = super::record_state(conn, collection, id)? else {
         return Ok(());
@@ -220,14 +278,58 @@ fn check_record(
     }
 
     match version {
-        Some(version) if version < state.synced_version => Err(StorageError::StaleRemoteVersion {
+        Some(version) => require_not_older(collection, id, version, state.synced_version),
+        None => Ok(()),
+    }
+}
+
+/// An unsynced change is no reason to refuse a raise, which does not touch it.
+fn check_raise(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+    version: i64,
+) -> Result<(), StorageError> {
+    require_own(conn, collection, id)?;
+
+    let Some(state) = super::record_state(conn, collection, id)? else {
+        return Err(StorageError::Data(format!(
+            "{} {id} has no tracking state, so its version is not raised",
+            collection.name()
+        )));
+    };
+
+    require_not_older(collection, id, version, state.synced_version)
+}
+
+fn require_own(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+) -> Result<(), StorageError> {
+    if collection == SyncCollection::Snippet && is_built_in(conn, id)? {
+        return Err(StorageError::BuiltInSnippet { id: id.to_string() });
+    }
+
+    Ok(())
+}
+
+fn require_not_older(
+    collection: SyncCollection,
+    id: &str,
+    version: i64,
+    applied: i64,
+) -> Result<(), StorageError> {
+    if version < applied {
+        return Err(StorageError::StaleRemoteVersion {
             collection: collection.name(),
             id: id.to_string(),
             version,
-            applied: state.synced_version,
-        }),
-        _ => Ok(()),
+            applied,
+        });
     }
+
+    Ok(())
 }
 
 fn is_resolved(
@@ -244,7 +346,7 @@ fn is_resolved(
     });
 
     match read {
-        Some(change) => super::is_of_this_life(conn, change),
+        Some(change) => super::is_of_this_life(conn, collection.name(), change.life),
         None => Ok(false),
     }
 }
@@ -394,7 +496,13 @@ fn add(
         )?;
     }
 
-    set_state(conn, collection, id, 0, true, false)
+    let state = NewState {
+        version: 0,
+        digest: None,
+        dirty: true,
+        deleted: false,
+    };
+    set_state(conn, collection, id, state)
 }
 
 fn delete(conn: &Connection, collection: SyncCollection, id: &str) -> Result<(), StorageError> {
@@ -439,7 +547,7 @@ fn rename(
         [collection.name(), to],
     )?;
     conn.execute(
-        "UPDATE syn_records SET record_id = ?3, synced_version = 0, dirty = 1
+        "UPDATE syn_records SET record_id = ?3, synced_version = 0, digest = NULL, dirty = 1
          WHERE space_id = (SELECT space_id FROM syn_meta)
            AND collection = ?1 AND record_id = ?2",
         [collection.name(), from, to],
@@ -454,6 +562,20 @@ fn rename(
 }
 
 fn rename_built_in(conn: &Connection, id: &str, prefix: &str) -> Result<(), StorageError> {
+    let renamed = renamed_built_in(conn, id, prefix)?;
+    conn.execute(
+        "UPDATE snp_snippets SET prefix = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, renamed.prefix, now_millis()],
+    )?;
+    Ok(())
+}
+
+/// The built-in `id` as it would be with `prefix`, if it can take it now.
+fn renamed_built_in(
+    conn: &Connection,
+    id: &str,
+    prefix: &str,
+) -> Result<SnippetDraft, StorageError> {
     let stored: Option<SnippetDraft> = conn
         .query_row(
             "SELECT name, language, body FROM snp_snippets
@@ -477,32 +599,61 @@ fn rename_built_in(conn: &Connection, id: &str, prefix: &str) -> Result<(), Stor
 
     let renamed = storable(id, &stored)?;
     require_free_prefix(conn, id, &renamed.language, &renamed.prefix)?;
-    conn.execute(
-        "UPDATE snp_snippets SET prefix = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, renamed.prefix, now_millis()],
-    )?;
-    Ok(())
+    Ok(renamed)
 }
 
-/// The version never goes down. A pending record counts one more change, so
-/// that an acknowledgement read earlier does not settle it.
-fn set_state(
+fn raise(
     conn: &Connection,
     collection: SyncCollection,
     id: &str,
     version: i64,
+    digest: Option<Digest>,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE syn_records SET synced_version = ?1, digest = ?2
+         WHERE space_id = (SELECT space_id FROM syn_meta)
+           AND collection = ?3 AND record_id = ?4",
+        params![version, digest, collection.name(), id],
+    )?;
+    Ok(())
+}
+
+/// What an operation leaves in the state of its record.
+struct NewState {
+    version: i64,
+    digest: Option<Digest>,
     dirty: bool,
     deleted: bool,
+}
+
+/// The version never goes down, and the digest stays with the version. A
+/// pending record counts one more change, so that an acknowledgement read
+/// earlier does not settle it.
+fn set_state(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+    state: NewState,
 ) -> Result<(), StorageError> {
     conn.execute(
         "INSERT INTO syn_records
-             (space_id, collection, record_id, synced_version, dirty, deleted, change_counter)
-         SELECT space_id, ?1, ?2, ?3, ?4, ?5, ?4 FROM syn_meta WHERE TRUE
+             (space_id, collection, record_id, synced_version, digest, dirty, deleted,
+              change_counter)
+         SELECT space_id, ?1, ?2, ?3, ?4, ?5, ?6, ?5 FROM syn_meta WHERE TRUE
          ON CONFLICT (space_id, collection, record_id) DO UPDATE
          SET synced_version = MAX(synced_version, excluded.synced_version),
+             digest = CASE WHEN excluded.synced_version >= synced_version
+                 THEN excluded.digest ELSE digest END,
              dirty = excluded.dirty, deleted = excluded.deleted,
              change_counter = change_counter + excluded.dirty",
-        params![collection.name(), id, version, dirty, deleted],
+        params![
+            collection.name(),
+            id,
+            state.version,
+            state.digest,
+            state.dirty,
+            state.deleted
+        ],
     )?;
     Ok(())
 }

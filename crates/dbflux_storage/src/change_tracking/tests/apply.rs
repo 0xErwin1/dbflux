@@ -27,6 +27,7 @@ pub(super) fn put(id: &str, version: i64, content: RecordContent) -> RemoteOp {
         id: id.into(),
         version,
         content,
+        digest: None,
         upload: false,
     }
 }
@@ -36,6 +37,7 @@ pub(super) fn upload(id: &str, version: i64, content: RecordContent) -> RemoteOp
         id: id.into(),
         version,
         content,
+        digest: None,
         upload: true,
     }
 }
@@ -60,6 +62,7 @@ impl Fixture {
             feed_position,
             operations,
             resolved,
+            ..RemoteBatch::default()
         })
     }
 
@@ -118,6 +121,7 @@ impl Fixture {
 fn synced(version: i64, change_counter: i64) -> RecordState {
     RecordState {
         synced_version: version,
+        digest: None,
         dirty: false,
         deleted: false,
         change_counter,
@@ -786,7 +790,7 @@ fn a_renamed_item_starts_at_version_zero_of_the_account_id() {
     let query = fixture.query();
     fixture
         .tracking
-        .mark_synced(&fixture.pending()[0], 9)
+        .mark_synced(&fixture.pending()[0], 9, None)
         .expect("acknowledge");
 
     fixture
@@ -830,7 +834,7 @@ fn a_rename_does_not_settle_a_delete_read_for_the_id_it_takes() {
             fixture.pending(),
         )
         .expect("rename");
-    let error = fixture.tracking.mark_synced(&delete_read[0], 2);
+    let error = fixture.tracking.mark_synced(&delete_read[0], 2, None);
 
     assert!(
         matches!(error, Err(StorageError::StaleChange { .. })),
@@ -896,7 +900,7 @@ fn a_pending_put_or_add_is_not_settled_by_an_earlier_acknowledgement() {
         .expect("merge");
     fixture
         .tracking
-        .mark_synced(&read[0], 2)
+        .mark_synced(&read[0], 2, None)
         .expect("acknowledge");
     assert_eq!(fixture.marked(), vec![change(QUERY, "q", false)]);
 
@@ -909,7 +913,7 @@ fn a_pending_put_or_add_is_not_settled_by_an_earlier_acknowledgement() {
         .expect("add");
     fixture
         .tracking
-        .mark_synced(&delete_read[0], 3)
+        .mark_synced(&delete_read[0], 3, None)
         .expect("acknowledge");
     assert_eq!(fixture.marked(), vec![change(QUERY, "q", false)]);
 
@@ -987,4 +991,37 @@ fn a_built_in_cannot_take_a_prefix_the_same_batch_frees() {
         "{error:?}"
     );
     assert_eq!(fixture.built_in_prefix(), prefix);
+}
+
+#[test]
+fn a_built_in_does_not_take_the_prefix_another_leaves_in_the_same_batch() {
+    let fixture = Fixture::enabled();
+    let other = fixture
+        .snippets
+        .list_by_language("sql")
+        .expect("snippets")
+        .into_iter()
+        .find(|snippet| snippet.builtin_key.is_some() && snippet.id != BUILT_IN_ID)
+        .expect("another built-in")
+        .id;
+    let prefixes = || {
+        [BUILT_IN_ID, &other].map(|id| fixture.snippets.get(id).expect("get").expect("row").prefix)
+    };
+    let before = prefixes();
+    let rename = |id: &str, prefix: &str| RemoteOp::RenameBuiltIn {
+        id: id.into(),
+        prefix: prefix.into(),
+    };
+    let leave = rename(BUILT_IN_ID, "left");
+    let take = rename(&other, &before[0]);
+
+    for operations in [vec![leave.clone(), take.clone()], vec![take, leave]] {
+        let error = fixture.apply(1, operations.clone());
+
+        assert!(
+            matches!(error, Err(StorageError::SnippetPrefixTaken { .. })),
+            "{operations:?}: {error:?}"
+        );
+        assert_eq!(prefixes(), before);
+    }
 }
