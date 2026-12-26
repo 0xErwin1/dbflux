@@ -98,7 +98,17 @@ impl SystemKeyring {
     }
 
     fn delete_from(&self, account: &str) -> Result<(), KeyringError> {
-        self.call(account, keyring::Entry::delete_credential)
+        self.call(account, |entry| {
+            entry.delete_credential()?;
+
+            // On macOS a delete that the keychain refuses also says that it worked.
+            Ok(entry.get_password().map(Zeroizing::new))
+        })
+        .and_then(|left| match left {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(_) => Err(KeyringError::Failed),
+            Err(error) => Err(keyring_error(error)),
+        })
     }
 
     /// Runs `call` on the entry of `account`, on a thread of its own, and waits

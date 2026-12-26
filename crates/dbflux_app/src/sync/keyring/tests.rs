@@ -2,9 +2,9 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dbflux_sync_client::KeyringError;
+use dbflux_sync_client::{KeyRef, Keyring, KeyringError};
 use keyring::credential::CredentialApi;
 
 use super::{CALL_BOUND, OpenEntry, SystemKeyring};
@@ -22,6 +22,8 @@ enum Answer {
     PlatformFailure,
     BadEncoding,
     TooLong,
+    Invalid,
+    Ambiguous,
     Panic,
 }
 
@@ -33,6 +35,8 @@ impl Answer {
             Self::PlatformFailure => keyring::Error::PlatformFailure("no service".into()),
             Self::BadEncoding => keyring::Error::BadEncoding(SECRET.into()),
             Self::TooLong => keyring::Error::TooLong("user".into(), 1),
+            Self::Invalid => keyring::Error::Invalid("user".into(), "empty".into()),
+            Self::Ambiguous => keyring::Error::Ambiguous(Vec::new()),
             Self::Panic => panic!("the platform store panicked"),
         }
     }
@@ -43,6 +47,9 @@ struct State {
     entries: Mutex<HashMap<(String, String), Vec<u8>>>,
     calls: Mutex<Vec<&'static str>>,
     answer: Mutex<Option<Answer>>,
+    /// A delete says that it worked and leaves the entry, as on macOS when the
+    /// keychain refuses it.
+    deletes_nothing: Mutex<bool>,
     /// The next call waits until the test sends, or drops the sender.
     gate: Mutex<Option<Receiver<()>>>,
 }
@@ -104,6 +111,10 @@ impl CredentialApi for Fake {
 
     fn delete_credential(&self) -> keyring::Result<()> {
         self.state.enter("delete")?;
+        if *lock(&self.state.deletes_nothing) {
+            return Ok(());
+        }
+
         let mut entries = lock(&self.state.entries);
         entries
             .remove(&self.entry_id)
@@ -155,6 +166,30 @@ fn keeps_reads_and_deletes_an_entry() {
 }
 
 #[test]
+fn each_key_has_its_own_entry() {
+    let (keyring, _state) = fake(LONG);
+    let (one, other) = (KeyRef::sample("stable", 1), KeyRef::sample("stable", 2));
+
+    keyring.store(&one, SECRET).expect("store");
+    keyring.store(&other, "other").expect("store");
+
+    assert_eq!(*keyring.load(&one).expect("load"), SECRET);
+    assert_eq!(keyring.delete(&one), Ok(()));
+    assert_eq!(keyring.load(&one), Err(KeyringError::NotFound));
+    assert_eq!(*keyring.load(&other).expect("load"), "other");
+}
+
+#[test]
+fn a_delete_that_leaves_the_entry_is_no_success() {
+    let (keyring, state) = fake(LONG);
+    keyring.store_in(ACCOUNT, SECRET).expect("store");
+    *lock(&state.deletes_nothing) = true;
+
+    assert_eq!(keyring.delete_from(ACCOUNT), Err(KeyringError::Failed));
+    assert_eq!(*keyring.load_from(ACCOUNT).expect("load"), SECRET);
+}
+
+#[test]
 fn maps_each_error_of_the_keyring() {
     for (answer, expected) in [
         (Answer::NoEntry, KeyringError::NotFound),
@@ -162,6 +197,8 @@ fn maps_each_error_of_the_keyring() {
         (Answer::PlatformFailure, KeyringError::Unavailable),
         (Answer::BadEncoding, KeyringError::Failed),
         (Answer::TooLong, KeyringError::Failed),
+        (Answer::Invalid, KeyringError::Failed),
+        (Answer::Ambiguous, KeyringError::Failed),
     ] {
         let (keyring, state) = fake(LONG);
         state.answer_with(Some(answer));
@@ -222,6 +259,29 @@ fn calls_behind_a_stuck_one_do_not_reach_the_keyring() {
 }
 
 #[test]
+fn the_wait_for_the_turn_counts_toward_the_bound() {
+    let bound = Duration::from_secs(1);
+    let (keyring, state) = fake(bound);
+    let first = state.block_next_call();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| keyring.load_from(ACCOUNT));
+        while lock(&state.gate).is_some() {
+            std::thread::yield_now();
+        }
+        let _second = state.block_next_call();
+
+        let started = Instant::now();
+        let store = scope.spawn(|| keyring.store_in(ACCOUNT, SECRET));
+        std::thread::sleep(bound * 7 / 10);
+        first.send(()).expect("the first call still waits");
+
+        assert_eq!(store.join().expect("store"), Err(KeyringError::Locked));
+        assert!(started.elapsed() < bound * 3 / 2);
+    });
+}
+
+#[test]
 fn a_delete_runs_after_a_store_that_ends_late() {
     let (mut keyring, state) = fake(SHORT);
     let release = state.block_next_call();
@@ -237,7 +297,7 @@ fn a_delete_runs_after_a_store_that_ends_late() {
         assert_eq!(delete.join().expect("delete"), Ok(()));
     });
 
-    assert_eq!(state.calls(), ["store", "delete"]);
+    assert_eq!(state.calls(), ["store", "delete", "load"]);
     assert_eq!(keyring.load_from(ACCOUNT), Err(KeyringError::NotFound));
 }
 

@@ -102,6 +102,7 @@ mcp = ["dbflux_approval", "dbflux_mcp", "dbflux_mcp_server", "dbflux_policy", "d
 [dev-dependencies]
 tempfile = "3"
 dbflux_storage = { workspace = true, features = ["test-support"] }
+dbflux_sync_client = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

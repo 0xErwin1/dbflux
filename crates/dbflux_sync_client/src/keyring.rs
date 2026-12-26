@@ -31,6 +31,12 @@ impl KeyRef {
         }
     }
 
+    /// A key like the ones of the flows, for the tests of a [`Keyring`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sample(channel: &str, device: u128) -> Self {
+        Self::joining(channel, DeviceId::new(uuid::Uuid::from_u128(device)))
+    }
+
     pub(crate) fn device_id(&self) -> DeviceId {
         self.device_id
     }
