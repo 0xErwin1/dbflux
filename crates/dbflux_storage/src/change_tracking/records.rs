@@ -2,8 +2,8 @@
 
 use rusqlite::{Connection, Row};
 
-use super::PendingChange;
 use super::collections::SyncCollection;
+use super::{Digest, PendingChange};
 use crate::error::StorageError;
 use crate::repositories::snp_snippets::SnippetDraft;
 
@@ -39,10 +39,22 @@ pub struct Record {
     pub content: RecordContent,
 }
 
+/// An item of a tracked collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedItem {
+    pub record: Record,
+    /// Of the content last synced, `None` at version 0 and if the synced
+    /// version is a deletion.
+    pub digest: Option<Digest>,
+}
+
 /// The tracking state of one record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordState {
     pub synced_version: i64,
+    /// Of the content at `synced_version`, `None` at version 0 and if that
+    /// version is a deletion.
+    pub digest: Option<Digest>,
     pub dirty: bool,
     pub deleted: bool,
     pub change_counter: i64,
@@ -53,13 +65,26 @@ pub struct RecordState {
 pub struct EnabledCollection {
     pub collection: SyncCollection,
     pub generation: i64,
+    /// Whether a batch has ended the first sync of this collection.
+    pub first_sync_done: bool,
 }
 
 /// The tracked items and their unsynced changes, as of one moment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub items: Vec<Record>,
+    pub items: Vec<TrackedItem>,
     pub pending: Vec<PendingChange>,
+    /// The prefixes the built-in snippets hold, which an incoming snippet has
+    /// to know. Empty while snippets are not tracked.
+    pub built_ins: Vec<BuiltInPrefix>,
+}
+
+/// The prefix a built-in snippet holds in its language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltInPrefix {
+    pub id: String,
+    pub language: String,
+    pub prefix: String,
 }
 
 /// One write of [`super::ChangeTracking::apply`]. An id is the target of one
@@ -74,6 +99,9 @@ pub enum RemoteOp {
         id: String,
         version: i64,
         content: RecordContent,
+        /// Of what the feed holds at `version`, which with `upload` is not
+        /// `content`. `None` if that is a deletion.
+        digest: Option<Digest>,
         upload: bool,
     },
     /// Removes the item and keeps its delete mark.
@@ -99,6 +127,18 @@ pub enum RemoteOp {
         content: RecordContent,
         local_values_of: Option<String>,
     },
+    /// Moves the synced version and digest of a record that has a state, and
+    /// nothing else: not the item, not whether it is pending or deleted, not
+    /// what a change read before matches. For a version of the feed that holds
+    /// what was last synced. It loses nothing, so it is allowed on a record
+    /// with an unsynced change that is not in `resolved`.
+    Raise {
+        collection: SyncCollection,
+        id: String,
+        version: i64,
+        /// Of what the feed holds at `version`, `None` if that is a deletion.
+        digest: Option<Digest>,
+    },
     /// Changes the prefix of a built-in snippet, which is never synced. The
     /// new prefix has to be free before the batch: one that the same batch
     /// frees is refused.
@@ -112,7 +152,9 @@ impl RemoteOp {
             Self::Put { id, content, .. } | Self::Add { id, content, .. } => {
                 (content.collection(), id, None)
             }
-            Self::Delete { collection, id, .. } => (*collection, id, None),
+            Self::Delete { collection, id, .. } | Self::Raise { collection, id, .. } => {
+                (*collection, id, None)
+            }
             Self::Rename {
                 collection,
                 from,
@@ -135,12 +177,54 @@ pub struct RemoteBatch {
     /// turned off, forgotten, had a rename or lost a snippet to the built-in
     /// ones since, is still refused.
     pub resolved: Vec<PendingChange>,
+    /// Records of the feed that this pull could not use.
+    pub unread: Vec<String>,
+    /// Records that were unread and need not be asked for again.
+    pub settled: Vec<String>,
+    /// Collections whose first sync ends with this batch.
+    /// Each with the generation it was synced with: one that is not the
+    /// current one of its collection refuses the batch.
+    pub first_sync_done: Vec<(SyncCollection, i64)>,
 }
 
 pub(super) fn read(
     conn: &Connection,
     collection: SyncCollection,
 ) -> Result<Vec<Record>, StorageError> {
+    select(conn, collection, "", "", |_, record| Ok(record))
+}
+
+/// [`read`] with the digest of each state, for a tracked collection.
+pub(super) fn read_tracked(
+    conn: &Connection,
+    collection: SyncCollection,
+) -> Result<Vec<TrackedItem>, StorageError> {
+    let definition = collection.definition();
+    let state = format!(
+        "LEFT JOIN syn_records ON space_id = (SELECT space_id FROM syn_meta)
+             AND collection = '{name}' AND record_id = {table}.{id}",
+        name = definition.name,
+        table = definition.table,
+        id = definition.id_column,
+    );
+
+    select(conn, collection, ", digest", &state, |row, record| {
+        Ok(TrackedItem {
+            record,
+            digest: row.get(5)?,
+        })
+    })
+}
+
+/// The items of `collection`, each mapped from its record and its row, which
+/// has `more` after the five columns of the record.
+fn select<T>(
+    conn: &Connection,
+    collection: SyncCollection,
+    more: &str,
+    join: &str,
+    item: impl Fn(&Row<'_>, Record) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, StorageError> {
     let definition = collection.definition();
     let (columns, content): (_, fn(&Row<'_>) -> rusqlite::Result<RecordContent>) = match collection
     {
@@ -149,22 +233,41 @@ pub(super) fn read(
     };
 
     let mut statement = conn.prepare(&format!(
-        "SELECT {id}, {columns} FROM {table} WHERE {filter} ORDER BY {id}",
+        "SELECT {id}, {columns}{more} FROM {table} {join} WHERE {filter} ORDER BY {id}",
         id = definition.id_column,
         table = definition.table,
         filter = definition.filter(definition.table),
     ))?;
 
-    let records = statement
+    let items = statement
         .query_map([], |row| {
-            Ok(Record {
+            let record = Record {
                 id: row.get(0)?,
                 content: content(row)?,
+            };
+            item(row, record)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(items)
+}
+
+pub(super) fn read_built_ins(conn: &Connection) -> Result<Vec<BuiltInPrefix>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT id, language, prefix FROM snp_snippets WHERE builtin_key IS NOT NULL ORDER BY id",
+    )?;
+
+    let built_ins = statement
+        .query_map([], |row| {
+            Ok(BuiltInPrefix {
+                id: row.get(0)?,
+                language: row.get(1)?,
+                prefix: row.get(2)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(records)
+    Ok(built_ins)
 }
 
 fn saved_query(row: &Row<'_>) -> rusqlite::Result<RecordContent> {

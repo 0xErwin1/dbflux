@@ -18,11 +18,15 @@
 //!
 //! From [`Leaving::finish`] on no other flow of the account goes on. While the
 //! keys are still there, [`cancel`] takes the decision back.
+//!
+//! Of what the person was not yet shown (see [`Saved::notices`]), leaving drops
+//! [`Notice::KeysNotOpened`], which only matters to a member, and keeps what is
+//! about a device that may be left in the account: each names its account.
 
 use dbflux_sync_protocol::{DeviceId, IdentityOp, Signer};
 
 use super::{
-    FlowError, Host, LostKey, Member, Running, Saved, change::in_chain, wrap::wrap_missing,
+    FlowError, Host, LostKey, Member, Notice, Running, Saved, change::in_chain, wrap::wrap_missing,
 };
 use crate::{copy::CopyStore, replica::Replica, session::Session};
 
@@ -254,7 +258,12 @@ pub(super) fn delete(host: &Host, member: Member, copy: &impl CopyStore) -> Resu
 
     host.update(|saved| {
         if saved.member == Some(member) && saved.leaving {
-            *saved = Saved::default();
+            let mut notices = std::mem::take(&mut saved.notices);
+            notices.retain(|notice| !matches!(notice, Notice::KeysNotOpened { .. }));
+            *saved = Saved {
+                notices,
+                ..Saved::default()
+            };
         }
         Ok(())
     })

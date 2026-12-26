@@ -53,8 +53,15 @@ fn a_newer_format_refuses_every_operation_and_changes_nothing() {
         tracking.pending().err(),
         tracking.state(QUERY, "x").err(),
         tracking.feed_position().err(),
-        tracking.mark_synced(&pending[0], 4).err(),
+        tracking.mark_synced(&pending[0], 4, None).err(),
         tracking.apply(&RemoteBatch::default()).err(),
+        tracking.choose("space-a", &[], None).err(),
+        tracking.preferences().err(),
+        tracking.unread(None, 1).err(),
+        tracking.save_sent("commit", &[]).err(),
+        tracking.sent().err(),
+        tracking.settle_sent(1).err(),
+        tracking.drop_sent(1).err(),
     ];
 
     for (index, error) in errors.into_iter().enumerate() {
@@ -93,6 +100,7 @@ fn opening_upgrades_an_older_format_and_keeps_every_state() {
         fixture.tracking.state(QUERY, &query.id).expect("state"),
         Some(RecordState {
             synced_version: 7,
+            digest: None,
             dirty: false,
             deleted: false,
             change_counter: 4,
@@ -103,7 +111,8 @@ fn opening_upgrades_an_older_format_and_keeps_every_state() {
         fixture.tracking.enabled().expect("enabled"),
         SyncCollection::ALL.map(|collection| EnabledCollection {
             collection,
-            generation: 0
+            generation: 0,
+            first_sync_done: false,
         })
     );
     assert_eq!(fixture.count("SELECT format FROM syn_meta"), 2);
@@ -127,7 +136,8 @@ fn enabling_one_kind_tracks_only_that_kind() {
         fixture.tracking.enabled().expect("enabled"),
         vec![EnabledCollection {
             collection: QUERY,
-            generation: 5
+            generation: 5,
+            first_sync_done: false,
         }]
     );
     assert_eq!(
@@ -396,4 +406,40 @@ fn forgetting_records_the_items_that_had_no_state() {
 
     assert_eq!(fixture.marked(), vec![change(QUERY, &query.id, false)]);
     assert_eq!(fixture.state(QUERY, &query.id).synced_version, 0);
+}
+
+#[test]
+fn a_snapshot_gives_the_built_in_prefixes_while_snippets_are_tracked() {
+    let fixture = Fixture::new();
+    fixture.snippet();
+    fixture
+        .tracking
+        .enable("space-a", QUERY, 0)
+        .expect("enable");
+    assert_eq!(
+        fixture.tracking.snapshot().expect("snapshot").built_ins,
+        Vec::new()
+    );
+
+    fixture
+        .tracking
+        .enable("space-a", SNIPPET, 0)
+        .expect("enable");
+    let built_ins = fixture.tracking.snapshot().expect("snapshot").built_ins;
+
+    let mut expected: Vec<_> = fixture
+        .snippets
+        .list_all()
+        .expect("snippets")
+        .into_iter()
+        .filter(|snippet| snippet.builtin_key.is_some())
+        .map(|snippet| BuiltInPrefix {
+            id: snippet.id,
+            language: snippet.language,
+            prefix: snippet.prefix,
+        })
+        .collect();
+    expected.sort_by(|a, b| a.id.cmp(&b.id));
+    assert!(!expected.is_empty());
+    assert_eq!(built_ins, expected);
 }

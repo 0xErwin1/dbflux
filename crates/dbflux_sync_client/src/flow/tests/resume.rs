@@ -75,6 +75,7 @@ fn another_release_channel_neither_drops_nor_resumes() {
             machine.flows.clone(),
         );
         let (saved, keys) = (machine.flows.json(), machine.keyring.names());
+        let copy = machine.copy.messages();
 
         let resumed = resume(nightly.clone(), &machine.copy).unwrap_err();
         let recovering = crate::flow::recover::start(nightly.clone(), EMAIL, &phrase).unwrap_err();
@@ -86,5 +87,6 @@ fn another_release_channel_neither_drops_nor_resumes() {
         assert_eq!(resumed.remedy(), Remedy::Stop);
         assert_eq!(machine.flows.json(), saved);
         assert_eq!(machine.keyring.names(), keys);
+        assert_eq!(machine.copy.messages(), copy);
     }
 }

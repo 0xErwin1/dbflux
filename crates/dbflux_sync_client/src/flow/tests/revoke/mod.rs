@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Remedy,
     flow::{
-        recover,
+        Notice, recover,
         revoke::{Left, Pending, Revoked, Revoking, resumed, start},
         rotate,
         wrap::wrap_missing,
@@ -48,6 +48,12 @@ pub(super) fn run(
     revoking: &mut Revoking,
 ) -> Result<Revoked, FlowError> {
     revoking.run(&mut by.replica(world), &mut by.session(world))
+}
+
+/// Cancels, on the copy as it is.
+pub(super) fn close(world: &World, by: &Machine, revoking: Revoking) -> Result<bool, FlowError> {
+    let mut replica = by.replica(world);
+    revoking.close(&mut replica, &mut by.session(world))
 }
 
 pub(super) fn rotate_all(world: &World, by: &Machine) -> rotate::Rotated {
@@ -147,6 +153,7 @@ fn a_revocation_is_in_the_chain_and_makes_a_rotation_due() {
     );
     assert!(world.state().identity.revocation(&target).unwrap().wipe);
     assert!(!pending(&world, &laptop));
+    assert!(laptop.host(&world).saved().unwrap().notices().is_empty());
     assert_eq!(rotate_all(&world, &laptop), rotate::Rotated::default());
     assert_eq!(laptop.open_all(&world).1, 0);
 }
@@ -483,6 +490,95 @@ fn a_key_that_recovery_would_lose_is_given_up_only_by_the_person() {
 }
 
 #[test]
+fn keys_a_revocation_could_not_open_are_told_until_they_were_shown() {
+    let (world, laptop, phone, words) = with_phone();
+    let target = id_of(&world, &phone);
+    key_of_the_target_alone(&world, &phone, &words);
+    let told = |world: &World| laptop.host(world).saved().unwrap().notices().to_vec();
+    let mut revoking = deciding(&world, &laptop, target);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    // The save that forgets the revocation does not arrive: nothing is told,
+    // and nothing is forgotten.
+    let flows = laptop.flows.clone();
+    world.tamper(move |_, request, reply| {
+        if request.method == "POST" && request.path == "/v1/identity" {
+            // The one save left says that the entry is on its way.
+            flows.fail_saves_after(Some(0));
+        }
+        reply
+    });
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    laptop.flows.fail_saves_after(None);
+    world.honest_again();
+    assert!(revoked(&world, target));
+    assert_eq!(told(&world), []);
+    assert!(pending(&world, &laptop));
+
+    let done = run(&world, &laptop, &mut revoking).unwrap();
+
+    assert_eq!(done.unopened.len(), 1);
+    let notice = Notice::KeysNotOpened {
+        account_id: laptop.member(&world).account_id,
+        keys: done.unopened,
+    };
+    assert!(!pending(&world, &laptop));
+    assert_eq!(told(&world), std::slice::from_ref(&notice));
+    laptop.host(&world).notice_shown(&notice).unwrap();
+    assert_eq!(told(&world), []);
+}
+
+/// Two revocations that leave the same key closed say it once.
+#[test]
+fn the_same_notice_is_not_told_twice() {
+    let (world, laptop, phone, words) = with_phone();
+    let tablet = join(&world, &laptop);
+    let (first, second) = (id_of(&world, &phone), id_of(&world, &tablet));
+    key_of_the_target_alone(&world, &phone, &words);
+    let mut revoking = deciding(&world, &laptop, first);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    let one = run(&world, &laptop, &mut revoking).unwrap();
+
+    let mut revoking = deciding(&world, &laptop, second);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    let two = run(&world, &laptop, &mut revoking).unwrap();
+
+    assert_eq!(one.unopened, two.unopened);
+    assert_eq!(laptop.host(&world).saved().unwrap().notices().len(), 1);
+}
+
+#[test]
+fn a_revocation_that_ended_is_not_run_again() {
+    let (world, laptop, phone, words) = with_phone();
+    let target = id_of(&world, &phone);
+    key_of_the_target_alone(&world, &phone, &words);
+    let mut revoking = deciding(&world, &laptop, target);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    run(&world, &laptop, &mut revoking).unwrap();
+    for notice in laptop.host(&world).saved().unwrap().notices() {
+        laptop.host(&world).notice_shown(notice).unwrap();
+    }
+    let mut rotating = rotate::resumed(laptop.host(&world)).unwrap().unwrap();
+    rotating
+        .run(
+            &mut laptop.replica(&world),
+            &mut laptop.session(&world),
+            |_| {},
+        )
+        .unwrap();
+    rotating.close().unwrap();
+    let saved = laptop.flows.json();
+
+    let again = run(&world, &laptop, &mut revoking).unwrap_err();
+
+    assert_eq!(again, FlowError::AlreadyRevoked);
+    assert_eq!(laptop.flows.json(), saved);
+}
+
+#[test]
 fn a_key_that_another_device_keeps_for_recovery_is_not_asked_about() {
     let (world, laptop, phone, words) = with_phone();
     let tablet = join(&world, &laptop);
@@ -563,7 +659,7 @@ fn unanswered(world: &World, laptop: &Machine, target: DeviceId) -> Revoking {
 fn a_revocation_is_forgotten_only_once_it_cannot_happen() {
     let (world, laptop, phone, words) = with_phone();
     let target = id_of(&world, &phone);
-    let close = |revoking: Revoking| revoking.close(&laptop.pulled(&world)).unwrap();
+    let close = |revoking: Revoking| close(&world, &laptop, revoking).unwrap();
 
     // Nothing was sent.
     assert!(close(deciding(&world, &laptop, target)));

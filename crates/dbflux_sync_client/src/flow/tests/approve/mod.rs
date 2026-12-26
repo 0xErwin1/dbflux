@@ -18,6 +18,7 @@ use crate::{
     test_support::Reply,
 };
 
+mod closed;
 mod reply;
 
 fn run(world: &World, active: &Machine, adding: &mut Adding) -> Result<Added, FlowError> {

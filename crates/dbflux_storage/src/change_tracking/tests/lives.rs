@@ -31,7 +31,7 @@ fn an_acknowledgement_from_before_off_and_on_does_not_settle_a_newer_edit() {
         .enable("space-a", QUERY, 1)
         .expect("enable");
 
-    let error = fixture.tracking.mark_synced(&pushed[0], 1);
+    let error = fixture.tracking.mark_synced(&pushed[0], 1, None);
     assert!(error.is_err(), "{error:?}");
     assert_eq!(fixture.pending().len(), 1);
 }
@@ -68,7 +68,7 @@ fn an_acknowledgement_from_before_forgetting_settles_nothing() {
 
     fixture.tracking.forget(QUERY, 1).expect("forget");
 
-    let error = fixture.tracking.mark_synced(&pushed[0], 4);
+    let error = fixture.tracking.mark_synced(&pushed[0], 4, None);
     assert!(error.is_err(), "{error:?}");
     assert_eq!(fixture.pending()[0].synced_version, 0);
 }
@@ -84,7 +84,7 @@ fn an_acknowledged_delete_from_before_forgetting_does_not_settle_a_new_row() {
     insert(&fixture, "two");
     edit(&fixture, "three");
 
-    let error = fixture.tracking.mark_synced(&pushed[0], 4);
+    let error = fixture.tracking.mark_synced(&pushed[0], 4, None);
     assert!(error.is_err(), "{error:?}");
     assert_eq!(fixture.pending().len(), 1);
 }
@@ -101,6 +101,8 @@ enum Step {
 enum Settle {
     Acknowledge,
     Resolve,
+    /// Saved before the steps as a sent commit, and known to be stored after.
+    Stored,
 }
 
 const STEPS: [Step; 4] = [Step::Edit, Step::Disable, Step::Enable, Step::Forget];
@@ -141,7 +143,7 @@ fn a_change_read_earlier_settles_only_in_the_life_and_state_it_was_read_in() {
 
         for both_kinds in [false, true] {
             for order in orders(3) {
-                for settle in [Settle::Acknowledge, Settle::Resolve] {
+                for settle in [Settle::Acknowledge, Settle::Resolve, Settle::Stored] {
                     let case = format!(
                         "{order:?} then {settle:?}, second connection {two_connections}, \
                          both kinds {both_kinds}"
@@ -177,8 +179,19 @@ fn play(
             .expect("enable");
     }
     let read = fixture.pending();
+    let sent = matches!(settle, Settle::Stored).then(|| {
+        let change = SentChange {
+            change: read[0].clone(),
+            version: 1,
+            digest: Some([1; 32]),
+        };
+        fixture
+            .tracking
+            .save_sent("commit", &[change])
+            .expect("save")
+    });
 
-    let (mut on, mut stale) = (true, false);
+    let (mut on, mut stale, mut ended) = (true, false, false);
     for (index, step) in order.iter().enumerate() {
         match step {
             Step::Edit => {
@@ -188,6 +201,7 @@ fn play(
             Step::Disable => {
                 other.disable(QUERY).expect("disable");
                 stale |= on;
+                ended |= on;
                 on = false;
             }
             Step::Enable => {
@@ -197,6 +211,7 @@ fn play(
             Step::Forget => {
                 other.forget(QUERY, 0).expect("forget");
                 stale |= on;
+                ended |= on;
             }
         }
     }
@@ -206,7 +221,7 @@ fn play(
 
     let settled = match settle {
         Settle::Acknowledge => {
-            fixture.tracking.mark_synced(&read[0], 1).is_ok() && fixture.pending().is_empty()
+            fixture.tracking.mark_synced(&read[0], 1, None).is_ok() && fixture.pending().is_empty()
         }
         Settle::Resolve => fixture
             .resolve(
@@ -215,6 +230,19 @@ fn play(
                 read,
             )
             .is_ok(),
+        Settle::Stored => {
+            other
+                .settle_sent(sent.expect("saved"))
+                .expect("settle the commit");
+
+            let expected = if ended { (0, None) } else { (1, Some([1; 32])) };
+            let state = fixture.state(QUERY, "q");
+            assert_eq!((state.synced_version, state.digest), expected, "{case}");
+            !fixture
+                .pending()
+                .iter()
+                .any(|change| change.record_id == "q")
+        }
     };
 
     assert_eq!(settled, !stale, "{case}");
@@ -223,6 +251,8 @@ fn play(
 thread_local! {
     static BETWEEN_READS: RefCell<Option<rusqlite::Connection>> = const { RefCell::new(None) };
     static READS: Cell<u32> = const { Cell::new(0) };
+    /// rusqlite swallows a panic of the callback, so the test checks this.
+    static EDITED: RefCell<Option<rusqlite::Result<()>>> = const { RefCell::new(None) };
 }
 
 fn edit_before_the_second_read(event: TraceEvent<'_>) {
@@ -237,9 +267,9 @@ fn edit_before_the_second_read(event: TraceEvent<'_>) {
     if READS.get() == 2
         && let Some(writer) = BETWEEN_READS.take()
     {
-        writer
-            .execute_batch("UPDATE st_saved_queries SET sql = 'two'")
-            .expect("edit between the reads");
+        EDITED.set(Some(
+            writer.execute_batch("UPDATE st_saved_queries SET sql = 'two'"),
+        ));
     }
 }
 
@@ -269,9 +299,13 @@ fn an_edit_between_the_reads_of_a_snapshot_is_not_acknowledged() {
         .expect("untrace");
 
     assert_eq!(READS.get(), 2);
+    EDITED
+        .take()
+        .expect("the edit ran")
+        .expect("edit between the reads");
     fixture
         .tracking
-        .mark_synced(&snapshot.pending[0], 1)
+        .mark_synced(&snapshot.pending[0], 1, None)
         .expect("acknowledge");
     assert_eq!(snapshot.items.len(), 1);
     assert_eq!(
@@ -312,7 +346,7 @@ fn an_acknowledgement_from_before_a_rename_does_not_settle_the_id_that_came_back
     let pushed = fixture.pending();
     leave_and_come_back(&fixture, pushed.clone());
 
-    let error = fixture.tracking.mark_synced(&pushed[0], 1);
+    let error = fixture.tracking.mark_synced(&pushed[0], 1, None);
 
     assert!(
         matches!(error, Err(StorageError::StaleChange { .. })),
@@ -340,18 +374,27 @@ fn a_resolution_from_before_a_rename_does_not_overwrite_the_id_that_came_back() 
     );
 }
 
+const PREFERENCES: PreferencesState = PreferencesState {
+    version: 1,
+    digest: [7; 32],
+};
+
 thread_local! {
     static TURN_OFF: RefCell<Option<ChangeTracking>> = const { RefCell::new(None) };
     static STATEMENTS_BEFORE: Cell<u32> = const { Cell::new(0) };
+    // SQLite swallows a panic of the callback, so the test looks at this.
+    static TURNED_OFF: RefCell<Option<Result<(), StorageError>>> = const { RefCell::new(None) };
 }
 
 fn turn_off_when_due(_: TraceEvent<'_>) {
     if let Some(left) = STATEMENTS_BEFORE.get().checked_sub(1) {
         STATEMENTS_BEFORE.set(left);
     } else if let Some(other) = TURN_OFF.take() {
-        for collection in SyncCollection::ALL {
-            other.disable(collection).expect("turn off");
-        }
+        TURNED_OFF.set(Some(
+            SyncCollection::ALL
+                .into_iter()
+                .try_for_each(|collection| other.disable(collection)),
+        ));
     }
 }
 
@@ -367,6 +410,12 @@ fn turn_off_during<T: PartialEq + std::fmt::Debug>(
     for statements in 0.. {
         fixture.enable("space-a").expect("enable");
         fixture.apply(7, Vec::new()).expect("position");
+        fixture.tracking.save_sent("commit", &[]).expect("sent");
+        fixture
+            .tracking
+            .choose("space-a", &[], Some(PREFERENCES))
+            .expect("preferences");
+        fixture.sql("INSERT INTO syn_unread (record_id) VALUES ('r')");
         let before = read(&fixture.tracking).expect("before");
 
         STATEMENTS_BEFORE.set(statements);
@@ -387,6 +436,10 @@ fn turn_off_during<T: PartialEq + std::fmt::Debug>(
             assert!(statements > 0, "the read issued no statement");
             break;
         }
+        TURNED_OFF
+            .take()
+            .expect("tracking was turned off")
+            .expect("turn off");
         let after = read(&fixture.tracking).expect("after");
         let during = during
             .unwrap_or_else(|error| panic!("turned off before statement {statements}: {error}"));
@@ -430,6 +483,13 @@ fn a_snapshot_and_the_rows_are_read_at_one_moment() {
 }
 
 #[test]
+fn what_is_kept_between_runs_is_read_at_one_moment() {
+    turn_off_during(|tracking| tracking.unread(None, 9));
+    turn_off_during(ChangeTracking::sent);
+    turn_off_during(ChangeTracking::preferences);
+}
+
+#[test]
 fn an_acknowledgement_from_before_a_snippet_was_built_in_does_not_settle_it() {
     let fixture = Fixture::enabled();
     let (id, _) = fixture.snippet();
@@ -439,7 +499,7 @@ fn an_acknowledgement_from_before_a_snippet_was_built_in_does_not_settle_it() {
         "UPDATE snp_snippets SET builtin_key = 'sql.mine' WHERE id = '{id}';
          UPDATE snp_snippets SET builtin_key = NULL, body = 'two' WHERE id = '{id}'"
     ));
-    let error = fixture.tracking.mark_synced(&read[0], 1);
+    let error = fixture.tracking.mark_synced(&read[0], 1, None);
 
     assert!(
         matches!(error, Err(StorageError::StaleChange { .. })),
@@ -448,4 +508,52 @@ fn an_acknowledgement_from_before_a_snippet_was_built_in_does_not_settle_it() {
     assert_eq!(fixture.pending().len(), 1);
     fixture.settle();
     assert_eq!(fixture.pending(), Vec::new());
+}
+
+fn rename_built_in_before_it_is_read(event: TraceEvent<'_>) {
+    if let TraceEvent::Stmt(_, sql) = event
+        && sql.contains("builtin_key IS NOT NULL")
+        && let Some(writer) = BETWEEN_READS.take()
+    {
+        EDITED.set(Some(writer.execute_batch(
+            "UPDATE snp_snippets SET prefix = 'moved' WHERE prefix = 'sel' AND language = 'sql'",
+        )));
+    }
+}
+
+#[test]
+fn the_built_in_prefixes_of_a_snapshot_are_of_the_moment_of_its_items() {
+    let mut fixture = Fixture::enabled();
+    fixture.snippet();
+    BETWEEN_READS.set(Some(fixture.runtime.open_dbflux_db().expect("writer")));
+
+    fixture
+        .tracking
+        .conn
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(rename_built_in_before_it_is_read),
+        )
+        .expect("trace");
+    let snapshot = fixture.tracking.snapshot().expect("snapshot");
+    fixture
+        .tracking
+        .conn
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("untrace");
+
+    EDITED
+        .take()
+        .expect("the edit ran")
+        .expect("edit between the reads");
+    let prefix_of_built_in = |snapshot: Snapshot| {
+        snapshot
+            .built_ins
+            .into_iter()
+            .find(|built_in| built_in.id == BUILT_IN_ID)
+            .map(|built_in| built_in.prefix)
+    };
+    assert_eq!(prefix_of_built_in(snapshot), Some("sel".into()));
+    let later = fixture.tracking.snapshot().expect("snapshot");
+    assert_eq!(prefix_of_built_in(later), Some("moved".into()));
 }

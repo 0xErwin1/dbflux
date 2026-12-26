@@ -147,7 +147,7 @@ impl Creating {
         )?;
         self.publish(&record, &mut session, &mut replica)?;
         pull(&mut replica, &mut session)?;
-        self.host.finish(member)?;
+        self.host.finish(member, None)?;
 
         Ok((member, replica))
     }
@@ -166,7 +166,7 @@ impl Creating {
     }
 
     fn drop_record(&mut self, member: Member, copy: &impl CopyStore) -> Result<(), FlowError> {
-        self.host.forget(&self.host.key_of(member), copy)?;
+        self.host.forget(&self.host.key_of(member), copy, None)?;
         self.record = None;
         self.running = None;
 

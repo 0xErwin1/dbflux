@@ -50,4 +50,11 @@ impl Session {
             token: None,
         }
     }
+
+    /// Whether `device_id` signs in to `account_id` with it.
+    pub(crate) fn is_of(&self, account_id: AccountId, device_id: DeviceId) -> bool {
+        self.account_id == account_id
+            && matches!(&self.signer, SignerKeys::Device { device_id: signer, .. }
+                if *signer == device_id)
+    }
 }

@@ -196,6 +196,7 @@ pub fn start<S: CopyStore>(
     let Some(running) = Running::claim_change(member.device_id) else {
         return Ok(Start::Running);
     };
+    Host::require_own(member, replica, session)?;
     // Read after the claim: the value that held it may have just gone on.
     let saved = host.saved()?;
     if saved.change.is_some() {
@@ -269,7 +270,7 @@ pub fn resumed(host: Host) -> Result<Pending, FlowError> {
     let Some(running) = Running::claim_change(member.device_id) else {
         return Ok(Pending::Running);
     };
-    let saved = host.saved()?;
+    let saved = host.saved_for(member)?;
     let Some(record) = saved.change else {
         return Ok(Pending::Nothing);
     };
@@ -354,6 +355,7 @@ impl Changing {
     ) -> Result<Changed, FlowError> {
         let member = self.member;
         let saved = self.host.saved_for(member)?;
+        Host::require_own(member, replica, session)?;
         if saved.approval.is_some() {
             return Err(FlowError::ApprovalPending);
         }

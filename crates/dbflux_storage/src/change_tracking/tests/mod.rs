@@ -2,8 +2,10 @@ use super::collections::COLLECTIONS;
 use super::*;
 
 mod apply;
+mod between_runs;
 mod kinds;
 mod lives;
+mod raise;
 mod rename;
 use crate::bootstrap::StorageRuntime;
 use crate::migrations::{Migration, MigrationError, MigrationRegistry};
@@ -68,7 +70,9 @@ impl Fixture {
 
     fn settle(&self) {
         for change in self.pending() {
-            self.tracking.mark_synced(&change, 1).expect("mark synced");
+            self.tracking
+                .mark_synced(&change, change.synced_version + 1, None)
+                .expect("mark synced");
         }
     }
 
@@ -250,7 +254,10 @@ fn inserting_a_deleted_id_again_clears_the_delete_and_keeps_the_version() {
     let query = fixture.query();
     let (snippet_id, _) = fixture.snippet();
     for pending in fixture.pending() {
-        fixture.tracking.mark_synced(&pending, 7).expect("sync");
+        fixture
+            .tracking
+            .mark_synced(&pending, 7, None)
+            .expect("sync");
     }
 
     fixture.queries.delete(&query.id).expect("delete query");
@@ -471,7 +478,10 @@ fn a_change_made_during_a_push_stays_pending_with_the_new_version() {
 
     query.sql = "SELECT 2".into();
     fixture.queries.update(&query).expect("update");
-    fixture.tracking.mark_synced(&pushed[0], 3).expect("sync");
+    fixture
+        .tracking
+        .mark_synced(&pushed[0], 3, None)
+        .expect("sync");
 
     let pending = fixture.pending();
     assert_eq!(pending.len(), 1);
@@ -486,7 +496,10 @@ fn a_synced_delete_keeps_its_row_and_is_no_longer_pending() {
     fixture.queries.delete(&query.id).expect("delete");
     let pending = fixture.pending();
 
-    fixture.tracking.mark_synced(&pending[0], 4).expect("sync");
+    fixture
+        .tracking
+        .mark_synced(&pending[0], 4, None)
+        .expect("sync");
 
     assert_eq!(fixture.pending(), Vec::new());
     assert_eq!(
@@ -552,7 +565,10 @@ fn opening_restores_the_triggers_a_table_rebuild_dropped() {
     let fixture = Fixture::enabled();
     let query = fixture.query();
     for pending in fixture.pending() {
-        fixture.tracking.mark_synced(&pending, 5).expect("sync");
+        fixture
+            .tracking
+            .mark_synced(&pending, 5, None)
+            .expect("sync");
     }
     let installed = fixture.tracking_objects();
 
@@ -626,7 +642,10 @@ fn a_delete_made_during_a_push_stays_pending() {
     let pushed = fixture.pending();
 
     fixture.queries.delete(&query.id).expect("delete");
-    fixture.tracking.mark_synced(&pushed[0], 3).expect("sync");
+    fixture
+        .tracking
+        .mark_synced(&pushed[0], 3, None)
+        .expect("sync");
 
     let pending = fixture.pending();
     assert_eq!(pending.len(), 1);
@@ -639,8 +658,14 @@ fn an_older_acknowledgement_does_not_lower_the_synced_version() {
     let fixture = Fixture::enabled();
     let query = fixture.query();
     let pushed = fixture.pending();
-    fixture.tracking.mark_synced(&pushed[0], 2).expect("sync");
-    fixture.tracking.mark_synced(&pushed[0], 1).expect("sync");
+    fixture
+        .tracking
+        .mark_synced(&pushed[0], 2, None)
+        .expect("sync");
+    fixture
+        .tracking
+        .mark_synced(&pushed[0], 1, None)
+        .expect("sync");
 
     fixture.queries.delete(&query.id).expect("delete");
     assert_eq!(fixture.pending()[0].synced_version, 2);
@@ -653,7 +678,7 @@ fn acknowledging_an_unknown_record_is_an_error() {
     let mut unknown = fixture.pending().remove(0);
     unknown.record_id = "unknown".to_string();
 
-    let error = fixture.tracking.mark_synced(&unknown, 1);
+    let error = fixture.tracking.mark_synced(&unknown, 1, None);
 
     assert!(
         matches!(&error, Err(StorageError::StaleChange { id, .. }) if id == "unknown"),
