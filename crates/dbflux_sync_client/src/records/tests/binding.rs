@@ -38,3 +38,37 @@ fn records_are_read_and_prepared_only_with_the_members_own() {
         );
     }
 }
+
+#[test]
+fn a_commit_is_sent_only_with_the_members_own() {
+    let (world, laptop, _) = two();
+    let (elsewhere, other, _) = account();
+    let pairs = [
+        (other.replica(&elsewhere), other.session(&elsewhere)),
+        (laptop.replica(&world), other.session(&elsewhere)),
+        (other.replica(&elsewhere), laptop.session(&world)),
+    ];
+
+    for (at, (mut replica, mut session)) in pairs.into_iter().enumerate() {
+        let mut records = records(&world, &laptop);
+        let commit = records
+            .prepare(
+                &mut laptop.replica(&world),
+                &mut laptop.session(&world),
+                &[put("one", b"1", 0)],
+            )
+            .unwrap()
+            .commit
+            .unwrap();
+        let asked = (world.server.seen().len(), elsewhere.server.seen().len());
+
+        let sent = records.send(commit, &mut replica, &mut session);
+
+        assert_eq!(sent, Err(FlowError::NotMember), "pair {at}");
+        assert_eq!(
+            (world.server.seen().len(), elsewhere.server.seen().len()),
+            asked,
+            "pair {at}"
+        );
+    }
+}

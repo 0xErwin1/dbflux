@@ -226,8 +226,15 @@ impl JoinRequest {
     /// Drops everything made here. A join that was confirmed meanwhile, or
     /// is not there any more, is left as it is: [`FlowError::InProgress`]. It
     /// never waits for a [`Finishing::run`].
-    pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
-        drop_unconfirmed(&self.host, self.device.device_id, copy, None)
+    ///
+    /// Gives this device. No notice is left: only if the person already
+    /// confirmed the code on another device may that one have added it, and it
+    /// is revoked there.
+    pub fn cancel(self, copy: &impl CopyStore) -> Result<DeviceId, FlowError> {
+        let device_id = self.device.device_id;
+        drop_unconfirmed(&self.host, device_id, copy, None)?;
+
+        Ok(device_id)
     }
 }
 
@@ -345,8 +352,8 @@ impl Finishing {
 
     /// The person stops, for a pull that keeps failing: the keys and the flow
     /// are dropped. The other device still lists this one until it revokes it,
-    /// which a [`Notice::JoinDropped`] says. While another value of this join runs, it gives
-    /// [`FlowError::InProgress`] at once.
+    /// which a [`Notice::JoinDropped`] says. While another value of this join
+    /// runs, it gives [`FlowError::InProgress`] at once.
     pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
         let _step = Running::claim_step(self.member.device_id).ok_or(FlowError::InProgress)?;
         self.host

@@ -296,7 +296,11 @@ fn the_other_manual_endings_leave_no_notice() {
     let (world, laptop, _) = account();
     let new = Machine::default();
     let (request, code) = requesting(&world, &new);
-    request.cancel(&new.copy).unwrap();
+    let Some(crate::flow::Enrolling::Joining { device_id }) = new.flows.load().unwrap().enrolling
+    else {
+        panic!("no join is saved");
+    };
+    assert_eq!(request.cancel(&new.copy), Ok(device_id));
     assert_eq!(notices(&world, &new), []);
 
     let compare = comparing(&world, &laptop, &code);
