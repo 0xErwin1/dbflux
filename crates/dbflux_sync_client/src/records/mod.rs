@@ -69,7 +69,7 @@ mod tests;
 use std::fmt;
 
 use dbflux_sync_crypto::DeviceKeys;
-use dbflux_sync_protocol::{RecordHeader, SpaceId};
+use dbflux_sync_protocol::{KeyPurpose, RecordHeader, RecordId, SpaceId};
 use zeroize::Zeroizing;
 
 pub use push::{Carried, Landed, NotSent, Outgoing, Pending, Prepared};
@@ -78,7 +78,7 @@ pub use read::{Read, Record, Unread, Why};
 use crate::{
     copy::CopyStore,
     flow::{
-        FlowError, Host, Member,
+        FlowError, Host, LostKey, Member,
         build::PushSize,
         pull,
         wrap::{Held, held_keys},
@@ -124,6 +124,32 @@ impl Records {
             space_id,
             size: PushSize::default(),
         })
+    }
+
+    /// The id that the record of `header` has in this space, also before
+    /// there is one: the one [`Records::prepare`] writes it under. It pulls,
+    /// as the other calls do, so the caller need not have, and fails with
+    /// [`FlowError::KeysNotHeld`] without the record-ids key.
+    pub fn record_id<S: CopyStore>(
+        &self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+        header: &RecordHeader,
+    ) -> Result<RecordId, FlowError> {
+        let keys = self.host.member_keys(self.member)?;
+        let held = self.pulled(&keys, replica, session)?;
+        let (chain, _) = replica.space(&self.space_id).ok_or(FlowError::NotMember)?;
+        let Some(ids) = held.record_ids(&self.space_id) else {
+            let unretired = chain.unretired_keys();
+            let needed = |lost: &&LostKey| {
+                lost.space_id == self.space_id
+                    && unretired.contains(&(lost.key_id, KeyPurpose::RecordIds))
+            };
+            let lost = held.lost.iter().filter(needed).copied().collect();
+            return Err(FlowError::KeysNotHeld(lost));
+        };
+
+        Ok(ids.record_id(&self.space_id, header)?)
     }
 
     /// The copy at the heads the server has now, and the keys this device holds.

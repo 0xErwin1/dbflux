@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use dbflux_storage::{KindChoice, PendingChange, PreferencesState, SentChange};
+use dbflux_storage::{KindChoice, PendingChange, SentChange};
 
 use super::*;
 use crate::choice::kind_steps;
@@ -263,9 +263,8 @@ impl Peer {
                 },
             })
             .collect();
-        let state = feed.choice.map(|(version, preferences)| PreferencesState {
-            version: version as i64,
-            digest: Body::Preferences(preferences).digest().expect("digest"),
+        let state = feed.choice.map(|(version, preferences)| {
+            saved_choice(version as i64, &Body::Preferences(preferences))
         });
         self.device
             .tracking

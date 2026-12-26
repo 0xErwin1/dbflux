@@ -18,8 +18,8 @@ pub use self::choice::{KindChoice, PreferencesState};
 pub use self::collections::SyncCollection;
 use self::collections::Trigger;
 pub use self::records::{
-    BuiltInPrefix, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp,
-    SavedQueryContent, Snapshot, TrackedItem,
+    BuiltInPrefix, DeleteMark, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch,
+    RemoteOp, SavedQueryContent, Snapshot, TrackedItem,
 };
 use self::sent::{Pushed, acknowledge};
 pub use self::sent::{SentChange, SentCommit};
@@ -37,7 +37,8 @@ CREATE TABLE syn_meta (
     format              INTEGER NOT NULL,
     feed_position       INTEGER NOT NULL DEFAULT 0,
     preferences_version INTEGER,
-    preferences_digest  BLOB
+    preferences_digest  BLOB,
+    preferences_body    TEXT
 );
 
 CREATE TABLE syn_kinds (
@@ -89,6 +90,7 @@ ALTER TABLE syn_meta ADD COLUMN format INTEGER NOT NULL DEFAULT 2;
 ALTER TABLE syn_meta ADD COLUMN feed_position INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE syn_meta ADD COLUMN preferences_version INTEGER;
 ALTER TABLE syn_meta ADD COLUMN preferences_digest BLOB;
+ALTER TABLE syn_meta ADD COLUMN preferences_body TEXT;
 ALTER TABLE syn_records ADD COLUMN digest BLOB;
 CREATE TABLE syn_kinds (
     collection      TEXT    NOT NULL PRIMARY KEY,
@@ -153,36 +155,54 @@ impl ChangeTracking {
         enabled_collections(&tx)
     }
 
-    /// The items of the tracked collections and their unsynced changes, read
-    /// in one transaction: the content of a change is the one it counts, so an
-    /// edit made meanwhile is not acknowledged with it. Empty while tracking is
-    /// off.
-    pub fn snapshot(&self) -> Result<Snapshot, StorageError> {
+    /// The items of the tracked collections, their unsynced changes and delete
+    /// marks, read in one transaction: the content of a change is the one it
+    /// counts, so an edit made meanwhile is not acknowledged with it.
+    ///
+    /// Each collection of `preview` that is off is given too, as it would be if
+    /// it were enabled now, every item at version 0 and without pending changes,
+    /// which only tracking records. Nothing is enabled or created, so without
+    /// `preview` the snapshot is empty while tracking is off.
+    pub fn snapshot(&self, preview: &[SyncCollection]) -> Result<Snapshot, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
+        let on = is_on(&tx)?;
+        let enabled = if on {
+            enabled_collections(&tx)?
+        } else {
+            Vec::new()
+        };
+        let mut snapshot = Snapshot::default();
 
-        if !is_on(&tx)? {
-            return Ok(Snapshot::default());
-        }
+        for collection in SyncCollection::ALL {
+            if enabled.iter().any(|kind| kind.collection == collection) {
+                snapshot
+                    .items
+                    .extend(records::read_tracked(&tx, collection)?);
+                snapshot
+                    .delete_marks
+                    .extend(records::read_delete_marks(&tx, collection)?);
+            } else if preview.contains(&collection) {
+                snapshot
+                    .items
+                    .extend(records::read_untracked(&tx, collection)?);
+            } else {
+                continue;
+            }
 
-        let mut items = Vec::new();
-        let mut built_ins = Vec::new();
-        for enabled in enabled_collections(&tx)? {
-            items.extend(records::read_tracked(&tx, enabled.collection)?);
-            if enabled.collection == SyncCollection::Snippet {
-                built_ins = records::read_built_ins(&tx)?;
+            if collection == SyncCollection::Snippet {
+                snapshot.built_ins = records::read_built_ins(&tx)?;
             }
         }
+        if on {
+            snapshot.pending = pending_changes(&tx)?;
+        }
 
-        Ok(Snapshot {
-            items,
-            pending: pending_changes(&tx)?,
-            built_ins,
-        })
+        Ok(snapshot)
     }
 
     #[cfg(test)]
     fn pending(&self) -> Result<Vec<PendingChange>, StorageError> {
-        Ok(self.snapshot()?.pending)
+        Ok(self.snapshot(&[])?.pending)
     }
 
     /// The state of one record, `None` if it is not tracked.

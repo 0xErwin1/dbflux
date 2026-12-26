@@ -238,3 +238,37 @@ fn an_old_comparison_does_not_end_the_approval_that_followed() {
     assert_eq!(laptop.flows.json(), saved);
     run(&world, &laptop, &mut second).unwrap();
 }
+
+/// A store that fails must not ask the person to try again for nothing.
+#[test]
+fn codes_that_differ_after_the_approval_ended_save_nothing() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let never_saved = comparing(&world, &laptop, &code);
+    let old = comparing(&world, &laptop, &code);
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    refuse_wraps(&world);
+    run(&world, &laptop, &mut adding).unwrap_err();
+    close(&laptop.host(&world)).unwrap().unwrap();
+    laptop.flows.fail_saves_after(Some(0));
+
+    assert_eq!(old.codes_differ(), Ok(None));
+    assert_eq!(never_saved.codes_differ(), Ok(None));
+}
+
+#[test]
+fn codes_that_differ_are_refused_to_another_member() {
+    let (world, laptop, _) = account();
+    let (_, other, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let compare = comparing(&world, &laptop, &code);
+    let theirs = other.flows.load().unwrap();
+    laptop
+        .flows
+        .save(&laptop.flows.load().unwrap(), &theirs)
+        .unwrap();
+    let saved = laptop.flows.json();
+
+    assert_eq!(compare.codes_differ(), Err(FlowError::NotMember));
+    assert_eq!(laptop.flows.json(), saved);
+}

@@ -7,6 +7,7 @@
 
 mod binding;
 mod blocked;
+mod ids;
 mod pushing;
 mod reading;
 

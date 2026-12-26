@@ -15,9 +15,9 @@ pub mod test_support;
 pub use artifacts::ArtifactStore;
 pub use bootstrap::{SharedRepositories, StorageRuntime};
 pub use change_tracking::{
-    BuiltInPrefix, ChangeTracking, Digest, EnabledCollection, KindChoice, PendingChange,
-    PreferencesState, Record, RecordContent, RecordState, RemoteBatch, RemoteOp, SavedQueryContent,
-    SentChange, SentCommit, Snapshot, SyncCollection, TrackedItem,
+    BuiltInPrefix, ChangeTracking, DeleteMark, Digest, EnabledCollection, KindChoice,
+    PendingChange, PreferencesState, Record, RecordContent, RecordState, RemoteBatch, RemoteOp,
+    SavedQueryContent, SentChange, SentCommit, Snapshot, SyncCollection, TrackedItem,
 };
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{

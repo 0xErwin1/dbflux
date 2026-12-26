@@ -377,13 +377,7 @@ fn a_first_sync_is_counted_and_a_preview_needs_no_tracking() {
         // Deleted elsewhere and never synced here: it goes up all the same.
         tombstone(QUERY, "mine", 1),
     ];
-    let mut snapshot = Snapshot::default();
-    for row in device.tracking.rows(QUERY).expect("rows") {
-        snapshot.items.push(dbflux_storage::TrackedItem {
-            record: row,
-            digest: None,
-        });
-    }
+    let snapshot = device.tracking.snapshot(&[QUERY]).expect("preview");
     let enabled = [dbflux_storage::EnabledCollection {
         collection: QUERY,
         generation: 0,
@@ -399,7 +393,6 @@ fn a_first_sync_is_counted_and_a_preview_needs_no_tracking() {
         },
         &Local {
             snapshot: &snapshot,
-            states: &States::new(),
             enabled: &enabled,
             preferences: None,
             device_name: "laptop",

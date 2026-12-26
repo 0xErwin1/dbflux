@@ -15,14 +15,14 @@ fn records_the_feed_has_go_before_new_ones() {
     };
     insert("b");
     insert("d");
-    for change in tracking.snapshot().expect("snapshot").pending {
+    for change in tracking.snapshot(&[]).expect("snapshot").pending {
         tracking.mark_synced(&change, 1, None).expect("synced");
     }
     test_support::execute(&runtime, "UPDATE st_saved_queries SET name = 'm'", &[]).expect("edit");
     insert("a");
     insert("c");
 
-    let order = push_order(&tracking.snapshot().expect("snapshot").pending);
+    let order = push_order(&tracking.snapshot(&[]).expect("snapshot").pending);
 
     let ids = |changes: &[PendingChange]| -> Vec<String> {
         changes

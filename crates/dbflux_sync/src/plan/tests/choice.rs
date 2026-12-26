@@ -1,5 +1,3 @@
-use dbflux_storage::PreferencesState;
-
 use super::*;
 
 fn preferences(query: (bool, i64), snippet: (bool, i64)) -> Body {
@@ -34,13 +32,7 @@ fn a_kind_turned_off_is_left_alone_in_the_same_read() {
 
     let account = plan.account.expect("account");
     assert_eq!(account.steps, [(QUERY, KindStep::TurnOff)]);
-    assert_eq!(
-        account.record,
-        PreferencesState {
-            version: 2,
-            digest: body.digest().expect("digest"),
-        }
-    );
+    assert_eq!(account.record, saved_choice(2, &body));
     assert_eq!(device.queries().len(), 1);
     assert!(device.prefixes().is_empty());
 }
@@ -80,13 +72,9 @@ fn a_kind_that_waits_for_its_first_sync_is_planned() {
 fn a_rotation_of_the_preferences_asks_for_nothing() {
     let mut device = both_with_items();
     let body = preferences((false, 1), (true, 0));
-    let state = PreferencesState {
-        version: 2,
-        digest: body.digest().expect("digest"),
-    };
     device
         .tracking
-        .choose(SPACE, &[], Some(state))
+        .choose(SPACE, &[], Some(saved_choice(2, &body)))
         .expect("choose");
 
     let plan = device.pull(&[choice_record(3, &body), tombstone(QUERY, "x", 2)]);
@@ -159,4 +147,24 @@ fn with_the_choice_understood_the_deletion_that_waited_applies() {
 
     assert!(device.queries().is_empty());
     assert!(device.tracking.unread(None, 10).expect("unread").is_empty());
+}
+
+#[test]
+fn the_choice_saved_with_a_plan_is_read_back_after_a_restart() {
+    let mut device = both_with_items();
+    let body = preferences((false, 1), (true, 0));
+    let account = device
+        .pull(&[choice_record(2, &body)])
+        .account
+        .expect("account");
+    device
+        .tracking
+        .choose(SPACE, &[], Some(account.record))
+        .expect("choose");
+
+    let tracking = device.runtime.change_tracking().expect("tracking");
+    let state = tracking.preferences().expect("preferences").expect("saved");
+
+    let saved = Preferences::from_saved(&state).expect("understood");
+    assert_eq!(saved, account.preferences);
 }
