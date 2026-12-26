@@ -104,7 +104,8 @@ struct Draft {
     deletes: Option<bool>,
 }
 
-/// The format of each current version that was asked for.
+/// The format of each current version that was asked for, 0 for a deletion,
+/// which any format may write over.
 type Current = BTreeMap<RecordId, Result<u32, Why>>;
 
 /// A change and what the feed says of its record.
@@ -443,7 +444,10 @@ impl Records {
             let opened = match held.cipher(self.space_id, envelope.key_id)? {
                 Some(cipher) => cipher
                     .open(&envelope)
-                    .map(|opened| opened.header.format)
+                    .map(|opened| match envelope.deleted {
+                        true => 0,
+                        false => opened.header.format,
+                    })
                     .map_err(|_| Why::DoesNotOpen),
                 None => Err(Why::KeyNotHeld),
             };

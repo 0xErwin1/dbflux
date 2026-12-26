@@ -279,6 +279,21 @@ fn a_record_of_a_newer_format_is_never_written_over() {
     assert_eq!(pushes(&world).len(), 0);
 }
 
+/// A deletion holds nothing that an older build could undo without knowing.
+#[test]
+fn a_deletion_of_a_newer_format_is_written_over() {
+    let (world, laptop, phone) = two();
+    other(&world, &phone).write(&world, &[("one", Write::Body(b"newer"))]);
+    other(&world, &phone).write(&world, &[("one", Write::Delete)]);
+    let mut again = put("one", b"again", 2);
+    again.header.format = FORMAT - 1;
+
+    let outcome = push(&world, &laptop, vec![again]).unwrap();
+
+    assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+    assert_eq!(read(&world, &phone).body("one"), Some(&b"again"[..]));
+}
+
 #[test]
 fn many_changes_go_in_commits_of_at_most_256() {
     let (world, laptop, phone) = two();
