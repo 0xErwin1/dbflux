@@ -5,86 +5,79 @@
     {
       "file": "01-isl-sync-off.html",
       "title": "Settings › Sync, off",
-      "tradeoff": "Off and ready, then the same window with no system keyring: two windows on one board.",
+      "tradeoff": "Off, then the banner shown when there is no system keyring.",
       "width": 1320,
-      "height": 1948
+      "height": 1153
     },
     {
       "file": "02-isl-create-account.html",
       "title": "Create an account",
       "tradeoff": "The invite is checked before the words are made; that needs a server check the protocol draft does not define.",
-      "width": 1360,
-      "height": 1192
+      "width": 1348,
+      "height": 1118
     },
     {
       "file": "03-isl-recovery-words.html",
       "title": "24 words and asking some back",
       "tradeoff": "No Back and no copy button: safer, but a slip while writing means starting again.",
-      "width": 1360,
-      "height": 1884
+      "width": 1348,
+      "height": 1554
     },
     {
       "file": "04-isl-device-joins.html",
       "title": "This device joins",
       "tradeoff": "A 26-character code to type and a shorter check code to compare; two comparisons, so one more step for the person.",
-      "width": 1360,
-      "height": 2083
+      "width": 1348,
+      "height": 1304
     },
     {
       "file": "05-isl-approve-device.html",
       "title": "Add a device from an active one",
-      "tradeoff": "The check code is compared before adding and again after; the device id is gone from the decision.",
-      "width": 1360,
-      "height": 1674
+      "tradeoff": "Endings share one dialog; an unfinished approval is a banner in the devices block.",
+      "width": 1348,
+      "height": 2429
     },
     {
       "file": "06-isl-first-sync.html",
       "title": "First sync preview",
       "tradeoff": "Conflicts are renamed automatically, not chosen one by one.",
-      "width": 1360,
-      "height": 1393
+      "width": 932,
+      "height": 1514
     },
     {
       "file": "07-isl-sync-on.html",
       "title": "Settings › Sync, on",
-      "tradeoff": "On, then the same window while the keyring is not available. The second window keeps only Turn off enabled.",
+      "tradeoff": "On.",
       "width": 1320,
-      "height": 2168
+      "height": 1110
     },
     {
       "file": "08-isl-section-states.html",
       "title": "Section states and status bar item",
       "tradeoff": "States are shown as the status block alone, not inside the whole window.",
-      "width": 1920,
-      "height": 840
+      "width": 1668,
+      "height": 1949
     },
     {
       "file": "09-isl-revoke-device.html",
       "title": "Revoke a device, or turn sync off here",
-      "tradeoff": "The extra question appears only when the device added others; up to two dialogs to revoke one device.",
-      "width": 1360,
-      "height": 2684
-    },
-    {
-      "file": "10-isl-revoked.html",
-      "title": "This device was revoked",
-      "tradeoff": "A one-time dialog that lists what happened to the data.",
-      "width": 1360,
-      "height": 923
+      "tradeoff": "One dialog per action; added devices are extra checkboxes.",
+      "width": 1348,
+      "height": 1246
     },
     {
       "file": "11-isl-recover.html",
       "title": "Recover with the 24 words",
-      "tradeoff": "Twenty-four boxes show which word is wrong; the dialog is tall.",
-      "width": 1600,
-      "height": 1762
+      "tradeoff": "One multi-line input: the wrong word is named by its position.",
+      "width": 1348,
+      "height": 1822
     },
     {
       "file": "12-isl-change-words.html",
       "title": "Change the 24 words",
-      "tradeoff": "A device alone cannot replace the words, but someone who lost them must start a new account.",
-      "width": 1600,
-      "height": 2643
+      "tradeoff": "A device alone cannot replace the words; someone who lost them must start a new account.",
+      "width": 1348,
+      "height": 2278
     },
     {
       "file": "13-isl-editor-offline.html",
@@ -104,36 +97,8 @@
       "file": "15-isl-sync-kinds.html",
       "title": "Choose what is synced",
       "tradeoff": "Turning off asks first; turning on asks only when the devices differ.",
-      "width": 1360,
-      "height": 2252
-    },
-    {
-      "file": "16-isl-section-unfinished.html",
-      "title": "Unfinished setup and keyring states",
-      "tradeoff": "The status block alone, one per state, as in 08.",
-      "width": 1920,
-      "height": 922
-    },
-    {
-      "file": "17-isl-approve-unfinished.html",
-      "title": "Unfinished or answered approval",
-      "tradeoff": "The device is named by its id: the name is not kept with an approval.",
-      "width": 1360,
-      "height": 1388
-    },
-    {
-      "file": "18-isl-change-words-unfinished.html",
-      "title": "Word change: pending, outcomes, missing keys",
-      "tradeoff": "One more decision before the new words when this device lacks keys.",
-      "width": 1360,
-      "height": 1384
-    },
-    {
-      "file": "19-isl-recover-other-words.html",
-      "title": "Recovery: other words",
-      "tradeoff": "Starting over may leave the first attempt in the device list.",
-      "width": 1600,
-      "height": 732
+      "width": 1348,
+      "height": 993
     }
   ]
 }
