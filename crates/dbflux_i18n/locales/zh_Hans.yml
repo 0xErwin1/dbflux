@@ -3287,6 +3287,13 @@ document:
         rename: 无法重命名查询
         delete: 无法删除查询
         favorite: 无法更改收藏
+      read_only:
+        offline_title: "离线时为只读"
+        offline_body: "已保存的查询可以打开和运行。修改它们需要同步服务器。"
+        account_title: "此账户为只读"
+        account_body: "服务器已将此账户设为只读。你仍然可以读取所有内容、撤销设备和恢复账户。"
+        stopped_title: "同步停止期间，已同步的项目为只读"
+        stopped_body: "请查看“设置 › 同步”。"
       empty:
         recent: 暂无历史
         saved: 无已保存查询
@@ -6412,6 +6419,13 @@ settings:
       save: "无法保存代码片段"
       delete: "无法删除代码片段"
       load: "无法加载代码片段"
+    read_only:
+      offline_title: "离线时 %{name} 为只读"
+      offline_body: "这是你已同步的代码片段之一。在能够连接同步服务器之前，你可以插入它，但不能修改它。"
+      account_title: "%{name} 为只读"
+      account_body: "服务器已将此账户设为只读。你仍然可以读取所有内容、撤销设备和恢复账户。"
+      stopped_title: "同步停止期间 %{name} 为只读"
+      stopped_body: "请查看“设置 › 同步”。"
   nav:
     no_results: "没有匹配的设置"
     search_placeholder: "搜索设置"

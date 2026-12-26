@@ -7,7 +7,10 @@ use crate::migrations::MigrationRegistry;
 fn repo() -> (SnippetRepo, Arc<Mutex<Connection>>) {
     let runtime = StorageRuntime::in_memory().expect("runtime");
     let conn = runtime.viz_connection().expect("connection");
-    (SnippetRepo::new(Arc::clone(&conn)), conn)
+    (
+        SnippetRepo::new(Arc::clone(&conn), runtime.sync_gate()),
+        conn,
+    )
 }
 
 fn draft(name: &str, prefix: &str, language: &str, body: &str) -> SnippetDraft {

@@ -48,6 +48,10 @@ inside `crates/dbflux_storage/src`, an item with plain `pub` visibility
 (`pub fn` signature, `pub type`, `pub use`, `pub` struct field) may not name
 `Connection`, `OwnedConnection` or `Transaction`; `#[cfg(test)]` modules are
 skipped. Rule (b) has no allowlist and never looks at error types.
+Rule (c): an SQL write of `snp_snippets` or `st_saved_queries` may only be in
+their repositories, the change tracking and the migrations, because the
+repositories ask the sync gate in the transaction of the write; comments, test
+files and `#[cfg(test)]` modules are skipped.
 `--root DIR` scans another tree, which is how the scanner is tested.
 
 `repo-contracts` runs `scripts/repo_contracts.py`: manifest, CI and
@@ -91,6 +95,24 @@ TRAIT_METHOD = re.compile(r"^\s*(?:(?:const|async|unsafe)\s+)*fn\b")
 PUBLIC_ENUM = re.compile(r"^\s*pub\s+enum\b")
 RUST_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 BLOCK_COMMENT = re.compile(r"/\*.*?\*/")
+RUST_STRING_OR_COMMENT = re.compile(
+    r"""r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'"""
+    r"""|(?P<comment>//[^\n]*|/\*.*?\*/)""",
+    re.DOTALL,
+)
+SQL_GAP = r"(?:\s|\\\r?\n)+"
+SYNCED_TABLE_WRITE = re.compile(
+    rf"\b(?:INSERT(?:{SQL_GAP}OR{SQL_GAP}\w+)?{SQL_GAP}INTO|REPLACE{SQL_GAP}INTO"
+    rf"|UPDATE(?:{SQL_GAP}OR{SQL_GAP}\w+)?|DELETE{SQL_GAP}FROM)"
+    rf"{SQL_GAP}(?:main\.)?(?:\\?[\"`\[])?(?:snp_snippets|st_saved_queries)\b",
+    re.IGNORECASE,
+)
+SYNCED_TABLE_WRITERS = (
+    "crates/dbflux_storage/src/repositories/state/saved_queries.rs",
+    "crates/dbflux_storage/src/repositories/snp_snippets/mod.rs",
+    "crates/dbflux_storage/src/change_tracking/",
+    "crates/dbflux_storage/src/migrations/",
+)
 DELEGATED_CHECKS = {
     "repo-contracts": "repo_contracts.py",
     "source-layout": "source_layout.py",
@@ -165,6 +187,11 @@ def test_module_lines(lines: list[str]) -> set[int]:
         header = TEST_MODULE_HEADER.match(lines[header_index]) if header_index < len(lines) else None
         if header is None:
             index += 1
+            continue
+
+        if lines[header_index].rstrip().endswith("}"):
+            inside.update(range(index, header_index + 1))
+            index = header_index + 1
             continue
 
         closing = header.group(1) + "}"
@@ -294,6 +321,56 @@ STORAGE_RULE_B_FIX = (
     "dbflux_storage must not hand out connections. Make the item pub(crate) and expose a "
     "repository or StorageRuntime method that performs the operation"
 )
+
+
+STORAGE_RULE_C_FIX = (
+    "a write of a synced table asks the sync gate, in its own transaction, only inside its "
+    "repository; anywhere else it changes an item the sync engine may say is read-only. Call "
+    "SnippetRepo or SavedQueriesRepository (tests: dbflux_storage::test_support), and add a "
+    "method there if none fits. A message that only names the write is reworded"
+)
+
+
+def without_comments(code: str) -> str:
+    """Blank the comments of Rust code. Strings, which may hold `//` or `/*`, and newlines stay."""
+    return RUST_STRING_OR_COMMENT.sub(
+        lambda match: "\n" * match[0].count("\n") if match["comment"] else match[0], code
+    )
+
+
+def is_test_module_file(path: Path) -> bool:
+    """Whether a `mod.rs` or `lib.rs` next to `path` declares it as a `#[cfg(test)]` module."""
+    declaration = re.compile(rf"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{path.stem};")
+
+    return any(
+        parent.exists() and declaration.search(parent.read_text(encoding="utf-8"))
+        for parent in (path.parent / "mod.rs", path.parent / "lib.rs")
+    )
+
+
+def synced_table_write_hits(root: Path) -> list[tuple[str, int]]:
+    """Find non-test SQL writes of a synced table outside their writers, as (path, line)."""
+    hits = []
+
+    for path in sorted((root / "crates").rglob("*.rs")):
+        relative = path.relative_to(root).as_posix()
+        if is_test_path(path, root) or relative.startswith(SYNCED_TABLE_WRITERS):
+            continue
+
+        lines = path.read_text(encoding="utf-8").split("\n")
+        excluded = test_module_lines(lines)
+        code = without_comments("\n".join(lines))
+
+        matches = list(SYNCED_TABLE_WRITE.finditer(code))
+        if matches and is_test_module_file(path):
+            continue
+
+        for match in matches:
+            line_index = code.count("\n", 0, match.start())
+            if line_index not in excluded:
+                hits.append((relative, line_index + 1))
+
+    return hits
 
 
 def storage_rust_files(root: Path, inside_storage: bool) -> list[Path]:
@@ -543,7 +620,7 @@ def crate_of(path: str) -> str:
 
 
 def check_storage_boundary(root: Path = ROOT) -> int:
-    """Fail on `rusqlite` outside dbflux_storage, on public connection types in it, and on stale entries."""
+    """Fail on the three rules of the module documentation and on stale allowlist entries."""
     allowed = read_storage_allowlist(root)
     if allowed is None:
         return 1
@@ -567,6 +644,10 @@ def check_storage_boundary(root: Path = ROOT) -> int:
     for path, line, item in public_hits:
         errors.append(f"rule (b) {path}:{line}: public item names a SQLite connection type: {item}")
 
+    write_hits = synced_table_write_hits(root)
+    for path, line in write_hits:
+        errors.append(f"rule (c) {path}:{line}: writes a synced table outside its repository")
+
     stale = sorted(entry for entry in allowed if entry not in covered_entries)
     for entry in stale:
         errors.append(f"allowlist {entry}: stale entry, no rusqlite hit in that file or directory")
@@ -586,10 +667,13 @@ def check_storage_boundary(root: Path = ROOT) -> int:
             print(f"rule (a) fix: {STORAGE_RULE_A_FIX}.", file=sys.stderr)
         if public_hits:
             print(f"rule (b) fix: {STORAGE_RULE_B_FIX}.", file=sys.stderr)
+        if write_hits:
+            print(f"rule (c) fix: {STORAGE_RULE_C_FIX}.", file=sys.stderr)
 
         print(
             f"storage-boundary: {len(errors)} problem(s): {len(unlisted)} file(s) with rusqlite outside "
-            f"dbflux_storage, {len(public_hits)} public connection item(s), {len(stale)} stale allowlist entr"
+            f"dbflux_storage, {len(public_hits)} public connection item(s), {len(write_hits)} synced table "
+            f"write(s), {len(stale)} stale allowlist entr"
             f"{'y' if len(stale) == 1 else 'ies'}",
             file=sys.stderr,
         )
@@ -597,7 +681,8 @@ def check_storage_boundary(root: Path = ROOT) -> int:
 
     print(
         f"storage-boundary: {len(hits)} allowlisted user-database file(s), "
-        "no rusqlite outside dbflux_storage and no public connection types"
+        "no rusqlite outside dbflux_storage, no public connection types and "
+        "no synced table written outside its repository"
     )
     return 0
 
@@ -637,7 +722,7 @@ def main() -> int:
 
     storage_parser = subcommands.add_parser(
         "storage-boundary",
-        help="Fail on rusqlite outside crates/dbflux_storage and on public connection types inside it",
+        help="Fail on rusqlite or synced-table writes outside their owners and on public connection types",
     )
     storage_parser.add_argument(
         "--root", type=Path, default=ROOT, help="Scan this tree instead of the repository (scanner tests)"

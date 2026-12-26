@@ -1,12 +1,14 @@
 // Explicit imports: a parent glob would make `#[test]` resolve to
 // `gpui::test`, whose expansion recurses without bound.
 use super::SettingsSection as _;
-use super::actions::upsert_record;
+use super::actions::{read_only_notice, upsert_record};
 use super::{PendingSnippetAction, SnippetFormField, SnippetsSection};
-use dbflux_storage::SnippetRecord;
+use dbflux_core::observability::EventSeverity;
 use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::{GateReason, GateState, SnippetRecord, SyncCollection};
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+use dbflux_ui_base::user_error::ErrorKind;
 use gpui::{
     AppContext as _, Entity, ParentElement as _, TestAppContext, VisualTestContext, Window,
 };
@@ -636,6 +638,12 @@ const SNIPPETS_CATALOG_KEYS: &[&str] = &[
     "settings.snippets.error.save",
     "settings.snippets.error.delete",
     "settings.snippets.error.load",
+    "settings.snippets.read_only.offline_title",
+    "settings.snippets.read_only.offline_body",
+    "settings.snippets.read_only.account_title",
+    "settings.snippets.read_only.account_body",
+    "settings.snippets.read_only.stopped_title",
+    "settings.snippets.read_only.stopped_body",
 ];
 
 #[test]
@@ -1536,4 +1544,149 @@ fn a_form_opened_again_during_a_save_does_not_overwrite_what_was_saved(cx: &mut 
     let rows = repository_rows(&harness, window);
     assert_eq!(snippet_with_prefix(&rows, "mine").name, "Second");
     assert_eq!(form_name(&harness, window), "Third");
+}
+
+/// Turns snippet sync on for the section's storage and closes the gate.
+fn close_gate(harness: &Harness, window: &mut VisualTestContext, reason: GateReason) {
+    window.update(|_, cx| {
+        let runtime = harness.app_state.read(cx).storage_runtime();
+        runtime
+            .change_tracking()
+            .expect("tracking")
+            .enable("space", SyncCollection::Snippet, 0)
+            .expect("enable");
+        runtime.sync_gate().set(GateState::Closed {
+            reason,
+            open_kinds: Vec::new(),
+        });
+    });
+}
+
+/// A stored user snippet "Slow queries", open in the form.
+fn open_with_own_snippet(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext, String) {
+    let (harness, window) = open(cx);
+    save_new(&harness, window, "Slow queries", "slow", "SELECT 1");
+    let id = snippet_with_prefix(&repository_rows(&harness, window), "slow").id;
+
+    (harness, window, id)
+}
+
+fn form_text(harness: &Harness, window: &mut VisualTestContext) -> (String, String, String) {
+    window.update(|_, cx| {
+        let values = harness.section.read(cx).form_values(cx);
+        (values.name, values.prefix, values.body)
+    })
+}
+
+#[gpui::test]
+fn a_new_snippet_while_read_only_is_told_once_and_stays_in_the_form(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    close_gate(&harness, window, GateReason::Offline);
+    let before = repository_rows(&harness, window);
+    let toasts = toast_count(&harness, window);
+
+    save_new(&harness, window, "Slow queries", "slow", "SELECT 1");
+
+    assert_eq!(toast_count(&harness, window), toasts + 1);
+    assert_eq!(
+        last_toast_title(&harness, window).as_deref(),
+        Some("Slow queries is read-only while offline")
+    );
+    assert_eq!(repository_rows(&harness, window), before);
+    assert_eq!(
+        form_text(&harness, window),
+        ("Slow queries".into(), "slow".into(), "SELECT 1".into())
+    );
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert!(section.new_form_open && section.errors.is_empty());
+    });
+}
+
+#[gpui::test]
+fn an_update_while_read_only_names_the_stored_snippet_and_keeps_the_text(cx: &mut TestAppContext) {
+    let (harness, window, _) = open_with_own_snippet(cx);
+    close_gate(&harness, window, GateReason::Stopped);
+    let before = repository_rows(&harness, window);
+    let toasts = toast_count(&harness, window);
+    type_form(&harness, window, "Renamed", "slow", "SELECT 2");
+
+    press_save(&harness, window);
+    window.run_until_parked();
+
+    assert_eq!(toast_count(&harness, window), toasts + 1);
+    assert_eq!(
+        last_toast_title(&harness, window).as_deref(),
+        Some("Slow queries is read-only while sync is stopped")
+    );
+    assert_eq!(repository_rows(&harness, window), before);
+    assert_eq!(
+        form_text(&harness, window),
+        ("Renamed".into(), "slow".into(), "SELECT 2".into())
+    );
+}
+
+#[gpui::test]
+fn a_delete_while_read_only_is_told_once_and_keeps_the_snippet(cx: &mut TestAppContext) {
+    let (harness, window, id) = open_with_own_snippet(cx);
+    close_gate(&harness, window, GateReason::ReadOnlyAccount);
+    let before = repository_rows(&harness, window);
+    let toasts = toast_count(&harness, window);
+
+    confirm_delete_of(&harness, window, &id);
+    window.run_until_parked();
+
+    assert_eq!(toast_count(&harness, window), toasts + 1);
+    assert_eq!(
+        last_toast_title(&harness, window).as_deref(),
+        Some("Slow queries is read-only")
+    );
+    assert_eq!(repository_rows(&harness, window), before);
+    window.update(|_, cx| {
+        assert_eq!(harness.section.read(cx).editing_id.as_ref(), Some(&id));
+    });
+}
+
+#[test]
+fn a_read_only_notice_says_why_and_is_no_storage_failure() {
+    const STOPPED: (&str, &str) = (
+        "Slow is read-only while sync is stopped",
+        "See Settings › Sync.",
+    );
+    let cases = [
+        (
+            GateReason::Offline,
+            (
+                "Slow is read-only while offline",
+                "It is one of your synced snippets. You can insert it, but not change it, \
+                 until the sync server is reachable.",
+            ),
+        ),
+        (
+            GateReason::ReadOnlyAccount,
+            (
+                "Slow is read-only",
+                "The server set this account to read-only. You can still read everything, \
+                 revoke devices and recover the account.",
+            ),
+        ),
+        (GateReason::Stopped, STOPPED),
+        (GateReason::NotStarted, STOPPED),
+        (GateReason::OtherProcess, STOPPED),
+    ];
+
+    for (reason, (title, body)) in cases {
+        let notice = read_only_notice(reason, "Slow");
+
+        assert_eq!(
+            (notice.summary.as_str(), notice.suggested_action.as_deref()),
+            (title, Some(body)),
+            "{reason:?}"
+        );
+        assert_eq!(
+            (notice.kind, notice.severity, notice.cause),
+            (ErrorKind::User, EventSeverity::Warn, None),
+            "{reason:?}"
+        );
+    }
 }

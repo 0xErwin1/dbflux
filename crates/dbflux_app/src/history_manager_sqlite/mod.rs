@@ -10,7 +10,7 @@ use dbflux_storage::error::StorageError;
 use dbflux_storage::repositories::state::query_history::QueryHistoryRepository;
 use dbflux_storage::repositories::state::recent_items::RecentItemDto;
 use dbflux_storage::repositories::state::recent_items::RecentItemsRepository;
-use dbflux_storage::repositories::state::saved_queries::SavedQueriesRepository;
+use dbflux_storage::repositories::state::saved_queries::{SavedQueriesRepository, SavedQueryDto};
 use log::{error, info};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -46,7 +46,7 @@ impl HistoryManager {
         let recent_items_repo = runtime.recent_items();
 
         let history_entries = Self::load_history(&history_repo);
-        let saved_queries = read_saved_queries(&saved_queries_repo).unwrap_or_else(|e| {
+        let saved_queries = saved_queries_repo.all().map(listed).unwrap_or_else(|e| {
             log::warn!("Failed to load saved queries from dbflux.db: {}", e);
             Vec::new()
         });
@@ -313,10 +313,8 @@ pub struct SavedQueriesReload {
 
 impl SavedQueriesReload {
     pub fn read(&self) -> Result<SavedQueriesRead, StorageError> {
-        let repo = SavedQueriesRepository::open(&self.path)?;
-
         Ok(SavedQueriesRead {
-            queries: read_saved_queries(&repo)?,
+            queries: listed(SavedQueriesRepository::read_all(&self.path)?),
             revision: self.revision,
         })
     }
@@ -328,12 +326,10 @@ pub struct SavedQueriesRead {
     revision: u64,
 }
 
-/// The stored queries. A row whose id is not a UUID is left out and stays as
+/// The stored queries as the cache holds them. A row whose id is not a UUID is left out and stays as
 /// it is: under an id made up here, every write to it would miss the row.
-fn read_saved_queries(repo: &SavedQueriesRepository) -> Result<Vec<SavedQuery>, StorageError> {
-    let queries = repo
-        .all()?
-        .into_iter()
+fn listed(rows: Vec<SavedQueryDto>) -> Vec<SavedQuery> {
+    rows.into_iter()
         .filter_map(|dto| {
             let Ok(id) = Uuid::parse_str(&dto.id) else {
                 log::warn!(
@@ -356,9 +352,7 @@ fn read_saved_queries(repo: &SavedQueriesRepository) -> Result<Vec<SavedQuery>, 
                 last_used_at: parse_stored_timestamp(&dto.last_used_at),
             })
         })
-        .collect();
-
-    Ok(queries)
+        .collect()
 }
 
 /// Parses a stored timestamp to a Unix timestamp. Rows hold either RFC 3339 or
@@ -400,10 +394,8 @@ fn query_history_dto_from_entry(
     }
 }
 
-fn saved_query_dto_from_query(
-    query: &SavedQuery,
-) -> dbflux_storage::repositories::state::saved_queries::SavedQueryDto {
-    dbflux_storage::repositories::state::saved_queries::SavedQueryDto {
+fn saved_query_dto_from_query(query: &SavedQuery) -> SavedQueryDto {
+    SavedQueryDto {
         id: query.id.to_string(),
         folder_id: None,
         name: query.name.clone(),

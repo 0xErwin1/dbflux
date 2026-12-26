@@ -16,7 +16,9 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, SegmentedControl, SegmentedItem, Text};
 use dbflux_components::tokens::{ChromeColors, Heights, HistoryPanelMetrics, Radii};
 use dbflux_components::typography::AppFonts;
+use dbflux_core::observability::EventSeverity;
 use dbflux_core::{HistoryEntry, SavedQuery};
+use dbflux_storage::GateReason;
 use dbflux_storage::error::StorageError;
 use dbflux_ui_base::toast::{Toast, now_hms};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -961,11 +963,34 @@ fn stored(written: Result<(), StorageError>, failure: String, cx: &mut App) -> b
         return true;
     };
 
-    report_error(
-        UserFacingError::new(ErrorKind::Storage, failure).with_cause(error.to_string()),
-        cx,
-    );
+    let told = match error {
+        StorageError::SyncGateClosed { reason } => read_only_notice(reason),
+        error => UserFacingError::new(ErrorKind::Storage, failure).with_cause(error.to_string()),
+    };
+    report_error(told, cx);
     false
+}
+
+/// What a write the sync gate refused tells.
+fn read_only_notice(reason: GateReason) -> UserFacingError {
+    let (title, body) = match reason {
+        GateReason::Offline => (
+            dbflux_i18n::t!("document.key_value.history_modal.read_only.offline_title"),
+            dbflux_i18n::t!("document.key_value.history_modal.read_only.offline_body"),
+        ),
+        GateReason::ReadOnlyAccount => (
+            dbflux_i18n::t!("document.key_value.history_modal.read_only.account_title"),
+            dbflux_i18n::t!("document.key_value.history_modal.read_only.account_body"),
+        ),
+        GateReason::NotStarted | GateReason::Stopped | GateReason::OtherProcess => (
+            dbflux_i18n::t!("document.key_value.history_modal.read_only.stopped_title"),
+            dbflux_i18n::t!("document.key_value.history_modal.read_only.stopped_body"),
+        ),
+    };
+
+    UserFacingError::new(ErrorKind::User, title)
+        .with_severity(EventSeverity::Warn)
+        .with_suggested_action(body)
 }
 
 /// Meta line of a recent query (IslEditor): how long ago it ran, the rows it
@@ -1165,12 +1190,15 @@ mod tests {
 mod panel_tests {
     use super::{
         HistoryPanel, HistoryPanelCallbacks, HistoryPanelClosed, HistoryQuerySelected, PanelMode,
-        QuerySaved, history_age_label, history_entry_meta,
+        QuerySaved, history_age_label, history_entry_meta, read_only_notice,
     };
     use dbflux_components::theme;
+    use dbflux_core::observability::EventSeverity;
     use dbflux_core::{HistoryEntry, SavedQuery};
+    use dbflux_storage::GateReason;
     use dbflux_storage::error::StorageError;
     use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+    use dbflux_ui_base::user_error::ErrorKind;
     use gpui::{
         AppContext as _, Context, Entity, Focusable as _, TestAppContext, VisualTestContext, Window,
     };
@@ -1400,12 +1428,16 @@ mod panel_tests {
     struct Store {
         queries: Vec<SavedQuery>,
         refused: bool,
+        gate_closed: Option<GateReason>,
         writes: Vec<String>,
     }
 
     impl Store {
         fn write(&mut self, write: String) -> Result<(), StorageError> {
             self.writes.push(write);
+            if let Some(reason) = self.gate_closed {
+                return Err(StorageError::SyncGateClosed { reason });
+            }
             if self.refused {
                 return Err(StorageError::Data("refused".into()));
             }
@@ -1591,6 +1623,88 @@ mod panel_tests {
             assert!(panel.editing_id.is_some());
             assert_eq!(panel.rename_input.read(cx).value(), "renamed");
         });
+    }
+
+    /// Each write the sync gate refuses says why, once, and leaves the panel
+    /// as it was.
+    #[gpui::test]
+    fn a_write_while_synced_items_are_read_only_tells_why(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+        stored.store.borrow_mut().gate_closed = Some(GateReason::Offline);
+        let told = |count| (count, Some("Read-only while offline".to_string()));
+
+        stored.act(|panel, _, cx| panel.delete_selected(cx));
+        assert_eq!(stored.toasts(), told(1));
+
+        stored.act(|panel, _, cx| panel.toggle_favorite_selected(cx));
+        assert_eq!(stored.toasts(), told(2));
+
+        stored.type_rename("renamed");
+        assert_eq!(stored.toasts(), told(3));
+        stored.act(|panel, _, cx| {
+            assert!(panel.editing_id.is_some());
+            assert_eq!(panel.rename_input.read(cx).value(), "renamed");
+            panel.editing_id = None;
+        });
+
+        stored.act(|panel, window, cx| {
+            panel.mode = PanelMode::Save {
+                sql: "SELECT 1".into(),
+            };
+            panel
+                .save_name_input
+                .update(cx, |input, cx| input.set_value("mine", window, cx));
+            panel.confirm_save(window, cx);
+        });
+        assert_eq!(stored.toasts(), told(4));
+        assert_eq!(*stored.saved.borrow(), 0);
+        stored.act(|panel, _, cx| {
+            assert!(matches!(panel.mode, PanelMode::Save { .. }));
+            assert_eq!(panel.save_name_input.read(cx).value(), "mine");
+        });
+    }
+
+    #[test]
+    fn a_read_only_notice_says_why_and_is_no_storage_failure() {
+        const STOPPED: (&str, &str) = (
+            "Synced items are read-only while sync is stopped",
+            "See Settings › Sync.",
+        );
+        let cases = [
+            (
+                GateReason::Offline,
+                (
+                    "Read-only while offline",
+                    "Saved queries open and run. Changing them needs the sync server.",
+                ),
+            ),
+            (
+                GateReason::ReadOnlyAccount,
+                (
+                    "This account is read-only",
+                    "The server set this account to read-only. You can still read everything, \
+                     revoke devices and recover the account.",
+                ),
+            ),
+            (GateReason::Stopped, STOPPED),
+            (GateReason::NotStarted, STOPPED),
+            (GateReason::OtherProcess, STOPPED),
+        ];
+
+        for (reason, (title, body)) in cases {
+            let notice = read_only_notice(reason);
+
+            assert_eq!(
+                (notice.summary.as_str(), notice.suggested_action.as_deref()),
+                (title, Some(body)),
+                "{reason:?}"
+            );
+            assert_eq!(
+                (notice.kind, notice.severity, notice.cause),
+                (ErrorKind::User, EventSeverity::Warn, None),
+                "{reason:?}"
+            );
+        }
     }
 
     #[gpui::test]

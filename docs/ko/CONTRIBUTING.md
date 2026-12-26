@@ -39,7 +39,7 @@ cargo test --workspace
 
 `scripts/lint.py`는 `crates/` 아래의 자체 크레이트만 대상으로 하며, `vendor/` 아래의 서드파티 크레이트는 린트하거나 재포맷하지 않습니다.
 
-`python3 scripts/lint.py storage-boundary`는 `crates/dbflux_storage` 밖의 `rusqlite`와 SQLite 연결 타입을 노출하는 `dbflux_storage`의 공개 항목을 거부합니다. 내부 `dbflux.db`에는 `dbflux_storage`만 접근하며, 사용자 자신의 SQLite 파일을 읽는 코드는 `scripts/storage_boundary_allowlist.txt`에 나열합니다.
+`python3 scripts/lint.py storage-boundary`는 `crates/dbflux_storage` 밖의 `rusqlite`와 SQLite 연결 타입을 노출하는 `dbflux_storage`의 공개 항목을 거부합니다. 내부 `dbflux.db`에는 `dbflux_storage`만 접근하며, 사용자 자신의 SQLite 파일을 읽는 코드는 `scripts/storage_boundary_allowlist.txt`에 나열합니다. 또한 저장된 쿼리나 스니펫을 해당 두 리포지토리 밖에서 쓰는 것도 거부합니다. 이 리포지토리들은 동기화된 항목을 변경할 수 있는지 같은 트랜잭션에서 확인하기 때문입니다.
 
 파일만 읽는 세 가지 검사가 더 있으며, 모든 pull request에서 CI로 실행됩니다. `python3 scripts/lint.py repo-contracts`는 매니페스트, CI, 문서 계약을 검사합니다. 모든 드라이버 feature는 바이너리의 `default`에 있어야 하고 `ui-automation`은 절대 들어가지 않으며, UI 크레이트는 드라이버에 의존하지 않고, 모든 라이브 통합 테스트 스위트는 CI에서 실행되며, 모든 드라이버 README에는 Features와 Limitations 섹션이 있고, 스크린샷은 라이트와 다크 WebP 쌍으로 제공되며, Config 감사 이벤트는 `EventRecord::config`로 만듭니다. `python3 scripts/lint.py source-layout`은 새로운 형제 `*_tests.rs` 파일과 프로덕션 코드가 1000줄을 넘는 새 파일을 거부합니다. 기존 사례는 줄어들기만 하는 `scripts/source_layout_baseline.txt`에 나열되어 있습니다. `python3 scripts/lint.py docs-translations`는 번역된 페이지가 영어 페이지의 구조를 유지하는지 검사하고, pull request에서 영어 페이지가 기존 번역과 함께 변경되지 않으면 실패합니다.
 

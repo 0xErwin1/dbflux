@@ -3287,6 +3287,13 @@ document:
         rename: 쿼리 이름을 바꾸지 못했습니다
         delete: 쿼리를 삭제하지 못했습니다
         favorite: 즐겨찾기를 변경하지 못했습니다
+      read_only:
+        offline_title: "오프라인 상태에서는 읽기 전용"
+        offline_body: "저장된 쿼리는 열고 실행할 수 있습니다. 변경하려면 동기화 서버가 필요합니다."
+        account_title: "이 계정은 읽기 전용입니다"
+        account_body: "서버가 이 계정을 읽기 전용으로 설정했습니다. 모든 내용을 읽고, 기기를 해지하고, 계정을 복구할 수는 있습니다."
+        stopped_title: "동기화가 중지된 동안 동기화 항목은 읽기 전용입니다"
+        stopped_body: "설정 › 동기화를 확인하세요."
       empty:
         recent: 아직 기록이 없습니다
         saved: 저장된 쿼리가 없습니다
@@ -6411,6 +6418,13 @@ settings:
       save: "스니펫을 저장하지 못했습니다"
       delete: "스니펫을 삭제하지 못했습니다"
       load: "스니펫을 불러오지 못했습니다"
+    read_only:
+      offline_title: "%{name}은(는) 오프라인 상태에서 읽기 전용입니다"
+      offline_body: "동기화되는 스니펫 중 하나입니다. 동기화 서버에 연결될 때까지 삽입할 수는 있지만 변경할 수는 없습니다."
+      account_title: "%{name}은(는) 읽기 전용입니다"
+      account_body: "서버가 이 계정을 읽기 전용으로 설정했습니다. 모든 내용을 읽고, 기기를 해지하고, 계정을 복구할 수는 있습니다."
+      stopped_title: "%{name}은(는) 동기화가 중지된 동안 읽기 전용입니다"
+      stopped_body: "설정 › 동기화를 확인하세요."
   nav:
     no_results: "일치하는 설정 없음"
     search_placeholder: "설정 검색"

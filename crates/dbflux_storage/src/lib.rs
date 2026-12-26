@@ -9,6 +9,7 @@ pub mod repositories;
 pub mod service_configs;
 pub(crate) mod sqlite;
 pub mod sqlite_tree_store;
+pub mod sync_gate;
 pub mod sync_state;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -47,4 +48,5 @@ pub use repositories::{
     settings::SettingsRepository, ssh_tunnel_profiles::SshTunnelProfileRepository,
 };
 pub use service_configs::{load_service_configs, try_load_service_configs};
+pub use sync_gate::{GateReason, GateState, SyncGate};
 pub use sync_state::{SyncLock, SyncState};

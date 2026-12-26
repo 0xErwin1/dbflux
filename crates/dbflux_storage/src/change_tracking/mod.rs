@@ -346,10 +346,12 @@ pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError>
 }
 
 pub(crate) fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
-    Ok(Transaction::new_unchecked(
-        conn,
-        TransactionBehavior::Immediate,
-    )?)
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|source| {
+        StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        }
+    })
 }
 
 /// `None` while tracking is off.
@@ -375,6 +377,19 @@ fn is_on(conn: &Connection) -> Result<bool, StorageError> {
     match stored_format(conn)? {
         Some(found) if found > FORMAT => Err(StorageError::TrackingNewerFormat { found }),
         format => Ok(format.is_some()),
+    }
+}
+
+/// Whether writes of `collection` are synced in this database. Tables of
+/// another format count as syncing it: they cannot be read here, so a kind
+/// cannot be told to be off.
+pub(crate) fn tracks(conn: &Connection, collection: SyncCollection) -> Result<bool, StorageError> {
+    match stored_format(conn)? {
+        None => Ok(false),
+        Some(FORMAT) => Ok(enabled_collections(conn)?
+            .iter()
+            .any(|enabled| enabled.collection == collection)),
+        Some(_) => Ok(true),
     }
 }
 
