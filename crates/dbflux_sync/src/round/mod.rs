@@ -51,7 +51,7 @@
 //!
 //! | Cut after                        | This device                               | Others                |
 //! |----------------------------------|-------------------------------------------|-----------------------|
-//! | the choice is saved, not sent    | nothing changed                           | nothing               |
+//! | the choice is saved, not sent    | nothing turned on or off                  | nothing               |
 //! | the choice is stored, no answer  | the next round finds it and follows it    | follow it             |
 //! | off or on is saved here          | done                                      | follow it             |
 //! | off with deletion is saved here  | deleting; rounds go on with it            | turn it off, keep it  |

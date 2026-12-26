@@ -55,7 +55,6 @@ impl Peer {
             &mut replica,
             &mut session,
             &self.device.tracking,
-            &self.device.runtime,
             preview,
             backup,
         )

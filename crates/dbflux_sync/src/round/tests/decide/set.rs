@@ -260,3 +260,39 @@ fn keys_missing_once_are_asked_again() {
 
     assert_eq!(account_choice(&world, &laptop), Some(((true, 0), OFF)));
 }
+
+const LAST: i64 = (1 << 53) - 1;
+
+#[test]
+fn a_counter_at_its_limit_is_an_error_before_anything_is_sent() {
+    let (world, mut laptop, phone) = synced();
+    write_choice(&world, &phone, choice((true, 0), (false, LAST)));
+    laptop.sync(&world);
+    let commits = world.commit_bodies().len();
+
+    let error = laptop.set(&world, SNIPPET, Choice::On).expect_err("limit");
+
+    assert!(
+        matches!(error, ChoiceError::CounterAtLimit(SNIPPET)),
+        "{error:?}"
+    );
+    assert_eq!(world.commit_bodies().len(), commits);
+
+    write_choice(&world, &phone, choice((true, 0), (true, LAST)));
+    let preview = laptop.preview(&world).expect("preview");
+    laptop
+        .accept(&world, &preview, &laptop.backup("on.db"))
+        .expect("accept");
+    laptop.sync(&world);
+    let commits = world.commit_bodies().len();
+    let error = laptop
+        .set(&world, SNIPPET, Choice::OffAndDelete)
+        .expect_err("limit");
+    assert!(
+        matches!(error, ChoiceError::CounterAtLimit(SNIPPET)),
+        "{error:?}"
+    );
+    assert_eq!(world.commit_bodies().len(), commits);
+    // The counter stays, so the kind can still go off.
+    laptop.set(&world, SNIPPET, Choice::Off).expect("off");
+}

@@ -193,3 +193,56 @@ fn it_saves_the_version_of_the_choice_with_the_kinds() {
         version(&world, &laptop, PREFERENCES, PREFERENCES_ID)
     );
 }
+
+#[test]
+fn a_preview_of_another_space_is_refused_before_anything() {
+    let (world, _laptop, mut phone) = waiting();
+    let preview = phone.preview(&world).expect("preview");
+    let (other, mut peers) = devices(&["phone"]);
+    let elsewhere = &mut peers[0];
+    let backup = elsewhere.backup("before-sync.db");
+    let requests = other.requests();
+
+    let error = elsewhere
+        .accept(&other, &preview, &backup)
+        .expect_err("another space");
+
+    assert!(
+        matches!(error, ChoiceError::PreviewOfAnotherSpace),
+        "{error:?}"
+    );
+    assert_eq!(other.requests(), requests);
+    assert!(!backup.exists());
+    assert_eq!(elsewhere.enabled(), []);
+}
+
+/// Of the tracking that is turned on, whatever else the caller holds.
+#[test]
+fn the_backup_is_of_the_database_that_is_turned_on() {
+    let (world, _laptop, mut phone) = waiting();
+    let preview = phone.preview(&world).expect("preview");
+    let backup = phone.backup("before-sync.db");
+    let items = phone.items();
+
+    let mut replica = phone.machine.replica(&world);
+    let mut session = phone.machine.session(&world);
+    phone
+        .engine
+        .accept(
+            &mut replica,
+            &mut session,
+            &phone.device.tracking,
+            &preview,
+            &backup,
+        )
+        .expect("accept");
+
+    let copy = dbflux_storage::bootstrap::StorageRuntime::for_path(backup).expect("backup");
+    let tracking = copy.change_tracking().expect("tracking");
+    let held: BTreeMap<_, _> = SyncCollection::ALL
+        .into_iter()
+        .flat_map(|kind| tracking.rows(kind).expect("rows"))
+        .map(|row| ((row.content.collection(), row.id), row.content))
+        .collect();
+    assert_eq!(held, items);
+}

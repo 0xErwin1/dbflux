@@ -6,10 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dbflux_storage::{
-    ChangeTracking, SyncCollection, bootstrap::StorageRuntime, error::StorageError,
-};
+use dbflux_storage::{ChangeTracking, SyncCollection, error::StorageError};
 use dbflux_sync_client::{CopyStore, Replica, Session};
+use dbflux_sync_protocol::SpaceId;
 
 use super::{Engine, Held, Round, RoundError, delete::left_to_delete};
 use crate::body::NotUnderstood;
@@ -67,6 +66,8 @@ pub struct Preview {
     pub stays_here: Vec<Held>,
     /// Records of the account that cannot be read. Their kind is not known.
     pub unreadable: Vec<Notice>,
+    /// Of the account it was made for, which [`Engine::accept`] requires.
+    space_id: Option<SpaceId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,10 @@ pub enum ChoiceError {
     /// Only a device that syncs a kind knows what to delete of it.
     #[error("{} is not synced on this device, so it cannot be deleted from here", .0.name())]
     NotSyncedHere(SyncCollection),
+    #[error("this preview is of another account")]
+    PreviewOfAnotherSpace,
+    #[error("{} was turned on and off too many times to be changed again", .0.name())]
+    CounterAtLimit(SyncCollection),
     /// Run a round first.
     #[error("this device has not caught up with the account yet")]
     NotCaughtUp,
@@ -187,21 +192,23 @@ impl Engine {
             .preview()
     }
 
-    /// Saves a backup of the database to `backup`, which must not exist, then
-    /// turns on the kinds of `preview`. Rounds do the rest. Gives the kinds it
+    /// Saves a backup of the database of `tracking` to `backup`, which must not
+    /// exist, then turns on the kinds of `preview`. Rounds do the rest. Gives the kinds it
     /// turned on: none if they were on already.
+    ///
+    /// On an error nothing is turned on. A choice that another device made is
+    /// followed first all the same, so a kind it turned off may be off by then.
     pub fn accept<S: CopyStore>(
         &mut self,
         replica: &mut Replica<S>,
         session: &mut Session,
         tracking: &ChangeTracking,
-        runtime: &StorageRuntime,
         preview: &Preview,
         backup: &Path,
     ) -> Result<Vec<SyncCollection>, ChoiceError> {
         let mut new_id = fresh_id;
         self.start(replica, session, tracking, &mut new_id)
-            .accept(runtime, preview, backup)
+            .accept(preview, backup)
     }
 
     /// Turns a kind on or off for the account.

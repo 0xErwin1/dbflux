@@ -426,14 +426,7 @@ fn a_decision_that_never_sees_the_choice_stand_still_is_changed_elsewhere() {
                         .preview(&mut replica, &mut session, &tracking)
                         .map(drop),
                     _ => engine
-                        .accept(
-                            &mut replica,
-                            &mut session,
-                            &tracking,
-                            &runtime,
-                            preview,
-                            backup,
-                        )
+                        .accept(&mut replica, &mut session, &tracking, preview, backup)
                         .map(drop),
                 }
             },

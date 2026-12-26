@@ -117,6 +117,10 @@ impl<S: CopyStore> Run<'_, S> {
             SyncCollection::SavedSqlQuery => account.saved_sql_query = chosen,
             SyncCollection::Snippet => account.snippet = chosen,
         }
+        // A counter past its limit would make a choice that nobody reads.
+        if !account.has_valid_counters() {
+            return Err(ChoiceError::CounterAtLimit(collection));
+        }
 
         Ok(Next::Write(account))
     }

@@ -53,6 +53,24 @@ fn a_backup_holds_what_is_committed_while_another_connection_writes() {
         .expect("the writer was not disturbed");
 }
 
+#[test]
+fn change_tracking_backs_up_the_database_it_is_of() {
+    let runtime = seeded();
+    let tracking = runtime.change_tracking().expect("tracking");
+    let dir = tempfile::tempdir().expect("dir");
+    let destination = dir.path().join("backup.db");
+
+    tracking.backup_to(&destination).expect("backup");
+
+    assert_eq!(
+        test_support::query_column_at(&destination, "SELECT label FROM fixture", &[])
+            .expect("read backup"),
+        vec!["committed".into()]
+    );
+    let error = tracking.backup_to(&destination).expect_err("exists");
+    assert!(matches!(error, StorageError::Io { .. }), "{error:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_backup_is_readable_by_its_owner_only() {

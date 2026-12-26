@@ -1,10 +1,13 @@
 //! A deletion that meets records it cannot delete now, and tombstones of a
 //! newer format.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::plan::Notice;
 
-fn record_ids(world: &World, peer: &Peer, ids: &[String]) -> Vec<String> {
+pub(super) fn record_ids(world: &World, peer: &Peer, ids: &[String]) -> Vec<String> {
     let records = Records::of(peer.machine.host(world), world.space_of()).expect("records");
     let mut replica = peer.machine.replica(world);
     let mut session = peer.machine.session(world);
@@ -19,7 +22,7 @@ fn record_ids(world: &World, peer: &Peer, ids: &[String]) -> Vec<String> {
 }
 
 /// The server does not give the envelopes of these records.
-fn withhold(world: &World, ids: Vec<String>) {
+pub(super) fn withhold(world: &World, ids: Vec<String>) {
     world.tamper_replies(move |request, reply| {
         if !request.path.ends_with("/envelopes/read") {
             return reply;
@@ -306,10 +309,10 @@ fn a_record_read_right_after_the_deletion_asked_for_it_is_still_deleted() {
     }
 }
 
-/// What breaks a rule stays as it is, so it does not hold the deletion open.
-/// One record this device knows and one it never used.
+/// What the server gives may stop breaking a rule, so it holds the deletion
+/// open. One record this device knows and one it never used.
 #[test]
-fn a_record_refused_for_good_is_let_go_and_told() {
+fn a_refused_record_keeps_the_deletion_open_until_it_is_given_as_signed() {
     let (world, mut laptop, phone) = synced();
     newer(&world, &phone, "s4");
     laptop.sync(&world);
@@ -335,7 +338,11 @@ fn a_record_refused_for_good_is_let_go_and_told() {
 
     let round = laptop.sync(&world);
 
-    assert_eq!(laptop.kinds()[1], (SNIPPET, KindState::Off), "{round:?}");
+    assert!(round.left, "{round:?}");
+    assert_eq!(
+        laptop.kinds()[1],
+        (SNIPPET, KindState::Deleting { left: 2 })
+    );
     assert!(
         round
             .held
@@ -351,5 +358,80 @@ fn a_record_refused_for_good_is_let_go_and_told() {
         "{round:?}"
     );
     world.honest_again();
-    assert_eq!(every_live(&world, &phone, SNIPPET), ["s1", "s4"]);
+    laptop.sync(&world);
+    assert_eq!(laptop.kinds()[1], (SNIPPET, KindState::Off));
+    assert_eq!(every_live(&world, &phone, SNIPPET), Vec::<String>::new());
+}
+
+/// Withholds these records, and loses every request after the first answer
+/// without one of them until `lost` is cleared.
+fn withhold_and_lose_the_rest(world: &World, ids: Vec<String>, lost: &Arc<AtomicBool>) {
+    let (seen, lose) = (Arc::new(AtomicBool::new(false)), lost.clone());
+    let trigger = seen.clone();
+    world.tamper_replies(move |request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        let mut body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+        if let Some(records) = body["records"].as_array_mut() {
+            let all = records.len();
+            records.retain(|record| {
+                let id = record["record_id"].as_str().expect("record id");
+                !ids.iter().any(|held| held == id)
+            });
+            if records.len() < all {
+                trigger.store(true, Ordering::SeqCst);
+            }
+        }
+        Reply::json(body)
+    });
+    world.answer_instead(move |_| {
+        (seen.load(Ordering::SeqCst) && lose.load(Ordering::SeqCst)).then(Reply::dropped)
+    });
+}
+
+/// A record this device keeps no state of, written anew while it is deleted
+/// and then withheld, in a round that is cut right after: its place among the
+/// unread ones is all that says that the account holds it. And each record is
+/// counted once.
+#[test]
+fn a_record_without_a_state_that_moved_and_was_withheld_is_not_forgotten() {
+    for number in 1..=24 {
+        let (world, mut laptop, phone) = synced();
+        newer(&world, &phone, "s4");
+        laptop.sync(&world);
+        laptop
+            .set(&world, SNIPPET, Choice::OffAndDelete)
+            .expect("off");
+        let id = record_ids(&world, &laptop, &["s4".to_string()]);
+        let lost = Arc::new(AtomicBool::new(true));
+
+        let _may_be_cut = run_meanwhile(&world, &mut laptop, nth(number, |_| true), || {
+            if every_live(&world, &phone, SNIPPET).contains(&"s4".to_string()) {
+                newer(&world, &phone, "s4");
+                withhold_and_lose_the_rest(&world, id.clone(), &lost);
+            }
+        });
+        lost.store(false, Ordering::SeqCst);
+        let _may_fail = laptop.run(&world);
+        let state = laptop.kinds()[1].1;
+        world.honest_again();
+
+        if state == KindState::Off {
+            assert_eq!(
+                every_live(&world, &phone, SNIPPET),
+                Vec::<String>::new(),
+                "request {number}: left on the server"
+            );
+        } else {
+            assert_eq!(state, KindState::Deleting { left: 1 }, "request {number}");
+        }
+        laptop.sync(&world);
+        assert_eq!(laptop.kinds()[1].1, KindState::Off, "request {number}");
+        assert_eq!(
+            every_live(&world, &phone, SNIPPET),
+            Vec::<String>::new(),
+            "request {number}"
+        );
+    }
 }

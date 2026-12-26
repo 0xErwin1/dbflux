@@ -1,7 +1,9 @@
 //! M2: the preview of a first sync.
 
+use super::blocked::{record_ids, withhold};
 use super::*;
 use crate::plan::FirstSyncCounts;
+use crate::plan::tests::snippet_content;
 
 /// A laptop that syncs and a phone with data of its own that waits.
 pub(super) fn waiting() -> (World, Peer, Peer) {
@@ -278,4 +280,111 @@ fn an_id_that_the_account_deleted_does_not_count_as_equal_to_another() {
     phone.sync(&world);
 
     assert_eq!(phone.items().len(), before + 1);
+}
+
+/// The first piece of the feed reads a record, which is written again and then
+/// withheld from a later piece.
+#[test]
+fn a_record_that_a_later_piece_could_not_read_is_not_previewed_as_it_was() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let laptop = peers.pop().expect("laptop");
+    let ids: Vec<String> = (0..300).map(|at| format!("s{at}")).collect();
+    let body =
+        |at: usize, text: &str| bytes(&Body::Item(snippet_content("n", &format!("p{at}"), text)));
+    for piece in ids.chunks(200).enumerate() {
+        let changes: Vec<_> = piece
+            .1
+            .iter()
+            .enumerate()
+            .map(|(at, id)| {
+                let body = body(piece.0 * 200 + at, "body");
+                ("snippet", id.as_str(), FORMAT, Some(body))
+            })
+            .collect();
+        write(&world, &laptop, &changes);
+    }
+    let withheld = record_ids(&world, &laptop, &["s0".to_string()]);
+    let (mut read, mut paused) = (false, false);
+
+    let Peer {
+        engine,
+        device,
+        machine,
+        ..
+    } = &mut phone;
+    let tracking = &mut device.tracking;
+    let there = &world;
+    let preview = paused_while(
+        &world,
+        move |request| {
+            read |= request.path.ends_with("/envelopes/read");
+            let now = read && !paused && request.path == "/v1/heads";
+            paused |= now;
+            now
+        },
+        || {
+            write(
+                &world,
+                &laptop,
+                &[("snippet", "s0", FORMAT, Some(body(0, "newer text")))],
+            );
+            withhold(&world, withheld.clone());
+        },
+        move |_| {
+            engine.preview(
+                &mut machine.replica(there),
+                &mut machine.session(there),
+                tracking,
+            )
+        },
+    )
+    .expect("preview");
+    world.honest_again();
+
+    assert_eq!(preview.unreadable.len(), 1, "{:?}", preview.unreadable);
+    let snippets = preview
+        .kinds
+        .iter()
+        .find(|kind| kind.collection == SNIPPET)
+        .expect("snippets");
+    assert_eq!(snippets.counts.added_here, 299);
+}
+
+#[test]
+fn an_item_whose_record_was_not_read_is_told_as_staying_here() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let laptop = peers.pop().expect("laptop");
+    let body = bytes(&Body::Item(snippet_content("theirs", "a", "their body")));
+    write(&world, &laptop, &[("snippet", "s1", FORMAT, Some(body))]);
+    phone.device.snippet("s1", "mine", "b", "my body");
+    phone.device.snippet("s2", "goes", "c", "other body");
+    withhold(&world, record_ids(&world, &laptop, &["s1".to_string()]));
+
+    let preview = phone.preview(&world).expect("preview");
+
+    let told: Vec<_> = preview
+        .stays_here
+        .iter()
+        .map(|held| (held.id.clone(), held.why))
+        .collect();
+    assert_eq!(told, [("s1".to_string(), HeldWhy::Unread)]);
+    let snippets = preview
+        .kinds
+        .iter()
+        .find(|kind| kind.collection == SNIPPET)
+        .expect("snippets");
+    assert_eq!(snippets.counts.added_to_account, 1);
+    // And that is what the rounds then do.
+    phone
+        .accept(&world, &preview, &phone.backup("b.db"))
+        .expect("accept");
+    let round = phone.sync(&world);
+    let held: Vec<_> = round
+        .held
+        .iter()
+        .map(|held| (held.id.clone(), held.why))
+        .collect();
+    assert_eq!(held, told);
 }

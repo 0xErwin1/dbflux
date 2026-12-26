@@ -215,7 +215,11 @@ impl<S: CopyStore> Run<'_, S> {
                 .iter()
                 .find(|one| one.record_id == record_id)
                 .is_none_or(|one| may_be_read_later(&one.why));
-            unanswered.push(record_id.to_string());
+            // Without a state, its place among the unread ones is all that says
+            // that the account holds it.
+            if targets.get(&id).is_some_and(|target| target.tracked) {
+                unanswered.push(record_id.to_string());
+            }
             self.leave(kind, &id, targets);
         }
         self.forget_unread(unanswered)?;
@@ -284,9 +288,10 @@ impl<S: CopyStore> Run<'_, S> {
 }
 
 /// Whether another answer of the server may give a record that this one did
-/// not: what breaks a rule or does not open stays as it is.
+/// not. What does not open was signed like that and stays so. What breaks a
+/// rule is not what was signed, which may pass.
 fn may_be_read_later(why: &Why) -> bool {
-    !matches!(why, Why::Refused(_) | Why::DoesNotOpen)
+    !matches!(why, Why::DoesNotOpen)
 }
 
 /// What a deletion of `kind` still has to delete, as far as this device can

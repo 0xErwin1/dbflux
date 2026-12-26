@@ -283,7 +283,6 @@ impl Sim {
                                     &mut replica,
                                     &mut session,
                                     &tracking,
-                                    &runtime,
                                     &preview,
                                     &backup,
                                 )

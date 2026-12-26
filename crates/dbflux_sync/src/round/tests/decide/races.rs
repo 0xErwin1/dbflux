@@ -271,7 +271,6 @@ fn a_choice_written_while_an_accept_read_it_is_read_again() {
                     &mut machine.replica(there),
                     &mut machine.session(there),
                     &tracking,
-                    &runtime,
                     &preview,
                     &backup,
                 )

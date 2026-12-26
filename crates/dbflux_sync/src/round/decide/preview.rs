@@ -19,6 +19,8 @@ use crate::round::{Held, HeldWhy, Run, again_for_keys, header, push::would_be_re
 
 /// A body this small fits a record whatever its header and padding take.
 const SURELY_FITS: usize = MAX_CIPHERTEXT_BYTES - 4096;
+/// Items of this device, by kind and id.
+type ItemKeys = BTreeSet<(SyncCollection, String)>;
 /// Pieces past those the feed had when the read started, as in a pull.
 const SPARE_PIECES: u64 = 8;
 
@@ -40,7 +42,10 @@ impl<S: CopyStore> Run<'_, S> {
             .filter(|kind| !enabled.iter().any(|on| on.collection == *kind))
             .collect();
         if off.is_empty() {
-            return Ok(Preview::default());
+            return Ok(Preview {
+                space_id: Some(self.space_id),
+                ..Preview::default()
+            });
         }
         let mut feed = self.whole_feed(&off)?;
         let account = self.peek_choice()?;
@@ -63,6 +68,7 @@ impl<S: CopyStore> Run<'_, S> {
         let snapshot = self.tracking.snapshot(&kinds)?;
         let records: Vec<Record> = feed.records.into_values().collect();
         let unread: Vec<Unread> = feed.unread.into_values().collect();
+        let here_unread = self.items_of_unread_records(&snapshot, &records, &unread)?;
         let space_id = self.space_id.to_string();
         let planned = plan(
             &Incoming {
@@ -82,7 +88,8 @@ impl<S: CopyStore> Run<'_, S> {
         )?;
 
         let mut preview = preview_of(&planned, &snapshot, &records, &waiting);
-        self.set_apart_what_stays(&planned, &snapshot, &records, &mut preview)?;
+        preview.space_id = Some(self.space_id);
+        self.set_apart_what_stays(&planned, &snapshot, &records, &here_unread, &mut preview)?;
 
         Ok(preview)
     }
@@ -95,6 +102,7 @@ impl<S: CopyStore> Run<'_, S> {
         planned: &Plan,
         snapshot: &Snapshot,
         records: &[Record],
+        here_unread: &ItemKeys,
         preview: &mut Preview,
     ) -> Result<(), ChoiceError> {
         let in_account = by_local_id(records);
@@ -121,7 +129,16 @@ impl<S: CopyStore> Run<'_, S> {
                 }
                 let why = match in_account.get(&(kind.collection.name(), id)) {
                     Some(record) => why_unusable(record),
-                    None => self.why_it_stays(id, content)?,
+                    // What can never be sent is told before what was not read,
+                    // and that before its size, as a round does.
+                    None => match self.why_it_stays(id, content)? {
+                        None | Some(HeldWhy::TooLarge)
+                            if here_unread.contains(&(kind.collection, id.to_string())) =>
+                        {
+                            Some(HeldWhy::Unread)
+                        }
+                        why => why,
+                    },
                 };
                 let Some(why) = why else {
                     continue;
@@ -153,6 +170,52 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         Ok(())
+    }
+
+    /// The items of this device whose record the account holds and did not
+    /// give.
+    fn items_of_unread_records(
+        &mut self,
+        snapshot: &Snapshot,
+        records: &[Record],
+        unread: &[Unread],
+    ) -> Result<ItemKeys, ChoiceError> {
+        if unread.is_empty() {
+            return Ok(ItemKeys::new());
+        }
+        let in_account = by_local_id(records);
+        let mut keys = Vec::new();
+        let mut changes = Vec::new();
+        for item in &snapshot.items {
+            let collection = item.record.content.collection();
+            let id = item.record.id.as_str();
+            if in_account.contains_key(&(collection.name(), id)) || LocalId::new(id).is_err() {
+                continue;
+            }
+            keys.push((collection, id.to_string()));
+            changes.push(Change {
+                header: header(collection.name(), id)?,
+                body: None,
+                // No record has this version, so each one of the account is
+                // refused with its record id and nothing is built. Asking for
+                // the ids one by one would be a request for each.
+                base: u64::MAX,
+            });
+        }
+        let prepared =
+            again_for_keys(|| self.records.prepare(self.replica, self.session, &changes))?;
+        let unread: BTreeSet<RecordId> = unread.iter().map(|one| one.record_id).collect();
+
+        Ok(prepared
+            .refused
+            .iter()
+            .filter_map(|(at, why)| match why {
+                NotSent::Conflict { record_id, .. } if unread.contains(record_id) => {
+                    keys.get(*at).cloned()
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     /// Why this build could not send a new item, by the rules a round sends it
@@ -207,6 +270,8 @@ impl<S: CopyStore> Run<'_, S> {
                 }
             }
             for unread in read.unread {
+                // What an earlier piece read of it is not what it is now.
+                feed.records.remove(&unread.record_id);
                 if Some(unread.record_id) != choice_id {
                     feed.unread.insert(unread.record_id, unread);
                 }
@@ -283,6 +348,7 @@ fn preview_of(
         differences: differences(planned, snapshot, records),
         stays_here: Vec::new(),
         unreadable,
+        space_id: None,
     }
 }
 
