@@ -20,6 +20,11 @@ struct LexRules {
     escape_string_prefix: bool,
     dollar_quotes: bool,
     bracket_identifiers: bool,
+    /// Follow the server where other engines that share the dialect differ:
+    /// PostgreSQL reads any non-ASCII character as part of a name or dollar
+    /// tag and continues `E'...'` strings across lines; MySQL only starts a
+    /// `--` comment before an ASCII space or control character.
+    server_lexing: bool,
 }
 
 const POSTGRES_RULES: LexRules = LexRules {
@@ -31,6 +36,7 @@ const POSTGRES_RULES: LexRules = LexRules {
     escape_string_prefix: true,
     dollar_quotes: true,
     bracket_identifiers: false,
+    server_lexing: false,
 };
 
 const MYSQL_RULES: LexRules = LexRules {
@@ -42,6 +48,7 @@ const MYSQL_RULES: LexRules = LexRules {
     escape_string_prefix: false,
     dollar_quotes: false,
     bracket_identifiers: false,
+    server_lexing: false,
 };
 
 const SQLITE_RULES: LexRules = LexRules {
@@ -53,6 +60,7 @@ const SQLITE_RULES: LexRules = LexRules {
     escape_string_prefix: false,
     dollar_quotes: false,
     bracket_identifiers: true,
+    server_lexing: false,
 };
 
 const TSQL_RULES: LexRules = LexRules {
@@ -64,9 +72,23 @@ const TSQL_RULES: LexRules = LexRules {
     escape_string_prefix: false,
     dollar_quotes: false,
     bracket_identifiers: true,
+    server_lexing: false,
+};
+
+const POSTGRES_SERVER_RULES: LexRules = LexRules {
+    server_lexing: true,
+    ..POSTGRES_RULES
+};
+
+const MYSQL_SERVER_RULES: LexRules = LexRules {
+    server_lexing: true,
+    ..MYSQL_RULES
 };
 
 const DIALECT_RULES: [LexRules; 4] = [POSTGRES_RULES, MYSQL_RULES, SQLITE_RULES, TSQL_RULES];
+
+/// Extra readings of the rating, which can only raise it.
+const SERVER_RULES: [LexRules; 2] = [POSTGRES_SERVER_RULES, MYSQL_SERVER_RULES];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanState {
@@ -158,6 +180,7 @@ pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
     let rate = |sql: &str| {
         DIALECT_RULES
             .iter()
+            .chain(&SERVER_RULES)
             .map(|rules| classify_with_rules(sql, rules))
             .fold(
                 ExecutionClassification::Metadata,
@@ -167,11 +190,21 @@ pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
 
     // PostgreSQL and others end a line comment at a carriage return, MySQL and
     // others do not, so a statement counts when either reading shows it.
-    if sql.contains('\r') {
-        rate(sql).max(rate(&sql.replace('\r', "\n")))
-    } else {
-        rate(sql)
+    match carriage_returns_as_newlines(sql) {
+        Some(reading) => rate(sql).max(rate(&reading)),
+        None => rate(sql),
     }
+}
+
+/// `sql` with its carriage returns read as line feeds, or `None` when that
+/// changes nothing: a comment before `\r\n` ends at the line feed anyway.
+pub(in crate::query) fn carriage_returns_as_newlines(sql: &str) -> Option<String> {
+    let has_lone_return = sql
+        .split('\r')
+        .skip(1)
+        .any(|after| !after.starts_with('\n'));
+
+    has_lone_return.then(|| sql.replace('\r', "\n"))
 }
 
 /// Classify a query's execution impact for MCP/policy governance.
@@ -845,12 +878,14 @@ fn is_identifier_char(character: char) -> bool {
 }
 
 /// Length in chars of a dollar-quote tag (`$$` or `$tag$`) starting at `start`.
-fn dollar_tag_len(chars: &[(usize, char)], start: usize) -> Option<usize> {
+fn dollar_tag_len(chars: &[(usize, char)], start: usize, high_bytes: bool) -> Option<usize> {
+    let is_high_byte = |character: char| high_bytes && !character.is_ascii();
     let mut index = start + 1;
 
     match chars.get(index).map(|&(_, character)| character) {
         Some('$') => return Some(2),
-        Some(character) if character.is_alphabetic() || character == '_' => {}
+        Some(character)
+            if character.is_alphabetic() || character == '_' || is_high_byte(character) => {}
         _ => return None,
     }
 
@@ -859,7 +894,7 @@ fn dollar_tag_len(chars: &[(usize, char)], start: usize) -> Option<usize> {
             return Some(index - start + 1);
         }
 
-        if !(character.is_alphanumeric() || character == '_') {
+        if !(character.is_alphanumeric() || character == '_' || is_high_byte(character)) {
             return None;
         }
 
@@ -896,6 +931,9 @@ fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
     let mut tokens = Vec::new();
     let mut state = ScanState::Normal;
     let mut index = 0;
+    // Set while only whitespace and `--` comments follow an `E'...'` literal;
+    // true once a newline is among them, so a quote there continues it.
+    let mut escape_string_gap: Option<bool> = None;
 
     while let Some(&(_, current)) = chars.get(index) {
         let next = char_at(index + 1);
@@ -908,14 +946,28 @@ fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
                     .is_some_and(is_identifier_char);
 
                 if current.is_whitespace() {
+                    if current == '\n' {
+                        escape_string_gap = escape_string_gap.map(|_| true);
+                    }
+
                     index += 1;
                     continue;
                 }
 
                 if current == '-' && next == Some('-') {
                     let after = char_at(index + 2);
+                    // Where a statement starts MySQL rejects anything else after
+                    // `--`, so such a line stays a comment there.
+                    let starts_statement = tokens
+                        .last()
+                        .is_none_or(|token: &Token| token.is_symbol(';'));
                     let starts_comment = !rules.dash_comment_requires_space
-                        || after.is_none_or(|after| after.is_whitespace() || after.is_control());
+                        || after.is_none_or(|after| {
+                            let ascii_only = rules.server_lexing && !starts_statement;
+
+                            (after.is_whitespace() || after.is_control())
+                                && (!ascii_only || after.is_ascii())
+                        });
 
                     if starts_comment {
                         state = ScanState::LineComment;
@@ -929,6 +981,8 @@ fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
                     index += 1;
                     continue;
                 }
+
+                let continues_escape_string = escape_string_gap.take() == Some(true);
 
                 if current == '/' && next == Some('*') {
                     // MySQL executes the body of `/*! ... */` and MariaDB also that of
@@ -963,16 +1017,18 @@ fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
                 };
 
                 if let Some(close) = close {
-                    let escape_prefixed = current == '\''
-                        && rules.escape_string_prefix
-                        && index
-                            .checked_sub(1)
-                            .and_then(char_at)
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&'e'))
+                    let prefixed_by_e = index
+                        .checked_sub(1)
+                        .and_then(char_at)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&'e'))
                         && !index
                             .checked_sub(2)
                             .and_then(char_at)
                             .is_some_and(is_identifier_char);
+
+                    let escape_prefixed = current == '\''
+                        && rules.escape_string_prefix
+                        && (prefixed_by_e || (rules.server_lexing && continues_escape_string));
 
                     let backslash_escapes = matches!(current, '\'' | '"')
                         && (rules.backslash_escapes || escape_prefixed);
@@ -995,7 +1051,12 @@ fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
                 if current == '$'
                     && rules.dollar_quotes
                     && !previous_is_identifier
-                    && let Some(tag_len) = dollar_tag_len(&chars, index)
+                    && !(rules.server_lexing
+                        && index
+                            .checked_sub(1)
+                            .and_then(char_at)
+                            .is_some_and(|previous| !previous.is_ascii()))
+                    && let Some(tag_len) = dollar_tag_len(&chars, index, rules.server_lexing)
                 {
                     tokens.push(Token::new(TokenKind::Quoted));
                     state = ScanState::DollarQuoted {
@@ -1028,6 +1089,7 @@ fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
 
             ScanState::LineComment => {
                 if current == '\n' {
+                    escape_string_gap = escape_string_gap.map(|_| true);
                     state = ScanState::Normal;
                 }
 
@@ -1064,6 +1126,10 @@ fn scan(sql: &str, rules: &LexRules) -> (Vec<Token>, ScanState) {
                         push_identifier_char(&mut tokens, close);
                         index += 2;
                         continue;
+                    }
+
+                    if rules.escape_string_prefix && backslash_escapes && close == '\'' {
+                        escape_string_gap = Some(false);
                     }
 
                     state = ScanState::Normal;

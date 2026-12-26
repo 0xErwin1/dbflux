@@ -94,6 +94,13 @@ pub(super) fn statement_at_cursor(ranges: &[Range<usize>], cursor: usize) -> Opt
 /// of a script, such a statement leaves the work it brackets undone, or a
 /// transaction open that the next run silently joins.
 pub(super) fn is_transaction_boundary(statement: &str) -> bool {
+    // Some databases end a line comment at a carriage return; either reading counts.
+    reads_as_transaction_boundary(statement)
+        || (statement.contains('\r')
+            && reads_as_transaction_boundary(&statement.replace('\r', "\n")))
+}
+
+fn reads_as_transaction_boundary(statement: &str) -> bool {
     let statement = dbflux_core::strip_leading_comments(statement);
     // A trailing comment is not part of the statement: `ROLLBACK -- to start`
     // still ends the transaction.
@@ -436,6 +443,12 @@ mod tests {
         result_statement_captions, run_summary_label, statement_at_cursor,
     };
     use dbflux_core::{QueryLanguage, SqlSplitOptions};
+
+    #[test]
+    fn a_carriage_return_ending_a_comment_keeps_the_boundary_confirmation() {
+        assert!(is_transaction_boundary("-- c\rCOMMIT"));
+        assert!(is_transaction_boundary("-- c\r; ROLLBACK"));
+    }
 
     #[test]
     fn a_script_is_counted_by_the_connection_dialect() {

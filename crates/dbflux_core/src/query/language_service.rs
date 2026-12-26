@@ -1451,6 +1451,15 @@ fn collect_error_nodes(node: Node, source: &str, diagnostics: &mut Vec<EditorDia
 /// bodies, so a `;` inside a comment hides nothing and invents nothing. Not a
 /// full parser — may have false positives.
 pub fn detect_dangerous_sql(query: &str) -> Option<DangerousQueryKind> {
+    // Some databases end a line comment at a carriage return; a statement either
+    // reading finds is confirmed.
+    detect_dangerous_reading(query).or_else(|| {
+        crate::query::safety::carriage_returns_as_newlines(query)
+            .and_then(|reading| detect_dangerous_reading(&reading))
+    })
+}
+
+fn detect_dangerous_reading(query: &str) -> Option<DangerousQueryKind> {
     // The dialect is unknown here. Whether a backslash escapes a quote changes
     // where a string ends, so split both ways and judge every statement either
     // reading finds: a dangerous statement is never hidden by the wrong guess.
@@ -1709,14 +1718,10 @@ fn is_empty_filter(args_start: &str) -> bool {
         return true;
     }
 
-    if let Some(brace_end) = trimmed.find('}') {
-        let inside = &trimmed[1..brace_end];
-        if inside.trim().is_empty() {
-            return true;
-        }
-    }
-
-    false
+    trimmed
+        .find('}')
+        .and_then(|brace_end| trimmed.get(1..brace_end))
+        .is_some_and(|inside| inside.trim().is_empty())
 }
 
 /// Strip leading SQL comments (line and block) and a byte order mark, which a
@@ -1749,6 +1754,39 @@ pub fn strip_leading_comments(sql: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_ending_at_a_carriage_return_does_not_skip_confirmation() {
+        for sql in [
+            "-- c\rDELETE FROM t",
+            "SELECT 1 -- c\r; DELETE FROM t",
+            "DO $$ BEGIN -- c\rDELETE FROM t; END $$",
+        ] {
+            assert!(detect_dangerous_query(sql).is_some(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_statements_ask_for_no_new_confirmation() {
+        for sql in [
+            "UPDATE t SET [Customer's Name] = 'x' WHERE id = 1",
+            "DELETE FROM [O'Brien] WHERE id = 1",
+            "-- note\r\nDELETE FROM t\r\nWHERE id = 1",
+        ] {
+            assert_eq!(detect_dangerous_query(sql), None, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_mongo_filters_do_not_panic() {
+        for query in [
+            "db.u.updateMany(}",
+            "db.u.deleteMany(}",
+            "db.u.updateMany(\u{e9}}",
+        ] {
+            classify_query_for_language(&QueryLanguage::MongoQuery, query);
+        }
+    }
 
     // ==================== DELETE tests ====================
 

@@ -6114,8 +6114,9 @@ fn split_leading_keyword(sql: &str) -> (&str, &str) {
 /// [`execute_bounded_request`], so a statement the splitter merged with the
 /// next one is rejected by the server instead of running.
 fn ensure_no_transaction_control(sql: &str) -> Result<(), DbError> {
+    // PostgreSQL ends a line comment at a carriage return; the splitter does not.
     let has_transaction_control = QueryLanguage::Sql
-        .split_statements(sql)
+        .split_statements(&sql.replace('\r', "\n"))
         .iter()
         .any(|statement| classify_transaction_control(statement) != TransactionControl::None);
 
@@ -10498,6 +10499,17 @@ mod picker_tests {
 #[cfg(test)]
 mod read_only_tests {
     use super::{ensure_no_transaction_control, without_transaction_note};
+
+    #[test]
+    fn a_carriage_return_ends_a_comment_before_transaction_control() {
+        for sql in [
+            "-- c\r; COMMIT",
+            "-- c\rCOMMIT",
+            "SELECT 1 -- c\r; ROLLBACK",
+        ] {
+            assert!(ensure_no_transaction_control(sql).is_err(), "{sql:?}");
+        }
+    }
     use dbflux_core::{DbError, FormattedError, TransactionStateNote};
 
     #[test]
