@@ -102,8 +102,7 @@ fn ordinary_ratings_are_unchanged() {
     assert_rated(
         &[
             "SET k v",
-            "DEL k",
-            "DEL a b",
+            "LPOP l",
             "EXPIRE k 10",
             "HSET h f v",
             "JSON.SET k $ 1",
@@ -120,5 +119,8 @@ fn ordinary_ratings_are_unchanged() {
         &["CONFIG SET a b", "ACL LIST"],
         ExecutionClassification::Admin,
     );
-    assert_rated(&["FLUSHALL"], ExecutionClassification::Destructive);
+    assert_rated(
+        &["FLUSHALL", "DEL k", "DEL a b"],
+        ExecutionClassification::Destructive,
+    );
 }

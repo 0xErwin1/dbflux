@@ -142,6 +142,13 @@ Driver de clave-valor Redis para DBFlux, construido sobre el crate
   masiva. `RedisCommandGenerator` emite comandos Redis para set/delete, hash
   set/delete, list push/set/remove, set add/remove, sorted-set add/remove y
   stream add/delete, para su uso en vistas previas y copy-as-command.
+- Los comandos que eliminan claves o elementos (`DEL`, `UNLINK`, `GETDEL`,
+  `HDEL`, `HGETDEL`, `SREM`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`,
+  `ZREMRANGEBYSCORE`, `LREM`, `LTRIM`, `XDEL`, `XDELEX`, `XTRIM`, `JSON.DEL`,
+  `JSON.FORGET`, `XACKDEL`, `JSON.CLEAR`, `JSON.ARRTRIM`, `TS.DEL`, `CF.DEL`) se
+  clasifican como destructivos para las políticas de MCP y las reglas de
+  entorno, y la consola pregunta antes de ejecutarlos. Las extracciones (`LPOP`,
+  `SPOP`, `ZPOPMIN`, ...) y las demás mutaciones se clasifican como escrituras.
 - Exportación de resultados a JSON (`EXPORT_JSON`).
 - Gate de tamaño en lecturas de payload completo: cuando el request trae un
   presupuesto de bytes, los valores string/JSON se sondean con `STRLEN` antes

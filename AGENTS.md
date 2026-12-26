@@ -607,7 +607,7 @@ DBFlux supports the Model Context Protocol (MCP) for AI client integration with 
 - `Metadata` — Schema introspection (list tables, describe object)
 - `Read` — SELECT queries, data browsing, read-only previews
 - `Write` — INSERT/UPDATE and other mutations that delete no rows or documents
-- `Destructive` — every delete of stored rows or documents (SQL `DELETE`, also in a CTE or `MERGE` action; MongoDB `deleteOne`/`deleteMany` and equivalents), DROP, TRUNCATE
+- `Destructive` — every delete of stored rows or documents (SQL `DELETE`, also in a CTE or `MERGE` action; MongoDB `deleteOne`/`deleteMany` and equivalents; Redis `DEL`, `UNLINK` and other key or element removals, but not pops), DROP, TRUNCATE
 - `AdminSafe` — Safe DDL operations (CREATE TABLE, CREATE INDEX, ADD COLUMN with default/nullable)
 - `Admin` — Risky DDL operations (DROP COLUMN, RENAME COLUMN, ALTER COLUMN, DROP INDEX) and privileged admin flows
 - `AdminDestructive` — Irreversible DDL operations (DROP TABLE, DROP DATABASE)
