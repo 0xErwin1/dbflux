@@ -11,7 +11,9 @@ use dbflux_sync_client::{
 };
 use dbflux_sync_protocol::{LocalId, RecordId};
 
-use super::{Held, HeldWhy, RoundError, Run, header, pull::Renames, saved::SavedCommit};
+use super::{
+    Held, HeldWhy, RoundError, Run, again_for_keys, header, pull::Renames, saved::SavedCommit,
+};
 use crate::body::{Body, FORMAT, NotUnderstood};
 use crate::plan::Notice;
 use crate::push::push_order;
@@ -99,9 +101,13 @@ impl<S: CopyStore> Run<'_, S> {
         if !open {
             self.refused_deletions.clear();
         }
+        let deleting = self.deleting()?;
         let mut changes = Vec::new();
 
         for change in &snapshot.pending {
+            if deleting.contains(&change.collection) {
+                continue;
+            }
             if kept_back.contains_key(&(change.collection, change.record_id.clone())) {
                 continue;
             }
@@ -184,7 +190,8 @@ impl<S: CopyStore> Run<'_, S> {
                 digests.push(digest);
             }
 
-            let prepared = self.records.prepare(self.replica, self.session, &changes)?;
+            let prepared =
+                again_for_keys(|| self.records.prepare(self.replica, self.session, &changes))?;
             // It pulled, so a commit of an earlier round may have landed.
             self.settle()?;
             // Nothing of a kind goes up once the account turned it off.
@@ -321,6 +328,16 @@ impl<S: CopyStore> Run<'_, S> {
         });
     }
 
+    /// Forgets the oldest open commit once there are too many.
+    pub(super) fn make_room(&mut self) -> Result<(), RoundError> {
+        let open = self.tracking.sent()?;
+        if let Some(oldest) = open.first().filter(|_| open.len() >= OPEN_COMMITS) {
+            self.tracking.drop_sent(oldest.id)?;
+        }
+
+        Ok(())
+    }
+
     /// Saves a commit, sends it and settles it.
     fn send(
         &mut self,
@@ -345,10 +362,7 @@ impl<S: CopyStore> Run<'_, S> {
             preferences: None,
         })?;
 
-        let open = self.tracking.sent()?;
-        if let Some(oldest) = open.first().filter(|_| open.len() >= OPEN_COMMITS) {
-            self.tracking.drop_sent(oldest.id)?;
-        }
+        self.make_room()?;
         let id = match self.tracking.save_sent(&text, &sent) {
             Ok(id) => id,
             Err(StorageError::StaleChange { .. }) => return Ok(Sent::Moved),

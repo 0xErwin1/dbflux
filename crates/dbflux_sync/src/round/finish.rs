@@ -20,8 +20,7 @@ impl<S: CopyStore> Run<'_, S> {
             return Ok(true);
         }
         let open: Vec<(SyncCollection, i64)> = self
-            .tracking
-            .enabled()?
+            .syncing()?
             .into_iter()
             .filter(|kind| !kind.first_sync_done)
             .map(|kind| (kind.collection, kind.generation))
@@ -64,8 +63,10 @@ impl<S: CopyStore> Run<'_, S> {
 
     pub(super) fn finish(&mut self, complete: bool) -> Result<(), RoundError> {
         self.settle()?;
+        let deleting = self.deleting()?;
         let pending = self.tracking.snapshot(&[])?.pending;
         self.round.left = !complete
+            || !deleting.is_empty()
             || !self.tracking.sent()?.is_empty()
             || pending
                 .iter()

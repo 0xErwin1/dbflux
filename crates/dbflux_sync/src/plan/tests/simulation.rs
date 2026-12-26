@@ -406,6 +406,11 @@ impl Book {
         by_person.insert(key);
     }
 
+    /// Whether a person replaced or deleted it.
+    pub(crate) fn is_dead(&self, token: &str) -> bool {
+        self.dead.contains(token)
+    }
+
     /// Every body that was written is on a device, unless a person replaced or
     /// deleted it.
     pub(crate) fn require_nothing_lost(&self, held: &[BTreeMap<Key, RecordContent>]) {

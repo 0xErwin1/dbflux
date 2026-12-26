@@ -1,6 +1,6 @@
 //! H2: the commits that are not yet known to be stored.
 
-use dbflux_storage::{Digest, PreferencesState};
+use dbflux_storage::{Digest, KindChoice, PreferencesState};
 use dbflux_sync_client::{
     CopyStore,
     records::{Landed, Pending},
@@ -8,6 +8,7 @@ use dbflux_sync_client::{
 use serde::{Deserialize, Serialize};
 
 use super::{RoundError, Run};
+use crate::choice::Preferences;
 
 /// The text of a saved commit. Read strictly: one that does not read is
 /// dropped, which loses nothing, as its changes are still pending and what it
@@ -53,8 +54,7 @@ impl<S: CopyStore> Run<'_, S> {
             match saved.pending.landed(self.replica) {
                 Landed::Stored => {
                     if let Some(choice) = saved.preferences {
-                        let space_id = self.space_id.to_string();
-                        self.tracking.choose(&space_id, &[], Some(choice.into()))?;
+                        self.follow_own(choice.into())?;
                     }
                     self.tracking.settle_sent(sent.id)?;
                 }
@@ -62,6 +62,33 @@ impl<S: CopyStore> Run<'_, S> {
                 Landed::NotYet => {}
             }
         }
+
+        Ok(())
+    }
+
+    /// Saves a choice this device made, with what it turns off here, in one
+    /// write. A kind it turns off with deletion stays on: that says it is being
+    /// deleted.
+    fn follow_own(&mut self, choice: PreferencesState) -> Result<(), RoundError> {
+        let newer = self
+            .tracking
+            .preferences()?
+            .is_none_or(|held| held.version < choice.version);
+        let mut turned_off = Vec::new();
+        if newer && let Ok(chosen) = Preferences::from_saved(&choice) {
+            for here in self.tracking.enabled()? {
+                let theirs = chosen.of(here.collection);
+                let off = !theirs.on && theirs.generation == here.generation;
+                let on_again = theirs.on && theirs.generation > here.generation;
+                if off || on_again {
+                    turned_off.push(KindChoice::Disable {
+                        collection: here.collection,
+                    });
+                }
+            }
+        }
+        let space_id = self.space_id.to_string();
+        self.tracking.choose(&space_id, &turned_off, Some(choice))?;
 
         Ok(())
     }

@@ -19,13 +19,14 @@ use crate::choice::{KindPreference, Preferences};
 use crate::plan::tests::{Device, QUERY, SNIPPET, contents, query_content};
 
 mod choice;
-mod cuts;
+pub(super) mod cuts;
+mod decide;
 mod exchange;
 mod first_sync;
 mod goes_up;
 mod limits;
 mod push;
-mod simulation;
+pub(super) mod simulation;
 mod waiting;
 
 /// One installation: the items of its database and what sync keeps of it.
@@ -379,10 +380,35 @@ pub(super) fn run_meanwhile(
 pub(super) fn run_paused(
     world: &World,
     peer: &mut Peer,
-    mut at: impl FnMut(&Request) -> bool + Send + 'static,
+    at: impl FnMut(&Request) -> bool + Send + 'static,
     at_copies: bool,
-    mut during: impl FnMut(),
+    during: impl FnMut(),
 ) -> Result<Round, Stopped> {
+    let Peer {
+        device,
+        machine,
+        engine,
+        next_id,
+    } = peer;
+    let (name, tracking) = (device.name, &mut device.tracking);
+
+    paused_while(world, at, during, move |wait| {
+        run_round(engine, machine, world, tracking, (name, next_id), || {
+            if at_copies {
+                wait();
+            }
+        })
+    })
+}
+
+/// Runs `call` on another thread. It waits before each request `at` picks, and
+/// wherever it calls `wait`, while `during` runs on this one.
+pub(super) fn paused_while<T: Send>(
+    world: &World,
+    mut at: impl FnMut(&Request) -> bool + Send + 'static,
+    mut during: impl FnMut(),
+    call: impl FnOnce(&dyn Fn()) -> T + Send,
+) -> T {
     let (paused, pauses) = mpsc::channel();
     let (resume, resumed) = mpsc::channel::<()>();
     let armed = Arc::new(AtomicBool::new(true));
@@ -406,21 +432,10 @@ pub(super) fn run_paused(
         }
     });
 
-    let Peer {
-        device,
-        machine,
-        engine,
-        next_id,
-    } = peer;
-    let (name, tracking) = (device.name, &mut device.tracking);
     let ran = std::thread::scope(|scope| {
-        let round = scope.spawn(move || {
+        let running = scope.spawn(move || {
             let _ends = Ends(paused);
-            run_round(engine, machine, world, tracking, (name, next_id), || {
-                if at_copies {
-                    wait();
-                }
-            })
+            call(&*wait)
         });
         let resume = resume;
         while matches!(pauses.recv(), Ok(Paused::Reached)) {
@@ -431,7 +446,7 @@ pub(super) fn run_paused(
                 break;
             }
         }
-        round.join().expect("round")
+        running.join().expect("call")
     });
     armed.store(false, Ordering::SeqCst);
 

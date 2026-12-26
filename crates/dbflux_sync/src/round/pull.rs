@@ -10,7 +10,7 @@ use dbflux_sync_client::{
 use dbflux_sync_protocol::RecordId;
 use uuid::Uuid;
 
-use super::{RoundError, Run};
+use super::{RoundError, Run, again_for_keys};
 use crate::body::PREFERENCES;
 use crate::plan::{Incoming, Local, Notice, plan};
 
@@ -47,7 +47,7 @@ enum Piece {
 
 impl<S: CopyStore> Run<'_, S> {
     pub(super) fn pull(&mut self) -> Result<Pulled, RoundError> {
-        let enabled = self.tracking.enabled()?;
+        let enabled = self.syncing()?;
         self.feed_read.from_start = enabled
             .iter()
             .filter(|kind| !kind.first_sync_done)
@@ -80,7 +80,7 @@ impl<S: CopyStore> Run<'_, S> {
         let mut apply = true;
 
         for _ in 0..pieces {
-            let read = self.records.read(self.replica, self.session, after)?;
+            let read = again_for_keys(|| self.records.read(self.replica, self.session, after))?;
             self.feed_read.head = self.head();
             match self.piece(
                 &read.records,
@@ -137,7 +137,8 @@ impl<S: CopyStore> Run<'_, S> {
     }
 
     fn ask_for(&mut self, ids: &[RecordId], renamed: &mut Renames) -> Result<bool, RoundError> {
-        let (records, unread) = self.records.again(self.replica, self.session, ids)?;
+        let (records, unread) =
+            again_for_keys(|| self.records.again(self.replica, self.session, ids))?;
         let position = self.position()?;
         let piece = self.piece(&records, &unread, position, true, renamed)?;
 
@@ -174,7 +175,7 @@ impl<S: CopyStore> Run<'_, S> {
         let mut refused = 0;
         loop {
             self.settle()?;
-            let enabled = self.tracking.enabled()?;
+            let enabled = self.syncing()?;
             if enabled.is_empty() {
                 return Ok(Piece::Applied);
             }

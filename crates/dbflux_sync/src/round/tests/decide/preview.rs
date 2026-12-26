@@ -1,0 +1,153 @@
+//! M2: the preview of a first sync.
+
+use super::*;
+use crate::plan::FirstSyncCounts;
+
+/// A laptop that syncs and a phone with data of its own that waits.
+pub(super) fn waiting() -> (World, Peer, Peer) {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop.device.query("q1", "only there", "from laptop");
+    laptop.device.query("q2", "same", "same");
+    laptop.device.query("q3", "churn", "their churn");
+    laptop
+        .device
+        .snippet("s1", "latest orders", "sel", "theirs");
+    laptop.sync(&world);
+    phone.device.query("p2", "same", "same");
+    phone.device.query("q3", "churn", "my churn");
+    phone.device.query("p4", "only here", "from phone");
+    phone.device.snippet("m1", "active users", "sel", "mine");
+
+    (world, laptop, phone)
+}
+
+fn state_of(peer: &Peer) -> impl PartialEq + std::fmt::Debug + use<> {
+    (
+        peer.items(),
+        peer.enabled(),
+        peer.device.snapshot().pending,
+        peer.device.tracking.preferences().expect("preferences"),
+        peer.device.tracking.feed_position().expect("position"),
+    )
+}
+
+#[test]
+fn it_counts_and_names_what_would_happen_and_changes_nothing() {
+    let (world, _laptop, mut phone) = waiting();
+    let before = (state_of(&phone), head(&world, &phone));
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert_eq!((state_of(&phone), head(&world, &phone)), before);
+    let counts: Vec<_> = preview
+        .kinds
+        .iter()
+        .map(|kind| (kind.collection, kind.counts))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            (
+                QUERY,
+                FirstSyncCounts {
+                    added_here: 1,
+                    added_to_account: 1,
+                    equal: 1,
+                    conflicts: 1,
+                }
+            ),
+            (
+                SNIPPET,
+                FirstSyncCounts {
+                    added_here: 1,
+                    added_to_account: 1,
+                    equal: 0,
+                    conflicts: 0,
+                }
+            ),
+        ]
+    );
+    assert_eq!(
+        preview.differences,
+        [
+            Difference::Both {
+                collection: QUERY,
+                here: "churn".into(),
+                account: "churn".into(),
+            },
+            Difference::Prefix {
+                kept: Some("active users".into()),
+                renamed: "latest orders".into(),
+                from: "sel".into(),
+                to: "sel-2".into(),
+            },
+        ]
+    );
+    assert!(preview.unreadable.is_empty());
+    assert!(!format!("{preview:?}").contains("churn"));
+}
+
+#[test]
+fn a_kind_that_is_synced_is_not_touched_by_the_preview_of_the_other() {
+    let (world, mut laptop, mut phone) = two();
+    phone.sync(&world);
+    write_choice(&world, &laptop, choice((true, 0), OFF));
+    phone.sync(&world);
+    laptop.sync(&world);
+    write_choice(&world, &laptop, choice((true, 0), (true, 1)));
+    phone.device.query("q1", "n", "pending here");
+    let before = (state_of(&phone), head(&world, &phone));
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert_eq!(preview.kinds.len(), 1);
+    assert_eq!(preview.kinds[0].collection, SNIPPET);
+    assert_eq!((state_of(&phone), head(&world, &phone)), before);
+}
+
+#[test]
+fn with_no_kind_waiting_it_is_empty() {
+    let (world, mut laptop, _phone) = synced();
+
+    let preview = laptop.preview(&world).expect("preview");
+
+    assert!(preview.kinds.is_empty() && preview.differences.is_empty());
+}
+
+#[test]
+fn what_cannot_be_read_is_told() {
+    let (world, laptop, mut phone) = waiting();
+    write(
+        &world,
+        &laptop,
+        &[("saved_sql_query", "q9", FORMAT + 1, Some(b"{}".to_vec()))],
+    );
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert_eq!(preview.unreadable.len(), 1, "{:?}", preview.unreadable);
+}
+
+#[test]
+fn a_cut_at_any_request_changes_nothing() {
+    let mut left = 0;
+    loop {
+        let (world, _laptop, mut phone) = waiting();
+        let before = state_of(&phone);
+        world.cut_after(left, false);
+
+        let ran = phone.preview(&world);
+
+        let unreached = world.cut_pending();
+        assert_eq!(state_of(&phone), before, "cut {left}");
+        assert_eq!(ran.is_ok(), unreached, "cut {left}");
+        if unreached {
+            break;
+        }
+        left += 1;
+    }
+    assert!(left > 3, "only {left} requests");
+}

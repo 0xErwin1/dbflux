@@ -3,7 +3,7 @@
 use dbflux_storage::{KindChoice, Snapshot};
 use dbflux_sync_client::CopyStore;
 
-use super::{RoundError, Run};
+use super::{RoundError, Run, again_for_keys};
 use crate::choice::{KindStep, Preferences};
 use crate::plan::{AccountChoice, Incoming, Local, Notice, plan};
 
@@ -27,9 +27,8 @@ impl<S: CopyStore> Run<'_, S> {
             return Ok(());
         }
 
-        let (records, unread) = self
-            .records
-            .again(self.replica, self.session, &[record_id])?;
+        let (records, unread) =
+            again_for_keys(|| self.records.again(self.replica, self.session, &[record_id]))?;
         self.choice_version = self.feed_choice_version();
         // Before the choice is followed: a commit of this device may have
         // carried it.
@@ -101,10 +100,20 @@ impl<S: CopyStore> Run<'_, S> {
 
     /// Saves a newer choice with the kinds it turns off, in one write.
     fn follow(&mut self, account: AccountChoice) -> Result<(), RoundError> {
+        // A deletion goes on while the account says what it said when this
+        // device started it, also when the other kind changed.
+        let saved = self.tracking.preferences()?;
+        let saved = saved
+            .as_ref()
+            .and_then(|saved| Preferences::from_saved(saved).ok());
+        let mut deleting = self.deleting()?;
+        deleting.retain(|kind| {
+            saved.is_some_and(|saved| saved.of(*kind) == account.preferences.of(*kind))
+        });
         let choices: Vec<KindChoice> = account
             .steps
             .iter()
-            .filter(|(_, step)| *step == KindStep::TurnOff)
+            .filter(|(kind, step)| *step == KindStep::TurnOff && !deleting.contains(kind))
             .map(|(collection, _)| KindChoice::Disable {
                 collection: *collection,
             })
