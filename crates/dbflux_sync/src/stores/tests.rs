@@ -483,6 +483,27 @@ fn stored_values_that_are_not_text_are_unreadable() {
     unreadable(fixture.store.save(&a_member(), &Saved::default()));
 }
 
+#[test]
+fn damaged_places_lists_and_formats_are_unreadable() {
+    for damage in [
+        "UPDATE syn_store_messages SET place = -1",
+        "UPDATE syn_store_messages SET place = 0",
+        "UPDATE syn_store_messages SET place = 'first'",
+        "UPDATE syn_store_messages SET list = CAST(list AS BLOB)",
+        "UPDATE syn_store SET format = 'one'",
+    ] {
+        let fixture = Fixture::new();
+        fixture.append(&pulled(&[1], &[]));
+        fixture.sql(damage);
+
+        let loaded = CopyStore::load(&fixture.store);
+        assert!(
+            matches!(loaded, Err(StoreError::Unreadable(_))),
+            "{damage}: {loaded:?}"
+        );
+    }
+}
+
 /// Devices hold states of the first format, so this text is never edited: a
 /// build that cannot read it stops sync on all of them.
 const FIRST_FORMAT: &str = r#"{"approval":null,"approvals_ended":0,"change":null,"channel":"stable","enrolling":null,"leaving":false,"member":{"account_id":"00000000-0000-0000-0000-000000000001","device_id":"00000000-0000-0000-0000-000000000002"},"notices":[{"RecoveryAbandoned":{"account_id":"00000000-0000-0000-0000-000000000001","device_id":"00000000-0000-0000-0000-000000000003"}}],"revocation":null,"rotation":null,"stopped":[]}"#;

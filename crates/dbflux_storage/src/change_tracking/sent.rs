@@ -158,9 +158,11 @@ pub(super) struct Pushed<'a> {
 }
 
 /// Records the version and digest of a pushed change, unless the record already
-/// has a newer version. The record stays pending if it has one, as the feed no
-/// longer holds what was pushed, or if it changed again after the change was
-/// read. `false` if the change matches no record any more.
+/// has a newer version. The record stays as it was if it has one, as the feed
+/// no longer holds what was pushed. Otherwise it is pending if it changed again
+/// after the change was read, also if it was marked clean meanwhile: what the
+/// feed holds now is not what is here. `false` if the change matches no record
+/// any more.
 pub(super) fn acknowledge(
     conn: &Connection,
     pushed: &Pushed<'_>,
@@ -175,8 +177,8 @@ pub(super) fn acknowledge(
         "UPDATE syn_records
          SET synced_version = MAX(synced_version, ?1),
              digest = CASE WHEN ?1 >= synced_version THEN ?2 ELSE digest END,
-             dirty = CASE WHEN change_counter = ?3 AND ?1 >= synced_version
-                          THEN 0 ELSE dirty END
+             dirty = CASE WHEN ?1 >= synced_version
+                          THEN change_counter <> ?3 ELSE dirty END
          WHERE space_id = (SELECT space_id FROM syn_meta)
            AND collection = ?4 AND record_id = ?5",
         params![

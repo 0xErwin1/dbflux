@@ -212,12 +212,6 @@ impl Writer {
     }
 }
 
-impl World {
-    pub(crate) fn space_of(&self) -> SpaceId {
-        space_of(&self.state())
-    }
-}
-
 /// An account with a live record, a deleted one and one of two versions.
 pub(crate) fn filled() -> (World, Machine, String, Writer) {
     let (world, laptop, words) = account();

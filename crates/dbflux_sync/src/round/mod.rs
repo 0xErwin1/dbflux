@@ -1,0 +1,324 @@
+//! One round of the sync loop.
+//!
+//! # A round
+//!
+//! 1. The account's choice of kinds is asked by its record id.
+//! 2. Every saved commit is asked whether it was stored.
+//! 3. A newer choice is followed: kinds it turned off are turned off here. A
+//!    round turns no kind on; those that wait for a first sync are told.
+//! 4. What was unread is asked again, then the feed is read from the saved
+//!    position, or from 0 while a first sync is not finished. Each piece is
+//!    planned on a new snapshot and applied with its position.
+//! 5. Local changes go up, those of records the feed has first.
+//! 6. A first sync ends once the head was read, nothing is left to push and the
+//!    feed holds nothing newer but commits of this round.
+//!
+//! What moved in the feed meanwhile goes back to 4, a few times: a conflict, a
+//! newer choice, and during a first sync any commit of another device.
+//!
+//! # What is saved before what
+//!
+//! A round can be cut anywhere, so each save leaves a state that the next
+//! round goes on from:
+//!
+//! - A newer choice and the kinds it turns off are one save, and it is saved
+//!   before a piece that deletes is planned. The choice is asked again after
+//!   the piece was read, so it is never older than the deletions.
+//! - A piece is saved with its position, so no record is skipped.
+//! - A commit is saved before it is sent, so that it is recognised and not
+//!   sent again. It is settled, or dropped, only when the verified feed says
+//!   which; while it says neither, its changes may be built again, for the same
+//!   place in the feed, which only one commit takes.
+//! - The choice a commit carried is saved before the commit is settled, so
+//!   that it is not then followed as another device's.
+//! - A commit is settled before a batch with a rename is applied, as a rename
+//!   ends what its changes are known by. Until then the items it renames are
+//!   kept back and everything else goes up, as any stored commit takes the
+//!   place of the open ones. A round that stored nothing ends there.
+//! - A deletion of an item that never went up is dropped only when no commit
+//!   can still store the item; while one can, it goes up as a tombstone. A full
+//!   space may refuse that one: it is then kept and not sent again, as nothing
+//!   of it is in the account and any commit that is stored ends the wait.
+//! - The first sync of a kind ends after its push is stored.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+
+use dbflux_storage::{ChangeTracking, PendingChange, SyncCollection, error::StorageError};
+use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
+use dbflux_sync_protocol::{CollectionName, LocalId, RecordHeader, RecordId, SpaceId};
+
+use crate::body::{FORMAT, PREFERENCES, PREFERENCES_ID};
+use crate::choice::Preferences;
+use crate::plan::Notice;
+
+mod choice;
+mod finish;
+mod pull;
+mod push;
+mod saved;
+
+use pull::{Pulled, Renames};
+use push::Pushed;
+
+/// How often a round goes back to the feed because it moved.
+const PASSES: usize = 3;
+#[cfg(test)]
+mod tests;
+
+/// The sync loop of one space. It owns no replica, session or database
+/// connection: every round borrows them.
+pub struct Engine {
+    records: Records,
+    space_id: SpaceId,
+    device_name: String,
+    /// Deletions of items that never went up which a full space refused.
+    refused_deletions: Vec<PendingChange>,
+}
+
+/// What a round did, and what the person has to be told.
+#[derive(Debug, Default)]
+pub struct Round {
+    pub notices: Vec<Notice>,
+    /// Local changes that stay on this device for now.
+    pub held: Vec<Held>,
+    /// The kinds whose items changed here.
+    pub changed: BTreeSet<SyncCollection>,
+    /// The kinds the account has on that wait for their first sync.
+    pub waiting: Vec<SyncCollection>,
+    /// The account's choice of kinds was not read or not understood, so
+    /// nothing went up.
+    pub choice_unreadable: bool,
+    /// The space takes nothing but deletions.
+    pub space_full: bool,
+    /// Another round has work to do. What is held as [`HeldWhy::Unread`] is not
+    /// counted: any later round tries it again, and it can last.
+    pub left: bool,
+}
+
+/// A local change that does not go up. Its name is content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Held {
+    pub collection: SyncCollection,
+    pub id: String,
+    /// `None` for a deletion.
+    pub name: Option<String>,
+    pub why: HeldWhy,
+}
+
+impl fmt::Debug for Held {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:?}({})", self.why, self.id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldWhy {
+    /// Over the limit of a record.
+    TooLarge,
+    /// No other device would understand it: today a snippet whose prefix
+    /// begins with a control character.
+    NotUnderstood,
+    /// An id the protocol does not take.
+    InvalidId,
+    /// The account's version has a newer format, which is not written over.
+    /// It comes with DBFlux being updated, so it holds no first sync open.
+    NewerFormat,
+    /// The account's version was not read, so it is not written over.
+    Unread,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RoundError {
+    /// See [`FlowError::remedy`].
+    #[error(transparent)]
+    Flow(#[from] FlowError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("a record could not be encoded")]
+    Encode(#[from] serde_json::Error),
+}
+
+/// A round that an error ended. What `done` holds is saved.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct Stopped {
+    #[source]
+    pub error: RoundError,
+    pub done: Box<Round>,
+}
+
+impl Engine {
+    pub fn of(
+        host: Host,
+        space_id: SpaceId,
+        device_name: impl Into<String>,
+    ) -> Result<Self, FlowError> {
+        Ok(Self {
+            records: Records::of(host, space_id)?,
+            space_id,
+            device_name: device_name.into(),
+            refused_deletions: Vec::new(),
+        })
+    }
+
+    pub fn round<S: CopyStore>(
+        &mut self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+        tracking: &ChangeTracking,
+    ) -> Result<Round, Stopped> {
+        self.round_with_ids(replica, session, tracking, &mut || {
+            uuid::Uuid::new_v4().to_string()
+        })
+    }
+
+    fn round_with_ids<S: CopyStore>(
+        &mut self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+        tracking: &ChangeTracking,
+        new_id: &mut dyn FnMut() -> String,
+    ) -> Result<Round, Stopped> {
+        let mut run = Run {
+            records: &mut self.records,
+            replica,
+            session,
+            tracking,
+            space_id: self.space_id,
+            device_name: &self.device_name,
+            refused_deletions: &mut self.refused_deletions,
+            new_id,
+            choice_id: None,
+            choice_understood: false,
+            account: None,
+            choice_version: 0,
+            feed_read: FeedRead::default(),
+            ask: BTreeSet::new(),
+            unread: BTreeMap::new(),
+            held_changes: Vec::new(),
+            round: Round::default(),
+        };
+        let ran = run.run();
+        if ran.is_err()
+            && let Err(error) = run.tell_choice()
+        {
+            log::warn!("a stopped sync round cannot tell which kinds wait: {error}");
+        }
+        let unread = std::mem::take(&mut run.unread);
+        let mut round = run.round;
+        round.notices.extend(unread.into_values());
+
+        match ran {
+            Ok(()) => Ok(round),
+            Err(error) => {
+                round.left = true;
+                Err(Stopped {
+                    error,
+                    done: Box::new(round),
+                })
+            }
+        }
+    }
+}
+
+/// One round, with what it has learned so far.
+struct Run<'a, S> {
+    records: &'a mut Records,
+    replica: &'a mut Replica<S>,
+    session: &'a mut Session,
+    tracking: &'a ChangeTracking,
+    space_id: SpaceId,
+    device_name: &'a str,
+    refused_deletions: &'a mut Vec<PendingChange>,
+    new_id: &'a mut dyn FnMut() -> String,
+    /// Of the preferences record.
+    choice_id: Option<RecordId>,
+    /// Whether the last answer about the account's choice could be used.
+    choice_understood: bool,
+    /// The account's choice, `None` while it has none.
+    account: Option<Preferences>,
+    /// The version of the preferences record when the choice was last asked, 0
+    /// while the feed had none.
+    choice_version: u64,
+    feed_read: FeedRead,
+    /// Records in conflict that the feed does not bring again.
+    ask: BTreeSet<RecordId>,
+    /// The notices about records that were not used, by record id, so that one
+    /// that is read after all is told no more.
+    unread: BTreeMap<String, Notice>,
+    /// The change each entry of `round.held` was decided on, in their order.
+    held_changes: Vec<PendingChange>,
+    round: Round,
+}
+
+/// What the last read of the feed covered.
+#[derive(Default)]
+struct FeedRead {
+    /// The kinds whose first sync it reads the whole feed for, each with its
+    /// generation.
+    from_start: Vec<(SyncCollection, i64)>,
+    /// The head of the feed it saw.
+    head: u64,
+    /// Where this round stored its own commits.
+    own: BTreeSet<u64>,
+}
+
+impl<S: CopyStore> Run<'_, S> {
+    fn run(&mut self) -> Result<(), RoundError> {
+        // Refuses items that are tracked for another space, which would go up
+        // into this one. It writes nothing.
+        self.tracking
+            .choose(&self.space_id.to_string(), &[], None)?;
+
+        let header = header(PREFERENCES, PREFERENCES_ID)?;
+        self.choice_id = Some(
+            self.records
+                .record_id(self.replica, self.session, &header)?,
+        );
+        self.ask_choice()?;
+
+        let mut complete = false;
+        for _ in 0..PASSES {
+            let (renamed, head_read) = match self.pull()? {
+                Pulled::Head => (Renames::new(), true),
+                Pulled::Short => break,
+                Pulled::Held(renamed) => (renamed, false),
+            };
+            let stored = self.feed_read.own.len();
+            let pushed = self.push(&renamed)?;
+            if pushed != Pushed::Done {
+                continue;
+            }
+            if head_read {
+                if self.end_first_syncs()? {
+                    complete = true;
+                    break;
+                }
+            } else if self.feed_read.own.len() == stored && !self.tracking.sent()?.is_empty() {
+                // The rename still waits, and reading again changes nothing.
+                break;
+            }
+        }
+
+        self.finish(complete)
+    }
+
+    /// The head of the feed in the replica.
+    fn head(&self) -> u64 {
+        self.replica
+            .space(&self.space_id)
+            .map_or(0, |(_, feed)| feed.head().seq)
+    }
+}
+
+/// The header this build writes the record of an item or of the choice under.
+fn header(collection: &str, id: &str) -> Result<RecordHeader, FlowError> {
+    Ok(RecordHeader {
+        collection: CollectionName::new(collection)?,
+        local_id: LocalId::new(id)?,
+        format: FORMAT,
+    })
+}

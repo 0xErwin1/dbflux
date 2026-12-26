@@ -1,0 +1,376 @@
+//! H1 and H3: the choice of the account.
+
+use dbflux_storage::{KindChoice, PreferencesState};
+
+use super::*;
+use crate::body::NotUnderstood;
+use crate::plan::Notice;
+
+fn preferences_version(peer: &Peer) -> Option<i64> {
+    peer.device
+        .tracking
+        .preferences()
+        .expect("preferences")
+        .map(|state: PreferencesState| state.version)
+}
+
+#[test]
+fn without_a_choice_both_kinds_wait_and_nothing_is_touched() {
+    let (world, mut peers) = devices(&["laptop"]);
+    let laptop = &mut peers[0];
+    laptop.device.query("q1", "n", "local");
+    let before = head(&world, laptop);
+
+    let round = laptop.sync(&world);
+
+    assert_eq!(round.waiting, [QUERY, SNIPPET]);
+    assert!(!round.choice_unreadable && !round.left && round.notices.is_empty());
+    assert_eq!(laptop.enabled(), []);
+    assert_eq!(head(&world, laptop), before);
+}
+
+/// A choice this build cannot read.
+fn unreadable_choice(world: &World, peer: &Peer) {
+    write_choice(world, peer, b"{}".to_vec());
+}
+
+#[test]
+fn with_a_choice_that_cannot_be_read_nothing_goes_up_and_nothing_is_deleted() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.query("q1", "n", "one");
+    laptop.device.query("q2", "n", "two");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    phone.device.delete_query("q1");
+    phone.sync(&world);
+    phone.device.query("q3", "n", "three");
+    phone.sync(&world);
+    unreadable_choice(&world, &phone);
+    laptop.device.set_sql("q2", "edited here");
+    let before = head(&world, &laptop);
+
+    let round = laptop.sync(&world);
+
+    assert!(round.choice_unreadable && round.left);
+    assert!(round.notices.iter().any(|notice| matches!(
+        notice,
+        Notice::NotUnderstood {
+            why: NotUnderstood::Invalid,
+            ..
+        }
+    )));
+    // What is new arrives, the deletion waits and the edit stays here.
+    assert_eq!(laptop.texts(), ["edited here", "one", "three"]);
+    assert_eq!(laptop.pending(), 1);
+    assert_eq!(head(&world, &laptop), before);
+
+    // A deletion on its own, with the choice already behind the position.
+    write(&world, &phone, &[("saved_sql_query", "q3", FORMAT, None)]);
+    let round = laptop.sync(&world);
+    assert!(round.choice_unreadable);
+    assert_eq!(laptop.texts(), ["edited here", "one", "three"]);
+
+    write_choice(&world, &phone, choice((true, 0), (true, 0)));
+    let round = laptop.sync(&world);
+
+    assert!(!round.choice_unreadable);
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    assert_eq!(laptop.texts(), ["edited here"]);
+    assert_eq!(phone.items(), laptop.items());
+}
+
+#[test]
+fn a_choice_the_server_withholds_is_not_taken_for_no_choice() {
+    let (world, mut laptop, phone) = two();
+    write_choice(&world, &phone, choice((true, 0), (false, 0)));
+    laptop.device.query("q1", "n", "one");
+    world.tamper_replies(|request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        Reply::json(serde_json::json!({ "records": [] }))
+    });
+    let before = head(&world, &laptop);
+
+    let round = laptop.sync(&world);
+
+    assert!(round.choice_unreadable && round.left);
+    assert!(round.waiting.is_empty());
+    assert_eq!(head(&world, &laptop), before);
+    assert_eq!(laptop.enabled(), [(QUERY, false), (SNIPPET, false)]);
+}
+
+#[test]
+fn a_kind_the_account_turned_off_keeps_its_copies_and_stops() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.snippet("s1", "n", "a", "snippet");
+    laptop.device.query("q1", "n", "query");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    write_choice(&world, &laptop, choice((true, 0), (false, 0)));
+    phone.device.snippet("s2", "n", "b", "new snippet");
+    let before = head(&world, &laptop);
+
+    let round = phone.sync(&world);
+
+    assert_eq!(phone.enabled(), [(QUERY, true)]);
+    assert!(round.waiting.is_empty() && !round.left);
+    assert_eq!(phone.texts(), ["new snippet", "query", "snippet"]);
+    assert_eq!(head(&world, &laptop), before);
+    assert_eq!(preferences_version(&phone), Some(1));
+}
+
+#[test]
+fn a_newer_counter_never_deletes_and_the_kind_waits_for_a_first_sync() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.snippet("s1", "n", "a", "snippet");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    write_choice(&world, &laptop, choice((true, 0), (false, 1)));
+    write(&world, &laptop, &[("snippet", "s1", FORMAT, None)]);
+    write_choice(&world, &laptop, choice((true, 0), (true, 2)));
+
+    let round = phone.sync(&world);
+
+    assert_eq!(round.waiting, [SNIPPET]);
+    assert_eq!(phone.enabled(), [(QUERY, true)]);
+    assert_eq!(phone.texts(), ["snippet"]);
+    assert_eq!(phone.sync(&world).waiting, [SNIPPET]);
+    assert_eq!(phone.texts(), ["snippet"]);
+}
+
+/// The kind is turned off with deletion, and the choice sealed again, between
+/// the first lookup of the round and its first piece. The choice then comes in
+/// a later piece than the deletion.
+#[test]
+fn a_choice_written_after_the_first_lookup_is_followed_before_the_deletions() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.snippet("s1", "n", "a", "snippet");
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let before = answers_now(&world, &phone);
+    write_choice(&world, &laptop, choice((true, 0), (false, 1)));
+    write(&world, &laptop, &[("snippet", "s1", FORMAT, None)]);
+    for at in 0..300 {
+        laptop.device.query(&format!("q{at}"), "n", "filler");
+    }
+    push_queries(&world, &laptop, 300);
+    write_choice(&world, &laptop, choice((true, 0), (false, 1)));
+    answer_first(&world, before);
+
+    let round = phone.sync(&world);
+
+    assert!(phone.texts().contains(&"snippet".to_string()));
+    assert_eq!(phone.enabled(), [(QUERY, true)]);
+    assert!(!round.changed.contains(&SNIPPET));
+    assert_eq!(phone.items().len(), 301);
+}
+
+/// The queries `q0` to `qN` written into the account without the loop.
+fn push_queries(world: &World, peer: &Peer, count: usize) {
+    let records: Vec<(String, Vec<u8>)> = (0..count)
+        .map(|at| {
+            let id = format!("q{at}");
+            let body = Body::Item(query_content("n", "filler"));
+            (id, bytes(&body))
+        })
+        .collect();
+    for piece in records.chunks(200) {
+        let changes: Vec<_> = piece
+            .iter()
+            .map(|(id, body)| ("saved_sql_query", id.as_str(), FORMAT, Some(body.clone())))
+            .collect();
+        write(world, peer, &changes);
+    }
+}
+
+/// The server's answers to the last request for its heads and for envelopes.
+type Answers = (Vec<u8>, Vec<u8>);
+
+fn answers_now(world: &World, peer: &Peer) -> Answers {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Answers::default()));
+    let kept = seen.clone();
+    world.tamper_replies(move |request, reply| {
+        let mut kept = kept.lock().expect("lock");
+        if request.path == "/v1/heads" {
+            kept.0 = reply.body().to_vec();
+        }
+        if request.path.ends_with("/envelopes/read") {
+            kept.1 = reply.body().to_vec();
+        }
+        reply
+    });
+    let _found = in_feed(world, peer, PREFERENCES, PREFERENCES_ID);
+    let mut replica = peer.machine.replica(world);
+    let mut records = Records::of(peer.machine.host(world), world.space_of()).expect("records");
+    let id = records
+        .record_id(
+            &mut replica,
+            &mut peer.machine.session(world),
+            &header(PREFERENCES, PREFERENCES_ID, FORMAT),
+        )
+        .expect("record id");
+    records
+        .again(&mut replica, &mut peer.machine.session(world), &[id])
+        .expect("again");
+    world.honest_again();
+    let answers = seen.lock().expect("lock");
+
+    answers.clone()
+}
+
+/// Answers the lookup of the choice that starts a round as before: two requests
+/// for the heads and one for envelopes.
+fn answer_first(world: &World, (heads, envelopes): Answers) {
+    let (mut heads_left, mut envelopes_left) = (2, 1);
+    world.tamper_replies(move |request, reply| {
+        if request.path == "/v1/heads" && heads_left > 0 {
+            heads_left -= 1;
+            return Reply::new(200, heads.clone());
+        }
+        if request.path.ends_with("/envelopes/read") && envelopes_left > 0 {
+            envelopes_left -= 1;
+            return Reply::new(200, envelopes.clone());
+        }
+        reply
+    });
+}
+
+#[test]
+fn every_kind_off_and_on_again_is_recognised_in_the_feed() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.query("q1", "n", "query");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    write_choice(&world, &laptop, choice((false, 0), (false, 0)));
+
+    let round = phone.sync(&world);
+
+    assert_eq!(phone.enabled(), []);
+    assert!(round.waiting.is_empty() && !round.left);
+    assert_eq!(phone.texts(), ["query"]);
+    write_choice(&world, &laptop, choice((true, 1), (false, 0)));
+    assert_eq!(phone.sync(&world).waiting, [QUERY]);
+}
+
+#[test]
+fn a_newer_version_of_the_same_choice_only_raises_what_is_saved() {
+    let (world, mut laptop, phone) = two();
+    write_choice(&world, &phone, choice((true, 0), (true, 0)));
+    laptop.sync(&world);
+    assert_eq!(preferences_version(&laptop), Some(1));
+    write_choice(&world, &phone, choice((true, 0), (true, 0)));
+
+    let round = laptop.sync(&world);
+
+    assert_eq!(preferences_version(&laptop), Some(2));
+    assert!(round.waiting.is_empty() && !round.choice_unreadable);
+}
+
+#[test]
+fn a_kind_the_person_already_turned_off_stays_off() {
+    let (world, mut laptop, phone) = two();
+    write_choice(&world, &phone, choice((true, 0), (false, 0)));
+    let space = world.space_of().to_string();
+    laptop
+        .device
+        .tracking
+        .choose(
+            &space,
+            &[KindChoice::Disable {
+                collection: SNIPPET,
+            }],
+            None,
+        )
+        .expect("off");
+
+    let round = laptop.sync(&world);
+
+    assert_eq!(laptop.enabled(), [(QUERY, true)]);
+    assert!(round.waiting.is_empty());
+}
+
+/// The choice is turned over after the first lookup of a round that has nothing
+/// to delete or push: only the piece brings it.
+#[test]
+fn a_choice_a_piece_brings_is_followed_in_the_same_round() {
+    let (world, mut laptop, mut phone) = two();
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let before = answers_now(&world, &phone);
+    write_choice(&world, &laptop, choice((true, 0), (false, 0)));
+    answer_first(&world, before);
+
+    phone.sync(&world);
+
+    assert_eq!(phone.enabled(), [(QUERY, true)]);
+}
+
+#[test]
+fn a_choice_withheld_from_the_piece_that_brings_it_is_told() {
+    let (world, mut laptop, mut phone) = two();
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let (heads, envelopes) = answers_now(&world, &phone);
+    write_choice(&world, &laptop, choice((true, 0), (false, 0)));
+    // The first lookup is answered as before, every later one with nothing.
+    let (mut heads_left, mut first) = (2, Some(envelopes));
+    world.tamper_replies(move |request, reply| {
+        if request.path == "/v1/heads" && heads_left > 0 {
+            heads_left -= 1;
+            return Reply::new(200, heads.clone());
+        }
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        match first.take() {
+            Some(envelopes) => Reply::new(200, envelopes),
+            None => Reply::json(serde_json::json!({ "records": [] })),
+        }
+    });
+
+    let round = phone.sync(&world);
+
+    assert!(round.choice_unreadable, "{round:?}");
+    assert_eq!(phone.enabled(), [(QUERY, true), (SNIPPET, true)]);
+}
+
+/// The kind is turned off after the first lookup of a round, and the piece with
+/// an edit of it does not bring the choice.
+#[test]
+fn an_edit_of_a_kind_turned_off_since_the_first_lookup_is_not_applied() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.snippet("s1", "n", "a", "as synced");
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let (heads, envelopes) = answers_now(&world, &phone);
+    laptop.device.sql(
+        "UPDATE snp_snippets SET body = 'edited' WHERE id = 's1'",
+        &[],
+    );
+    laptop.sync(&world);
+    write_choice(&world, &laptop, choice((true, 0), (false, 0)));
+    // The first lookup is answered as before, then one record an answer.
+    let (mut heads_left, mut first) = (2, Some(envelopes));
+    world.tamper_replies(move |request, reply| {
+        if request.path == "/v1/heads" && heads_left > 0 {
+            heads_left -= 1;
+            return Reply::new(200, heads.clone());
+        }
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        if let Some(envelopes) = first.take() {
+            return Reply::new(200, envelopes);
+        }
+        let body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+        let one: Vec<_> = body["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .take(1)
+            .collect();
+        Reply::json(serde_json::json!({ "records": one }))
+    });
+
+    phone.sync(&world);
+
+    assert_eq!(phone.enabled(), [(QUERY, true)]);
+    assert_eq!(phone.texts(), ["as synced"]);
+}

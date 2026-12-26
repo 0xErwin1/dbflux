@@ -36,8 +36,8 @@ use dbflux_sync_protocol::{
 };
 
 use super::{
-    FlowError, Host, Member,
-    approve::{Approve, CompareRequest},
+    FlowError, Host,
+    approve::Approve,
     build::{Wrapper, author, identity_entry, space_entry},
     create::Creating,
     join::{JoinRequest, Poll},
@@ -45,55 +45,14 @@ use super::{
 };
 use crate::{
     CopyStore, FlowStore, Marks, Messages, Replica, Saved, Session, StoreError,
-    test_support::{INVITE, MemoryFlows, MemoryKeyring, MemoryStore, State, World},
+    test_support::{INVITE, MemoryFlows, MemoryStore, State, World},
 };
 
-pub(crate) const EMAIL: &str = "ana@example.com";
-
-/// What one installation keeps.
-#[derive(Default)]
-pub(crate) struct Machine {
-    pub(crate) keyring: Arc<MemoryKeyring>,
-    pub(crate) flows: Arc<MemoryFlows>,
-    pub(crate) copy: MemoryStore,
-}
+pub(crate) use crate::test_support::{
+    EMAIL, Machine, account, answered, asked, comparing, confirmed, create, join, requesting,
+};
 
 impl Machine {
-    pub(crate) fn host(&self, world: &World) -> Host {
-        Host::new(
-            world.client.clone(),
-            "stable",
-            self.keyring.clone(),
-            self.flows.clone(),
-        )
-    }
-
-    pub(crate) fn member(&self, world: &World) -> Member {
-        self.host(world).saved().unwrap().member().unwrap()
-    }
-
-    pub(crate) fn keys(&self, world: &World) -> DeviceKeys {
-        let host = self.host(world);
-        host.keys(&host.key_of(self.member(world))).unwrap()
-    }
-
-    pub(crate) fn session(&self, world: &World) -> Session {
-        self.host(world).session(self.member(world)).unwrap()
-    }
-
-    pub(crate) fn replica(&self, world: &World) -> Replica<MemoryStore> {
-        self.host(world)
-            .replica(self.member(world), self.copy.clone())
-            .unwrap()
-    }
-
-    /// The replica after one more pull.
-    pub(crate) fn pulled(&self, world: &World) -> Replica<MemoryStore> {
-        let mut replica = self.replica(world);
-        replica.pull(&mut self.session(world)).unwrap();
-        replica
-    }
-
     /// Every key that is not retired, opened with this device's own wraps.
     pub(crate) fn open_all(&self, world: &World) -> (usize, usize) {
         let replica = self.pulled(world);
@@ -118,94 +77,6 @@ impl Machine {
 
         (opened, lost)
     }
-}
-
-/// The words at the positions asked for.
-pub(crate) fn asked(words: &str, positions: [usize; 3]) -> [String; 3] {
-    positions.map(|position| {
-        words
-            .split_ascii_whitespace()
-            .nth(position - 1)
-            .unwrap()
-            .to_owned()
-    })
-}
-
-/// A create flow whose words were confirmed, and the words.
-pub(crate) fn confirmed(host: Host) -> Result<(Creating, String), FlowError> {
-    let shown = super::create::start(host, EMAIL, INVITE)?;
-    let words = shown.words()?.to_string();
-    let check = shown.written();
-    let answer = asked(&words, check.positions());
-    let creating = check.answer([&answer[0], &answer[1], &answer[2]]).unwrap();
-
-    Ok((creating, words))
-}
-
-/// An account made by `machine`. Gives the words.
-pub(crate) fn create(world: &World, machine: &Machine) -> String {
-    let (mut creating, words) = confirmed(machine.host(world)).unwrap();
-    creating.run(&machine.copy).unwrap();
-    words
-}
-
-pub(crate) fn account() -> (World, Machine, String) {
-    let world = World::empty();
-    let machine = Machine::default();
-    let words = create(&world, &machine);
-
-    (world, machine, words)
-}
-
-/// A new device that left its request, and the code it shows.
-pub(crate) fn requesting(world: &World, machine: &Machine) -> (JoinRequest, String) {
-    let now = Instant::now();
-    let name = DeviceName::new("thinkpad").unwrap();
-    let mut request = super::join::start(
-        machine.host(world),
-        name,
-        DeviceSystem::Linux,
-        now,
-        &machine.copy,
-    )
-    .unwrap();
-    request.send(now).unwrap();
-    let code = request.codes().unwrap().0.to_string();
-
-    (request, code)
-}
-
-pub(crate) fn comparing(world: &World, active: &Machine, code: &str) -> CompareRequest {
-    let mut session = active.session(world);
-    let Approve::Compare(compare) =
-        super::approve::start(active.host(world), &mut session, code).unwrap()
-    else {
-        panic!("expected a request to compare");
-    };
-
-    compare
-}
-
-pub(crate) fn answered(request: &mut JoinRequest) -> super::join::CompareReply {
-    let Poll::Answered(reply) = request.poll(Instant::now()).unwrap() else {
-        panic!("expected a reply");
-    };
-
-    *reply
-}
-
-/// The whole of a join and its approval.
-pub(crate) fn join(world: &World, active: &Machine) -> Machine {
-    let new = Machine::default();
-    let (mut request, code) = requesting(world, &new);
-    let mut adding = comparing(world, active, &code).codes_match();
-    adding
-        .run(&mut active.replica(world), &mut active.session(world))
-        .unwrap();
-    super::approve::close(&active.host(world)).unwrap();
-    answered(&mut request).codes_match().run(&new.copy).unwrap();
-
-    new
 }
 
 /// Both devices hold the same account after a pull.

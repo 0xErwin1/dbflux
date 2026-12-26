@@ -68,8 +68,16 @@ impl SyncState {
         let mut rows = statement.query([])?;
 
         while let Some(row) = rows.next()? {
-            let list: String = row.get(0)?;
-            let place = row.get::<_, i64>(1)?.unsigned_abs();
+            let list: String = row.get(0).map_err(damaged)?;
+            let place = row
+                .get::<_, i64>(1)
+                .map_err(damaged)?
+                .try_into()
+                .ok()
+                .filter(|place: &u64| *place > 0)
+                .ok_or_else(|| {
+                    StorageError::Data(format!("a message of {list} has an impossible place"))
+                })?;
             let body = row.get_ref(2)?.as_str().map_err(|_| {
                 StorageError::Data(format!("message {place} of {list} is not text"))
             })?;
@@ -190,11 +198,25 @@ fn is_saved(tx: &Transaction<'_>) -> Result<bool, StorageError> {
 
     let format: Option<i64> = tx
         .query_row("SELECT format FROM syn_store", [], |row| row.get(0))
-        .optional()?;
+        .optional()
+        .map_err(damaged)?;
 
     match format {
         Some(found) if found > FORMAT => Err(StorageError::SyncStateNewerFormat { found }),
         _ => Ok(true),
+    }
+}
+
+/// Tells a value of another type than its column holds, which trying again does
+/// not change, from an error of the database.
+fn damaged(error: rusqlite::Error) -> StorageError {
+    match error {
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..) => {
+            StorageError::Data("a value of the saved state of sync has another type".to_owned())
+        }
+        error => error.into(),
     }
 }
 
@@ -231,7 +253,8 @@ fn lengths(tx: &Transaction<'_>) -> Result<BTreeMap<String, u64>, StorageError> 
         .query_map([], |row| {
             Ok((row.get(0)?, row.get::<_, i64>(1)?.unsigned_abs()))
         })?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()
+        .map_err(damaged)?;
 
     Ok(lengths)
 }

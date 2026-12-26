@@ -61,11 +61,19 @@ fn a_change_based_on_another_version_is_a_conflict_and_is_not_sent() {
     )
     .unwrap();
 
-    let conflict = |current| NotSent::Conflict { current };
+    let conflict = |current, local| NotSent::Conflict {
+        current,
+        record_id: id_of(&world, &laptop, local),
+    };
     assert_eq!(outcome.sent, [(1, 1)].into());
     assert_eq!(
         outcome.refused,
-        [(0, conflict(2)), (2, conflict(2)), (3, conflict(0))].into()
+        [
+            (0, conflict(2, "one")),
+            (2, conflict(2, "one")),
+            (3, conflict(0, "absent"))
+        ]
+        .into()
     );
     let all = read(&world, &phone);
     assert_eq!(all.body("one"), Some(&b"theirs too"[..]));
@@ -86,7 +94,14 @@ fn a_second_change_of_one_record_waits_for_the_first_and_conflicts() {
     assert_eq!(outcome.sent, [(0, 1)].into());
     assert_eq!(
         outcome.refused,
-        [(1, NotSent::Conflict { current: 1 })].into()
+        [(
+            1,
+            NotSent::Conflict {
+                current: 1,
+                record_id: id_of(&world, &laptop, "one")
+            }
+        )]
+        .into()
     );
 }
 
@@ -174,7 +189,14 @@ fn a_record_written_while_it_is_pushed_is_told_to_be_pushed_again() {
     );
     assert_eq!(
         later.refused,
-        [(0, NotSent::Conflict { current: 2 })].into()
+        [(
+            0,
+            NotSent::Conflict {
+                current: 2,
+                record_id: id_of(&world, &laptop, "one")
+            }
+        )]
+        .into()
     );
 }
 
@@ -671,7 +693,14 @@ fn a_rotation_between_the_commit_and_its_push_is_told_and_the_next_one_goes() {
     let outcome = push(&world, &laptop, vec![put("one", b"changed", 1)]).unwrap();
     assert_eq!(
         outcome.refused,
-        [(0, NotSent::Conflict { current: 2 })].into()
+        [(
+            0,
+            NotSent::Conflict {
+                current: 2,
+                record_id: id_of(&world, &laptop, "one")
+            }
+        )]
+        .into()
     );
     let all = read(&world, &laptop);
     assert_eq!(all.body("one"), Some(&b"1"[..]));
@@ -679,4 +708,15 @@ fn a_rotation_between_the_commit_and_its_push_is_told_and_the_next_one_goes() {
         all.records["one"].written_by,
         phone.member(&world).device_id
     );
+}
+
+/// The id the laptop writes the record of `local` under.
+fn id_of(world: &World, machine: &Machine, local: &str) -> RecordId {
+    records(world, machine)
+        .record_id(
+            &mut machine.replica(world),
+            &mut machine.session(world),
+            &header(local),
+        )
+        .unwrap()
 }
