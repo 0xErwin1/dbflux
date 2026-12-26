@@ -585,6 +585,7 @@ crates/
   dbflux_sync_verify/        # 해당 계약의 여러 메시지에 걸친 규칙(체인, 피드, 키 래핑)을 해시 및 서명과 함께 검증. 애플리케이션은 아직 사용하지 않음
   dbflux_sync_crypto/        # 해당 계약의 암호화와 키(기기 키와 스페이스 키, 복구 문구, 레코드, 키 래핑, 기기 등록). 애플리케이션은 아직 사용하지 않음
   dbflux_sync_client/        # 해당 기능의 서버 클라이언트: HTTP 라우트, 세션, 직접 검증한 체인과 피드의 사본. 애플리케이션은 아직 사용하지 않음
+  dbflux_sync/               # 해당 기능 엔진의 판단을 담은 순수 함수(레코드 본문, 가져온 내용이 로컬 항목에 미치는 처리, 종류 선택, 업로드 순서). 애플리케이션은 아직 사용하지 않음
   dbflux_test_support/       # 통합 테스트용 Docker 컨테이너 및 픽스처
     src/containers.rs       # Docker 컨테이너 수명 주기 (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # 테스트 픽스처 헬퍼

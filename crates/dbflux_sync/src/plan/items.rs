@@ -1,0 +1,404 @@
+//! The table of [`super::plan`], one incoming item at a time, and the equal
+//! items of a first sync.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use dbflux_storage::{
+    Digest, EnabledCollection, PendingChange, RecordContent, RecordState, RemoteOp, SyncCollection,
+    TrackedItem,
+};
+
+use super::{FirstSyncCounts, Local, Notice, read::Version};
+use crate::body::Body;
+
+type Key = (SyncCollection, String);
+
+/// An item to store as the feed has it.
+pub(super) struct Put {
+    pub(super) id: String,
+    pub(super) version: i64,
+    pub(super) content: RecordContent,
+    /// Of what the feed holds.
+    pub(super) digest: Digest,
+    pub(super) upload: bool,
+    /// The id the item has now, if it is here.
+    pub(super) held_by: Option<String>,
+}
+
+/// A conflict copy.
+pub(super) struct Add {
+    pub(super) id: String,
+    pub(super) content: RecordContent,
+    pub(super) source: String,
+}
+
+/// What a planner ends with.
+pub(super) struct Planned {
+    pub(super) operations: Vec<RemoteOp>,
+    pub(super) resolved: Vec<PendingChange>,
+    pub(super) notices: Vec<Notice>,
+    pub(super) first_sync: Vec<(SyncCollection, FirstSyncCounts)>,
+}
+
+pub(super) struct Planner<'a, F> {
+    pub(super) local: &'a Local<'a>,
+    kinds: &'a [EnabledCollection],
+    choice_unreadable: bool,
+    new_id: F,
+    here: BTreeMap<(SyncCollection, &'a str), &'a TrackedItem>,
+    pending: HashMap<(SyncCollection, &'a str), &'a PendingChange>,
+    /// Local items that an incoming record has taken over.
+    taken: HashSet<(SyncCollection, &'a str)>,
+    pub(super) puts: Vec<Put>,
+    pub(super) adds: Vec<Add>,
+    /// Every other operation.
+    pub(super) operations: Vec<RemoteOp>,
+    resolved: Vec<PendingChange>,
+    pub(super) notices: Vec<Notice>,
+    counts: BTreeMap<SyncCollection, FirstSyncCounts>,
+}
+
+impl<'a, F: FnMut() -> String> Planner<'a, F> {
+    pub(super) fn new(
+        local: &'a Local<'a>,
+        kinds: &'a [EnabledCollection],
+        choice_unreadable: bool,
+        new_id: F,
+    ) -> Self {
+        let here = local
+            .snapshot
+            .items
+            .iter()
+            .map(|item| {
+                let record = &item.record;
+                ((record.content.collection(), record.id.as_str()), item)
+            })
+            .collect();
+        let pending = local
+            .snapshot
+            .pending
+            .iter()
+            .map(|change| ((change.collection, change.record_id.as_str()), change))
+            .collect();
+        let counts = kinds
+            .iter()
+            .filter(|kind| !kind.first_sync_done)
+            .map(|kind| (kind.collection, FirstSyncCounts::default()))
+            .collect();
+
+        Self {
+            local,
+            kinds,
+            choice_unreadable,
+            new_id,
+            here,
+            pending,
+            taken: HashSet::new(),
+            puts: Vec::new(),
+            adds: Vec::new(),
+            operations: Vec::new(),
+            resolved: Vec::new(),
+            notices: Vec::new(),
+            counts,
+        }
+    }
+
+    pub(super) fn items(
+        &mut self,
+        incoming: &BTreeMap<Key, Version>,
+    ) -> Result<(), serde_json::Error> {
+        for (key, version) in incoming {
+            if !self.kinds.iter().any(|kind| kind.collection == key.0) {
+                continue;
+            }
+            let state = self.local.states.get(key).copied();
+            if state.is_some_and(|state| version.version <= state.synced_version) {
+                continue;
+            }
+
+            match &version.content {
+                Some((content, digest))
+                    if state.and_then(|state| state.digest) == Some(*digest) =>
+                {
+                    self.raise(key, version.version, Some(*digest));
+                }
+                Some((content, digest)) => {
+                    self.content(incoming, key, state, version.version, content, *digest)?;
+                }
+                None => self.deletion(key, state, version.version)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    fn content(
+        &mut self,
+        incoming: &BTreeMap<Key, Version>,
+        key: &Key,
+        state: Option<RecordState>,
+        version: i64,
+        content: &RecordContent,
+        digest: Digest,
+    ) -> Result<(), serde_json::Error> {
+        let (collection, id) = (key.0, key.1.as_str());
+        let mut put = Put {
+            id: id.to_string(),
+            version,
+            content: content.clone(),
+            digest,
+            upload: false,
+            held_by: None,
+        };
+        let Some(here) = self.content_of(collection, id) else {
+            self.new_here(incoming, &mut put);
+            self.puts.push(put);
+            return Ok(());
+        };
+
+        let here_digest = Body::Item(here.clone()).digest()?;
+        let pending = self.resolve(collection, id);
+        let synced = state.and_then(|state| state.digest);
+        let clean = state.is_some() && !pending;
+
+        if here_digest == digest {
+            self.count(collection, |counts| counts.equal += 1);
+        } else if !clean && synced != Some(here_digest) {
+            self.conflict(id, here);
+        }
+        put.held_by = Some(put.id.clone());
+        self.puts.push(put);
+
+        Ok(())
+    }
+
+    /// No item has the id of `put`: it is either new or equal to one that was
+    /// never synced.
+    fn new_here(&mut self, incoming: &BTreeMap<Key, Version>, put: &mut Put) {
+        let collection = put.content.collection();
+        let was_deleted_here = self.resolve(collection, &put.id);
+
+        if let Some(local_id) = self.equal_item(incoming, &put.content) {
+            self.taken.insert((collection, local_id));
+            self.resolve(collection, local_id);
+            self.count(collection, |counts| counts.equal += 1);
+            self.operations.push(RemoteOp::Rename {
+                collection,
+                from: local_id.to_string(),
+                to: put.id.clone(),
+            });
+            put.held_by = Some(local_id.to_string());
+            return;
+        }
+
+        self.count(collection, |counts| counts.added_here += 1);
+        if was_deleted_here {
+            self.notices.push(Notice::Restored {
+                collection,
+                id: put.id.clone(),
+                name: name_of(&put.content).to_string(),
+            });
+        }
+    }
+
+    /// The first item by id that was never synced, has no record of its own in
+    /// `incoming` and holds what `content` holds, during a first sync.
+    fn equal_item(
+        &self,
+        incoming: &BTreeMap<Key, Version>,
+        content: &RecordContent,
+    ) -> Option<&'a str> {
+        let collection = content.collection();
+        if !self.counts.contains_key(&collection) {
+            return None;
+        }
+
+        self.here
+            .iter()
+            .filter(|((kind, _), item)| {
+                *kind == collection && is_same_item(&item.record.content, content)
+            })
+            .map(|((_, id), _)| *id)
+            .find(|id| {
+                self.never_synced(collection, id)
+                    && !self.taken.contains(&(collection, *id))
+                    && !incoming.contains_key(&(collection, (*id).to_string()))
+            })
+    }
+
+    /// Of an item that is here.
+    fn never_synced(&self, collection: SyncCollection, id: &str) -> bool {
+        let key = (collection, id);
+        match self.pending.get(&key) {
+            Some(change) => change.synced_version == 0,
+            None => self
+                .here
+                .get(&key)
+                .is_some_and(|item| item.digest.is_none()),
+        }
+    }
+
+    fn content_of(&self, collection: SyncCollection, id: &str) -> Option<&'a RecordContent> {
+        self.here
+            .get(&(collection, id))
+            .map(|item| &item.record.content)
+    }
+
+    /// The record takes the feed, and what is here becomes a new record.
+    fn conflict(&mut self, id: &str, here: &RecordContent) {
+        let collection = here.collection();
+        let mut content = here.clone();
+        let name = match &mut content {
+            RecordContent::SavedSqlQuery(query) => &mut query.name,
+            RecordContent::Snippet(snippet) => &mut snippet.name,
+        };
+        *name = format!("{name} ({})", self.local.device_name);
+        let copy_id = (self.new_id)();
+
+        self.count(collection, |counts| counts.conflicts += 1);
+        self.notices.push(Notice::Conflict {
+            collection,
+            id: id.to_string(),
+            copy_id: copy_id.clone(),
+            copy_name: name.clone(),
+        });
+        self.adds.push(Add {
+            id: copy_id,
+            content,
+            source: id.to_string(),
+        });
+    }
+
+    fn deletion(
+        &mut self,
+        key: &Key,
+        state: Option<RecordState>,
+        version: i64,
+    ) -> Result<(), serde_json::Error> {
+        let (collection, id) = (key.0, key.1.as_str());
+        let Some(state) = state else {
+            return Ok(());
+        };
+        let synced = state.digest;
+        // The version last synced is a deletion too: a rotation.
+        if state.synced_version > 0 && synced.is_none() {
+            self.raise(key, version, None);
+            return Ok(());
+        }
+
+        match self.content_of(collection, id) {
+            None => {
+                if self.resolve(collection, id) {
+                    self.delete(key, version);
+                }
+            }
+            Some(_) if state.synced_version == 0 => self.raise(key, version, None),
+            Some(here) => {
+                let edited = self.pending.contains_key(&(collection, id))
+                    && synced != Some(Body::Item(here.clone()).digest()?);
+
+                if edited || self.choice_unreadable {
+                    self.notices.push(Notice::KeptOverDeletion {
+                        collection,
+                        id: id.to_string(),
+                        name: name_of(here).to_string(),
+                    });
+                    self.raise(key, version, None);
+                } else {
+                    self.resolve(collection, id);
+                    self.delete(key, version);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn delete(&mut self, (collection, id): &Key, version: i64) {
+        self.operations.push(RemoteOp::Delete {
+            collection: *collection,
+            id: id.clone(),
+            version,
+        });
+    }
+
+    fn raise(&mut self, (collection, id): &Key, version: i64, digest: Option<Digest>) {
+        self.operations.push(RemoteOp::Raise {
+            collection: *collection,
+            id: id.clone(),
+            version,
+            digest,
+        });
+    }
+
+    /// Marks the pending change of a record, if it has one, as merged into the
+    /// batch.
+    fn resolve(&mut self, collection: SyncCollection, id: &str) -> bool {
+        let change = self.pending.get(&(collection, id));
+        self.resolved.extend(change.map(|change| (*change).clone()));
+        change.is_some()
+    }
+
+    fn count(&mut self, collection: SyncCollection, add: impl FnOnce(&mut FirstSyncCounts)) {
+        if let Some(counts) = self.counts.get_mut(&collection) {
+            add(counts);
+        }
+    }
+
+    pub(super) fn finish(mut self, incoming: &BTreeMap<Key, Version>) -> Planned {
+        let goes_up: Vec<SyncCollection> = self
+            .here
+            .keys()
+            .filter(|(kind, id)| {
+                self.never_synced(*kind, id) && !self.taken.contains(&(*kind, *id))
+            })
+            .filter(|(kind, id)| {
+                incoming
+                    .get(&(*kind, id.to_string()))
+                    .is_none_or(|version| version.content.is_none())
+            })
+            .map(|(kind, _)| *kind)
+            .collect();
+        for collection in goes_up {
+            self.count(collection, |counts| counts.added_to_account += 1);
+        }
+
+        let mut operations = self.operations;
+        operations.extend(self.puts.into_iter().map(|put| RemoteOp::Put {
+            id: put.id,
+            version: put.version,
+            content: put.content,
+            digest: Some(put.digest),
+            upload: put.upload,
+        }));
+        operations.extend(self.adds.into_iter().map(|add| RemoteOp::Add {
+            id: add.id,
+            content: add.content,
+            local_values_of: Some(add.source),
+        }));
+
+        Planned {
+            operations,
+            resolved: self.resolved,
+            notices: self.notices,
+            first_sync: self.counts.into_iter().collect(),
+        }
+    }
+}
+
+fn name_of(content: &RecordContent) -> &str {
+    match content {
+        RecordContent::SavedSqlQuery(query) => &query.name,
+        RecordContent::Snippet(snippet) => &snippet.name,
+    }
+}
+
+/// Whether two items with other ids are one for a first sync.
+fn is_same_item(here: &RecordContent, incoming: &RecordContent) -> bool {
+    match (here, incoming) {
+        (RecordContent::SavedSqlQuery(here), RecordContent::SavedSqlQuery(incoming)) => {
+            here.name == incoming.name && here.sql == incoming.sql
+        }
+        _ => here == incoming,
+    }
+}

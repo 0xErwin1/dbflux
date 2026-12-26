@@ -1,0 +1,29 @@
+[package]
+name = "dbflux_sync"
+publish = false
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+dbflux_storage.workspace = true
+dbflux_sync_client.workspace = true
+dbflux_sync_protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+dbflux_storage = { workspace = true, features = ["test-support"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

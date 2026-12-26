@@ -593,6 +593,7 @@ crates/
   dbflux_sync_verify/        # Verification of the multi-message rules of that contract (chains, feed, key wraps) with its hashes and signatures; not used by the application yet
   dbflux_sync_crypto/        # Encryption and keys of that contract (device and space keys, recovery phrase, records, key wraps, enrollment); not used by the application yet
   dbflux_sync_client/        # Client of that feature's server: HTTP routes, session, and the copy of the chains and feeds it verified; not used by the application yet
+  dbflux_sync/               # Decisions of that feature's engine as pure functions (record bodies, what a pull does to the local items, choice of kinds, push order); not used by the application yet
   dbflux_test_support/       # Docker containers and fixtures for integration tests
     src/containers.rs       # Docker container lifecycle (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # Test fixture helpers

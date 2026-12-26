@@ -4348,6 +4348,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_sync"
+version = "0.14.0-dev.0"
+dependencies = [
+ "dbflux_storage",
+ "dbflux_sync_client",
+ "dbflux_sync_protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "dbflux_sync_client"
 version = "0.14.0-dev.0"
 dependencies = [
