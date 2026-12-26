@@ -4,6 +4,7 @@ use super::*;
 mod apply;
 mod kinds;
 mod lives;
+mod rename;
 use crate::bootstrap::StorageRuntime;
 use crate::migrations::{Migration, MigrationError, MigrationRegistry};
 use crate::repositories::snp_snippets::{SnippetDraft, SnippetRepo};
@@ -649,7 +650,13 @@ fn acknowledging_an_unknown_record_is_an_error() {
     fixture.query();
     let mut unknown = fixture.pending().remove(0);
     unknown.record_id = "unknown".to_string();
-    assert!(fixture.tracking.mark_synced(&unknown, 1).is_err());
+
+    let error = fixture.tracking.mark_synced(&unknown, 1);
+
+    assert!(
+        matches!(&error, Err(StorageError::StaleChange { id, .. }) if id == "unknown"),
+        "{error:?}"
+    );
 }
 
 #[test]

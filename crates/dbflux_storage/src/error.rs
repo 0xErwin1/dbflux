@@ -40,6 +40,12 @@ pub enum StorageError {
         id: String,
     },
 
+    #[error("the change of {collection} {id} is no longer current, take a new snapshot")]
+    StaleChange {
+        collection: &'static str,
+        id: String,
+    },
+
     #[error("{collection} {id} is already at version {applied}, not {version}")]
     StaleRemoteVersion {
         collection: &'static str,
@@ -156,6 +162,7 @@ impl From<StorageError> for dbflux_core::DbError {
             | StorageError::TrackingNewerFormat { .. }
             | StorageError::TrackingOff { .. }
             | StorageError::UnsyncedChange { .. }
+            | StorageError::StaleChange { .. }
             | StorageError::StaleRemoteVersion { .. }
             | StorageError::SnippetPrefixTaken { .. }
             | StorageError::BuiltInSnippet { .. }) => {

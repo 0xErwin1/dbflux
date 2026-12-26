@@ -280,3 +280,62 @@ fn an_edit_between_the_reads_of_a_snapshot_is_not_acknowledged() {
         "the edit that was not read goes up"
     );
 }
+
+/// Takes the item `q` away to another id and brings an item back under `q`, so
+/// that its state looks as it did when `read` was taken, and then edits it.
+fn leave_and_come_back(fixture: &Fixture, read: Vec<PendingChange>) {
+    let content = || query_content("one", "one");
+    fixture
+        .resolve(
+            1,
+            vec![
+                RemoteOp::Rename {
+                    collection: QUERY,
+                    from: "q".into(),
+                    to: "acct".into(),
+                },
+                put("acct", 1, content()),
+            ],
+            read,
+        )
+        .expect("rename away");
+    fixture
+        .apply(2, vec![put("q", 1, content())])
+        .expect("another item under the old id");
+    edit(fixture, "two");
+}
+
+#[test]
+fn an_acknowledgement_from_before_a_rename_does_not_settle_the_id_that_came_back() {
+    let fixture = Fixture::enabled();
+    insert(&fixture, "one");
+    let pushed = fixture.pending();
+    leave_and_come_back(&fixture, pushed.clone());
+
+    let error = fixture.tracking.mark_synced(&pushed[0], 1);
+
+    assert!(
+        matches!(error, Err(StorageError::StaleChange { .. })),
+        "{error:?}"
+    );
+    assert_eq!(fixture.pending().len(), 1);
+}
+
+#[test]
+fn a_resolution_from_before_a_rename_does_not_overwrite_the_id_that_came_back() {
+    let fixture = Fixture::enabled();
+    insert(&fixture, "one");
+    let read = fixture.pending();
+    leave_and_come_back(&fixture, read.clone());
+
+    let error = fixture.resolve(
+        3,
+        vec![put("q", 2, query_content("remote", "remote"))],
+        read,
+    );
+
+    assert!(
+        matches!(error, Err(StorageError::UnsyncedChange { .. })),
+        "{error:?}"
+    );
+}

@@ -83,14 +83,17 @@ pub enum RemoteOp {
         version: i64,
     },
     /// The local item takes another id and keeps everything else. It is at
-    /// version 0 of that id, and pending unless a `Put` follows.
+    /// version 0 of that id, and pending unless a `Put` follows. Without the
+    /// `Put`, an id that has a state is refused. No change of the collection
+    /// read before the batch matches afterwards: take a new snapshot.
     Rename {
         collection: SyncCollection,
         from: String,
         to: String,
     },
     /// Stores a new item that has to go up. A saved query takes the connection
-    /// and folder of `local_values_of`.
+    /// and folder of `local_values_of`, which has to be stored under that id
+    /// once the renames of the batch are done.
     Add {
         id: String,
         content: RecordContent,
@@ -127,7 +130,7 @@ pub struct RemoteBatch {
     pub operations: Vec<RemoteOp>,
     /// The unsynced changes the caller has merged into `operations`. A record
     /// that changed again after its entry was read, or whose collection was
-    /// turned off or forgotten since, is still refused.
+    /// turned off, forgotten or had a rename since, is still refused.
     pub resolved: Vec<PendingChange>,
 }
 

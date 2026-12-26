@@ -684,7 +684,7 @@ fn delete(collection: SyncCollection, id: &str, version: i64) -> RemoteOp {
     }
 }
 
-fn rename(collection: SyncCollection, from: &str, to: &str) -> RemoteOp {
+pub(super) fn rename(collection: SyncCollection, from: &str, to: &str) -> RemoteOp {
     RemoteOp::Rename {
         collection,
         from: from.into(),
@@ -763,6 +763,7 @@ fn an_item_without_a_state_is_not_overwritten() {
     let content = query_content("remote", "remote");
     for operations in [
         vec![put("q", 1, content.clone())],
+        vec![delete(QUERY, "q", 2)],
         vec![rename(QUERY, "q", "theirs"), put("theirs", 1, content)],
     ] {
         let fixture = Fixture::enabled();
@@ -820,14 +821,23 @@ fn a_rename_does_not_settle_a_delete_read_for_the_id_it_takes() {
     let delete_read = fixture.pending();
 
     fixture
-        .resolve(1, vec![rename(QUERY, "local", "acct")], fixture.pending())
+        .resolve(
+            1,
+            vec![
+                rename(QUERY, "local", "acct"),
+                upload("acct", 1, query_content("l", "l")),
+            ],
+            fixture.pending(),
+        )
         .expect("rename");
-    fixture
-        .tracking
-        .mark_synced(&delete_read[0], 2)
-        .expect("acknowledge");
+    let error = fixture.tracking.mark_synced(&delete_read[0], 2);
 
+    assert!(
+        matches!(error, Err(StorageError::StaleChange { .. })),
+        "{error:?}"
+    );
     assert_eq!(fixture.marked(), vec![change(QUERY, "acct", false)]);
+    assert_eq!(fixture.state(QUERY, "acct").synced_version, 1);
 }
 
 #[test]
@@ -931,4 +941,24 @@ fn a_deleted_snippet_frees_its_prefix_for_an_earlier_operation() {
         fixture.contents(SNIPPET, "b"),
         Some(snippet_content("b", "one", "b"))
     );
+}
+
+#[test]
+fn an_add_taking_the_values_of_an_unknown_item_is_refused() {
+    let fixture = Fixture::enabled();
+
+    for content in [query_content("n", "n"), snippet_content("n", "one", "n")] {
+        let error = fixture.apply(
+            1,
+            vec![RemoteOp::Add {
+                id: "new".into(),
+                content: content.clone(),
+                local_values_of: Some("nobody".into()),
+            }],
+        );
+
+        assert!(matches!(error, Err(StorageError::Data(_))), "{error:?}");
+        assert_eq!(fixture.contents(content.collection(), "new"), None);
+    }
+    assert_eq!(fixture.pending(), Vec::new());
 }

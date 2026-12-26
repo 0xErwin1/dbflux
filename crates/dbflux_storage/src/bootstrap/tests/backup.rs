@@ -186,3 +186,15 @@ fn a_copy_gets_its_name_without_hard_links_and_replaces_no_file() {
     assert_eq!(std::fs::read_to_string(&destination).expect("read"), "copy");
     assert_eq!(entries(dir.path()), ["backup.db"]);
 }
+
+#[test]
+fn a_fallback_that_cannot_rename_leaves_no_empty_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let destination = dir.path().join("backup.db");
+
+    let error = publish(&dir.path().join("gone"), &destination, no_hard_links)
+        .expect_err("nothing to rename");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+}

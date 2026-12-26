@@ -384,3 +384,16 @@ fn a_new_kind_raises_the_format() {
         "raise FORMAT together with the collections, and give the upgrade from the old one"
     );
 }
+
+#[test]
+fn forgetting_records_the_items_that_had_no_state() {
+    let fixture = Fixture::enabled();
+    let query = fixture.query();
+    fixture.snippet();
+    fixture.sql("DELETE FROM syn_records");
+
+    fixture.tracking.forget(QUERY, 1).expect("forget");
+
+    assert_eq!(fixture.marked(), vec![change(QUERY, &query.id, false)]);
+    assert_eq!(fixture.state(QUERY, &query.id).synced_version, 0);
+}

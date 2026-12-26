@@ -97,14 +97,13 @@ fn check(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
             }
             RemoteOp::Delete { version, .. } => {
                 check_record(conn, batch, collection, id, Some(*version))?;
+                require_state(conn, collection, id)?;
             }
             RemoteOp::Rename { .. } => {
                 check_record(conn, batch, collection, id, None)?;
                 if let Some(taken) = taken {
                     check_record(conn, batch, collection, taken, None)?;
-                }
-                if is_put(&batch.operations, collection, taken) {
-                    require_state(conn, collection, id)?;
+                    check_rename(conn, &batch.operations, collection, id, taken)?;
                 }
             }
             RemoteOp::Add { .. } => check_record(conn, batch, collection, id, None)?,
@@ -139,11 +138,30 @@ fn require_single_targets(operations: &[RemoteOp]) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn is_put(operations: &[RemoteOp], collection: SyncCollection, id: Option<&str>) -> bool {
-    operations.iter().any(|operation| {
-        matches!(operation, RemoteOp::Put { .. })
-            && id.is_some_and(|id| operation.targets() == (collection, id, None))
-    })
+/// With a `Put` the renamed item is overwritten. Alone it cannot take an id
+/// that has a state, whose version and delete mark would be lost.
+fn check_rename(
+    conn: &Connection,
+    operations: &[RemoteOp],
+    collection: SyncCollection,
+    from: &str,
+    to: &str,
+) -> Result<(), StorageError> {
+    let is_put = operations.iter().any(|operation| {
+        matches!(operation, RemoteOp::Put { .. }) && operation.targets() == (collection, to, None)
+    });
+    if is_put {
+        return require_state(conn, collection, from);
+    }
+
+    if super::record_state(conn, collection, to)?.is_some() {
+        return Err(StorageError::Data(format!(
+            "{} {to} has a tracking state, so an item takes its id only with a Put",
+            collection.name()
+        )));
+    }
+
+    Ok(())
 }
 
 /// An item that is stored but not tracked may hold what was never synced.
@@ -154,7 +172,7 @@ fn require_state(
 ) -> Result<(), StorageError> {
     if super::record_state(conn, collection, id)?.is_none() && row_exists(conn, collection, id)? {
         return Err(StorageError::Data(format!(
-            "{} {id} has no tracking state, so it is not overwritten",
+            "{} {id} has no tracking state, so it is not overwritten or deleted",
             collection.name()
         )));
     }
@@ -356,6 +374,15 @@ fn add(
         )));
     }
 
+    if let Some(source) = local_values_of
+        && !row_exists(conn, collection, source)?
+    {
+        return Err(StorageError::Data(format!(
+            "{} {source} does not exist",
+            collection.name()
+        )));
+    }
+
     store(conn, id, content)?;
 
     if let (SyncCollection::SavedSqlQuery, Some(source)) = (collection, local_values_of) {
@@ -404,24 +431,24 @@ fn rename(
         )));
     }
 
-    // The counter passes the one of the state it replaces, so that a change read
-    // for that one does not settle this item.
+    // Each statement names the whole key: without the space it reads every state.
     conn.execute(
-        "UPDATE syn_records
-         SET synced_version = 0, dirty = 1,
-             change_counter = MAX(change_counter, COALESCE(
-                 (SELECT change_counter + 1 FROM syn_records
-                  WHERE collection = ?1 AND record_id = ?3), 0))
-         WHERE collection = ?1 AND record_id = ?2",
-        [collection.name(), from, to],
-    )?;
-    conn.execute(
-        "DELETE FROM syn_records WHERE collection = ?1 AND record_id = ?2",
+        "DELETE FROM syn_records
+         WHERE space_id = (SELECT space_id FROM syn_meta)
+           AND collection = ?1 AND record_id = ?2",
         [collection.name(), to],
     )?;
     conn.execute(
-        "UPDATE syn_records SET record_id = ?3 WHERE collection = ?1 AND record_id = ?2",
+        "UPDATE syn_records SET record_id = ?3, synced_version = 0, dirty = 1
+         WHERE space_id = (SELECT space_id FROM syn_meta)
+           AND collection = ?1 AND record_id = ?2",
         [collection.name(), from, to],
+    )?;
+    // An id can be left and taken again, so a change read before the rename
+    // must not match by id and counter.
+    conn.execute(
+        "UPDATE syn_kinds SET life = random() WHERE collection = ?1",
+        [collection.name()],
     )?;
     Ok(())
 }

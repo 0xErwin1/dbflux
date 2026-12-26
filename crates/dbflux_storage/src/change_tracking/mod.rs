@@ -72,8 +72,9 @@ pub struct PendingChange {
     pub deleted: bool,
     /// Grows on every tracked change of the record.
     pub change_counter: i64,
-    /// Drawn anew each time the collection is enabled or forgotten, so that a
-    /// change read before matches nothing.
+    /// Drawn anew each time the collection is enabled or forgotten and each
+    /// time one of its records is renamed, so that a change read before matches
+    /// nothing.
     life: i64,
 }
 
@@ -129,7 +130,7 @@ impl ChangeTracking {
         }
 
         restore_triggers_in(&tx)?;
-        record_existing_rows(&tx, space_id, collection)?;
+        record_existing_rows(&tx, collection)?;
         tx.commit()?;
         Ok(())
     }
@@ -168,7 +169,8 @@ impl ChangeTracking {
 
     /// Drops what is known about the feed for a tracked collection, keeping
     /// the items: versions and delete marks go, and every item is pending as
-    /// never synced. Does nothing when the collection is off.
+    /// never synced, also one that had no state. Does nothing when the
+    /// collection is off.
     pub fn forget(&self, collection: SyncCollection, generation: i64) -> Result<(), StorageError> {
         let tx = immediate(&self.conn)?;
 
@@ -194,6 +196,7 @@ impl ChangeTracking {
              WHERE collection = ?1",
             [collection.name()],
         )?;
+        record_existing_rows(&tx, collection)?;
 
         tx.commit()?;
         Ok(())
@@ -273,7 +276,8 @@ impl ChangeTracking {
 
     /// Stores `version` for a pushed change. The record stays pending if it
     /// changed again after `change` was read, and an older version never
-    /// replaces a newer one.
+    /// replaces a newer one. Fails with [`StorageError::StaleChange`] when
+    /// `change` matches no record any more.
     pub fn mark_synced(&self, change: &PendingChange, version: i64) -> Result<(), StorageError> {
         let tx = immediate(&self.conn)?;
 
@@ -296,7 +300,10 @@ impl ChangeTracking {
         };
 
         if updated == 0 {
-            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            return Err(StorageError::StaleChange {
+                collection: change.collection.name(),
+                id: change.record_id.clone(),
+            });
         }
 
         tx.commit()?;
@@ -523,21 +530,22 @@ fn outdated_triggers(conn: &Connection) -> Result<Vec<Trigger>, StorageError> {
     Ok(outdated)
 }
 
+/// Records as never synced every item that has no state yet.
 fn record_existing_rows(
     tx: &Transaction<'_>,
-    space_id: &str,
     collection: SyncCollection,
 ) -> Result<(), StorageError> {
     let collection = collection.definition();
     let sql = format!(
-        "INSERT INTO syn_records
+        "INSERT OR IGNORE INTO syn_records
              (space_id, collection, record_id, dirty, deleted, change_counter)
-         SELECT ?1, ?2, {id}, 1, 0, 1 FROM {table} WHERE {filter}",
+         SELECT (SELECT space_id FROM syn_meta), ?1, {id}, 1, 0, 1 FROM {table}
+         WHERE {filter}",
         id = collection.id_column,
         table = collection.table,
         filter = collection.filter(collection.table),
     );
-    tx.execute(&sql, [space_id, collection.name])?;
+    tx.execute(&sql, [collection.name])?;
     Ok(())
 }
 
