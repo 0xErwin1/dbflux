@@ -205,7 +205,7 @@ impl Recovering {
             self.save(&record)?;
             self.phrase = None;
         }
-        let notice = (!record.unopened.is_empty()).then(|| Notice::KeysNotRecovered {
+        let notice = (!record.unopened.is_empty()).then(|| Notice::KeysNotOpened {
             keys: record.unopened.clone(),
         });
         self.host.finish(member, notice)?;

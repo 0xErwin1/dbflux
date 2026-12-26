@@ -712,16 +712,22 @@ impl Host {
     }
 
     /// What a flow reads through them says what is done only when both are the
-    /// member's own.
+    /// member's own. Every public call that takes them runs it.
     pub(crate) fn require_own<S: CopyStore>(
         member: Member,
         replica: &Replica<S>,
         session: &Session,
     ) -> Result<(), FlowError> {
-        let own = replica.is_of(member.account_id, member.device_id)
-            && session.is_of(member.account_id, member.device_id);
+        if !replica.is_of(member.account_id, member.device_id) {
+            return Err(FlowError::NotMember);
+        }
 
-        if !own {
+        Self::require_own_session(member, session)
+    }
+
+    /// [`Host::require_own`] for a call that takes no replica.
+    pub(crate) fn require_own_session(member: Member, session: &Session) -> Result<(), FlowError> {
+        if !session.is_of(member.account_id, member.device_id) {
             return Err(FlowError::NotMember);
         }
 

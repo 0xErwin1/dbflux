@@ -42,7 +42,7 @@ use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FlowError, Host, LostKey, Member, Running,
+    FlowError, Host, LostKey, Member, Notice, Running,
     build::identity_entry,
     change::by_space,
     pull,
@@ -99,7 +99,8 @@ pub struct Revoked {
     /// What the chain orders, which another device may have decided.
     pub wipe: bool,
     pub left: Left,
-    /// Keys that are not retired and this device cannot open.
+    /// Keys that are not retired and this device cannot open. Also saved as a
+    /// [`Notice::KeysNotOpened`].
     pub unopened: Vec<LostKey>,
 }
 
@@ -156,6 +157,7 @@ pub fn start<S: CopyStore>(
 ) -> Result<Asking, FlowError> {
     let saved = host.saved()?;
     let member = saved.staying()?;
+    Host::require_own(member, replica, session)?;
     if target == member.device_id {
         return Err(FlowError::OwnDevice);
     }
@@ -253,6 +255,7 @@ impl Revoking {
         session: &mut Session,
     ) -> Result<Revoked, FlowError> {
         self.host.saved_for(self.member)?;
+        Host::require_own(self.member, replica, session)?;
         let keys = self.host.member_keys(self.member)?;
         let mut naming = Naming {
             missing: Vec::new(),
@@ -473,6 +476,11 @@ impl Revoking {
         self.host.update_member(self.member, |saved| {
             saved.revocation.take_if(|held| held.target == target);
             saved.rotation.get_or_insert_default().account(seq);
+            if !unopened.is_empty() {
+                saved.tell(Notice::KeysNotOpened {
+                    keys: unopened.clone(),
+                });
+            }
             Ok(())
         })?;
         self.running = None;

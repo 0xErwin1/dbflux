@@ -115,7 +115,7 @@ fn keys_a_recovery_could_not_open_are_told_until_they_were_shown() {
 
     let done = flow.run(&new.copy).unwrap();
 
-    let told = Notice::KeysNotRecovered {
+    let told = Notice::KeysNotOpened {
         keys: done.unopened.clone(),
     };
     assert_eq!(done.unopened.len(), 1);
@@ -229,4 +229,82 @@ fn leaving_the_account_keeps_what_was_not_shown() {
     );
     assert_eq!(nightly.saved().unwrap().notices(), told);
     assert_eq!(nightly.require_free(), Ok(()));
+}
+
+/// A new device whose request was approved: the reply is there to be compared.
+fn approved(world: &World, laptop: &Machine) -> (Machine, join::CompareReply, DeviceId) {
+    let new = Machine::default();
+    let before = devices(world);
+    let (mut request, code) = requesting(world, &new);
+    comparing(world, laptop, &code)
+        .codes_match()
+        .run(&mut laptop.replica(world), &mut laptop.session(world))
+        .unwrap();
+    let added = devices(world)
+        .into_iter()
+        .find(|device| !before.contains(device))
+        .unwrap();
+
+    (new, answered(&mut request), added)
+}
+
+#[test]
+fn a_join_ended_by_hand_after_the_reply_names_this_device() {
+    for confirmed in [false, true] {
+        let (world, laptop, _) = account();
+        let (new, reply, device_id) = approved(&world, &laptop);
+        let end = |copy: &MemoryStore| match confirmed {
+            true => reply.codes_match().cancel(copy),
+            false => reply.codes_differ(copy),
+        };
+
+        end(&new.copy).unwrap();
+
+        let told = Notice::JoinDropped { device_id };
+        assert_eq!(
+            notices(&world, &new),
+            std::slice::from_ref(&told),
+            "confirmed: {confirmed}"
+        );
+        assert!(new.keyring.names().is_empty());
+        assert!(matches!(
+            resume(new.host(&world), &new.copy).unwrap(),
+            Resumed::Nothing
+        ));
+        assert_eq!(notices(&world, &new), std::slice::from_ref(&told));
+    }
+}
+
+/// The join that the person cancels after its first pull failed.
+#[test]
+fn a_confirmed_join_cancelled_after_a_failed_run_names_this_device() {
+    let (world, laptop, _) = account();
+    let (new, reply, device_id) = approved(&world, &laptop);
+    let mut finishing = reply.codes_match();
+    world.cut_after(0, false);
+    finishing.run(&new.copy).map(|_| ()).unwrap_err();
+    world.honest_again();
+
+    finishing.cancel(&new.copy).unwrap();
+
+    assert_eq!(notices(&world, &new), [Notice::JoinDropped { device_id }]);
+}
+
+/// The caller of these gets the device back, or no reply had arrived.
+#[test]
+fn the_other_manual_endings_leave_no_notice() {
+    let (world, laptop, _) = account();
+    let new = Machine::default();
+    let (request, code) = requesting(&world, &new);
+    request.cancel(&new.copy).unwrap();
+    assert_eq!(notices(&world, &new), []);
+
+    let compare = comparing(&world, &laptop, &code);
+    assert_eq!(compare.codes_differ(), Ok(None));
+    comparing(&world, &laptop, &code)
+        .codes_match()
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap();
+    assert!(approve::close(&laptop.host(&world)).unwrap().is_some());
+    assert_eq!(notices(&world, &laptop), []);
 }

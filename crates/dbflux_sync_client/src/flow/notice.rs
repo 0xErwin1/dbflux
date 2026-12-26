@@ -23,9 +23,10 @@ pub enum Notice {
         device_id: DeviceId,
         also: Option<DeviceId>,
     },
-    /// Keys a recovery could not open: what is under them stays closed to this
-    /// device until another one wraps them.
-    KeysNotRecovered { keys: Vec<LostKey> },
+    /// Keys a recovery or a revocation left this device unable to open: what is
+    /// under them stays closed to it until a device that holds them wraps them,
+    /// if one is left.
+    KeysNotOpened { keys: Vec<LostKey> },
 }
 
 impl Saved {

@@ -43,6 +43,7 @@ pub enum Approve {
 pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, FlowError> {
     let saved = host.saved()?;
     let member = saved.staying()?;
+    Host::require_own_session(member, session)?;
     let code = EnrollmentCode::parse(code)?;
     let enrollment = EnrollmentKeys::from_code(&code)?;
     let request_id = enrollment.request_id();
@@ -227,6 +228,7 @@ impl Adding {
     ) -> Result<Added, FlowError> {
         let request_id = self.enrollment.request_id();
         let saved = self.host.saved_for(self.member)?;
+        Host::require_own(self.member, replica, session)?;
         let held = saved.approval.clone();
         if held
             .as_ref()

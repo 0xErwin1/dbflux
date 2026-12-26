@@ -125,6 +125,7 @@ impl Records {
         session: &mut Session,
     ) -> Result<Held, FlowError> {
         self.host.saved_for(self.member)?;
+        Host::require_own(self.member, replica, session)?;
         pull(replica, session)?;
 
         held_keys(replica, session, self.member.device_id, keys)

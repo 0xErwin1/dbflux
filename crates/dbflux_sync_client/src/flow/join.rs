@@ -262,9 +262,14 @@ impl CompareReply {
     }
 
     /// They differ, or the person stops: everything made here is dropped, as
-    /// [`JoinRequest::cancel`] does and with the same errors.
+    /// [`JoinRequest::cancel`] does and with the same errors. The other device
+    /// had added this one before it replied, so a [`Notice::JoinDropped`] is
+    /// left.
     pub fn codes_differ(self, copy: &impl CopyStore) -> Result<(), FlowError> {
-        drop_unconfirmed(&self.host, self.device.device_id, copy, None)
+        let device_id = self.device.device_id;
+        let notice = Notice::JoinDropped { device_id };
+
+        drop_unconfirmed(&self.host, device_id, copy, Some(notice))
     }
 }
 
@@ -339,14 +344,19 @@ impl Finishing {
     }
 
     /// The person stops, for a pull that keeps failing: the keys and the flow
-    /// are dropped. The other device still lists this one until it revokes it.
-    /// While another value of this join runs, it gives
+    /// are dropped. The other device still lists this one until it revokes it,
+    /// which a [`Notice::JoinDropped`] says. While another value of this join runs, it gives
     /// [`FlowError::InProgress`] at once.
     pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
         let _step = Running::claim_step(self.member.device_id).ok_or(FlowError::InProgress)?;
         self.host
             .drop_keys(&self.host.joining_key(self.member.device_id))?;
-        self.host.forget(&self.host.key_of(self.member), copy, None)
+        let notice = Notice::JoinDropped {
+            device_id: self.member.device_id,
+        };
+
+        self.host
+            .forget(&self.host.key_of(self.member), copy, Some(notice))
     }
 
     /// Saves the reply, then moves the keys to the entry that names the account.

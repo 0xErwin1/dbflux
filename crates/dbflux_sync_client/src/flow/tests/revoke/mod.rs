@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Remedy,
     flow::{
-        recover,
+        Notice, recover,
         revoke::{Left, Pending, Revoked, Revoking, resumed, start},
         rotate,
         wrap::wrap_missing,
@@ -153,6 +153,7 @@ fn a_revocation_is_in_the_chain_and_makes_a_rotation_due() {
     );
     assert!(world.state().identity.revocation(&target).unwrap().wipe);
     assert!(!pending(&world, &laptop));
+    assert!(laptop.host(&world).saved().unwrap().notices().is_empty());
     assert_eq!(rotate_all(&world, &laptop), rotate::Rotated::default());
     assert_eq!(laptop.open_all(&world).1, 0);
 }
@@ -486,6 +487,44 @@ fn a_key_that_recovery_would_lose_is_given_up_only_by_the_person() {
     assert!(revoked(&world, target));
     let last = abandoned.lock().unwrap().last().unwrap().clone();
     assert_eq!(last[0]["key_ids"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn keys_a_revocation_could_not_open_are_told_until_they_were_shown() {
+    let (world, laptop, phone, words) = with_phone();
+    let target = id_of(&world, &phone);
+    key_of_the_target_alone(&world, &phone, &words);
+    let told = |world: &World| laptop.host(world).saved().unwrap().notices().to_vec();
+    let mut revoking = deciding(&world, &laptop, target);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    // The save that forgets the revocation does not arrive: nothing is told,
+    // and nothing is forgotten.
+    let flows = laptop.flows.clone();
+    world.tamper(move |_, request, reply| {
+        if request.method == "POST" && request.path == "/v1/identity" {
+            // The one save left says that the entry is on its way.
+            flows.fail_saves_after(Some(0));
+        }
+        reply
+    });
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    laptop.flows.fail_saves_after(None);
+    world.honest_again();
+    assert!(revoked(&world, target));
+    assert_eq!(told(&world), []);
+    assert!(pending(&world, &laptop));
+
+    let done = run(&world, &laptop, &mut revoking).unwrap();
+
+    assert_eq!(done.unopened.len(), 1);
+    let notice = Notice::KeysNotOpened {
+        keys: done.unopened,
+    };
+    assert!(!pending(&world, &laptop));
+    assert_eq!(told(&world), std::slice::from_ref(&notice));
+    laptop.host(&world).notice_shown(&notice).unwrap();
+    assert_eq!(told(&world), []);
 }
 
 #[test]
