@@ -6063,8 +6063,9 @@ fn session_in_aborted_transaction(client: &mut Client) -> bool {
 /// `BEGIN` inside a dollar-quoted PL/pgSQL body or a string literal is not a
 /// top-level statement and does not count.
 fn script_opens_transaction(sql: &str) -> bool {
+    // PostgreSQL ends a line comment at a carriage return; the splitter does not.
     QueryLanguage::Sql
-        .split_statements(sql)
+        .split_statements(&sql.replace('\r', "\n"))
         .iter()
         .any(|statement| statement_opens_transaction(statement))
 }
@@ -6125,7 +6126,7 @@ fn split_leading_keyword(sql: &str) -> (&str, &str) {
 /// next one is rejected by the server instead of running.
 fn ensure_no_transaction_control(sql: &str) -> Result<(), DbError> {
     let has_transaction_control = QueryLanguage::Sql
-        .split_statements(sql)
+        .split_statements(&sql.replace('\r', "\n"))
         .iter()
         .any(|statement| classify_transaction_control(statement) != TransactionControl::None);
 
@@ -10595,6 +10596,19 @@ mod picker_tests {
 #[cfg(test)]
 mod read_only_tests {
     use super::{ensure_no_transaction_control, without_transaction_note};
+
+    #[test]
+    fn a_carriage_return_ends_a_comment_before_transaction_control() {
+        for sql in [
+            "-- c\r; COMMIT",
+            "-- c\rCOMMIT",
+            "SELECT 1 -- c\r; ROLLBACK",
+        ] {
+            assert!(ensure_no_transaction_control(sql).is_err(), "{sql:?}");
+        }
+
+        assert!(super::script_opens_transaction("-- c\r; BEGIN"));
+    }
     use dbflux_core::{DbError, FormattedError, TransactionStateNote};
 
     #[test]

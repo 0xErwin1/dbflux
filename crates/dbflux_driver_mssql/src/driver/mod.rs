@@ -4590,6 +4590,12 @@ enum BatchToken {
 /// statements, because T-SQL batches often omit semicolons. `BEGIN ... END`,
 /// `BEGIN TRY`, and `BEGIN CATCH` do not match.
 fn batch_can_open_transaction(sql: &str) -> bool {
+    // A carriage return may end a line comment too; either reading counts.
+    reading_can_open_transaction(sql)
+        || (sql.contains('\r') && reading_can_open_transaction(&sql.replace('\r', "\n")))
+}
+
+fn reading_can_open_transaction(sql: &str) -> bool {
     let tokens = tokenize_batch(sql);
     let mut remaining = tokens.as_slice();
 
@@ -7236,6 +7242,12 @@ mod tests {
         ))));
         assert!(!is_kill_error(&DbError::Cancelled));
         assert!(!is_kill_error(&DbError::NotSupported("nope".to_string())));
+    }
+
+    #[test]
+
+    fn a_carriage_return_may_end_a_comment_before_begin_tran() {
+        assert!(batch_can_open_transaction("-- c\rBEGIN TRAN"));
     }
 
     #[test]

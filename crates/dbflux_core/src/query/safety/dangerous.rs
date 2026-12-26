@@ -2,8 +2,8 @@
 //! tokens the execution classifier reads.
 
 use super::{
-    DIALECT_RULES, LexRules, ScanState, Token, explained_statement, scan, skip_leading_symbols,
-    tokenize,
+    DIALECT_RULES, LexRules, SERVER_RULES, ScanState, Token, explained_statement, scan,
+    skip_leading_symbols, tokenize,
 };
 use crate::query::DangerousQueryKind;
 
@@ -19,7 +19,11 @@ pub(in crate::query) fn holds_code(sql: &str) -> bool {
 /// The dialect is unknown here. One that leaves a quote open would reject the
 /// statement, so its reading counts only when every dialect leaves one open.
 pub(in crate::query) fn detect_dangerous_statement(sql: &str) -> Option<DangerousQueryKind> {
-    let readings: Vec<(Vec<Token>, bool)> = DIALECT_RULES
+    danger_in_readings(sql, &DIALECT_RULES).or_else(|| danger_in_readings(sql, &SERVER_RULES))
+}
+
+fn danger_in_readings(sql: &str, dialects: &[LexRules]) -> Option<DangerousQueryKind> {
+    let readings: Vec<(Vec<Token>, bool)> = dialects
         .iter()
         .map(|rules| {
             let (tokens, state) = scan(sql, &without_operator_comments(sql, rules));

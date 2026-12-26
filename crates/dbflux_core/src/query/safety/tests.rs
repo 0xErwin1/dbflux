@@ -816,3 +816,51 @@ fn a_carriage_return_in_a_line_comment_hides_nothing() {
         assert!(is_safe_read_query(sql), "{sql:?}");
     }
 }
+
+#[test]
+fn continued_escape_strings_keep_their_backslash_escapes() {
+    for (sql, expected) in [
+        (
+            "SELECT 1 AS \"\\\", E'a'\n'\\' ', dblink_exec('x','y') --'",
+            ExecutionClassification::Admin,
+        ),
+        (
+            "SELECT 1 AS \"\\\", E'a' -- c\r\n'\\' '; DROP TABLE t; --'",
+            ExecutionClassification::Destructive,
+        ),
+    ] {
+        assert_eq!(classify_sql_execution(sql), expected, "{sql:?}");
+    }
+}
+
+#[test]
+fn dollar_quote_tags_may_hold_non_ascii_characters() {
+    for sql in [
+        "SELECT $\u{a0}$ ' $\u{a0}$; DROP TABLE t; --'",
+        "SELECT $a\u{3000}$ ' $a\u{3000}$; DROP TABLE t; --'",
+        "SELECT 1 AS a\u{a0}$$, $$ ' $$; DROP TABLE t; --'",
+    ] {
+        assert_eq!(
+            classify_sql_execution(sql),
+            ExecutionClassification::Destructive,
+            "{sql:?}"
+        );
+    }
+}
+
+#[test]
+fn a_dash_pair_before_a_non_ascii_space_is_code_inside_a_statement() {
+    assert_eq!(
+        classify_sql_execution("SELECT 2 --\u{3000}a INTO OUTFILE '/tmp/x' FROM t"),
+        ExecutionClassification::Admin
+    );
+
+    // MySQL rejects such a line where a statement starts, so it stays a comment there.
+    for sql in ["--\u{3000}note\nSELECT 1", "SELECT 1; --\u{3000}note"] {
+        assert_eq!(
+            classify_sql_execution(sql),
+            ExecutionClassification::Read,
+            "{sql:?}"
+        );
+    }
+}

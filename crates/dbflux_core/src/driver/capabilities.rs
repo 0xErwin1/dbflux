@@ -1515,13 +1515,24 @@ fn split_sql_statements(text: &str, options: SqlSplitOptions) -> Vec<String> {
 /// every lookahead `chars[index + 1]` is separately guarded by
 /// `index + 1 < len`, in all four state machines (line comment, block
 /// comment, quoted string/identifier, dollar quote).
+pub(crate) fn sql_statement_ranges(
+    text: &str,
+    options: SqlSplitOptions,
+) -> Vec<std::ops::Range<usize>> {
+    sql_statement_ranges_lexed(text, options, false)
+}
+
+/// [`sql_statement_ranges`]; `server_lexing` follows the PostgreSQL server on
+/// non-ASCII dollar tags and continued strings. Only the dangerous-query check
+/// sets it, as an extra reading: other databases split such text differently.
 #[expect(
     clippy::indexing_slicing,
     reason = "every chars[index] is under `while index < len` and every chars[index + 1] lookahead under a separate `index + 1 < len` guard; offsets come from char_indices so text[range] slices stay on char boundaries"
 )]
-pub(crate) fn sql_statement_ranges(
+pub(crate) fn sql_statement_ranges_lexed(
     text: &str,
     options: SqlSplitOptions,
+    server_lexing: bool,
 ) -> Vec<std::ops::Range<usize>> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let len = chars.len();
@@ -1567,8 +1578,9 @@ pub(crate) fn sql_statement_ranges(
         // Single-quoted string literal ('' and backslash escapes).
         if ch == '\'' {
             let escape_string = is_escape_string_prefix(&chars, index)
-                || escape_string_end
-                    .is_some_and(|end| is_continuation_gap(chars.get(end..index).unwrap_or(&[])));
+                || escape_string_end.is_some_and(|end| {
+                    is_continuation_gap(chars.get(end..index).unwrap_or(&[]), server_lexing)
+                });
             let backslash_escapes = options.string_backslash_escapes || escape_string;
             index += 1;
 
@@ -1618,7 +1630,7 @@ pub(crate) fn sql_statement_ranges(
 
         // Dollar-quoted string: $tag$ ... $tag$ (PostgreSQL).
         if ch == '$'
-            && let Some(tag_end) = dollar_tag_end(&chars, index)
+            && let Some(tag_end) = dollar_tag_end(&chars, index, server_lexing)
         {
             let tag_start = index;
             let tag_len = tag_end + 1 - tag_start;
@@ -1651,9 +1663,23 @@ pub(crate) fn sql_statement_ranges(
 }
 
 /// Whether `gap`, the text between two quoted fragments, joins them into one
-/// literal: only whitespace, with at least one newline.
-fn is_continuation_gap(gap: &[(usize, char)]) -> bool {
-    gap.iter().all(|(_, ch)| ch.is_whitespace()) && gap.iter().any(|(_, ch)| *ch == '\n')
+/// literal: only whitespace, with at least one newline. A PostgreSQL server
+/// also allows `--` comments there.
+fn is_continuation_gap(gap: &[(usize, char)], server_lexing: bool) -> bool {
+    let mut characters = gap.iter().map(|&(_, ch)| ch).peekable();
+    let mut has_newline = false;
+
+    while let Some(ch) = characters.next() {
+        if server_lexing && ch == '-' && characters.next_if_eq(&'-').is_some() {
+            has_newline |= characters.any(|ch| ch == '\n');
+        } else if ch.is_whitespace() {
+            has_newline |= ch == '\n';
+        } else {
+            return false;
+        }
+    }
+
+    has_newline
 }
 
 /// Whether the quote at `chars[quote]` opens a PostgreSQL `E'...'` literal:
@@ -1688,8 +1714,16 @@ fn is_escape_string_prefix(chars: &[(usize, char)], quote: usize) -> bool {
     clippy::indexing_slicing,
     reason = "chars[index] is read only under `while index < chars.len()`"
 )]
-fn dollar_tag_end(chars: &[(usize, char)], start: usize) -> Option<usize> {
+fn dollar_tag_end(chars: &[(usize, char)], start: usize, server_lexing: bool) -> Option<usize> {
     let mut index = start + 1;
+    let follows_name = start
+        .checked_sub(1)
+        .and_then(|previous| chars.get(previous))
+        .is_some_and(|&(_, ch)| ch.is_alphanumeric() || ch == '_' || ch == '$' || !ch.is_ascii());
+
+    if server_lexing && follows_name {
+        return None;
+    }
 
     while index < chars.len() {
         let ch = chars[index].1;
@@ -1699,7 +1733,10 @@ fn dollar_tag_end(chars: &[(usize, char)], start: usize) -> Option<usize> {
         }
 
         let is_first = index == start + 1;
-        let valid = ch == '_' || ch.is_alphabetic() || (ch.is_ascii_digit() && !is_first);
+        let valid = ch == '_'
+            || ch.is_alphabetic()
+            || (ch.is_ascii_digit() && !is_first)
+            || (server_lexing && !ch.is_ascii());
         if !valid {
             return None;
         }

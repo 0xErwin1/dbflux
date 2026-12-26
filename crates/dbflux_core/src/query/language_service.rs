@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use crate::driver::capabilities::sql_statement_ranges;
+use crate::driver::capabilities::sql_statement_ranges_lexed;
 use crate::query::sql_format::{SqlFormatDialect, format_sql, format_sql_text};
 use crate::{QueryLanguage, SqlSplitOptions};
 use dbflux_policy::ExecutionClassification;
@@ -1509,11 +1509,22 @@ fn collect_error_nodes(node: Node, source: &str, diagnostics: &mut Vec<EditorDia
 /// bodies, so a `;` inside a comment hides nothing and invents nothing. Not a
 /// full parser — may have false positives.
 pub fn detect_dangerous_sql(query: &str) -> Option<DangerousQueryKind> {
+    // Some databases end a line comment at a carriage return, and the server
+    // may split differently; a statement either reading finds is confirmed.
+    let carriage_return_reading = query.contains('\r').then(|| query.replace('\r', "\n"));
+
+    std::iter::once(query)
+        .chain(carriage_return_reading.as_deref())
+        .flat_map(|reading| [(reading, false), (reading, true)])
+        .find_map(|(reading, server_lexing)| detect_dangerous_reading(reading, server_lexing))
+}
+
+fn detect_dangerous_reading(query: &str, server_lexing: bool) -> Option<DangerousQueryKind> {
     // The dialect is unknown here. Whether a backslash escapes a quote changes
     // where a string ends, so split both ways and judge every statement either
     // reading finds: a dangerous statement is never hidden by the wrong guess.
-    let escaping = split_executable_statements(query, true);
-    let literal = split_executable_statements(query, false);
+    let escaping = split_executable_statements(query, true, server_lexing);
+    let literal = split_executable_statements(query, false, server_lexing);
 
     if escaping.len() > 1 || literal.len() > 1 {
         return escaping
@@ -1528,12 +1539,16 @@ pub fn detect_dangerous_sql(query: &str) -> Option<DangerousQueryKind> {
         .and_then(|statement| detect_dangerous_single(statement))
 }
 
-fn split_executable_statements(query: &str, backslash_escapes: bool) -> Vec<&str> {
+fn split_executable_statements(
+    query: &str,
+    backslash_escapes: bool,
+    server_lexing: bool,
+) -> Vec<&str> {
     let options = SqlSplitOptions {
         string_backslash_escapes: backslash_escapes,
     };
 
-    sql_statement_ranges(query, options)
+    sql_statement_ranges_lexed(query, options, server_lexing)
         .into_iter()
         .filter_map(|range| query.get(range))
         .filter(|statement| holds_code(statement))
@@ -1599,7 +1614,9 @@ fn split_leading_word(text: &str) -> (&str, &str) {
 fn dollar_quoted_body(text: &str) -> Option<String> {
     let tag_end = 1 + text[1..].find('$')?;
     let name = &text[1..tag_end];
-    let valid_name = name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    let valid_name = name
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || !c.is_ascii())
         && !name.starts_with(|c: char| c.is_ascii_digit());
     if !valid_name {
         return None;
@@ -1639,7 +1656,11 @@ fn single_quoted_body(text: &str) -> String {
 fn do_body_is_dangerous(body: &str) -> bool {
     [true, false]
         .into_iter()
-        .flat_map(|backslash_escapes| split_executable_statements(body, backslash_escapes))
+        .flat_map(|backslash_escapes| {
+            split_executable_statements(body, backslash_escapes, true)
+                .into_iter()
+                .chain(split_executable_statements(body, backslash_escapes, false))
+        })
         .any(|fragment| {
             plpgsql_statement_candidates(fragment)
                 .iter()
@@ -1767,14 +1788,10 @@ fn is_empty_filter(args_start: &str) -> bool {
         return true;
     }
 
-    if let Some(brace_end) = trimmed.find('}') {
-        let inside = &trimmed[1..brace_end];
-        if inside.trim().is_empty() {
-            return true;
-        }
-    }
-
-    false
+    trimmed
+        .find('}')
+        .and_then(|brace_end| trimmed.get(1..brace_end))
+        .is_some_and(|inside| inside.trim().is_empty())
 }
 
 /// Strip leading SQL comments (line and block) and a byte order mark, which a
@@ -1807,6 +1824,39 @@ pub fn strip_leading_comments(sql: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_ending_at_a_carriage_return_does_not_skip_confirmation() {
+        for sql in [
+            "-- c\rDELETE FROM t",
+            "SELECT 1 -- c\r; DELETE FROM t",
+            "DO $$ BEGIN -- c\rDELETE FROM t; END $$",
+        ] {
+            assert!(detect_dangerous_query(sql).is_some(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn continued_strings_and_non_ascii_tags_do_not_skip_confirmation() {
+        for sql in [
+            "SELECT E'a' -- c\n'\\' '; DELETE FROM t",
+            "SELECT $\u{a0}$ ' $\u{a0}$; DELETE FROM t",
+            "DO $\u{a0}$ BEGIN DELETE FROM t; END $\u{a0}$",
+        ] {
+            assert!(detect_dangerous_query(sql).is_some(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_mongo_filters_do_not_panic() {
+        for query in [
+            "db.u.updateMany(}",
+            "db.u.deleteMany(}",
+            "db.u.updateMany(\u{e9}}",
+        ] {
+            classify_query_for_language(&QueryLanguage::MongoQuery, query);
+        }
+    }
 
     // ==================== DELETE tests ====================
 

@@ -193,14 +193,10 @@ fn is_empty_filter(args_start: &str) -> bool {
         return true;
     }
 
-    if let Some(brace_end) = trimmed.find('}') {
-        let inside = &trimmed[1..brace_end];
-        if inside.trim().is_empty() {
-            return true;
-        }
-    }
-
-    false
+    trimmed
+        .find('}')
+        .and_then(|brace_end| trimmed.get(1..brace_end))
+        .is_some_and(|inside| inside.trim().is_empty())
 }
 
 fn byte_offset_to_range(source: &str, offset: usize, len: usize) -> TextPositionRange {
@@ -474,6 +470,17 @@ mod tests {
                 Some(DangerousQueryKind::Script),
                 "{destructive_script}"
             );
+        }
+    }
+
+    #[test]
+    fn detect_dangerous_does_not_panic_on_malformed_filters() {
+        for query in [
+            "db.u.updateMany(}",
+            "db.u.deleteMany(}",
+            "db.u.updateMany(\u{e9}}",
+        ] {
+            super::detect_dangerous_mongo(query);
         }
     }
 
