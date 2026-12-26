@@ -315,3 +315,28 @@ fn a_stale_copy_does_not_write_over_a_newer_row() {
     assert!(matches!(error, SnippetError::Changed(id) if id == read.id));
     assert_eq!(repo.get(&read.id).unwrap(), Some(newer));
 }
+
+/// The trigger stands for another process that writes right after.
+#[test]
+fn an_update_gives_what_it_stored_and_not_what_came_after() {
+    let (repo, conn) = repo();
+    let read = repo.insert(&draft("A", "aaa", "sql", "one")).unwrap();
+    conn.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER another_process AFTER UPDATE ON snp_snippets
+             WHEN NEW.body <> 'theirs'
+             BEGIN UPDATE snp_snippets SET body = 'theirs' WHERE id = NEW.id; END",
+        )
+        .unwrap();
+
+    let mine = repo
+        .update_if_unchanged(&read, &draft("A", "aaa", "sql", "mine"))
+        .unwrap();
+
+    assert_eq!(mine.body, "mine");
+    assert!(matches!(
+        repo.update_if_unchanged(&mine, &draft("A", "aaa", "sql", "more")),
+        Err(SnippetError::Changed(_))
+    ));
+}

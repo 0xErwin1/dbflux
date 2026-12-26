@@ -1484,3 +1484,30 @@ fn saving_twice_in_a_row_compares_with_the_record_just_saved(cx: &mut TestAppCon
     let rows = repository_rows(&harness, window);
     assert_eq!(snippet_with_prefix(&rows, "mine").name, "Third");
 }
+
+#[gpui::test]
+fn text_typed_while_a_save_runs_is_saved_by_the_next_one(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    open_own_snippet(&harness, window);
+
+    type_name(&harness, window, "Second");
+    press_save(&harness, window);
+    // Without letting the write end.
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            section
+                .input_name
+                .update(cx, |input, cx| input.set_value("Third", window, cx));
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(form_name(&harness, window), "Third");
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Second");
+
+    press_save(&harness, window);
+    window.run_until_parked();
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Third");
+}
