@@ -13,7 +13,7 @@ use dbflux_sync_protocol::{
 };
 
 use super::{
-    ApprovalRecord, FlowError, Host, KeyFault, LostKey, Member,
+    ApprovalRecord, FlowError, Host, KeyFault, LostKey, Member, Saved,
     build::{Wrapper, add_device, author, identity_entry},
     keys::{Opener, Wraps, open_keys},
     pull,
@@ -159,6 +159,14 @@ pub fn close(host: &Host) -> Result<Option<DeviceId>, FlowError> {
     Ok(Some(device))
 }
 
+/// The person did not decide to revoke `device` meanwhile.
+fn not_revoking(saved: &Saved, device: &DeviceEntry) -> Result<(), FlowError> {
+    match &saved.revocation {
+        Some(held) if held.target == device.device_id => Err(FlowError::RevocationPending),
+        _ => Ok(()),
+    }
+}
+
 /// Ends the approval of `request_id`. One of another request that was saved
 /// meanwhile stays.
 fn end(host: &Host, member: Member, request_id: RequestId) -> Result<(), FlowError> {
@@ -200,17 +208,15 @@ impl Adding {
     ) -> Result<Added, FlowError> {
         let request_id = self.enrollment.request_id();
         let saved = self.host.saved_for(self.member)?;
-        let held = saved.approval;
+        let held = saved.approval.clone();
         if held
             .as_ref()
             .is_some_and(|approval| approval.request_id != request_id)
         {
             return Err(FlowError::ApprovalPending);
         }
-        if let (Some(revoking), Some(device)) = (saved.revocation, &self.device)
-            && revoking.target == device.device_id
-        {
-            return Err(FlowError::RevocationPending);
+        if let Some(device) = &self.device {
+            not_revoking(&saved, device)?;
         }
         if let Some(approval) = &held
             && self
@@ -268,6 +274,7 @@ impl Adding {
     fn start_record(&self, record: &ApprovalRecord) -> Result<Option<DeviceEntry>, FlowError> {
         let mut other = None;
         self.host.update_member(self.member, |saved| {
+            not_revoking(saved, &record.device)?;
             match &saved.approval {
                 Some(held) if held.request_id != record.request_id => {
                     return Err(FlowError::ApprovalPending);
@@ -439,6 +446,7 @@ impl Adding {
                 return Ok(lost);
             }
 
+            not_revoking(&self.host.saved_for(self.member)?, device)?;
             for (space_id, wraps) in wraps {
                 match session.put_key_wraps(space_id, &wraps) {
                     Ok(()) => passed

@@ -577,3 +577,25 @@ fn another_window_cannot_cancel_while_the_account_is_being_deleted() {
     assert_eq!(ended, Ok(()));
     assert_nothing_left(&world, &laptop);
 }
+
+#[test]
+fn who_revoked_this_device_is_read_in_the_chain_that_says_so() {
+    let (world, laptop, phone, _) = with_phone();
+    let mut revoking = deciding(&world, &laptop, id_of(&world, &phone));
+    run(&world, &laptop, &mut revoking).unwrap();
+    let mut replica = phone.replica(&world);
+    replica.pull(&mut phone.session(&world)).unwrap();
+    // Another window put another account into the copy, as long as this one.
+    let (_, other, _) = {
+        let (world, laptop, words) = account();
+        join(&world, &laptop);
+        join(&world, &laptop);
+        laptop.pulled(&world);
+        (world, laptop, words)
+    };
+    phone.copy.set(other.copy.messages());
+
+    let leaving = revoked(phone.host(&world), &replica).unwrap();
+
+    assert_eq!(leaving.revoked_by, None);
+}

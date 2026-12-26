@@ -41,32 +41,35 @@ pub fn wrap_missing<S: CopyStore>(
     let member = host.saved()?.staying()?;
     let keys = host.member_keys(member)?;
 
-    let except = host.saved()?.revocation.map(|record| record.target);
-
     for _ in 1..ROUNDS {
-        match pass(member, &keys, except, replica, session) {
+        match pass(host, member, &keys, replica, session) {
             Err(FlowError::Api(ApiError::Refused(Refusal::Rejected))) => {}
             passed => return passed,
         }
     }
 
-    pass(member, &keys, except, replica, session)
+    pass(host, member, &keys, replica, session)
 }
 
 /// One list for each space and recipient, so that a refused one does not keep
 /// back the others. Recovery and this device come first: their wraps count
 /// against no quota, and this device keeps a wrap of its own of what it may
-/// have from one other device only. Nothing goes to `except`, the device that is
-/// being revoked.
+/// have from one other device only. Nothing goes to the device that is being
+/// revoked, as it is saved after the pull. A wrap that is on its way when the
+/// person decides opens nothing for long: the rotation replaces the key.
 fn pass<S: CopyStore>(
+    host: &Host,
     member: Member,
     keys: &DeviceKeys,
-    except: Option<DeviceId>,
     replica: &mut Replica<S>,
     session: &mut Session,
 ) -> Result<Vec<LostKey>, FlowError> {
     pull(replica, session)?;
     let held = held_keys(replica, session, member.device_id, keys)?;
+    let except = host
+        .saved_for(member)?
+        .revocation
+        .map(|record| record.target);
     let identity = replica.identity().ok_or(FlowError::NotMember)?;
     let account_id = identity.account_id();
     let writer = Wrapper {

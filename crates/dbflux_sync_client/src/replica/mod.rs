@@ -96,7 +96,7 @@ impl<S: CopyStore> Replica<S> {
             .flat_map(|space| space.records.iter().copied())
     }
 
-    /// A verified identity entry, as the copy keeps it.
+    /// An identity entry as the store holds it now, which is not verified again.
     pub(crate) fn identity_entry(&self, seq: u64) -> Result<Option<IdentityEntry>, StoreError> {
         let mut entries = self.store.load()?.identity;
         entries.retain(|entry| entry.seq == seq);

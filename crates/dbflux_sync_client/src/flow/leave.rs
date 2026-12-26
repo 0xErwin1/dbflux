@@ -21,7 +21,9 @@
 
 use dbflux_sync_protocol::{DeviceId, IdentityOp, Signer};
 
-use super::{FlowError, Host, LostKey, Member, Running, Saved, wrap::wrap_missing};
+use super::{
+    FlowError, Host, LostKey, Member, Running, Saved, change::in_chain, wrap::wrap_missing,
+};
 use crate::{copy::CopyStore, replica::Replica, session::Session};
 
 /// What is saved of other flows and is forgotten with the account.
@@ -132,14 +134,17 @@ pub fn forget(host: Host, copy: &impl CopyStore) -> Result<Leaving, FlowError> {
 pub fn revoked<S: CopyStore>(host: Host, replica: &Replica<S>) -> Result<Leaving, FlowError> {
     let saved = host.saved()?;
     let member = saved.member.ok_or(FlowError::NotMember)?;
-    let revocation = replica
+    let identity = replica
         .identity()
         .filter(|identity| identity.account_id() == member.account_id)
-        .and_then(|identity| identity.revocation(&member.device_id))
+        .ok_or(FlowError::NotRevoked)?;
+    let revocation = identity
+        .revocation(&member.device_id)
         .ok_or(FlowError::NotRevoked)?;
     let wipe = revocation.wipe;
     let revoked_by = replica
         .identity_entry(revocation.seq)?
+        .filter(|entry| in_chain(entry, identity))
         .map(|entry| RevokedBy {
             signer: entry.signer,
             at_ms: entry.created_at_ms,

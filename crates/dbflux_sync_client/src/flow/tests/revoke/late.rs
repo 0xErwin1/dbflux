@@ -137,3 +137,107 @@ fn an_entry_that_was_never_sent_does_not_keep_a_revocation() {
 
     assert_eq!(revoking.close(&laptop.pulled(&world)), Ok(true));
 }
+
+/// Runs `decide`, which saves a revocation, and takes it back. What it saved is
+/// saved again when the server answers the next request.
+fn decided_at_the_next_request(world: &World, laptop: &Machine, target: DeviceId) {
+    let before = laptop.flows.load().unwrap();
+    drop(deciding(world, laptop, target));
+    let decided = laptop.flows.load().unwrap();
+    laptop.flows.save(&decided, &before).unwrap();
+    let flows = laptop.flows.clone();
+    let mut next = Some(decided);
+
+    world.tamper(move |_, _, reply| {
+        if let Some(decided) = next.take() {
+            flows.save(&before, &decided).unwrap();
+        }
+        reply
+    });
+}
+
+#[test]
+fn a_decision_while_the_missing_keys_are_wrapped_stops_those_to_the_target() {
+    let (world, laptop, phone, _) = with_phone();
+    let target = id_of(&world, &phone);
+    let (mut replica, mut session) = (laptop.replica(&world), laptop.session(&world));
+    decided_at_the_next_request(&world, &laptop, target);
+    let before = world.server.seen().len();
+
+    wrap_missing(&laptop.host(&world), &mut replica, &mut session).unwrap();
+
+    let seen = world.server.seen();
+    let mut sent = seen[before..]
+        .iter()
+        .filter(|request| request.method == "POST" && request.path.ends_with("/key-wraps"))
+        .flat_map(wraps_in)
+        .peekable();
+    assert!(sent.peek().is_some());
+    assert!(sent.all(|wrap| !to_device(&wrap, target)));
+}
+
+#[test]
+fn a_decision_while_an_approval_runs_stops_it() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    let first = devices(&world);
+    world.tamper(
+        |_, request, reply| match request.path.ends_with("/key-wraps") {
+            true if request.method == "POST" => Reply::dropped(),
+            _ => reply,
+        },
+    );
+    let mut approve =
+        |world: &World| adding.run(&mut laptop.replica(world), &mut laptop.session(world));
+    approve(&world).unwrap_err();
+    world.honest_again();
+    let target = devices(&world)
+        .into_iter()
+        .find(|device| !first.contains(device))
+        .unwrap();
+    let posts = world.server.seen().len();
+    decided_at_the_next_request(&world, &laptop, target);
+
+    let error = approve(&world).unwrap_err();
+
+    assert_eq!(error, FlowError::RevocationPending);
+    let seen = world.server.seen();
+    let sent = seen[posts..]
+        .iter()
+        .filter(|request| request.method == "POST" && request.path.ends_with("/key-wraps"));
+    assert_eq!(sent.count(), 0);
+}
+
+#[test]
+fn a_space_that_appears_after_the_wraps_sends_no_entry() {
+    let (world, laptop, phone, words) = with_phone();
+    let target = id_of(&world, &phone);
+    let new = super::super::rotate::second_space(&world, &phone, &words);
+    let (space, wraps) = {
+        let mut state = world.state();
+        let space = state.spaces.remove(&new).unwrap();
+        (space, state.enrolling.wraps.remove(&new).unwrap())
+    };
+    let mut revoking = deciding(&world, &laptop, target);
+    let sent = world.server.count("POST", "/v1/identity");
+    let mut appears = Some((space, wraps));
+    world.tamper(move |state, request, reply| {
+        if request.method == "POST"
+            && request.path.ends_with("/key-wraps")
+            && let Some((space, wraps)) = appears.take()
+        {
+            state.spaces.insert(new, space);
+            state.enrolling.wraps.insert(new, wraps);
+        }
+        reply
+    });
+
+    let error = run(&world, &laptop, &mut revoking).unwrap_err();
+
+    assert_eq!(error, FlowError::StillChanging);
+    assert_eq!(world.server.count("POST", "/v1/identity"), sent);
+    // Only the target holds its keys, which is for the person to decide.
+    let error = run(&world, &laptop, &mut revoking).unwrap_err();
+    assert!(matches!(error, FlowError::KeysNotHeld(_)), "{error:?}");
+}

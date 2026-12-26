@@ -105,7 +105,7 @@ fn sets_words_in_force(entry: &IdentityEntry, identity: &IdentityChain) -> bool 
 }
 
 /// Whether the chain holds this entry itself, in force or not.
-fn in_chain(entry: &IdentityEntry, identity: &IdentityChain) -> bool {
+pub(super) fn in_chain(entry: &IdentityEntry, identity: &IdentityChain) -> bool {
     entry.hash_input(&identity.account_id()).is_ok_and(|input| {
         identity.hash_at(entry.seq) == Some(Hash::new(Sha256::digest(input).into()))
     })

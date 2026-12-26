@@ -335,6 +335,13 @@ impl Revoking {
         if identity.revocation(&target).is_some() {
             return Ok(());
         }
+        // The keys of a space that appeared since were not wrapped.
+        if replica
+            .space_ids()
+            .any(|space_id| !wrapped_at.contains_key(&space_id))
+        {
+            return Err(FlowError::StillChanging);
+        }
         let entry = self.sign(replica, identity, keys, &wrapped_at)?;
         identity.clone().extend(&entry)?;
         // Keys this device cannot open may have a wrap to recovery from another
@@ -394,19 +401,17 @@ impl Revoking {
         wrapped_at: &BTreeMap<SpaceId, Head>,
     ) -> Result<IdentityEntry, FlowError> {
         let member = self.member;
-        let cutoffs = replica
-            .space_ids()
-            .filter_map(|space_id| {
-                replica.space(&space_id).map(|(chain, feed)| {
-                    let chain = wrapped_at.get(&space_id).copied().unwrap_or(chain.head());
-                    let feed = feed.head();
-                    SpaceCutoff {
-                        space_id,
-                        last_space_seq: chain.seq,
-                        last_space_head: chain.hash,
-                        last_feed_seq: feed.seq,
-                        last_feed_head: feed.hash,
-                    }
+        let cutoffs = wrapped_at
+            .iter()
+            .filter_map(|(space_id, chain)| {
+                let (_, feed) = replica.space(space_id)?;
+                let feed = feed.head();
+                Some(SpaceCutoff {
+                    space_id: *space_id,
+                    last_space_seq: chain.seq,
+                    last_space_head: chain.hash,
+                    last_feed_seq: feed.seq,
+                    last_feed_head: feed.hash,
                 })
             })
             .collect();
