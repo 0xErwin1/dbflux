@@ -32,6 +32,13 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         let (records, unread) = self.choice_record(record_id)?;
+        // Not a choice that cannot be read: the next call reads it.
+        self.choice_rewritten = unread.iter().any(|one| one.why == Why::WrittenMeanwhile);
+        if self.choice_rewritten {
+            self.choice_understood = false;
+            self.unread.remove(&record_id.to_string());
+            return Ok(());
+        }
         self.choice_version = self.feed_choice_version();
         // Before the choice is followed: a commit of this device may have
         // carried it.

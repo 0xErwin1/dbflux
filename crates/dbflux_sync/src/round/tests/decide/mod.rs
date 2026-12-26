@@ -9,6 +9,7 @@ mod blocked;
 mod delete;
 mod preview;
 mod races;
+mod remarks;
 mod set;
 mod simulation;
 

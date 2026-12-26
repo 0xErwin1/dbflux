@@ -61,10 +61,12 @@ impl<S: CopyStore> Run<'_, S> {
         let mut targets = known(self.tracking, kind)?;
         let mut unread_later = false;
         let mut after: Option<String> = None;
+        let mut counted_already = Vec::new();
 
         loop {
             let ids = self.tracking.unread(after.as_deref(), AT_ONCE)?;
             let Some(last) = ids.last() else {
+                self.forget_unread(counted_already)?;
                 return Ok((targets, unread_later));
             };
             after = Some(last.clone());
@@ -95,9 +97,12 @@ impl<S: CopyStore> Run<'_, S> {
                         format: header.format,
                         tracked: false,
                     };
-                    targets
+                    let known = targets
                         .entry(header.local_id.as_str().to_string())
                         .or_insert(target);
+                    if known.tracked {
+                        counted_already.push(record.record_id.to_string());
+                    }
                 }
             }
         }
@@ -204,17 +209,33 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         let mut later = false;
+        let mut unanswered = Vec::new();
         for (record_id, id) in moved {
             later |= unread
                 .iter()
                 .find(|one| one.record_id == record_id)
                 .is_none_or(|one| may_be_read_later(&one.why));
-            // It is one record, also if it is kept as unread too.
-            self.known_unread.insert(record_id.to_string());
+            unanswered.push(record_id.to_string());
             self.leave(kind, &id, targets);
         }
+        self.forget_unread(unanswered)?;
 
         Ok(later)
+    }
+
+    /// Takes records off the unread ones that this device also keeps a state
+    /// of: the state says enough to delete them, and each is counted once.
+    fn forget_unread(&mut self, record_ids: Vec<String>) -> Result<(), RoundError> {
+        if record_ids.is_empty() {
+            return Ok(());
+        }
+        self.tracking.apply(&RemoteBatch {
+            space_id: self.space_id.to_string(),
+            settled: record_ids,
+            ..RemoteBatch::default()
+        })?;
+
+        Ok(())
     }
 
     /// Saves the versions of the tombstones that are stored, so that they are
@@ -266,6 +287,25 @@ impl<S: CopyStore> Run<'_, S> {
 /// not: what breaks a rule or does not open stays as it is.
 fn may_be_read_later(why: &Why) -> bool {
     !matches!(why, Why::Refused(_) | Why::DoesNotOpen)
+}
+
+/// What a deletion of `kind` still has to delete, as far as this device can
+/// tell without asking: the records it knows and those it could not read.
+pub(super) fn left_to_delete(
+    tracking: &dbflux_storage::ChangeTracking,
+    kind: SyncCollection,
+) -> Result<usize, RoundError> {
+    let mut left = known(tracking, kind)?.len();
+    let mut after: Option<String> = None;
+
+    loop {
+        let ids = tracking.unread(after.as_deref(), AT_ONCE)?;
+        left += ids.len();
+        let Some(last) = ids.last() else {
+            return Ok(left);
+        };
+        after = Some(last.clone());
+    }
 }
 
 /// The records of `kind` this device has a version of that is not a deletion,

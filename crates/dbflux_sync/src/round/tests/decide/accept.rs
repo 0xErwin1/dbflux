@@ -171,3 +171,25 @@ fn a_cut_at_any_request_turns_on_nothing_or_everything() {
     }
     assert!(left > 1, "only {left} requests");
 }
+
+#[test]
+fn it_saves_the_version_of_the_choice_with_the_kinds() {
+    let (world, laptop, mut phone) = waiting();
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    let preview = phone.preview(&world).expect("preview");
+
+    phone
+        .accept(&world, &preview, &phone.backup("before-sync.db"))
+        .expect("accept");
+
+    let saved = phone
+        .device
+        .tracking
+        .preferences()
+        .expect("preferences")
+        .expect("saved");
+    assert_eq!(
+        u64::try_from(saved.version).ok(),
+        version(&world, &laptop, PREFERENCES, PREFERENCES_ID)
+    );
+}

@@ -231,7 +231,13 @@ fn a_choice_written_while_a_preview_read_it_is_read_again() {
         );
         world.honest_again();
 
-        preview.unwrap_or_else(|error| panic!("preview, read {number}: {error:?}"));
+        let preview = preview.unwrap_or_else(|error| panic!("preview, read {number}: {error:?}"));
+        // A choice that was being written is no record that cannot be read.
+        assert!(
+            preview.unreadable.is_empty(),
+            "read {number}: {:?}",
+            preview.unreadable
+        );
     }
 }
 

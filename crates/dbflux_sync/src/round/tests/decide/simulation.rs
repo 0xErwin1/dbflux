@@ -108,12 +108,24 @@ impl Watch {
         }
     }
 
+    /// `Off` ends a deletion and leaves the rest, so what follows it is no
+    /// finished deletion. One it did not end is seen again after the call.
+    fn asked(&mut self, device: &'static str, kind: SyncCollection, choice: Choice) {
+        if choice == Choice::Off {
+            self.deleting.remove(&(device, kind));
+        }
+    }
+
     /// A decision or a round that nothing interrupts.
     fn call(&mut self, world: &World, peer: &mut Peer, dice: &mut Dice, cut: bool) {
         let kind = SyncCollection::ALL[dice.below(2)];
         let backup = self.backup(peer);
         let failed = match dice.below(8) {
-            0..=3 => peer.set(world, kind, CHOICES[dice.below(5)]).err(),
+            0..=3 => {
+                let choice = CHOICES[dice.below(5)];
+                self.asked(peer.device.name, kind, choice);
+                peer.set(world, kind, choice).err()
+            }
             4..=5 => match peer.preview(world) {
                 Ok(preview) => peer.accept(world, &preview, &backup).err(),
                 Err(error) => Some(error),
@@ -212,6 +224,9 @@ impl Sim {
         let backup = self.watch.backup(&self.peers[at]);
 
         let mut me = self.peers.remove(at);
+        if call <= 3 {
+            self.watch.asked(me.device.name, kind, choice);
+        }
         let mut left = PAUSES;
         let mut raced = false;
         let failed = {

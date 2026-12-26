@@ -7,12 +7,12 @@ use dbflux_storage::{
 };
 use dbflux_sync_client::{
     CopyStore,
-    records::{Change, NotSent, Record, Unread},
+    records::{Change, NotSent, Record, Unread, Why},
 };
 use dbflux_sync_protocol::{LocalId, RecordId, limits::MAX_CIPHERTEXT_BYTES};
 
 use super::{ChoiceError, Difference, KindPreview, Preview};
-use crate::body::{Body, FORMAT, PREFERENCES};
+use crate::body::{Body, FORMAT, NotUnderstood, PREFERENCES};
 use crate::choice::Preferences;
 use crate::plan::{Incoming, Local, Notice, Plan, plan};
 use crate::round::{Held, HeldWhy, Run, again_for_keys, header, push::would_be_read};
@@ -87,8 +87,9 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(preview)
     }
 
-    /// Takes what no commit can hold out of what would be added to the
-    /// account.
+    /// Tells apart what a round would hold: new items and what the plan
+    /// writes to send, if no commit can hold it, and items whose record in the
+    /// account cannot be used.
     fn set_apart_what_stays(
         &mut self,
         planned: &Plan,
@@ -96,13 +97,7 @@ impl<S: CopyStore> Run<'_, S> {
         records: &[Record],
         preview: &mut Preview,
     ) -> Result<(), ChoiceError> {
-        let in_account: BTreeSet<(&str, &str)> = records
-            .iter()
-            .map(|record| {
-                let header = &record.header;
-                (header.collection.as_str(), header.local_id.as_str())
-            })
-            .collect();
+        let in_account = by_local_id(records);
         // Items that take an id of the account.
         let taken: BTreeSet<(SyncCollection, &str)> = planned
             .batch
@@ -120,22 +115,40 @@ impl<S: CopyStore> Run<'_, S> {
             for item in &snapshot.items {
                 let content = &item.record.content;
                 let id = item.record.id.as_str();
-                let goes_up = content.collection() == kind.collection
-                    && !in_account.contains(&(kind.collection.name(), id))
-                    && !taken.contains(&(kind.collection, id));
-                if !goes_up {
+                if content.collection() != kind.collection || taken.contains(&(kind.collection, id))
+                {
                     continue;
                 }
-                let Some(why) = self.why_it_stays(id, content)? else {
+                let why = match in_account.get(&(kind.collection.name(), id)) {
+                    Some(record) => why_unusable(record),
+                    None => self.why_it_stays(id, content)?,
+                };
+                let Some(why) = why else {
                     continue;
                 };
                 kind.counts.added_to_account = kind.counts.added_to_account.saturating_sub(1);
-                preview.stays_here.push(Held {
-                    collection: kind.collection,
-                    id: id.to_string(),
-                    name: Some(name(content)),
-                    why,
-                });
+                preview.stays_here.push(held(id, content, why));
+            }
+        }
+        for operation in &planned.batch.operations {
+            let (content, source) = match operation {
+                RemoteOp::Add {
+                    content,
+                    local_values_of: Some(source),
+                    ..
+                } => (content, source),
+                RemoteOp::Put {
+                    id,
+                    content,
+                    upload: true,
+                    ..
+                } => (content, id),
+                _ => continue,
+            };
+            // Asked under an id of its own, as the account may hold the other.
+            let probe = uuid::Uuid::new_v4().to_string();
+            if let Some(why) = self.why_it_stays(&probe, content)? {
+                preview.stays_here.push(held(source, content, why));
             }
         }
 
@@ -222,9 +235,14 @@ impl<S: CopyStore> Run<'_, S> {
         if !in_feed {
             return Ok(Preferences::default());
         }
-        let (records, _) = self.choice_record(record_id)?;
+        let (records, unread) = self.choice_record(record_id)?;
         let Some(record) = records.first() else {
-            return Err(ChoiceError::Unreadable);
+            let rewritten = unread.iter().any(|one| one.why == Why::WrittenMeanwhile);
+            return Err(if rewritten {
+                ChoiceError::ChangedElsewhere
+            } else {
+                ChoiceError::Unreadable
+            });
         };
         if record.header.format > FORMAT {
             return Err(ChoiceError::Newer);
@@ -280,14 +298,7 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
             ((content.collection(), item.record.id.as_str()), content)
         })
         .collect();
-    let account: BTreeMap<(&str, &str), &Record> = records
-        .iter()
-        .map(|record| {
-            let header = &record.header;
-            let key = (header.collection.as_str(), header.local_id.as_str());
-            (key, record)
-        })
-        .collect();
+    let account = by_local_id(records);
     let snippets = snippets_after(planned, snapshot);
     // The name of the snippet that has each prefix of a language.
     let holders: BTreeMap<(&str, &str), &str> = snippets
@@ -334,6 +345,38 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
             _ => None,
         })
         .collect()
+}
+
+fn by_local_id(records: &[Record]) -> BTreeMap<(&str, &str), &Record> {
+    records
+        .iter()
+        .map(|record| {
+            let header = &record.header;
+            let key = (header.collection.as_str(), header.local_id.as_str());
+            (key, record)
+        })
+        .collect()
+}
+
+/// Why a round would not write over this record of the account, as it tells it.
+fn why_unusable(record: &Record) -> Option<HeldWhy> {
+    let body = record.body.as_ref()?;
+    let collection = record.header.collection.as_str();
+
+    match Body::decode(collection, record.header.format, body) {
+        Ok(_) => None,
+        Err(NotUnderstood::NewerFormat) => Some(HeldWhy::NewerFormat),
+        Err(_) => Some(HeldWhy::Unread),
+    }
+}
+
+fn held(id: &str, content: &RecordContent, why: HeldWhy) -> Held {
+    Held {
+        collection: content.collection(),
+        id: id.to_string(),
+        name: Some(name(content)),
+        why,
+    }
 }
 
 /// The snippets of this device once the plan is applied, by id.

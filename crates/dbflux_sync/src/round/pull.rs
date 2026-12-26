@@ -10,7 +10,7 @@ use dbflux_sync_client::{
 use dbflux_sync_protocol::RecordId;
 use uuid::Uuid;
 
-use super::{RoundError, Run, again_for_keys};
+use super::{RoundError, Run, again_for_keys, delete::known};
 use crate::body::PREFERENCES;
 use crate::plan::{Incoming, Local, Notice, plan};
 
@@ -224,6 +224,11 @@ impl<S: CopyStore> Run<'_, S> {
                 continue;
             }
 
+            // The choice is asked by its id, so it is not listed as unread,
+            // where it would pass for a record of a kind.
+            if let Some(choice_id) = self.choice_id.map(|id| id.to_string()) {
+                planned.batch.unread.retain(|id| *id != choice_id);
+            }
             self.keep_unread_of_deletions(records, &mut planned.batch)?;
             match self.tracking.apply(&planned.batch) {
                 Ok(()) => {
@@ -241,8 +246,9 @@ impl<S: CopyStore> Run<'_, S> {
         }
     }
 
-    /// A record of a kind being deleted that was unread stays so once it is
-    /// read: only that says that the account still holds it.
+    /// A record of a kind being deleted that was unread, and that this device
+    /// keeps no state of, stays unread once it is read: only that says that
+    /// the account still holds it.
     fn keep_unread_of_deletions(
         &self,
         records: &[Record],
@@ -252,12 +258,21 @@ impl<S: CopyStore> Run<'_, S> {
         if deleting.is_empty() {
             return Ok(());
         }
+        let mut known_ids = HashSet::new();
+        for kind in &deleting {
+            let ids = known(self.tracking, *kind)?.into_keys();
+            known_ids.extend(ids.map(|id| (kind.name(), id)));
+        }
         let held: HashSet<String> = records
             .iter()
             .filter(|record| record.body.is_some())
             .filter(|record| {
                 let collection = record.header.collection.as_str();
-                deleting.iter().any(|kind| kind.name() == collection)
+                let local_id = record.header.local_id.as_str().to_string();
+                deleting.iter().any(|kind| {
+                    kind.name() == collection
+                        && !known_ids.contains(&(kind.name(), local_id.clone()))
+                })
             })
             .map(|record| record.record_id.to_string())
             .collect();

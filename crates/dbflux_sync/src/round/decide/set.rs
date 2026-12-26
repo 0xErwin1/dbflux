@@ -1,6 +1,6 @@
 //! H10 to H12: turning a kind on or off.
 
-use dbflux_storage::SyncCollection;
+use dbflux_storage::{KindChoice, SyncCollection};
 use dbflux_sync_client::{
     ApiError, CopyStore, FlowError,
     records::{Change, NotSent, Outgoing, Why},
@@ -10,7 +10,9 @@ use super::{Choice, ChoiceError};
 use crate::body::{Body, PREFERENCES, PREFERENCES_ID};
 use crate::choice::{KindPreference, Preferences};
 use crate::round::{
-    PASSES, Run, again_for_keys, header,
+    PASSES, Run, again_for_keys,
+    delete::left_to_delete,
+    header,
     pull::Pulled,
     saved::{SavedChoice, SavedCommit},
 };
@@ -29,10 +31,19 @@ impl<S: CopyStore> Run<'_, S> {
         collection: SyncCollection,
         choice: Choice,
     ) -> Result<(), ChoiceError> {
+        // Ending a deletion asks the server nothing, so a full space or a
+        // choice that cannot be read does not keep the person from it.
+        if choice == Choice::Off && self.end_deletion(collection)? {
+            return Ok(());
+        }
         self.find_choice()?;
 
         for _ in 0..PASSES {
             let account = self.current_choice()?;
+            // The deletion may only now be known to be stored.
+            if choice == Choice::Off && self.end_deletion(collection)? {
+                return Ok(());
+            }
             // What is chosen next is built on this version and on no other,
             // whatever is followed before it is sent.
             let built_on = self.choice_version;
@@ -51,6 +62,20 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         Err(ChoiceError::ChangedElsewhere)
+    }
+
+    /// Turns a kind that is being deleted off here, and leaves the rest of it
+    /// on the server. `false` if it is not being deleted.
+    fn end_deletion(&mut self, collection: SyncCollection) -> Result<bool, ChoiceError> {
+        if !self.deleting()?.contains(&collection) {
+            return Ok(false);
+        }
+        self.round.left_on_server = left_to_delete(self.tracking, collection)?;
+        let off = KindChoice::Disable { collection };
+        self.tracking
+            .choose(&self.space_id.to_string(), &[off], None)?;
+
+        Ok(true)
     }
 
     /// The choice the account has now, after this device followed it.

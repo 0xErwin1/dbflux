@@ -57,6 +57,7 @@
 //! | off with deletion is saved here  | deleting; rounds go on with it            | turn it off, keep it  |
 //! | some tombstones are stored       | deleting; asked again they read deleted   | take none of them     |
 //! | the last one, not yet turned off | deleting; the next round turns it off     | take none of them     |
+//! | `Off` ends a deletion here       | off; what is left stays on the server     | nothing               |
 //! | the backup of a first sync       | nothing turned on; the file is left       | nothing               |
 //! | the kinds are enabled            | on, waiting for their first sync          | nothing until a round |
 //! | a preview                        | nothing                                   | nothing               |
@@ -104,9 +105,6 @@ pub struct Engine {
     device_name: String,
     /// Deletions of items that never went up which a full space refused.
     refused_deletions: Vec<PendingChange>,
-    /// Records that a deletion knows and could not read, by record id, so that
-    /// they are not counted twice.
-    known_unread: BTreeSet<String>,
 }
 
 /// What a round did, and what the person has to be told.
@@ -120,11 +118,16 @@ pub struct Round {
     /// The kinds the account has on that wait for their first sync.
     pub waiting: Vec<SyncCollection>,
     /// The account's choice of kinds was not read or not understood, so
-    /// nothing went up.
+    /// nothing went up. One that another device rewrote each time it was read
+    /// is not told so: it is only [`Round::left`].
     pub choice_unreadable: bool,
     /// The space takes nothing but deletions.
     pub space_full: bool,
-    /// Another round has work to do. What is held as [`HeldWhy::Unread`] is not
+    /// Records that may still be on the server after a deletion was ended
+    /// here, see [`Choice::Off`].
+    pub left_on_server: usize,
+    /// Another round has work to do, also when the choice was being written
+    /// each time it was read. What is held as [`HeldWhy::Unread`] is not
     /// counted: any later round tries it again, and it can last.
     pub left: bool,
 }
@@ -192,7 +195,6 @@ impl Engine {
             space_id,
             device_name: device_name.into(),
             refused_deletions: Vec::new(),
-            known_unread: BTreeSet::new(),
         })
     }
 
@@ -253,13 +255,13 @@ impl Engine {
             space_id: self.space_id,
             device_name: &self.device_name,
             refused_deletions: &mut self.refused_deletions,
-            known_unread: &mut self.known_unread,
             deletions_refused: false,
             held_deletions: Vec::new(),
             held_changes: Vec::new(),
             new_id,
             choice_id: None,
             choice_understood: false,
+            choice_rewritten: false,
             account: None,
             choice_version: 0,
             feed_read: FeedRead::default(),
@@ -279,7 +281,6 @@ struct Run<'a, S> {
     space_id: SpaceId,
     device_name: &'a str,
     refused_deletions: &'a mut Vec<PendingChange>,
-    known_unread: &'a mut BTreeSet<String>,
     /// A full space refused the tombstones of a kind being deleted.
     deletions_refused: bool,
     new_id: &'a mut dyn FnMut() -> String,
@@ -287,6 +288,8 @@ struct Run<'a, S> {
     choice_id: Option<RecordId>,
     /// Whether the last answer about the account's choice could be used.
     choice_understood: bool,
+    /// It was being written each time it was last read.
+    choice_rewritten: bool,
     /// The account's choice, `None` while it has none.
     account: Option<Preferences>,
     /// The version of the preferences record when the choice was last asked, 0
@@ -319,7 +322,13 @@ struct FeedRead {
 
 impl<S: CopyStore> Run<'_, S> {
     /// What the call did and what it has to tell.
-    fn done(self) -> Round {
+    fn done(mut self) -> Round {
+        // One that was being written is read by the next call: nothing to tell.
+        if self.choice_rewritten
+            && let Some(record_id) = self.choice_id
+        {
+            self.unread.remove(&record_id.to_string());
+        }
         let mut round = self.round;
         round.space_full |= self.deletions_refused;
         round.held.extend(self.held_deletions);

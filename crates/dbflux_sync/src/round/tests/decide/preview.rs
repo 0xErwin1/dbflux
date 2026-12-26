@@ -225,3 +225,20 @@ fn what_cannot_be_sent_is_told_apart_and_not_counted_as_added_to_the_account() {
         ]
     );
 }
+
+/// It takes the id of the account, so nothing of it stays behind.
+#[test]
+fn an_item_equal_to_one_of_the_account_is_not_set_apart_for_its_own_id() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop.device.query("q1", "same", "same");
+    laptop.sync(&world);
+    phone.device.query(&"x".repeat(129), "same", "same");
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert!(preview.stays_here.is_empty(), "{:?}", preview.stays_here);
+    assert_eq!(preview.kinds[0].counts.equal, 1);
+}

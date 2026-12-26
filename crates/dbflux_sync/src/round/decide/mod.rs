@@ -11,7 +11,7 @@ use dbflux_storage::{
 };
 use dbflux_sync_client::{CopyStore, Replica, Session};
 
-use super::{Engine, Held, Round, RoundError, delete::known};
+use super::{Engine, Held, Round, RoundError, delete::left_to_delete};
 use crate::body::NotUnderstood;
 use crate::choice::{Preferences, being_deleted};
 use crate::plan::{FirstSyncCounts, Notice};
@@ -25,6 +25,12 @@ mod set;
 pub enum Choice {
     On,
     /// Every device keeps its copy and stops syncing it.
+    ///
+    /// For a kind that this device is deleting from the server, it ends the
+    /// deletion here and sends nothing: the account has it off already, and
+    /// [`Round::left_on_server`] says how much may be left there. If another
+    /// device turned it on again meanwhile, that stays, and a later round
+    /// tells that the kind waits.
     Off,
     /// As [`Choice::Off`], and what the server holds of it is deleted.
     OffAndDelete,
@@ -55,8 +61,9 @@ pub struct Preview {
     /// that wants only some removes the others.
     pub kinds: Vec<KindPreview>,
     pub differences: Vec<Difference>,
-    /// Items of this device that would stay here, as this build cannot send
-    /// them.
+    /// What of this device would stay here: items and conflict copies that
+    /// this build cannot send, and items whose record in the account it cannot
+    /// use.
     pub stays_here: Vec<Held>,
     /// Records of the account that cannot be read. Their kind is not known.
     pub unreadable: Vec<Notice>,
@@ -121,6 +128,7 @@ pub enum ChoiceError {
     /// It is never written over: DBFlux has to be updated.
     #[error("the account's choice of what is synced was written by a newer DBFlux")]
     Newer,
+    /// Also when it wrote the choice each time it was read.
     #[error("another device changed what is synced")]
     ChangedElsewhere,
     #[error("the account no longer has {} on", .0.name())]
@@ -239,7 +247,7 @@ impl Engine {
                 let state = match here {
                     None => KindState::Off,
                     Some(_) if deleting.contains(&collection) => KindState::Deleting {
-                        left: known(tracking, collection)?.len() + self.uncounted(tracking)?,
+                        left: left_to_delete(tracking, collection)?,
                     },
                     Some(kind) if !kind.first_sync_done => KindState::FirstSync,
                     Some(_) => KindState::On,
@@ -247,26 +255,6 @@ impl Engine {
                 Ok((collection, state))
             })
             .collect()
-    }
-}
-
-impl Engine {
-    /// The unread records that are not among the known ones of a deletion.
-    fn uncounted(&self, tracking: &ChangeTracking) -> Result<usize, RoundError> {
-        let mut count = 0;
-        let mut after: Option<String> = None;
-
-        loop {
-            let ids = tracking.unread(after.as_deref(), 256)?;
-            count += ids
-                .iter()
-                .filter(|id| !self.known_unread.contains(*id))
-                .count();
-            let Some(last) = ids.last() else {
-                return Ok(count);
-            };
-            after = Some(last.clone());
-        }
     }
 }
 
@@ -278,17 +266,19 @@ fn fresh_id() -> String {
 impl<S: CopyStore> super::Run<'_, S> {
     /// Why the choice of the account could not be used.
     fn why_not_understood(&self) -> ChoiceError {
-        let newer = self.unread.values().any(|notice| {
-            matches!(
-                notice,
-                Notice::NotUnderstood {
-                    why: NotUnderstood::NewerFormat,
-                    ..
-                }
-            )
-        });
+        if self.choice_rewritten {
+            return ChoiceError::ChangedElsewhere;
+        }
+        // Items of the account may have a newer format too.
+        let told = self
+            .choice_id
+            .and_then(|record_id| self.unread.get(&record_id.to_string()));
 
-        if newer {
+        if let Some(Notice::NotUnderstood {
+            why: NotUnderstood::NewerFormat,
+            ..
+        }) = told
+        {
             ChoiceError::Newer
         } else {
             ChoiceError::Unreadable

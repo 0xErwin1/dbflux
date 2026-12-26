@@ -66,6 +66,7 @@ impl<S: CopyStore> Run<'_, S> {
         let deleting = self.deleting()?;
         let pending = self.tracking.snapshot(&[])?.pending;
         self.round.left = !complete
+            || self.choice_rewritten
             || !deleting.is_empty()
             || !self.tracking.sent()?.is_empty()
             || pending
@@ -78,7 +79,7 @@ impl<S: CopyStore> Run<'_, S> {
     /// Tells what is known of the account's choice, also when an error ended
     /// the round.
     pub(super) fn tell_choice(&mut self) -> Result<(), RoundError> {
-        self.round.choice_unreadable = !self.choice_understood;
+        self.round.choice_unreadable = !self.choice_understood && !self.choice_rewritten;
         if !self.choice_understood {
             return Ok(());
         }
