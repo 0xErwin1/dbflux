@@ -72,6 +72,8 @@ mod file_ops;
 mod file_persistence;
 mod focus;
 mod format;
+#[cfg(test)]
+mod history_keystrokes;
 mod live_output;
 pub(crate) mod pane;
 mod plan_tab;

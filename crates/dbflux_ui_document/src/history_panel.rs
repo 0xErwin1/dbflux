@@ -140,28 +140,6 @@ impl HistoryPanel {
         )
         .detach();
 
-        cx.subscribe_in(
-            &rename_input,
-            window,
-            |this, _entity, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.finish_rename(window, cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe_in(
-            &save_name_input,
-            window,
-            |this, _entity, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.confirm_save(window, cx);
-                }
-            },
-        )
-        .detach();
-
         let focus_handle = cx.focus_handle();
         let focus_subscriptions = [
             cx.on_focus_in(&focus_handle, window, |this, _, cx| {
@@ -379,7 +357,15 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    /// What `Command::Execute` does, and the only thing Enter does in this
+    /// panel: an input lets Enter through to that command, so acting on its
+    /// `PressEnter` too would run one key twice.
     pub fn execute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_id.is_some() && self.rename_input.focus_handle(cx).is_focused(window) {
+            self.finish_rename(window, cx);
+            return;
+        }
+
         match self.mode {
             PanelMode::Browse => {
                 let Some(idx) = self.current_index(cx) else {
@@ -526,13 +512,9 @@ impl HistoryPanel {
         };
 
         let new_name = self.rename_input.read(cx).value();
-        if new_name.trim().is_empty() {
-            self.editing_id = None;
-            return;
-        }
-
-        // An untouched name is not written: it would undo a newer one.
-        if new_name.as_ref() != self.rename_from {
+        // An empty name cancels. An untouched one is not written: it would
+        // undo a newer one.
+        if !new_name.trim().is_empty() && new_name.as_ref() != self.rename_from {
             let renamed = (self.callbacks.on_rename)(id, new_name.to_string(), cx);
             let failure = dbflux_i18n::t!("document.key_value.history_modal.error.rename");
             if !stored(renamed, failure, cx) {
@@ -946,6 +928,15 @@ impl HistoryPanel {
                 theme.muted_foreground,
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+impl HistoryPanel {
+    /// The name typed in the save form, while that form is open.
+    pub(crate) fn save_form_name(&self, cx: &App) -> Option<String> {
+        matches!(self.mode, PanelMode::Save { .. })
+            .then(|| self.save_name_input.read(cx).value().to_string())
     }
 }
 
