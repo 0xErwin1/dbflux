@@ -167,7 +167,7 @@ impl<S: CopyStore> Run<'_, S> {
             || unread
                 .iter()
                 .any(|unread| Some(unread.record_id) == self.choice_id);
-        if deletes || brings_choice {
+        if deletes || brings_choice || self.choice_moved() {
             self.ask_choice()?;
         }
 
@@ -269,12 +269,15 @@ impl<S: CopyStore> Run<'_, S> {
 }
 
 /// The items as they are once the renames that wait are done, so that nothing
-/// planned from them takes an item or an id of the account a second time.
+/// planned from them takes an item or an id of the account a second time: a
+/// renamed one passes for synced at a version no record of the feed is newer
+/// than.
 fn as_renamed(snapshot: &mut Snapshot, renamed: &Renames) {
     for item in &mut snapshot.items {
         let key = (item.record.content.collection(), item.record.id.clone());
         if let Some(to) = renamed.get(&key) {
             item.record.id.clone_from(to);
+            item.version = i64::MAX;
         }
     }
 }

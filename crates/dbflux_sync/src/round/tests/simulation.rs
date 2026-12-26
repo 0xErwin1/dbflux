@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::exchange::rotate_keys;
 use super::*;
@@ -250,6 +250,8 @@ fn a_writer_beside_the_round_loses_nothing() {
     let database = laptop.device.runtime.dbflux_db_path().to_path_buf();
     let over = Arc::new(AtomicBool::new(false));
     let stop = over.clone();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let wrote = writes.clone();
 
     let written = std::thread::scope(|scope| {
         let editing = scope.spawn(move || {
@@ -267,6 +269,7 @@ fn a_writer_beside_the_round_loses_nothing() {
                     )
                     .expect("insert");
                     current.push(text);
+                    wrote.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let at = turn % current.len();
@@ -279,15 +282,25 @@ fn a_writer_beside_the_round_loses_nothing() {
                 // A conflict copy may hold the same text under another id.
                 if replaced > 0 {
                     current[at] = text;
+                    wrote.fetch_add(1, Ordering::SeqCst);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             current
         });
+        // The rounds start once the writer is at work.
+        while writes.load(Ordering::SeqCst) == 0 && !editing.is_finished() {
+            std::thread::yield_now();
+        }
+        let before = writes.load(Ordering::SeqCst);
         for _ in 0..6 {
             laptop.sync(&world);
             phone.sync(&world);
         }
+        assert!(
+            writes.load(Ordering::SeqCst) > before,
+            "the writer wrote nothing during the rounds"
+        );
         over.store(true, Ordering::SeqCst);
         editing.join().expect("writer")
     });

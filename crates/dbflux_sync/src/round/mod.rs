@@ -197,6 +197,7 @@ impl Engine {
             feed_read: FeedRead::default(),
             ask: BTreeSet::new(),
             unread: BTreeMap::new(),
+            held_changes: Vec::new(),
             round: Round::default(),
         };
         let ran = run.run();
@@ -247,6 +248,8 @@ struct Run<'a, S> {
     /// The notices about records that were not used, by record id, so that one
     /// that is read after all is told no more.
     unread: BTreeMap<String, Notice>,
+    /// The change each entry of `round.held` was decided on, in their order.
+    held_changes: Vec<PendingChange>,
     round: Round,
 }
 

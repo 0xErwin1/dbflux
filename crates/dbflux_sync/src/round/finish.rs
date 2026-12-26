@@ -43,11 +43,10 @@ impl<S: CopyStore> Run<'_, S> {
                     .filter(|change| !is_of_what_never_went_up(change))
                     // What can never go up does not hold it open.
                     .all(|change| {
-                        self.round.held.iter().any(|held| {
-                            held.why != HeldWhy::Unread
-                                && held.collection == change.collection
-                                && held.id == change.record_id
-                        })
+                        self.held_changes
+                            .iter()
+                            .zip(&self.round.held)
+                            .any(|(held, told)| held == change && told.why != HeldWhy::Unread)
                     })
             })
             .collect();
@@ -66,17 +65,11 @@ impl<S: CopyStore> Run<'_, S> {
     pub(super) fn finish(&mut self, complete: bool) -> Result<(), RoundError> {
         self.settle()?;
         let pending = self.tracking.snapshot(&[])?.pending;
-        let held = |id: &str, collection| {
-            self.round
-                .held
-                .iter()
-                .any(|held| held.id == id && held.collection == collection)
-        };
         self.round.left = !complete
             || !self.tracking.sent()?.is_empty()
             || pending
                 .iter()
-                .any(|change| !held(&change.record_id, change.collection));
+                .any(|change| !self.held_changes.contains(change));
 
         self.tell_choice()
     }

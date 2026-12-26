@@ -52,6 +52,7 @@ impl<S: CopyStore> Run<'_, S> {
     /// Pushes the pending changes, but not those of the items in `kept_back`.
     pub(super) fn push(&mut self, kept_back: &Renames) -> Result<Pushed, RoundError> {
         self.round.held.clear();
+        self.held_changes.clear();
         self.round.space_full = false;
         if !self.choice_understood || self.tracking.enabled()?.is_empty() {
             return Ok(Pushed::Done);
@@ -311,6 +312,7 @@ impl<S: CopyStore> Run<'_, S> {
                 RecordContent::SavedSqlQuery(query) => query.name.clone(),
                 RecordContent::Snippet(snippet) => snippet.name.clone(),
             });
+        self.held_changes.push(change.clone());
         self.round.held.push(Held {
             collection: change.collection,
             id: change.record_id.clone(),

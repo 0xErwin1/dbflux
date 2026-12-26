@@ -73,6 +73,16 @@ fn a_deletion_another_process_dropped_still_reaches_the_account() {
 /// the first rename waits.
 #[test]
 fn what_a_held_piece_renames_is_not_offered_to_the_later_ones() {
+    two_equal_on_each_side(["t1", "t2"], ["m1", "m2"]);
+}
+
+/// Under its new id the renamed item sorts before the other one.
+#[test]
+fn a_renamed_item_takes_one_id_of_the_account_only() {
+    two_equal_on_each_side(["a1", "a2"], ["z1", "z2"]);
+}
+
+fn two_equal_on_each_side(theirs: [&str; 2], mine: [&str; 2]) {
     let (world, mut peers) = devices(&["laptop", "phone"]);
     let mut phone = peers.pop().expect("phone");
     let mut laptop = peers.pop().expect("laptop");
@@ -80,7 +90,7 @@ fn what_a_held_piece_renames_is_not_offered_to_the_later_ones() {
     laptop.enable_kind(&world, SNIPPET, 0);
     laptop.sync(&world);
     let body = bytes(&Body::Item(query_content("n", "same")));
-    for id in ["t1", "t2"] {
+    for id in theirs {
         write(
             &world,
             &phone,
@@ -89,7 +99,7 @@ fn what_a_held_piece_renames_is_not_offered_to_the_later_ones() {
     }
     laptop.device.snippet("s", "n", "z", "draft");
     lose_commit(&world, &mut laptop);
-    for id in ["m1", "m2"] {
+    for id in mine {
         laptop.device.query(id, "n", "same");
     }
     laptop.enable_kind(&world, QUERY, 0);
@@ -98,8 +108,9 @@ fn what_a_held_piece_renames_is_not_offered_to_the_later_ones() {
     laptop.sync(&world);
 
     world.honest_again();
-    assert_eq!(version(&world, &phone, "saved_sql_query", "m1"), None);
-    assert_eq!(version(&world, &phone, "saved_sql_query", "m2"), None);
+    for id in mine {
+        assert_eq!(version(&world, &phone, "saved_sql_query", id), None);
+    }
     settle(&world, &mut [&mut laptop, &mut phone]);
     assert_eq!(laptop.items(), phone.items());
     assert_eq!(laptop.texts(), ["draft", "same", "same"]);
@@ -131,4 +142,29 @@ fn a_round_whose_rename_waits_reads_the_feed_once() {
         .count();
     // The record that was unread, and the one piece of the feed.
     assert_eq!(reads, 2);
+}
+
+/// The change that was held is edited again while the round runs.
+#[test]
+fn a_newer_edit_of_a_held_item_is_work_left() {
+    let (world, mut laptop) = one();
+    laptop.device.query("big", "n", &"x".repeat(1_100_000));
+    laptop.device.query("q1", "n", "one");
+    let other = laptop.device.shadow();
+    let commits =
+        |request: &Request| request.method == "POST" && request.path.ends_with("/commits");
+    let mut done = false;
+
+    // The big one is held by the time the other goes up.
+    let round = run_meanwhile(&world, &mut laptop, nth(1, commits), || {
+        done = true;
+        other.set_sql("big", "small now");
+    })
+    .expect("round");
+
+    assert!(done);
+    assert!(round.left, "{round:?}");
+    assert_eq!(laptop.enabled(), [(QUERY, false), (SNIPPET, true)]);
+    assert!(!laptop.sync(&world).left);
+    assert_eq!(laptop.enabled(), [(QUERY, true), (SNIPPET, true)]);
 }

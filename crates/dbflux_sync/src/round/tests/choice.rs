@@ -330,3 +330,47 @@ fn a_choice_withheld_from_the_piece_that_brings_it_is_told() {
     assert!(round.choice_unreadable, "{round:?}");
     assert_eq!(phone.enabled(), [(QUERY, true), (SNIPPET, true)]);
 }
+
+/// The kind is turned off after the first lookup of a round, and the piece with
+/// an edit of it does not bring the choice.
+#[test]
+fn an_edit_of_a_kind_turned_off_since_the_first_lookup_is_not_applied() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.snippet("s1", "n", "a", "as synced");
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let (heads, envelopes) = answers_now(&world, &phone);
+    laptop.device.sql(
+        "UPDATE snp_snippets SET body = 'edited' WHERE id = 's1'",
+        &[],
+    );
+    laptop.sync(&world);
+    write_choice(&world, &laptop, choice((true, 0), (false, 0)));
+    // The first lookup is answered as before, then one record an answer.
+    let (mut heads_left, mut first) = (2, Some(envelopes));
+    world.tamper_replies(move |request, reply| {
+        if request.path == "/v1/heads" && heads_left > 0 {
+            heads_left -= 1;
+            return Reply::new(200, heads.clone());
+        }
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        if let Some(envelopes) = first.take() {
+            return Reply::new(200, envelopes);
+        }
+        let body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+        let one: Vec<_> = body["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .take(1)
+            .collect();
+        Reply::json(serde_json::json!({ "records": one }))
+    });
+
+    phone.sync(&world);
+
+    assert_eq!(phone.enabled(), [(QUERY, true)]);
+    assert_eq!(phone.texts(), ["as synced"]);
+}
