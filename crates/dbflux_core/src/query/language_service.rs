@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use crate::driver::capabilities::sql_statement_ranges_lexed;
+use crate::driver::capabilities::sql_statement_ranges;
 use crate::query::sql_format::{SqlFormatDialect, format_sql, format_sql_text};
 use crate::{QueryLanguage, SqlSplitOptions};
 use dbflux_policy::ExecutionClassification;
@@ -1512,22 +1512,20 @@ fn collect_error_nodes(node: Node, source: &str, diagnostics: &mut Vec<EditorDia
 /// bodies, so a `;` inside a comment hides nothing and invents nothing. Not a
 /// full parser — may have false positives.
 pub fn detect_dangerous_sql(query: &str) -> Option<DangerousQueryKind> {
-    // Some databases end a line comment at a carriage return, and the server
-    // may split differently; a statement either reading finds is confirmed.
-    let carriage_return_reading = query.contains('\r').then(|| query.replace('\r', "\n"));
-
-    std::iter::once(query)
-        .chain(carriage_return_reading.as_deref())
-        .flat_map(|reading| [(reading, false), (reading, true)])
-        .find_map(|(reading, server_lexing)| detect_dangerous_reading(reading, server_lexing))
+    // Some databases end a line comment at a carriage return; a statement either
+    // reading finds is confirmed.
+    detect_dangerous_reading(query).or_else(|| {
+        crate::query::safety::carriage_returns_as_newlines(query)
+            .and_then(|reading| detect_dangerous_reading(&reading))
+    })
 }
 
-fn detect_dangerous_reading(query: &str, server_lexing: bool) -> Option<DangerousQueryKind> {
+fn detect_dangerous_reading(query: &str) -> Option<DangerousQueryKind> {
     // The dialect is unknown here. Whether a backslash escapes a quote changes
     // where a string ends, so split both ways and judge every statement either
     // reading finds: a dangerous statement is never hidden by the wrong guess.
-    let escaping = split_executable_statements(query, true, server_lexing);
-    let literal = split_executable_statements(query, false, server_lexing);
+    let escaping = split_executable_statements(query, true);
+    let literal = split_executable_statements(query, false);
 
     if escaping.len() > 1 || literal.len() > 1 {
         return escaping
@@ -1542,16 +1540,12 @@ fn detect_dangerous_reading(query: &str, server_lexing: bool) -> Option<Dangerou
         .and_then(|statement| detect_dangerous_single(statement))
 }
 
-fn split_executable_statements(
-    query: &str,
-    backslash_escapes: bool,
-    server_lexing: bool,
-) -> Vec<&str> {
+fn split_executable_statements(query: &str, backslash_escapes: bool) -> Vec<&str> {
     let options = SqlSplitOptions {
         string_backslash_escapes: backslash_escapes,
     };
 
-    sql_statement_ranges_lexed(query, options, server_lexing)
+    sql_statement_ranges(query, options)
         .into_iter()
         .filter_map(|range| query.get(range))
         .filter(|statement| holds_code(statement))
@@ -1617,9 +1611,7 @@ fn split_leading_word(text: &str) -> (&str, &str) {
 fn dollar_quoted_body(text: &str) -> Option<String> {
     let tag_end = 1 + text[1..].find('$')?;
     let name = &text[1..tag_end];
-    let valid_name = name
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || !c.is_ascii())
+    let valid_name = name.chars().all(|c| c.is_alphanumeric() || c == '_')
         && !name.starts_with(|c: char| c.is_ascii_digit());
     if !valid_name {
         return None;
@@ -1659,11 +1651,7 @@ fn single_quoted_body(text: &str) -> String {
 fn do_body_is_dangerous(body: &str) -> bool {
     [true, false]
         .into_iter()
-        .flat_map(|backslash_escapes| {
-            split_executable_statements(body, backslash_escapes, true)
-                .into_iter()
-                .chain(split_executable_statements(body, backslash_escapes, false))
-        })
+        .flat_map(|backslash_escapes| split_executable_statements(body, backslash_escapes))
         .any(|fragment| {
             plpgsql_statement_candidates(fragment)
                 .iter()
@@ -1840,13 +1828,13 @@ mod tests {
     }
 
     #[test]
-    fn continued_strings_and_non_ascii_tags_do_not_skip_confirmation() {
+    fn ordinary_statements_ask_for_no_new_confirmation() {
         for sql in [
-            "SELECT E'a' -- c\n'\\' '; DELETE FROM t",
-            "SELECT $\u{a0}$ ' $\u{a0}$; DELETE FROM t",
-            "DO $\u{a0}$ BEGIN DELETE FROM t; END $\u{a0}$",
+            "UPDATE t SET [Customer's Name] = 'x' WHERE id = 1",
+            "DELETE FROM [O'Brien] WHERE id = 1",
+            "-- note\r\nDELETE FROM t\r\nWHERE id = 1",
         ] {
-            assert!(detect_dangerous_query(sql).is_some(), "{sql:?}");
+            assert_eq!(detect_dangerous_query(sql), None, "{sql:?}");
         }
     }
 

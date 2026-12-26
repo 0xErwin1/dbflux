@@ -87,7 +87,7 @@ const MYSQL_SERVER_RULES: LexRules = LexRules {
 
 const DIALECT_RULES: [LexRules; 4] = [POSTGRES_RULES, MYSQL_RULES, SQLITE_RULES, TSQL_RULES];
 
-/// Extra readings that can only raise a rating or add a confirmation.
+/// Extra readings of the rating, which can only raise it.
 const SERVER_RULES: [LexRules; 2] = [POSTGRES_SERVER_RULES, MYSQL_SERVER_RULES];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,11 +190,21 @@ pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
 
     // PostgreSQL and others end a line comment at a carriage return, MySQL and
     // others do not, so a statement counts when either reading shows it.
-    if sql.contains('\r') {
-        rate(sql).max(rate(&sql.replace('\r', "\n")))
-    } else {
-        rate(sql)
+    match carriage_returns_as_newlines(sql) {
+        Some(reading) => rate(sql).max(rate(&reading)),
+        None => rate(sql),
     }
+}
+
+/// `sql` with its carriage returns read as line feeds, or `None` when that
+/// changes nothing: a comment before `\r\n` ends at the line feed anyway.
+pub(in crate::query) fn carriage_returns_as_newlines(sql: &str) -> Option<String> {
+    let has_lone_return = sql
+        .split('\r')
+        .skip(1)
+        .any(|after| !after.starts_with('\n'));
+
+    has_lone_return.then(|| sql.replace('\r', "\n"))
 }
 
 /// Classify a query's execution impact for MCP/policy governance.

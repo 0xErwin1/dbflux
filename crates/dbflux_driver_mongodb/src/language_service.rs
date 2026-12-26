@@ -216,7 +216,13 @@ fn byte_offset_to_range(source: &str, offset: usize, len: usize) -> TextPosition
 }
 
 fn byte_offset_to_position(source: &str, offset: usize) -> TextPosition {
-    let before = &source[..offset.min(source.len())];
+    // The end of a range can fall inside a character of more than one byte.
+    let mut offset = offset.min(source.len());
+    while !source.is_char_boundary(offset) {
+        offset -= 1;
+    }
+
+    let before = &source[..offset];
     let line = before.matches('\n').count() as u32;
     let last_newline = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
     let column = before[last_newline..].chars().count() as u32;
@@ -239,6 +245,20 @@ fn full_first_line_range(query: &str) -> TextPositionRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_of_non_ascii_text_do_not_panic() {
+        for query in [
+            "ñ",
+            "ñandú",
+            "名",
+            "db.ñ",
+            "db.u.find({a: 'ñ'",
+            "\u{1F600}x",
+        ] {
+            MongoLanguageService.editor_diagnostics(query);
+        }
+    }
 
     #[test]
     fn mongo_delete_many_empty_filter_is_dangerous() {
