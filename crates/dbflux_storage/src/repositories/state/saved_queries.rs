@@ -43,13 +43,13 @@ impl SavedQueriesRepository {
         &self.conn
     }
 
-    /// A repository over its own connection to `path`, for a read that runs
-    /// off the thread that owns the runtime's connection. It does not ask the
-    /// sync gate: what writes takes its repository from the runtime.
-    pub fn open(path: &std::path::Path) -> Result<Self, StorageError> {
+    /// [`Self::all`] over a connection of its own to `path`, for a read off the
+    /// thread that owns the runtime's connection. It gives no repository, as
+    /// one that does not come from the runtime would not ask its sync gate.
+    pub fn read_all(path: &std::path::Path) -> Result<Vec<SavedQueryDto>, StorageError> {
         #[allow(clippy::arc_with_non_send_sync)]
         let conn = std::sync::Arc::new(crate::sqlite::open_database(path)?);
-        Ok(Self::new(conn, SyncGate::ungated()))
+        Self::new(conn, SyncGate::ungated()).all()
     }
 
     /// Runs a write of saved queries in one immediate transaction, unless the
@@ -766,12 +766,12 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_opened_by_path_reads_the_same_rows() {
+    fn a_read_by_path_gives_the_same_rows() {
         let runtime = crate::bootstrap::StorageRuntime::in_memory().expect("runtime");
         let dto = saved(&runtime);
 
-        let opened = SavedQueriesRepository::open(runtime.dbflux_db_path()).expect("open");
+        let read = SavedQueriesRepository::read_all(runtime.dbflux_db_path()).expect("read");
 
-        assert_eq!(opened.all().expect("all")[0].id, dto.id);
+        assert_eq!(read[0].id, dto.id);
     }
 }

@@ -346,10 +346,12 @@ pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError>
 }
 
 pub(crate) fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
-    Ok(Transaction::new_unchecked(
-        conn,
-        TransactionBehavior::Immediate,
-    )?)
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|source| {
+        StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        }
+    })
 }
 
 /// `None` while tracking is off.

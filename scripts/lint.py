@@ -95,6 +95,11 @@ TRAIT_METHOD = re.compile(r"^\s*(?:(?:const|async|unsafe)\s+)*fn\b")
 PUBLIC_ENUM = re.compile(r"^\s*pub\s+enum\b")
 RUST_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 BLOCK_COMMENT = re.compile(r"/\*.*?\*/")
+RUST_STRING_OR_COMMENT = re.compile(
+    r"""r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'"""
+    r"""|(?P<comment>//[^\n]*|/\*.*?\*/)""",
+    re.DOTALL,
+)
 SQL_GAP = r"(?:\s|\\\r?\n)+"
 SYNCED_TABLE_WRITE = re.compile(
     rf"\b(?:INSERT(?:{SQL_GAP}OR{SQL_GAP}\w+)?{SQL_GAP}INTO|REPLACE{SQL_GAP}INTO"
@@ -182,6 +187,11 @@ def test_module_lines(lines: list[str]) -> set[int]:
         header = TEST_MODULE_HEADER.match(lines[header_index]) if header_index < len(lines) else None
         if header is None:
             index += 1
+            continue
+
+        if lines[header_index].rstrip().endswith("}"):
+            inside.update(range(index, header_index + 1))
+            index = header_index + 1
             continue
 
         closing = header.group(1) + "}"
@@ -317,8 +327,15 @@ STORAGE_RULE_C_FIX = (
     "a write of a synced table asks the sync gate, in its own transaction, only inside its "
     "repository; anywhere else it changes an item the sync engine may say is read-only. Call "
     "SnippetRepo or SavedQueriesRepository (tests: dbflux_storage::test_support), and add a "
-    "method there if none fits"
+    "method there if none fits. A message that only names the write is reworded"
 )
+
+
+def without_comments(code: str) -> str:
+    """Blank the comments of Rust code. Strings, which may hold `//` or `/*`, and newlines stay."""
+    return RUST_STRING_OR_COMMENT.sub(
+        lambda match: "\n" * match[0].count("\n") if match["comment"] else match[0], code
+    )
 
 
 def is_test_module_file(path: Path) -> bool:
@@ -342,7 +359,7 @@ def synced_table_write_hits(root: Path) -> list[tuple[str, int]]:
 
         lines = path.read_text(encoding="utf-8").split("\n")
         excluded = test_module_lines(lines)
-        code = "\n".join("" if line.lstrip().startswith("//") else line for line in lines)
+        code = without_comments("\n".join(lines))
 
         matches = list(SYNCED_TABLE_WRITE.finditer(code))
         if matches and is_test_module_file(path):

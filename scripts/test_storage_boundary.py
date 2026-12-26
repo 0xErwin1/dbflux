@@ -53,6 +53,21 @@ class SyncedTableWrites(unittest.TestCase):
                     self.assertIn(f"rule (c) {path}:", result.stderr)
                     self.assertIn("sync gate", result.stderr)
 
+    def test_a_write_after_a_comment_mark_in_a_string_or_an_empty_test_module_fails(self):
+        write = function('"DELETE FROM snp_snippets"')
+        sources = [
+            f'const URL: &str = "https://dbflux.dev /*";\n{write}',
+            f"const RAW: &str = r#\"/* \" //\"#;\n{write}",
+            f"const QUOTE: char = '\"';\n{write}",
+            f"#[cfg(test)]\nmod tests {{}}\n{write}",
+        ]
+
+        for source in sources:
+            with self.subTest(source=source):
+                result = scan({"crates/dbflux_app/src/other.rs": source})
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+
     def test_the_writers_of_the_synced_tables_may_write_them(self):
         write = function('"DELETE FROM snp_snippets; DELETE FROM st_saved_queries"')
         result = scan({
@@ -67,7 +82,11 @@ class SyncedTableWrites(unittest.TestCase):
     def test_reads_comments_tests_and_other_tables_pass(self):
         result = scan({
             "crates/dbflux_app/src/read.rs": function('"SELECT * FROM snp_snippets"'),
-            "crates/dbflux_app/src/comment.rs": "// DELETE FROM snp_snippets is refused.\n",
+            "crates/dbflux_app/src/comment.rs": (
+                "// DELETE FROM snp_snippets is refused.\n"
+                "/* DELETE FROM snp_snippets\n   too */\n"
+                "fn f() {} // UPDATE snp_snippets is refused\n"
+            ),
             "crates/dbflux_app/src/folders.rs": function('"DELETE FROM st_saved_query_folders"'),
             "crates/dbflux_app/src/tests/fixture.rs": function('"DELETE FROM snp_snippets"'),
             "crates/dbflux_app/src/inline.rs": (

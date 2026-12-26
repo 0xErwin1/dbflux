@@ -363,6 +363,7 @@ fn the_check_of_a_saved_query_and_its_write_are_one_transaction() {
         while_another_process_enables_saved_queries(&fixture, || fixture.queries.insert(&dto));
 
     refused(result);
+    assert!(fixture.queries.all().expect("rows").is_empty());
 }
 
 #[test]
@@ -384,10 +385,12 @@ fn the_check_of_a_snippet_and_its_write_are_one_transaction() {
     });
     wait.recv().expect("locked");
 
+    let before = fixture.snippets.list_all().expect("rows");
     let result = fixture.snippets.insert(&draft("new"));
     writer.join().expect("writer");
 
     refused_snippet(result);
+    assert_eq!(fixture.snippets.list_all().expect("rows"), before);
 }
 
 #[test]
@@ -411,13 +414,22 @@ fn a_watcher_is_told_of_each_change_and_reads_it() {
     assert_eq!(seen.load(Ordering::SeqCst), 101);
 }
 
+/// The person reads this text in the notice of a write that failed.
 #[test]
-fn a_repository_opened_by_path_does_not_ask_the_gate() {
+fn a_write_while_the_database_is_locked_names_the_database() {
     let fixture = Fixture::new();
-    fixture.track(QUERY);
-    let opened = SavedQueriesRepository::open(fixture.runtime.dbflux_db_path()).expect("open");
+    fixture
+        .runtime
+        .dbflux_db()
+        .busy_timeout(Duration::ZERO)
+        .expect("no wait");
+    let _lock =
+        test_support::ExclusiveWriteLock::hold(fixture.runtime.dbflux_db_path()).expect("lock");
 
-    let dto = SavedQueryDto::new("new".into(), "SELECT 1".into(), None);
+    let error = fixture.queries.rename("any", "other").expect_err("locked");
 
-    opened.insert(&dto).expect("insert");
+    assert_eq!(
+        error.to_string(),
+        "storage sqlite error for dbflux.db: database is locked"
+    );
 }
