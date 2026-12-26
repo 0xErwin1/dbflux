@@ -66,6 +66,10 @@ pub enum StoreError {
     Changed,
     #[error("the copy could not be read or written: {0}")]
     Failed(String),
+    /// What is stored is damaged or was written by a newer build: trying again
+    /// reads the same.
+    #[error("this build cannot read what is stored: {0}")]
+    Unreadable(String),
 }
 
 /// Where the copy is kept.

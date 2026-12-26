@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::error::StorageError;
 
@@ -16,6 +16,37 @@ pub(crate) fn open_database(path: &Path) -> Result<Connection, StorageError> {
         source,
     })?;
 
+    set_up(conn, path)
+}
+
+/// [`open_database`] for a database that has to be there already.
+pub(crate) fn open_existing_database(path: &Path) -> Result<Connection, StorageError> {
+    set_up(
+        open_existing(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?,
+        path,
+    )
+}
+
+/// Opens a database without ever creating it, with none of the PRAGMA set.
+pub(crate) fn open_existing(path: &Path, access: OpenFlags) -> Result<Connection, StorageError> {
+    let failed = |source| StorageError::Sqlite {
+        path: path.to_path_buf(),
+        source,
+    };
+    let conn = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(failed)?;
+    checkpoint_to_the_disk(&conn).map_err(failed)?;
+
+    Ok(conn)
+}
+
+/// Every connection sets this: on macOS a checkpoint by any of them could else
+/// lose in a power cut what another one had flushed. It does nothing elsewhere.
+pub(crate) fn checkpoint_to_the_disk(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "checkpoint_fullfsync", "ON")
+}
+
+fn set_up(conn: Connection, path: &Path) -> Result<Connection, StorageError> {
     crate::paths::secure_file_permissions(path)?;
 
     apply_default_pragmas(&conn, path)?;
@@ -55,6 +86,11 @@ fn apply_default_pragmas(conn: &Connection, path: &Path) -> Result<(), StorageEr
             path: path.to_path_buf(),
             source,
         })?;
+
+    checkpoint_to_the_disk(conn).map_err(|source| StorageError::Sqlite {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     Ok(())
 }
@@ -247,6 +283,11 @@ mod tests {
             .pragma_query_value(None, "foreign_keys", |row| row.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+
+        let checkpoint: i64 = conn
+            .pragma_query_value(None, "checkpoint_fullfsync", |row| row.get(0))
+            .unwrap();
+        assert_eq!(checkpoint, 1);
 
         #[expect(
             clippy::let_underscore_must_use,

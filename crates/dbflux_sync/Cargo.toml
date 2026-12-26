@@ -19,11 +19,11 @@ dbflux_sync_protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 dbflux_storage = { workspace = true, features = ["test-support"] }
-uuid.workspace = true
 
 [lints]
 workspace = true

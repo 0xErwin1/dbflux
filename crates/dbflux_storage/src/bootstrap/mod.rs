@@ -49,6 +49,7 @@ use crate::repositories::viz_saved_chart_binding_y::SavedChartBindingYRepository
 use crate::repositories::viz_saved_chart_series::SavedChartSeriesRepository;
 use crate::repositories::viz_saved_charts::SavedChartsRepository;
 use crate::sqlite;
+use crate::sync_state::SyncLock;
 
 /// An owned database connection wrapped in Arc for shared access.
 pub(crate) type OwnedConnection = Arc<rusqlite::Connection>;
@@ -468,6 +469,12 @@ impl StorageRuntime {
     /// Creates the change tracking used by sync, over its own connection.
     pub fn change_tracking(&self) -> Result<ChangeTracking, StorageError> {
         Ok(ChangeTracking::new(self.open_dbflux_db()?))
+    }
+
+    /// Takes the lock under which one process runs sync on this database,
+    /// `None` while another one has it.
+    pub fn try_sync_lock(&self) -> Result<Option<SyncLock>, StorageError> {
+        SyncLock::try_take(&self.dbflux_db_path)
     }
 
     /// Creates a shared `Arc<Mutex<Connection>>` for the viz repositories.

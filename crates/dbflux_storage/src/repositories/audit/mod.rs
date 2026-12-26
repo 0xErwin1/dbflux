@@ -258,6 +258,7 @@ impl AuditRepository {
         };
 
         let connection = Connection::open(path).map_err(sqlite_error)?;
+        crate::sqlite::checkpoint_to_the_disk(&connection).map_err(sqlite_error)?;
 
         connection
             .busy_timeout(Duration::from_secs(5))
@@ -315,6 +316,7 @@ impl AuditRepository {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(RepositoryError::from)?;
+        crate::sqlite::checkpoint_to_the_disk(&reader).map_err(RepositoryError::from)?;
         reader
             .busy_timeout(Duration::from_secs(5))
             .map_err(RepositoryError::from)?;

@@ -403,9 +403,9 @@ impl FlowError {
     pub fn remedy(&self) -> Remedy {
         match self {
             Self::Api(error) | Self::Pull(PullError::Api(error)) => api_remedy(error),
-            Self::Store(_) | Self::Pull(PullError::Store(_)) | Self::Open(OpenError::Store(_)) => {
-                Remedy::TryAgain
-            }
+            Self::Store(error)
+            | Self::Pull(PullError::Store(error))
+            | Self::Open(OpenError::Store(error)) => store_remedy(error),
             Self::Keyring(_) | Self::KeyringNotKept => Remedy::FixKeyring,
             Self::Crypto(
                 dbflux_sync_crypto::Error::PhraseWordCount { .. }
@@ -454,6 +454,13 @@ impl FlowError {
     }
 }
 
+fn store_remedy(error: &StoreError) -> Remedy {
+    match error {
+        StoreError::Changed | StoreError::Failed(_) => Remedy::TryAgain,
+        StoreError::Unreadable(_) => Remedy::Stop,
+    }
+}
+
 fn api_remedy(error: &ApiError) -> Remedy {
     match error {
         ApiError::Network(_) | ApiError::SessionEnded | ApiError::PullFirst { .. } => {
@@ -476,6 +483,10 @@ pub struct Member {
 
 /// Everything the flows keep between starts. It is public or sealed data only,
 /// and an application stores it as it is, for example as JSON.
+///
+/// A field added to it, or to a record inside it, needs a default
+/// (`#[serde(default)]`): devices hold states without it, and a state that does
+/// not read stops their sync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Saved {
