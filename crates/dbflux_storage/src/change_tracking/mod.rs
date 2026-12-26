@@ -345,7 +345,7 @@ pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError>
     Ok(())
 }
 
-fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
+pub(crate) fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     Ok(Transaction::new_unchecked(
         conn,
         TransactionBehavior::Immediate,
