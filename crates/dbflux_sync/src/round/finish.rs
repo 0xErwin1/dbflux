@@ -3,7 +3,7 @@
 use dbflux_storage::{RemoteBatch, SyncCollection};
 use dbflux_sync_client::CopyStore;
 
-use super::{HeldWhy, RoundError, Run};
+use super::{HeldWhy, RoundError, Run, push::is_of_what_never_went_up};
 use crate::choice::{KindStep, kind_steps};
 
 impl<S: CopyStore> Run<'_, S> {
@@ -39,6 +39,8 @@ impl<S: CopyStore> Run<'_, S> {
                 pending
                     .iter()
                     .filter(|change| change.collection == *collection)
+                    // Nothing of these is to be put into the account.
+                    .filter(|change| !is_of_what_never_went_up(change))
                     // What can never go up does not hold it open.
                     .all(|change| {
                         self.round.held.iter().any(|held| {

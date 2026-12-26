@@ -26,6 +26,7 @@ mod goes_up;
 mod limits;
 mod push;
 mod simulation;
+mod waiting;
 
 /// One installation: the items of its database and what sync keeps of it.
 pub(super) struct Peer {

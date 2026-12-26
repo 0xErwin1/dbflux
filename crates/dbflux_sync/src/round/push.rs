@@ -11,7 +11,7 @@ use dbflux_sync_client::{
 };
 use dbflux_sync_protocol::{LocalId, RecordId};
 
-use super::{Held, HeldWhy, RoundError, Run, header, pull::Key, saved::SavedCommit};
+use super::{Held, HeldWhy, RoundError, Run, header, pull::Renames, saved::SavedCommit};
 use crate::body::{Body, FORMAT, NotUnderstood};
 use crate::plan::Notice;
 use crate::push::push_order;
@@ -50,7 +50,7 @@ type Items<'a> = HashMap<(SyncCollection, &'a str), &'a RecordContent>;
 
 impl<S: CopyStore> Run<'_, S> {
     /// Pushes the pending changes, but not those of the items in `kept_back`.
-    pub(super) fn push(&mut self, kept_back: &HashSet<Key>) -> Result<Pushed, RoundError> {
+    pub(super) fn push(&mut self, kept_back: &Renames) -> Result<Pushed, RoundError> {
         self.round.held.clear();
         self.round.space_full = false;
         if !self.choice_understood || self.tracking.enabled()?.is_empty() {
@@ -92,20 +92,24 @@ impl<S: CopyStore> Run<'_, S> {
     fn with_something_to_send(
         &mut self,
         snapshot: &Snapshot,
-        kept_back: &HashSet<Key>,
+        kept_back: &Renames,
     ) -> Result<Vec<PendingChange>, RoundError> {
         let open = !self.tracking.sent()?.is_empty();
+        if !open {
+            self.refused_deletions.clear();
+        }
         let mut changes = Vec::new();
 
         for change in &snapshot.pending {
-            if kept_back.contains(&(change.collection, change.record_id.clone())) {
+            if kept_back.contains_key(&(change.collection, change.record_id.clone())) {
                 continue;
             }
-            let never_sent = change.deleted
-                && change.synced_version == 0
+            let never_sent = is_of_what_never_went_up(change)
                 && (!open || LocalId::new(change.record_id.as_str()).is_err());
             if !never_sent {
-                changes.push(change.clone());
+                if !self.refused_deletions.contains(change) {
+                    changes.push(change.clone());
+                }
                 continue;
             }
             match self.tracking.mark_synced(change, 0, None) {
@@ -226,12 +230,20 @@ impl<S: CopyStore> Run<'_, S> {
                     Sent::Stored => done.extend(carried),
                     Sent::Moved => return Ok(Part::Again),
                     Sent::Full => {
-                        self.round.space_full = true;
-                        let deletes = |at: &usize| queue.get(*at).is_some_and(|c| c.deleted);
-                        if carried.iter().all(deletes) {
-                            return Ok(Part::Full);
+                        let refused: Vec<&PendingChange> =
+                            carried.iter().filter_map(|&at| queue.get(at)).collect();
+                        // The account lacks nothing for these: they are not
+                        // told, and not sent again.
+                        if refused.iter().all(|c| is_of_what_never_went_up(c)) {
+                            self.refused_deletions.extend(refused.into_iter().cloned());
+                            done.extend(carried);
+                        } else {
+                            self.round.space_full = true;
+                            if refused.iter().all(|c| c.deleted) {
+                                return Ok(Part::Full);
+                            }
+                            full = true;
                         }
-                        full = true;
                     }
                 }
             }
@@ -255,7 +267,8 @@ impl<S: CopyStore> Run<'_, S> {
         })
     }
 
-    /// Why a record in conflict is not used, if it is an unread one.
+    /// Why a record in conflict is not used, if it is an unread one. One that
+    /// was written while it was read is not: the feed has more to say.
     fn why_unread(&self, record_id: RecordId, unread: &HashSet<String>) -> Option<HeldWhy> {
         let record_id = record_id.to_string();
         if !unread.contains(&record_id) {
@@ -263,6 +276,10 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         Some(match self.unread.get(&record_id) {
+            Some(Notice::Unread {
+                why: Why::WrittenMeanwhile,
+                ..
+            }) => return None,
             Some(Notice::NotUnderstood {
                 why: NotUnderstood::NewerFormat,
                 ..
@@ -350,6 +367,11 @@ impl<S: CopyStore> Run<'_, S> {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Whether `change` deletes an item the account never had.
+pub(super) fn is_of_what_never_went_up(change: &PendingChange) -> bool {
+    change.deleted && change.synced_version == 0
 }
 
 /// The record of a pending change, and the digest of what it puts there.

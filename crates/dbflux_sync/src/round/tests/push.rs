@@ -307,3 +307,17 @@ pub(super) fn versions(world: &World, peer: &Peer, ids: &[&str]) -> BTreeMap<Str
         })
         .collect()
 }
+
+/// A round that goes back to the feed tells what is held once.
+#[test]
+fn what_is_held_is_told_by_the_last_pass_only() {
+    let (world, mut laptop) = one();
+    laptop.device.query("big", "n", &"x".repeat(1_100_000));
+    laptop.device.query("q1", "n", "one");
+    moved_instead(&world, 1);
+
+    let round = laptop.sync(&world);
+
+    assert_eq!(round.held.len(), 1, "{:?}", round.held);
+    assert_eq!(version(&world, &laptop, "saved_sql_query", "q1"), Some(1));
+}

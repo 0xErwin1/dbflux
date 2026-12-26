@@ -923,3 +923,27 @@ fn the_same_version_again_brings_its_digest() {
         assert_eq!(preferences(&fixture), Some(saved));
     }
 }
+
+/// Another process can drop the deletion of an item that never went up while
+/// the commit that made it is on its way.
+#[test]
+fn an_answer_for_a_record_that_changed_since_leaves_it_pending_also_once_it_was_clean() {
+    let fixture = Fixture::enabled();
+    insert(&fixture, "q");
+    let made = change_of(&fixture, "q");
+    fixture.sql("DELETE FROM st_saved_queries WHERE id = 'q'");
+    fixture
+        .tracking
+        .mark_synced(&change_of(&fixture, "q"), 0, None)
+        .expect("dropped");
+    assert_eq!(fixture.pending(), []);
+
+    fixture
+        .tracking
+        .mark_synced(&made, 1, Some(A))
+        .expect("answer");
+
+    let change = change_of(&fixture, "q");
+    assert!(change.deleted);
+    assert_eq!(synced(&fixture, "q"), (1, Some(A)));
+}

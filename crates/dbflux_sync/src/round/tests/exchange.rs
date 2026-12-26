@@ -366,3 +366,51 @@ fn a_piece_older_than_what_is_here_by_now_is_planned_again() {
     ran.expect("planned again");
     assert!(laptop.texts().contains(&"their next".to_string()));
 }
+
+/// Another writer takes, between the snapshot and the apply, the prefix that
+/// the incoming snippet was to get.
+#[test]
+fn a_prefix_taken_meanwhile_is_planned_again() {
+    let (world, mut laptop, _phone) = diverged();
+    let other = laptop.device.shadow();
+    let mut done = false;
+
+    let ran = laptop.run_between(&world, || {
+        if !std::mem::replace(&mut done, true) {
+            other.snippet("taken", "n", "sel-2", "meanwhile");
+        }
+    });
+
+    assert!(done);
+    ran.expect("planned again");
+    assert_eq!(laptop.device.prefixes()["s2"], "sel-3");
+}
+
+#[test]
+fn more_unread_records_than_one_request_names_are_all_asked_again() {
+    let (world, mut laptop, phone) = two();
+    laptop.sync(&world);
+    let body = bytes(&Body::Item(query_content("n", "filler")));
+    let ids: Vec<String> = (0..300).map(|at| format!("q{at}")).collect();
+    for piece in ids.chunks(200) {
+        let changes: Vec<_> = piece
+            .iter()
+            .map(|id| ("saved_sql_query", id.as_str(), FORMAT, Some(body.clone())))
+            .collect();
+        write(&world, &phone, &changes);
+    }
+    world.tamper_replies(|request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        Reply::json(serde_json::json!({ "records": [] }))
+    });
+    laptop.sync(&world);
+    assert_eq!(laptop.unread().len(), 300);
+    world.honest_again();
+
+    laptop.sync(&world);
+
+    assert_eq!(laptop.unread(), Vec::<String>::new());
+    assert_eq!(laptop.items().len(), 300);
+}

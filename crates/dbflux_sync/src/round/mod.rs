@@ -34,17 +34,19 @@
 //! - A commit is settled before a batch with a rename is applied, as a rename
 //!   ends what its changes are known by. Until then the items it renames are
 //!   kept back and everything else goes up, as any stored commit takes the
-//!   place of the open ones.
+//!   place of the open ones. A round that stored nothing ends there.
 //! - A deletion of an item that never went up is dropped only when no commit
-//!   can still store the item; while one can, it goes up as a tombstone.
+//!   can still store the item; while one can, it goes up as a tombstone. A full
+//!   space may refuse that one: it is then kept and not sent again, as nothing
+//!   of it is in the account and any commit that is stored ends the wait.
 //! - The first sync of a kind ends after its push is stored.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
-use dbflux_storage::{ChangeTracking, SyncCollection, error::StorageError};
+use dbflux_storage::{ChangeTracking, PendingChange, SyncCollection, error::StorageError};
 use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
 use dbflux_sync_protocol::{CollectionName, LocalId, RecordHeader, RecordId, SpaceId};
 
@@ -58,7 +60,7 @@ mod pull;
 mod push;
 mod saved;
 
-use pull::Pulled;
+use pull::{Pulled, Renames};
 use push::Pushed;
 
 /// How often a round goes back to the feed because it moved.
@@ -72,6 +74,8 @@ pub struct Engine {
     records: Records,
     space_id: SpaceId,
     device_name: String,
+    /// Deletions of items that never went up which a full space refused.
+    refused_deletions: Vec<PendingChange>,
 }
 
 /// What a round did, and what the person has to be told.
@@ -155,6 +159,7 @@ impl Engine {
             records: Records::of(host, space_id)?,
             space_id,
             device_name: device_name.into(),
+            refused_deletions: Vec::new(),
         })
     }
 
@@ -183,6 +188,7 @@ impl Engine {
             tracking,
             space_id: self.space_id,
             device_name: &self.device_name,
+            refused_deletions: &mut self.refused_deletions,
             new_id,
             choice_id: None,
             choice_understood: false,
@@ -224,6 +230,7 @@ struct Run<'a, S> {
     tracking: &'a ChangeTracking,
     space_id: SpaceId,
     device_name: &'a str,
+    refused_deletions: &'a mut Vec<PendingChange>,
     new_id: &'a mut dyn FnMut() -> String,
     /// Of the preferences record.
     choice_id: Option<RecordId>,
@@ -267,13 +274,22 @@ impl<S: CopyStore> Run<'_, S> {
         let mut complete = false;
         for _ in 0..PASSES {
             let (renamed, head_read) = match self.pull()? {
-                Pulled::Head => (HashSet::new(), true),
+                Pulled::Head => (Renames::new(), true),
                 Pulled::Short => break,
                 Pulled::Held(renamed) => (renamed, false),
             };
+            let stored = self.feed_read.own.len();
             let pushed = self.push(&renamed)?;
-            if head_read && pushed == Pushed::Done && self.end_first_syncs()? {
-                complete = true;
+            if pushed != Pushed::Done {
+                continue;
+            }
+            if head_read {
+                if self.end_first_syncs()? {
+                    complete = true;
+                    break;
+                }
+            } else if self.feed_read.own.len() == stored && !self.tracking.sent()?.is_empty() {
+                // The rename still waits, and reading again changes nothing.
                 break;
             }
         }

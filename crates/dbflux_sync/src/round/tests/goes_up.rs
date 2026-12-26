@@ -6,6 +6,7 @@ use dbflux_sync_protocol::Hash;
 use super::exchange::rotate_keys;
 use super::limits::one_record_an_answer;
 use super::*;
+use crate::plan::Notice;
 
 fn turn_snippets_off(world: &World, peer: &Peer) {
     write_choice(world, peer, choice((true, 0), (false, 1)));
@@ -352,4 +353,66 @@ fn a_held_rename_leaves_the_position_behind_it() {
     assert!(round.left);
     assert_eq!(laptop.texts(), ["same"]);
     assert_eq!(laptop.device.tracking.feed_position().expect("position"), 0);
+}
+
+/// Another device writes between the pull of the read and the request of its
+/// envelopes.
+#[test]
+fn a_record_the_read_tells_as_written_meanwhile_does_not_hold_the_edit() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.query("q1", "n", "base");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    phone.device.set_sql("q1", "phone 1");
+    phone.sync(&world);
+    laptop.device.set_sql("q1", "laptop");
+    let envelopes = |request: &Request| request.path.ends_with("/envelopes/read");
+    let mut done = false;
+
+    let round = run_meanwhile(&world, &mut laptop, nth(1, envelopes), || {
+        done = true;
+        phone.device.set_sql("q1", "phone 2");
+        phone.sync(&world);
+    })
+    .expect("round");
+
+    assert!(done);
+    assert!(round.held.is_empty() && !round.left, "{round:?}");
+    // It was read later in the round, so it is not told any more.
+    assert!(
+        !round
+            .notices
+            .iter()
+            .any(|notice| matches!(notice, Notice::Unread { .. })),
+        "{:?}",
+        round.notices
+    );
+    assert_eq!(laptop.texts(), ["laptop", "phone 2"]);
+}
+
+/// The item of another kind becomes a built-in one between the snapshot and the
+/// save of the commit, so what was read of its kind no longer counts.
+#[test]
+fn a_change_that_went_stale_before_its_commit_was_saved_is_read_again() {
+    let (world, mut laptop) = one();
+    laptop
+        .device
+        .snippet("leaves", "n", "a", "becomes built in");
+    laptop.sync(&world);
+    laptop.device.snippet("s1", "n", "b", "new");
+    let other = laptop.device.shadow();
+    let mut done = false;
+
+    // The pull of the push.
+    let round = run_meanwhile(&world, &mut laptop, nth(3, is_heads), || {
+        done = true;
+        other.sql(
+            "UPDATE snp_snippets SET builtin_key = ?1 WHERE id = 'leaves'",
+            &["key"],
+        );
+    })
+    .expect("round");
+
+    assert!(done);
+    assert!(!round.left, "{round:?}");
+    assert_eq!(version(&world, &laptop, "snippet", "s1"), Some(1));
 }

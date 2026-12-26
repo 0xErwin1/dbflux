@@ -1,8 +1,8 @@
 //! H4: what arrives.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
-use dbflux_storage::{RemoteBatch, RemoteOp, SyncCollection, error::StorageError};
+use dbflux_storage::{RemoteBatch, RemoteOp, Snapshot, SyncCollection, error::StorageError};
 use dbflux_sync_client::{
     CopyStore,
     records::{Record, Unread},
@@ -25,21 +25,24 @@ const PLANS: usize = 3;
 /// A local item, by collection and id.
 pub(super) type Key = (SyncCollection, String);
 
+/// The id of the account that each of these local items is to take.
+pub(super) type Renames = HashMap<Key, String>;
+
 /// How far a round got with the feed.
 pub(super) enum Pulled {
     Head,
     /// Something is left for the next round.
     Short,
-    /// A rename waits for the open commits. These items are to be renamed.
-    Held(HashSet<Key>),
+    /// A rename waits for the open commits.
+    Held(Renames),
 }
 
 /// What became of one piece.
 enum Piece {
     Applied,
     Changing,
-    /// Not applied: what it would rename.
-    Held(HashSet<Key>),
+    /// Not applied. What it renames is added to the renames that wait.
+    Held,
 }
 
 impl<S: CopyStore> Run<'_, S> {
@@ -52,9 +55,8 @@ impl<S: CopyStore> Run<'_, S> {
             .collect();
         self.feed_read.head = self.head();
 
-        let mut renamed = HashSet::new();
-        let mut held = false;
-        if !self.pull_again(&mut renamed, &mut held)? {
+        let mut renamed = Renames::new();
+        if !self.pull_again(&mut renamed)? {
             return Ok(Pulled::Short);
         }
         if enabled.is_empty() {
@@ -80,20 +82,22 @@ impl<S: CopyStore> Run<'_, S> {
         for _ in 0..pieces {
             let read = self.records.read(self.replica, self.session, after)?;
             self.feed_read.head = self.head();
-            match self.piece(&read.records, &read.unread, read.position, apply)? {
+            match self.piece(
+                &read.records,
+                &read.unread,
+                read.position,
+                apply,
+                &mut renamed,
+            )? {
                 Piece::Applied => {}
                 Piece::Changing => return Ok(Pulled::Short),
-                Piece::Held(more) => {
-                    renamed.extend(more);
-                    held = true;
-                    apply = false;
-                }
+                Piece::Held => apply = false,
             }
             if !read.more {
-                return Ok(if held {
-                    Pulled::Held(renamed)
-                } else {
+                return Ok(if renamed.is_empty() {
                     Pulled::Head
+                } else {
+                    Pulled::Held(renamed)
                 });
             }
             after = read.position;
@@ -104,14 +108,10 @@ impl<S: CopyStore> Run<'_, S> {
 
     /// Asks for the records the feed does not bring again: those in conflict
     /// and those unread. `false` if a piece is left for the next round.
-    fn pull_again(
-        &mut self,
-        renamed: &mut HashSet<Key>,
-        held: &mut bool,
-    ) -> Result<bool, RoundError> {
+    fn pull_again(&mut self, renamed: &mut Renames) -> Result<bool, RoundError> {
         let conflicts: Vec<RecordId> = std::mem::take(&mut self.ask).into_iter().collect();
         for ids in conflicts.chunks(UNREAD_AT_ONCE) {
-            if !self.ask_for(ids, renamed, held)? {
+            if !self.ask_for(ids, renamed)? {
                 return Ok(false);
             }
         }
@@ -128,7 +128,7 @@ impl<S: CopyStore> Run<'_, S> {
                 .filter_map(|id| Uuid::parse_str(id).ok())
                 .map(RecordId::new)
                 .collect();
-            if !self.ask_for(&ids, renamed, held)? {
+            if !self.ask_for(&ids, renamed)? {
                 return Ok(false);
             }
         }
@@ -136,37 +136,27 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(true)
     }
 
-    fn ask_for(
-        &mut self,
-        ids: &[RecordId],
-        renamed: &mut HashSet<Key>,
-        held: &mut bool,
-    ) -> Result<bool, RoundError> {
+    fn ask_for(&mut self, ids: &[RecordId], renamed: &mut Renames) -> Result<bool, RoundError> {
         let (records, unread) = self.records.again(self.replica, self.session, ids)?;
         let position = self.position()?;
+        let piece = self.piece(&records, &unread, position, true, renamed)?;
 
-        Ok(match self.piece(&records, &unread, position, true)? {
-            Piece::Applied => true,
-            Piece::Changing => false,
-            Piece::Held(more) => {
-                renamed.extend(more);
-                *held = true;
-                true
-            }
-        })
+        Ok(!matches!(piece, Piece::Changing))
     }
 
     pub(super) fn position(&self) -> Result<u64, RoundError> {
         Ok(u64::try_from(self.tracking.feed_position()?).unwrap_or(0))
     }
 
-    /// Plans and applies what was just read.
+    /// Plans and applies what was just read. Without `apply`, or if it renames
+    /// while a commit is open, only its renames are taken into `renamed`.
     fn piece(
         &mut self,
         records: &[Record],
         unread: &[Unread],
         position: u64,
-        apply: bool,
+        mut apply: bool,
+        renamed: &mut Renames,
     ) -> Result<Piece, RoundError> {
         // Asked after the piece was read, so that the choice is not older than
         // it: a kind may have been turned off with deletion meanwhile.
@@ -188,7 +178,10 @@ impl<S: CopyStore> Run<'_, S> {
             if enabled.is_empty() {
                 return Ok(Piece::Applied);
             }
-            let snapshot = self.tracking.snapshot(&[])?;
+            let mut snapshot = self.tracking.snapshot(&[])?;
+            if !apply {
+                as_renamed(&mut snapshot, renamed);
+            }
             let preferences = self.tracking.preferences()?;
             let space_id = self.space_id.to_string();
             let planned = plan(
@@ -208,19 +201,26 @@ impl<S: CopyStore> Run<'_, S> {
                 &mut *self.new_id,
             )?;
 
-            let renamed: HashSet<Key> = planned
+            let renames = planned
                 .batch
                 .operations
                 .iter()
                 .filter_map(|operation| match operation {
                     RemoteOp::Rename {
-                        collection, from, ..
-                    } => Some((*collection, from.clone())),
+                        collection,
+                        from,
+                        to,
+                    } => Some(((*collection, from.clone()), to.clone())),
                     _ => None,
-                })
-                .collect();
-            if !apply || (!renamed.is_empty() && !self.tracking.sent()?.is_empty()) {
-                return Ok(Piece::Held(renamed));
+                });
+            if !apply {
+                renamed.extend(renames);
+                return Ok(Piece::Held);
+            }
+            if renames.count() > 0 && !self.tracking.sent()?.is_empty() {
+                // Planned again, without offering what waits already.
+                apply = false;
+                continue;
             }
 
             match self.tracking.apply(&planned.batch) {
@@ -265,6 +265,17 @@ impl<S: CopyStore> Run<'_, S> {
                 RemoteOp::Raise { .. } => None,
             });
         self.round.changed.extend(changed);
+    }
+}
+
+/// The items as they are once the renames that wait are done, so that nothing
+/// planned from them takes an item or an id of the account a second time.
+fn as_renamed(snapshot: &mut Snapshot, renamed: &Renames) {
+    for item in &mut snapshot.items {
+        let key = (item.record.content.collection(), item.record.id.clone());
+        if let Some(to) = renamed.get(&key) {
+            item.record.id.clone_from(to);
+        }
     }
 }
 
