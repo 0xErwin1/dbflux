@@ -147,7 +147,7 @@ pub enum ChoiceError {
     NotTurnedOn {
         backup: PathBuf,
         #[source]
-        source: StorageError,
+        source: Box<StorageError>,
     },
 }
 

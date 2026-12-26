@@ -62,7 +62,7 @@ impl<S: CopyStore> Run<'_, S> {
             .choose(&self.space_id.to_string(), &choices, record)
             .map_err(|source| ChoiceError::NotTurnedOn {
                 backup: backup.to_path_buf(),
-                source,
+                source: Box::new(source),
             })?;
 
         Ok(turned_on)
