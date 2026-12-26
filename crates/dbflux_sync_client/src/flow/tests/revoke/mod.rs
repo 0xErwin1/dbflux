@@ -50,9 +50,9 @@ pub(super) fn run(
     revoking.run(&mut by.replica(world), &mut by.session(world))
 }
 
-/// Cancels, on a copy that was just pulled.
+/// Cancels, on the copy as it is.
 pub(super) fn close(world: &World, by: &Machine, revoking: Revoking) -> Result<bool, FlowError> {
-    let mut replica = by.pulled(world);
+    let mut replica = by.replica(world);
     revoking.close(&mut replica, &mut by.session(world))
 }
 
@@ -519,12 +519,63 @@ fn keys_a_revocation_could_not_open_are_told_until_they_were_shown() {
 
     assert_eq!(done.unopened.len(), 1);
     let notice = Notice::KeysNotOpened {
+        account_id: laptop.member(&world).account_id,
         keys: done.unopened,
     };
     assert!(!pending(&world, &laptop));
     assert_eq!(told(&world), std::slice::from_ref(&notice));
     laptop.host(&world).notice_shown(&notice).unwrap();
     assert_eq!(told(&world), []);
+}
+
+/// Two revocations that leave the same key closed say it once.
+#[test]
+fn the_same_notice_is_not_told_twice() {
+    let (world, laptop, phone, words) = with_phone();
+    let tablet = join(&world, &laptop);
+    let (first, second) = (id_of(&world, &phone), id_of(&world, &tablet));
+    key_of_the_target_alone(&world, &phone, &words);
+    let mut revoking = deciding(&world, &laptop, first);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    let one = run(&world, &laptop, &mut revoking).unwrap();
+
+    let mut revoking = deciding(&world, &laptop, second);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    let two = run(&world, &laptop, &mut revoking).unwrap();
+
+    assert_eq!(one.unopened, two.unopened);
+    assert_eq!(laptop.host(&world).saved().unwrap().notices().len(), 1);
+}
+
+#[test]
+fn a_revocation_that_ended_is_not_run_again() {
+    let (world, laptop, phone, words) = with_phone();
+    let target = id_of(&world, &phone);
+    key_of_the_target_alone(&world, &phone, &words);
+    let mut revoking = deciding(&world, &laptop, target);
+    run(&world, &laptop, &mut revoking).unwrap_err();
+    revoking.give_up();
+    run(&world, &laptop, &mut revoking).unwrap();
+    for notice in laptop.host(&world).saved().unwrap().notices() {
+        laptop.host(&world).notice_shown(notice).unwrap();
+    }
+    let mut rotating = rotate::resumed(laptop.host(&world)).unwrap().unwrap();
+    rotating
+        .run(
+            &mut laptop.replica(&world),
+            &mut laptop.session(&world),
+            |_| {},
+        )
+        .unwrap();
+    rotating.close().unwrap();
+    let saved = laptop.flows.json();
+
+    let again = run(&world, &laptop, &mut revoking).unwrap_err();
+
+    assert_eq!(again, FlowError::AlreadyRevoked);
+    assert_eq!(laptop.flows.json(), saved);
 }
 
 #[test]

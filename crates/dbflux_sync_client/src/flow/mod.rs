@@ -67,8 +67,8 @@
 //! One approval is saved at a time.
 //!
 //! A value of an approval that was started before an approval ended does
-//! nothing: it gets [`FlowError::InProgress`], and the person starts over with
-//! the code.
+//! nothing: it gets [`FlowError::ApprovalStopped`], and the person starts over
+//! with the code.
 //!
 //! A second device under the code of a saved approval stops it, and names the
 //! first one, also while its addition is on its way: a kept reply is sent only
@@ -148,6 +148,7 @@
 //! | The entry was refused | the decision, and the seq of an earlier unanswered one | nothing of this one | Signs again |
 //! | After the chain has it | the decision, or the rotation | revoked | One save forgets the decision and makes the rotation due. [`revoke::left_by`] says again what the device left |
 //! | [`revoke::Revoking::close`], cut | the decision | maybe some wraps to the target | [`revoke::resumed`] gives it: cancel or run it again |
+//! | [`revoke::Revoking::close`], overtaken by a revocation of the target | the decision | revoked | [`revoke::resumed`] gives it: run it to its end |
 //! | [`revoke::Revoking::close`] | nothing, or the decision while an unanswered entry may still be stored | the wraps the target missed | The same |
 //!
 //! ## Turn off
@@ -252,6 +253,10 @@ pub enum FlowError {
     StillChanging,
     #[error("another approval is not finished")]
     ApprovalPending,
+    /// An approval was closed or ended since this one was started: enter the
+    /// code again.
+    #[error("an approval was ended meanwhile: enter the code again")]
+    ApprovalStopped,
     /// A change of the words is saved and its outcome is not known: its
     /// present words and its new ones are both to be kept, which a second
     /// window says too. See [`change::resumed`].
@@ -414,6 +419,7 @@ impl FlowError {
             )
             | Self::NeedsInvite
             | Self::NeedsPhrase
+            | Self::ApprovalStopped
             | Self::NoRequest
             | Self::NotThisCode
             | Self::WordsRefused
@@ -518,10 +524,15 @@ impl Saved {
         Ok(())
     }
 
-    pub(crate) fn end_approval(&mut self, ends: impl FnOnce(&ApprovalRecord) -> bool) {
-        if self.approval.take_if(|approval| ends(approval)).is_some() {
-            self.approvals_ended += 1;
-        }
+    /// Gives the device of the approval it ended.
+    pub(crate) fn end_approval(
+        &mut self,
+        ends: impl FnOnce(&ApprovalRecord) -> bool,
+    ) -> Option<DeviceId> {
+        let ended = self.approval.take_if(|approval| ends(approval))?;
+        self.approvals_ended += 1;
+
+        Some(ended.device.device_id)
     }
 
     /// The request of an approval that was not finished, and the device it may

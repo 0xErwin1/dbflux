@@ -87,7 +87,10 @@ fn drop_left_over(host: &Host, copy: &impl CopyStore) -> Result<(), FlowError> {
             host,
             device_id,
             copy,
-            Some(Notice::JoinDropped { device_id }),
+            Some(Notice::JoinDropped {
+                account_id: None,
+                device_id,
+            }),
         )?;
     }
 
@@ -274,7 +277,10 @@ impl CompareReply {
     /// left.
     pub fn codes_differ(self, copy: &impl CopyStore) -> Result<(), FlowError> {
         let device_id = self.device.device_id;
-        let notice = Notice::JoinDropped { device_id };
+        let notice = Notice::JoinDropped {
+            account_id: None,
+            device_id,
+        };
 
         drop_unconfirmed(&self.host, device_id, copy, Some(notice))
     }
@@ -359,6 +365,7 @@ impl Finishing {
         self.host
             .drop_keys(&self.host.joining_key(self.member.device_id))?;
         let notice = Notice::JoinDropped {
+            account_id: Some(self.member.account_id),
             device_id: self.member.device_id,
         };
 

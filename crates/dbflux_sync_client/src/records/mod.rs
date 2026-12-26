@@ -3,6 +3,15 @@
 //! feed", "Revocation"). It knows no collection: a record is a header, a body
 //! in bytes, and whether it is deleted.
 //!
+//! # One worker per account
+//!
+//! An application runs the records and the flows of one account from one
+//! worker, one call after the other. A call checks what is saved and what its
+//! replica knows, and only then writes. Beside another call, a second replica
+//! of the same store may already know a revocation that the one given to
+//! [`Records::send`] does not, or a rotation may be saved between that check
+//! and the upload: the commit would then go under a key that is to be replaced.
+//!
 //! # Reading
 //!
 //! The caller keeps, next to its rows, the position of the feed up to which it

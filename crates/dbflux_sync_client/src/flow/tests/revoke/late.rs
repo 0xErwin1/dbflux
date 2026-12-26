@@ -311,3 +311,90 @@ fn a_cancel_reads_only_what_its_own_member_read() {
     assert_eq!(closed, Err(FlowError::NotMember));
     assert!(pending(&world, &laptop));
 }
+
+/// Another device revokes the target while the cancel passes it the keys: the
+/// server then refuses the wraps, or had taken them just before.
+#[test]
+fn a_cancel_overtaken_by_a_revocation_keeps_the_decision() {
+    for refused in [true, false] {
+        let (world, laptop, phone, _) = with_phone();
+        let tablet = join(&world, &laptop);
+        let target = id_of(&world, &phone);
+        let revoking = deciding(&world, &laptop, target);
+        let (keys, signer) = (tablet.keys(&world), id_of(&world, &tablet));
+        let mut done = false;
+        world.tamper(move |state, request, reply| {
+            if done || request.method != "POST" || !request.path.ends_with("/key-wraps") {
+                return reply;
+            }
+            done = true;
+            let cutoffs = state.cutoffs();
+            let op = IdentityOp::RevokeDevice {
+                device_id: target,
+                wipe: true,
+                cutoffs,
+            };
+            append_by(state, &keys, signer, op);
+            match refused {
+                true => Reply::error(422, "rejected"),
+                false => reply,
+            }
+        });
+
+        let closed = close(&world, &laptop, revoking);
+
+        assert_eq!(closed, Ok(false), "refused: {refused}");
+        assert!(pending(&world, &laptop), "refused: {refused}");
+    }
+}
+
+/// The last save of a cancel reads what was sent from what is saved then.
+#[test]
+fn a_cancel_keeps_a_decision_that_was_sent_meanwhile() {
+    let (world, laptop, phone, _) = with_phone();
+    let revoking = deciding(&world, &laptop, id_of(&world, &phone));
+    let flows = laptop.flows.clone();
+    let next = world.state().identity.head().seq + 1;
+    world.tamper(move |_, request, reply| {
+        if request.method == "POST" && request.path.ends_with("/key-wraps") {
+            let base = flows.load().unwrap();
+            let mut saved = base.clone();
+            saved.revocation.as_mut().unwrap().sent = Some(next);
+            flows.save(&base, &saved).unwrap();
+        }
+        reply
+    });
+
+    let closed = close(&world, &laptop, revoking);
+
+    assert_eq!(closed, Ok(false));
+    assert!(pending(&world, &laptop));
+}
+
+/// The decision ends the approval of the target, which counts as ended: a value
+/// of it does not take it up again once the decision is cancelled.
+#[test]
+fn an_approval_ended_by_a_decision_is_not_taken_up_after_its_cancel() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    world.tamper(
+        |_, request, reply| match request.path.ends_with("/key-wraps") {
+            true if request.method == "POST" => Reply::error(503, "busy"),
+            _ => reply,
+        },
+    );
+    adding
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap_err();
+    world.honest_again();
+    let target = laptop.host(&world).saved().unwrap().approval().unwrap().1;
+    let revoking = deciding(&world, &laptop, target);
+    assert_eq!(close(&world, &laptop, revoking), Ok(true));
+
+    let again = adding
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .map(drop);
+
+    assert_eq!(again, Err(FlowError::ApprovalStopped));
+}

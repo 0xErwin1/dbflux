@@ -140,6 +140,9 @@ impl Two {
             (other.replica(elsewhere), other.session(elsewhere)),
             (laptop.replica(world), other.session(elsewhere)),
             (other.replica(elsewhere), laptop.session(world)),
+            // Another device of the same account.
+            (laptop.replica(world), self.phone.session(world)),
+            (self.phone.replica(world), laptop.session(world)),
         ];
 
         for (at, (mut replica, mut session)) in pairs.into_iter().enumerate() {
@@ -238,10 +241,11 @@ fn an_approval_goes_on_only_with_the_members_own() {
 
         two.refuses(|replica, session| adding.run(replica, session).map(drop));
         let saved = laptop.flows.json();
-        let mut session = two.other.session(&two.elsewhere);
-        let started = approve::start(laptop.host(world), &mut session, &code).map(drop);
-        assert_eq!(started, Err(FlowError::NotMember), "{reply_kept}");
-        assert_eq!(laptop.flows.json(), saved, "{reply_kept}");
+        for mut session in [two.other.session(&two.elsewhere), two.phone.session(world)] {
+            let started = approve::start(laptop.host(world), &mut session, &code).map(drop);
+            assert_eq!(started, Err(FlowError::NotMember), "{reply_kept}");
+            assert_eq!(laptop.flows.json(), saved, "{reply_kept}");
+        }
         assert!(
             two.elsewhere
                 .server

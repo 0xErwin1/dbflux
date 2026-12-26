@@ -76,7 +76,10 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
                 return Err(FlowError::NoRequest);
             };
             let device_id = approval.device.device_id;
-            let notice = Notice::ApprovalExpired { device_id };
+            let notice = Notice::ApprovalExpired {
+                account_id: member.account_id,
+                device_id,
+            };
             end(&host, member, request_id, device_id, Some(notice))?;
 
             return Err(FlowError::Expired {
@@ -156,15 +159,16 @@ impl CompareRequest {
 /// Gives the device it was about.
 pub fn close(host: &Host) -> Result<Option<DeviceId>, FlowError> {
     let saved = host.saved()?;
-    let Some((_, device)) = saved.approval() else {
+    if saved.approval().is_none() {
         return Ok(None);
-    };
+    }
+    let mut ended = None;
     host.update_member(saved.staying()?, |state| {
-        state.end_approval(|_| true);
+        ended = state.end_approval(|_| true);
         Ok(())
     })?;
 
-    Ok(Some(device))
+    Ok(ended)
 }
 
 /// The person did not decide to revoke `device` meanwhile.
@@ -294,7 +298,7 @@ impl Adding {
     /// would take up again, and so none.
     fn require_open(&self, saved: &Saved) -> Result<(), FlowError> {
         if saved.approvals_ended != self.ended {
-            return Err(FlowError::InProgress);
+            return Err(FlowError::ApprovalStopped);
         }
 
         Ok(())
@@ -336,7 +340,7 @@ impl Adding {
                     kept = held.clone();
                 }
                 // It was closed meanwhile.
-                _ => return Err(FlowError::InProgress),
+                _ => return Err(FlowError::ApprovalStopped),
             }
             Ok(())
         })?;
@@ -382,6 +386,7 @@ impl Adding {
             });
 
         let notice = Notice::AnsweredByOther {
+            account_id: self.member.account_id,
             device_id: other.device_id,
             also,
         };
@@ -413,6 +418,7 @@ impl Adding {
             .map(|_| device.device_id);
 
         let notice = added.map(|device_id| Notice::AnsweredByOther {
+            account_id: self.member.account_id,
             device_id,
             also: None,
         });
@@ -574,6 +580,7 @@ impl Adding {
             Err(ApiError::Refused(Refusal::AlreadyExists)) => {
                 if self.host.client.enrollment_reply(reply.request_id)? != *reply {
                     let notice = Notice::AnsweredByOther {
+                        account_id: self.member.account_id,
                         device_id,
                         also: None,
                     };
@@ -591,7 +598,10 @@ impl Adding {
                 }
             }
             Err(ApiError::Refused(Refusal::NotFound)) => {
-                let notice = Notice::ApprovalExpired { device_id };
+                let notice = Notice::ApprovalExpired {
+                    account_id: self.member.account_id,
+                    device_id,
+                };
                 end(
                     &self.host,
                     self.member,

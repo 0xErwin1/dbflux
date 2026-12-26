@@ -38,7 +38,10 @@ fn a_join_that_was_dropped_at_a_start_is_told_until_it_was_shown() {
         panic!("expected the join to be dropped");
     };
 
-    let told = Notice::JoinDropped { device_id };
+    let told = Notice::JoinDropped {
+        account_id: None,
+        device_id,
+    };
     assert_eq!(notices(&world, &new), std::slice::from_ref(&told));
     assert!(matches!(
         resume(new.host(&world), &new.copy).unwrap(),
@@ -75,7 +78,11 @@ fn a_join_that_another_one_drops_is_told() {
     )
     .unwrap();
 
-    assert_eq!(notices(&world, &new), [Notice::JoinDropped { device_id }]);
+    let told = Notice::JoinDropped {
+        account_id: None,
+        device_id,
+    };
+    assert_eq!(notices(&world, &new), [told]);
     // The person who stops a join is told nothing that is not on the screen.
     second.cancel(&new.copy).unwrap();
     assert_eq!(notices(&world, &new).len(), 1);
@@ -83,7 +90,7 @@ fn a_join_that_another_one_drops_is_told() {
 
 #[test]
 fn an_abandoned_recovery_names_its_device_until_it_was_shown() {
-    let (world, _, words) = account();
+    let (world, laptop, words) = account();
     let new = Machine::default();
     let unsent = recover::start(new.host(&world), EMAIL, &words).unwrap();
     assert_eq!(unsent.abandon(&new.copy), Ok(None));
@@ -94,7 +101,10 @@ fn an_abandoned_recovery_names_its_device_until_it_was_shown() {
 
     let added = flow.abandon(&new.copy).unwrap().unwrap();
 
-    let told = Notice::RecoveryAbandoned { device_id: added };
+    let told = Notice::RecoveryAbandoned {
+        account_id: laptop.member(&world).account_id,
+        device_id: added,
+    };
     assert_eq!(notices(&world, &new), std::slice::from_ref(&told));
     shown(&world, &new, &told);
     assert_eq!(notices(&world, &new), []);
@@ -116,6 +126,7 @@ fn keys_a_recovery_could_not_open_are_told_until_they_were_shown() {
     let done = flow.run(&new.copy).unwrap();
 
     let told = Notice::KeysNotOpened {
+        account_id: done.member.account_id,
         keys: done.unopened.clone(),
     };
     assert_eq!(done.unopened.len(), 1);
@@ -165,7 +176,10 @@ fn an_expired_approval_names_its_device_until_it_was_shown() {
         };
 
         assert_eq!(error, FlowError::Expired { added: Some(added) });
-        let told = Notice::ApprovalExpired { device_id: added };
+        let told = Notice::ApprovalExpired {
+            account_id: laptop.member(&world).account_id,
+            device_id: added,
+        };
         assert_eq!(
             notices(&world, &laptop),
             std::slice::from_ref(&told),
@@ -198,6 +212,7 @@ fn an_approval_that_another_device_answered_names_the_devices() {
         .unwrap_err();
 
     let told = Notice::AnsweredByOther {
+        account_id: laptop.member(&world).account_id,
         device_id: added,
         also: None,
     };
@@ -260,7 +275,11 @@ fn a_join_ended_by_hand_after_the_reply_names_this_device() {
 
         end(&new.copy).unwrap();
 
-        let told = Notice::JoinDropped { device_id };
+        // Only a confirmed reply says which account it was.
+        let told = Notice::JoinDropped {
+            account_id: confirmed.then(|| laptop.member(&world).account_id),
+            device_id,
+        };
         assert_eq!(
             notices(&world, &new),
             std::slice::from_ref(&told),
@@ -287,7 +306,11 @@ fn a_confirmed_join_cancelled_after_a_failed_run_names_this_device() {
 
     finishing.cancel(&new.copy).unwrap();
 
-    assert_eq!(notices(&world, &new), [Notice::JoinDropped { device_id }]);
+    let told = Notice::JoinDropped {
+        account_id: Some(laptop.member(&world).account_id),
+        device_id,
+    };
+    assert_eq!(notices(&world, &new), [told]);
 }
 
 /// The caller of these gets the device back, or no reply had arrived.
@@ -311,4 +334,118 @@ fn the_other_manual_endings_leave_no_notice() {
         .unwrap();
     assert!(approve::close(&laptop.host(&world)).unwrap().is_some());
     assert_eq!(notices(&world, &laptop), []);
+}
+
+/// Keys that a member could not open are nothing to act on once it has left.
+/// A device that may be left in the account is.
+#[test]
+fn leaving_drops_what_only_mattered_to_a_member() {
+    let (world, laptop, words) = account();
+    introduce_behind(
+        &mut world.state(),
+        &laptop.keys(&world),
+        laptop.member(&world).device_id,
+        &recovery_of(&words),
+        Some(KeyCommitment::new([9; 32])),
+    );
+    let new = Machine::default();
+    drop(requesting(&world, &new));
+    resume(new.host(&world), &new.copy).unwrap();
+    let done = recover::start(new.host(&world), EMAIL, &words)
+        .unwrap()
+        .run(&new.copy)
+        .unwrap();
+    let account_id = done.member.account_id;
+    let dropped = notices(&world, &new)[0].clone();
+    assert_eq!(
+        notices(&world, &new),
+        [
+            dropped.clone(),
+            Notice::KeysNotOpened {
+                account_id,
+                keys: done.unopened
+            }
+        ]
+    );
+
+    leave::forget(new.host(&world), &new.copy)
+        .unwrap()
+        .finish(&new.copy)
+        .unwrap();
+
+    assert_eq!(notices(&world, &new), [dropped]);
+}
+
+/// The record is replaced while this window adds its device.
+#[test]
+fn an_approval_that_two_devices_used_names_both() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let before = devices(&world);
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    let flows = laptop.flows.clone();
+    let other = DeviceKeys::generate()
+        .unwrap()
+        .entry(DeviceId::new(uuid::Uuid::new_v4()));
+    let other_id = other.device_id;
+    world.tamper(move |_, request, reply| {
+        if request.method == "POST" && request.path.ends_with("/key-wraps") {
+            let base = flows.load().unwrap();
+            let mut saved = base.clone();
+            saved.approval.as_mut().unwrap().device = other.clone();
+            flows.save(&base, &saved).unwrap();
+        }
+        reply
+    });
+
+    adding
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap_err();
+
+    let mine = devices(&world)
+        .into_iter()
+        .find(|device| !before.contains(device))
+        .unwrap();
+    let told = Notice::AnsweredByOther {
+        account_id: laptop.member(&world).account_id,
+        device_id: other_id,
+        also: Some(mine),
+    };
+    assert_eq!(notices(&world, &laptop), [told]);
+}
+
+/// A reply that this device did not write, after an earlier run added.
+#[test]
+fn a_foreign_reply_is_told_with_the_device_that_was_added() {
+    let (world, laptop, _) = account();
+    let (code, mut adding) = stopped(&world, &laptop, "/key-wraps");
+    let added = laptop.host(&world).saved().unwrap().approval().unwrap().1;
+    let theirs = world
+        .state()
+        .enrolling
+        .requests
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    world
+        .state()
+        .enrolling
+        .replies
+        .insert(theirs.request_id, theirs);
+
+    let error = adding
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap_err();
+
+    assert!(
+        matches!(error, FlowError::AnsweredByOther { .. }),
+        "{code}: {error:?}"
+    );
+    let told = Notice::AnsweredByOther {
+        account_id: laptop.member(&world).account_id,
+        device_id: added,
+        also: None,
+    };
+    assert_eq!(notices(&world, &laptop), [told]);
 }

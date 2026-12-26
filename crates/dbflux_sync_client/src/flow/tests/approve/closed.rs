@@ -43,7 +43,11 @@ fn an_approval_that_was_closed_is_not_taken_up_again() {
 
         let error = run(&world, &laptop, &mut adding).unwrap_err();
 
-        assert_eq!(error, FlowError::InProgress, "ran before: {ran_before}");
+        assert_eq!(
+            error,
+            FlowError::ApprovalStopped,
+            "ran before: {ran_before}"
+        );
         assert_eq!(laptop.flows.json(), saved);
         assert_eq!(posts(&world, "/v1/identity"), added);
         assert!(world.state().enrolling.replies.is_empty());
@@ -67,7 +71,7 @@ fn an_approval_that_a_second_device_stopped_is_not_taken_up_again() {
 
     let error = run(&world, &laptop, &mut adding).unwrap_err();
 
-    assert_eq!(error, FlowError::InProgress);
+    assert_eq!(error, FlowError::ApprovalStopped);
     assert_eq!(devices(&world), added);
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }
@@ -130,10 +134,85 @@ fn a_late_failure_ends_only_its_own_approval() {
             .unwrap();
         assert!(matches!(
             saved.notices(),
-            [Notice::ApprovalExpired { device_id } | Notice::AnsweredByOther { device_id, .. }]
+            [Notice::ApprovalExpired { device_id, .. } | Notice::AnsweredByOther { device_id, .. }]
                 if *device_id == own
         ));
         let held = saved.approval();
         assert_eq!(held.map(|(_, device)| device), Some(successor_id));
     }
+}
+
+#[test]
+fn an_approval_stopped_by_closing_another_asks_for_the_code_again() {
+    let (world, laptop, _) = account();
+    let (_first, code) = requesting(&world, &Machine::default());
+    let (_second, other) = requesting(&world, &Machine::default());
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    run(
+        &world,
+        &laptop,
+        &mut comparing(&world, &laptop, &other).codes_match(),
+    )
+    .unwrap();
+    let error = run(&world, &laptop, &mut adding).unwrap_err();
+    assert_eq!(error, FlowError::ApprovalPending);
+    close(&laptop.host(&world)).unwrap().unwrap();
+
+    let error = run(&world, &laptop, &mut adding).unwrap_err();
+
+    assert_eq!(error.remedy(), Remedy::EnterAgain, "{error:?}");
+    run(
+        &world,
+        &laptop,
+        &mut comparing(&world, &laptop, &code).codes_match(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_approval_closed_while_it_runs_asks_for_the_code_again() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    let host = laptop.host(&world);
+    world.tamper(move |_, request, reply| {
+        if request.path.ends_with("/key-wraps") && request.method == "POST" {
+            close(&host).unwrap();
+        }
+        reply
+    });
+
+    let error = run(&world, &laptop, &mut adding).unwrap_err();
+
+    assert_eq!(error, FlowError::ApprovalStopped);
+    assert!(world.state().enrolling.replies.is_empty());
+}
+
+#[test]
+fn closing_names_the_device_of_the_approval_it_ended() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    run(
+        &world,
+        &laptop,
+        &mut comparing(&world, &laptop, &code).codes_match(),
+    )
+    .unwrap();
+    let flows = laptop.flows.clone();
+    let successor = DeviceKeys::generate()
+        .unwrap()
+        .entry(DeviceId::new(Uuid::new_v4()));
+    let successor_id = successor.device_id;
+    // Another window replaces the approval between the read and the save.
+    let host = stale_host(&world, &laptop, 0, move || {
+        let base = flows.load().unwrap();
+        let mut saved = base.clone();
+        saved.approval.as_mut().unwrap().device = successor.clone();
+        flows.save(&base, &saved).unwrap();
+    });
+
+    let named = close(&host).unwrap();
+
+    assert_eq!(named, Some(successor_id));
+    assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }

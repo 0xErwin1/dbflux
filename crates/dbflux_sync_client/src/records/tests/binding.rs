@@ -9,13 +9,15 @@ use crate::flow::tests::account;
 
 #[test]
 fn records_are_read_and_prepared_only_with_the_members_own() {
-    let (world, laptop, _) = two();
+    let (world, laptop, phone) = two();
     let (elsewhere, other, _) = account();
     let mut records = records(&world, &laptop);
     let pairs = [
         (other.replica(&elsewhere), other.session(&elsewhere)),
         (laptop.replica(&world), other.session(&elsewhere)),
         (other.replica(&elsewhere), laptop.session(&world)),
+        (laptop.replica(&world), phone.session(&world)),
+        (phone.replica(&world), laptop.session(&world)),
     ];
 
     for (at, (mut replica, mut session)) in pairs.into_iter().enumerate() {
@@ -41,12 +43,14 @@ fn records_are_read_and_prepared_only_with_the_members_own() {
 
 #[test]
 fn a_commit_is_sent_only_with_the_members_own() {
-    let (world, laptop, _) = two();
+    let (world, laptop, phone) = two();
     let (elsewhere, other, _) = account();
     let pairs = [
         (other.replica(&elsewhere), other.session(&elsewhere)),
         (laptop.replica(&world), other.session(&elsewhere)),
         (other.replica(&elsewhere), laptop.session(&world)),
+        (laptop.replica(&world), phone.session(&world)),
+        (phone.replica(&world), laptop.session(&world)),
     ];
 
     for (at, (mut replica, mut session)) in pairs.into_iter().enumerate() {

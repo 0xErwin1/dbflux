@@ -206,6 +206,7 @@ impl Recovering {
             self.phrase = None;
         }
         let notice = (!record.unopened.is_empty()).then(|| Notice::KeysNotOpened {
+            account_id: member.account_id,
             keys: record.unopened.clone(),
         });
         self.host.finish(member, notice)?;
@@ -226,7 +227,10 @@ impl Recovering {
         };
         let (member, added) = (record.member, record.entry.is_some());
         let added = added.then_some(member.device_id);
-        let notice = added.map(|device_id| Notice::RecoveryAbandoned { device_id });
+        let notice = added.map(|device_id| Notice::RecoveryAbandoned {
+            account_id: member.account_id,
+            device_id,
+        });
         self.drop_record(member, copy, notice)?;
 
         Ok(added)

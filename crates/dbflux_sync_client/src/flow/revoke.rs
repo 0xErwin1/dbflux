@@ -246,9 +246,9 @@ impl Revoking {
     }
 
     /// Goes on until the verified chain has the revocation. After an error, run
-    /// it again. While the person is asked about [`FlowError::KeysNotHeld`],
-    /// running it again every 20 seconds keeps the server holding the writes of
-    /// the target.
+    /// it again. A value that ended gives [`FlowError::AlreadyRevoked`]. While
+    /// the person is asked about [`FlowError::KeysNotHeld`], running it again
+    /// every 20 seconds keeps the server holding the writes of the target.
     pub fn run<S: CopyStore>(
         &mut self,
         replica: &mut Replica<S>,
@@ -256,6 +256,10 @@ impl Revoking {
     ) -> Result<Revoked, FlowError> {
         self.host.saved_for(self.member)?;
         Host::require_own(self.member, replica, session)?;
+        // Its end again would bring back what was shown and closed since.
+        if self.running.is_none() {
+            return Err(FlowError::AlreadyRevoked);
+        }
         let keys = self.host.member_keys(self.member)?;
         let mut naming = Naming {
             missing: Vec::new(),
@@ -478,6 +482,7 @@ impl Revoking {
             saved.rotation.get_or_insert_default().account(seq);
             if !unopened.is_empty() {
                 saved.tell(Notice::KeysNotOpened {
+                    account_id: self.member.account_id,
                     keys: unopened.clone(),
                 });
             }
@@ -500,7 +505,8 @@ impl Revoking {
 
     /// Cancels the revocation, if it cannot happen any more without a new run:
     /// nothing that was sent may still be stored, or the chain is past its
-    /// place. `false` if it stays saved.
+    /// place. `false` if it stays saved, also when another device revoked the
+    /// target meanwhile: [`Revoking::run`] then ends it.
     ///
     /// The target stays a device of the account, so it is first given the keys
     /// that were kept from it while the decision was saved. The decision is
@@ -518,15 +524,14 @@ impl Revoking {
             return Ok(true);
         };
         pull(replica, session)?;
-        let identity = replica.identity().ok_or(FlowError::NotMember)?;
-        let in_chain = identity.revocation(&target).is_some();
-        let head = identity.head().seq;
-        let over = |sent: Option<u64>| !in_chain && sent.is_none_or(|seq| head >= seq);
-        if !over(held.sent) {
+        if !cancellable(replica, target)?(held.sent) {
             return Ok(false);
         }
         let keys = self.host.member_keys(self.member)?;
         wrap_held_back(self.member, &keys, target, replica, session)?;
+        // Another device may have revoked the target meanwhile: no cancel then.
+        pull(replica, session)?;
+        let over = cancellable(replica, target)?;
 
         let mut stays = false;
         self.host.update_member(self.member, |saved| {
@@ -542,6 +547,19 @@ impl Revoking {
 
         Ok(!stays)
     }
+}
+
+/// By the chain of `replica`: whether it does not revoke `target` and, for an
+/// entry sent at that seq, is past its place.
+fn cancellable<S: CopyStore>(
+    replica: &Replica<S>,
+    target: DeviceId,
+) -> Result<impl Fn(Option<u64>) -> bool + use<S>, FlowError> {
+    let identity = replica.identity().ok_or(FlowError::NotMember)?;
+    let in_chain = identity.revocation(&target).is_some();
+    let head = identity.head().seq;
+
+    Ok(move |sent: Option<u64>| !in_chain && sent.is_none_or(|seq| head >= seq))
 }
 
 fn names(listed: &[SpaceKeys], key: &LostKey) -> bool {
