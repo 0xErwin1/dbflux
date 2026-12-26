@@ -47,6 +47,7 @@
 - 值前缀（`KeyValueFeatures::VALUE_PREFIX`）：`GETRANGE` 读取超过预览上限的字符串的前若干字节，并将其报告为被截断的值。
 - 可配置的流预览上限，作为一项连接设置暴露。
 - 变更：插入、更新、删除、批量操作与批量删除。`RedisCommandGenerator` 会为 set/delete、hash set/delete、list push/set/remove、set add/remove、sorted-set add/remove 以及 stream add/delete 生成 Redis 命令，用于预览与「复制为命令」。
+- 删除键或元素的命令（`DEL`, `UNLINK`, `GETDEL`, `HDEL`, `HGETDEL`, `SREM`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `LREM`, `LTRIM`, `XDEL`, `XDELEX`, `XTRIM`, `JSON.DEL`, `JSON.FORGET`, `XACKDEL`, `JSON.CLEAR`, `JSON.ARRTRIM`, `TS.DEL`, `CF.DEL`）在 MCP 策略和环境规则中被归类为破坏性操作，控制台会在执行前请求确认。弹出命令（`LPOP`、`SPOP`、`ZPOPMIN` 等）和其他变更操作归类为写入。
 - 结果的 JSON 导出（`EXPORT_JSON`）。
 - 整体负载读取的大小闸门：当请求带有字节预算时，字符串/JSON 值会在 `GET` 之前先用 `STRLEN` 探测，超大的值会返回一个带真实大小的占位符，而不是传输整个负载；集合类型不受影响，触及获取上限的流读取会把自己报告为被截断。
 - 离线 RDB 转储分析（`DumpAnalyzer`）：无需连接服务器即可逐键扫描 `.rdb` 文件，以 I/O 速度流式读取该文件，内存占用平稳（键值从不解码，只取键名与值类型）。报告内容包括键总数、按类型的分布、最大的 500 个键，以及按前缀的大小汇总。所报告的大小是**每个键在磁盘上的序列化大小**，而不是它在 Redis 活动内存中的占用 —— 分配器开销与内存编码方式会让这两个数字不一致。
