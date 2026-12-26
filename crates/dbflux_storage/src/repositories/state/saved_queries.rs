@@ -648,4 +648,39 @@ mod tests {
             ("name".into(), "SELECT 2".into())
         );
     }
+
+    #[test]
+    fn a_copy_read_before_a_move_to_a_folder_does_not_undo_it() {
+        let runtime = crate::bootstrap::StorageRuntime::in_memory().expect("runtime");
+        let repo = runtime.saved_queries();
+        let read = SavedQueryDto::new("name".into(), "SELECT 1".into(), None);
+        repo.insert(&read).expect("insert");
+        repo.create_folder(&SavedQueryFolderDto {
+            id: "folder".into(),
+            parent_id: None,
+            name: "f".into(),
+            position: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .expect("folder");
+
+        let mut moved = read.clone();
+        moved.folder_id = Some("folder".into());
+        assert!(repo.update_if_unchanged(&read, &moved).expect("move"));
+
+        let mut stale = read.clone();
+        stale.name = "stale".into();
+        assert!(
+            !repo
+                .update_if_unchanged(&read, &stale)
+                .expect("stale write")
+        );
+
+        let stored = repo.get(&read.id).expect("get").expect("row");
+        assert_eq!(
+            (stored.name, stored.folder_id),
+            ("name".into(), Some("folder".into()))
+        );
+    }
 }

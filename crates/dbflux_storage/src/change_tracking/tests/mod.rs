@@ -3,6 +3,7 @@ use super::*;
 
 mod apply;
 mod kinds;
+mod lives;
 use crate::bootstrap::StorageRuntime;
 use crate::migrations::{Migration, MigrationError, MigrationRegistry};
 use crate::repositories::snp_snippets::{SnippetDraft, SnippetRepo};

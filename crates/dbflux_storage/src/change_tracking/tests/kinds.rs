@@ -228,6 +228,8 @@ fn forgetting_drops_versions_and_deletes_and_records_the_rows_as_new() {
         fixture.tracking.enabled().expect("enabled")[0].generation,
         2
     );
+    let kept = fixture.state(QUERY, &query.id);
+    assert_eq!(kept.change_counter, 2);
 }
 
 #[test]
@@ -370,4 +372,15 @@ fn every_tracked_column_exists_after_all_migrations() {
             );
         }
     }
+}
+
+/// An older build fails on a collection it does not know, unless the format
+/// tells it to leave tracking alone.
+#[test]
+fn a_new_kind_raises_the_format() {
+    assert_eq!(
+        (FORMAT, SyncCollection::ALL.map(SyncCollection::name)),
+        (2, ["saved_sql_query", "snippet"]),
+        "raise FORMAT together with the collections, and give the upgrade from the old one"
+    );
 }

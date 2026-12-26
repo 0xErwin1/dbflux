@@ -1,6 +1,8 @@
 //! Writes one [`RemoteBatch`] inside the caller's transaction, with the
 //! tracking triggers silenced.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{RecordContent, RemoteBatch, RemoteOp, SyncCollection};
@@ -67,47 +69,114 @@ fn check(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
         });
     }
 
+    let enabled_space: String =
+        conn.query_row("SELECT space_id FROM syn_meta", [], |row| row.get(0))?;
+    if enabled_space != batch.space_id {
+        return Err(StorageError::TrackingSpaceMismatch {
+            enabled: enabled_space,
+            requested: batch.space_id.clone(),
+        });
+    }
+
+    require_single_targets(&batch.operations)?;
+
     let enabled = super::enabled_collections(conn)?;
-    let require = |collection: SyncCollection| {
-        if enabled.iter().any(|kind| kind.collection == collection) {
-            Ok(())
-        } else {
-            Err(StorageError::TrackingOff {
-                collection: collection.name(),
-            })
-        }
-    };
-
     for operation in &batch.operations {
-        let (collection, ids, version) = match operation {
-            RemoteOp::Put {
-                id,
-                version,
-                content,
-                ..
-            } => (content.collection(), [Some(id), None], Some(*version)),
-            RemoteOp::Delete {
-                collection,
-                id,
-                version,
-            } => (*collection, [Some(id), None], Some(*version)),
-            RemoteOp::Rename {
-                collection,
-                from,
-                to,
-            } => (*collection, [Some(from), Some(to)], None),
-            RemoteOp::Add { id, content, .. } => (content.collection(), [Some(id), None], None),
-            RemoteOp::RenameBuiltIn { .. } => (SyncCollection::Snippet, [None, None], None),
-        };
+        let (collection, id, taken) = operation.targets();
 
-        require(collection)?;
+        if !enabled.iter().any(|kind| kind.collection == collection) {
+            return Err(StorageError::TrackingOff {
+                collection: collection.name(),
+            });
+        }
 
-        for id in ids.into_iter().flatten() {
-            check_record(conn, batch, collection, id, version)?;
+        match operation {
+            RemoteOp::Put { version, .. } => {
+                check_record(conn, batch, collection, id, Some(*version))?;
+                require_state(conn, collection, id)?;
+            }
+            RemoteOp::Delete { version, .. } => {
+                check_record(conn, batch, collection, id, Some(*version))?;
+            }
+            RemoteOp::Rename { .. } => {
+                check_record(conn, batch, collection, id, None)?;
+                if let Some(taken) = taken {
+                    check_record(conn, batch, collection, taken, None)?;
+                }
+                if is_put(&batch.operations, collection, taken) {
+                    require_state(conn, collection, id)?;
+                }
+            }
+            RemoteOp::Add { .. } => check_record(conn, batch, collection, id, None)?,
+            RemoteOp::RenameBuiltIn { .. } => {}
         }
     }
 
     Ok(())
+}
+
+fn require_single_targets(operations: &[RemoteOp]) -> Result<(), StorageError> {
+    let mut targets = HashSet::new();
+    let mut renamed_to = HashSet::new();
+
+    for operation in operations {
+        let (collection, id, taken) = operation.targets();
+        let follows_rename =
+            matches!(operation, RemoteOp::Put { .. }) && renamed_to.remove(&(collection, id));
+
+        for id in std::iter::once(id).chain(taken) {
+            if !follows_rename && !targets.insert((collection, id)) {
+                return Err(StorageError::Data(format!(
+                    "{} {id} is the target of two operations",
+                    collection.name()
+                )));
+            }
+        }
+
+        renamed_to.extend(taken.map(|taken| (collection, taken)));
+    }
+
+    Ok(())
+}
+
+fn is_put(operations: &[RemoteOp], collection: SyncCollection, id: Option<&str>) -> bool {
+    operations.iter().any(|operation| {
+        matches!(operation, RemoteOp::Put { .. })
+            && id.is_some_and(|id| operation.targets() == (collection, id, None))
+    })
+}
+
+/// An item that is stored but not tracked may hold what was never synced.
+fn require_state(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+) -> Result<(), StorageError> {
+    if super::record_state(conn, collection, id)?.is_none() && row_exists(conn, collection, id)? {
+        return Err(StorageError::Data(format!(
+            "{} {id} has no tracking state, so it is not overwritten",
+            collection.name()
+        )));
+    }
+
+    Ok(())
+}
+
+fn row_exists(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+) -> Result<bool, StorageError> {
+    let definition = collection.definition();
+
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE {} = ?1)",
+            definition.table, definition.id_column
+        ),
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 fn check_record(
@@ -125,12 +194,7 @@ fn check_record(
         return Ok(());
     };
 
-    let resolved = batch.resolved.iter().any(|change| {
-        change.collection == collection
-            && change.record_id == id
-            && change.change_counter == state.change_counter
-    });
-    if state.dirty && !resolved {
+    if state.dirty && !is_resolved(conn, batch, collection, id, state.change_counter)? {
         return Err(StorageError::UnsyncedChange {
             collection: collection.name(),
             id: id.to_string(),
@@ -145,6 +209,25 @@ fn check_record(
             applied: state.synced_version,
         }),
         _ => Ok(()),
+    }
+}
+
+fn is_resolved(
+    conn: &Connection,
+    batch: &RemoteBatch,
+    collection: SyncCollection,
+    id: &str,
+    change_counter: i64,
+) -> Result<bool, StorageError> {
+    let read = batch.resolved.iter().find(|change| {
+        change.collection == collection
+            && change.record_id == id
+            && change.change_counter == change_counter
+    });
+
+    match read {
+        Some(change) => super::is_of_this_life(conn, change),
+        None => Ok(false),
     }
 }
 
@@ -209,7 +292,7 @@ fn store(conn: &Connection, id: &str, content: &RecordContent) -> Result<(), Sto
 }
 
 fn store_snippet(conn: &Connection, id: &str, draft: &SnippetDraft) -> Result<(), StorageError> {
-    let draft = validate(draft).map_err(|error| StorageError::Data(error.to_string()))?;
+    let draft = storable(id, draft)?;
     require_free_prefix(conn, id, &draft.language, &draft.prefix)?;
 
     conn.execute(
@@ -228,6 +311,10 @@ fn store_snippet(conn: &Connection, id: &str, draft: &SnippetDraft) -> Result<()
         ],
     )?;
     Ok(())
+}
+
+fn storable(id: &str, draft: &SnippetDraft) -> Result<SnippetDraft, StorageError> {
+    validate(draft).map_err(|error| StorageError::Data(format!("snippet {id}: {error}")))
 }
 
 fn require_free_prefix(
@@ -262,16 +349,7 @@ fn add(
     local_values_of: Option<&str>,
 ) -> Result<(), StorageError> {
     let collection = content.collection();
-    let definition = collection.definition();
-    let exists: bool = conn.query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM {} WHERE {} = ?1)",
-            definition.table, definition.id_column
-        ),
-        [id],
-        |row| row.get(0),
-    )?;
-    if exists {
+    if row_exists(conn, collection, id)? {
         return Err(StorageError::Data(format!(
             "{} {id} already exists",
             collection.name()
@@ -326,6 +404,17 @@ fn rename(
         )));
     }
 
+    // The counter passes the one of the state it replaces, so that a change read
+    // for that one does not settle this item.
+    conn.execute(
+        "UPDATE syn_records
+         SET synced_version = 0, dirty = 1,
+             change_counter = MAX(change_counter, COALESCE(
+                 (SELECT change_counter + 1 FROM syn_records
+                  WHERE collection = ?1 AND record_id = ?3), 0))
+         WHERE collection = ?1 AND record_id = ?2",
+        [collection.name(), from, to],
+    )?;
     conn.execute(
         "DELETE FROM syn_records WHERE collection = ?1 AND record_id = ?2",
         [collection.name(), to],
@@ -338,23 +427,32 @@ fn rename(
 }
 
 fn rename_built_in(conn: &Connection, id: &str, prefix: &str) -> Result<(), StorageError> {
-    let language: Option<String> = conn
+    let stored: Option<SnippetDraft> = conn
         .query_row(
-            "SELECT language FROM snp_snippets WHERE id = ?1 AND builtin_key IS NOT NULL",
+            "SELECT name, language, body FROM snp_snippets
+             WHERE id = ?1 AND builtin_key IS NOT NULL",
             [id],
-            |row| row.get(0),
+            |row| {
+                Ok(SnippetDraft {
+                    name: row.get(0)?,
+                    prefix: prefix.to_string(),
+                    language: row.get(1)?,
+                    body: row.get(2)?,
+                })
+            },
         )
         .optional()?;
-    let Some(language) = language else {
+    let Some(stored) = stored else {
         return Err(StorageError::Data(format!(
             "snippet {id} is not a built-in one"
         )));
     };
 
-    require_free_prefix(conn, id, &language, prefix)?;
+    let renamed = storable(id, &stored)?;
+    require_free_prefix(conn, id, &renamed.language, &renamed.prefix)?;
     conn.execute(
         "UPDATE snp_snippets SET prefix = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, prefix, now_millis()],
+        params![id, renamed.prefix, now_millis()],
     )?;
     Ok(())
 }

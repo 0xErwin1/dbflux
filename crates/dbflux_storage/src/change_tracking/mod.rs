@@ -14,7 +14,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 pub use self::collections::SyncCollection;
 use self::collections::Trigger;
 pub use self::records::{
-    EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp, SavedQueryContent,
+    EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp,
+    SavedQueryContent, Snapshot,
 };
 use crate::error::StorageError;
 
@@ -33,7 +34,8 @@ CREATE TABLE syn_meta (
 
 CREATE TABLE syn_kinds (
     collection TEXT    NOT NULL PRIMARY KEY,
-    generation INTEGER NOT NULL
+    generation INTEGER NOT NULL,
+    life       INTEGER NOT NULL
 );
 
 CREATE TABLE syn_records (
@@ -54,9 +56,10 @@ ALTER TABLE syn_meta ADD COLUMN format INTEGER NOT NULL DEFAULT 2;
 ALTER TABLE syn_meta ADD COLUMN feed_position INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE syn_kinds (
     collection TEXT    NOT NULL PRIMARY KEY,
-    generation INTEGER NOT NULL
+    generation INTEGER NOT NULL,
+    life       INTEGER NOT NULL
 );
-INSERT INTO syn_kinds VALUES ('saved_sql_query', 0), ('snippet', 0);
+INSERT INTO syn_kinds VALUES ('saved_sql_query', 0, random()), ('snippet', 0, random());
 ";
 
 /// A record with local changes that have not been synced.
@@ -69,6 +72,9 @@ pub struct PendingChange {
     pub deleted: bool,
     /// Grows on every tracked change of the record.
     pub change_counter: i64,
+    /// Drawn anew each time the collection is enabled or forgotten, so that a
+    /// change read before matches nothing.
+    life: i64,
 }
 
 /// Access to the change tracking state over its own database connection.
@@ -113,7 +119,8 @@ impl ChangeTracking {
         }
 
         let added = tx.execute(
-            "INSERT OR IGNORE INTO syn_kinds (collection, generation) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO syn_kinds (collection, generation, life)
+             VALUES (?1, ?2, random())",
             params![collection.name(), generation],
         )?;
 
@@ -170,7 +177,7 @@ impl ChangeTracking {
         }
 
         let tracked = tx.execute(
-            "UPDATE syn_kinds SET generation = ?2 WHERE collection = ?1",
+            "UPDATE syn_kinds SET generation = ?2, life = random() WHERE collection = ?1",
             params![collection.name(), generation],
         )?;
         if tracked == 0 {
@@ -201,32 +208,31 @@ impl ChangeTracking {
         enabled_collections(&self.conn)
     }
 
-    /// The records with unsynced changes, empty while tracking is off.
-    pub fn pending(&self) -> Result<Vec<PendingChange>, StorageError> {
-        if !is_on(&self.conn)? {
-            return Ok(Vec::new());
+    /// The items of the tracked collections and their unsynced changes, read
+    /// in one transaction: the content of a change is the one it counts, so an
+    /// edit made meanwhile is not acknowledged with it. Empty while tracking is
+    /// off.
+    pub fn snapshot(&self) -> Result<Snapshot, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+
+        if !is_on(&tx)? {
+            return Ok(Snapshot::default());
         }
 
-        let mut statement = self.conn.prepare(
-            "SELECT collection, record_id, synced_version, deleted, change_counter
-             FROM syn_records JOIN syn_meta USING (space_id)
-             WHERE dirty = 1
-             ORDER BY collection, record_id",
-        )?;
+        let mut items = Vec::new();
+        for enabled in enabled_collections(&tx)? {
+            items.extend(records::read(&tx, enabled.collection)?);
+        }
 
-        let changes = statement
-            .query_map([], |row| {
-                Ok(PendingChange {
-                    collection: collection_at(row, 0)?,
-                    record_id: row.get(1)?,
-                    synced_version: row.get(2)?,
-                    deleted: row.get(3)?,
-                    change_counter: row.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Snapshot {
+            items,
+            pending: pending_changes(&tx)?,
+        })
+    }
 
-        Ok(changes)
+    #[cfg(test)]
+    fn pending(&self) -> Result<Vec<PendingChange>, StorageError> {
+        Ok(self.snapshot()?.pending)
     }
 
     /// The state of one record, `None` if it is not tracked.
@@ -271,7 +277,7 @@ impl ChangeTracking {
     pub fn mark_synced(&self, change: &PendingChange, version: i64) -> Result<(), StorageError> {
         let tx = immediate(&self.conn)?;
 
-        let updated = if is_on(&tx)? {
+        let updated = if is_on(&tx)? && is_of_this_life(&tx, change)? {
             tx.execute(
                 "UPDATE syn_records
                  SET synced_version = MAX(synced_version, ?1),
@@ -420,6 +426,39 @@ fn enabled_collections(conn: &Connection) -> Result<Vec<EnabledCollection>, Stor
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(enabled)
+}
+
+fn pending_changes(conn: &Connection) -> Result<Vec<PendingChange>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT collection, record_id, synced_version, deleted, change_counter, life
+         FROM syn_records JOIN syn_meta USING (space_id) JOIN syn_kinds USING (collection)
+         WHERE dirty = 1
+         ORDER BY collection, record_id",
+    )?;
+
+    let changes = statement
+        .query_map([], |row| {
+            Ok(PendingChange {
+                collection: collection_at(row, 0)?,
+                record_id: row.get(1)?,
+                synced_version: row.get(2)?,
+                deleted: row.get(3)?,
+                change_counter: row.get(4)?,
+                life: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(changes)
+}
+
+/// Whether `change` was read in the current life of its collection.
+fn is_of_this_life(conn: &Connection, change: &PendingChange) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM syn_kinds WHERE collection = ?1 AND life = ?2)",
+        params![change.collection.name(), change.life],
+        |row| row.get(0),
+    )?)
 }
 
 fn record_state(

@@ -1,7 +1,10 @@
 //! The tracked collections and the triggers generated from their definitions.
 
 /// A collection of synced items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// A new one raises the `FORMAT` of the tracking tables: an older build fails on
+/// a collection it does not know, and leaves a newer format alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SyncCollection {
     SavedSqlQuery,
     Snippet,

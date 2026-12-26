@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::bootstrap::StorageRuntime;
+use crate::bootstrap::backup::{discard_partial, publish};
 use crate::error::StorageError;
 use crate::test_support;
 
@@ -112,4 +113,76 @@ fn a_failed_backup_leaves_no_file() {
         .expect_err("damaged source");
 
     assert_eq!(entries(dir.path()), Vec::<String>::new());
+}
+
+#[test]
+fn a_backup_never_creates_the_database_it_copies() {
+    let runtime = seeded();
+    std::fs::remove_file(runtime.dbflux_db_path()).expect("remove the database");
+    let dir = tempfile::tempdir().expect("dir");
+
+    runtime
+        .backup_to(&dir.path().join("backup.db"))
+        .expect_err("nothing to copy");
+
+    assert!(!runtime.dbflux_db_path().exists());
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+}
+
+#[test]
+fn a_copy_of_something_else_does_not_get_the_name() {
+    let dir = tempfile::tempdir().expect("dir");
+    let runtime = seeded();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = runtime.dbflux_db_path().as_os_str().to_owned();
+        file.push(suffix);
+        if let Err(error) = std::fs::remove_file(file) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+    std::fs::write(runtime.dbflux_db_path(), "").expect("an empty file in its place");
+
+    let error = runtime
+        .backup_to(&dir.path().join("backup.db"))
+        .expect_err("not a database of DBFlux");
+
+    assert!(matches!(error, StorageError::Data(_)), "{error}");
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+}
+
+#[test]
+fn discarding_a_partial_copy_takes_its_journal() {
+    let dir = tempfile::tempdir().expect("dir");
+    let partial = dir.path().join(".backup.partial");
+    std::fs::write(&partial, "half").expect("partial");
+    std::fs::write(dir.path().join(".backup.partial-journal"), "half").expect("journal");
+
+    discard_partial(&partial);
+
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+}
+
+fn no_hard_links(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::PermissionDenied.into())
+}
+
+#[test]
+fn a_copy_gets_its_name_without_hard_links_and_replaces_no_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let partial = dir.path().join(".partial");
+    let destination = dir.path().join("backup.db");
+    std::fs::write(&partial, "copy").expect("partial");
+    std::fs::write(&destination, "precious").expect("existing");
+
+    let error = publish(&partial, &destination, no_hard_links).expect_err("taken");
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        std::fs::read_to_string(&destination).expect("read"),
+        "precious"
+    );
+
+    std::fs::remove_file(&destination).expect("free the name");
+    publish(&partial, &destination, no_hard_links).expect("publish");
+    assert_eq!(std::fs::read_to_string(&destination).expect("read"), "copy");
+    assert_eq!(entries(dir.path()), ["backup.db"]);
 }

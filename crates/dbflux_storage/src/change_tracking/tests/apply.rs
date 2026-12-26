@@ -4,7 +4,7 @@ use super::*;
 
 const PROFILE: &str = "0196a000-0000-7000-8000-0000000000aa";
 
-fn query_content(name: &str, sql: &str) -> RecordContent {
+pub(super) fn query_content(name: &str, sql: &str) -> RecordContent {
     RecordContent::SavedSqlQuery(SavedQueryContent {
         name: name.into(),
         sql: sql.into(),
@@ -13,7 +13,7 @@ fn query_content(name: &str, sql: &str) -> RecordContent {
     })
 }
 
-fn snippet_content(name: &str, prefix: &str, body: &str) -> RecordContent {
+pub(super) fn snippet_content(name: &str, prefix: &str, body: &str) -> RecordContent {
     RecordContent::Snippet(SnippetDraft {
         name: name.into(),
         prefix: prefix.into(),
@@ -22,7 +22,7 @@ fn snippet_content(name: &str, prefix: &str, body: &str) -> RecordContent {
     })
 }
 
-fn put(id: &str, version: i64, content: RecordContent) -> RemoteOp {
+pub(super) fn put(id: &str, version: i64, content: RecordContent) -> RemoteOp {
     RemoteOp::Put {
         id: id.into(),
         version,
@@ -31,7 +31,7 @@ fn put(id: &str, version: i64, content: RecordContent) -> RemoteOp {
     }
 }
 
-fn upload(id: &str, version: i64, content: RecordContent) -> RemoteOp {
+pub(super) fn upload(id: &str, version: i64, content: RecordContent) -> RemoteOp {
     RemoteOp::Put {
         id: id.into(),
         version,
@@ -41,24 +41,29 @@ fn upload(id: &str, version: i64, content: RecordContent) -> RemoteOp {
 }
 
 impl Fixture {
-    fn apply(&self, feed_position: i64, operations: Vec<RemoteOp>) -> Result<(), StorageError> {
+    pub(super) fn apply(
+        &self,
+        feed_position: i64,
+        operations: Vec<RemoteOp>,
+    ) -> Result<(), StorageError> {
         self.resolve(feed_position, operations, Vec::new())
     }
 
-    fn resolve(
+    pub(super) fn resolve(
         &self,
         feed_position: i64,
         operations: Vec<RemoteOp>,
         resolved: Vec<PendingChange>,
     ) -> Result<(), StorageError> {
         self.tracking.apply(&RemoteBatch {
+            space_id: "space-a".into(),
             feed_position,
             operations,
             resolved,
         })
     }
 
-    fn contents(&self, collection: SyncCollection, id: &str) -> Option<RecordContent> {
+    pub(super) fn contents(&self, collection: SyncCollection, id: &str) -> Option<RecordContent> {
         self.tracking
             .rows(collection)
             .expect("rows")
@@ -67,7 +72,7 @@ impl Fixture {
             .map(|record| record.content)
     }
 
-    fn state(&self, collection: SyncCollection, id: &str) -> RecordState {
+    pub(super) fn state(&self, collection: SyncCollection, id: &str) -> RecordState {
         self.tracking
             .state(collection, id)
             .expect("state")
@@ -96,7 +101,7 @@ impl Fixture {
         dto
     }
 
-    fn placement(&self, id: &str) -> (Option<String>, Option<String>) {
+    pub(super) fn placement(&self, id: &str) -> (Option<String>, Option<String>) {
         let dto = self.queries.get(id).expect("get").expect("row");
         (dto.connection_id, dto.folder_id)
     }
@@ -621,7 +626,7 @@ fn an_invalid_incoming_snippet_is_refused() {
 
     assert_eq!(
         error.expect_err("invalid").to_string(),
-        "storage data error: a snippet needs a prefix"
+        "storage data error: snippet s: a snippet needs a prefix"
     );
     assert_eq!(fixture.tracking.rows(SNIPPET).expect("rows"), Vec::new());
 }
@@ -653,4 +658,277 @@ fn an_operation_on_a_missing_or_taken_item_is_an_error() {
     }
     assert_eq!(fixture.marked(), vec![change(QUERY, &query.id, false)]);
     assert_eq!(fixture.tracking.rows(QUERY).expect("rows").len(), 1);
+}
+
+#[test]
+fn a_batch_of_another_space_is_refused() {
+    let fixture = Fixture::new();
+    fixture.enable("space-b").expect("enable");
+
+    let error = fixture.apply(500, vec![put("q", 1, query_content("f", "f"))]);
+
+    assert!(
+        matches!(&error, Err(StorageError::TrackingSpaceMismatch { enabled, requested })
+            if enabled == "space-b" && requested == "space-a"),
+        "{error:?}"
+    );
+    assert_eq!(fixture.tracking.rows(QUERY).expect("rows"), Vec::new());
+    assert_eq!(fixture.tracking.feed_position().expect("position"), 0);
+}
+
+fn delete(collection: SyncCollection, id: &str, version: i64) -> RemoteOp {
+    RemoteOp::Delete {
+        collection,
+        id: id.into(),
+        version,
+    }
+}
+
+fn rename(collection: SyncCollection, from: &str, to: &str) -> RemoteOp {
+    RemoteOp::Rename {
+        collection,
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+fn add(id: &str, content: RecordContent) -> RemoteOp {
+    RemoteOp::Add {
+        id: id.into(),
+        content,
+        local_values_of: None,
+    }
+}
+
+#[test]
+fn an_id_is_the_target_of_one_operation_only() {
+    let content = |text: &str| query_content(text, text);
+    let built_in = |prefix: &str| RemoteOp::RenameBuiltIn {
+        id: BUILT_IN_ID.into(),
+        prefix: prefix.into(),
+    };
+    let batches = [
+        vec![put("q", 3, content("v3")), delete(QUERY, "q", 3)],
+        vec![put("q", 3, content("v3")), put("q", 3, content("v2"))],
+        vec![
+            upload("q", 3, content("merged")),
+            put("q", 3, content("v3")),
+        ],
+        vec![add("n", content("copy")), put("n", 1, content("remote"))],
+        vec![add("n", content("copy")), delete(QUERY, "n", 1)],
+        vec![put("z", 1, content("z")), rename(QUERY, "a", "z")],
+        vec![
+            rename(QUERY, "a", "z"),
+            put("z", 1, content("z")),
+            put("z", 1, content("z")),
+        ],
+        vec![rename(QUERY, "a", "z"), delete(QUERY, "a", 1)],
+        vec![built_in("one"), built_in("two")],
+    ];
+
+    for operations in batches {
+        let fixture = Fixture::enabled();
+        fixture.sql("INSERT INTO st_saved_queries (id, name, sql) VALUES ('a', 'a', 'a')");
+        fixture.settle();
+        let rows = fixture.tracking.rows(QUERY).expect("rows");
+
+        let error = fixture.apply(9, operations.clone());
+
+        assert!(
+            matches!(error, Err(StorageError::Data(_))),
+            "{operations:?}: {error:?}"
+        );
+        assert_eq!(fixture.tracking.rows(QUERY).expect("rows"), rows);
+        assert_eq!(fixture.tracking.feed_position().expect("position"), 0);
+    }
+}
+
+#[test]
+fn a_rename_to_itself_is_refused() {
+    let fixture = Fixture::enabled();
+    let query = fixture.query();
+
+    let error = fixture.resolve(
+        1,
+        vec![rename(QUERY, &query.id, &query.id)],
+        fixture.pending(),
+    );
+
+    assert!(matches!(error, Err(StorageError::Data(_))), "{error:?}");
+    assert_eq!(fixture.marked(), vec![change(QUERY, &query.id, false)]);
+}
+
+#[test]
+fn an_item_without_a_state_is_not_overwritten() {
+    let content = query_content("remote", "remote");
+    for operations in [
+        vec![put("q", 1, content.clone())],
+        vec![rename(QUERY, "q", "theirs"), put("theirs", 1, content)],
+    ] {
+        let fixture = Fixture::enabled();
+        fixture.sql(
+            "INSERT INTO st_saved_queries (id, name, sql) VALUES ('q', 'local', 'local');
+             DELETE FROM syn_records",
+        );
+        let rows = fixture.tracking.rows(QUERY).expect("rows");
+
+        let error = fixture.apply(1, operations);
+
+        assert!(matches!(error, Err(StorageError::Data(_))), "{error:?}");
+        assert_eq!(fixture.tracking.rows(QUERY).expect("rows"), rows);
+    }
+}
+
+#[test]
+fn a_renamed_item_starts_at_version_zero_of_the_account_id() {
+    let fixture = Fixture::enabled();
+    let query = fixture.query();
+    fixture
+        .tracking
+        .mark_synced(&fixture.pending()[0], 9)
+        .expect("acknowledge");
+
+    fixture
+        .apply(
+            1,
+            vec![
+                rename(QUERY, &query.id, "acct"),
+                put("acct", 5, query_content("x", "x")),
+            ],
+        )
+        .expect("rename");
+    assert_eq!(fixture.state(QUERY, "acct").synced_version, 5);
+    fixture
+        .apply(2, vec![put("acct", 6, query_content("y", "y"))])
+        .expect("the next version of the account");
+
+    fixture
+        .apply(3, vec![rename(QUERY, "acct", "new")])
+        .expect("rename alone");
+    assert_eq!(fixture.state(QUERY, "new").synced_version, 0);
+    assert_eq!(fixture.marked(), vec![change(QUERY, "new", false)]);
+}
+
+#[test]
+fn a_rename_does_not_settle_a_delete_read_for_the_id_it_takes() {
+    let fixture = Fixture::enabled();
+    fixture.sql(
+        "INSERT INTO st_saved_queries (id, name, sql) VALUES ('acct', 'a', 'a'), ('local', 'l', 'l')",
+    );
+    fixture.settle();
+    fixture.sql("DELETE FROM st_saved_queries WHERE id = 'acct'");
+    let delete_read = fixture.pending();
+
+    fixture
+        .resolve(1, vec![rename(QUERY, "local", "acct")], fixture.pending())
+        .expect("rename");
+    fixture
+        .tracking
+        .mark_synced(&delete_read[0], 2)
+        .expect("acknowledge");
+
+    assert_eq!(fixture.marked(), vec![change(QUERY, "acct", false)]);
+}
+
+#[test]
+fn a_rename_checks_the_id_it_takes() {
+    let fixture = Fixture::enabled();
+    fixture.sql("INSERT INTO st_saved_queries (id, name, sql) VALUES ('acct', 'a', 'a')");
+    fixture.settle();
+    fixture.sql("DELETE FROM st_saved_queries");
+    let local = fixture.query();
+    let resolved = fixture
+        .pending()
+        .into_iter()
+        .filter(|change| change.record_id == local.id)
+        .collect();
+
+    let error = fixture.resolve(1, vec![rename(QUERY, &local.id, "acct")], resolved);
+
+    assert!(
+        matches!(&error, Err(StorageError::UnsyncedChange { id, .. }) if id == "acct"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn the_prefix_of_a_built_in_is_validated() {
+    let fixture = Fixture::enabled();
+    let prefix = fixture.built_in_prefix();
+    let rename_to = |prefix: &str| RemoteOp::RenameBuiltIn {
+        id: BUILT_IN_ID.into(),
+        prefix: prefix.into(),
+    };
+
+    for invalid in ["", "  "] {
+        let error = fixture.apply(1, vec![rename_to(invalid)]);
+        let message = error.expect_err("refused").to_string();
+        assert!(message.contains(BUILT_IN_ID), "{message}");
+    }
+    assert_eq!(fixture.built_in_prefix(), prefix);
+
+    fixture.apply(1, vec![rename_to(" xy ")]).expect("trimmed");
+    assert_eq!(fixture.built_in_prefix(), "xy");
+}
+
+#[test]
+fn a_pending_put_or_add_is_not_settled_by_an_earlier_acknowledgement() {
+    let fixture = Fixture::enabled();
+    fixture.sql("INSERT INTO st_saved_queries (id, name, sql) VALUES ('q', 'n', 's')");
+    let read = fixture.pending();
+
+    fixture
+        .resolve(
+            1,
+            vec![upload("q", 1, query_content("merged", "merged"))],
+            read.clone(),
+        )
+        .expect("merge");
+    fixture
+        .tracking
+        .mark_synced(&read[0], 2)
+        .expect("acknowledge");
+    assert_eq!(fixture.marked(), vec![change(QUERY, "q", false)]);
+
+    fixture.settle();
+    fixture.sql("DELETE FROM st_saved_queries");
+    let delete_read = fixture.pending();
+    fixture.settle();
+    fixture
+        .apply(2, vec![add("q", query_content("again", "again"))])
+        .expect("add");
+    fixture
+        .tracking
+        .mark_synced(&delete_read[0], 3)
+        .expect("acknowledge");
+    assert_eq!(fixture.marked(), vec![change(QUERY, "q", false)]);
+
+    fixture
+        .apply(3, vec![add("new", query_content("new", "new"))])
+        .expect("add");
+    assert_eq!(fixture.state(QUERY, "new").change_counter, 1);
+}
+
+#[test]
+fn a_deleted_snippet_frees_its_prefix_for_an_earlier_operation() {
+    let fixture = Fixture::enabled();
+    fixture
+        .apply(1, vec![put("a", 1, snippet_content("a", "one", "a"))])
+        .expect("insert");
+
+    fixture
+        .apply(
+            2,
+            vec![
+                put("b", 1, snippet_content("b", "one", "b")),
+                delete(SNIPPET, "a", 2),
+            ],
+        )
+        .expect("the prefix moves");
+
+    assert_eq!(fixture.contents(SNIPPET, "a"), None);
+    assert_eq!(
+        fixture.contents(SNIPPET, "b"),
+        Some(snippet_content("b", "one", "b"))
+    );
 }

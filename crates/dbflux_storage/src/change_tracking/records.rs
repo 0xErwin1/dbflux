@@ -55,7 +55,16 @@ pub struct EnabledCollection {
     pub generation: i64,
 }
 
-/// One write of [`super::ChangeTracking::apply`].
+/// The tracked items and their unsynced changes, as of one moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub items: Vec<Record>,
+    pub pending: Vec<PendingChange>,
+}
+
+/// One write of [`super::ChangeTracking::apply`]. An id is the target of one
+/// operation of a batch only, except that a `Put` may follow the `Rename` that
+/// gave an item that id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteOp {
     /// Stores `content` under `id` as of the feed's `version`, inserting or
@@ -73,7 +82,8 @@ pub enum RemoteOp {
         id: String,
         version: i64,
     },
-    /// The local item takes another id and keeps everything else.
+    /// The local item takes another id and keeps everything else. It is at
+    /// version 0 of that id, and pending unless a `Put` follows.
     Rename {
         collection: SyncCollection,
         from: String,
@@ -90,13 +100,34 @@ pub enum RemoteOp {
     RenameBuiltIn { id: String, prefix: String },
 }
 
+impl RemoteOp {
+    /// The collection, the id written and, for a rename, the id taken.
+    pub(super) fn targets(&self) -> (SyncCollection, &str, Option<&str>) {
+        match self {
+            Self::Put { id, content, .. } | Self::Add { id, content, .. } => {
+                (content.collection(), id, None)
+            }
+            Self::Delete { collection, id, .. } => (*collection, id, None),
+            Self::Rename {
+                collection,
+                from,
+                to,
+            } => (*collection, from, Some(to)),
+            Self::RenameBuiltIn { id, .. } => (SyncCollection::Snippet, id, None),
+        }
+    }
+}
+
 /// What one pull changes, applied as a whole or not at all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteBatch {
+    /// The space the pull was made from.
+    pub space_id: String,
     pub feed_position: i64,
     pub operations: Vec<RemoteOp>,
     /// The unsynced changes the caller has merged into `operations`. A record
-    /// that changed again after its entry was read is still refused.
+    /// that changed again after its entry was read, or whose collection was
+    /// turned off or forgotten since, is still refused.
     pub resolved: Vec<PendingChange>,
 }
 
