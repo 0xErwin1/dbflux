@@ -17,11 +17,13 @@ use crate::{
 fn a_reply_is_not_kept_over_the_approval_of_another_device() {
     let (world, laptop, _) = account();
     let (_request, code) = requesting(&world, &Machine::default());
+    let before = devices(&world);
     let mut adding = comparing(&world, &laptop, &code).codes_match();
     let flows = laptop.flows.clone();
     let other = DeviceKeys::generate()
         .unwrap()
         .entry(DeviceId::new(Uuid::new_v4()));
+    let other_id = other.device_id;
     world.tamper(move |_, request, reply| {
         if request.method == "POST" && request.path.ends_with("/key-wraps") {
             let base = flows.load().unwrap();
@@ -36,7 +38,19 @@ fn a_reply_is_not_kept_over_the_approval_of_another_device() {
         .run(&mut laptop.replica(&world), &mut laptop.session(&world))
         .unwrap_err();
 
-    assert!(matches!(error, FlowError::AnsweredByOther { .. }));
+    // Both devices are named: the one of the record, and the one this window
+    // had added by then.
+    let mine = devices(&world)
+        .into_iter()
+        .find(|device| !before.contains(device))
+        .unwrap();
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: Some(other_id),
+            also: Some(mine),
+        }
+    );
     assert!(world.state().enrolling.replies.is_empty());
 }
 
@@ -91,4 +105,48 @@ fn a_copy_that_could_not_be_read_is_tried_again() {
     )));
 
     assert_eq!(error.remedy(), Remedy::TryAgain);
+}
+
+/// The answer of `add_device` is lost and another window replaces the record.
+#[test]
+fn both_devices_are_named_when_the_answer_of_an_addition_was_lost() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let before = devices(&world);
+    let mut adding = comparing(&world, &laptop, &code).codes_match();
+    let flows = laptop.flows.clone();
+    let other = DeviceKeys::generate()
+        .unwrap()
+        .entry(DeviceId::new(Uuid::new_v4()));
+    let other_id = other.device_id;
+    world.tamper(move |_, request, reply| {
+        if request.method == "POST" && request.path == "/v1/identity" {
+            let base = flows.load().unwrap();
+            let mut saved = base.clone();
+            saved.approval.as_mut().unwrap().device = other.clone();
+            flows.save(&base, &saved).unwrap();
+            return Reply::dropped();
+        }
+        reply
+    });
+    adding
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap_err();
+    world.honest_again();
+    let mine = devices(&world)
+        .into_iter()
+        .find(|device| !before.contains(device))
+        .unwrap();
+
+    let error = adding
+        .run(&mut laptop.replica(&world), &mut laptop.session(&world))
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        FlowError::AnsweredByOther {
+            added: Some(other_id),
+            also: Some(mine),
+        }
+    );
 }

@@ -1,12 +1,25 @@
-# cargo-deny configuration. Under `version = 2` advisory findings (vulnerabilities,
-# unmaintained crates) are reported as errors and the old per-type warn keys no
-# longer exist, so they are NOT softened here. The CI job stays non-blocking via
-# `continue-on-error: true` in style.yml — a freshly published RUSTSEC advisory
-# surfaces without blocking unrelated PRs. Dropping that once advisories are
-# triaged is a deliberate later decision.
+# cargo-deny configuration. The "Supply-chain advisories" job of style.yml fails
+# on any error reported here: a known vulnerability, an unsound crate, an
+# unmaintained direct dependency, or a license that is not in the list below.
+# Yanked and duplicate crates only warn.
+#
+# When the job fails on an advisory:
+#   1. Update the crate (`cargo update -p <crate>`) if a patched version fits.
+#   2. Otherwise add it to `ignore` with the reason DBFlux is not affected, and
+#      what would make the entry unnecessary or wrong.
 [advisories]
 version = 2
 yanked = "warn"
+# Only for direct dependencies. An unmaintained crate that another crate brings
+# in is that crate's to replace; a vulnerability in it still fails the job.
+unmaintained = "workspace"
+ignore = [
+  { id = "RUSTSEC-2026-0457", reason = "rmcp OAuth client. DBFlux and gpui-mcp-server do not enable the `auth` feature. Remove with rmcp >= 3.7." },
+  { id = "RUSTSEC-2026-0461", reason = "rmcp Streamable HTTP server. Both servers speak over stdio or a local socket, never HTTP. Remove with rmcp >= 3.6." },
+  { id = "RUSTSEC-2026-0462", reason = "rmcp Streamable HTTP client. No DBFlux crate enables an HTTP client transport. Remove with rmcp >= 3.9." },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no known vulnerability. The arrow crates and DBFlux use it widely, and there is no patched version." },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 comes from age through x25519-dalek, whose x-only multiplication is not affected, and the AVX-512 backend needs a nightly compiler. Remove when age moves to curve25519-dalek 5." },
+]
 
 [licenses]
 version = 2

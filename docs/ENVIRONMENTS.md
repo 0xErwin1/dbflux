@@ -55,12 +55,15 @@ language. The classes it assigns are:
   `REVOKE`, `SET`, `KILL`, `OPTIMIZE`, and other server and schema changes.
 - **Destructive**: `DELETE` (with or without a `WHERE`, also inside a CTE or as
   a `MERGE` action), MongoDB `deleteOne`/`deleteMany` and their equivalents,
-  `DROP`, `TRUNCATE`, `ALTER`, `RENAME`, `DETACH`.
+  Redis commands that delete keys or elements (`DEL`, `UNLINK`, `GETDEL`,
+  `HDEL`, `HGETDEL`, `SREM`, `ZREM`, `ZREMRANGEBY*`, `LREM`, `LTRIM`, `XDEL`,
+  `XDELEX`, `XACKDEL`, `XTRIM`, `JSON.DEL`, `JSON.FORGET`, `JSON.CLEAR`,
+  `JSON.ARRTRIM`, `TS.DEL`, `CF.DEL`), `DROP`, `TRUNCATE`, `ALTER`, `RENAME`,
+  `DETACH`. Redis pops such as `LPOP`, `SPOP` and `ZPOPMIN` are plain
+  writes.
 
 On SQL Server, a statement that does not start with `SELECT` or `WITH`,
-`INSERT`, `UPDATE` and `DELETE` included, is rated **Admin**. Redis `DEL`,
-`UNLINK` and other key or element removals typed as commands are rated plain
-writes.
+`INSERT`, `UPDATE` and `DELETE` included, is rated **Admin**.
 
 A `delete` inside a comment or an escaped string that one SQL dialect reads as
 code, such as `# please delete this`, can still make a statement count as

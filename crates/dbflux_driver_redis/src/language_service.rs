@@ -212,6 +212,22 @@ mod tests {
     }
 
     #[test]
+    fn a_delete_command_is_rated_destructive() {
+        for command in ["DEL k", "# note\n\"hdel\" h f;"] {
+            assert_eq!(
+                RedisLanguageService.classify_execution(command),
+                Some(ExecutionClassification::Destructive),
+                "{command}"
+            );
+        }
+
+        assert_eq!(
+            RedisLanguageService.classify_execution("LPOP l"),
+            Some(ExecutionClassification::Write)
+        );
+    }
+
+    #[test]
     fn redis_editor_diagnostics_flag_wrong_language() {
         let diagnostics = RedisLanguageService.editor_diagnostics("SELECT * FROM users");
         assert_eq!(diagnostics.len(), 1);

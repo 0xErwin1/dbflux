@@ -38,6 +38,7 @@
 - 값 타입 지원 범위: 문자열, 해시, 리스트, 셋, 정렬된 셋, 스트림. 스트림 범위 읽기, 스트림 항목 추가, 스트림 항목 삭제를 포함합니다(`KV_STREAM_RANGE`, `KV_STREAM_ADD`, `KV_STREAM_DELETE`).
 - 연결 설정으로 노출되는 구성 가능한 스트림 미리 보기 제한.
 - 변경 작업: 삽입, 업데이트, 삭제, 일괄 처리, 대량 삭제. `RedisCommandGenerator`는 미리 보기와 쿼리로 복사에서 사용하기 위해 set/delete, hash set/delete, list push/set/remove, set add/remove, sorted-set add/remove, stream add/delete에 대한 Redis 명령을 생성합니다.
+- 키나 요소를 삭제하는 명령(`DEL`, `UNLINK`, `GETDEL`, `HDEL`, `HGETDEL`, `SREM`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `LREM`, `LTRIM`, `XDEL`, `XDELEX`, `XTRIM`, `JSON.DEL`, `JSON.FORGET`, `XACKDEL`, `JSON.CLEAR`, `JSON.ARRTRIM`, `TS.DEL`, `CF.DEL`)은 MCP 정책과 환경 규칙에서 파괴적 작업으로 분류되며, 콘솔은 실행하기 전에 확인을 요청합니다. pop 명령(`LPOP`, `SPOP`, `ZPOPMIN`, ...)과 그 밖의 변경 작업은 쓰기로 분류됩니다.
 - 결과의 JSON 내보내기(`EXPORT_JSON`).
 - 전체 페이로드 읽기에 대한 크기 게이트: 요청이 바이트 예산을 갖는 경우 string/JSON 값은 `GET` 전에 `STRLEN`으로 프로브되고, 한도를 초과한 값은 페이로드를 전송하는 대신 실제 크기를 밝힌 자리 표시자를 반환합니다. 컬렉션 타입은 영향을 받지 않으며, 가져오기 상한에 도달한 스트림 읽기는 잘림(truncated)으로 스스로 보고합니다.
 - 오프라인 RDB 덤프 분석(`DumpAnalyzer`): `.rdb` 파일을 서버에 연결하지 않고 키 단위로 스캔하며, I/O 속도로 파일을 스트리밍하고 평탄한 메모리를 유지합니다(키 값은 절대 디코딩되지 않고 키 이름과 값 타입만 다룹니다). 전체 키 개수, 타입별 분류, 가장 큰 500개의 키, 접두사별 크기 롤업을 보고합니다. 보고되는 크기는 각 키의 **디스크상 직렬화 크기**이며 라이브 Redis 메모리에서의 점유량이 아닙니다 — 할당자 오버헤드와 인메모리 인코딩 때문에 두 수치는 서로 달라집니다.

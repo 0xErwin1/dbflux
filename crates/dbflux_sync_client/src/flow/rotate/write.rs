@@ -5,8 +5,8 @@ use dbflux_sync_crypto::{
     AuditKey, DeviceKeys, OpenedRecord, RecordCipher, RecordsKey, SpaceKey, WrapRecipient,
 };
 use dbflux_sync_protocol::{
-    CommitPush, Hash, Head, KeyId, KeyPurpose, RecordEnvelope, RecordId, RecordRef, SpaceId,
-    SpaceOp, UnsignedCommit,
+    CommitPush, DeviceId, Hash, Head, KeyId, KeyPurpose, RecordEnvelope, RecordId, RecordRef,
+    SpaceId, SpaceOp, UnsignedCommit,
 };
 use dbflux_sync_verify::IdentityChain;
 use sha2::{Digest, Sha256};
@@ -53,7 +53,7 @@ impl Wrote {
 }
 
 /// What the last pull read, to tell whether a later one read more.
-pub(super) fn all_heads<S: CopyStore>(
+pub(in crate::flow) fn all_heads<S: CopyStore>(
     replica: &Replica<S>,
 ) -> (Option<Head>, Vec<Option<(Head, Head)>>) {
     let spaces = replica
@@ -74,6 +74,8 @@ pub(super) struct Writer<'a> {
     pub(super) member: Member,
     pub(super) keys: &'a DeviceKeys,
     pub(super) held: &'a Held,
+    /// The device whose revocation is saved: it gets no new key.
+    pub(super) revoking: Option<DeviceId>,
 }
 
 impl Writer<'_> {
@@ -142,8 +144,10 @@ impl Writer<'_> {
             account_id,
             kem_public: identity.recovery_kem_public(),
         };
+        let revoking = self.revoking;
         let devices = identity
             .active_devices()
+            .filter(|device| Some(device.device_id) != revoking)
             .map(|device| WrapRecipient::Device { account_id, device });
         let wraps = [recovery]
             .into_iter()
@@ -312,7 +316,7 @@ impl Writer<'_> {
         seen: &mut Seen,
     ) -> Result<Option<Wrote>, FlowError> {
         let identity = replica.identity().ok_or(FlowError::NotMember)?;
-        let (space, _) = replica.space(&space_id).ok_or(FlowError::NotMember)?;
+        let (space, feed) = replica.space(&space_id).ok_or(FlowError::NotMember)?;
         let entry = space_entry(
             self.keys,
             &space_id,
@@ -325,7 +329,7 @@ impl Writer<'_> {
         match session.append_space_entry(space_id, &entry, &[]) {
             Ok(()) => Ok(wrote),
             Err(ApiError::Refused(Refusal::KeyInUse { records_left, .. })) => {
-                seen.in_use.insert((space_id, key_id), records_left);
+                seen.refused_retiring((space_id, key_id), records_left, feed.head());
                 Ok(None)
             }
             Err(error) => Err(error.into()),

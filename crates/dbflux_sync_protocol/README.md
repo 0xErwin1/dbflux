@@ -608,12 +608,18 @@ the revoking device first:
 1. unwraps every key of the account's spaces that is not retired and that it
    can unwrap; a key it cannot get does not prevent the revocation;
 2. wraps again, as their sender, each of those keys that the device to be
-   revoked had wrapped to another active device or to recovery;
+   revoked had wrapped to another active device or to recovery, and to itself
+   each key it has from that device only;
 3. appends `revoke_device` once the server has stored those wraps.
 
 In another order the account can lose its keys: if the only laptop is stolen
 and had sent every recovery wrap, revoking it first leaves nothing the new
 device may accept.
+
+A device does not revoke itself: nobody could send its wraps again, so the
+others and recovery would lose the keys they have from it only. A device that
+stops syncing passes its keys on and deletes its own, and stays in the chain
+until another one revokes it.
 
 **After.** The keys of every space the device could read are rotated; see
 [Draft: keys, recovery and rotation](#draft-keys-recovery-and-rotation).

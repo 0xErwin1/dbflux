@@ -175,7 +175,7 @@ Policies gate tools at two levels: the tool ID itself and the execution classifi
 
 `metadata` and `read` only read. The other five classes change data or schema and are called mutating classes below.
 
-Every statement that deletes stored rows or documents is `destructive`, never `write`: SQL `DELETE` (also inside a CTE or as a `MERGE` action) and MongoDB `deleteOne`, `deleteMany` and their equivalents. A policy that covers `write` but not `destructive`, such as the built-in Write policy, denies them. SQL Server is stricter: a statement that does not start with `SELECT` or `WITH`, a plain `DELETE` included, is rated `admin`.
+Every statement that deletes stored rows or documents is `destructive`, never `write`: SQL `DELETE` (also inside a CTE or as a `MERGE` action), MongoDB `deleteOne`, `deleteMany` and their equivalents, and the Redis commands `DEL`, `UNLINK`, `GETDEL`, `HDEL`, `HGETDEL`, `SREM`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `LREM`, `LTRIM`, `XDEL`, `XDELEX`, `XTRIM`, `JSON.DEL`, `JSON.FORGET`, `XACKDEL`, `JSON.CLEAR`, `JSON.ARRTRIM`, `TS.DEL` and `CF.DEL`. Redis pops such as `LPOP`, `SPOP` and `ZPOPMIN` stay `write`. A policy that covers `write` but not `destructive`, such as the built-in Write policy, denies them. SQL Server is stricter: a statement that does not start with `SELECT` or `WITH`, a plain `DELETE` included, is rated `admin`.
 
 ### How policies combine
 

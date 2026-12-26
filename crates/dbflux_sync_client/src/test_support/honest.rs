@@ -76,6 +76,8 @@ pub(crate) struct Limits {
     /// Commits the server takes in this day.
     pub(crate) daily_commits: Option<u64>,
     pushed: u64,
+    /// The quota of the day takes no more wraps to devices.
+    pub(crate) wraps_spent: bool,
     /// A larger body does not arrive in time.
     pub(crate) slow_above: Option<usize>,
 }
@@ -170,6 +172,8 @@ impl State {
             IdentityOp::RevokeDevice { device_id, .. } => {
                 let revoked = LoginSigner::ActiveDevice(*device_id);
                 self.sessions.retain(|_, signer| *signer != revoked);
+                self.held.remove(device_id);
+                self.delete_wraps_of(*device_id);
             }
             IdentityOp::SetRecovery { .. } => self
                 .sessions
@@ -484,6 +488,13 @@ impl State {
         Reply::json(json!({"token": token, "expires_at_ms": 1}))
     }
 
+    /// The sessions of `other`, so that going back ends none.
+    pub(crate) fn keep_sessions_of(&mut self, other: Self) {
+        self.sessions = other.sessions;
+        self.challenges = other.challenges;
+        self.issued = other.issued;
+    }
+
     /// Ends every session, as an hour passing would.
     pub(crate) fn expire_sessions(&mut self) {
         self.sessions.clear();
@@ -565,6 +576,9 @@ impl State {
                 Reply::error(413, "body_too_large")
             }
             ("POST", ["commits"]) => self.push(request, space_id, device),
+            ("POST", ["entries"]) if self.held.contains(&device) => {
+                Reply::error(429, "too_many_requests").header("Retry-After", "30")
+            }
             ("POST", ["entries"]) => self.append_space(request, space_id, device),
             ("POST", ["key-wraps"]) => self.put_wraps(request, space_id, device),
             _ => Reply::error(404, "not_found"),
@@ -646,7 +660,7 @@ impl State {
     }
 
     /// `POST /v1/identity`: at most 32 active devices unless recovery adds one,
-    /// which it does once per session.
+    /// which it does once per session. A revocation is never refused for room.
     fn append(&mut self, request: &Request, signer: LoginSigner, token: String) -> Reply {
         let entry: IdentityEntry = serde_json::from_value(request.json()["entry"].clone()).unwrap();
         if self.entries.contains(&entry) {
@@ -666,21 +680,45 @@ impl State {
         if adds && !by_recovery && self.identity.active_devices().count() >= 32 {
             return Reply::error(422, "account_full");
         }
+        // "A full identity chain". The one `set_recovery` past 900 for a device
+        // that recovery added is not modelled.
+        let room = if by_recovery { 1000 } else { 900 };
+        if !matches!(entry.op, IdentityOp::RevokeDevice { .. }) && self.entries.len() >= room {
+            return Reply::error(422, "account_full");
+        }
         let device = match signer {
             LoginSigner::ActiveDevice(device) | LoginSigner::RevokedDevice(device) => device,
             LoginSigner::Recovery(_) => DeviceId::new(Uuid::nil()),
-        };
-        let wraps = match self.recovery_wraps(&request.json(), &entry, device) {
-            Ok(wraps) => wraps,
-            Err(refused) => return refused,
         };
         let spaces: Vec<_> = self
             .spaces
             .values()
             .map(|space| (&space.chain, &space.feed))
             .collect();
+        let checked = self.identity.check_server_entry(&entry, &spaces);
+        let target = match entry.op {
+            IdentityOp::RevokeDevice { device_id, .. } => Some(device_id),
+            _ => None,
+        };
+        if let (Some(target), Err(dbflux_sync_verify::Error::WritesAboveCutoff { .. })) =
+            (target, &checked)
+        {
+            if self.recovery_wraps(&request.json(), &entry, device).is_ok() {
+                self.held.insert(target);
+            }
+            return Reply::error(422, "rejected");
+        }
+        let wraps = match self.recovery_wraps(&request.json(), &entry, device) {
+            Ok(wraps) => wraps,
+            Err(refused) => {
+                if refused.status == 422 && checked.is_ok() {
+                    self.held.extend(target);
+                }
+                return refused;
+            }
+        };
 
-        match self.identity.check_server_entry(&entry, &spaces) {
+        match checked {
             Ok(()) => {
                 if by_recovery {
                     self.spent.insert(token);
