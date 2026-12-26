@@ -44,6 +44,9 @@ fn isolated(scenario: &str, config: &str, variables: &[(&str, &str)]) {
         )
         .env("AWS_EC2_METADATA_DISABLED", "true")
         .env_remove("AWS_PROFILE")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
         .current_dir(directory.path());
     for (name, value) in variables {
         command.env(name, value);

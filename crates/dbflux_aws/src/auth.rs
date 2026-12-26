@@ -5126,6 +5126,9 @@ sso_region = us-east-1
                 .env("AWS_SHARED_CREDENTIALS_FILE", home.path().join("none"))
                 .env("AWS_EC2_METADATA_DISABLED", "true")
                 .env_remove("AWS_PROFILE")
+                .env_remove("AWS_ACCESS_KEY_ID")
+                .env_remove("AWS_SECRET_ACCESS_KEY")
+                .env_remove("AWS_SESSION_TOKEN")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
