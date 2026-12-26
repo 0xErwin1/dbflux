@@ -93,7 +93,8 @@ pub struct Round {
     pub choice_unreadable: bool,
     /// The space takes nothing but deletions.
     pub space_full: bool,
-    /// Another round has work to do.
+    /// Another round has work to do. What is held as [`HeldWhy::Unread`] is not
+    /// counted: any later round tries it again, and it can last.
     pub left: bool,
 }
 
@@ -267,6 +268,11 @@ struct FeedRead {
 
 impl<S: CopyStore> Run<'_, S> {
     fn run(&mut self) -> Result<(), RoundError> {
+        // Refuses items that are tracked for another space, which would go up
+        // into this one. It writes nothing.
+        self.tracking
+            .choose(&self.space_id.to_string(), &[], None)?;
+
         let header = header(PREFERENCES, PREFERENCES_ID)?;
         self.choice_id = Some(
             self.records

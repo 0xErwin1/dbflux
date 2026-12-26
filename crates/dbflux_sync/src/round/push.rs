@@ -22,7 +22,7 @@ const WINDOW: usize = 256;
 /// Saved commits that the feed does not settle, past which the oldest is
 /// forgotten, so that a full space does not grow them without end. One that is
 /// stored after all arrives with the feed like any other version.
-const OPEN_COMMITS: usize = 8;
+pub(super) const OPEN_COMMITS: usize = 64;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Pushed {

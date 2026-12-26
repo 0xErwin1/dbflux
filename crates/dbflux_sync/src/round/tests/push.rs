@@ -8,6 +8,7 @@ use dbflux_sync_protocol::{Hash, Head, SpaceId};
 
 use super::exchange::edit;
 use super::*;
+use crate::round::push::OPEN_COMMITS;
 use crate::round::saved::{SavedChoice, SavedCommit};
 
 fn commits(request_path: &str, method: &str) -> bool {
@@ -189,8 +190,10 @@ fn what_is_tracked_for_another_space_is_never_sent_to_this_one() {
     }
     laptop.device.query("q1", "n", "of another account");
     let before = head(&world, laptop);
+    let asked = world.requests();
 
     let stopped = laptop.run(&world).expect_err("another space");
+    assert_eq!(world.requests(), asked, "it is refused before anything");
 
     assert!(matches!(
         stopped.error,
@@ -273,12 +276,12 @@ fn saved_commits_that_nothing_resolves_do_not_pile_up() {
     world.limit_commits(Some(0));
     laptop.device.query("q1", "n", "one");
 
-    for _ in 0..12 {
+    for _ in 0..OPEN_COMMITS + 4 {
         let round = laptop.sync(&world);
         assert!(round.space_full && round.left);
     }
 
-    assert!(laptop.open_commits() <= 8, "{}", laptop.open_commits());
+    assert_eq!(laptop.open_commits(), OPEN_COMMITS);
     world.limit_commits(None);
     assert!(!laptop.sync(&world).left);
     assert_eq!((laptop.pending(), laptop.open_commits()), (0, 0));
