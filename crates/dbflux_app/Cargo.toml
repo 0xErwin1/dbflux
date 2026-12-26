@@ -15,6 +15,7 @@ bolt_keys.workspace = true
 dbflux_core.workspace = true
 dbflux_telemetry = { workspace = true, optional = true }
 dbflux_storage.workspace = true
+dbflux_sync_client.workspace = true
 dbflux_ssh.workspace = true
 dbflux_machine_link = { path = "../dbflux_machine_link" }
 dbflux_proxy.workspace = true
@@ -57,6 +58,14 @@ indexmap.workspace = true
 async-trait = { workspace = true }
 reqwest.workspace = true
 semver.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 
 [features]
 telemetry = ["dep:dbflux_telemetry", "dbflux_storage/telemetry", "dbflux_core/telemetry", "dbflux_mcp_server?/telemetry"]
@@ -93,6 +102,7 @@ mcp = ["dbflux_approval", "dbflux_mcp", "dbflux_mcp_server", "dbflux_policy", "d
 [dev-dependencies]
 tempfile = "3"
 dbflux_storage = { workspace = true, features = ["test-support"] }
+dbflux_sync_client = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

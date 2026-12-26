@@ -3425,9 +3425,11 @@ dependencies = [
  "dbflux_ssh",
  "dbflux_ssm",
  "dbflux_storage",
+ "dbflux_sync_client",
  "dbflux_telemetry",
  "futures",
  "indexmap 2.14.2",
+ "keyring",
  "log",
  "reqwest",
  "semver",
@@ -3435,6 +3437,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
