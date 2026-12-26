@@ -14,7 +14,7 @@ mod outcomes;
 mod recover;
 mod resume;
 mod revoke;
-mod rotate;
+pub(crate) mod rotate;
 mod windows;
 mod wrap;
 
@@ -46,18 +46,18 @@ use crate::{
     test_support::{INVITE, MemoryFlows, MemoryKeyring, MemoryStore, State, World},
 };
 
-pub(super) const EMAIL: &str = "ana@example.com";
+pub(crate) const EMAIL: &str = "ana@example.com";
 
 /// What one installation keeps.
 #[derive(Default)]
-pub(super) struct Machine {
-    pub(super) keyring: Arc<MemoryKeyring>,
-    pub(super) flows: Arc<MemoryFlows>,
-    pub(super) copy: MemoryStore,
+pub(crate) struct Machine {
+    pub(crate) keyring: Arc<MemoryKeyring>,
+    pub(crate) flows: Arc<MemoryFlows>,
+    pub(crate) copy: MemoryStore,
 }
 
 impl Machine {
-    pub(super) fn host(&self, world: &World) -> Host {
+    pub(crate) fn host(&self, world: &World) -> Host {
         Host::new(
             world.client.clone(),
             "stable",
@@ -66,34 +66,34 @@ impl Machine {
         )
     }
 
-    pub(super) fn member(&self, world: &World) -> Member {
+    pub(crate) fn member(&self, world: &World) -> Member {
         self.host(world).saved().unwrap().member().unwrap()
     }
 
-    pub(super) fn keys(&self, world: &World) -> DeviceKeys {
+    pub(crate) fn keys(&self, world: &World) -> DeviceKeys {
         let host = self.host(world);
         host.keys(&host.key_of(self.member(world))).unwrap()
     }
 
-    pub(super) fn session(&self, world: &World) -> Session {
+    pub(crate) fn session(&self, world: &World) -> Session {
         self.host(world).session(self.member(world)).unwrap()
     }
 
-    pub(super) fn replica(&self, world: &World) -> Replica<MemoryStore> {
+    pub(crate) fn replica(&self, world: &World) -> Replica<MemoryStore> {
         self.host(world)
             .replica(self.member(world), self.copy.clone())
             .unwrap()
     }
 
     /// The replica after one more pull.
-    pub(super) fn pulled(&self, world: &World) -> Replica<MemoryStore> {
+    pub(crate) fn pulled(&self, world: &World) -> Replica<MemoryStore> {
         let mut replica = self.replica(world);
         replica.pull(&mut self.session(world)).unwrap();
         replica
     }
 
     /// Every key that is not retired, opened with this device's own wraps.
-    pub(super) fn open_all(&self, world: &World) -> (usize, usize) {
+    pub(crate) fn open_all(&self, world: &World) -> (usize, usize) {
         let replica = self.pulled(world);
         let mut session = self.session(world);
         let keys = self.keys(world);
@@ -119,7 +119,7 @@ impl Machine {
 }
 
 /// The words at the positions asked for.
-pub(super) fn asked(words: &str, positions: [usize; 3]) -> [String; 3] {
+pub(crate) fn asked(words: &str, positions: [usize; 3]) -> [String; 3] {
     positions.map(|position| {
         words
             .split_ascii_whitespace()
@@ -130,7 +130,7 @@ pub(super) fn asked(words: &str, positions: [usize; 3]) -> [String; 3] {
 }
 
 /// A create flow whose words were confirmed, and the words.
-pub(super) fn confirmed(host: Host) -> Result<(Creating, String), FlowError> {
+pub(crate) fn confirmed(host: Host) -> Result<(Creating, String), FlowError> {
     let shown = super::create::start(host, EMAIL, INVITE)?;
     let words = shown.words()?.to_string();
     let check = shown.written();
@@ -141,13 +141,13 @@ pub(super) fn confirmed(host: Host) -> Result<(Creating, String), FlowError> {
 }
 
 /// An account made by `machine`. Gives the words.
-pub(super) fn create(world: &World, machine: &Machine) -> String {
+pub(crate) fn create(world: &World, machine: &Machine) -> String {
     let (mut creating, words) = confirmed(machine.host(world)).unwrap();
     creating.run(&machine.copy).unwrap();
     words
 }
 
-pub(super) fn account() -> (World, Machine, String) {
+pub(crate) fn account() -> (World, Machine, String) {
     let world = World::empty();
     let machine = Machine::default();
     let words = create(&world, &machine);
@@ -156,7 +156,7 @@ pub(super) fn account() -> (World, Machine, String) {
 }
 
 /// A new device that left its request, and the code it shows.
-pub(super) fn requesting(world: &World, machine: &Machine) -> (JoinRequest, String) {
+pub(crate) fn requesting(world: &World, machine: &Machine) -> (JoinRequest, String) {
     let now = Instant::now();
     let name = DeviceName::new("thinkpad").unwrap();
     let mut request = super::join::start(
@@ -173,7 +173,7 @@ pub(super) fn requesting(world: &World, machine: &Machine) -> (JoinRequest, Stri
     (request, code)
 }
 
-pub(super) fn comparing(world: &World, active: &Machine, code: &str) -> CompareRequest {
+pub(crate) fn comparing(world: &World, active: &Machine, code: &str) -> CompareRequest {
     let mut session = active.session(world);
     let Approve::Compare(compare) =
         super::approve::start(active.host(world), &mut session, code).unwrap()
@@ -184,7 +184,7 @@ pub(super) fn comparing(world: &World, active: &Machine, code: &str) -> CompareR
     compare
 }
 
-pub(super) fn answered(request: &mut JoinRequest) -> super::join::CompareReply {
+pub(crate) fn answered(request: &mut JoinRequest) -> super::join::CompareReply {
     let Poll::Answered(reply) = request.poll(Instant::now()).unwrap() else {
         panic!("expected a reply");
     };
@@ -193,7 +193,7 @@ pub(super) fn answered(request: &mut JoinRequest) -> super::join::CompareReply {
 }
 
 /// The whole of a join and its approval.
-pub(super) fn join(world: &World, active: &Machine) -> Machine {
+pub(crate) fn join(world: &World, active: &Machine) -> Machine {
     let new = Machine::default();
     let (mut request, code) = requesting(world, &new);
     let mut adding = comparing(world, active, &code).codes_match();
@@ -207,7 +207,7 @@ pub(super) fn join(world: &World, active: &Machine) -> Machine {
 }
 
 /// Both devices hold the same account after a pull.
-pub(super) fn assert_same_state(world: &World, one: &Machine, other: &Machine) {
+pub(crate) fn assert_same_state(world: &World, one: &Machine, other: &Machine) {
     let (one, other) = (one.pulled(world), other.pulled(world));
 
     assert_eq!(
@@ -227,7 +227,7 @@ pub(super) fn assert_same_state(world: &World, one: &Machine, other: &Machine) {
     assert_eq!(heads(&one).len(), 1);
 }
 
-pub(super) fn devices(world: &World) -> Vec<DeviceId> {
+pub(crate) fn devices(world: &World) -> Vec<DeviceId> {
     world
         .state()
         .identity
@@ -236,15 +236,15 @@ pub(super) fn devices(world: &World) -> Vec<DeviceId> {
         .collect()
 }
 
-pub(super) fn space_of(state: &State) -> SpaceId {
+pub(crate) fn space_of(state: &State) -> SpaceId {
     *state.spaces.keys().next().unwrap()
 }
 
-pub(super) fn wraps_of(state: &State) -> &[KeyWrap] {
+pub(crate) fn wraps_of(state: &State) -> &[KeyWrap] {
     &state.enrolling.wraps[&space_of(state)]
 }
 
-pub(super) fn wraps_to_device(state: &State, device: DeviceId) -> usize {
+pub(crate) fn wraps_to_device(state: &State, device: DeviceId) -> usize {
     wraps_of(state)
         .iter()
         .filter(|wrap| {
@@ -257,7 +257,7 @@ pub(super) fn wraps_to_device(state: &State, device: DeviceId) -> usize {
 /// Another writer introduces an audit key behind the back of a flow, wrapped to
 /// its own device and to recovery. With `commitment`, the entry commits to
 /// another key than the wraps carry.
-pub(super) fn introduce_behind(
+pub(crate) fn introduce_behind(
     state: &mut State,
     keys: &DeviceKeys,
     device_id: DeviceId,
@@ -307,7 +307,7 @@ pub(super) fn introduce_behind(
 }
 
 /// Retires the oldest records key behind the back of a flow.
-pub(super) fn retire_records_behind(state: &mut State, keys: &DeviceKeys, device_id: DeviceId) {
+pub(crate) fn retire_records_behind(state: &mut State, keys: &DeviceKeys, device_id: DeviceId) {
     let space_id = space_of(state);
     let records = state.spaces[&space_id]
         .chain
@@ -331,7 +331,7 @@ pub(super) fn retire_records_behind(state: &mut State, keys: &DeviceKeys, device
 
 /// Another device changes the words behind the back of a flow. Gives the new
 /// ones. No wrap is made: only the chain changes.
-pub(super) fn change_words_behind(
+pub(crate) fn change_words_behind(
     state: &mut State,
     keys: &DeviceKeys,
     signer: DeviceId,
@@ -363,7 +363,7 @@ pub(super) fn change_words_behind(
     phrase.words().to_string()
 }
 
-pub(super) fn recovery_of(words: &str) -> RecoveryKeys {
+pub(crate) fn recovery_of(words: &str) -> RecoveryKeys {
     RecoveryPhrase::parse(words)
         .unwrap()
         .recovery_keys()
@@ -371,7 +371,7 @@ pub(super) fn recovery_of(words: &str) -> RecoveryKeys {
 }
 
 /// Appends an identity operation signed by the holder of `keys`.
-pub(super) fn append_by(
+pub(crate) fn append_by(
     state: &mut State,
     keys: &DeviceKeys,
     signer: DeviceId,
@@ -389,10 +389,10 @@ pub(super) fn append_by(
 }
 
 /// Something another writer does in the middle of a call.
-pub(super) type Hook = Box<dyn FnOnce() + Send>;
+pub(crate) type Hook = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum At {
+pub(crate) enum At {
     /// The append of this number, counted from 0, before it writes.
     Append(usize),
     Clear,
@@ -400,7 +400,7 @@ pub(super) enum At {
 
 /// A copy that runs a hook at one of its calls.
 #[derive(Clone)]
-pub(super) struct HookedCopy {
+pub(crate) struct HookedCopy {
     inner: MemoryStore,
     at: At,
     appends: Arc<AtomicUsize>,
@@ -408,7 +408,7 @@ pub(super) struct HookedCopy {
 }
 
 impl HookedCopy {
-    pub(super) fn new(inner: MemoryStore, at: At, hook: impl FnOnce() + Send + 'static) -> Self {
+    pub(crate) fn new(inner: MemoryStore, at: At, hook: impl FnOnce() + Send + 'static) -> Self {
         Self {
             inner,
             at,
@@ -446,7 +446,7 @@ impl CopyStore for HookedCopy {
 
 /// A flow store that runs a hook after one load has read, so that what its
 /// caller got is stale.
-pub(super) struct StaleFlows {
+pub(crate) struct StaleFlows {
     inner: Arc<MemoryFlows>,
     skip: AtomicUsize,
     hook: Mutex<Option<Hook>>,
@@ -477,7 +477,7 @@ impl FlowStore for StaleFlows {
 
 /// The host of `machine`, whose read of the saved state after `skip` others is
 /// overtaken.
-pub(super) fn stale_host(
+pub(crate) fn stale_host(
     world: &World,
     machine: &Machine,
     skip: usize,
@@ -498,11 +498,11 @@ pub(super) fn stale_host(
 }
 
 /// A flow store whose save number `at` fails, before or after it wrote.
-pub(super) struct Flaky {
-    pub(super) inner: Arc<MemoryFlows>,
-    pub(super) saves: AtomicUsize,
-    pub(super) at: usize,
-    pub(super) wrote: bool,
+pub(crate) struct Flaky {
+    pub(crate) inner: Arc<MemoryFlows>,
+    pub(crate) saves: AtomicUsize,
+    pub(crate) at: usize,
+    pub(crate) wrote: bool,
 }
 
 impl FlowStore for Flaky {
@@ -520,4 +520,19 @@ impl FlowStore for Flaky {
 
         Err(StoreError::Failed("io".to_owned()))
     }
+}
+
+/// `by` revokes `target`, and leaves the rotation that is due saved.
+pub(crate) fn deciding_revocation(world: &World, by: &Machine, target: &Machine) {
+    super::revoke::start(
+        by.host(world),
+        target.member(world).device_id,
+        &mut by.replica(world),
+        &mut by.session(world),
+    )
+    .unwrap()
+    .revoke(false)
+    .unwrap()
+    .run(&mut by.replica(world), &mut by.session(world))
+    .unwrap();
 }

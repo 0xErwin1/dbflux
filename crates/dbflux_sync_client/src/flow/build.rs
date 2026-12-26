@@ -4,12 +4,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dbflux_sync_crypto::{DeviceKeys, SpaceKey, WrapRecipient, WrapTo};
 use dbflux_sync_protocol::{
-    AccountId, Author, DeviceEntry, DeviceId, Head, IdentityEntry, IdentityOp, KeyWrap, Signer,
-    SpaceEntry, SpaceId, SpaceOp, UnsignedIdentityEntry, UnsignedKeyWrap, UnsignedSpaceEntry,
+    AccountId, Author, CommitPush, DeviceEntry, DeviceId, Hash, Head, IdentityEntry, IdentityOp,
+    KeyWrap, RecordEnvelope, RecordRef, Signer, SpaceEntry, SpaceId, SpaceOp, UnsignedCommit,
+    UnsignedIdentityEntry, UnsignedKeyWrap, UnsignedRecordEnvelope, UnsignedSpaceEntry,
 };
 use dbflux_sync_verify::{IdentityChain, SpaceChain};
+use sha2::{Digest, Sha256};
 
 use super::FlowError;
+use crate::{client::PUSH_ENVELOPES, error::ApiError};
 
 /// Informational only: nothing is decided by it.
 pub(crate) fn now_ms() -> i64 {
@@ -110,5 +113,88 @@ impl Wrapper<'_> {
         keys.iter()
             .map(|key| self.wrap(space, key, recipient))
             .collect()
+    }
+}
+
+pub(crate) fn signed_record(
+    keys: &DeviceKeys,
+    space_id: &SpaceId,
+    unsigned: UnsignedRecordEnvelope,
+) -> Result<RecordEnvelope, FlowError> {
+    let signature = keys.sign(&unsigned.signature_input(space_id)?);
+
+    Ok(unsigned.with_signature(signature))
+}
+
+/// The commit of `records` after `feed_head`, written at `space_head`.
+pub(crate) fn commit_push(
+    keys: &DeviceKeys,
+    space_id: &SpaceId,
+    author: Author,
+    space_head: Head,
+    feed_head: Head,
+    records: Vec<RecordEnvelope>,
+) -> Result<CommitPush, FlowError> {
+    let refs = records
+        .iter()
+        .map(|envelope| {
+            let input = envelope.hash_input(space_id)?;
+            Ok(RecordRef {
+                record_id: envelope.record_id,
+                version: envelope.version,
+                envelope_hash: Hash::new(Sha256::digest(input).into()),
+            })
+        })
+        .collect::<Result<Vec<_>, FlowError>>()?;
+    let unsigned = UnsignedCommit {
+        seq: feed_head.seq.saturating_add(1),
+        prev: feed_head.hash,
+        author,
+        space_seq: space_head.seq,
+        space_head: space_head.hash,
+        created_at_ms: now_ms(),
+        records: refs,
+    };
+    let signature = keys.sign(&unsigned.signature_input(space_id)?);
+
+    Ok(CommitPush {
+        commit: unsigned.with_signature(signature),
+        records,
+    })
+}
+
+/// What an envelope adds to the body of a push.
+pub(crate) fn push_bytes(envelope: &RecordEnvelope) -> Result<usize, FlowError> {
+    let json = serde_json::to_vec(envelope).map_err(|_| ApiError::Request)?;
+
+    Ok(json.len() + 1)
+}
+
+/// A push of at most this many bytes that did not arrive is not made smaller:
+/// its size is not what stopped it, and each commit takes a place of the space
+/// for ever.
+const SMALL_PUSH: usize = 128 * 1024;
+
+/// How large the next commit may be, after a push that did not arrive.
+#[derive(Debug, Default)]
+pub(crate) struct PushSize {
+    most: Option<usize>,
+}
+
+impl PushSize {
+    /// Whether a commit with `size` bytes of envelopes takes `more`.
+    pub(crate) fn takes(&self, size: usize, more: usize) -> bool {
+        size + more <= self.most.unwrap_or(PUSH_ENVELOPES)
+    }
+
+    /// After a push of `count` records that failed. `true` if the next one is
+    /// made smaller: a slow link sends less at a time.
+    pub(crate) fn shrink(&mut self, error: &ApiError, count: usize, size: usize) -> bool {
+        let shrinks = matches!(error, ApiError::Network(_)) && count > 1 && size > SMALL_PUSH;
+        if shrinks {
+            self.most = Some(size / 2);
+        }
+
+        shrinks
     }
 }

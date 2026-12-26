@@ -25,16 +25,16 @@ use crate::{
 };
 
 /// A device that writes records, with the space keys its wraps hold.
-pub(super) struct Writer {
-    pub(super) device: DeviceId,
+pub(crate) struct Writer {
+    pub(crate) device: DeviceId,
     keys: DeviceKeys,
-    spaces: BTreeMap<SpaceId, Vec<SpaceKey>>,
+    pub(crate) spaces: BTreeMap<SpaceId, Vec<SpaceKey>>,
 }
 
 /// What a record holds: header, deleted, body.
 type Held = (RecordHeader, bool, Vec<u8>);
 
-pub(super) fn header(local: &str) -> RecordHeader {
+pub(crate) fn header(local: &str) -> RecordHeader {
     RecordHeader {
         collection: CollectionName::new("snippet").unwrap(),
         local_id: LocalId::new(local).unwrap(),
@@ -88,7 +88,7 @@ fn cipher(space_id: SpaceId, keys: &[SpaceKey], key_id: KeyId) -> Option<RecordC
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Write<'a> {
+pub(crate) enum Write<'a> {
     Body(&'a [u8]),
     Delete,
     /// A record that passes the feed and does not open.
@@ -96,7 +96,7 @@ pub(super) enum Write<'a> {
 }
 
 impl Writer {
-    pub(super) fn of(world: &World, machine: &Machine) -> Self {
+    pub(crate) fn of(world: &World, machine: &Machine) -> Self {
         let device = machine.member(world).device_id;
         let keys = machine.keys(world);
 
@@ -104,7 +104,7 @@ impl Writer {
     }
 
     /// The writer with the keys that `state` wraps to the device now.
-    pub(super) fn holding(state: &State, device: DeviceId, keys: DeviceKeys) -> Self {
+    pub(crate) fn holding(state: &State, device: DeviceId, keys: DeviceKeys) -> Self {
         let spaces = opened(state, device, &keys);
 
         Self {
@@ -127,7 +127,7 @@ impl Writer {
     }
 
     /// One commit under the newest records key, stored as the server stores it.
-    pub(super) fn push(&self, state: &mut State, space_id: SpaceId, records: &[(&str, Write<'_>)]) {
+    pub(crate) fn push(&self, state: &mut State, space_id: SpaceId, records: &[(&str, Write<'_>)]) {
         let identity = state.identity.clone();
         let account_id = state.account_id;
         let sender = author(&identity, self.device);
@@ -206,20 +206,20 @@ impl Writer {
         space.log.push(push);
     }
 
-    pub(super) fn write(&self, world: &World, records: &[(&str, Write<'_>)]) {
+    pub(crate) fn write(&self, world: &World, records: &[(&str, Write<'_>)]) {
         let space = world.space_of();
         self.push(&mut world.state(), space, records);
     }
 }
 
 impl World {
-    pub(super) fn space_of(&self) -> SpaceId {
+    pub(crate) fn space_of(&self) -> SpaceId {
         space_of(&self.state())
     }
 }
 
 /// An account with a live record, a deleted one and one of two versions.
-pub(super) fn filled() -> (World, Machine, String, Writer) {
+pub(crate) fn filled() -> (World, Machine, String, Writer) {
     let (world, laptop, words) = account();
     let writer = Writer::of(&world, &laptop);
     writer.write(
@@ -240,7 +240,7 @@ pub(super) fn filled() -> (World, Machine, String, Writer) {
 
 /// Every record as `machine` reads it with its own wraps, after a pull. `None`
 /// for one that does not open.
-pub(super) fn read(world: &World, machine: &Machine) -> BTreeMap<RecordId, Option<Held>> {
+pub(crate) fn read(world: &World, machine: &Machine) -> BTreeMap<RecordId, Option<Held>> {
     let mut replica = machine.pulled(world);
     let mut session = machine.session(world);
     let spaces = opened(
@@ -270,7 +270,7 @@ pub(super) fn read(world: &World, machine: &Machine) -> BTreeMap<RecordId, Optio
 }
 
 /// The records and audit keys of a space that are not retired.
-pub(super) fn rotated_keys(state: &State, space_id: SpaceId) -> Vec<(KeyId, KeyPurpose)> {
+pub(crate) fn rotated_keys(state: &State, space_id: SpaceId) -> Vec<(KeyId, KeyPurpose)> {
     state.spaces[&space_id]
         .chain
         .unretired_keys()
@@ -279,7 +279,7 @@ pub(super) fn rotated_keys(state: &State, space_id: SpaceId) -> Vec<(KeyId, KeyP
         .collect()
 }
 
-pub(super) fn under_keys(state: &State, space_id: SpaceId) -> BTreeSet<KeyId> {
+pub(crate) fn under_keys(state: &State, space_id: SpaceId) -> BTreeSet<KeyId> {
     state.spaces[&space_id]
         .envelopes
         .values()
@@ -287,7 +287,7 @@ pub(super) fn under_keys(state: &State, space_id: SpaceId) -> BTreeSet<KeyId> {
         .collect()
 }
 
-pub(super) fn begin(world: &World, machine: &Machine, scope: Scope) -> Result<Rotating, FlowError> {
+pub(crate) fn begin(world: &World, machine: &Machine, scope: Scope) -> Result<Rotating, FlowError> {
     start(
         machine.host(world),
         scope,
@@ -296,7 +296,7 @@ pub(super) fn begin(world: &World, machine: &Machine, scope: Scope) -> Result<Ro
     )
 }
 
-pub(super) fn run(
+pub(crate) fn run(
     world: &World,
     machine: &Machine,
     rotating: &mut Rotating,
@@ -308,17 +308,17 @@ pub(super) fn run(
     )
 }
 
-pub(super) fn rotate(world: &World, machine: &Machine) -> Result<Rotated, FlowError> {
+pub(crate) fn rotate(world: &World, machine: &Machine) -> Result<Rotated, FlowError> {
     run(world, machine, &mut begin(world, machine, Scope::Account)?)
 }
 
-pub(super) fn pending(world: &World, machine: &Machine) -> Option<Rotating> {
+pub(crate) fn pending(world: &World, machine: &Machine) -> Option<Rotating> {
     resumed(machine.host(world)).unwrap()
 }
 
 /// The space has one new records key and one new audit key, everything is under
 /// the records key, and it reads as before.
-pub(super) fn assert_rotated(
+pub(crate) fn assert_rotated(
     world: &World,
     machine: &Machine,
     before: &[(KeyId, KeyPurpose)],
@@ -344,7 +344,7 @@ pub(super) fn assert_rotated(
 
 /// A second space of the account with real keys, wrapped to the laptop and to
 /// recovery, and one record in it.
-pub(super) fn second_space(world: &World, laptop: &Machine, words: &str) -> SpaceId {
+pub(crate) fn second_space(world: &World, laptop: &Machine, words: &str) -> SpaceId {
     let space_id = SpaceId::new(Uuid::new_v4());
     let keys = laptop.keys(world);
     let device = laptop.member(world).device_id;
@@ -416,7 +416,7 @@ pub(super) fn second_space(world: &World, laptop: &Machine, words: &str) -> Spac
     space_id
 }
 
-pub(super) fn pushes(world: &World) -> Vec<CommitPush> {
+pub(crate) fn pushes(world: &World) -> Vec<CommitPush> {
     world
         .server
         .seen()
@@ -426,7 +426,7 @@ pub(super) fn pushes(world: &World) -> Vec<CommitPush> {
         .collect()
 }
 
-pub(super) fn entry_posts(world: &World) -> usize {
+pub(crate) fn entry_posts(world: &World) -> usize {
     world
         .server
         .seen()
@@ -435,7 +435,7 @@ pub(super) fn entry_posts(world: &World) -> usize {
         .count()
 }
 
-pub(super) fn envelope_of(world: &World, record: RecordId) -> RecordEnvelope {
+pub(crate) fn envelope_of(world: &World, record: RecordId) -> RecordEnvelope {
     let space = world.space_of();
     world.state().spaces[&space].envelopes[&record].clone()
 }

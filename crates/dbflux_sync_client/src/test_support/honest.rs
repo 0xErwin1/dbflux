@@ -567,6 +567,9 @@ impl State {
             ("POST", ["envelopes", "read"]) => {
                 let ids: Vec<RecordId> =
                     serde_json::from_value(request.json()["record_ids"].clone()).unwrap();
+                if ids.len() > 256 {
+                    return Reply::error(422, "rejected");
+                }
                 envelope_answer(space, &ids)
             }
             ("POST", ["commits"]) if self.held.contains(&device) => {

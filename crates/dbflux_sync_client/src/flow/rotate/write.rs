@@ -1,37 +1,27 @@
 //! The writes of a rotation: a new key, a commit of records sealed again, and
 //! an old key retired.
 
-use dbflux_sync_crypto::{
-    AuditKey, DeviceKeys, OpenedRecord, RecordCipher, RecordsKey, SpaceKey, WrapRecipient,
-};
+use dbflux_sync_crypto::{AuditKey, DeviceKeys, OpenedRecord, RecordsKey, SpaceKey, WrapRecipient};
 use dbflux_sync_protocol::{
-    CommitPush, DeviceId, Hash, Head, KeyId, KeyPurpose, RecordEnvelope, RecordId, RecordRef,
-    SpaceId, SpaceOp, UnsignedCommit,
+    DeviceId, Head, KeyId, KeyPurpose, RecordEnvelope, RecordId, SpaceId, SpaceOp,
 };
 use dbflux_sync_verify::IdentityChain;
-use sha2::{Digest, Sha256};
 
 use super::{
     super::{
         Member,
-        build::{Wrapper, author, now_ms, space_entry},
+        build::{Wrapper, author, commit_push, push_bytes, signed_record, space_entry},
         wrap::Held,
     },
     FlowError, ROUNDS, RecordAt,
     plan::{Aside, Seen, Step},
 };
 use crate::{
-    client::PUSH_ENVELOPES,
     copy::CopyStore,
     error::{ApiError, Refusal, ServerFault},
     replica::{Replica, Unusable},
     session::Session,
 };
-
-/// A push of at most this many bytes that did not arrive is not made smaller:
-/// its size is not what stopped it, and each commit takes a place of the space
-/// for ever.
-const SMALL_PUSH: usize = 128 * 1024;
 
 /// A write the server took, and the heads of its space before it.
 pub(super) struct Wrote {
@@ -189,7 +179,6 @@ impl Writer<'_> {
             }
         }
 
-        let most = seen.most.unwrap_or(PUSH_ENVELOPES);
         let mut records = Vec::new();
         let mut size = 0;
         for envelope in &answer.accepted {
@@ -197,11 +186,8 @@ impl Writer<'_> {
                 seen.set_aside(at(envelope.record_id), envelope.version, Aside::Unopened);
                 continue;
             };
-            let length = serde_json::to_vec(&sealed)
-                .map_err(|_| ApiError::Request)?
-                .len()
-                + 1;
-            if size + length > most && !records.is_empty() {
+            let length = push_bytes(&sealed)?;
+            if !seen.size.takes(size, length) && !records.is_empty() {
                 break;
             }
             size += length;
@@ -212,41 +198,20 @@ impl Writer<'_> {
         }
 
         let identity = replica.identity().ok_or(FlowError::NotMember)?;
-        let refs = records
-            .iter()
-            .map(|envelope| {
-                let input = envelope.hash_input(&space_id)?;
-                Ok(RecordRef {
-                    record_id: envelope.record_id,
-                    version: envelope.version,
-                    envelope_hash: Hash::new(Sha256::digest(input).into()),
-                })
-            })
-            .collect::<Result<Vec<_>, FlowError>>()?;
-        let unsigned = UnsignedCommit {
-            seq: feed.head().seq.saturating_add(1),
-            prev: feed.head().hash,
-            author: author(identity, self.member.device_id),
-            space_seq: space.head().seq,
-            space_head: space.head().hash,
-            created_at_ms: now_ms(),
-            records: refs,
-        };
-        let signature = self.keys.sign(&unsigned.signature_input(&space_id)?);
-        let push = CommitPush {
-            commit: unsigned.with_signature(signature),
+        let push = commit_push(
+            self.keys,
+            &space_id,
+            author(identity, self.member.device_id),
+            space.head(),
+            feed.head(),
             records,
-        };
-
+        )?;
         let wrote = Wrote::to(replica, space_id);
 
         match session.push(space_id, &push) {
             Ok(()) => Ok(wrote),
-            // A slow link sends less at a time: the next pull says what arrived.
-            Err(ApiError::Network(_)) if push.records.len() > 1 && size > SMALL_PUSH => {
-                seen.most = Some(size / 2);
-                Ok(None)
-            }
+            // The next pull says what arrived.
+            Err(error) if seen.size.shrink(&error, push.records.len(), size) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -264,16 +229,18 @@ impl Writer<'_> {
             return Ok(None);
         };
         let identity = replica.identity().ok_or(FlowError::NotMember)?;
-        let cipher = self.cipher(space_id, target)?.ok_or(FlowError::KeysGone)?;
+        let cipher = self
+            .held
+            .cipher(space_id, target)?
+            .ok_or(FlowError::KeysGone)?;
         let unsigned = cipher.reseal(
             &opened,
             envelope.version.saturating_add(1),
             identity.account_id(),
             self.member.device_id,
         )?;
-        let signature = self.keys.sign(&unsigned.signature_input(&space_id)?);
 
-        Ok(Some(unsigned.with_signature(signature)))
+        Ok(Some(signed_record(self.keys, &space_id, unsigned)?))
     }
 
     fn open(
@@ -281,30 +248,9 @@ impl Writer<'_> {
         space_id: SpaceId,
         envelope: &RecordEnvelope,
     ) -> Result<Option<OpenedRecord>, FlowError> {
-        let cipher = self.cipher(space_id, envelope.key_id)?;
+        let cipher = self.held.cipher(space_id, envelope.key_id)?;
 
         Ok(cipher.and_then(|cipher| cipher.open(envelope).ok()))
-    }
-
-    fn cipher(&self, space_id: SpaceId, key_id: KeyId) -> Result<Option<RecordCipher>, FlowError> {
-        let keys = self
-            .held
-            .opened
-            .get(&space_id)
-            .map_or(&[][..], Vec::as_slice);
-        let records = keys.iter().find_map(|key| match key {
-            SpaceKey::Records(records) if records.key_id() == key_id => Some(records),
-            _ => None,
-        });
-        let ids = keys.iter().find_map(|key| match key {
-            SpaceKey::RecordIds(ids) => Some(ids),
-            _ => None,
-        });
-
-        match (records, ids) {
-            (Some(records), Some(ids)) => Ok(Some(RecordCipher::new(space_id, records, ids)?)),
-            _ => Ok(None),
-        }
     }
 
     fn retire<S: CopyStore>(

@@ -27,7 +27,8 @@ pub(super) use write::all_heads;
 
 use std::collections::BTreeMap;
 
-use dbflux_sync_protocol::{KeyId, RecordId, SpaceId};
+use dbflux_sync_protocol::{KeyId, KeyPurpose, RecordId, SpaceId};
+use dbflux_sync_verify::SpaceChain;
 use serde::{Deserialize, Serialize};
 
 use self::{
@@ -134,6 +135,22 @@ impl RotationRecord {
         let held = self.spaces.entry(space_id).or_default();
         *held = (*held).max(space_seq);
         self.left = None;
+    }
+
+    /// Whether this rotation is still to replace the records key `key_id` of a
+    /// space, with what is known of revocations up to `revoked_at`.
+    pub(crate) fn replaces(
+        &self,
+        space_id: SpaceId,
+        chain: &SpaceChain,
+        key_id: KeyId,
+        revoked_at: u64,
+    ) -> bool {
+        let since = self.spaces.get(&space_id).copied();
+        let floor = self.identity_seq.max(revoked_at);
+
+        (self.identity_seq != 0 || since.is_some())
+            && !plan::fresh(chain, key_id, KeyPurpose::Records, floor, since)
     }
 
     fn asks_the_same(&self, other: &Self) -> bool {

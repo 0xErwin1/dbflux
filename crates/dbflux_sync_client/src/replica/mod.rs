@@ -96,6 +96,18 @@ impl<S: CopyStore> Replica<S> {
             .flat_map(|space| space.records.iter().copied())
     }
 
+    /// The time the applied commit at `seq` of a space says.
+    pub(crate) fn written_at(&self, space_id: &SpaceId, seq: u64) -> Option<i64> {
+        let index = usize::try_from(seq.checked_sub(1)?).ok()?;
+
+        self.held
+            .spaces
+            .get(space_id)?
+            .written_at
+            .get(index)
+            .copied()
+    }
+
     /// An identity entry as the store holds it now, which is not verified again.
     pub(crate) fn identity_entry(&self, seq: u64) -> Result<Option<IdentityEntry>, StoreError> {
         let mut entries = self.store.load()?.identity;

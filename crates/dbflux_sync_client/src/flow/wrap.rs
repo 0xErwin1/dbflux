@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dbflux_sync_crypto::{DeviceKeys, SpaceKey, WrapRecipient};
-use dbflux_sync_protocol::{DeviceId, SpaceId};
+use dbflux_sync_crypto::{DeviceKeys, RecordCipher, RecordIdsKey, SpaceKey, WrapRecipient};
+use dbflux_sync_protocol::{DeviceId, KeyId, SpaceId};
 
 use super::{
     FlowError, Host, LostKey, Member,
@@ -202,6 +202,37 @@ pub(crate) struct Held {
     /// Only spaces of which it opened a key.
     pub(crate) opened: BTreeMap<SpaceId, Vec<SpaceKey>>,
     pub(crate) lost: Vec<LostKey>,
+}
+
+impl Held {
+    /// What seals and opens under the records key `key_id`, if it is held, and
+    /// the record-ids key with it.
+    pub(crate) fn cipher(
+        &self,
+        space_id: SpaceId,
+        key_id: KeyId,
+    ) -> Result<Option<RecordCipher>, FlowError> {
+        let records = self.keys(&space_id).iter().find_map(|key| match key {
+            SpaceKey::Records(records) if records.key_id() == key_id => Some(records),
+            _ => None,
+        });
+
+        match (records, self.record_ids(&space_id)) {
+            (Some(records), Some(ids)) => Ok(Some(RecordCipher::new(space_id, records, ids)?)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn record_ids(&self, space_id: &SpaceId) -> Option<&RecordIdsKey> {
+        self.keys(space_id).iter().find_map(|key| match key {
+            SpaceKey::RecordIds(ids) => Some(ids),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn keys(&self, space_id: &SpaceId) -> &[SpaceKey] {
+        self.opened.get(space_id).map_or(&[], Vec::as_slice)
+    }
 }
 
 pub(crate) fn held_keys<S: CopyStore>(
