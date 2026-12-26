@@ -62,6 +62,17 @@ fn a_state_is_found_by_the_whole_key() {
         .save_sent("commit", &[change])
         .expect("save");
     fixture.tracking.settle_sent(sent).expect("settle");
+    fixture
+        .apply(
+            2,
+            vec![RemoteOp::Raise {
+                collection: QUERY,
+                id: "theirs".into(),
+                version: 2,
+                digest: None,
+            }],
+        )
+        .expect("raise");
     fixture.tracking.snapshot().expect("snapshot");
     fixture
         .tracking
@@ -81,6 +92,7 @@ fn a_state_is_found_by_the_whole_key() {
     for expected in [
         "UPDATE syn_records",
         "SET synced_version = MAX",
+        "SET synced_version = ?1",
         "LEFT JOIN syn_records",
     ] {
         assert!(

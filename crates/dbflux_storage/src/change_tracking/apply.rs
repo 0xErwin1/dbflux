@@ -63,6 +63,12 @@ pub(super) fn batch(conn: &Connection, batch: &RemoteBatch) -> Result<(), Storag
                 content,
                 local_values_of,
             } => add(conn, id, content, local_values_of.as_deref())?,
+            RemoteOp::Raise {
+                collection,
+                id,
+                version,
+                digest,
+            } => raise(conn, *collection, id, *version, *digest)?,
             RemoteOp::Rename { .. } | RemoteOp::RenameBuiltIn { .. } => {}
         }
     }
@@ -133,6 +139,7 @@ fn check(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
                 }
             }
             RemoteOp::Add { .. } => check_record(conn, batch, collection, id, None)?,
+            RemoteOp::Raise { version, .. } => check_raise(conn, collection, id, *version)?,
             // Checked against what is stored before the batch, so that no
             // built-in takes a prefix another leaves, whatever their order.
             RemoteOp::RenameBuiltIn { id, prefix } => {
@@ -234,9 +241,7 @@ fn check_record(
     id: &str,
     version: Option<i64>,
 ) -> Result<(), StorageError> {
-    if collection == SyncCollection::Snippet && is_built_in(conn, id)? {
-        return Err(StorageError::BuiltInSnippet { id: id.to_string() });
-    }
+    require_own(conn, collection, id)?;
 
     let Some(state) = super::record_state(conn, collection, id)? else {
         return Ok(());
@@ -250,14 +255,58 @@ fn check_record(
     }
 
     match version {
-        Some(version) if version < state.synced_version => Err(StorageError::StaleRemoteVersion {
+        Some(version) => require_not_older(collection, id, version, state.synced_version),
+        None => Ok(()),
+    }
+}
+
+/// An unsynced change is no reason to refuse a raise, which does not touch it.
+fn check_raise(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+    version: i64,
+) -> Result<(), StorageError> {
+    require_own(conn, collection, id)?;
+
+    let Some(state) = super::record_state(conn, collection, id)? else {
+        return Err(StorageError::Data(format!(
+            "{} {id} has no tracking state, so its version is not raised",
+            collection.name()
+        )));
+    };
+
+    require_not_older(collection, id, version, state.synced_version)
+}
+
+fn require_own(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+) -> Result<(), StorageError> {
+    if collection == SyncCollection::Snippet && is_built_in(conn, id)? {
+        return Err(StorageError::BuiltInSnippet { id: id.to_string() });
+    }
+
+    Ok(())
+}
+
+fn require_not_older(
+    collection: SyncCollection,
+    id: &str,
+    version: i64,
+    applied: i64,
+) -> Result<(), StorageError> {
+    if version < applied {
+        return Err(StorageError::StaleRemoteVersion {
             collection: collection.name(),
             id: id.to_string(),
             version,
-            applied: state.synced_version,
-        }),
-        _ => Ok(()),
+            applied,
+        });
     }
+
+    Ok(())
 }
 
 fn is_resolved(
@@ -528,6 +577,22 @@ fn renamed_built_in(
     let renamed = storable(id, &stored)?;
     require_free_prefix(conn, id, &renamed.language, &renamed.prefix)?;
     Ok(renamed)
+}
+
+fn raise(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+    version: i64,
+    digest: Option<Digest>,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE syn_records SET synced_version = ?1, digest = ?2
+         WHERE space_id = (SELECT space_id FROM syn_meta)
+           AND collection = ?3 AND record_id = ?4",
+        params![version, digest, collection.name(), id],
+    )?;
+    Ok(())
 }
 
 /// What an operation leaves in the state of its record.

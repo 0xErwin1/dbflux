@@ -509,3 +509,51 @@ fn an_acknowledgement_from_before_a_snippet_was_built_in_does_not_settle_it() {
     fixture.settle();
     assert_eq!(fixture.pending(), Vec::new());
 }
+
+fn rename_built_in_before_it_is_read(event: TraceEvent<'_>) {
+    if let TraceEvent::Stmt(_, sql) = event
+        && sql.contains("builtin_key IS NOT NULL")
+        && let Some(writer) = BETWEEN_READS.take()
+    {
+        EDITED.set(Some(writer.execute_batch(
+            "UPDATE snp_snippets SET prefix = 'moved' WHERE prefix = 'sel' AND language = 'sql'",
+        )));
+    }
+}
+
+#[test]
+fn the_built_in_prefixes_of_a_snapshot_are_of_the_moment_of_its_items() {
+    let mut fixture = Fixture::enabled();
+    fixture.snippet();
+    BETWEEN_READS.set(Some(fixture.runtime.open_dbflux_db().expect("writer")));
+
+    fixture
+        .tracking
+        .conn
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(rename_built_in_before_it_is_read),
+        )
+        .expect("trace");
+    let snapshot = fixture.tracking.snapshot().expect("snapshot");
+    fixture
+        .tracking
+        .conn
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("untrace");
+
+    EDITED
+        .take()
+        .expect("the edit ran")
+        .expect("edit between the reads");
+    let prefix_of_built_in = |snapshot: Snapshot| {
+        snapshot
+            .built_ins
+            .into_iter()
+            .find(|built_in| built_in.id == BUILT_IN_ID)
+            .map(|built_in| built_in.prefix)
+    };
+    assert_eq!(prefix_of_built_in(snapshot), Some("sel".into()));
+    let later = fixture.tracking.snapshot().expect("snapshot");
+    assert_eq!(prefix_of_built_in(later), Some("moved".into()));
+}

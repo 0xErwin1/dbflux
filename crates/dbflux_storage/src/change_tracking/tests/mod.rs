@@ -5,6 +5,7 @@ mod apply;
 mod between_runs;
 mod kinds;
 mod lives;
+mod raise;
 mod rename;
 use crate::bootstrap::StorageRuntime;
 use crate::migrations::{Migration, MigrationError, MigrationRegistry};
@@ -70,7 +71,7 @@ impl Fixture {
     fn settle(&self) {
         for change in self.pending() {
             self.tracking
-                .mark_synced(&change, 1, None)
+                .mark_synced(&change, change.synced_version + 1, None)
                 .expect("mark synced");
         }
     }

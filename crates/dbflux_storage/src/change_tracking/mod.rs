@@ -18,7 +18,7 @@ pub use self::choice::{KindChoice, PreferencesState};
 pub use self::collections::SyncCollection;
 use self::collections::Trigger;
 pub use self::records::{
-    EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp,
+    BuiltInPrefix, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch, RemoteOp,
     SavedQueryContent, Snapshot, TrackedItem,
 };
 use self::sent::{Pushed, acknowledge};
@@ -160,13 +160,18 @@ impl ChangeTracking {
         }
 
         let mut items = Vec::new();
+        let mut built_ins = Vec::new();
         for enabled in enabled_collections(&tx)? {
             items.extend(records::read_tracked(&tx, enabled.collection)?);
+            if enabled.collection == SyncCollection::Snippet {
+                built_ins = records::read_built_ins(&tx)?;
+            }
         }
 
         Ok(Snapshot {
             items,
             pending: pending_changes(&tx)?,
+            built_ins,
         })
     }
 

@@ -407,3 +407,39 @@ fn forgetting_records_the_items_that_had_no_state() {
     assert_eq!(fixture.marked(), vec![change(QUERY, &query.id, false)]);
     assert_eq!(fixture.state(QUERY, &query.id).synced_version, 0);
 }
+
+#[test]
+fn a_snapshot_gives_the_built_in_prefixes_while_snippets_are_tracked() {
+    let fixture = Fixture::new();
+    fixture.snippet();
+    fixture
+        .tracking
+        .enable("space-a", QUERY, 0)
+        .expect("enable");
+    assert_eq!(
+        fixture.tracking.snapshot().expect("snapshot").built_ins,
+        Vec::new()
+    );
+
+    fixture
+        .tracking
+        .enable("space-a", SNIPPET, 0)
+        .expect("enable");
+    let built_ins = fixture.tracking.snapshot().expect("snapshot").built_ins;
+
+    let mut expected: Vec<_> = fixture
+        .snippets
+        .list_all()
+        .expect("snippets")
+        .into_iter()
+        .filter(|snippet| snippet.builtin_key.is_some())
+        .map(|snippet| BuiltInPrefix {
+            id: snippet.id,
+            language: snippet.language,
+            prefix: snippet.prefix,
+        })
+        .collect();
+    expected.sort_by(|a, b| a.id.cmp(&b.id));
+    assert!(!expected.is_empty());
+    assert_eq!(built_ins, expected);
+}

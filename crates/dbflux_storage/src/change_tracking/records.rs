@@ -72,6 +72,17 @@ pub struct EnabledCollection {
 pub struct Snapshot {
     pub items: Vec<TrackedItem>,
     pub pending: Vec<PendingChange>,
+    /// The prefixes the built-in snippets hold, which an incoming snippet has
+    /// to know. Empty while snippets are not tracked.
+    pub built_ins: Vec<BuiltInPrefix>,
+}
+
+/// The prefix a built-in snippet holds in its language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltInPrefix {
+    pub id: String,
+    pub language: String,
+    pub prefix: String,
 }
 
 /// One write of [`super::ChangeTracking::apply`]. An id is the target of one
@@ -114,6 +125,18 @@ pub enum RemoteOp {
         content: RecordContent,
         local_values_of: Option<String>,
     },
+    /// Moves the synced version and digest of a record that has a state, and
+    /// nothing else: not the item, not whether it is pending or deleted, not
+    /// what a change read before matches. For a version of the feed that holds
+    /// what was last synced. It loses nothing, so it is allowed on a record
+    /// with an unsynced change that is not in `resolved`.
+    Raise {
+        collection: SyncCollection,
+        id: String,
+        version: i64,
+        /// Of what the feed holds at `version`, `None` if that is a deletion.
+        digest: Option<Digest>,
+    },
     /// Changes the prefix of a built-in snippet, which is never synced. The
     /// new prefix has to be free before the batch: one that the same batch
     /// frees is refused.
@@ -127,7 +150,9 @@ impl RemoteOp {
             Self::Put { id, content, .. } | Self::Add { id, content, .. } => {
                 (content.collection(), id, None)
             }
-            Self::Delete { collection, id, .. } => (*collection, id, None),
+            Self::Delete { collection, id, .. } | Self::Raise { collection, id, .. } => {
+                (*collection, id, None)
+            }
             Self::Rename {
                 collection,
                 from,
@@ -221,6 +246,24 @@ fn select<T>(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(items)
+}
+
+pub(super) fn read_built_ins(conn: &Connection) -> Result<Vec<BuiltInPrefix>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT id, language, prefix FROM snp_snippets WHERE builtin_key IS NOT NULL ORDER BY id",
+    )?;
+
+    let built_ins = statement
+        .query_map([], |row| {
+            Ok(BuiltInPrefix {
+                id: row.get(0)?,
+                language: row.get(1)?,
+                prefix: row.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(built_ins)
 }
 
 fn saved_query(row: &Row<'_>) -> rusqlite::Result<RecordContent> {
