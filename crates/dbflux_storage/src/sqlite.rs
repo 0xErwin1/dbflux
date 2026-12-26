@@ -27,7 +27,8 @@ pub(crate) fn open_existing_database(path: &Path) -> Result<Connection, StorageE
     )
 }
 
-/// Opens a database without ever creating it, with none of the PRAGMA set.
+/// Opens a database without ever creating it, with no PRAGMA of the default set
+/// but the one of [`checkpoint_to_the_disk`].
 pub(crate) fn open_existing(path: &Path, access: OpenFlags) -> Result<Connection, StorageError> {
     let failed = |source| StorageError::Sqlite {
         path: path.to_path_buf(),
