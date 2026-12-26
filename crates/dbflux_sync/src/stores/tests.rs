@@ -187,11 +187,33 @@ fn unreadable(result: Result<impl std::fmt::Debug, StoreError>) -> String {
 
 #[test]
 fn the_stores_are_what_the_host_takes() {
-    fn shared<T: Send + Sync + FlowStore + CopyStore + 'static>() {}
+    fn shared<T: Send + Sync + Clone + FlowStore + CopyStore + 'static>() {}
     shared::<SyncStore>();
 
     let fixture = Fixture::new();
     let _: Arc<dyn FlowStore> = Arc::new(fixture.store);
+}
+
+/// The flows that make a replica of their own clone the copy.
+#[test]
+fn a_clone_is_the_same_store_and_keeps_the_lock() {
+    let Fixture {
+        store,
+        second,
+        runtime,
+    } = Fixture::new();
+    let clone = store.clone();
+    let added = pulled(&[1], &[]);
+    clone
+        .append(&Messages::default().marks(), &added)
+        .expect("append");
+    assert_eq!(CopyStore::load(&store).expect("load"), added);
+
+    drop((store, second));
+    assert!(runtime.try_sync_lock().expect("lock").is_none());
+
+    drop(clone);
+    assert!(runtime.try_sync_lock().expect("lock").is_some());
 }
 
 #[test]
