@@ -1,10 +1,12 @@
 //! A key can be introduced while another device adds a device or changes the
 //! words, and then lacks a wrap (README "Missing wraps"). [`wrap_missing`] is
-//! a step of its own that any member runs.
+//! a step of its own that any member runs. It wraps nothing to a device whose
+//! revocation is saved.
 //!
 //! The server shows a device only the wraps addressed to it, so a wrap of every
-//! key goes to every active device and to the newest recovery key. It keeps the
-//! first one of a key, recipient and sender, and ignores the rest.
+//! key goes to the newest recovery key and to every active device, this one too:
+//! a revocation of whoever sent its only wrap would otherwise take the key. It
+//! keeps the first one of a key, recipient and sender, and ignores the rest.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,28 +38,112 @@ pub fn wrap_missing<S: CopyStore>(
     replica: &mut Replica<S>,
     session: &mut Session,
 ) -> Result<Vec<LostKey>, FlowError> {
-    let member = host.saved()?.member.ok_or(FlowError::NotMember)?;
+    let member = host.saved()?.staying()?;
     let keys = host.member_keys(member)?;
 
     for _ in 1..ROUNDS {
-        match pass(member, &keys, replica, session) {
+        match pass(host, member, &keys, replica, session) {
             Err(FlowError::Api(ApiError::Refused(Refusal::Rejected))) => {}
             passed => return passed,
         }
     }
 
-    pass(member, &keys, replica, session)
+    pass(host, member, &keys, replica, session)
 }
 
 /// One list for each space and recipient, so that a refused one does not keep
-/// back the others. Recovery comes first: its wraps count against no quota.
+/// back the others. Recovery and this device come first: their wraps count
+/// against no quota, and this device keeps a wrap of its own of what it may
+/// have from one other device only. Nothing goes to the device that is being
+/// revoked, as it is saved after the pull. A wrap that is on its way when the
+/// person decides opens nothing for long: the rotation replaces the key.
 fn pass<S: CopyStore>(
+    host: &Host,
     member: Member,
     keys: &DeviceKeys,
     replica: &mut Replica<S>,
     session: &mut Session,
 ) -> Result<Vec<LostKey>, FlowError> {
     pull(replica, session)?;
+    let held = held_keys(replica, session, member.device_id, keys)?;
+    let except = host
+        .saved_for(member)?
+        .revocation
+        .map(|record| record.target);
+    let identity = replica.identity().ok_or(FlowError::NotMember)?;
+    let account_id = identity.account_id();
+    let writer = Wrapper {
+        keys,
+        sender: author(identity, member.device_id),
+    };
+    let recovery = WrapRecipient::Recovery {
+        account_id,
+        kem_public: identity.recovery_kem_public(),
+    };
+    let own = keys.entry(member.device_id);
+    let own = WrapRecipient::Device {
+        account_id,
+        device: &own,
+    };
+    let recipients: Vec<_> = [recovery, own]
+        .into_iter()
+        .chain(
+            identity
+                .active_devices()
+                .filter(|device| device.device_id != member.device_id)
+                .filter(|device| Some(device.device_id) != except)
+                .map(|device| WrapRecipient::Device { account_id, device }),
+        )
+        .collect();
+    let mut refused = None;
+
+    for recipient in &recipients {
+        for (space_id, opened) in &held.opened {
+            match put_wraps(&writer, replica, session, *space_id, opened, *recipient) {
+                Ok(()) => {}
+                Err(FlowError::Api(error @ ApiError::Refused(Refusal::Rejected))) => {
+                    refused = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    match refused {
+        Some(error) => Err(error.into()),
+        None => Ok(held.lost),
+    }
+}
+
+fn put_wraps<S: CopyStore>(
+    writer: &Wrapper<'_>,
+    replica: &Replica<S>,
+    session: &mut Session,
+    space_id: SpaceId,
+    keys: &[SpaceKey],
+    recipient: WrapRecipient<'_>,
+) -> Result<(), FlowError> {
+    let Some((space, _)) = replica.space(&space_id) else {
+        return Ok(());
+    };
+    session.put_key_wraps(space_id, &writer.wrap_all(space, keys, recipient)?)?;
+
+    Ok(())
+}
+
+/// What is passed on before `target` is revoked, as a server then deletes every
+/// wrap it sent: every key this device holds, to recovery and to every other
+/// device, and to this one each key it has from the target alone.
+///
+/// A spent quota does not stop it: the wraps to recovery and to this device are
+/// free, and the other devices get theirs afterwards, from this one.
+pub(crate) fn wrap_before_revoking<S: CopyStore>(
+    member: Member,
+    keys: &DeviceKeys,
+    target: DeviceId,
+    replica: &Replica<S>,
+    session: &mut Session,
+) -> Result<Held, FlowError> {
     let held = held_keys(replica, session, member.device_id, keys)?;
     let identity = replica.identity().ok_or(FlowError::NotMember)?;
     let account_id = identity.account_id();
@@ -69,35 +155,46 @@ fn pass<S: CopyStore>(
         account_id,
         kem_public: identity.recovery_kem_public(),
     };
-    let recipients: Vec<_> = [recovery]
-        .into_iter()
-        .chain(
-            identity
-                .active_devices()
-                .filter(|device| device.device_id != member.device_id)
-                .map(|device| WrapRecipient::Device { account_id, device }),
-        )
-        .collect();
-    let mut refused = None;
 
-    for recipient in &recipients {
+    for (space_id, opened) in &held.opened {
+        put_wraps(&writer, replica, session, *space_id, opened, recovery)?;
+    }
+    let own = keys.entry(member.device_id);
+    let own = WrapRecipient::Device {
+        account_id,
+        device: &own,
+    };
+    for (space_id, opened) in &held.opened {
+        let Some((space, _)) = replica.space(space_id) else {
+            continue;
+        };
+        let mut staying = session.key_wraps(*space_id)?;
+        staying.retain(|wrap| wrap.sender.device_id != target);
+        let opener = Opener::Device(member.device_id, keys);
+        let (_, without) = open_keys(&staying, space, identity, &opener, &BTreeSet::new());
+        let wraps = opened
+            .iter()
+            .filter(|key| without.iter().any(|lost| lost.key_id == key.key_id()))
+            .map(|key| writer.wrap(space, key, own))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !wraps.is_empty() {
+            session.put_key_wraps(*space_id, &wraps)?;
+        }
+    }
+    let others = identity
+        .active_devices()
+        .filter(|device| device.device_id != member.device_id && device.device_id != target);
+    'others: for device in others {
+        let recipient = WrapRecipient::Device { account_id, device };
         for (space_id, opened) in &held.opened {
-            let Some((space, _)) = replica.space(space_id) else {
-                continue;
-            };
-            let wraps = writer.wrap_all(space, opened, *recipient)?;
-            match session.put_key_wraps(*space_id, &wraps) {
-                Ok(()) => {}
-                Err(error @ ApiError::Refused(Refusal::Rejected)) => refused = Some(error),
-                Err(error) => return Err(error.into()),
+            match put_wraps(&writer, replica, session, *space_id, opened, recipient) {
+                Err(FlowError::Api(ApiError::Wait { .. })) => break 'others,
+                passed => passed?,
             }
         }
     }
 
-    match refused {
-        Some(error) => Err(error.into()),
-        None => Ok(held.lost),
-    }
+    Ok(held)
 }
 
 /// The keys that are not retired, as this device holds them.

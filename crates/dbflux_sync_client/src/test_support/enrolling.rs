@@ -295,14 +295,22 @@ impl State {
         {
             return rejected();
         }
+        // Wraps to recovery and to the sender itself count against no quota.
+        let to_devices = wraps.iter().any(|wrap| {
+            matches!(wrap.recipient, KeyRecipient::Device { device_id, .. } if device_id != device)
+        });
+        if to_devices && self.limits.wraps_spent {
+            return Reply::error(429, "too_many_requests").header("Retry-After", "3000");
+        }
 
         self.store_wraps(space_id, wraps);
         done()
     }
 
-    /// What `POST /v1/identity` asks of `set_recovery`: the wraps to the new
-    /// recovery key come with it, and every key that is not retired has one or
-    /// is given up. Gives the wraps to store.
+    /// What `POST /v1/identity` asks of `set_recovery` and `revoke_device`:
+    /// every key that is not retired keeps a wrap to recovery from a device
+    /// that stays, or is given up. Wraps come with `set_recovery` only. Gives
+    /// the wraps to store.
     pub(super) fn recovery_wraps(
         &self,
         body: &Value,
@@ -317,11 +325,11 @@ impl State {
             Some(_) => field(body, "abandoned_keys"),
             None => Vec::new(),
         };
-        if !matches!(entry.op, IdentityOp::SetRecovery { .. }) {
-            return match lists.is_empty() && abandoned.is_empty() {
-                true => Ok(Vec::new()),
-                false => Err(rejected()),
-            };
+        match entry.op {
+            IdentityOp::SetRecovery { .. } => {}
+            IdentityOp::RevokeDevice { .. } if lists.is_empty() => {}
+            _ if lists.is_empty() && abandoned.is_empty() => return Ok(Vec::new()),
+            _ => return Err(rejected()),
         }
 
         let mut next = self.identity.clone();
@@ -408,17 +416,31 @@ impl State {
         Ok(sent)
     }
 
-    /// One wrap per key, recipient and sender: the first stored stays.
+    /// The wraps a revoked device sent, and those addressed to it.
+    pub(super) fn delete_wraps_of(&mut self, device_id: dbflux_sync_protocol::DeviceId) {
+        for held in self.enrolling.wraps.values_mut() {
+            held.retain(|wrap| {
+                wrap.sender.device_id != device_id
+                    && !matches!(wrap.recipient, KeyRecipient::Device { device_id: to, .. }
+                        if to == device_id)
+            });
+        }
+    }
+
+    /// One wrap per key, recipient and sender: the first stored stays. A key
+    /// and recipient hold those of at most 32 senders.
     pub(crate) fn store_wraps(&mut self, space_id: SpaceId, wraps: Vec<KeyWrap>) {
         let held = self.enrolling.wraps.entry(space_id).or_default();
 
         for wrap in wraps {
-            let stored = held.iter().any(|other| {
-                other.key_id == wrap.key_id
-                    && other.recipient == wrap.recipient
-                    && other.sender.device_id == wrap.sender.device_id
-            });
-            if !stored {
+            let same: Vec<_> = held
+                .iter()
+                .filter(|other| other.key_id == wrap.key_id && other.recipient == wrap.recipient)
+                .collect();
+            let stored = same
+                .iter()
+                .any(|other| other.sender.device_id == wrap.sender.device_id);
+            if !stored && same.len() < 32 {
                 held.push(wrap);
             }
         }

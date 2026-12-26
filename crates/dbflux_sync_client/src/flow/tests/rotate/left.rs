@@ -1,5 +1,7 @@
 //! What a rotation cannot do, and what stops it.
 
+use std::sync::{Arc, Mutex};
+
 use dbflux_sync_protocol::SpaceEntry;
 
 use super::*;
@@ -328,6 +330,58 @@ fn a_record_under_a_retired_key_is_told_as_unopened() {
     let done = rotate(&world, &laptop).unwrap();
 
     assert_eq!(done.unopened, vec![at(&world, ghost)]);
+}
+
+/// The server refuses to retire a key over a record that the feed gets just
+/// after: `times` in a row.
+fn retiring_refused_while_the_feed_moves(world: &World, machine: &Machine, times: usize) {
+    let (device, keys) = (machine.member(world).device_id, machine.keys(world));
+    let space = world.space_of();
+    let mut refused = 0;
+    let before: Arc<Mutex<Option<State>>> = Arc::default();
+    world.tamper(move |state, request, reply| {
+        let retires = request.method == "POST"
+            && request.path.ends_with("/entries")
+            && request.json()["entry"]["op"]["type"] == "retire_key";
+        if retires && refused < times {
+            let held = before.lock().unwrap().take().unwrap();
+            let sessions = state.clone();
+            *state = held;
+            state.keep_sessions_of(sessions);
+            let record = format!("moved{refused}");
+            let keys = DeviceKeys::import(&keys.export()).unwrap();
+            let writer = Writer::holding(state, device, keys);
+            writer.push(state, space, &[(&record, Write::Body(b"new"))]);
+            refused += 1;
+            return Reply::new(
+                422,
+                r#"{"error":"key_in_use","records_left":1,"record_ids":[]}"#,
+            );
+        }
+        *before.lock().unwrap() = Some(state.clone());
+        reply
+    });
+}
+
+#[test]
+fn a_key_the_server_kept_is_tried_again_once_the_feed_moved() {
+    let (world, laptop, _, _) = filled();
+    retiring_refused_while_the_feed_moves(&world, &laptop, 1);
+
+    let done = rotate(&world, &laptop).unwrap();
+
+    assert_eq!(done, Rotated::default());
+}
+
+#[test]
+fn a_key_the_server_keeps_while_the_feed_moves_ends_the_run() {
+    let (world, laptop, _, _) = filled();
+    let old = records_key(&world);
+    retiring_refused_while_the_feed_moves(&world, &laptop, usize::MAX);
+
+    let done = rotate(&world, &laptop).unwrap();
+
+    assert!(done.kept.iter().any(|kept| kept.key_id == old), "{done:?}");
 }
 
 /// Commits of `count` records of one byte each.
