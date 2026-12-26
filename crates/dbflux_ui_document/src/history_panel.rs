@@ -140,6 +140,20 @@ impl HistoryPanel {
         )
         .detach();
 
+        for input in [&rename_input, &save_name_input] {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                // Plain Enter reaches `execute_selected` as a command.
+                if let InputEvent::PressEnter {
+                    secondary: false,
+                    shift: true,
+                } = event
+                {
+                    this.execute_selected(window, cx);
+                }
+            })
+            .detach();
+        }
+
         let focus_handle = cx.focus_handle();
         let focus_subscriptions = [
             cx.on_focus_in(&focus_handle, window, |this, _, cx| {
@@ -359,7 +373,8 @@ impl HistoryPanel {
 
     /// What `Command::Execute` does, and the only thing Enter does in this
     /// panel: an input lets Enter through to that command, so acting on its
-    /// `PressEnter` too would run one key twice.
+    /// `PressEnter` too would run one key twice. Shift+Enter is bound to
+    /// nothing, so the save and rename inputs hand it over.
     pub fn execute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_id.is_some() && self.rename_input.focus_handle(cx).is_focused(window) {
             self.finish_rename(window, cx);

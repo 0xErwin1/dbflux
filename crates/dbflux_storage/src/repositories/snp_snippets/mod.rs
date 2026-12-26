@@ -204,8 +204,9 @@ impl SnippetRepo {
 
         // The record comes from the write itself: read afterwards, it could be
         // what another process stored since, and pass for this one's.
+        // `query_one` runs it to its end, so a commit that fails is an error.
         let written = conn
-            .query_row(
+            .query_one(
                 &format!(
                     "UPDATE snp_snippets
                      SET name = ?2, prefix = ?3, language = ?4, body = ?5, updated_at = ?6

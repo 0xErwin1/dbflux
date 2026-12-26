@@ -1511,3 +1511,29 @@ fn text_typed_while_a_save_runs_is_saved_by_the_next_one(cx: &mut TestAppContext
     let rows = repository_rows(&harness, window);
     assert_eq!(snippet_with_prefix(&rows, "mine").name, "Third");
 }
+
+/// The form that was opened again never showed what the save stored.
+#[gpui::test]
+fn a_form_opened_again_during_a_save_does_not_overwrite_what_was_saved(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let id = open_own_snippet(&harness, window);
+
+    type_name(&harness, window, "Second");
+    press_save(&harness, window);
+    // Without letting the write end.
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            section.select_snippet(&id, window, cx);
+        });
+    });
+    window.run_until_parked();
+    assert_eq!(form_name(&harness, window), "Mine");
+
+    type_name(&harness, window, "Third");
+    press_save(&harness, window);
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Second");
+    assert_eq!(form_name(&harness, window), "Third");
+}

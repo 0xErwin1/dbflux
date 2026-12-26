@@ -159,6 +159,7 @@ impl SnippetsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.form_fills += 1;
         self.input_name.update(cx, |input, cx| {
             input.set_value(values.name.as_str(), window, cx)
         });
@@ -423,6 +424,7 @@ impl SnippetsSection {
             values,
             language: draft.language.clone(),
             editing_id: self.editing_id.clone(),
+            form_fills: self.form_fills,
         };
         let on_done =
             Self::write_completion(
@@ -483,7 +485,8 @@ impl SnippetsSection {
         // refresh below cannot read the store back.
         upsert_record(&mut self.snippets, record.clone());
         self.reload_snippets(cx);
-        if self.editing_id.as_ref() == Some(&record.id) {
+        if self.editing_id.as_ref() == Some(&record.id) && self.form_fills == submission.form_fills
+        {
             self.opened = Some(record.clone());
         }
 

@@ -152,6 +152,11 @@ impl Fixture<'_> {
         })
     }
 
+    fn is_typing(&mut self) -> bool {
+        let panel = self.panel.clone();
+        self.window.update(|_, cx| panel.read(cx).is_input_mode())
+    }
+
     fn refuse(&mut self, operation: &str) {
         self.app_state.update(self.window, |state, _| {
             test_support::execute_batch(
@@ -320,6 +325,22 @@ fn enter_in_the_search_input_loads_while_a_rename_is_open(cx: &mut TestAppContex
 
     assert_eq!(fixture.editor_text(), "SELECT 'saved'");
     assert_eq!(fixture.stored(), ["users"]);
+    assert!(fixture.is_typing(), "the rename is still open");
+}
+
+#[gpui::test]
+fn shift_enter_submits_the_save_and_the_rename_once(cx: &mut TestAppContext) {
+    let mut fixture = open(cx);
+    fixture.open_rename("renamed");
+    fixture.keys("shift-enter");
+    assert_eq!(fixture.stored(), ["renamed"]);
+    assert!(!fixture.is_typing());
+
+    fixture.open_save_form("mine");
+    fixture.keys("shift-enter");
+    let mut stored = fixture.stored();
+    stored.sort();
+    assert_eq!(stored, ["mine", "renamed"]);
 }
 
 #[gpui::test]

@@ -123,6 +123,8 @@ pub(super) struct Submission {
     pub(super) values: FormValues,
     pub(super) language: String,
     pub(super) editing_id: Option<String>,
+    /// [`SnippetsSection::form_fills`] when it was submitted.
+    form_fills: u64,
 }
 
 pub(super) struct SnippetsSection {
@@ -134,6 +136,9 @@ pub(super) struct SnippetsSection {
     /// The record of `editing_id` as the form was filled from it. A save is
     /// compared with it, so a newer row is never overwritten.
     opened: Option<SnippetRecord>,
+    /// How often the form was filled anew. A save that ends after that says
+    /// nothing about the text the form shows now.
+    form_fills: u64,
     /// Snippet that was open when "New snippet" was pressed, for Cancel.
     pub(super) return_to_id: Option<String>,
     /// Whether the form holds a snippet that is not saved yet.
@@ -265,6 +270,7 @@ impl SnippetsSection {
             snippets: Vec::new(),
             editing_id: None,
             opened: None,
+            form_fills: 0,
             return_to_id: None,
             new_form_open: false,
             pending_delete_id: None,
