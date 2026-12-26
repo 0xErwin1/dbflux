@@ -31,6 +31,13 @@ pub enum StorageError {
     #[error("change tracking belongs to a newer build (format {found})")]
     TrackingNewerFormat { found: i64 },
 
+    #[error("{collection} is synced with generation {enabled}, not {requested}")]
+    TrackingGenerationMismatch {
+        collection: &'static str,
+        enabled: i64,
+        requested: i64,
+    },
+
     #[error("change tracking is off for {collection}")]
     TrackingOff { collection: &'static str },
 
@@ -160,6 +167,7 @@ impl From<StorageError> for dbflux_core::DbError {
             ),
             tracking @ (StorageError::TrackingSpaceMismatch { .. }
             | StorageError::TrackingNewerFormat { .. }
+            | StorageError::TrackingGenerationMismatch { .. }
             | StorageError::TrackingOff { .. }
             | StorageError::UnsyncedChange { .. }
             | StorageError::StaleChange { .. }

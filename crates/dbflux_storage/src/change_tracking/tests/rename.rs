@@ -36,7 +36,7 @@ fn record_statement(event: rusqlite::trace::TraceEvent<'_>) {
 /// A rename searched by less than the whole key reads every state of the
 /// account, which holds the database for seconds in a large batch.
 #[test]
-fn a_rename_finds_each_state_by_the_whole_key() {
+fn a_state_is_found_by_the_whole_key() {
     let mut fixture = Fixture::enabled();
     let query = fixture.query();
     let resolved = fixture.pending();
@@ -52,6 +52,17 @@ fn a_rename_finds_each_state_by_the_whole_key() {
     fixture
         .resolve(1, vec![rename(QUERY, &query.id, "theirs")], resolved)
         .expect("rename");
+    let change = SentChange {
+        change: fixture.pending().remove(0),
+        version: 1,
+        digest: Some([1; 32]),
+    };
+    let sent = fixture
+        .tracking
+        .save_sent("commit", &[change])
+        .expect("save");
+    fixture.tracking.settle_sent(sent).expect("settle");
+    fixture.tracking.snapshot().expect("snapshot");
     fixture
         .tracking
         .conn
@@ -61,12 +72,22 @@ fn a_rename_finds_each_state_by_the_whole_key() {
         )
         .expect("untrace");
 
-    let statements = STATEMENTS.take();
-    assert!(
-        statements
-            .iter()
-            .any(|sql| sql.contains("UPDATE syn_records"))
-    );
+    // The pending changes are every dirty state, so that one reads them all.
+    let statements: Vec<String> = STATEMENTS
+        .take()
+        .into_iter()
+        .filter(|sql| !sql.contains("WHERE dirty = 1"))
+        .collect();
+    for expected in [
+        "UPDATE syn_records",
+        "SET synced_version = MAX",
+        "LEFT JOIN syn_records",
+    ] {
+        assert!(
+            statements.iter().any(|sql| sql.contains(expected)),
+            "{expected}"
+        );
+    }
     for sql in statements {
         let mut explain = fixture
             .tracking
