@@ -14,6 +14,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- In the headless server, a connection whose AWS SSO session is missing or cannot be renewed now fails at once, saying which auth profile needs the operator to sign in. An `sso_session` profile whose access token expired is renewed when its cache allows it, instead of being refused
 - Importing connections now applies the auth profile you pick for a required reference. A disabled or missing profile is reported and nothing is bound
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
 - Pressing Enter to rename a saved query no longer also loads that query over the text in the editor

@@ -47,6 +47,9 @@ pub fn scrub_echoed_values(error: DbError, values: &[&str]) -> DbError {
             DbError::QueryFailed(scrub_formatted(formatted, &values))
         }
         DbError::AuthFailed(formatted) => DbError::AuthFailed(scrub_formatted(formatted, &values)),
+        DbError::LoginRequired { profile_name } => DbError::LoginRequired {
+            profile_name: redact(&profile_name, &values),
+        },
         DbError::ConstraintViolation(formatted) => {
             DbError::ConstraintViolation(scrub_formatted(formatted, &values))
         }

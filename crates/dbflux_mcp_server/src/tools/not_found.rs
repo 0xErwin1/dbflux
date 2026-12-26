@@ -76,6 +76,7 @@ fn may_be_missing_object(error: &DbError) -> bool {
         DbError::QueryFailed(_) | DbError::ObjectNotFound(_) => true,
         DbError::ConnectionFailed(_)
         | DbError::AuthFailed(_)
+        | DbError::LoginRequired { .. }
         | DbError::ConstraintViolation(_)
         | DbError::SyntaxError(_)
         | DbError::PermissionDenied(_)

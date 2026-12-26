@@ -692,6 +692,23 @@ mod tests {
 
     // -- Tests ---------------------------------------------------------------
 
+    #[test]
+    fn a_login_required_error_is_scrubbed_like_the_other_messages() {
+        let error = DbError::LoginRequired {
+            profile_name: "dev-s3cret".to_string(),
+        };
+
+        let scrubbed = crate::scrub_echoed_values(error, &["s3cret"]);
+
+        assert!(
+            matches!(
+                &scrubbed,
+                DbError::LoginRequired { profile_name } if profile_name == "dev-[redacted]"
+            ),
+            "{scrubbed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn pipeline_opens_access_for_the_driver_endpoint() {
         struct TestAuth;

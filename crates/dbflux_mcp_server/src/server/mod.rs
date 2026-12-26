@@ -4406,6 +4406,73 @@ mod tests {
         );
     }
 
+    /// An auth provider whose session is gone and which cannot sign in here.
+    struct SignedOutProvider;
+
+    impl dbflux_core::auth::AuthProvider for SignedOutProvider {
+        fn provider_id(&self) -> &'static str {
+            "signed-out"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Signed out"
+        }
+
+        async fn validate_session(
+            &self,
+            _profile: &dbflux_core::AuthProfile,
+        ) -> Result<dbflux_core::AuthSessionState, dbflux_core::DbError> {
+            Ok(dbflux_core::AuthSessionState::Expired)
+        }
+
+        async fn login(
+            &self,
+            profile: &dbflux_core::AuthProfile,
+        ) -> Result<dbflux_core::AuthSession, dbflux_core::DbError> {
+            Err(dbflux_core::DbError::LoginRequired {
+                profile_name: profile.name.clone(),
+            })
+        }
+
+        async fn resolve_credentials(
+            &self,
+            _profile: &dbflux_core::AuthProfile,
+        ) -> Result<dbflux_core::auth::ResolvedCredentials, dbflux_core::DbError> {
+            panic!("no credentials are resolved without a session")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_told_at_once_that_the_operator_has_to_log_in() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let auth = dbflux_core::AuthProfile::new("team-sso", "signed-out", Default::default());
+        let mut profile = ConnectionProfile::new("test-pg", DbConfig::default_postgres());
+        profile.auth_profile_id = Some(auth.id);
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", Arc::new(driver.clone()), profile);
+        state.auth_profile_manager.write().await.items.push(auth);
+        state.auth_provider_registry = Arc::new(HashMap::from([(
+            "signed-out".to_string(),
+            Arc::new(SignedOutProvider) as Arc<dyn dbflux_core::DynAuthProvider>,
+        )]));
+
+        let error = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .err()
+            .expect("the connect fails without a session");
+
+        assert!(
+            error.contains("Login required for auth profile 'team-sso'"),
+            "{error}"
+        );
+        assert!(
+            error.contains("operator of this machine has to sign in"),
+            "{error}"
+        );
+        assert!(driver.invocations().is_empty());
+    }
+
     /// A dialer that is never asked to dial: the driver under test only
     /// records that it was given one.
     struct NamedHop;

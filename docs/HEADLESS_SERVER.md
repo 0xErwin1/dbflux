@@ -584,12 +584,20 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   verified-TLS client too (direct: no hop applies to them), refuse an endpoint from the
   environment or `~/.aws`, and refuse a `credential_process`, exactly as above. The
   daemon declares itself to the AWS layer at start, so this covers profiles already in
-  its database as well as copies. **Interactive SSO login is refused** (`AWS SSO login is
-  not available in daemon mode`): it runs the `aws` command line tool and waits for a
-  person at a browser, so an SSO session must already be in the token cache; an expired
-  one is not renewed. Secrets Manager and Parameter Store value refs, parameter refs and
-  auth-profile value refs are refused when the daemon loads a profile, as for every
-  driver.
+  its database as well as copies. Secrets Manager and Parameter Store value refs,
+  parameter refs and auth-profile value refs are refused when the daemon loads a
+  profile, as for every driver.
+- **SSO sessions.** The daemon never starts an interactive SSO login, so the session
+  must already be in the token cache. A token within five minutes of expiry is renewed
+  only for an `sso_session` profile, while the cache file holds a refresh token and an
+  unexpired client registration. A connection with an auth profile fails at once with
+  `Login required for auth profile '<name>'` when there is no token, when it is due and
+  cannot be renewed, or when SSO refuses it for good; the operator of the machine then has
+  to sign in. When a refresh gets no usable answer and SSO then rejects the old token,
+  cannot be connected to, times out or returns a server error, the error says AWS could
+  not be reached. An AWS profile or `[sso-session]` section missing from the config is a
+  configuration error. A revoked token that has not expired yet, on a connection without
+  value refs, fails with the driver's own error.
 - **`egress_ca_file`.** A top-level key of `daemon.toml`: the absolute path of a PEM
   file with one or more certificate authorities the AWS drivers trust besides the
   bundled web PKI roots (an on-prem S3, MinIO, a TLS front for LocalStack). It applies to

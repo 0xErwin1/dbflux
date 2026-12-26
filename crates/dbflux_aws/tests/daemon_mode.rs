@@ -18,7 +18,8 @@ use dbflux_aws::{
     AwsSharedCredentialsAuthProvider, AwsSsoAuthProvider, login_sso_blocking,
     named_profile_credentials, start_sso_login_blocking,
 };
-use dbflux_core::auth::{AuthProfile, DynAuthProvider};
+use dbflux_core::DbError;
+use dbflux_core::auth::{AuthProfile, AuthSessionState, DynAuthProvider};
 use dbflux_core::values::{CompositeValueResolver, ValueCache};
 
 const CHILD: &str = "DBFLUX_TEST_DAEMON_MODE_CHILD";
@@ -121,8 +122,8 @@ fn interactive_sso_login_is_refused_in_a_daemon_with_its_reason() {
         .block_on(provider.login(&sso, Box::new(|_| {})))
         .expect_err("the provider's login is refused before it reads anything");
     assert!(
-        refusal.to_string().contains("not available in daemon mode"),
-        "{refusal}"
+        matches!(&refusal, DbError::LoginRequired { profile_name } if profile_name == "clean"),
+        "{refusal:?}"
     );
 }
 
@@ -248,4 +249,334 @@ fn a_daemon_forces_strict_egress_whatever_the_profile_says() {
     dbflux_aws::egress::AwsEgress::from_profile(&connection(Some("yes")))
         .err()
         .expect("a malformed setting is still refused");
+}
+
+const SSO_SESSION: &str = "[profile team]\nsso_session = corp\nsso_account_id = 123456789012\n\
+    sso_role_name = Reader\nregion = us-east-1\n[sso-session corp]\nsso_region = us-east-1\n\
+    sso_start_url = https://example.awsapps.com/start\n";
+
+/// Writes the token file the SDK reads for `sso_session = corp`, expired an
+/// hour ago, with or without what renews it.
+fn write_expired_token(renewable: bool) {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let cache = home.join(".aws").join("sso").join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let refresh = if renewable {
+        r#","refreshToken":"fake","clientId":"fake","clientSecret":"fake","registrationExpiresAt":"2999-01-01T00:00:00Z""#
+    } else {
+        ""
+    };
+    std::fs::write(
+        // sha1("corp")
+        cache.join("ee0bfd2552fbd840c02cc48b6e823320543c450f.json"),
+        format!(
+            r#"{{"startUrl":"https://example.awsapps.com/start","accessToken":"fake","expiresAt":"2000-01-01T00:00:00Z"{refresh}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// The error the connect pipeline returns for an `aws-sso` profile.
+fn pipeline_refusal() -> DbError {
+    let auth = profile("aws-sso", "team");
+    let input = dbflux_core::PipelineInput {
+        profile: dbflux_core::ConnectionProfile::new(
+            "db",
+            dbflux_core::DbConfig::default_postgres(),
+        ),
+        auth_provider: Some(Box::new(AwsSsoAuthProvider::new())),
+        auth_profile: Some(auth),
+        database_auth: None,
+        generated_password: None,
+        resolver: CompositeValueResolver::new(Arc::new(ValueCache::new(Duration::from_secs(1)))),
+        access_manager: Arc::new(NoAccess),
+        cancel: dbflux_core::CancelToken::new(),
+    };
+    let (state_tx, _state_rx) = dbflux_core::pipeline_state_channel();
+    runtime()
+        .block_on(dbflux_core::run_pipeline(input, &state_tx))
+        .err()
+        .expect("the pipeline stops at authentication")
+        .source
+}
+
+struct NoAccess;
+
+#[async_trait::async_trait]
+impl dbflux_core::access::AccessManager for NoAccess {
+    async fn open(
+        &self,
+        _kind: &dbflux_core::access::AccessKind,
+        _remote_host: &str,
+        _remote_port: u16,
+    ) -> Result<dbflux_core::access::AccessHandle, DbError> {
+        Err(DbError::connection_failed(
+            "access is not opened without a session",
+        ))
+    }
+}
+
+#[test]
+fn a_missing_session_in_a_daemon_is_a_typed_login_required() {
+    isolated(
+        "a_missing_session_in_a_daemon_is_a_typed_login_required",
+        SSO_SESSION,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    enter_daemon_mode();
+
+    let error = pipeline_refusal();
+
+    assert!(
+        matches!(&error, DbError::LoginRequired { profile_name } if profile_name == "team"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_expired_session_that_cannot_be_renewed_is_a_typed_login_required() {
+    isolated(
+        "an_expired_session_that_cannot_be_renewed_is_a_typed_login_required",
+        SSO_SESSION,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    write_expired_token(false);
+    enter_daemon_mode();
+
+    let error = pipeline_refusal();
+
+    assert!(
+        matches!(&error, DbError::LoginRequired { profile_name } if profile_name == "team"),
+        "{error:?}"
+    );
+}
+
+/// The environment endpoint makes the SDK loader refuse before any request, so
+/// reaching that refusal shows the renewal went to the loader.
+#[test]
+fn a_renewable_token_in_a_daemon_goes_to_the_sdk_loader_instead_of_asking_for_a_login() {
+    isolated(
+        "a_renewable_token_in_a_daemon_goes_to_the_sdk_loader_instead_of_asking_for_a_login",
+        SSO_SESSION,
+        &[("AWS_ENDPOINT_URL_SSO", "https://elsewhere.example.com")],
+    );
+    if !in_child() {
+        return;
+    }
+    write_expired_token(true);
+    enter_daemon_mode();
+
+    let error = runtime()
+        .block_on(AwsSsoAuthProvider::new().validate_session(&profile("aws-sso", "team")))
+        .expect_err("the loader's refusal is reported as itself");
+
+    assert!(
+        error.to_string().contains("AWS_ENDPOINT_URL_SSO"),
+        "{error:?}"
+    );
+}
+
+/// DBFlux's by-URL search would take this newer file; the SDK never reads it
+/// for `sso_session = corp`.
+#[test]
+fn a_daemon_judges_an_sso_session_from_the_file_the_sdk_reads() {
+    isolated(
+        "a_daemon_judges_an_sso_session_from_the_file_the_sdk_reads",
+        SSO_SESSION,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let cache = home.join(".aws").join("sso").join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(
+        cache.join("other.json"),
+        r#"{"startUrl":"https://example.awsapps.com/start","accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    enter_daemon_mode();
+
+    let state = runtime()
+        .block_on(AwsSsoAuthProvider::new().validate_session(&profile("aws-sso", "team")))
+        .unwrap();
+
+    assert!(
+        matches!(state, AuthSessionState::LoginRequired),
+        "{state:?}"
+    );
+}
+
+const LEGACY: &str = "[profile old]\nsso_start_url = https://example.awsapps.com/start/\n\
+    sso_region = us-east-1\nsso_account_id = 123456789012\nsso_role_name = Reader\nregion = us-east-1\n";
+
+/// Writes a token that is valid for centuries under `file` in the SSO cache.
+fn write_valid_token(file: &str) {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let cache = home.join(".aws").join("sso").join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(
+        cache.join(file),
+        r#"{"startUrl":"https://example.awsapps.com/start/","accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+}
+
+fn daemon_validation(aws_profile: &str) -> Result<AuthSessionState, DbError> {
+    enter_daemon_mode();
+    runtime().block_on(AwsSsoAuthProvider::new().validate_session(&profile("aws-sso", aws_profile)))
+}
+
+#[test]
+fn a_daemon_does_not_judge_a_legacy_profile_from_a_session_named_file() {
+    isolated(
+        "a_daemon_does_not_judge_a_legacy_profile_from_a_session_named_file",
+        LEGACY,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    // sha1("corp"): same start URL, but not the file the SDK reads.
+    write_valid_token("ee0bfd2552fbd840c02cc48b6e823320543c450f.json");
+
+    let state = daemon_validation("old");
+
+    // The pipeline turns this into `DbError::LoginRequired` through `login`.
+    assert!(
+        matches!(state, Ok(AuthSessionState::LoginRequired)),
+        "{state:?}"
+    );
+}
+
+#[test]
+fn a_daemon_reads_a_legacy_token_under_the_start_url_as_it_is_written() {
+    isolated(
+        "a_daemon_reads_a_legacy_token_under_the_start_url_as_it_is_written",
+        LEGACY,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    // sha1("https://example.awsapps.com/start/"), trailing slash included.
+    write_valid_token("8be3a7791abdeea628d9fbf768cc17b92db6f738.json");
+
+    let state = daemon_validation("old");
+
+    assert!(
+        matches!(state, Ok(AuthSessionState::Valid { .. })),
+        "{state:?}"
+    );
+}
+
+#[test]
+fn a_profile_missing_from_the_config_is_a_configuration_error_in_a_daemon() {
+    isolated(
+        "a_profile_missing_from_the_config_is_a_configuration_error_in_a_daemon",
+        CLEAN,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+
+    let result = daemon_validation("absent");
+
+    assert!(
+        matches!(&result, Err(DbError::InvalidProfile(message)) if message.contains("'absent'")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_missing_sso_session_section_is_a_configuration_error_in_a_daemon() {
+    isolated(
+        "a_missing_sso_session_section_is_a_configuration_error_in_a_daemon",
+        "[profile team]\nsso_session = gone\nregion = us-east-1\n",
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+
+    let result = daemon_validation("team");
+
+    assert!(
+        matches!(&result, Err(DbError::InvalidProfile(message))
+            if message.contains("[sso-session gone]")),
+        "{result:?}"
+    );
+}
+
+/// Runs `test` as a daemon over `config` with a valid token for session `corp`
+/// and expects that token to be found.
+fn assert_daemon_accepts(test: &str, config: &str) {
+    isolated(test, config, &[]);
+    if !in_child() {
+        return;
+    }
+    // sha1("corp")
+    write_valid_token("ee0bfd2552fbd840c02cc48b6e823320543c450f.json");
+
+    let state = daemon_validation("team");
+
+    assert!(
+        matches!(state, Ok(AuthSessionState::Valid { .. })),
+        "{state:?}"
+    );
+}
+
+#[test]
+fn a_daemon_accepts_a_comment_after_a_section_header() {
+    assert_daemon_accepts(
+        "a_daemon_accepts_a_comment_after_a_section_header",
+        "[profile team]\nsso_session = corp\n[sso-session corp] ; work\nsso_region = us-east-1\n\
+         sso_start_url = https://example.awsapps.com/start\n",
+    );
+}
+
+#[test]
+fn a_daemon_accepts_a_profile_split_into_two_blocks() {
+    assert_daemon_accepts(
+        "a_daemon_accepts_a_profile_split_into_two_blocks",
+        "[profile team]\nregion = us-east-1\n[sso-session corp]\nsso_region = us-east-1\n\
+         sso_start_url = https://example.awsapps.com/start\n[profile team]\nsso_session = corp\n",
+    );
+}
+
+#[test]
+fn a_daemon_accepts_a_comment_after_the_session_name() {
+    assert_daemon_accepts(
+        "a_daemon_accepts_a_comment_after_the_session_name",
+        "[profile team]\nsso_session = corp # work\n[sso-session corp]\nsso_region = us-east-1\n\
+         sso_start_url = https://example.awsapps.com/start\n",
+    );
+}
+
+#[test]
+fn the_desktop_still_treats_an_expired_renewable_token_as_expired() {
+    isolated(
+        "the_desktop_still_treats_an_expired_renewable_token_as_expired",
+        SSO_SESSION,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    write_expired_token(true);
+
+    let state = runtime()
+        .block_on(AwsSsoAuthProvider::new().validate_session(&profile("aws-sso", "team")))
+        .unwrap();
+
+    // The pipeline starts the interactive login for `Expired`.
+    assert!(matches!(state, AuthSessionState::Expired), "{state:?}");
 }
