@@ -4,11 +4,9 @@ mod items;
 mod prefixes;
 mod read;
 
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
-use dbflux_storage::{
-    EnabledCollection, PreferencesState, RecordState, RemoteBatch, Snapshot, SyncCollection,
-};
+use dbflux_storage::{EnabledCollection, PreferencesState, RemoteBatch, Snapshot, SyncCollection};
 use dbflux_sync_client::records::{Record, Unread, Why};
 
 use crate::{
@@ -37,20 +35,17 @@ pub struct Incoming<'a> {
     pub choice_understood: bool,
 }
 
-/// `ChangeTracking::state` of each incoming record that has one.
-pub type States = HashMap<(SyncCollection, String), RecordState>;
-
 /// What is here.
 #[derive(Clone, Copy)]
 pub struct Local<'a> {
     pub snapshot: &'a Snapshot,
-    pub states: &'a States,
     /// The kinds to plan for: `ChangeTracking::enabled`, and for a preview also
     /// the kinds about to be enabled, with the counter of the account and their
-    /// rows in `snapshot`.
+    /// items in `snapshot`, both from `ChangeTracking::snapshot` with them as
+    /// its preview.
     pub enabled: &'a [EnabledCollection],
     /// `ChangeTracking::preferences`.
-    pub preferences: Option<PreferencesState>,
+    pub preferences: Option<&'a PreferencesState>,
     pub device_name: &'a str,
 }
 
@@ -194,7 +189,7 @@ pub fn plan(
     new_id: impl FnMut() -> String,
 ) -> Result<Plan, serde_json::Error> {
     let read = read::read(incoming, local.snapshot)?;
-    let account = account_choice(&read, local);
+    let account = account_choice(&read, local)?;
     let left_alone = |collection: SyncCollection| {
         account
             .as_ref()
@@ -231,11 +226,16 @@ pub fn plan(
     })
 }
 
-fn account_choice(read: &read::Read, local: &Local<'_>) -> Option<AccountChoice> {
-    let (version, preferences, digest) = read.preferences?;
+fn account_choice(
+    read: &read::Read,
+    local: &Local<'_>,
+) -> Result<Option<AccountChoice>, serde_json::Error> {
+    let Some((version, preferences, digest)) = read.preferences else {
+        return Ok(None);
+    };
     let stored = local.preferences;
     if stored.is_some_and(|stored| version <= stored.version) {
-        return None;
+        return Ok(None);
     }
     let steps = if stored.is_some_and(|stored| stored.digest == digest) {
         Vec::new()
@@ -243,11 +243,15 @@ fn account_choice(read: &read::Read, local: &Local<'_>) -> Option<AccountChoice>
         kind_steps(Some(&preferences), local.enabled)
     };
 
-    Some(AccountChoice {
-        record: PreferencesState { version, digest },
+    Ok(Some(AccountChoice {
+        record: PreferencesState {
+            version,
+            digest,
+            body: serde_json::to_string(&preferences)?,
+        },
         preferences,
         steps,
-    })
+    }))
 }
 
 /// The protocol keeps versions and positions below 2^53.

@@ -227,3 +227,16 @@ fn content_over_an_edit_on_top_of_a_deletion_is_a_conflict() {
     assert_eq!(device.queries()["x"].1, "c");
     assert_eq!(device.queries()["laptop-1"].1, "b");
 }
+
+#[test]
+fn a_delete_mark_of_the_snapshot_is_the_state_of_an_item_that_is_gone() {
+    let mut device = here(Here::Gone);
+    let marks = device.snapshot().delete_marks;
+    assert_eq!((marks[0].record_id.as_str(), marks[0].version), ("x", 2));
+
+    let old = device.plan_of(&[feed(Here::Gone, Feed::NotNewer)], &[], 7);
+    assert_eq!(labels(&old.batch), "");
+
+    let again = device.plan_of(&[feed(Here::Gone, Feed::Deletion)], &[], 7);
+    assert_eq!(labels(&again.batch), "raise");
+}

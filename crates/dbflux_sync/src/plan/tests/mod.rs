@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::test_support::{self, SqlValue};
 use dbflux_storage::{
-    ChangeTracking, RecordContent, RemoteBatch, RemoteOp, SavedQueryContent, Snapshot,
-    SnippetDraft, SyncCollection,
+    ChangeTracking, PreferencesState, RecordContent, RemoteBatch, RemoteOp, SavedQueryContent,
+    Snapshot, SnippetDraft, SyncCollection,
 };
 use dbflux_sync_client::records::{Record, Unread, Why};
 use dbflux_sync_protocol::{CollectionName, DeviceId, LocalId, RecordHeader, RecordId};
@@ -87,6 +87,15 @@ pub(super) fn record(id: &str, version: u64, body: &Body) -> Record {
 
 pub(super) fn tombstone(collection: SyncCollection, id: &str, version: u64) -> Record {
     raw_record(collection.name(), id, FORMAT, version, None)
+}
+
+/// What storage keeps of the preferences record at `version`.
+pub(super) fn saved_choice(version: i64, body: &Body) -> PreferencesState {
+    PreferencesState {
+        version,
+        digest: body.digest().expect("digest"),
+        body: String::from_utf8(body.encode().expect("encode").to_vec()).expect("text"),
+    }
 }
 
 pub(super) fn record_of(collection: &str, id: &str) -> String {
@@ -249,7 +258,7 @@ impl Device {
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
-        self.tracking.snapshot().expect("snapshot")
+        self.tracking.snapshot(&[]).expect("snapshot")
     }
 
     pub(super) fn plan_of(&mut self, records: &[Record], unread: &[Unread], position: u64) -> Plan {
@@ -266,20 +275,6 @@ impl Device {
         let snapshot = self.snapshot();
         let enabled = self.tracking.enabled().expect("enabled");
         let preferences = self.tracking.preferences().expect("preferences");
-        let mut states = States::new();
-        for record in records {
-            let Some(collection) = SyncCollection::ALL
-                .into_iter()
-                .find(|c| c.name() == record.header.collection.as_str())
-            else {
-                continue;
-            };
-            let id = record.header.local_id.as_str();
-            if let Some(state) = self.tracking.state(collection, id).expect("state") {
-                states.insert((collection, id.to_string()), state);
-            }
-        }
-
         let (name, ids) = (self.name, &mut self.ids);
         plan(
             &Incoming {
@@ -291,9 +286,8 @@ impl Device {
             },
             &Local {
                 snapshot: &snapshot,
-                states: &states,
                 enabled: &enabled,
-                preferences,
+                preferences: preferences.as_ref(),
                 device_name: name,
             },
             || {

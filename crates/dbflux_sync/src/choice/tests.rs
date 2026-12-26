@@ -1,4 +1,7 @@
+use dbflux_storage::PreferencesState;
+
 use super::*;
+use crate::body::NotUnderstood;
 
 fn here(collection: SyncCollection, generation: i64, first_sync_done: bool) -> EnabledCollection {
     EnabledCollection {
@@ -69,5 +72,30 @@ fn each_state_of_a_kind_here_against_the_account() {
             .map(|(_, step)| step);
 
         assert_eq!(step, expected, "{state:?} against {on} {generation}");
+    }
+}
+
+fn saved(body: &str) -> PreferencesState {
+    PreferencesState {
+        version: 1,
+        digest: [0; 32],
+        body: body.into(),
+    }
+}
+
+#[test]
+fn a_saved_record_gives_its_choice_and_never_the_default_instead() {
+    let body =
+        r#"{"saved_sql_query":{"on":false,"generation":3},"snippet":{"on":false,"generation":0}}"#;
+    assert_eq!(Preferences::from_saved(&saved(body)), Ok(account(false, 3)));
+
+    let negative = body.replace('3', "-1");
+    let extra = body.replacen('{', r#"{"more":1,"#, 1);
+    for text in ["", "{}", "null", negative.as_str(), extra.as_str()] {
+        assert_eq!(
+            Preferences::from_saved(&saved(text)),
+            Err(NotUnderstood::Invalid),
+            "{text}"
+        );
     }
 }

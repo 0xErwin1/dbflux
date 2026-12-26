@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use dbflux_storage::{
-    Digest, EnabledCollection, PendingChange, RecordContent, RecordState, RemoteOp, SyncCollection,
+    Digest, EnabledCollection, PendingChange, RecordContent, RemoteOp, Snapshot, SyncCollection,
     TrackedItem,
 };
 
@@ -12,6 +12,42 @@ use super::{FirstSyncCounts, Local, Notice, read::Version};
 use crate::body::Body;
 
 type Key = (SyncCollection, String);
+
+/// What this device knows the feed to hold of a record.
+#[derive(Clone, Copy)]
+struct Synced {
+    /// 0 if never synced.
+    version: i64,
+    /// `None` at version 0 and for a deletion.
+    digest: Option<Digest>,
+}
+
+/// An item with neither a version nor a pending change is one of a previewed
+/// kind, which has no state.
+fn synced_states(snapshot: &Snapshot) -> HashMap<(SyncCollection, &str), Synced> {
+    let items = snapshot
+        .items
+        .iter()
+        .filter(|item| item.version > 0)
+        .map(|item| {
+            let key = (item.record.content.collection(), item.record.id.as_str());
+            let (version, digest) = (item.version, item.digest);
+            (key, Synced { version, digest })
+        });
+    let pending = snapshot.pending.iter().map(|change| {
+        let key = (change.collection, change.record_id.as_str());
+        let (version, digest) = (change.synced_version, change.digest);
+        (key, Synced { version, digest })
+    });
+
+    let gone = snapshot.delete_marks.iter().map(|mark| {
+        let key = (mark.collection, mark.record_id.as_str());
+        let (version, digest) = (mark.version, mark.digest);
+        (key, Synced { version, digest })
+    });
+
+    items.chain(pending).chain(gone).collect()
+}
 
 /// What two items with other ids are one by.
 type Sameness = (SyncCollection, [String; 4]);
@@ -49,6 +85,7 @@ pub(super) struct Planner<'a, F> {
     new_id: F,
     here: BTreeMap<(SyncCollection, &'a str), &'a TrackedItem>,
     pending: HashMap<(SyncCollection, &'a str), &'a PendingChange>,
+    states: HashMap<(SyncCollection, &'a str), Synced>,
     /// The items a first sync can give an id of the account to, in the order of
     /// their ids.
     equal: HashMap<Sameness, VecDeque<&'a str>>,
@@ -92,6 +129,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             new_id,
             here,
             pending,
+            states: synced_states(local.snapshot),
             equal: HashMap::new(),
             taken: HashSet::new(),
             puts: Vec::new(),
@@ -113,8 +151,8 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             if !self.kinds.iter().any(|kind| kind.collection == key.0) {
                 continue;
             }
-            let state = self.local.states.get(key).copied();
-            if state.is_some_and(|state| version.version <= state.synced_version) {
+            let state = self.states.get(&(key.0, key.1.as_str())).copied();
+            if state.is_some_and(|state| version.version <= state.version) {
                 continue;
             }
 
@@ -137,7 +175,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
     fn content(
         &mut self,
         key: &Key,
-        state: Option<RecordState>,
+        state: Option<Synced>,
         version: i64,
         content: &RecordContent,
         digest: Digest,
@@ -227,14 +265,9 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
 
     /// Of an item that is here.
     fn never_synced(&self, collection: SyncCollection, id: &str) -> bool {
-        let key = (collection, id);
-        match self.pending.get(&key) {
-            Some(change) => change.synced_version == 0,
-            None => self
-                .here
-                .get(&key)
-                .is_some_and(|item| item.digest.is_none()),
-        }
+        self.states
+            .get(&(collection, id))
+            .is_none_or(|state| state.version == 0)
     }
 
     fn content_of(&self, collection: SyncCollection, id: &str) -> Option<&'a RecordContent> {
@@ -271,7 +304,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
     fn deletion(
         &mut self,
         key: &Key,
-        state: Option<RecordState>,
+        state: Option<Synced>,
         version: i64,
     ) -> Result<(), serde_json::Error> {
         let (collection, id) = (key.0, key.1.as_str());
@@ -280,7 +313,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         };
         let synced = state.digest;
         // The version last synced is a deletion too: a rotation.
-        if state.synced_version > 0 && synced.is_none() {
+        if state.version > 0 && synced.is_none() {
             self.raise(key, version, None);
             return Ok(());
         }
@@ -291,7 +324,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
                     self.delete(key, version);
                 }
             }
-            Some(_) if state.synced_version == 0 => self.raise(key, version, None),
+            Some(_) if state.version == 0 => self.raise(key, version, None),
             Some(here) => {
                 let edited =
                     self.pending.contains_key(&(collection, id)) && !is_unedited(here, synced)?;

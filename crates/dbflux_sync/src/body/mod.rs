@@ -147,27 +147,20 @@ fn strict<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     (written == serde_json::to_value(&body).ok()?).then_some(body)
 }
 
-/// Only what storage keeps unchanged: it trims these fields, lowercases the
-/// language and refuses empty ones, with a check it does not make public. A
-/// prefix that begins with a control character is refused too: storage parks
-/// prefixes under one while it applies a batch.
+/// Only what storage keeps unchanged. A prefix that begins with a control
+/// character is refused too: storage parks prefixes under one while it applies a
+/// batch.
 fn snippet(snippet: SnippetBody<'static>) -> Option<Body> {
-    let trimmed = |field: &str| !field.is_empty() && field.trim() == field;
-    let storable = trimmed(&snippet.name)
-        && trimmed(&snippet.prefix)
-        && !snippet.prefix.starts_with(char::is_control)
-        && trimmed(&snippet.language)
-        && snippet.language.to_lowercase() == snippet.language
-        && !snippet.body.trim().is_empty();
+    let draft = SnippetDraft {
+        name: snippet.name.into_owned(),
+        prefix: snippet.prefix.into_owned(),
+        language: snippet.language.into_owned(),
+        body: snippet.body.into_owned(),
+    };
+    let storable = draft.validate().is_ok_and(|stored| stored == draft)
+        && !draft.prefix.starts_with(char::is_control);
 
-    storable.then(|| {
-        Body::Item(RecordContent::Snippet(SnippetDraft {
-            name: snippet.name.into_owned(),
-            prefix: snippet.prefix.into_owned(),
-            language: snippet.language.into_owned(),
-            body: snippet.body.into_owned(),
-        }))
-    })
+    storable.then_some(Body::Item(RecordContent::Snippet(draft)))
 }
 
 #[cfg(test)]

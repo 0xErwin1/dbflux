@@ -1,7 +1,9 @@
 //! Which kinds are synced, for the account and on this device.
 
-use dbflux_storage::{EnabledCollection, SyncCollection};
+use dbflux_storage::{EnabledCollection, PreferencesState, SyncCollection};
 use serde::{Deserialize, Serialize};
+
+use crate::body::{Body, FORMAT, NotUnderstood, PREFERENCES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +37,14 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    /// The choice last synced, as `ChangeTracking::preferences` gives it.
+    pub fn from_saved(state: &PreferencesState) -> Result<Self, NotUnderstood> {
+        match Body::decode(PREFERENCES, FORMAT, state.body.as_bytes())? {
+            Body::Preferences(preferences) => Ok(preferences),
+            Body::Item(_) => Err(NotUnderstood::Invalid),
+        }
+    }
+
     pub(crate) fn has_valid_counters(&self) -> bool {
         SyncCollection::ALL
             .into_iter()

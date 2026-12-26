@@ -12,5 +12,5 @@ mod push;
 
 pub use body::{Body, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
 pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
-pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, States, plan};
+pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};
