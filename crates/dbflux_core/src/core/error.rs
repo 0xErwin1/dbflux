@@ -21,6 +21,14 @@ pub enum DbError {
     #[error("Authentication failed: {0}")]
     AuthFailed(FormattedError),
 
+    /// The auth profile's session is missing or cannot be renewed, and this
+    /// process does not sign in on its own.
+    #[error(
+        "Login required for auth profile '{profile_name}': its session is missing or cannot be \
+         renewed, and the operator of this machine has to sign in"
+    )]
+    LoginRequired { profile_name: String },
+
     /// A constraint was violated (unique, foreign key, check, not null).
     #[error("Constraint violation: {0}")]
     ConstraintViolation(FormattedError),
@@ -126,6 +134,7 @@ impl DbError {
             | Self::ValueResolutionFailed(_)
             | Self::IoError(_)
             | Self::Parse(_)
+            | Self::LoginRequired { .. }
             | Self::Unsupported(_) => None,
         }
     }

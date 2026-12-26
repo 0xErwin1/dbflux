@@ -17,7 +17,11 @@ use sha1::{Digest, Sha1};
 use aws_config::Region;
 use aws_config::default_provider::region::DefaultRegionChain;
 use aws_config::meta::region::{ProvideRegion, RegionProviderChain};
+use aws_credential_types::provider::error::CredentialsError;
+use aws_sdk_sso::error::SdkError;
+use aws_sdk_sso::operation::get_role_credentials::GetRoleCredentialsError;
 use aws_sdk_sts::config::ProvideCredentials;
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 
 use crate::edit::{AwsEditFileKind, AwsEditSnapshot};
 use dbflux_core::DbError;
@@ -1258,6 +1262,21 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
             .map(String::as_str)
             .unwrap_or("");
 
+        // A daemon cannot log in, so it must not ask for a login while the
+        // SDK can still renew the session.
+        if crate::egress::is_daemon_mode() {
+            let token = sdk_token_file(profile_name).await?;
+            return match sso_token_file_state(&token.path) {
+                Some(state) => Ok(state),
+                None if !token.renewable => Ok(AuthSessionState::Expired),
+                None => match resolve_aws_credentials(profile).await {
+                    Ok(_) => Ok(AuthSessionState::Valid { expires_at: None }),
+                    Err(DbError::LoginRequired { .. }) => Ok(AuthSessionState::LoginRequired),
+                    Err(error) => Err(error),
+                },
+            };
+        }
+
         let Some(url) = resolve_sso_start_url(profile_name, sso_start_url) else {
             log::debug!(
                 "No sso_start_url for profile '{}', treating as LoginRequired",
@@ -1274,11 +1293,11 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         url_callback: UrlCallback,
     ) -> Result<AuthSession, DbError> {
-        crate::egress::refuse_in_daemon_mode(
-            "AWS SSO login",
-            "it needs a person at a browser and runs the `aws` command line tool; an SSO \
-             session already in the token cache is used, an expired one is not renewed",
-        )?;
+        if crate::egress::is_daemon_mode() {
+            return Err(DbError::LoginRequired {
+                profile_name: profile.name.clone(),
+            });
+        }
         let profile_name = aws_profile_name(profile)
             .map(ToOwned::to_owned)
             .unwrap_or_default();
@@ -2207,6 +2226,82 @@ fn resolve_sso_start_url(profile_name: &str, sso_start_url: &str) -> Option<Stri
         .filter(|u| !u.is_empty())
 }
 
+/// The cache file the SDK takes a profile's SSO token from.
+struct SdkTokenFile {
+    path: PathBuf,
+    /// Only an `sso_session` token is ever refreshed by the SDK.
+    renewable: bool,
+}
+
+/// The SDK names the file after the `sso_session`, or else after the
+/// `sso_start_url`, exactly as the AWS config writes either one.
+async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, DbError> {
+    let sections = crate::egress::load_shared_config(
+        &aws_types::os_shim_internal::Env::real(),
+        &aws_types::os_shim_internal::Fs::real(),
+        Some(profile_name),
+    )
+    .await?;
+    let missing = |what: String| DbError::InvalidProfile(what);
+
+    let profile = sections.get_profile(profile_name).ok_or_else(|| {
+        missing(format!(
+            "AWS profile '{profile_name}' is not in the AWS config of this machine"
+        ))
+    })?;
+
+    let (key, renewable) = if let Some(session) = profile.get("sso_session") {
+        if sections.sso_session(session).is_none() {
+            return Err(missing(format!(
+                "AWS profile '{profile_name}' names [sso-session {session}], which is not in the \
+                 AWS config of this machine"
+            )));
+        }
+        (session, true)
+    } else {
+        let start_url = profile.get("sso_start_url").ok_or_else(|| {
+            missing(format!(
+                "AWS profile '{profile_name}' has neither sso_session nor sso_start_url"
+            ))
+        })?;
+        (start_url, false)
+    };
+
+    Ok(SdkTokenFile {
+        path: sso_cache_dir().join(format!("{}.json", hex::encode(Sha1::digest(key)))),
+        renewable,
+    })
+}
+
+/// Judges a token file the SDK reads. `None` when the access token is due and
+/// the file holds what renews it.
+fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthSessionState> {
+    let Some(token) = std::fs::read_to_string(cache_file)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
+    else {
+        return Some(AuthSessionState::LoginRequired);
+    };
+    let text = |name: &str| token.get(name).and_then(serde_json::Value::as_str);
+    let time = |name: &str| text(name).and_then(parse_sso_expiry);
+
+    let (Some(_), Some(expires_at)) = (text("accessToken"), time("expiresAt")) else {
+        return Some(AuthSessionState::LoginRequired);
+    };
+    if Utc::now() < expires_at - chrono::Duration::seconds(SSO_EXPIRY_BUFFER_SECS) {
+        return Some(AuthSessionState::Valid {
+            expires_at: Some(expires_at),
+        });
+    }
+
+    let renewable = ["refreshToken", "clientId", "clientSecret"]
+        .into_iter()
+        .all(|name| text(name).is_some())
+        && time("registrationExpiresAt").is_some_and(|until| until > Utc::now());
+
+    (!renewable).then_some(AuthSessionState::Expired)
+}
+
 /// Checks the SSO token cache for a valid, non-expired token.
 ///
 /// Searches by `startUrl` field inside each cache JSON rather than relying
@@ -2278,6 +2373,7 @@ async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCreden
         region.as_deref().unwrap_or("<sdk default>")
     );
 
+    let auth_profile_name = profile.name.clone();
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
 
     std::thread::spawn(move || {
@@ -2285,7 +2381,11 @@ async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCreden
             clippy::let_underscore_must_use,
             reason = "legacy discard; handle the Result with ?, log_err or report_error"
         )]
-        let _ = result_tx.send(resolve_aws_credentials_blocking(profile_name, region));
+        let _ = result_tx.send(resolve_aws_credentials_blocking(
+            &auth_profile_name,
+            profile_name,
+            region,
+        ));
     });
 
     // Non-blocking poll — yields to the executor between checks so GPUI
@@ -2308,6 +2408,7 @@ async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCreden
 /// Blocking implementation of AWS credential resolution.
 /// Creates its own single-threaded Tokio runtime internally.
 fn resolve_aws_credentials_blocking(
+    auth_profile_name: &str,
     profile_name: Option<String>,
     region: Option<String>,
 ) -> Result<ResolvedCredentials, DbError> {
@@ -2331,6 +2432,8 @@ fn resolve_aws_credentials_blocking(
             ))
         })?;
 
+    let refresh = crate::egress::RefreshWatch::default();
+
     runtime.block_on(async move {
         let region_provider = sdk_region_provider(region.as_deref(), profile_name.as_deref());
         let mut config_loader =
@@ -2341,7 +2444,7 @@ fn resolve_aws_credentials_blocking(
         }
 
         let sdk_config = crate::egress::process_egress()
-            .load_configured(config_loader, profile_name.as_deref())
+            .load_watched(config_loader, profile_name.as_deref(), &refresh)
             .await?;
         let region = sdk_config
             .region()
@@ -2359,16 +2462,14 @@ fn resolve_aws_credentials_blocking(
             .provide_credentials()
             .await
             .map_err(|err| {
-                log::warn!(
-                    "AWS credential resolution failed (aws_profile={}, region={}): {}",
-                    aws_profile_label,
-                    region,
-                    err
-                );
-                DbError::ValueResolutionFailed(format!(
-                    "Failed to resolve AWS credentials (aws_profile={}, region={}): {}",
-                    aws_profile_label, region, err
-                ))
+                credential_failure(
+                    &err,
+                    crate::egress::is_daemon_mode(),
+                    refresh.unanswered(),
+                    auth_profile_name,
+                    &aws_profile_label,
+                    &region,
+                )
             })?;
 
         let mut fields = std::collections::HashMap::new();
@@ -2401,6 +2502,67 @@ fn resolve_aws_credentials_blocking(
             provider_data: Some(Arc::new(sdk_config)),
         })
     })
+}
+
+/// Whether a call failed to connect, timed out or got a server error.
+fn is_outage(error: &SdkError<GetRoleCredentialsError, HttpResponse>) -> bool {
+    match error {
+        SdkError::DispatchFailure(failure) => failure.is_io() || failure.is_timeout(),
+        SdkError::TimeoutError(_) => true,
+        _ => error
+            .raw_response()
+            .is_some_and(|response| response.status().is_server_error()),
+    }
+}
+
+/// The error for credentials the SDK could not provide. In a daemon, an access
+/// token that SSO itself rejected needs a login, unless the token was only sent
+/// because its refresh went unanswered. Every other failure is reported as is.
+fn credential_failure(
+    error: &CredentialsError,
+    daemon: bool,
+    refresh_unanswered: bool,
+    auth_profile_name: &str,
+    aws_profile: &str,
+    region: &str,
+) -> DbError {
+    log::warn!(
+        "AWS credential resolution failed (aws_profile={}, region={}): {}",
+        aws_profile,
+        region,
+        error
+    );
+
+    let causes = || {
+        std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |cause| {
+            cause.source()
+        })
+    };
+    let rejected = causes()
+        .filter_map(|cause| cause.downcast_ref::<GetRoleCredentialsError>())
+        .any(GetRoleCredentialsError::is_unauthorized_exception);
+    let portal_failed = causes()
+        .filter_map(|cause| cause.downcast_ref::<SdkError<GetRoleCredentialsError, HttpResponse>>())
+        .any(is_outage);
+
+    // With the refresh unanswered, the portal only ever saw the old token.
+    if daemon && refresh_unanswered && (rejected || portal_failed) {
+        return DbError::connection_failed(format!(
+            "Could not reach AWS to renew the SSO session of auth profile \
+             '{auth_profile_name}'; try again"
+        ));
+    }
+
+    if daemon && rejected {
+        return DbError::LoginRequired {
+            profile_name: auth_profile_name.to_string(),
+        };
+    }
+
+    DbError::ValueResolutionFailed(format!(
+        "Failed to resolve AWS credentials (aws_profile={}, region={}): {}",
+        aws_profile, region, error
+    ))
 }
 
 /// AWS SSO cache filenames are the SHA-1 hex digest of the start URL,
@@ -2863,6 +3025,15 @@ fn map_fetch_error(message: String) -> FetchOptionsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_smithy_runtime_api::client::http::{
+        HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+    use aws_smithy_runtime_api::client::result::ConnectorError;
+    use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+    use aws_smithy_runtime_api::http::StatusCode;
+    use aws_smithy_types::body::SdkBody;
+    use aws_types::os_shim_internal::{Env, Fs};
     use dbflux_core::DynAuthProvider;
     use std::io::Write;
 
@@ -4799,5 +4970,430 @@ sso_region = us-east-1
                 "{ssm_request}"
             );
         });
+    }
+
+    // -- Daemon mode: which failures need a login -----------------------------
+
+    fn token_state(json: &str) -> Option<AuthSessionState> {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("token.json");
+        std::fs::write(&file, json).unwrap();
+        sso_token_file_state(&file)
+    }
+
+    const RENEWS: &str = r#""refreshToken":"fake","clientId":"fake","clientSecret":"fake""#;
+
+    #[test]
+    fn an_expired_access_token_with_a_usable_refresh_token_is_left_to_the_sdk() {
+        let state = token_state(&format!(
+            r#"{{"accessToken":"fake","expiresAt":"2000-01-01T00:00:00Z",{RENEWS},"registrationExpiresAt":"2999-01-01T00:00:00Z"}}"#
+        ));
+
+        assert!(state.is_none(), "{state:?}");
+    }
+
+    #[test]
+    fn an_expired_access_token_with_an_expired_registration_cannot_be_renewed() {
+        let state = token_state(&format!(
+            r#"{{"accessToken":"fake","expiresAt":"2000-01-01T00:00:00Z",{RENEWS},"registrationExpiresAt":"2000-01-01T00:00:00Z"}}"#
+        ));
+
+        assert!(
+            matches!(state, Some(AuthSessionState::Expired)),
+            "{state:?}"
+        );
+    }
+
+    #[derive(Debug, Clone)]
+    struct FakeSso {
+        unreachable: bool,
+    }
+
+    impl HttpConnector for FakeSso {
+        fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+            if self.unreachable {
+                return HttpConnectorFuture::ready(Err(ConnectorError::io(
+                    "connection refused".into(),
+                )));
+            }
+
+            let mut response = HttpResponse::new(
+                StatusCode::try_from(401).unwrap(),
+                SdkBody::from(r#"{"message":"Session token not found or invalid"}"#),
+            );
+            response
+                .headers_mut()
+                .insert("x-amzn-errortype", "UnauthorizedException");
+
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    impl HttpClient for FakeSso {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    /// The error the SDK returns for an `sso_session` profile whose access
+    /// token expired and whose refresh it then attempts against `sso`.
+    async fn sdk_renewal_failure(sso: FakeSso) -> CredentialsError {
+        let token_file = format!(
+            "/home/u/.aws/sso/cache/{}.json",
+            hex::encode(Sha1::digest(b"corp"))
+        );
+        let token = format!(
+            r#"{{"accessToken":"fake","expiresAt":"2000-01-01T00:00:00Z",{RENEWS},"registrationExpiresAt":"2999-01-01T00:00:00Z"}}"#
+        );
+        let config = "[profile team]\nsso_session = corp\nsso_account_id = 123456789012\n\
+                      sso_role_name = Reader\nregion = us-east-1\n[sso-session corp]\n\
+                      sso_region = us-east-1\nsso_start_url = https://example.awsapps.com/start\n";
+
+        aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .env(Env::from_slice(&[("HOME", "/home/u")]))
+            .fs(Fs::from_slice(&[
+                ("/home/u/.aws/config", config),
+                (token_file.as_str(), token.as_str()),
+            ]))
+            .profile_name("team")
+            .http_client(sso)
+            .retry_config(aws_config::retry::RetryConfig::disabled())
+            .load()
+            .await
+            .credentials_provider()
+            .unwrap()
+            .provide_credentials()
+            .await
+            .expect_err("the fake SSO issues no credentials")
+    }
+
+    #[tokio::test]
+    async fn a_token_sso_rejects_needs_a_login_only_in_a_daemon() {
+        let error = sdk_renewal_failure(FakeSso { unreachable: false }).await;
+
+        let daemon = credential_failure(&error, true, false, "team-auth", "team", "us-east-1");
+        assert!(
+            matches!(&daemon, DbError::LoginRequired { profile_name } if profile_name == "team-auth"),
+            "{daemon:?}"
+        );
+
+        let desktop = credential_failure(&error, false, false, "team-auth", "team", "us-east-1");
+        assert!(
+            matches!(desktop, DbError::ValueResolutionFailed(_)),
+            "{desktop:?}"
+        );
+    }
+
+    // -- The daemon's session check, end to end over a fake AWS ---------------
+
+    /// An expired access token that the file says can be renewed.
+    fn expired_renewable_token() -> String {
+        format!(
+            r#"{{"accessToken":"fake","expiresAt":"2000-01-01T00:00:00Z",{RENEWS},"registrationExpiresAt":"2999-01-01T00:00:00Z"}}"#
+        )
+    }
+
+    const CORP_CONFIG: &str = "[profile team]\nsso_session = corp\nsso_account_id = 123456789012\n\
+        sso_role_name = Reader\nregion = us-east-1\n[sso-session corp]\nsso_region = us-east-1\n\
+        sso_start_url = https://example.awsapps.com/start\n";
+
+    /// Runs `test` again in a child process with its own AWS files, becomes a
+    /// daemon there with `aws` answering, and returns the session check's
+    /// result. `None` in the parent, after the child passed.
+    fn daemon_session_check(test: &str, aws: FakeAws) -> Option<Result<AuthSessionState, DbError>> {
+        const CHILD: &str = "DBFLUX_TEST_DAEMON_SESSION_CHILD";
+
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let cache = home.path().join(".aws").join("sso").join("cache");
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(home.path().join("config"), CORP_CONFIG).unwrap();
+            std::fs::write(
+                cache.join(format!("{}.json", hex::encode(Sha1::digest(b"corp")))),
+                expired_renewable_token(),
+            )
+            .unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("auth::tests::{test}"), "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("AWS_CONFIG_FILE", home.path().join("config"))
+                .env("AWS_SHARED_CREDENTIALS_FILE", home.path().join("none"))
+                .env("AWS_EC2_METADATA_DISABLED", "true")
+                .env_remove("AWS_PROFILE")
+                .env_remove("AWS_ACCESS_KEY_ID")
+                .env_remove("AWS_SECRET_ACCESS_KEY")
+                .env_remove("AWS_SESSION_TOKEN")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return None;
+        }
+
+        crate::egress::enter_daemon_mode();
+        crate::egress::TEST_HTTP_CLIENT
+            .set(aws_smithy_runtime_api::client::http::SharedHttpClient::new(
+                aws,
+            ))
+            .unwrap();
+        let profile = AuthProfile::new(
+            "team",
+            "aws-sso",
+            HashMap::from([("profile_name".to_string(), "team".to_string())]),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        Some(runtime.block_on(AwsSsoAuthProvider::new().validate_session(&profile)))
+    }
+
+    fn assert_unreachable(result: Result<AuthSessionState, DbError>) {
+        assert!(
+            matches!(&result, Err(DbError::ConnectionFailed(error))
+                if error.message.contains("Could not reach AWS") && error.message.contains("team")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_refresh_connection_is_not_a_login() {
+        let aws = FakeAws {
+            oidc: Answer::Refused,
+            portal: Answer::Unauthorized,
+        };
+        if let Some(result) =
+            daemon_session_check("a_refused_refresh_connection_is_not_a_login", aws)
+        {
+            assert_unreachable(result);
+        }
+    }
+
+    #[test]
+    fn a_refresh_server_error_is_not_a_login() {
+        let aws = FakeAws {
+            oidc: Answer::Error(500, "InternalServerException"),
+            portal: Answer::Unauthorized,
+        };
+        if let Some(result) = daemon_session_check("a_refresh_server_error_is_not_a_login", aws) {
+            assert_unreachable(result);
+        }
+    }
+
+    #[test]
+    fn a_throttled_refresh_is_not_a_login() {
+        let aws = FakeAws {
+            oidc: Answer::Error(400, "SlowDownException"),
+            portal: Answer::Unauthorized,
+        };
+        if let Some(result) = daemon_session_check("a_throttled_refresh_is_not_a_login", aws) {
+            assert_unreachable(result);
+        }
+    }
+
+    #[test]
+    fn a_refused_refresh_and_a_refused_portal_report_aws_unreachable() {
+        let aws = FakeAws {
+            oidc: Answer::Refused,
+            portal: Answer::Refused,
+        };
+        if let Some(result) = daemon_session_check(
+            "a_refused_refresh_and_a_refused_portal_report_aws_unreachable",
+            aws,
+        ) {
+            assert_unreachable(result);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_refresh_and_a_portal_server_error_report_aws_unreachable() {
+        let aws = FakeAws {
+            oidc: Answer::Refused,
+            portal: Answer::Error(500, "InternalServerException"),
+        };
+        if let Some(result) = daemon_session_check(
+            "an_unanswered_refresh_and_a_portal_server_error_report_aws_unreachable",
+            aws,
+        ) {
+            assert_unreachable(result);
+        }
+    }
+
+    #[test]
+    fn a_portal_failure_after_a_renewal_keeps_its_own_error() {
+        let aws = FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Refused,
+        };
+        if let Some(result) =
+            daemon_session_check("a_portal_failure_after_a_renewal_keeps_its_own_error", aws)
+        {
+            assert!(
+                matches!(result, Err(DbError::ValueResolutionFailed(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_namespaced_refusal_needs_a_login() {
+        let aws = FakeAws {
+            oidc: Answer::Error(400, "com.amazonaws.ssooidc#InvalidGrantException"),
+            portal: Answer::Unauthorized,
+        };
+        if let Some(result) = daemon_session_check("a_namespaced_refusal_needs_a_login", aws) {
+            assert!(
+                matches!(result, Ok(AuthSessionState::LoginRequired)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_namespaced_refusal_with_a_suffix_needs_a_login() {
+        let aws = FakeAws {
+            oidc: Answer::Error(
+                400,
+                "com.amazonaws.ssooidc#InvalidGrantException:http://internal.amazon.com/coral/",
+            ),
+            portal: Answer::Unauthorized,
+        };
+        if let Some(result) =
+            daemon_session_check("a_namespaced_refusal_with_a_suffix_needs_a_login", aws)
+        {
+            assert!(
+                matches!(result, Ok(AuthSessionState::LoginRequired)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refresh_refused_for_good_needs_a_login() {
+        let aws = FakeAws {
+            oidc: Answer::Error(400, "InvalidGrantException"),
+            portal: Answer::Unauthorized,
+        };
+        if let Some(result) = daemon_session_check("a_refresh_refused_for_good_needs_a_login", aws)
+        {
+            assert!(
+                matches!(result, Ok(AuthSessionState::LoginRequired)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_renewed_token_the_portal_rejects_needs_a_login() {
+        let aws = FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Unauthorized,
+        };
+        if let Some(result) =
+            daemon_session_check("a_renewed_token_the_portal_rejects_needs_a_login", aws)
+        {
+            assert!(
+                matches!(result, Ok(AuthSessionState::LoginRequired)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_renewed_session_is_valid() {
+        let aws = FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Credentials,
+        };
+        if let Some(result) = daemon_session_check("a_renewed_session_is_valid", aws) {
+            assert!(
+                matches!(result, Ok(AuthSessionState::Valid { .. })),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Answer {
+        Refused,
+        Error(u16, &'static str),
+        Unauthorized,
+        Token,
+        Credentials,
+    }
+
+    /// The SSO token service (`oidc`) and the SSO portal, answering apart.
+    #[derive(Debug, Clone)]
+    struct FakeAws {
+        oidc: Answer,
+        portal: Answer,
+    }
+
+    impl HttpConnector for FakeAws {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let answer = if request.uri().starts_with("https://oidc.") {
+                self.oidc
+            } else {
+                self.portal
+            };
+            let (status, error_type, body) = match answer {
+                Answer::Refused => {
+                    return HttpConnectorFuture::ready(Err(ConnectorError::io(
+                        "connection refused".into(),
+                    )));
+                }
+                Answer::Error(status, error_type) => (status, Some(error_type), "{}"),
+                Answer::Unauthorized => (401, Some("UnauthorizedException"), "{}"),
+                Answer::Token => (200, None, r#"{"accessToken":"fake-new","expiresIn":3600}"#),
+                Answer::Credentials => (
+                    200,
+                    None,
+                    r#"{"roleCredentials":{"accessKeyId":"AKIAFAKE","secretAccessKey":"fake","sessionToken":"fake","expiration":4102444800000}}"#,
+                ),
+            };
+
+            let mut response =
+                HttpResponse::new(StatusCode::try_from(status).unwrap(), SdkBody::from(body));
+            if let Some(error_type) = error_type {
+                response
+                    .headers_mut()
+                    .insert("x-amzn-errortype", error_type);
+            }
+
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    impl HttpClient for FakeAws {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_sso_is_not_reported_as_a_login() {
+        let error = sdk_renewal_failure(FakeSso { unreachable: true }).await;
+
+        let daemon = credential_failure(&error, true, false, "team-auth", "team", "us-east-1");
+
+        assert!(
+            matches!(daemon, DbError::ValueResolutionFailed(_)),
+            "{daemon:?}"
+        );
     }
 }

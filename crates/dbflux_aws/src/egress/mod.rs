@@ -18,6 +18,7 @@
 mod failure;
 mod guard;
 mod http_client;
+mod refresh_watch;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use aws_config::profile::ProfileSet;
 use aws_config::provider_config::ProviderConfig;
 use aws_config::{AppName, BehaviorVersion, ConfigLoader, Region, SdkConfig};
 use aws_runtime::env_config::file::EnvConfigFiles;
@@ -37,6 +39,7 @@ use dbflux_egress_http::{ProvidedStreamConnector, Route, TlsSettings};
 pub use failure::egress_failure;
 pub use guard::{EgressRefusal, check_endpoint, check_environment, check_shared_config};
 pub use http_client::EgressHttpClient;
+pub(crate) use refresh_watch::RefreshWatch;
 
 /// `connection_settings` key that opts a profile into verified-TLS-only
 /// egress. The headless/daemon path sets it to `"true"`.
@@ -59,6 +62,32 @@ pub enum CredentialSource {
     /// apply: they guard where the traffic goes, not who signs it.
     Supplied,
 }
+
+/// The shared config and credentials files, as the SDK reads them.
+pub(crate) async fn load_shared_config(
+    env: &Env,
+    fs: &Fs,
+    profile: Option<&str>,
+) -> Result<ProfileSet, DbError> {
+    aws_config::profile::load(
+        fs,
+        env,
+        &EnvConfigFiles::default(),
+        profile.map(|name| Cow::Owned(name.to_string())),
+    )
+    .await
+    .map_err(|error| {
+        refusal(EgressRefusal::SharedConfigUnreadable {
+            reason: error.to_string(),
+        })
+    })
+}
+
+/// Replaces the strict client in a unit test's own child process, so that a
+/// daemon-mode test answers for AWS without a network.
+#[cfg(test)]
+pub(crate) static TEST_HTTP_CLIENT: std::sync::OnceLock<SharedHttpClient> =
+    std::sync::OnceLock::new();
 
 /// How an AWS driver reaches its service.
 #[derive(Clone, Default)]
@@ -198,6 +227,10 @@ impl AwsEgress {
         if !self.strict {
             return Ok(None);
         }
+        #[cfg(test)]
+        if let Some(client) = TEST_HTTP_CLIENT.get() {
+            return Ok(Some(client.clone()));
+        }
         let mut tls = TlsSettings::new();
         for pem in &self.authorities {
             tls = tls
@@ -295,7 +328,7 @@ impl AwsEgress {
             loader = loader.profile_name(profile);
         }
 
-        self.load_checked(names, env, fs, adjust(loader), profile, credentials)
+        self.load_checked(names, (env, fs), adjust(loader), profile, credentials, None)
             .await
     }
 
@@ -318,11 +351,33 @@ impl AwsEgress {
             .collect();
         self.load_checked(
             &names,
-            &Env::real(),
-            &Fs::real(),
+            (&Env::real(), &Fs::real()),
             loader,
             profile,
             CredentialSource::Chain,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::load_configured`], with the SSO token refresh of the loaded
+    /// config reported to `watch`. Only strict egress has a client to watch.
+    pub(crate) async fn load_watched(
+        &self,
+        loader: ConfigLoader,
+        profile: Option<&str>,
+        watch: &RefreshWatch,
+    ) -> Result<SdkConfig, DbError> {
+        let names: Vec<String> = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .collect();
+        self.load_checked(
+            &names,
+            (&Env::real(), &Fs::real()),
+            loader,
+            profile,
+            CredentialSource::Chain,
+            Some(watch),
         )
         .await
     }
@@ -330,17 +385,20 @@ impl AwsEgress {
     async fn load_checked(
         &self,
         names: &[String],
-        env: &Env,
-        fs: &Fs,
+        (env, fs): (&Env, &Fs),
         mut loader: ConfigLoader,
         profile: Option<&str>,
         credentials: CredentialSource,
+        watch: Option<&RefreshWatch>,
     ) -> Result<SdkConfig, DbError> {
         if let Some(client) = self.http_client()? {
             check_environment(names.iter().map(String::as_str)).map_err(refusal)?;
             self.check_shared_config_files(env, fs, profile, credentials)
                 .await?;
-            loader = loader.http_client(client);
+            loader = loader.http_client(match watch {
+                Some(watch) => watch.around(client),
+                None => client,
+            });
         }
 
         let sdk_config = loader.load().await;
@@ -370,18 +428,7 @@ impl AwsEgress {
         profile: Option<&str>,
         credentials: CredentialSource,
     ) -> Result<(), DbError> {
-        let sections = aws_config::profile::load(
-            fs,
-            env,
-            &EnvConfigFiles::default(),
-            profile.map(|name| Cow::Owned(name.to_string())),
-        )
-        .await
-        .map_err(|error| {
-            refusal(EgressRefusal::SharedConfigUnreadable {
-                reason: error.to_string(),
-            })
-        })?;
+        let sections = load_shared_config(env, fs, profile).await?;
         let environment_keys = profile.is_none()
             && env
                 .get("AWS_ACCESS_KEY_ID")
