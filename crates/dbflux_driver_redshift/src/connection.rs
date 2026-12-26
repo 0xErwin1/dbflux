@@ -378,6 +378,17 @@ pub(crate) fn connect_redshift(
 /// to protect the driver's only safety boundary would silently rot if AWS ever
 /// widened the dialect, so the write keyword is rejected locally instead.
 fn ensure_read_only(sql: &str) -> Result<(), DbError> {
+    ensure_reading_is_read_only(sql)?;
+
+    // Redshift also ends a line comment at a carriage return.
+    if sql.contains('\r') {
+        ensure_reading_is_read_only(&sql.replace('\r', "\n"))?;
+    }
+
+    Ok(())
+}
+
+fn ensure_reading_is_read_only(sql: &str) -> Result<(), DbError> {
     if has_multiple_statements(sql) {
         return Err(DbError::NotSupported(
             "Redshift driver runs a single read-only statement at a time; multiple statements are not supported".to_string(),
@@ -1259,6 +1270,19 @@ mod tests {
         build_base_config, build_tls_connector, ensure_read_only, load_client_identity,
         load_root_certificates,
     };
+
+    #[test]
+    fn read_only_check_also_ends_comments_at_a_carriage_return() {
+        for sql in [
+            "-- c\rSELECT * INTO copied FROM t",
+            "SELECT 1 -- c\r INTO copied",
+            "EXPLAIN -- c\r DELETE FROM t",
+        ] {
+            assert!(ensure_read_only(sql).is_err(), "{sql:?}");
+        }
+
+        assert!(ensure_read_only("-- note\r\nSELECT 1\r\n").is_ok());
+    }
     use dbflux_core::DbError;
     use postgres::config::SslMode;
     use std::sync::RwLock;

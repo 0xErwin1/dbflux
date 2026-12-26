@@ -18,6 +18,8 @@ All notable changes to DBFlux will be documented in this file.
 - MCP: `execute_script` rates a script by the query language of the connection that runs it, so a file extension such as `.cql` or `.redis` can no longer lower the rating. A connection that cannot be opened is still held to the policy and approvals, rated by the profile's language, and recorded in the audit log; its error reaches only a client allowed to run the script, and nothing runs. A script runs on the same connection that rated it
 - MCP: a MongoDB script that calls `createCollection` is rated `admin`, so it runs once approved
 - MCP: a PostgreSQL call through a `U&"..."` name, any such name followed by `UESCAPE`, and functions that run SQL held in a string such as `query_to_xml`, `ts_stat`, `crosstab` or `connectby` now need admin approval instead of passing as reads
+- MCP: some unusually formatted queries no longer rate below what the database would run
+- MongoDB: malformed text, or a word starting with a letter such as `ñ`, no longer crashes the editor or the permission check
 - MCP: a statement placed after a carriage return in a `--` comment, which PostgreSQL runs, no longer rates as part of the comment
 - MCP: a column type can no longer carry a second statement after the type name, be a one-word statement such as `SHUTDOWN`, or hide one behind a backslash in a double-quoted name
 - MCP: MongoDB `runCommand`, `adminCommand` and `createCollection`, and Redis scripting, session and server-administration commands including `MEMORY PURGE`, now need the matching admin approval instead of passing as writes. Quotes, escapes, `#` lines or a trailing `;` no longer hide the name of a Redis command such as `FLUSHALL`

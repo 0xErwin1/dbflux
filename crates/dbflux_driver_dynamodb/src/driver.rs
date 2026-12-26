@@ -4423,6 +4423,67 @@ fn partiql_verb(query: &str) -> Option<PartiqlVerb> {
     }
 }
 
+/// The text with every carriage return as a newline, for an engine that ends
+/// a `--` comment there. Safety answers take the worse of both readings.
+fn comments_ended_at_returns(query: &str) -> Option<String> {
+    query.contains('\r').then(|| query.replace('\r', "\n"))
+}
+
+fn dangerous_reading(query: &str) -> Option<DangerousQueryKind> {
+    if let Some(verb) = partiql_verb(query) {
+        return match verb {
+            PartiqlVerb::Delete if !partiql_has_where(query) => {
+                Some(DangerousQueryKind::DeleteNoWhere)
+            }
+            PartiqlVerb::Update if !partiql_has_where(query) => {
+                Some(DangerousQueryKind::UpdateNoWhere)
+            }
+            _ => None,
+        };
+    }
+
+    let normalized = query.trim().to_ascii_lowercase();
+
+    if normalized.contains("\"op\":\"delete\"") {
+        return Some(DangerousQueryKind::DeleteNoWhere);
+    }
+
+    if normalized.contains("\"op\":\"update\"") {
+        return Some(DangerousQueryKind::UpdateNoWhere);
+    }
+
+    None
+}
+
+fn execution_class_of_reading(query: &str) -> ExecutionClassification {
+    if let Some(verb) = partiql_verb(query) {
+        return match verb {
+            PartiqlVerb::Select => ExecutionClassification::Read,
+            PartiqlVerb::Insert | PartiqlVerb::Update => ExecutionClassification::Write,
+            PartiqlVerb::Delete => ExecutionClassification::Destructive,
+        };
+    }
+
+    let normalized = query.trim().to_ascii_lowercase();
+    let holds = |operation: &str| normalized.contains(&format!("\"op\":\"{operation}\""));
+
+    // The parsed operation decides, so nested values or spacing cannot lower it.
+    match parse_command_envelope(query) {
+        Ok(DynamoCommandEnvelope::Delete { .. }) => ExecutionClassification::Destructive,
+        // A nested `"op":"delete"` keeps the higher rating it always had.
+        Ok(DynamoCommandEnvelope::Put { .. } | DynamoCommandEnvelope::Update { .. }) => {
+            if holds("delete") {
+                ExecutionClassification::Destructive
+            } else {
+                ExecutionClassification::Write
+            }
+        }
+        _ if holds("scan") || holds("query") => ExecutionClassification::Read,
+        _ if holds("delete") => ExecutionClassification::Destructive,
+        _ => ExecutionClassification::Write,
+    }
+}
+
 /// Whether a PartiQL statement carries a `WHERE` clause. `WHERE` is matched as a
 /// case-insensitive token bounded by ASCII whitespace on both sides, so a clause
 /// whose keyword is followed by a newline or tab is still recognized.
@@ -4450,29 +4511,7 @@ impl LanguageService for DynamoLanguageService {
     }
 
     fn detect_dangerous(&self, query: &str) -> Option<DangerousQueryKind> {
-        if let Some(verb) = partiql_verb(query) {
-            return match verb {
-                PartiqlVerb::Delete if !partiql_has_where(query) => {
-                    Some(DangerousQueryKind::DeleteNoWhere)
-                }
-                PartiqlVerb::Update if !partiql_has_where(query) => {
-                    Some(DangerousQueryKind::UpdateNoWhere)
-                }
-                _ => None,
-            };
-        }
-
-        let normalized = query.trim().to_ascii_lowercase();
-
-        if normalized.contains("\"op\":\"delete\"") {
-            return Some(DangerousQueryKind::DeleteNoWhere);
-        }
-
-        if normalized.contains("\"op\":\"update\"") {
-            return Some(DangerousQueryKind::UpdateNoWhere);
-        }
-
-        None
+        dangerous_reading(query).or_else(|| dangerous_reading(&comments_ended_at_returns(query)?))
     }
 
     fn editor_diagnostics(&self, query: &str) -> Vec<EditorDiagnostic> {
@@ -4497,33 +4536,11 @@ impl LanguageService for DynamoLanguageService {
     }
 
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
-        if let Some(verb) = partiql_verb(query) {
-            return Some(match verb {
-                PartiqlVerb::Select => ExecutionClassification::Read,
-                PartiqlVerb::Insert | PartiqlVerb::Update => ExecutionClassification::Write,
-                PartiqlVerb::Delete => ExecutionClassification::Destructive,
-            });
-        }
+        let written = execution_class_of_reading(query);
 
-        // Parsed, so spacing inside the envelope cannot lower a delete to a write.
-        if matches!(
-            parse_command_envelope(query),
-            Ok(DynamoCommandEnvelope::Delete { .. })
-        ) {
-            return Some(ExecutionClassification::Destructive);
-        }
-
-        let normalized = query.trim().to_ascii_lowercase();
-
-        if normalized.contains("\"op\":\"scan\"") || normalized.contains("\"op\":\"query\"") {
-            return Some(ExecutionClassification::Read);
-        }
-
-        if normalized.contains("\"op\":\"delete\"") {
-            return Some(ExecutionClassification::Destructive);
-        }
-
-        Some(ExecutionClassification::Write)
+        Some(comments_ended_at_returns(query).map_or(written, |reading| {
+            written.max(execution_class_of_reading(&reading))
+        }))
     }
 }
 
@@ -6017,6 +6034,41 @@ mod tests {
         assert_eq!(
             service.classify_execution("DELETE FROM \"users\" WHERE pk = '1'"),
             Some(ExecutionClassification::Destructive)
+        );
+    }
+
+    #[test]
+    fn classify_execution_rates_the_parsed_envelope_and_both_comment_endings() {
+        use dbflux_core::ExecutionClassification as Class;
+
+        let service = DynamoLanguageService;
+
+        for (query, expected) in [
+            (
+                r#"{"op":"delete","table":"t","key":{"op":"scan"}}"#,
+                Class::Destructive,
+            ),
+            (
+                r#"{"op":"put","table":"t","item":{"op":"scan"}}"#,
+                Class::Write,
+            ),
+            (
+                r#"{"op":"update","table":"t","key":{"op":"query"},"update":{"a":1}}"#,
+                Class::Write,
+            ),
+            ("-- c\rDELETE FROM t --\nSELECT x", Class::Destructive),
+        ] {
+            assert_eq!(
+                service.classify_execution(query),
+                Some(expected),
+                "{query:?}"
+            );
+        }
+
+        assert!(
+            service
+                .detect_dangerous("-- c\rDELETE FROM t --\nSELECT x")
+                .is_some()
         );
     }
 
