@@ -8,13 +8,15 @@
 //! application runs them off its UI thread. Where the copy is kept is up to the
 //! application, through [`CopyStore`], and so are [`FlowStore`] and the
 //! [`Keyring`]. The flows that make a device part of an account, and those that
-//! change it, are in [`flow`].
+//! change it, are in [`flow`]. The records that devices keep the same are read
+//! and written through [`records`].
 
 mod client;
 mod copy;
 mod error;
 pub mod flow;
 mod keyring;
+pub mod records;
 mod replica;
 mod session;
 

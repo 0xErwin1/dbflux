@@ -7,8 +7,8 @@ use dbflux_sync_protocol::{Head, KeyId, KeyPurpose, RecordId, SpaceId};
 use dbflux_sync_verify::{Feed, SpaceChain};
 
 use super::{
-    super::wrap::Held, FlowError, Kept, KeptKey, Progress, ROUNDS, RecordAt, Rotated,
-    RotationRecord,
+    super::{build::PushSize, wrap::Held},
+    FlowError, Kept, KeptKey, Progress, ROUNDS, RecordAt, Rotated, RotationRecord,
 };
 use crate::{
     copy::CopyStore,
@@ -35,8 +35,8 @@ pub(super) struct Seen {
     pub(super) introduced: BTreeMap<(SpaceId, u8), usize>,
     /// Spaces whose chain takes no new key.
     pub(super) full: BTreeSet<SpaceId>,
-    /// The most bytes of envelopes of a push, after one that did not arrive.
-    pub(super) most: Option<usize>,
+    /// How large a push may be.
+    pub(super) size: PushSize,
 }
 
 /// The last refusal to retire a key.
@@ -181,6 +181,23 @@ impl Planned {
     }
 }
 
+/// Whether the writer of the key knew the identity chain up to `floor`, and,
+/// for a space asked for at head `since`, it was not there then.
+pub(super) fn fresh(
+    chain: &SpaceChain,
+    key_id: KeyId,
+    purpose: KeyPurpose,
+    floor: u64,
+    since: Option<u64>,
+) -> bool {
+    let knew_enough = chain
+        .introducing_identity_seq(&key_id)
+        .is_some_and(|seq| seq >= floor);
+    let there_before = since.is_some_and(|since| chain.key_usable(&key_id, purpose, since));
+
+    knew_enough && !there_before
+}
+
 /// One space that is due.
 struct Space<'a> {
     space_id: SpaceId,
@@ -198,15 +215,7 @@ impl Space<'_> {
     }
 
     fn fresh(&self, key_id: KeyId, purpose: KeyPurpose) -> bool {
-        let knew_enough = self
-            .chain
-            .introducing_identity_seq(&key_id)
-            .is_some_and(|seq| seq >= self.floor);
-        let there_before = self
-            .since
-            .is_some_and(|since| self.chain.key_usable(&key_id, purpose, since));
-
-        knew_enough && !there_before
+        fresh(self.chain, key_id, purpose, self.floor, self.since)
     }
 
     /// The key a commit of the current version of a record sealed it with.

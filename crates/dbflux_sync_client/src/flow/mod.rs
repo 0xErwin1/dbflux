@@ -171,7 +171,7 @@ macro_rules! opaque_debug {
 }
 
 pub mod approve;
-mod build;
+pub(crate) mod build;
 pub mod change;
 pub mod create;
 pub mod join;
@@ -186,13 +186,13 @@ mod words;
 pub mod wrap;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{sync::Arc, time::Duration};
 
 use dbflux_sync_crypto::DeviceKeys;
 use dbflux_sync_protocol::{
-    AccountId, DeviceEntry, DeviceId, EnrollmentReply, RequestId, SealedEnrollment,
+    AccountId, DeviceEntry, DeviceId, EnrollmentReply, RequestId, SealedEnrollment, SpaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -313,6 +313,10 @@ pub enum FlowError {
     LeavingChanged,
     #[error("a rotation of the keys is not finished")]
     RotationPending,
+    /// The newest records key of the space does not know the newest
+    /// revocation, so the revoked device holds it: nothing is sealed under it.
+    #[error("the records key of the space is to be replaced first")]
+    RotationDue(SpaceId),
     /// The verified chain does not revoke this device.
     #[error("this device is not revoked")]
     NotRevoked,
@@ -357,6 +361,8 @@ pub enum Remedy {
     FinishRevocation,
     /// Run what [`rotate::resumed`] gives, or close it.
     FinishRotation,
+    /// Run what [`rotate::start`] gives for this space.
+    StartRotation(SpaceId),
     /// Offer [`leave::forget`], which only the person chooses.
     ForgetAccount,
     /// Run [`leave::revoked`].
@@ -424,6 +430,7 @@ impl FlowError {
             Self::KeysNotHeld(_) => Remedy::DecideAboutKeys,
             Self::RevocationPending => Remedy::FinishRevocation,
             Self::RotationPending => Remedy::FinishRotation,
+            Self::RotationDue(space_id) => Remedy::StartRotation(*space_id),
             Self::MemberKeysGone => Remedy::ForgetAccount,
             Self::Revoked => Remedy::LeaveRevoked,
             _ => Remedy::Stop,
@@ -808,7 +815,10 @@ fn holds_flow(saved: &Saved, device_id: DeviceId) -> bool {
         .is_some_and(|flow| flow.device_id() == device_id)
 }
 
-fn pull<S: CopyStore>(replica: &mut Replica<S>, session: &mut Session) -> Result<(), FlowError> {
+pub(crate) fn pull<S: CopyStore>(
+    replica: &mut Replica<S>,
+    session: &mut Session,
+) -> Result<(), FlowError> {
     match replica.pull(session)? {
         Pulled::Synced => Ok(()),
         Pulled::Revoked(_) => Err(FlowError::Revoked),

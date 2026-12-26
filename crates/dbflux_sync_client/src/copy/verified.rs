@@ -16,6 +16,8 @@ pub(crate) struct Space {
     pub(crate) feed: Feed,
     /// Every record the feed has a version of.
     pub(crate) records: BTreeSet<RecordId>,
+    /// The time each commit of the feed says, by its seq: informational.
+    pub(crate) written_at: Vec<i64>,
 }
 
 /// The states the messages of a copy verify to.
@@ -150,6 +152,7 @@ impl Verified {
                         chain: opened,
                         feed,
                         records: BTreeSet::new(),
+                        written_at: Vec::new(),
                     },
                 );
             }),
@@ -187,6 +190,9 @@ impl Verified {
             .feed
             .apply_page(commits, &space.chain, identity)
             .map_err(feed)?;
+        space
+            .written_at
+            .extend(commits.iter().map(|commit| commit.created_at_ms));
         space.records.extend(
             commits
                 .iter()
