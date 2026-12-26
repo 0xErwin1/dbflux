@@ -299,3 +299,19 @@ fn upgrading_an_existing_file_db_seeds_once_and_leaves_other_tables() {
     assert_eq!(count, 5);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_stale_copy_does_not_write_over_a_newer_row() {
+    let (repo, _) = repo();
+    let read = repo.insert(&draft("A", "aaa", "sql", "one")).unwrap();
+    let newer = repo
+        .update_if_unchanged(&read, &draft("A", "aaa", "sql", "two"))
+        .unwrap();
+
+    let error = repo
+        .update_if_unchanged(&read, &draft("stale", "aaa", "sql", "one"))
+        .unwrap_err();
+
+    assert!(matches!(error, SnippetError::Changed(id) if id == read.id));
+    assert_eq!(repo.get(&read.id).unwrap(), Some(newer));
+}

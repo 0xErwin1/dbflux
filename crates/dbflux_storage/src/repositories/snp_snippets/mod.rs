@@ -60,6 +60,9 @@ pub enum SnippetError {
     #[error("snippet {0} does not exist")]
     NotFound(String),
 
+    #[error("snippet {0} changed since it was read")]
+    Changed(String),
+
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -144,6 +147,25 @@ impl SnippetRepo {
     /// Replaces the editable fields of snippet `id`. A built-in keeps its
     /// `builtin_key`, so editing it does not make it a user snippet.
     pub fn update(&self, id: &str, draft: &SnippetDraft) -> Result<SnippetRecord, SnippetError> {
+        self.write(id, draft, None)
+    }
+
+    /// [`Self::update`] that fails with [`SnippetError::Changed`] when the
+    /// stored fields are no longer those of `previous`.
+    pub fn update_if_unchanged(
+        &self,
+        previous: &SnippetRecord,
+        draft: &SnippetDraft,
+    ) -> Result<SnippetRecord, SnippetError> {
+        self.write(&previous.id, draft, Some(previous))
+    }
+
+    fn write(
+        &self,
+        id: &str,
+        draft: &SnippetDraft,
+        previous: Option<&SnippetRecord>,
+    ) -> Result<SnippetRecord, SnippetError> {
         let draft = validate(draft)?;
         let now_ms = now_millis();
 
@@ -153,28 +175,38 @@ impl SnippetRepo {
             .execute(
                 "UPDATE snp_snippets
                  SET name = ?2, prefix = ?3, language = ?4, body = ?5, updated_at = ?6
-                 WHERE id = ?1",
+                 WHERE id = ?1
+                   AND (?7 IS NULL
+                        OR (name = ?7 AND prefix = ?8 AND language = ?9 AND body = ?10))",
                 rusqlite::params![
                     id,
                     draft.name,
                     draft.prefix,
                     draft.language,
                     draft.body,
-                    now_ms
+                    now_ms,
+                    previous.map(|record| &record.name),
+                    previous.map(|record| &record.prefix),
+                    previous.map(|record| &record.language),
+                    previous.map(|record| &record.body),
                 ],
             )
             .map_err(|error| map_write_error(error, &draft))?;
 
-        if changed == 0 {
-            return Err(SnippetError::NotFound(id.to_string()));
-        }
+        let stored = conn
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM snp_snippets WHERE id = ?1"),
+                [id],
+                map_row,
+            )
+            .optional()
+            .map_err(sqlite_err)?;
 
-        conn.query_row(
-            &format!("SELECT {COLUMNS} FROM snp_snippets WHERE id = ?1"),
-            [id],
-            map_row,
-        )
-        .map_err(|error| sqlite_err(error).into())
+        match stored {
+            Some(record) if changed > 0 => Ok(record),
+            Some(_) => Err(SnippetError::Changed(id.to_string())),
+            None => Err(SnippetError::NotFound(id.to_string())),
+        }
     }
 
     /// Deletes snippet `id`. Returns whether a row was deleted.
@@ -210,7 +242,7 @@ fn normalize_language(language: &str) -> String {
     language.trim().to_lowercase()
 }
 
-fn validate(draft: &SnippetDraft) -> Result<SnippetDraft, SnippetError> {
+pub(crate) fn validate(draft: &SnippetDraft) -> Result<SnippetDraft, SnippetError> {
     let name = draft.name.trim();
     if name.is_empty() {
         return Err(SnippetError::EmptyName);
@@ -264,7 +296,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnippetRecord> {
     })
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
