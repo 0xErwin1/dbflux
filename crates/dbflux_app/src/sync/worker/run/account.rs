@@ -48,7 +48,8 @@ impl Runner {
         };
         self.data_version = Some(tracking.data_version()?);
         // Nobody without sync takes the lock.
-        if !runtime.has_sync_state()? {
+        self.has_state = runtime.has_sync_state()?;
+        if !self.has_state {
             self.off(Vec::new());
             return Ok(());
         }

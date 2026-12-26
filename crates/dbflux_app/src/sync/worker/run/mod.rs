@@ -69,6 +69,8 @@ pub(super) struct Runner {
     schedule: Schedule,
     client: Option<Client>,
     runtime: Option<StorageRuntime>,
+    /// Sync has something saved here, as far as it was read.
+    has_state: bool,
     /// Holds the lock of sync from when it is taken until the thread ends.
     store: Option<SyncStore>,
     tracking: Option<ChangeTracking>,
@@ -98,6 +100,7 @@ impl Runner {
             schedule,
             client: None,
             runtime: None,
+            has_state: false,
             store: None,
             tracking: None,
             account: None,
@@ -229,6 +232,12 @@ impl Runner {
             }
             Failure::Reopen => {
                 self.account = None;
+                self.schedule.failed(now, None);
+            }
+            // Whoever has no account is told nothing of sync. The gate stays as
+            // it is, which only whoever has one can notice.
+            Failure::Storage if !self.has_state => {
+                self.set_status(Status::Off);
                 self.schedule.failed(now, None);
             }
             Failure::Storage => {

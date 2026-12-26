@@ -207,6 +207,22 @@ fn a_choice_of_a_newer_format_stops() {
 }
 
 #[test]
+fn a_database_that_fails_is_no_failure_of_sync_without_an_account() {
+    let mut rig = Rig::new(account().0);
+    // A directory does not open as a database.
+    let database = rig.database.clone();
+    rig.database = database.parent().expect("directory").to_path_buf();
+
+    rig.start();
+    rig.advance(secs(3600));
+
+    assert_eq!(rig.status(), Status::Off);
+    assert_ne!(rig.gate(), GateState::Open);
+    assert!(!rig.save_query("mine", "select 1").is_empty());
+    assert!(rig.audit.rows().is_empty());
+}
+
+#[test]
 fn a_database_that_fails_is_tried_again() {
     let (rig, _laptop, _) = up_to_date();
     let rename = |from: &str, to: &str| {
