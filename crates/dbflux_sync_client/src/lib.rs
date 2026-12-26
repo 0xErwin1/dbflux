@@ -28,7 +28,7 @@ pub use client::{
 };
 pub use copy::{Broken, Chain, CopyStore, Marks, Messages, SpaceMessages, StoreError};
 pub use error::{ApiError, Moved, NetworkFault, Refusal, ServerFault, SpaceKeys};
-pub use flow::{FlowError, FlowStore, Host, KeyFault, LostKey, Member, Remedy, Saved};
+pub use flow::{FlowError, FlowStore, Host, KeyFault, LostKey, Member, Notice, Remedy, Saved};
 pub use keyring::{KeyRef, Keyring, KeyringError};
 pub use replica::{
     Anchor, AnchorError, Bound, Envelopes, OpenError, PullError, Pulled, Replica, Unusable,

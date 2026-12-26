@@ -9,7 +9,7 @@ mod pull;
 #[cfg(test)]
 mod tests;
 
-use dbflux_sync_protocol::{AccountId, DeviceEntry, IdentityEntry, RecordId, SpaceId};
+use dbflux_sync_protocol::{AccountId, DeviceEntry, DeviceId, IdentityEntry, RecordId, SpaceId};
 use dbflux_sync_verify::{Feed, IdentityChain, Revocation, SpaceChain};
 
 use crate::copy::{Broken, CopyStore, Marks, StoreError, Verified};
@@ -114,6 +114,11 @@ impl<S: CopyStore> Replica<S> {
         entries.retain(|entry| entry.seq == seq);
 
         Ok(entries.pop())
+    }
+
+    /// Whether this is the copy that `device_id` keeps of `account_id`.
+    pub(crate) fn is_of(&self, account_id: AccountId, device_id: DeviceId) -> bool {
+        self.held.account_id == account_id && self.device.device_id == device_id
     }
 
     /// The revocation of this device, if the copy verified one.

@@ -5,7 +5,7 @@ use dbflux_sync_protocol::DeviceId;
 use crate::copy::CopyStore;
 
 use super::{
-    Enrolling, FlowError, Host, Member, Running,
+    Enrolling, FlowError, Host, Member, Notice, Running,
     create::Creating,
     join::{Finishing, drop_unconfirmed},
     leave,
@@ -31,7 +31,8 @@ pub enum Resumed {
 }
 
 /// Call it at start. An approval that was interrupted is not here: see
-/// [`Saved::approval`](super::Saved::approval).
+/// [`Saved::approval`](super::Saved::approval), and neither is what the person
+/// was not yet shown: see [`Saved::notices`](super::Saved::notices).
 ///
 /// It drops what cannot go on, so only one process at a time may run it, or any
 /// flow, on the same store. That is for the application to make sure. Inside a
@@ -62,7 +63,7 @@ pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> 
         Enrolling::Creating(record) => {
             let member = record.member();
             if !record.sent && host.keys_are_gone(member)? {
-                host.forget(&host.key_of(member), copy)?;
+                host.forget(&host.key_of(member), copy, None)?;
                 return Ok(Resumed::Nothing);
             }
 
@@ -71,7 +72,8 @@ pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> 
             ))))
         }
         Enrolling::Joining { device_id } => {
-            drop_unconfirmed(&host, device_id, copy)?;
+            let notice = Notice::JoinDropped { device_id };
+            drop_unconfirmed(&host, device_id, copy, Some(notice))?;
 
             Ok(Resumed::JoinDropped { device_id })
         }
@@ -81,7 +83,7 @@ pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> 
         Enrolling::Recovering(record) => {
             let member = record.member();
             if record.entry.is_none() && host.keys_are_gone(member)? {
-                host.forget(&host.key_of(member), copy)?;
+                host.forget(&host.key_of(member), copy, None)?;
                 return Ok(Resumed::Nothing);
             }
 

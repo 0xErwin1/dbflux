@@ -18,7 +18,8 @@
 //! sealed again only from the version the verified feed knows, so a newer one is
 //! never overwritten. A key is retired only when this device holds
 //! it and no current record is under it but ones that were given and do not
-//! open. What cannot be done is in [`Rotated`] and stays saved.
+//! open. What cannot be done is in [`Rotated`] and stays saved until
+//! [`Rotating::close`].
 
 mod plan;
 mod write;
@@ -162,7 +163,9 @@ impl RotationRecord {
 pub struct Rotating {
     host: Host,
     member: Member,
-    left: Option<Rotated>,
+    /// The saved state with what the last run could not do, as this value saw
+    /// it. `None` if it saw none.
+    ended: Option<RotationRecord>,
 }
 
 /// Saves that the keys of `scope` are to be replaced, over what was due before.
@@ -173,6 +176,7 @@ pub fn start<S: CopyStore>(
     session: &mut Session,
 ) -> Result<Rotating, FlowError> {
     let member = host.saved()?.staying()?;
+    Host::require_own(member, replica, session)?;
     pull(replica, session)?;
     let spaces: Vec<SpaceId> = match scope {
         Scope::Space(space_id) => vec![space_id],
@@ -194,7 +198,7 @@ pub fn start<S: CopyStore>(
     Ok(Rotating {
         host,
         member,
-        left: None,
+        ended: None,
     })
 }
 
@@ -210,14 +214,14 @@ pub fn resumed(host: Host) -> Result<Option<Rotating>, FlowError> {
     Ok(saved.rotation.map(|record| Rotating {
         host,
         member,
-        left: record.left,
+        ended: record.left.is_some().then_some(record),
     }))
 }
 
 impl Rotating {
     /// What the last run that ended could not do, if one did.
     pub fn left(&self) -> Option<&Rotated> {
-        self.left.as_ref()
+        self.ended.as_ref()?.left.as_ref()
     }
 
     /// Goes on until nothing is left that can be done, as its last pull read
@@ -232,6 +236,7 @@ impl Rotating {
     ) -> Result<Rotated, FlowError> {
         let member = self.member;
         self.host.saved_for(member)?;
+        Host::require_own(member, replica, session)?;
         let keys = self.host.member_keys(member)?;
         let mut seen = Seen::default();
         let mut wrote: Option<Wrote> = None;
@@ -321,27 +326,33 @@ impl Rotating {
     /// more became due meanwhile.
     fn finish(&mut self, done: &RotationRecord, left: &Rotated) -> Result<bool, FlowError> {
         let mut same = true;
+        let ended = RotationRecord {
+            left: Some(left.clone()),
+            ..done.clone()
+        };
         self.host.update_member(self.member, |saved| {
             match &mut saved.rotation {
                 Some(held) if !held.asks_the_same(done) => same = false,
-                Some(_) if left.kept.is_empty() => saved.rotation = None,
-                Some(held) => held.left = Some(left.clone()),
+                Some(_) if *left == Rotated::default() => saved.rotation = None,
+                Some(held) => *held = ended.clone(),
                 None => {}
             }
             Ok(())
         })?;
-        self.left = Some(left.clone());
+        self.ended = Some(ended);
 
         Ok(same)
     }
 
-    /// Forgets what the last run that ended could not do: the old keys stay.
-    /// A rotation that no run ended is not forgotten. `false` if a rotation is
-    /// still saved.
+    /// Forgets what a run could not do, as this value saw it: the old keys
+    /// stay. A rotation that no run ended is not forgotten, nor what a later run
+    /// saved. `false` if a rotation is still saved.
     pub fn close(self) -> Result<bool, FlowError> {
         let mut stays = false;
         self.host.update_member(self.member, |saved| {
-            saved.rotation.take_if(|record| record.left.is_some());
+            saved
+                .rotation
+                .take_if(|held| Some(&*held) == self.ended.as_ref());
             stays = saved.rotation.is_some();
             Ok(())
         })?;

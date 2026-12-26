@@ -80,8 +80,9 @@ pub trait CopyStore {
     fn append(&self, base: &Marks, added: &Messages) -> Result<(), StoreError>;
 
     /// Removes every message, all of it or nothing. A flow that is dropped runs
-    /// it, so that the next one starts from an empty copy. It never runs on the
-    /// copy of a member.
+    /// it, so that the next one starts from an empty copy. It runs on the copy
+    /// of a member only when the device leaves the account: see
+    /// [`leave`](crate::flow::leave).
     fn clear(&self) -> Result<(), StoreError>;
 }
 

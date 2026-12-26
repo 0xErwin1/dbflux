@@ -254,7 +254,11 @@ pub(super) fn delete(host: &Host, member: Member, copy: &impl CopyStore) -> Resu
 
     host.update(|saved| {
         if saved.member == Some(member) && saved.leaving {
-            *saved = Saved::default();
+            let notices = std::mem::take(&mut saved.notices);
+            *saved = Saved {
+                notices,
+                ..Saved::default()
+            };
         }
         Ok(())
     })

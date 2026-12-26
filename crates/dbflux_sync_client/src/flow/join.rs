@@ -18,7 +18,7 @@ use dbflux_sync_verify::Error as VerifyError;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Enrolling, FlowError, Host, Member, Running};
+use super::{Enrolling, FlowError, Host, Member, Notice, Running};
 use crate::{
     copy::CopyStore,
     error::{ApiError, Refusal},
@@ -59,7 +59,7 @@ pub fn start(
     let key = host.joining_key(device_id);
     if let Err(error) = host.keep_keys(&key, &keys) {
         // If this fails too, the record stays and the next start drops it.
-        host.forget(&key, copy)?;
+        host.forget(&key, copy, None)?;
         return Err(error);
     }
 
@@ -83,7 +83,12 @@ fn drop_left_over(host: &Host, copy: &impl CopyStore) -> Result<(), FlowError> {
     if let Some(Enrolling::Joining { device_id }) = host.saved()?.enrolling
         && let Some(_running) = Running::claim(device_id)
     {
-        drop_unconfirmed(host, device_id, copy)?;
+        drop_unconfirmed(
+            host,
+            device_id,
+            copy,
+            Some(Notice::JoinDropped { device_id }),
+        )?;
     }
 
     Ok(())
@@ -96,12 +101,13 @@ pub(super) fn drop_unconfirmed(
     host: &Host,
     device_id: DeviceId,
     copy: &impl CopyStore,
+    notice: Option<Notice>,
 ) -> Result<(), FlowError> {
     let _step = Running::claim_step(device_id).ok_or(FlowError::InProgress)?;
 
     match host.saved()?.enrolling {
         Some(Enrolling::Joining { device_id: held }) if held == device_id => {
-            host.forget(&host.joining_key(device_id), copy)
+            host.forget(&host.joining_key(device_id), copy, notice)
         }
         _ => Err(FlowError::InProgress),
     }
@@ -221,7 +227,7 @@ impl JoinRequest {
     /// is not there any more, is left as it is: [`FlowError::InProgress`]. It
     /// never waits for a [`Finishing::run`].
     pub fn cancel(self, copy: &impl CopyStore) -> Result<(), FlowError> {
-        drop_unconfirmed(&self.host, self.device.device_id, copy)
+        drop_unconfirmed(&self.host, self.device.device_id, copy, None)
     }
 }
 
@@ -258,7 +264,7 @@ impl CompareReply {
     /// They differ, or the person stops: everything made here is dropped, as
     /// [`JoinRequest::cancel`] does and with the same errors.
     pub fn codes_differ(self, copy: &impl CopyStore) -> Result<(), FlowError> {
-        drop_unconfirmed(&self.host, self.device.device_id, copy)
+        drop_unconfirmed(&self.host, self.device.device_id, copy, None)
     }
 }
 
@@ -323,10 +329,11 @@ impl Finishing {
             Err(error) => return Err(error.into()),
         };
         if let Some(refused) = refused {
-            self.host.forget(&self.host.key_of(self.member), copy)?;
+            self.host
+                .forget(&self.host.key_of(self.member), copy, None)?;
             return Err(refused);
         }
-        self.host.finish(self.member)?;
+        self.host.finish(self.member, None)?;
 
         Ok((self.member, replica))
     }
@@ -339,7 +346,7 @@ impl Finishing {
         let _step = Running::claim_step(self.member.device_id).ok_or(FlowError::InProgress)?;
         self.host
             .drop_keys(&self.host.joining_key(self.member.device_id))?;
-        self.host.forget(&self.host.key_of(self.member), copy)
+        self.host.forget(&self.host.key_of(self.member), copy, None)
     }
 
     /// Saves the reply, then moves the keys to the entry that names the account.

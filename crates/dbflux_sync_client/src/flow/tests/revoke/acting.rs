@@ -62,7 +62,7 @@ fn a_target_with_a_key_of_its_own_that_keeps_writing_is_held_and_asked_about() {
             assert!(revoked(&world, target));
         } else {
             assert_eq!(error, FlowError::StillChanging);
-            assert!(revoking.close(&laptop.pulled(&world)).unwrap());
+            assert!(close(&world, &laptop, revoking).unwrap());
         }
     }
 }
@@ -159,7 +159,7 @@ fn a_revocation_the_server_refused_for_nothing_can_be_cancelled() {
 
     world.honest_again();
     assert_eq!(error, FlowError::Api(ApiError::Refused(Refusal::Rejected)));
-    assert!(revoking.close(&laptop.pulled(&world)).unwrap());
+    assert!(close(&world, &laptop, revoking).unwrap());
 }
 
 #[test]

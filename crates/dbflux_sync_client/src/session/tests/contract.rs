@@ -387,3 +387,41 @@ fn a_wrap_larger_than_the_protocol_allows_is_not_kept() {
 
     assert_eq!(session.key_wraps(world.space).unwrap(), [wrap()]);
 }
+
+#[test]
+fn a_page_of_wraps_that_are_all_dropped_does_not_end_the_listing() {
+    let mut large = wrap();
+    large.wrapped = WrappedKey::new(vec![5; 1 << 20]);
+    let mut kept = wrap();
+    kept.key_id = KeyId::new(Uuid::from_u128(u128::MAX));
+    let (first, second) = (large, kept.clone());
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        path if path.ends_with("/key-wraps") => Reply::json(
+            match (
+                request.query.is_empty(),
+                request.query.contains(&second.key_id.to_string()),
+            ) {
+                (true, _) => json!({"key_wraps": [first]}),
+                (false, false) => json!({"key_wraps": [second]}),
+                (false, true) => json!({"key_wraps": []}),
+            },
+        ),
+        path => Reply::new(200, valid_answer(path)),
+    });
+    let world = World::new();
+    let signer = SignerKeys::Device {
+        device_id: device_id(1),
+        keys: world.state().keys(1),
+    };
+    let client = Client::new(server.origin.clone()).unwrap();
+    let mut session = Session::new(client, world.state().account_id, signer);
+
+    assert_eq!(session.key_wraps(world.space).unwrap(), [kept]);
+    let asked = server.seen();
+    let cursors: Vec<_> = asked
+        .iter()
+        .filter(|request| request.path.ends_with("/key-wraps"))
+        .map(|request| request.query.starts_with("after="))
+        .collect();
+    assert_eq!(cursors, [false, true, true]);
+}

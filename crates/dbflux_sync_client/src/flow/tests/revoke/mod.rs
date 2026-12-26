@@ -50,6 +50,12 @@ pub(super) fn run(
     revoking.run(&mut by.replica(world), &mut by.session(world))
 }
 
+/// Cancels, on a copy that was just pulled.
+pub(super) fn close(world: &World, by: &Machine, revoking: Revoking) -> Result<bool, FlowError> {
+    let mut replica = by.pulled(world);
+    revoking.close(&mut replica, &mut by.session(world))
+}
+
 pub(super) fn rotate_all(world: &World, by: &Machine) -> rotate::Rotated {
     rotate::resumed(by.host(world))
         .unwrap()
@@ -563,7 +569,7 @@ fn unanswered(world: &World, laptop: &Machine, target: DeviceId) -> Revoking {
 fn a_revocation_is_forgotten_only_once_it_cannot_happen() {
     let (world, laptop, phone, words) = with_phone();
     let target = id_of(&world, &phone);
-    let close = |revoking: Revoking| revoking.close(&laptop.pulled(&world)).unwrap();
+    let close = |revoking: Revoking| close(&world, &laptop, revoking).unwrap();
 
     // Nothing was sent.
     assert!(close(deciding(&world, &laptop, target)));

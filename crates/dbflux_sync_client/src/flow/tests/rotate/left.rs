@@ -112,7 +112,9 @@ fn a_server_that_retires_a_key_under_records_that_do_not_open_ends_it() {
     assert_eq!(done.unopened, vec![at(&world, bad)]);
     assert_eq!(done.kept, Vec::new());
     assert!(!still_unretired(&world, old));
-    assert!(pending(&world, &laptop).is_none());
+    let again = pending(&world, &laptop).unwrap();
+    assert_eq!(again.left(), Some(&done));
+    assert_eq!(again.close(), Ok(true));
 }
 
 /// Each way the server can keep a current envelope from this device.
@@ -308,6 +310,27 @@ fn closing_forgets_only_what_a_run_could_not_do() {
     assert!(pending(&world, &laptop).is_none());
 }
 
+#[test]
+fn closing_ends_only_the_result_its_value_saw() {
+    let (world, laptop, _, writer) = filled();
+    writer.write(&world, &[("bad", Write::Junk)]);
+    let unrun = begin(&world, &laptop, Scope::Account).unwrap();
+    let mut ran = pending(&world, &laptop).unwrap();
+    run(&world, &laptop, &mut ran).unwrap();
+    let resumed = pending(&world, &laptop).unwrap();
+    Writer::of(&world, &laptop).write(&world, &[("worse", Write::Junk)]);
+    let mut newer = begin(&world, &laptop, Scope::Account).unwrap();
+    let second = run(&world, &laptop, &mut newer).unwrap();
+
+    for older in [unrun, ran, resumed] {
+        assert_eq!(older.close(), Ok(false));
+        let held = pending(&world, &laptop).unwrap();
+        assert_eq!(held.left(), Some(&second));
+    }
+    assert_eq!(newer.close(), Ok(true));
+    assert!(pending(&world, &laptop).is_none());
+}
+
 /// The server hides a commit under the old key until that key is retired.
 #[test]
 fn a_record_under_a_retired_key_is_told_as_unopened() {
@@ -330,6 +353,12 @@ fn a_record_under_a_retired_key_is_told_as_unopened() {
     let done = rotate(&world, &laptop).unwrap();
 
     assert_eq!(done.unopened, vec![at(&world, ghost)]);
+    assert_eq!(done.kept, []);
+    // No key was kept, and it is still said after a restart until it is closed.
+    let again = pending(&world, &laptop).unwrap();
+    assert_eq!(again.left(), Some(&done));
+    assert_eq!(again.close(), Ok(true));
+    assert!(pending(&world, &laptop).is_none());
 }
 
 /// The server refuses to retire a key over a record that the feed gets just

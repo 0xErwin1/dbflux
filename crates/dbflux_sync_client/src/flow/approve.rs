@@ -13,7 +13,7 @@ use dbflux_sync_protocol::{
 };
 
 use super::{
-    ApprovalRecord, FlowError, Host, KeyFault, LostKey, Member, Saved,
+    ApprovalRecord, FlowError, Host, KeyFault, LostKey, Member, Notice, Saved,
     build::{Wrapper, add_device, author, identity_entry},
     keys::{Opener, Wraps, open_keys},
     pull,
@@ -46,6 +46,7 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
     let code = EnrollmentCode::parse(code)?;
     let enrollment = EnrollmentKeys::from_code(&code)?;
     let request_id = enrollment.request_id();
+    let ended = saved.approvals_ended;
     let held = saved.approval;
     if held
         .as_ref()
@@ -63,6 +64,7 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
             member,
             enrollment,
             device: None,
+            ended,
         }));
     }
 
@@ -72,10 +74,12 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
             let Some(approval) = held else {
                 return Err(FlowError::NoRequest);
             };
-            end(&host, member, request_id)?;
+            let device_id = approval.device.device_id;
+            let notice = Notice::ApprovalExpired { device_id };
+            end(&host, member, request_id, device_id, Some(notice))?;
 
             return Err(FlowError::Expired {
-                added: Some(approval.device.device_id),
+                added: Some(device_id),
             });
         }
         sealed => sealed?,
@@ -91,6 +95,7 @@ pub fn start(host: Host, session: &mut Session, code: &str) -> Result<Approve, F
         enrollment,
         request,
         check_code,
+        ended,
     }))
 }
 
@@ -101,6 +106,7 @@ pub struct CompareRequest {
     enrollment: EnrollmentKeys,
     request: EnrollmentRequest,
     check_code: CheckCode,
+    ended: u64,
 }
 
 impl CompareRequest {
@@ -127,6 +133,7 @@ impl CompareRequest {
             member: self.member,
             enrollment: self.enrollment,
             device: Some(self.request.device),
+            ended: self.ended,
         }
     }
 
@@ -136,7 +143,7 @@ impl CompareRequest {
         let request_id = self.enrollment.request_id();
         match self.host.saved_for(self.member)?.approval() {
             Some((held, device)) if held == request_id => {
-                end(&self.host, self.member, request_id)?;
+                end(&self.host, self.member, request_id, device, None)?;
                 Ok(Some(device))
             }
             _ => Ok(None),
@@ -152,7 +159,7 @@ pub fn close(host: &Host) -> Result<Option<DeviceId>, FlowError> {
         return Ok(None);
     };
     host.update_member(saved.staying()?, |state| {
-        state.approval = None;
+        state.end_approval(|_| true);
         Ok(())
     })?;
 
@@ -167,13 +174,23 @@ fn not_revoking(saved: &Saved, device: &DeviceEntry) -> Result<(), FlowError> {
     }
 }
 
-/// Ends the approval of `request_id`. One of another request that was saved
-/// meanwhile stays.
-fn end(host: &Host, member: Member, request_id: RequestId) -> Result<(), FlowError> {
+/// Ends the approval of `request_id` about `device_id`. One of another request
+/// or about another device that was saved meanwhile stays. `notice` is saved
+/// either way: it is about this one.
+fn end(
+    host: &Host,
+    member: Member,
+    request_id: RequestId,
+    device_id: DeviceId,
+    notice: Option<Notice>,
+) -> Result<(), FlowError> {
     host.update_member(member, |saved| {
-        saved
-            .approval
-            .take_if(|approval| approval.request_id == request_id);
+        saved.end_approval(|approval| {
+            approval.request_id == request_id && approval.device.device_id == device_id
+        });
+        if let Some(notice) = notice {
+            saved.tell(notice);
+        }
         Ok(())
     })
 }
@@ -195,6 +212,8 @@ pub struct Adding {
     enrollment: EnrollmentKeys,
     /// `None` when only the kept reply is sent again.
     device: Option<DeviceEntry>,
+    /// [`Saved::approvals_ended`] when this value was started.
+    ended: u64,
 }
 
 impl Adding {
@@ -218,6 +237,7 @@ impl Adding {
         if let Some(device) = &self.device {
             not_revoking(&saved, device)?;
         }
+        self.require_open(&saved)?;
         if let Some(approval) = &held
             && self
                 .device
@@ -268,6 +288,16 @@ impl Adding {
         self.send(session, kept.device.device_id, &reply, kept.unopened)
     }
 
+    /// No approval ended since this value was started: not its own, which it
+    /// would take up again, and so none.
+    fn require_open(&self, saved: &Saved) -> Result<(), FlowError> {
+        if saved.approvals_ended != self.ended {
+            return Err(FlowError::InProgress);
+        }
+
+        Ok(())
+    }
+
     /// Saved before the device is added. A reply that another window kept for
     /// the same request stays. If the approval of this request is about another
     /// device, nothing changes and it gives that one.
@@ -275,6 +305,7 @@ impl Adding {
         let mut other = None;
         self.host.update_member(self.member, |saved| {
             not_revoking(saved, &record.device)?;
+            self.require_open(saved)?;
             match &saved.approval {
                 Some(held) if held.request_id != record.request_id => {
                     return Err(FlowError::ApprovalPending);
@@ -348,7 +379,18 @@ impl Adding {
                 Some(mine.device_id)
             });
 
-        match end(&self.host, self.member, self.enrollment.request_id()) {
+        let notice = Notice::AnsweredByOther {
+            device_id: other.device_id,
+            also,
+        };
+        let request_id = self.enrollment.request_id();
+        match end(
+            &self.host,
+            self.member,
+            request_id,
+            other.device_id,
+            Some(notice),
+        ) {
             Ok(()) => FlowError::AnsweredByOther {
                 added: Some(other.device_id),
                 also,
@@ -368,7 +410,18 @@ impl Adding {
             .and_then(|identity| identity.device_entry(&device.device_id))
             .map(|_| device.device_id);
 
-        match end(&self.host, self.member, self.enrollment.request_id()) {
+        let notice = added.map(|device_id| Notice::AnsweredByOther {
+            device_id,
+            also: None,
+        });
+        let request_id = self.enrollment.request_id();
+        match end(
+            &self.host,
+            self.member,
+            request_id,
+            device.device_id,
+            notice,
+        ) {
             Ok(()) => FlowError::AnsweredByOther { added, also: None },
             Err(error) => error,
         }
@@ -518,7 +571,17 @@ impl Adding {
             Ok(()) => {}
             Err(ApiError::Refused(Refusal::AlreadyExists)) => {
                 if self.host.client.enrollment_reply(reply.request_id)? != *reply {
-                    end(&self.host, self.member, reply.request_id)?;
+                    let notice = Notice::AnsweredByOther {
+                        device_id,
+                        also: None,
+                    };
+                    end(
+                        &self.host,
+                        self.member,
+                        reply.request_id,
+                        device_id,
+                        Some(notice),
+                    )?;
                     return Err(FlowError::AnsweredByOther {
                         added: Some(device_id),
                         also: None,
@@ -526,7 +589,14 @@ impl Adding {
                 }
             }
             Err(ApiError::Refused(Refusal::NotFound)) => {
-                end(&self.host, self.member, reply.request_id)?;
+                let notice = Notice::ApprovalExpired { device_id };
+                end(
+                    &self.host,
+                    self.member,
+                    reply.request_id,
+                    device_id,
+                    Some(notice),
+                )?;
                 return Err(FlowError::Expired {
                     added: Some(device_id),
                 });
