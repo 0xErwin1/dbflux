@@ -2,10 +2,10 @@
 
 use std::{sync::Arc, time::SystemTime};
 
-use dbflux_storage::{GateReason, StorageRuntime};
+use dbflux_storage::{GateReason, StorageRuntime, SyncCollection};
 use dbflux_sync::{Engine, Stopped, SyncStore};
 use dbflux_sync_client::{
-    Client, FlowError, FlowStore, Host, Member, Replica, Session,
+    ApiError, Client, FlowError, FlowStore, Host, Member, Notice, Replica, Session, StoreError,
     flow::{Resumed, change, resume, revoke, rotate},
 };
 use dbflux_sync_protocol::{Origin, SpaceId};
@@ -15,7 +15,7 @@ use crate::sync::{
     channel,
     worker::{
         failure::{Failure, Fault, waits_for_the_person},
-        state::{FlowKind, Status, StoppedReason},
+        state::{FlowKind, Status, StoppedReason, SyncEvent},
     },
 };
 
@@ -50,26 +50,38 @@ impl Runner {
         // Nobody without sync takes the lock.
         self.has_state = runtime.has_sync_state()?;
         if !self.has_state {
+            self.tell_account_notices(&[]);
             self.off(Vec::new());
             return Ok(());
         }
 
         let Some(store) = self.lock()? else {
+            self.locked_out = true;
             self.schedule.locked_out(self.clock.now());
             self.close_gate(GateReason::OtherProcess);
             self.set_status(Status::OtherProcess);
             return Ok(());
         };
 
+        if std::mem::take(&mut self.locked_out) {
+            // What it wrote was not told here, also if it turned sync off.
+            let kinds = SyncCollection::ALL.into_iter().collect();
+            (self.config.events)(SyncEvent::ItemsChanged(kinds));
+        }
+
         // Without an account or a flow there is no server to build a client for
         // and nothing to ask the keyring.
         let saved = FlowStore::load(&store)?;
+        if saved.lacks_origin() {
+            return Err(StoreError::Unreadable("an account on no server".to_owned()).into());
+        }
         let Some(origin) = saved.origin() else {
             self.tell_account_notices(saved.notices());
             self.off(Vec::new());
             return Ok(());
         };
 
+        self.flows_due |= self.schedule.flows_are_due(self.clock.now());
         if (self.account.is_none() || self.flows_due) && !self.open_account(&store, origin)? {
             return Ok(());
         }
@@ -134,7 +146,14 @@ impl Runner {
     fn open_account(&mut self, store: &SyncStore, origin: &Origin) -> Result<bool, Fault> {
         let host = self.host(store, origin)?;
         let resumed = resume(host.clone(), store)?;
-        self.tell_account_notices(host.saved()?.notices());
+        let mut notices = host.saved()?.notices().to_vec();
+        // Its own revocation is told once the device has left.
+        if let Resumed::Member(member) = &resumed {
+            notices.retain(|notice| {
+                !matches!(notice, Notice::Revoked { device_id, .. } if *device_id == member.device_id)
+            });
+        }
+        self.tell_account_notices(&notices);
 
         // A flow that makes this device a member waits for the person: it is
         // told and dropped, which changes nothing.
@@ -209,16 +228,12 @@ impl Runner {
         });
     }
 
-    fn waits(&mut self, kind: FlowKind) {
-        self.publish(|state| state.unfinished.push(kind));
-    }
-
     /// Runs what was saved and needs nobody, and tells the rest.
     fn finish_what_was_cut(&mut self) -> Result<(), Fault> {
-        self.publish(|state| state.unfinished.clear());
         let Some(host) = self.account.as_ref().map(|account| account.host.clone()) else {
             return Ok(());
         };
+        let mut waiting = Vec::new();
 
         // Before the rotation, which a revocation leaves due.
         if let revoke::Pending::Revocation(mut revoking) = revoke::resumed(host.clone())?
@@ -226,19 +241,29 @@ impl Runner {
         {
             match revoking.run(&mut account.replica, &mut account.session) {
                 Ok(_) => {}
-                Err(error) if waits_for_the_person(&error) => self.waits(FlowKind::Revocation),
+                // One the server refuses keeps no round back.
+                Err(error)
+                    if waits_for_the_person(&error)
+                        || matches!(error, FlowError::Api(ApiError::Refused(_))) =>
+                {
+                    waiting.push(FlowKind::Revocation);
+                }
                 Err(error) => return Err(error.into()),
             }
         }
         if let Some(rotating) = rotate::resumed(host.clone())? {
-            self.run_rotation(rotating)?;
+            waiting.extend(self.run_rotation(rotating)?);
         }
+        // What waits here is run again later.
+        self.schedule
+            .flows_wait(self.clock.now(), !waiting.is_empty());
         if matches!(change::resumed(host.clone())?, change::Pending::Change(_)) {
-            self.waits(FlowKind::ChangingWords);
+            waiting.push(FlowKind::ChangingWords);
         }
         if host.saved()?.approval().is_some() {
-            self.waits(FlowKind::Approval);
+            waiting.push(FlowKind::Approval);
         }
+        self.publish(|state| state.unfinished = waiting);
 
         Ok(())
     }
@@ -255,22 +280,30 @@ impl Runner {
             &mut account.session,
         )?;
 
-        self.run_rotation(rotating)
-    }
-
-    fn run_rotation(&mut self, mut rotating: rotate::Rotating) -> Result<(), Fault> {
-        let Some(account) = &mut self.account else {
-            return Ok(());
-        };
-
-        match rotating.run(&mut account.replica, &mut account.session, |_| {}) {
-            Ok(left) if left == rotate::Rotated::default() => {}
-            Ok(_) => self.waits(FlowKind::Rotation),
-            Err(error) if waits_for_the_person(&error) => self.waits(FlowKind::Rotation),
-            Err(error) => return Err(error.into()),
+        if let Some(kind) = self.run_rotation(rotating)? {
+            self.schedule.flows_wait(self.clock.now(), true);
+            self.publish(|state| {
+                if !state.unfinished.contains(&kind) {
+                    state.unfinished.push(kind);
+                }
+            });
         }
 
         Ok(())
+    }
+
+    /// The kind to tell, if the rotation waits.
+    fn run_rotation(&mut self, mut rotating: rotate::Rotating) -> Result<Option<FlowKind>, Fault> {
+        let Some(account) = &mut self.account else {
+            return Ok(None);
+        };
+
+        match rotating.run(&mut account.replica, &mut account.session, |_| {}) {
+            Ok(left) if left == rotate::Rotated::default() => Ok(None),
+            Ok(_) => Ok(Some(FlowKind::Rotation)),
+            Err(error) if waits_for_the_person(&error) => Ok(Some(FlowKind::Rotation)),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn round(&mut self) -> Result<(), Fault> {
@@ -281,7 +314,12 @@ impl Runner {
         let new = pending.iter().any(|change| !self.seen.contains(change));
         let before = pending.len();
         self.seen = pending;
-        if new || self.status() != Status::UpToDate {
+        // A try again keeps the failure until its round ends.
+        let failing = matches!(
+            self.status(),
+            Status::Offline | Status::ServerError(_) | Status::Stopped(_)
+        );
+        if !failing && (new || self.status() != Status::UpToDate) {
             self.set_status(Status::Syncing);
         }
 
@@ -301,10 +339,20 @@ impl Runner {
         let left_pending = tracking.snapshot(&[])?.pending.len();
 
         let progressed = grew || !round.changed.is_empty() || left_pending < before;
-        let (left, full, unreadable) = (round.left, round.space_full, round.choice_unreadable);
+        let (left, full) = (round.left, round.space_full);
+        let (unreadable, withheld) = (round.choice_unreadable, round.choice_withheld);
         self.tell_round(round);
         if let Some(error) = error {
             return Err(error.into());
+        }
+        if withheld {
+            return Err(Fault {
+                failure: Failure::Server {
+                    wait: None,
+                    status: None,
+                },
+                detail: "the server did not give what is synced".to_owned(),
+            });
         }
         if unreadable {
             return Err(Fault {

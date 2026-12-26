@@ -174,9 +174,8 @@ fn a_saved_state_that_does_not_read_stops() {
     no_next_try(&rig);
 }
 
-#[test]
-fn a_choice_of_a_newer_format_stops() {
-    let (rig, laptop, _) = up_to_date();
+/// The laptop writes the account's choice of kinds.
+fn write_choice(rig: &Rig, laptop: &Peer, format: u32, body: &[u8]) {
     let world = &rig.world;
     let mut records = Records::of(laptop.machine.host(world), world.space_of()).expect("records");
     let mut replica = laptop.machine.replica(world);
@@ -185,9 +184,9 @@ fn a_choice_of_a_newer_format_stops() {
         header: RecordHeader {
             collection: CollectionName::new(PREFERENCES).expect("collection"),
             local_id: LocalId::new(PREFERENCES_ID).expect("id"),
-            format: FORMAT + 1,
+            format,
         },
-        body: Some(Zeroizing::new(b"{}".to_vec())),
+        body: Some(Zeroizing::new(body.to_vec())),
         base: 0,
     };
     let commit = records
@@ -198,6 +197,12 @@ fn a_choice_of_a_newer_format_stops() {
     records
         .send(commit, &mut replica, &mut session)
         .expect("send");
+}
+
+#[test]
+fn a_choice_of_a_newer_format_stops() {
+    let (rig, laptop, _) = up_to_date();
+    write_choice(&rig, &laptop, FORMAT + 1, b"{}");
 
     rig.sync_now();
 
@@ -302,4 +307,73 @@ fn keys_not_given_yet_count_as_the_network() {
     rig.world.honest_again();
     rig.advance(secs(5));
     assert_eq!(rig.status(), Status::UpToDate);
+}
+
+/// The statuses told while `run` runs.
+fn told(rig: &Rig, run: impl FnOnce()) -> Vec<Status> {
+    rig.events();
+    run();
+
+    rig.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            SyncEvent::State(state) => Some(state.status),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_try_again_keeps_the_failure_until_its_round_ends() {
+    let (rig, _laptop, _) = up_to_date();
+    rig.world.answer_instead(|_| Some(Reply::dropped()));
+    rig.sync_now();
+    assert_eq!(rig.status(), Status::Offline);
+
+    let during = told(&rig, || rig.advance(secs(5)));
+    assert_eq!(during, []);
+
+    rig.world.honest_again();
+    let after = told(&rig, || rig.advance(secs(10)));
+    assert_eq!(after, [Status::UpToDate]);
+}
+
+#[test]
+fn a_choice_the_server_does_not_give_is_tried_again() {
+    let (rig, laptop, _) = up_to_date();
+    write_choice(
+        &rig,
+        &laptop,
+        FORMAT,
+        br#"{"saved_sql_query":{"on":true,"generation":0},"snippet":{"on":true,"generation":0}}"#,
+    );
+    rig.world.tamper_replies(|request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        Reply::json(serde_json::json!({ "records": [] }))
+    });
+
+    rig.sync_now();
+
+    assert_eq!(rig.status(), Status::ServerError(None));
+    rig.world.honest_again();
+    rig.advance(secs(5));
+    assert_eq!(rig.status(), Status::UpToDate);
+}
+
+#[test]
+fn an_account_without_a_server_is_a_state_that_cannot_be_read() {
+    let (mut rig, _laptop, _) = member();
+    test_support::execute_batch_at(
+        &rig.database,
+        "UPDATE syn_store SET flow_state = json_remove(flow_state, '$.origin')",
+    )
+    .expect("forget the server");
+
+    rig.start();
+
+    assert_eq!(rig.status(), Status::Stopped(StoppedReason::Storage));
+    stopped_gate(&rig);
+    no_next_try(&rig);
 }

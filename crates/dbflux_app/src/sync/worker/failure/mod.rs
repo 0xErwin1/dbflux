@@ -117,6 +117,12 @@ fn of_flow(error: &FlowError) -> Failure {
         | FlowError::StillChanging
         | FlowError::InProgress
         | FlowError::Leaving => Failure::Offline,
+        // A rotation of this device waits, as the server had no room for its
+        // keys: it is run again with the retry.
+        FlowError::RotationPending => Failure::Server {
+            wait: None,
+            status: None,
+        },
         FlowError::Pull(_)
         | FlowError::Open(_)
         | FlowError::Verify(_)

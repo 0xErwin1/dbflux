@@ -41,6 +41,9 @@ pub(super) struct Schedule {
     poll: Option<Instant>,
     writes: Option<Writes>,
     look: Option<Instant>,
+    /// When a flow that waits is run again.
+    again: Option<Instant>,
+    waits: u32,
     failures: u32,
     stalled: u32,
 }
@@ -56,7 +59,9 @@ impl Schedule {
     /// What to do next and when. A round comes before a check due with it.
     pub(super) fn next(&self) -> Option<(Instant, Wake)> {
         let written = self.writes.map(|writes| writes.due);
-        let run = self.run.into_iter().chain(written).min();
+        // Only between rounds that end well: a failure has its own wait.
+        let again = self.again.filter(|_| self.poll.is_some());
+        let run = self.run.into_iter().chain(written).chain(again).min();
 
         match (run, self.poll) {
             (Some(run), Some(poll)) if poll < run => Some((poll, Wake::Poll)),
@@ -104,6 +109,8 @@ impl Schedule {
         self.poll = None;
         self.writes = None;
         self.look = None;
+        self.again = None;
+        self.waits = 0;
     }
 
     /// Nothing is due but a look at the database, for what another process
@@ -117,10 +124,25 @@ impl Schedule {
         self.look = self.look.map(|_| now + LOOK);
     }
 
+    /// Whether a flow that needs nobody is still `waiting` after it was run.
+    pub(super) fn flows_wait(&mut self, now: Instant, waiting: bool) {
+        self.waits = match waiting {
+            true => self.waits.saturating_add(1),
+            false => 0,
+        };
+        self.again = waiting.then(|| now + backoff(self.waits));
+    }
+
+    pub(super) fn flows_are_due(&self, now: Instant) -> bool {
+        self.again.is_some_and(|again| again <= now)
+    }
+
     pub(super) fn asked(&mut self, now: Instant) {
         self.failures = 0;
         self.stalled = 0;
         self.look = None;
+        self.again = None;
+        self.waits = 0;
         self.run = Some(now);
     }
 

@@ -153,3 +153,19 @@ fn leaving_after_a_revocation_forgets_the_server() {
     let (_other, host) = elsewhere(&revoked);
     assert_eq!(host.saved(), Ok(Saved::default()));
 }
+
+#[test]
+fn an_account_without_a_server_is_refused_as_unreadable() {
+    let (world, machine, _words) = account();
+    let saved = machine.flows.load().unwrap();
+    let mut without = saved.clone();
+    without.origin = None;
+    machine.flows.save(&saved, &without).unwrap();
+
+    let refused = machine.host(&world).saved();
+
+    assert!(
+        matches!(refused, Err(FlowError::Store(StoreError::Unreadable(_)))),
+        "{refused:?}"
+    );
+}

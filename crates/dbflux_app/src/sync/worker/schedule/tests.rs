@@ -190,3 +190,38 @@ fn a_schedule_that_watches_looks_every_10_s_until_asked() {
     schedule.ran(start + secs(11), false, false);
     assert_eq!(next_run(&mut schedule, start), Some(start + secs(41)));
 }
+
+#[test]
+fn a_request_of_the_person_starts_the_count_of_what_is_left_again() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+    for _ in 0..11 {
+        schedule.ran(start, true, false);
+    }
+
+    schedule.asked(start);
+    schedule.ran(start, true, false);
+
+    assert_eq!(schedule.next(), Some((start, Wake::Run)));
+}
+
+#[test]
+fn a_flow_that_waits_is_tried_again_with_the_waits_of_a_failure() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+
+    for seconds in [5, 10, 20] {
+        schedule.flows_wait(start, true);
+        schedule.ran(start, false, false);
+
+        assert!(!schedule.flows_are_due(start + secs(seconds - 1)));
+        assert!(schedule.flows_are_due(start + secs(seconds)));
+        assert_eq!(next_run(&mut schedule, start), Some(start + secs(seconds)));
+    }
+
+    schedule.flows_wait(start, false);
+    schedule.ran(start, false, false);
+
+    assert!(!schedule.flows_are_due(start + secs(3600)));
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(30)));
+}

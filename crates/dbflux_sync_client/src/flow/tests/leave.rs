@@ -2,6 +2,7 @@ use super::{
     revoke::{assert_recovery_opens_all, deciding, id_of, run, with_phone},
     *,
 };
+use crate::Notice;
 use crate::flow::tests::moved_to;
 use crate::{
     ApiError, KeyRef, Keyring, KeyringError, Remedy,
@@ -13,6 +14,8 @@ use crate::{
     },
     test_support::{Fault, MemoryKeyring, Reply},
 };
+use dbflux_sync_protocol::CollectionName;
+use std::collections::BTreeMap;
 
 fn turning_off(world: &World, machine: &Machine) -> Result<Leaving, FlowError> {
     turn_off(
@@ -600,4 +603,45 @@ fn who_revoked_this_device_is_read_in_the_chain_that_says_so() {
     let leaving = revoked(phone.host(&world), &replica).unwrap();
 
     assert_eq!(leaving.revoked_by, None);
+}
+
+#[test]
+fn a_revocation_is_saved_once_and_kept_until_the_device_is_in_an_account_again() {
+    let (world, active, words) = account();
+    let revoked = crate::test_support::join(&world, &active);
+    let member = revoked.member(&world);
+    crate::flow::revoke::start(
+        active.host(&world),
+        member.device_id,
+        &mut active.replica(&world),
+        &mut active.session(&world),
+    )
+    .unwrap()
+    .revoke(true)
+    .unwrap()
+    .run(&mut active.replica(&world), &mut active.session(&world))
+    .unwrap();
+    let mut replica = revoked.replica(&world);
+    replica.pull(&mut revoked.session(&world)).unwrap();
+    let leaving = crate::flow::leave::revoked(revoked.host(&world), &replica).unwrap();
+    let counts = |count| {
+        let kind = CollectionName::new("snippet").unwrap();
+        BTreeMap::from([(kind, count)])
+    };
+
+    assert_eq!(leaving.tell_revoked(counts(2)), Ok(true));
+    assert_eq!(leaving.tell_revoked(counts(0)), Ok(false));
+    let told = Notice::Revoked {
+        account_id: member.account_id,
+        device_id: member.device_id,
+        by: leaving.revoked_by.clone(),
+        deleted: counts(2),
+    };
+    leaving.finish(&revoked.copy).unwrap();
+    assert_eq!(revoked.host(&world).saved().unwrap().notices(), [told]);
+
+    let mut recovering = crate::flow::recover::start(revoked.host(&world), EMAIL, &words).unwrap();
+    recovering.run(&revoked.copy).unwrap();
+
+    assert_eq!(revoked.host(&world).saved().unwrap().notices(), []);
 }

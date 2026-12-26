@@ -52,3 +52,40 @@ fn a_panic_in_a_round_does_not_leave_the_gate_open() {
     assert_eq!(rig.worker().send(Request::SyncNow), Err(WorkerGone));
     rig.stop();
 }
+
+#[test]
+fn a_worker_that_was_stopped_leaves_the_gate_closed() {
+    let (mut rig, _laptop, _) = up_to_date();
+
+    rig.stop();
+
+    assert_eq!(rig.gate().closes(QUERY), Some(GateReason::Stopped));
+}
+
+#[test]
+fn a_crash_is_audited_before_it_is_told() {
+    let (rig, _laptop, _) = member();
+    let audit = Arc::clone(&rig.audit);
+    let (told, rows) = mpsc::channel();
+    let worker = Worker::start(WorkerConfig {
+        database: rig.database.clone(),
+        gate: rig.ui.sync_gate(),
+        keyring: rig.keyring.clone(),
+        device_name: "desk".to_owned(),
+        audit: rig.audit.clone(),
+        events: Box::new(move |event| {
+            if let SyncEvent::State(state) = event
+                && state.status == Status::Stopped(StoppedReason::Crashed)
+            {
+                told.send(audit.rows().len()).ok();
+            }
+        }),
+    })
+    .expect("worker");
+    worker.settle();
+
+    rig.keyring.panic_from_now();
+    worker.send(Request::SyncNow).expect("running");
+
+    assert_eq!(rows.recv_timeout(secs(60)), Ok(1));
+}

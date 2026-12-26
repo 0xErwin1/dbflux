@@ -75,6 +75,8 @@ pub(super) struct Runner {
     store: Option<SyncStore>,
     tracking: Option<ChangeTracking>,
     account: Option<Account>,
+    /// Another process had the lock when it was last asked for.
+    locked_out: bool,
     /// What was cut is to be looked at again before the next round.
     flows_due: bool,
     /// The local changes that were there when the last round began, or that the
@@ -104,6 +106,7 @@ impl Runner {
             store: None,
             tracking: None,
             account: None,
+            locked_out: false,
             flows_due: true,
             seen: Vec::new(),
             data_version: None,

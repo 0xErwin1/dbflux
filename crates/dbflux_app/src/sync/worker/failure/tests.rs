@@ -47,3 +47,22 @@ fn a_database_that_fails_is_tried_again_and_what_cannot_be_read_waits() {
     assert_eq!(of(newer), waits);
     assert_eq!(of(unreadable), waits);
 }
+
+#[test]
+fn what_another_try_can_end_is_tried_again() {
+    for error in [
+        FlowError::StillChanging,
+        FlowError::InProgress,
+        FlowError::Leaving,
+        FlowError::Api(ApiError::SessionEnded),
+    ] {
+        assert_eq!(of(error.clone()), Failure::Offline, "{error}");
+    }
+
+    // The server answers, and has no room for the keys.
+    let refused = Failure::Server {
+        wait: None,
+        status: None,
+    };
+    assert_eq!(of(FlowError::RotationPending), refused);
+}

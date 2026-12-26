@@ -4,10 +4,12 @@
 //! Each names its account, as it can be shown after this device left it: see
 //! [`leave`](super::leave).
 
-use dbflux_sync_protocol::{AccountId, DeviceId};
+use std::collections::BTreeMap;
+
+use dbflux_sync_protocol::{AccountId, CollectionName, DeviceId};
 use serde::{Deserialize, Serialize};
 
-use super::{FlowError, Host, LostKey, Saved};
+use super::{FlowError, Host, LostKey, Saved, leave::RevokedBy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Notice {
@@ -37,6 +39,15 @@ pub enum Notice {
         account_id: AccountId,
         device_id: DeviceId,
         also: Option<DeviceId>,
+    },
+    /// This device was revoked and left the account. `device_id` is its own.
+    Revoked {
+        account_id: AccountId,
+        device_id: DeviceId,
+        /// `None` if the chain did not give the entry of the revocation.
+        by: Option<RevokedBy>,
+        /// How many items the revocation ordered to delete here, by kind.
+        deleted: BTreeMap<CollectionName, u64>,
     },
     /// Keys a recovery or a revocation left this device unable to open: what is
     /// under them stays closed to it until a device that holds them wraps them,

@@ -7,10 +7,10 @@ use dbflux_core::{
     observability::{EventCategory, EventOutcome, EventRecord, EventSeverity},
 };
 use dbflux_storage::{GateReason, GateState, SyncCollection};
-use dbflux_sync::{Held, KindState, Notice, Round};
+use dbflux_sync::{Held, KindState, Notice, Round, kind_states};
 
 use super::Runner;
-use crate::sync::worker::state::{Status, StoppedReason, SyncEvent, SyncState};
+use crate::sync::worker::state::{Revocation, Status, StoppedReason, SyncEvent, SyncState};
 
 /// What the person was told of the last round and of the account.
 #[derive(Default)]
@@ -61,11 +61,11 @@ impl Runner {
     }
 
     fn open_kinds(&self) -> Vec<SyncCollection> {
-        let (Some(account), Some(tracking)) = (&self.account, &self.tracking) else {
+        let Some(tracking) = &self.tracking else {
             return Vec::new();
         };
 
-        match account.engine.kinds(tracking) {
+        match kind_states(tracking) {
             Ok(kinds) => kinds
                 .into_iter()
                 .filter(|(_, state)| matches!(state, KindState::Off | KindState::Deleting { .. }))
@@ -157,7 +157,9 @@ impl Runner {
         self.publish(|state| state.space_full = full);
     }
 
+    /// What a status without an account says comes from here too.
     pub(super) fn tell_account_notices(&mut self, notices: &[dbflux_sync_client::Notice]) {
+        self.revoked = notices.iter().rev().find_map(revocation);
         let new: Vec<_> = notices
             .iter()
             .filter(|notice| !self.told.account.contains(notice))
@@ -169,13 +171,41 @@ impl Runner {
         }
     }
 
+    /// Ends a thread that was asked to: nothing keeps synced items in step
+    /// from now on.
+    pub(in crate::sync::worker) fn ended(&mut self) {
+        self.close_gate(GateReason::Stopped);
+    }
+
     /// Ends a thread that panicked: nothing runs from now on, so nothing may be
     /// left as if it did.
     pub(in crate::sync::worker) fn crashed(&mut self) {
         self.account = None;
         self.close_gate(GateReason::Stopped);
         let status = Status::Stopped(StoppedReason::Crashed);
-        self.set_status(status.clone());
-        self.audit_once(status, "the sync worker panicked");
+        // Whoever hears of it finds the row.
+        self.audit_once(status.clone(), "the sync worker panicked");
+        self.set_status(status);
     }
+}
+
+/// The revocation a notice of the client is about, if it is about one.
+fn revocation(notice: &dbflux_sync_client::Notice) -> Option<Revocation> {
+    let dbflux_sync_client::Notice::Revoked { by, deleted, .. } = notice else {
+        return None;
+    };
+    let deleted = SyncCollection::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let (_, count) = deleted
+                .iter()
+                .find(|(name, _)| name.as_str() == kind.name())?;
+            Some((kind, usize::try_from(*count).unwrap_or(usize::MAX)))
+        })
+        .collect();
+
+    Some(Revocation {
+        by: by.clone(),
+        deleted,
+    })
 }

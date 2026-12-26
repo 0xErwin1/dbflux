@@ -440,3 +440,283 @@ fn a_rotation_that_could_not_finish_is_told_while_rounds_go_on() {
     assert_eq!(rig.state().unfinished, [FlowKind::Rotation]);
     assert_eq!(rig.gate(), GateState::Open);
 }
+
+fn no_room_for_keys(rig: &Rig) {
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path.ends_with("/entries"))
+            .then(|| Reply::error(422, "space_full"))
+    });
+}
+
+#[test]
+fn a_write_while_a_rotation_waits_for_room_goes_up_once_there_is_room() {
+    let (world, laptop, _) = account();
+    let phone = join_machine(&world, &laptop);
+    let target = phone.member(&world).device_id;
+    let mut rig = Rig::new(world);
+    join(&rig, &laptop);
+    enable(&rig.ui, &rig.world, &[QUERY, SNIPPET]);
+    rig.start();
+    revoke::start(
+        laptop.host(&rig.world),
+        target,
+        &mut laptop.replica(&rig.world),
+        &mut laptop.session(&rig.world),
+    )
+    .expect("start")
+    .revoke(false)
+    .expect("decided")
+    .run(
+        &mut laptop.replica(&rig.world),
+        &mut laptop.session(&rig.world),
+    )
+    .expect("revoked");
+    no_room_for_keys(&rig);
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    assert_eq!(rig.status(), Status::ServerError(None));
+    assert_eq!(rig.audit.rows().len(), 1);
+
+    rig.world.honest_again();
+    rig.advance(secs(300));
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.gate(), GateState::Open);
+}
+
+#[test]
+fn a_rotation_that_waited_for_room_is_run_later() {
+    let (mut rig, _laptop, _) = member();
+    with_member(&rig, |host, replica, session| {
+        rotate::start(host, rotate::Scope::Account, replica, session).expect("start");
+    });
+    no_room_for_keys(&rig);
+    rig.start();
+    rig.world.honest_again();
+
+    for _ in 0..3 {
+        rig.advance(secs(30));
+    }
+
+    assert_eq!(rig.state().unfinished, []);
+    assert_eq!(rig.status(), Status::UpToDate);
+}
+
+#[test]
+fn a_revocation_the_server_refuses_is_told_while_rounds_go_on() {
+    let (mut rig, laptop, _) = member();
+    let target = laptop.machine.member(&rig.world).device_id;
+    with_member(&rig, |host, replica, session| {
+        let asking = revoke::start(host, target, replica, session).expect("start");
+        asking.revoke(false).expect("decided");
+    });
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path == "/v1/identity")
+            .then(|| Reply::error(422, "rejected"))
+    });
+
+    rig.start();
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.state().unfinished, [FlowKind::Revocation]);
+
+    rig.world.honest_again();
+    rig.advance(secs(30));
+
+    assert_eq!(rig.state().unfinished, []);
+}
+
+fn queries_being_deleted() -> (Rig, Peer, DeviceId) {
+    let (mut rig, laptop, device) = up_to_date();
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    rig.stop();
+    with_member(&rig, |host, replica, session| {
+        let tracking = rig.ui.change_tracking().expect("tracking");
+        Engine::of(host, rig.world.space_of(), "desk")
+            .expect("engine")
+            .set_kind(replica, session, &tracking, QUERY, Choice::OffAndDelete)
+            .expect("set");
+    });
+
+    (rig, laptop, device)
+}
+
+#[test]
+fn a_kind_being_deleted_stays_editable_without_an_open_account() {
+    let (mut rig, _laptop, _) = queries_being_deleted();
+    let lock = rig.ui.try_sync_lock().expect("lock").expect("free");
+    rig.start();
+    assert_eq!(rig.status(), Status::OtherProcess);
+    let other_process = rig.gate().closes(QUERY);
+    drop(lock);
+    rig.keyring.fail(Some(KeyringError::Locked));
+    rig.advance(secs(10));
+    let keyring = rig.gate().closes(QUERY);
+
+    assert_eq!((other_process, keyring), (None, None));
+    assert_eq!(rig.gate().closes(SNIPPET), Some(GateReason::Stopped));
+}
+
+#[test]
+fn a_wipe_keeps_a_kind_that_is_being_deleted() {
+    let (mut rig, laptop, device) = queries_being_deleted();
+    revoke_the_rig(&rig, &laptop, device, true);
+
+    rig.start();
+
+    let Status::Revoked(revocation) = rig.status() else {
+        panic!("expected to be revoked, not {:?}", rig.status());
+    };
+    assert_eq!(revocation.deleted, BTreeMap::new());
+    assert_eq!(rig.queries(), ["select 1"]);
+}
+
+#[test]
+fn a_second_revocation_tells_only_its_own() {
+    let (rig, laptop, device) = up_to_date();
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    revoke_the_rig(&rig, &laptop, device, true);
+    rig.sync_now();
+    let device = join(&rig, &laptop.machine);
+    rig.advance(secs(10));
+    assert_eq!(rig.status(), Status::UpToDate);
+    revoke_the_rig(&rig, &laptop, device, false);
+
+    rig.sync_now();
+
+    let Status::Revoked(revocation) = rig.status() else {
+        panic!("expected to be revoked, not {:?}", rig.status());
+    };
+    assert_eq!(revocation.deleted, BTreeMap::new());
+}
+
+#[test]
+fn a_wipe_takes_what_was_edited_after_it_was_synced() {
+    let (rig, laptop, device) = up_to_date();
+    rig.save_query("edited", "select 1");
+    let gone = rig.save_query("gone", "select 2");
+    rig.sync_now();
+    revoke_the_rig(&rig, &laptop, device, true);
+    test_support::execute_batch(&rig.ui, "UPDATE st_saved_queries SET sql = 'select 11'")
+        .expect("edit");
+    rig.ui.saved_queries().delete(&gone).expect("delete");
+    rig.save_query("fresh", "select 4");
+
+    rig.sync_now();
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    assert_eq!(rig.queries(), ["select 4"]);
+}
+
+#[test]
+fn the_gate_is_closed_while_a_revoked_device_leaves() {
+    let (rig, laptop, device) = up_to_date();
+    revoke_the_rig(&rig, &laptop, device, false);
+    rig.gates.lock().expect("gates").clear();
+
+    rig.sync_now();
+
+    let gates = rig.gates.lock().expect("gates");
+    assert_eq!(
+        gates[0].closes(QUERY),
+        Some(GateReason::Stopped),
+        "{gates:?}"
+    );
+}
+
+fn assert_revoked_with(rig: &Rig, deleted: usize) {
+    let Status::Revoked(revocation) = rig.status() else {
+        panic!("expected to be revoked, not {:?}", rig.status());
+    };
+    assert!(revocation.by.is_some());
+    assert_eq!(revocation.deleted, [(QUERY, deleted)].into_iter().collect());
+}
+
+#[test]
+fn a_revocation_is_told_after_a_restart_until_it_is_shown() {
+    let (mut rig, laptop, device) = up_to_date();
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    revoke_the_rig(&rig, &laptop, device, true);
+    rig.sync_now();
+    rig.stop();
+
+    rig.start();
+
+    assert_revoked_with(&rig, 1);
+    rig.stop();
+    {
+        let store = rig.store();
+        let host = rig.host(&store);
+        let saved = host.saved().expect("saved");
+        let [notice] = saved.notices() else {
+            panic!("{:?}", saved.notices());
+        };
+        host.notice_shown(notice).expect("shown");
+    }
+    rig.start();
+
+    assert_eq!(rig.status(), Status::Off);
+}
+
+/// A leave that `break_it` cuts, and the restart after `mend`.
+fn cut_leave_then_restart(break_it: impl FnOnce(&Rig), mend: impl FnOnce(&Rig)) {
+    let (mut rig, laptop, device) = up_to_date();
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    revoke_the_rig(&rig, &laptop, device, true);
+    rig.save_query("never synced", "select 9");
+    break_it(&rig);
+    rig.sync_now();
+    assert!(!matches!(rig.status(), Status::Revoked(_)), "not cut");
+    rig.stop();
+    mend(&rig);
+
+    rig.start();
+
+    assert_revoked_with(&rig, 1);
+    assert_eq!(rig.queries(), ["select 9"]);
+    assert_eq!(saved_after_stop(&mut rig).notices().len(), 1);
+}
+
+fn saved_after_stop(rig: &mut Rig) -> Saved {
+    rig.stop();
+    saved(rig)
+}
+
+/// A cut at a write of the database.
+fn cut_at(event: &'static str) {
+    let database = |rig: &Rig, sql: &str| {
+        test_support::execute_batch_at(&rig.database, sql).expect("sql");
+    };
+
+    cut_leave_then_restart(
+        |rig| {
+            let sql = format!("CREATE TRIGGER cut {event} BEGIN SELECT RAISE(ABORT, 'cut'); END");
+            database(rig, &sql);
+        },
+        |rig| database(rig, "DROP TRIGGER IF EXISTS cut"),
+    );
+}
+
+#[test]
+fn a_leave_cut_after_it_was_saved_deletes_on_the_next_start() {
+    cut_at("BEFORE DELETE ON st_saved_queries");
+}
+
+#[test]
+fn a_leave_cut_after_the_deletion_keeps_what_it_deleted() {
+    cut_at("BEFORE DELETE ON syn_kinds");
+}
+
+#[test]
+fn a_leave_cut_after_tracking_is_off_keeps_what_it_deleted() {
+    cut_at("BEFORE UPDATE ON syn_store WHEN NEW.flow_state LIKE '%\"leaving\":true%'");
+}
+
+#[test]
+fn a_leave_cut_inside_its_finish_keeps_what_it_deleted() {
+    cut_at("BEFORE DELETE ON syn_store_messages");
+}

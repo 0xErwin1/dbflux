@@ -547,6 +547,24 @@ impl Saved {
         self.member
     }
 
+    /// Whether there is an account or a flow, which notices alone are not.
+    fn holds(&self) -> bool {
+        self.member.is_some()
+            || self.enrolling.is_some()
+            || self.approval.is_some()
+            || self.change.is_some()
+            || !self.stopped.is_empty()
+            || self.rotation.is_some()
+            || self.revocation.is_some()
+            || self.leaving
+    }
+
+    /// An account or a flow on no server, which no build with flows writes:
+    /// nothing goes on from it, see [`Host::saved`].
+    pub fn lacks_origin(&self) -> bool {
+        self.holds() && self.origin.is_none()
+    }
+
     /// The server the saved account or flow is on.
     pub fn origin(&self) -> Option<&Origin> {
         self.origin.as_ref()
@@ -674,6 +692,10 @@ impl Host {
     pub fn saved(&self) -> Result<Saved, FlowError> {
         let saved = self.store.load()?;
 
+        if saved.lacks_origin() {
+            let what = "an account on no server".to_owned();
+            return Err(StoreError::Unreadable(what).into());
+        }
         if saved
             .channel
             .as_ref()
@@ -827,14 +849,7 @@ impl Host {
         let base = self.saved()?;
         let mut saved = base.clone();
         change(&mut saved)?;
-        let holds = saved.member.is_some()
-            || saved.enrolling.is_some()
-            || saved.approval.is_some()
-            || saved.change.is_some()
-            || !saved.stopped.is_empty()
-            || saved.rotation.is_some()
-            || saved.revocation.is_some()
-            || saved.leaving;
+        let holds = saved.holds();
         // Notices alone belong to no release channel and no server: they keep
         // none out.
         saved.channel = holds.then(|| self.channel.clone());
@@ -895,6 +910,12 @@ impl Host {
             let ends = holds_flow(saved, member.device_id);
             saved.member = Some(member);
             saved.enrolling = None;
+            // In an account again: an earlier revocation is no news.
+            if ends {
+                saved
+                    .notices
+                    .retain(|held| !matches!(held, Notice::Revoked { .. }));
+            }
             if let Some(notice) = notice.filter(|_| ends) {
                 saved.tell(notice);
             }

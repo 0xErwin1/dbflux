@@ -286,3 +286,65 @@ fn an_item_too_large_is_told_as_held_once() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0][0].why, dbflux_sync::HeldWhy::TooLarge);
 }
+
+#[test]
+fn what_another_process_may_have_changed_is_told_once_it_is_gone() {
+    let (mut rig, _laptop, _) = member();
+    let lock = rig.ui.try_sync_lock().expect("lock").expect("free");
+    rig.start();
+    rig.events();
+
+    drop(lock);
+    rig.advance(secs(10));
+    rig.sync_now();
+
+    let changed: Vec<_> = rig
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            SyncEvent::ItemsChanged(kinds) => Some(kinds),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, [[QUERY, SNIPPET].into_iter().collect()]);
+}
+
+#[test]
+fn what_another_process_deleted_as_it_left_is_told_too() {
+    let (mut rig, _laptop, _) = member();
+    let lock = rig.ui.try_sync_lock().expect("lock").expect("free");
+    rig.start();
+    rig.events();
+    let tracking = rig.ui.change_tracking().expect("tracking");
+    for kind in [QUERY, SNIPPET] {
+        tracking.disable(kind).expect("disable");
+    }
+
+    drop(lock);
+    rig.advance(secs(10));
+
+    let told = rig.events().into_iter().any(|event| {
+        matches!(event, SyncEvent::ItemsChanged(kinds) if kinds == [QUERY, SNIPPET].into_iter().collect())
+    });
+    assert!(told);
+}
+
+#[test]
+fn a_database_nobody_wrote_is_not_asked_again() {
+    let (world, _laptop, _) = account();
+    let mut rig = Rig::new(world);
+    {
+        let lock = rig.ui.try_sync_lock().expect("lock").expect("free");
+        let added = [("identity".to_owned(), vec!["{}".to_owned()])];
+        lock.state()
+            .expect("state")
+            .append_messages(&BTreeMap::new(), &added.into_iter().collect())
+            .expect("append");
+    }
+    rig.start();
+    let _other_process = rig.ui.try_sync_lock().expect("lock").expect("free");
+
+    rig.advance(secs(10));
+
+    assert_eq!(rig.status(), Status::Off);
+}

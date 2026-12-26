@@ -88,8 +88,9 @@ impl Worker {
                 let ran = panic::catch_unwind(AssertUnwindSafe(|| runner.run(&inbox)));
                 // Closed first, so that no request is taken and then lost.
                 drop(inbox);
-                if ran.is_err() {
-                    runner.crashed();
+                match ran {
+                    Ok(()) => runner.ended(),
+                    Err(_) => runner.crashed(),
                 }
             })?;
 
