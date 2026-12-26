@@ -34,7 +34,7 @@ cargo test --workspace
 
 `scripts/lint.py` 只覆盖 `crates/` 下的第一方 crate，从不对 `vendor/` 下的第三方 crate 执行 lint 或重新格式化。
 
-`python3 scripts/lint.py storage-boundary` 会拒绝 `crates/dbflux_storage` 之外出现 `rusqlite`，以及 `dbflux_storage` 中暴露 SQLite 连接类型的公开项。只有 `dbflux_storage` 访问内部的 `dbflux.db`；读取用户自己 SQLite 文件的代码列在 `scripts/storage_boundary_allowlist.txt` 中。
+`python3 scripts/lint.py storage-boundary` 会拒绝 `crates/dbflux_storage` 之外出现 `rusqlite`，以及 `dbflux_storage` 中暴露 SQLite 连接类型的公开项。只有 `dbflux_storage` 访问内部的 `dbflux.db`；读取用户自己 SQLite 文件的代码列在 `scripts/storage_boundary_allowlist.txt` 中。它还会拒绝在两个对应仓库之外写入已保存的查询或代码片段，因为这两个仓库会在同一事务中确认同步的项目是否可以更改。
 
 另有三项只读取文件的检查，会在每个 pull request 的 CI 中运行。`python3 scripts/lint.py repo-contracts` 检查清单、CI 和文档约定：每个驱动 feature 都在二进制的 `default` 中，`ui-automation` 永远不在其中；UI crate 不依赖驱动；每个实时集成测试套件都在 CI 中运行；每个驱动 README 都有 Features 和 Limitations 两节；截图以浅色和深色 WebP 成对提供；Config 审计事件通过 `EventRecord::config` 构建。`python3 scripts/lint.py source-layout` 拒绝新增的同级 `*_tests.rs` 文件以及生产代码超过 1000 行的新文件；现有情况列在只能缩减的 `scripts/source_layout_baseline.txt` 中。`python3 scripts/lint.py docs-translations` 检查译文页面是否保持英文页面的结构，并且在 pull request 中，若英文页面变更而其现有译文未随之变更，则检查失败。
 

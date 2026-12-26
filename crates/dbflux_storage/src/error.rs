@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::sync_gate::GateReason;
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("storage sqlite error for {path}: {source}")]
@@ -24,6 +26,9 @@ pub enum StorageError {
 
     #[error("migration {kind} verification failed: {details}")]
     Migration { kind: String, details: String },
+
+    #[error("synced items cannot be changed now ({reason:?})")]
+    SyncGateClosed { reason: GateReason },
 
     #[error("change tracking is enabled for space {enabled}, not {requested}")]
     TrackingSpaceMismatch { enabled: String, requested: String },
@@ -168,7 +173,8 @@ impl From<StorageError> for dbflux_core::DbError {
             StorageError::Migration { kind, details } => dbflux_core::DbError::InvalidProfile(
                 format!("migration {} failed: {}", kind, details),
             ),
-            tracking @ (StorageError::TrackingSpaceMismatch { .. }
+            tracking @ (StorageError::SyncGateClosed { .. }
+            | StorageError::TrackingSpaceMismatch { .. }
             | StorageError::TrackingNewerFormat { .. }
             | StorageError::SyncStateNewerFormat { .. }
             | StorageError::TrackingGenerationMismatch { .. }

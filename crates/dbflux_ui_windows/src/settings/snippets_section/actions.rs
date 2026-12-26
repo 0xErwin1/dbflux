@@ -3,8 +3,10 @@ use super::{
     SnippetsSection, Submission, language_items, language_label, report_load_failed,
 };
 use dbflux_components::modals::{ConfirmRequest, ModalVariant};
+use dbflux_core::observability::EventSeverity;
 use dbflux_core::{SnippetParseError, SnippetParseErrorKind, parse_snippet};
-use dbflux_storage::{SnippetDraft, SnippetError, SnippetRecord};
+use dbflux_storage::error::StorageError;
+use dbflux_storage::{GateReason, SnippetDraft, SnippetError, SnippetRecord};
 use dbflux_ui_base::toast::{Toast, now_hms};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::*;
@@ -75,6 +77,28 @@ pub(super) fn validate_form(values: &FormValues) -> SnippetFormErrors {
     }
 
     errors
+}
+
+/// What a write of the snippet `name` that the sync gate refused tells.
+pub(super) fn read_only_notice(reason: GateReason, name: &str) -> UserFacingError {
+    let (title, body) = match reason {
+        GateReason::Offline => (
+            dbflux_i18n::t!("settings.snippets.read_only.offline_title", name = name),
+            dbflux_i18n::t!("settings.snippets.read_only.offline_body"),
+        ),
+        GateReason::ReadOnlyAccount => (
+            dbflux_i18n::t!("settings.snippets.read_only.account_title", name = name),
+            dbflux_i18n::t!("settings.snippets.read_only.account_body"),
+        ),
+        GateReason::NotStarted | GateReason::Stopped | GateReason::OtherProcess => (
+            dbflux_i18n::t!("settings.snippets.read_only.stopped_title", name = name),
+            dbflux_i18n::t!("settings.snippets.read_only.stopped_body"),
+        ),
+    };
+
+    UserFacingError::new(ErrorKind::User, title)
+        .with_severity(EventSeverity::Warn)
+        .with_suggested_action(body)
 }
 
 /// Puts `record` in `snippets`: over the entry with its id, or after the
@@ -549,6 +573,16 @@ impl SnippetsSection {
                 self.report_stale(dbflux_i18n::t!("settings.snippets.error.gone"), cx);
                 return;
             }
+            SnippetError::Storage(StorageError::SyncGateClosed { reason }) => {
+                // A new snippet has no stored name, so it goes by the typed one.
+                let name = submission
+                    .editing_id
+                    .as_deref()
+                    .and_then(|id| self.listed_name(id))
+                    .unwrap_or(&submission.values.name);
+                report_error(read_only_notice(reason, name), cx);
+                return;
+            }
             other => {
                 report_error(
                     UserFacingError::new(
@@ -626,6 +660,14 @@ impl SnippetsSection {
         }
     }
 
+    /// The name the list shows for snippet `id`.
+    fn listed_name(&self, id: &str) -> Option<&str> {
+        self.snippets
+            .iter()
+            .find(|snippet| snippet.id == id)
+            .map(|snippet| snippet.name.as_str())
+    }
+
     pub(super) fn request_delete_snippet(&mut self, id: String, cx: &mut Context<Self>) {
         self.pending_delete_id = Some(id);
         cx.notify();
@@ -666,14 +708,17 @@ impl SnippetsSection {
         cx: &mut Context<Self>,
     ) {
         if let Err(error) = result {
-            report_error(
-                UserFacingError::new(
+            let told = match error {
+                SnippetError::Storage(StorageError::SyncGateClosed { reason }) => {
+                    read_only_notice(reason, self.listed_name(id).unwrap_or_default())
+                }
+                error => UserFacingError::new(
                     ErrorKind::Storage,
                     dbflux_i18n::t!("settings.snippets.error.delete"),
                 )
                 .with_cause(error.to_string()),
-                cx,
-            );
+            };
+            report_error(told, cx);
             return;
         }
 

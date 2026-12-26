@@ -3287,6 +3287,13 @@ document:
         rename: No se pudo cambiar el nombre de la consulta
         delete: No se pudo eliminar la consulta
         favorite: No se pudo cambiar el favorito
+      read_only:
+        offline_title: "Solo lectura sin conexión"
+        offline_body: "Las consultas guardadas se abren y se ejecutan. Para cambiarlas se necesita el servidor de sincronización."
+        account_title: "Esta cuenta es de solo lectura"
+        account_body: "El servidor dejó esta cuenta en solo lectura. Aún puedes leer todo, revocar dispositivos y recuperar la cuenta."
+        stopped_title: "Los elementos sincronizados son de solo lectura mientras la sincronización está detenida"
+        stopped_body: "Consulta Ajustes › Sincronización."
       empty:
         recent: Aún no hay historial
         saved: No hay consultas guardadas
@@ -6412,6 +6419,13 @@ settings:
       save: "No se pudo guardar el fragmento"
       delete: "No se pudo eliminar el fragmento"
       load: "No se pudieron cargar los fragmentos"
+    read_only:
+      offline_title: "%{name} es de solo lectura sin conexión"
+      offline_body: "Es uno de tus fragmentos sincronizados. Puedes insertarlo, pero no cambiarlo, hasta que se pueda acceder al servidor de sincronización."
+      account_title: "%{name} es de solo lectura"
+      account_body: "El servidor dejó esta cuenta en solo lectura. Aún puedes leer todo, revocar dispositivos y recuperar la cuenta."
+      stopped_title: "%{name} es de solo lectura mientras la sincronización está detenida"
+      stopped_body: "Consulta Ajustes › Sincronización."
   nav:
     no_results: "Ningún ajuste coincide"
     search_placeholder: "Buscar en ajustes"

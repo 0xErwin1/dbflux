@@ -8,11 +8,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::bootstrap::OwnedConnection;
+use crate::change_tracking::{SyncCollection, immediate};
 use crate::error::StorageError;
+use crate::sync_gate::SyncGate;
 
 /// Repository for saved queries and their folder organization.
 pub struct SavedQueriesRepository {
     conn: OwnedConnection,
+    gate: SyncGate,
 }
 
 fn sqlite_error(source: rusqlite::Error) -> StorageError {
@@ -32,8 +35,8 @@ fn written(rows: rusqlite::Result<usize>) -> Result<(), StorageError> {
 }
 
 impl SavedQueriesRepository {
-    pub(crate) fn new(conn: OwnedConnection) -> Self {
-        Self { conn }
+    pub(crate) fn new(conn: OwnedConnection, gate: SyncGate) -> Self {
+        Self { conn, gate }
     }
 
     fn conn(&self) -> &Connection {
@@ -41,11 +44,26 @@ impl SavedQueriesRepository {
     }
 
     /// A repository over its own connection to `path`, for a read that runs
-    /// off the thread that owns the runtime's connection.
+    /// off the thread that owns the runtime's connection. It does not ask the
+    /// sync gate: what writes takes its repository from the runtime.
     pub fn open(path: &std::path::Path) -> Result<Self, StorageError> {
         #[allow(clippy::arc_with_non_send_sync)]
         let conn = std::sync::Arc::new(crate::sqlite::open_database(path)?);
-        Ok(Self::new(conn))
+        Ok(Self::new(conn, SyncGate::ungated()))
+    }
+
+    /// Runs a write of saved queries in one immediate transaction, unless the
+    /// sync gate refuses it there.
+    fn gated<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let transaction = immediate(self.conn())?;
+        self.gate
+            .check(&transaction, SyncCollection::SavedSqlQuery)?;
+        let value = write(&transaction)?;
+        transaction.commit().map_err(sqlite_error)?;
+        Ok(value)
     }
 
     // --- Folders ---
@@ -128,8 +146,8 @@ impl SavedQueriesRepository {
 
     /// Inserts a new saved query.
     pub fn insert(&self, dto: &SavedQueryDto) -> Result<(), StorageError> {
-        self.conn()
-            .execute(
+        self.gated(|conn| {
+            conn.execute(
                 r#"
                 INSERT INTO st_saved_queries (id, folder_id, name, sql, is_favorite, connection_id)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -143,19 +161,16 @@ impl SavedQueriesRepository {
                     dto.connection_id,
                 ],
             )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+            .map_err(sqlite_error)
+        })?;
         info!("Inserted saved query: {}", dto.name);
         Ok(())
     }
 
     /// Updates an existing saved query.
     pub fn update(&self, dto: &SavedQueryDto) -> Result<(), StorageError> {
-        let rows = self
-            .conn()
-            .execute(
+        self.gated(|conn| {
+            written(conn.execute(
                 r#"
                 UPDATE st_saved_queries SET
                     folder_id = ?2, name = ?3, sql = ?4, is_favorite = ?5,
@@ -170,19 +185,8 @@ impl SavedQueriesRepository {
                     dto.is_favorite as i32,
                     dto.connection_id,
                 ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-
-        if rows == 0 {
-            return Err(StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source: rusqlite::Error::QueryReturnedNoRows,
-            });
-        }
-        Ok(())
+            ))
+        })
     }
 
     /// Writes `next` only while the stored row still holds what `previous`
@@ -192,9 +196,8 @@ impl SavedQueriesRepository {
         previous: &SavedQueryDto,
         next: &SavedQueryDto,
     ) -> Result<bool, StorageError> {
-        let rows = self
-            .conn()
-            .execute(
+        let rows = self.gated(|conn| {
+            conn.execute(
                 r#"
                 UPDATE st_saved_queries SET
                     folder_id = ?2, name = ?3, sql = ?4, is_favorite = ?5,
@@ -216,10 +219,8 @@ impl SavedQueriesRepository {
                     previous.connection_id,
                 ],
             )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+            .map_err(sqlite_error)
+        })?;
 
         Ok(rows > 0)
     }
@@ -310,37 +311,41 @@ impl SavedQueriesRepository {
 
     /// Deletes a saved query by ID.
     pub fn delete(&self, id: &str) -> Result<(), StorageError> {
-        self.conn()
-            .execute("DELETE FROM st_saved_queries WHERE id = ?1", [id])
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-        Ok(())
+        self.gated(|conn| {
+            conn.execute("DELETE FROM st_saved_queries WHERE id = ?1", [id])
+                .map_err(sqlite_error)?;
+            Ok(())
+        })
     }
 
     /// Changes the name and nothing else.
     pub fn rename(&self, id: &str, name: &str) -> Result<(), StorageError> {
-        written(self.conn().execute(
-            "UPDATE st_saved_queries SET name = ?2 WHERE id = ?1",
-            params![id, name],
-        ))
+        self.gated(|conn| {
+            written(conn.execute(
+                "UPDATE st_saved_queries SET name = ?2 WHERE id = ?1",
+                params![id, name],
+            ))
+        })
     }
 
     /// Changes the SQL text and, with it, the date of last use.
     pub fn set_sql(&self, id: &str, sql: &str) -> Result<(), StorageError> {
-        written(self.conn().execute(
-            "UPDATE st_saved_queries SET sql = ?2, last_used_at = datetime('now') WHERE id = ?1",
-            params![id, sql],
-        ))
+        self.gated(|conn| {
+            written(conn.execute(
+                "UPDATE st_saved_queries SET sql = ?2, last_used_at = datetime('now') WHERE id = ?1",
+                params![id, sql],
+            ))
+        })
     }
 
     /// Sets the favorite flag to `is_favorite`, whatever it was.
     pub fn set_favorite(&self, id: &str, is_favorite: bool) -> Result<(), StorageError> {
-        written(self.conn().execute(
-            "UPDATE st_saved_queries SET is_favorite = ?2 WHERE id = ?1",
-            params![id, is_favorite],
-        ))
+        self.gated(|conn| {
+            written(conn.execute(
+                "UPDATE st_saved_queries SET is_favorite = ?2 WHERE id = ?1",
+                params![id, is_favorite],
+            ))
+        })
     }
 
     /// Updates the last_used_at timestamp.
@@ -462,19 +467,13 @@ impl SavedQueriesRepository {
 
     /// Clears all saved queries (for reset).
     pub fn clear(&self) -> Result<(), StorageError> {
-        self.conn()
-            .execute("DELETE FROM st_saved_queries", [])
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-        self.conn()
-            .execute("DELETE FROM st_saved_query_folders", [])
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-        Ok(())
+        self.gated(|conn| {
+            conn.execute("DELETE FROM st_saved_queries", [])
+                .map_err(sqlite_error)?;
+            conn.execute("DELETE FROM st_saved_query_folders", [])
+                .map_err(sqlite_error)?;
+            Ok(())
+        })
     }
 }
 
@@ -554,7 +553,7 @@ mod tests {
             .run_all(&conn)
             .expect("migration should run");
         #[allow(clippy::arc_with_non_send_sync)]
-        let repo = SavedQueriesRepository::new(Arc::new(conn));
+        let repo = SavedQueriesRepository::new(Arc::new(conn), SyncGate::ungated());
 
         let dto = SavedQueryDto::new("Test Query".to_string(), "SELECT 1".to_string(), None);
         repo.insert(&dto).expect("should insert");
@@ -579,7 +578,7 @@ mod tests {
             .run_all(&conn)
             .expect("migration should run");
         #[allow(clippy::arc_with_non_send_sync)]
-        let repo = SavedQueriesRepository::new(Arc::new(conn));
+        let repo = SavedQueriesRepository::new(Arc::new(conn), SyncGate::ungated());
 
         let folder = SavedQueryFolderDto {
             id: Uuid::new_v4().to_string(),
@@ -607,7 +606,7 @@ mod tests {
             .run_all(&conn)
             .expect("migration should run");
         #[allow(clippy::arc_with_non_send_sync)]
-        let repo = SavedQueriesRepository::new(Arc::new(conn));
+        let repo = SavedQueriesRepository::new(Arc::new(conn), SyncGate::ungated());
 
         repo.insert(&SavedQueryDto::new(
             "Users Query".to_string(),

@@ -378,6 +378,19 @@ fn is_on(conn: &Connection) -> Result<bool, StorageError> {
     }
 }
 
+/// Whether writes of `collection` are synced in this database. Tables of
+/// another format count as syncing it: they cannot be read here, so a kind
+/// cannot be told to be off.
+pub(crate) fn tracks(conn: &Connection, collection: SyncCollection) -> Result<bool, StorageError> {
+    match stored_format(conn)? {
+        None => Ok(false),
+        Some(FORMAT) => Ok(enabled_collections(conn)?
+            .iter()
+            .any(|enabled| enabled.collection == collection)),
+        Some(_) => Ok(true),
+    }
+}
+
 fn collection_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<SyncCollection> {
     let name: String = row.get(index)?;
 

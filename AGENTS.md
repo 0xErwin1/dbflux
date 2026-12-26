@@ -498,6 +498,8 @@ Key abstractions for UI adaptation:
 
 Only `dbflux_storage` talks to the internal SQLite database (`dbflux.db`) and it exposes no connection type. Other crates use `StorageRuntime` accessors and repository methods (tests use `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary` enforces it; only code that reads a user's own SQLite file is listed in `scripts/storage_boundary_allowlist.txt`.
 
+Saved queries and user snippets are written only through `SavedQueriesRepository` and `SnippetRepo`, which ask the sync gate (`StorageRuntime::sync_gate`) in the transaction of the write; the same lint fails on an SQL write of those tables elsewhere.
+
 ### Generic Deduplication Patterns
 
 **`JsonStore<T>`**: Single generic JSON-file store with type aliases (`ProfileStore`, `SshTunnelStore`, `ProxyStore`). Named constructors (`.profiles()`, `.ssh_tunnels()`, `.proxies()`) set the filename.

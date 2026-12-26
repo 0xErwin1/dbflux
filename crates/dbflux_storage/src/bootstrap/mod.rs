@@ -49,6 +49,7 @@ use crate::repositories::viz_saved_chart_binding_y::SavedChartBindingYRepository
 use crate::repositories::viz_saved_chart_series::SavedChartSeriesRepository;
 use crate::repositories::viz_saved_charts::SavedChartsRepository;
 use crate::sqlite;
+use crate::sync_gate::SyncGate;
 use crate::sync_state::SyncLock;
 
 /// An owned database connection wrapped in Arc for shared access.
@@ -81,6 +82,7 @@ pub struct StorageRuntime {
     /// Manages filesystem artifact paths (scratch/shadow files).
     /// Content stays on disk; metadata about paths lives in dbflux.db.
     artifacts: ArtifactStore,
+    sync_gate: SyncGate,
     /// The temporary directory [`StorageRuntime::in_memory`] created, removed
     /// when the runtime drops. Without it every test runtime leaves a migrated
     /// database behind in the temp dir, which on a RAM-backed `/tmp` fills
@@ -230,6 +232,7 @@ impl StorageRuntime {
             dbflux_db_path,
             dbflux_db,
             artifacts,
+            sync_gate: SyncGate::new(),
             owned_temp_dir: None,
         })
     }
@@ -434,7 +437,7 @@ impl StorageRuntime {
 
     /// Creates a saved queries repository.
     pub fn saved_queries(&self) -> SavedQueriesRepository {
-        SavedQueriesRepository::new(self.dbflux_db())
+        SavedQueriesRepository::new(self.dbflux_db(), self.sync_gate())
     }
 
     /// Creates a session repository.
@@ -469,6 +472,12 @@ impl StorageRuntime {
     /// Creates the change tracking used by sync, over its own connection.
     pub fn change_tracking(&self) -> Result<ChangeTracking, StorageError> {
         Ok(ChangeTracking::new(self.open_dbflux_db()?))
+    }
+
+    /// The gate that the repositories of saved queries and snippets of this
+    /// runtime ask before a write. The sync engine sets it.
+    pub fn sync_gate(&self) -> SyncGate {
+        self.sync_gate.clone()
     }
 
     /// Takes the lock under which one process runs sync on this database,
@@ -511,7 +520,7 @@ impl StorageRuntime {
             dashboard_panels: DashboardPanelsRepository::new(Arc::clone(&connection)),
             saved_queries: SavedQueryRepo::new(Arc::clone(&connection)),
             document_queries: DocumentQueryRepo::new(Arc::clone(&connection)),
-            snippets: SnippetRepo::new(Arc::clone(&connection)),
+            snippets: SnippetRepo::new(Arc::clone(&connection), self.sync_gate()),
             schema_snapshots: SchemaSnapshotRepo::new(connection),
         })
     }

@@ -14,6 +14,7 @@ use crate::repositories::snp_snippets::{SnippetDraft, SnippetRepo};
 use crate::repositories::state::saved_queries::{
     SavedQueriesRepository, SavedQueryDto, SavedQueryFolderDto,
 };
+use crate::sync_gate::GateState;
 use crate::test_support;
 
 const SNIPPET: SyncCollection = SyncCollection::Snippet;
@@ -35,6 +36,8 @@ impl Fixture {
         let tracking = runtime.change_tracking().expect("tracking");
         let snippets = runtime.shared_repositories().expect("repos").snippets;
         let queries = runtime.saved_queries();
+        // As while sync runs: the closed gate has its own tests.
+        runtime.sync_gate().set(GateState::Open);
 
         Self {
             runtime,
@@ -115,7 +118,10 @@ impl Fixture {
     }
 
     fn reopen(&self) -> StorageRuntime {
-        StorageRuntime::for_path(self.runtime.dbflux_db_path().to_path_buf()).expect("reopen")
+        let runtime =
+            StorageRuntime::for_path(self.runtime.dbflux_db_path().to_path_buf()).expect("reopen");
+        runtime.sync_gate().set(GateState::Open);
+        runtime
     }
 }
 

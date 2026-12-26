@@ -3224,6 +3224,13 @@ document:
         rename: Não foi possível renomear a consulta
         delete: Não foi possível excluir a consulta
         favorite: Não foi possível alterar o favorito
+      read_only:
+        offline_title: "Somente leitura enquanto offline"
+        offline_body: "As consultas salvas abrem e são executadas. Para alterá-las é preciso o servidor de sincronização."
+        account_title: "Esta conta é somente leitura"
+        account_body: "O servidor definiu esta conta como somente leitura. Você ainda pode ler tudo, revogar dispositivos e recuperar a conta."
+        stopped_title: "Os itens sincronizados são somente leitura enquanto a sincronização está parada"
+        stopped_body: "Veja Configurações › Sincronização."
       empty:
         recent: Ainda não há histórico
         saved: Nenhuma consulta salva
@@ -6345,6 +6352,13 @@ settings:
       save: "Não foi possível salvar o snippet"
       delete: "Não foi possível excluir o snippet"
       load: "Não foi possível carregar os snippets"
+    read_only:
+      offline_title: "%{name} é somente leitura enquanto offline"
+      offline_body: "É um dos seus snippets sincronizados. Você pode inseri-lo, mas não alterá-lo, até que o servidor de sincronização esteja acessível."
+      account_title: "%{name} é somente leitura"
+      account_body: "O servidor definiu esta conta como somente leitura. Você ainda pode ler tudo, revogar dispositivos e recuperar a conta."
+      stopped_title: "%{name} é somente leitura enquanto a sincronização está parada"
+      stopped_body: "Veja Configurações › Sincronização."
   nav:
     no_results: "Nenhuma configuração corresponde"
     search_placeholder: "Buscar configurações"

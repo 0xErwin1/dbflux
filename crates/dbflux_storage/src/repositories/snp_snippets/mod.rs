@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension};
 use uuid::Uuid;
 
+use crate::change_tracking::{SyncCollection, immediate};
 use crate::error::StorageError;
+use crate::sync_gate::SyncGate;
 
 const DB_PATH: &str = "dbflux.db";
 
@@ -102,11 +104,12 @@ pub enum SnippetError {
 #[derive(Clone)]
 pub struct SnippetRepo {
     conn: Arc<Mutex<Connection>>,
+    gate: SyncGate,
 }
 
 impl SnippetRepo {
-    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
-        Self { conn }
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>, gate: SyncGate) -> Self {
+        Self { conn, gate }
     }
 
     /// Every snippet, ordered by language then prefix.
@@ -148,20 +151,25 @@ impl SnippetRepo {
 
         let conn = self.conn.lock().map_err(lock_err)?;
 
-        conn.execute(
-            "INSERT INTO snp_snippets
+        let transaction = immediate(&conn)?;
+        self.gate.check(&transaction, SyncCollection::Snippet)?;
+
+        transaction
+            .execute(
+                "INSERT INTO snp_snippets
                  (id, name, prefix, language, body, builtin_key, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6)",
-            rusqlite::params![
-                id,
-                draft.name,
-                draft.prefix,
-                draft.language,
-                draft.body,
-                now_ms
-            ],
-        )
-        .map_err(|error| map_write_error(error, &draft))?;
+                rusqlite::params![
+                    id,
+                    draft.name,
+                    draft.prefix,
+                    draft.language,
+                    draft.body,
+                    now_ms
+                ],
+            )
+            .map_err(|error| map_write_error(error, &draft))?;
+        transaction.commit().map_err(sqlite_err)?;
 
         Ok(SnippetRecord {
             id,
@@ -201,11 +209,12 @@ impl SnippetRepo {
         let now_ms = now_millis();
 
         let conn = self.conn.lock().map_err(lock_err)?;
+        let transaction = immediate(&conn)?;
+        self.check_gate_for(&transaction, id)?;
 
         // The record comes from the write itself: read afterwards, it could be
         // what another process stored since, and pass for this one's.
-        // `query_one` runs it to its end, so a commit that fails is an error.
-        let written = conn
+        let written = transaction
             .query_one(
                 &format!(
                     "UPDATE snp_snippets
@@ -232,10 +241,11 @@ impl SnippetRepo {
             .optional()
             .map_err(|error| map_write_error(error, &draft))?;
         if let Some(record) = written {
+            transaction.commit().map_err(sqlite_err)?;
             return Ok(record);
         }
 
-        let exists: bool = conn
+        let exists: bool = transaction
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM snp_snippets WHERE id = ?1)",
                 [id],
@@ -253,12 +263,33 @@ impl SnippetRepo {
     /// Deletes snippet `id`. Returns whether a row was deleted.
     pub fn delete(&self, id: &str) -> Result<bool, SnippetError> {
         let conn = self.conn.lock().map_err(lock_err)?;
+        let transaction = immediate(&conn)?;
+        self.check_gate_for(&transaction, id)?;
 
-        let deleted = conn
+        let deleted = transaction
             .execute("DELETE FROM snp_snippets WHERE id = ?1", [id])
             .map_err(sqlite_err)?;
+        transaction.commit().map_err(sqlite_err)?;
 
         Ok(deleted > 0)
+    }
+
+    /// Asks the sync gate about a write of snippet `id`, unless it is a
+    /// built-in one, which is never synced.
+    fn check_gate_for(&self, conn: &Connection, id: &str) -> Result<(), StorageError> {
+        let own: Option<bool> = conn
+            .query_row(
+                "SELECT builtin_key IS NULL FROM snp_snippets WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        if own == Some(true) {
+            self.gate.check(conn, SyncCollection::Snippet)?;
+        }
+        Ok(())
     }
 
     fn query<P: rusqlite::Params>(
