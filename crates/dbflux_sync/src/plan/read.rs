@@ -86,7 +86,12 @@ fn decode(
     snapshot: &Snapshot,
 ) -> Result<Option<Body>, NotUnderstood> {
     let format = record.header.format;
-    check_header(collection, format)?;
+    // A deletion has no body to understand, whatever format it was written in.
+    let deletes_an_item = record.body.is_none() && collection != PREFERENCES;
+    match check_header(collection, format) {
+        Err(NotUnderstood::NewerFormat) if deletes_an_item => {}
+        checked => checked?,
+    }
 
     let belongs = if collection == PREFERENCES {
         id == PREFERENCES_ID && record.body.is_some()

@@ -1,6 +1,6 @@
 //! H4: what arrives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dbflux_storage::{RemoteBatch, RemoteOp, Snapshot, SyncCollection, error::StorageError};
 use dbflux_sync_client::{
@@ -185,7 +185,7 @@ impl<S: CopyStore> Run<'_, S> {
             }
             let preferences = self.tracking.preferences()?;
             let space_id = self.space_id.to_string();
-            let planned = plan(
+            let mut planned = plan(
                 &Incoming {
                     space_id: &space_id,
                     records,
@@ -224,6 +224,7 @@ impl<S: CopyStore> Run<'_, S> {
                 continue;
             }
 
+            self.keep_unread_of_deletions(records, &mut planned.batch)?;
             match self.tracking.apply(&planned.batch) {
                 Ok(()) => {
                     self.applied(&planned.batch, planned.notices);
@@ -238,6 +239,31 @@ impl<S: CopyStore> Run<'_, S> {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// A record of a kind being deleted that was unread stays so once it is
+    /// read: only that says that the account still holds it.
+    fn keep_unread_of_deletions(
+        &self,
+        records: &[Record],
+        batch: &mut RemoteBatch,
+    ) -> Result<(), RoundError> {
+        let deleting = self.deleting()?;
+        if deleting.is_empty() {
+            return Ok(());
+        }
+        let held: HashSet<String> = records
+            .iter()
+            .filter(|record| record.body.is_some())
+            .filter(|record| {
+                let collection = record.header.collection.as_str();
+                deleting.iter().any(|kind| kind.name() == collection)
+            })
+            .map(|record| record.record_id.to_string())
+            .collect();
+        batch.settled.retain(|record_id| !held.contains(record_id));
+
+        Ok(())
     }
 
     fn applied(&mut self, batch: &RemoteBatch, notices: Vec<Notice>) {

@@ -33,6 +33,9 @@ impl<S: CopyStore> Run<'_, S> {
 
         for _ in 0..PASSES {
             let account = self.current_choice()?;
+            // What is chosen next is built on this version and on no other,
+            // whatever is followed before it is sent.
+            let built_on = self.choice_version;
             let Next::Write(chosen) = self.next_choice(account, collection, choice)? else {
                 return Ok(());
             };
@@ -42,7 +45,7 @@ impl<S: CopyStore> Run<'_, S> {
             if deletes && !matches!(self.pull()?, Pulled::Head) {
                 return Err(ChoiceError::NotCaughtUp);
             }
-            if self.send_choice(chosen, deletes)? {
+            if self.send_choice(chosen, built_on, deletes)? {
                 return Ok(());
             }
         }
@@ -93,14 +96,20 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(Next::Write(account))
     }
 
-    /// Sends the choice as a commit of its own, saved before it is sent. `false`
-    /// if the account moved and it has to be built again.
-    fn send_choice(&mut self, chosen: Preferences, deletes: bool) -> Result<bool, ChoiceError> {
+    /// Sends the choice as a commit of its own, saved before it is sent, over
+    /// the version it was built on. `false` if the account moved and it has to
+    /// be built again.
+    fn send_choice(
+        &mut self,
+        chosen: Preferences,
+        built_on: u64,
+        deletes: bool,
+    ) -> Result<bool, ChoiceError> {
         let body = Body::Preferences(chosen);
         let changes = [Change {
             header: header(PREFERENCES, PREFERENCES_ID)?,
             body: Some(body.encode()?),
-            base: self.choice_version,
+            base: built_on,
         }];
         let prepared =
             again_for_keys(|| self.records.prepare(self.replica, self.session, &changes))?;

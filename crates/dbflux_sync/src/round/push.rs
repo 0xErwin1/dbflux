@@ -142,12 +142,8 @@ impl<S: CopyStore> Run<'_, S> {
                 self.hold(&pending, items, HeldWhy::InvalidId);
                 continue;
             }
-            let collection = pending.collection.name();
-            let reads = match change(&pending, items)?.0.body {
-                Some(body) => Body::decode(collection, FORMAT, &body).is_ok(),
-                None => true,
-            };
-            if reads {
+            let body = change(&pending, items)?.0.body;
+            if body.is_none_or(|body| would_be_read(pending.collection, &body)) {
                 sendable.push(pending);
             } else {
                 self.hold(&pending, items, HeldWhy::NotUnderstood);
@@ -383,6 +379,11 @@ impl<S: CopyStore> Run<'_, S> {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Whether another device would understand this body of an item.
+pub(super) fn would_be_read(collection: SyncCollection, body: &[u8]) -> bool {
+    Body::decode(collection.name(), FORMAT, body).is_ok()
 }
 
 /// Whether `change` deletes an item the account never had.

@@ -1,0 +1,278 @@
+//! Decisions of two devices at once: a new choice is built on the version it
+//! is sent over, and a choice written while it is read is read again.
+
+use dbflux_storage::bootstrap::StorageRuntime;
+
+use super::*;
+
+fn is_envelope_read(request: &Request) -> bool {
+    request.path.ends_with("/envelopes/read")
+}
+
+/// `set_kind` of `peer`, during which `during` runs before the request `at`
+/// picks.
+fn set_meanwhile(
+    world: &World,
+    peer: &mut Peer,
+    kind: SyncCollection,
+    choice: Choice,
+    at: impl FnMut(&Request) -> bool + Send + 'static,
+    during: impl FnMut(),
+) -> Result<(), ChoiceError> {
+    let Peer {
+        engine,
+        device,
+        machine,
+        ..
+    } = peer;
+    let tracking = &mut device.tracking;
+    let ran = paused_while(world, at, during, move |_| {
+        let mut replica = machine.replica(world);
+        let mut session = machine.session(world);
+        engine
+            .set_kind(&mut replica, &mut session, tracking, kind, choice)
+            .map(drop)
+            .map_err(|not_set| not_set.error)
+    });
+    world.honest_again();
+    ran
+}
+
+#[test]
+fn a_choice_of_another_device_about_the_other_kind_is_not_undone() {
+    let mut undone = Vec::new();
+    for other in [Choice::Off, Choice::OffAndDelete] {
+        for number in 1..=16 {
+            let (world, mut laptop, mut phone) = synced();
+            let mut done = false;
+
+            let ran = set_meanwhile(
+                &world,
+                &mut laptop,
+                SNIPPET,
+                Choice::OffAndDelete,
+                nth(number, |_| true),
+                || {
+                    done = true;
+                    phone.set(&world, QUERY, other).expect("phone");
+                },
+            );
+
+            ran.unwrap_or_else(|error| panic!("{other:?} request {number}: {error:?}"));
+            let counter = i64::from(other == Choice::OffAndDelete);
+            let got = account_choice(&world, &phone);
+            if done && got != Some(((false, counter), (false, 1))) {
+                undone.push((other, number, got));
+            }
+        }
+    }
+    assert!(undone.is_empty(), "{undone:?}");
+}
+
+#[test]
+fn a_device_that_was_away_keeps_its_copies_through_two_deletions_at_once() {
+    let mut lost = Vec::new();
+    for number in 1..=16 {
+        let (world, mut peers) = devices(&["laptop", "phone", "tablet"]);
+        for peer in &peers {
+            peer.enable(&world);
+        }
+        let mut tablet = peers.pop().expect("tablet");
+        let mut phone = peers.pop().expect("phone");
+        let mut laptop = peers.pop().expect("laptop");
+        laptop.device.query("q1", "n", "query one");
+        laptop.device.snippet("s1", "n", "a", "snippet one");
+        settle(&world, &mut [&mut laptop, &mut phone, &mut tablet]);
+        let before = tablet.texts();
+
+        let _either = set_meanwhile(
+            &world,
+            &mut laptop,
+            SNIPPET,
+            Choice::OffAndDelete,
+            nth(number, |_| true),
+            || {
+                phone
+                    .set(&world, QUERY, Choice::OffAndDelete)
+                    .expect("phone");
+                phone.sync(&world);
+            },
+        );
+        for _ in 0..3 {
+            tablet.sync(&world);
+            laptop.sync(&world);
+            phone.sync(&world);
+        }
+
+        if tablet.texts() != before {
+            lost.push((number, tablet.texts()));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+#[test]
+fn a_deletion_that_was_accepted_deletes_also_after_the_kind_went_off_and_on() {
+    let mut told_and_not_done = Vec::new();
+    for number in 1..=16 {
+        let (world, mut laptop, mut phone) = synced();
+        let mut before_it_was_stored = false;
+
+        let ran = set_meanwhile(
+            &world,
+            &mut laptop,
+            SNIPPET,
+            Choice::OffAndDelete,
+            nth(number, |_| true),
+            || {
+                // Once it is stored, what the other device says later wins.
+                let chosen = account_choice(&world, &phone);
+                if chosen.is_some_and(|(_, snippet)| !snippet.0) {
+                    return;
+                }
+                before_it_was_stored = true;
+                phone.set(&world, SNIPPET, Choice::Off).expect("off");
+                phone.set(&world, SNIPPET, Choice::On).expect("on");
+            },
+        );
+        for _ in 0..3 {
+            laptop.sync(&world);
+            phone.sync(&world);
+        }
+
+        let live = every_live(&world, &phone, SNIPPET);
+        if before_it_was_stored && ran.is_ok() && !live.is_empty() {
+            told_and_not_done.push((number, account_choice(&world, &phone), live));
+        }
+    }
+    assert!(told_and_not_done.is_empty(), "{told_and_not_done:?}");
+}
+
+/// A laptop that has followed the phone turning queries off.
+fn with_a_choice() -> (World, Peer, Peer) {
+    let (world, mut laptop, mut phone) = synced();
+    phone.set(&world, QUERY, Choice::Off).expect("off");
+    laptop.sync(&world);
+    (world, laptop, phone)
+}
+
+/// Every envelope read of a call, with the phone writing the choice again
+/// while the server answers it.
+const READS: std::ops::RangeInclusive<usize> = 1..=4;
+
+#[test]
+fn a_choice_written_while_a_round_read_it_is_read_again() {
+    for number in READS {
+        let (world, mut laptop, mut phone) = with_a_choice();
+        laptop
+            .set(&world, SNIPPET, Choice::OffAndDelete)
+            .expect("off");
+
+        let round = run_meanwhile(&world, &mut laptop, nth(number, is_envelope_read), || {
+            phone.set(&world, QUERY, Choice::On).expect("phone");
+        })
+        .expect("round");
+
+        assert!(!round.choice_unreadable, "read {number}: {round:?}");
+        // The round did all it would have done.
+        assert_eq!(
+            laptop.kinds()[1],
+            (SNIPPET, KindState::Off),
+            "read {number}"
+        );
+    }
+}
+
+#[test]
+fn a_choice_written_while_it_is_changed_is_read_again() {
+    for number in READS {
+        let (world, mut laptop, mut phone) = with_a_choice();
+
+        let ran = set_meanwhile(
+            &world,
+            &mut laptop,
+            SNIPPET,
+            Choice::Off,
+            nth(number, is_envelope_read),
+            || phone.set(&world, QUERY, Choice::On).expect("phone"),
+        );
+
+        ran.unwrap_or_else(|error| panic!("read {number}: {error:?}"));
+    }
+}
+
+#[test]
+fn a_choice_written_while_a_preview_read_it_is_read_again() {
+    for number in READS {
+        let (world, mut laptop, mut phone) = with_a_choice();
+        laptop.set(&world, QUERY, Choice::On).expect("on");
+        let Peer {
+            engine,
+            device,
+            machine,
+            ..
+        } = &mut laptop;
+        let tracking = &mut device.tracking;
+        let there = &world;
+
+        let preview = paused_while(
+            &world,
+            nth(number, is_envelope_read),
+            || {
+                phone.set(&world, SNIPPET, Choice::Off).expect("phone");
+            },
+            move |_| {
+                engine.preview(
+                    &mut machine.replica(there),
+                    &mut machine.session(there),
+                    tracking,
+                )
+            },
+        );
+        world.honest_again();
+
+        preview.unwrap_or_else(|error| panic!("preview, read {number}: {error:?}"));
+    }
+}
+
+#[test]
+fn a_choice_written_while_an_accept_read_it_is_read_again() {
+    for number in READS {
+        let (world, mut laptop, mut phone) = with_a_choice();
+        laptop.set(&world, QUERY, Choice::On).expect("on");
+        let preview = laptop.preview(&world).expect("preview");
+        let backup = laptop.backup("before.db");
+        let Peer {
+            engine,
+            device,
+            machine,
+            ..
+        } = &mut laptop;
+        // A runtime cannot cross threads, so the accept opens its own.
+        let database = device.runtime.dbflux_db_path().to_path_buf();
+        let there = &world;
+
+        let accepted = paused_while(
+            &world,
+            nth(number, is_envelope_read),
+            || {
+                phone.set(&world, SNIPPET, Choice::Off).expect("phone");
+            },
+            move |_| {
+                let runtime = StorageRuntime::for_path(database).expect("runtime");
+                let tracking = runtime.change_tracking().expect("tracking");
+                engine.accept(
+                    &mut machine.replica(there),
+                    &mut machine.session(there),
+                    &tracking,
+                    &runtime,
+                    &preview,
+                    &backup,
+                )
+            },
+        );
+        world.honest_again();
+
+        accepted.unwrap_or_else(|error| panic!("accept, read {number}: {error:?}"));
+    }
+}

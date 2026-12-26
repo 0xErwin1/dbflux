@@ -151,3 +151,77 @@ fn a_cut_at_any_request_changes_nothing() {
     }
     assert!(left > 3, "only {left} requests");
 }
+
+/// One record changed on both sides, with one prefix: the snippet of the
+/// account keeps it.
+#[test]
+fn it_names_the_snippet_that_has_the_prefix_afterwards() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop
+        .device
+        .snippet("s1", "Theirs name", "sel", "their body");
+    laptop.sync(&world);
+    phone.device.snippet("s1", "Mine name", "sel", "my body");
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert!(
+        preview.differences.contains(&Difference::Prefix {
+            kept: Some("Theirs name".into()),
+            renamed: "Mine name (phone)".into(),
+            from: "sel".into(),
+            to: "sel-2".into(),
+        }),
+        "{:?}",
+        preview
+            .differences
+            .iter()
+            .map(|difference| match difference {
+                Difference::Prefix { kept, renamed, .. } => format!("{kept:?} {renamed}"),
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn what_cannot_be_sent_is_told_apart_and_not_counted_as_added_to_the_account() {
+    let (world, mut peers) = devices(&["phone"]);
+    let phone = &mut peers[0];
+    let long = "x".repeat(129);
+    phone.device.query("q1", "goes", "fine");
+    phone
+        .device
+        .query("big", "too large", &"x".repeat(1_100_000));
+    phone
+        .device
+        .query("big2", "just fits", &"x".repeat(1_040_000));
+    phone.device.query(&long, "long id", "two");
+    phone.device.snippet("s1", "odd one", "\u{1}p", "body");
+
+    let preview = phone.preview(&world).expect("preview");
+
+    let added: Vec<usize> = preview
+        .kinds
+        .iter()
+        .map(|kind| kind.counts.added_to_account)
+        .collect();
+    assert_eq!(added, [2, 0]);
+    let mut told: Vec<(Option<String>, HeldWhy)> = preview
+        .stays_here
+        .iter()
+        .map(|held| (held.name.clone(), held.why))
+        .collect();
+    told.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        told,
+        [
+            (Some("long id".into()), HeldWhy::InvalidId),
+            (Some("odd one".into()), HeldWhy::NotUnderstood),
+            (Some("too large".into()), HeldWhy::TooLarge),
+        ]
+    );
+}

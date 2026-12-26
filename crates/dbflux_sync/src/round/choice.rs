@@ -1,9 +1,13 @@
 //! H1 and H3: the account's choice of kinds.
 
 use dbflux_storage::{KindChoice, Snapshot};
-use dbflux_sync_client::CopyStore;
+use dbflux_sync_client::{
+    CopyStore,
+    records::{Record, Unread, Why},
+};
+use dbflux_sync_protocol::RecordId;
 
-use super::{RoundError, Run, again_for_keys};
+use super::{PASSES, RoundError, Run, again_for_keys};
 use crate::choice::{KindStep, Preferences};
 use crate::plan::{AccountChoice, Incoming, Local, Notice, plan};
 
@@ -27,8 +31,7 @@ impl<S: CopyStore> Run<'_, S> {
             return Ok(());
         }
 
-        let (records, unread) =
-            again_for_keys(|| self.records.again(self.replica, self.session, &[record_id]))?;
+        let (records, unread) = self.choice_record(record_id)?;
         self.choice_version = self.feed_choice_version();
         // Before the choice is followed: a commit of this device may have
         // carried it.
@@ -81,6 +84,23 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         Ok(())
+    }
+
+    /// The record of the choice, asked again while another device is writing
+    /// it, a few times.
+    pub(super) fn choice_record(
+        &mut self,
+        record_id: RecordId,
+    ) -> Result<(Vec<Record>, Vec<Unread>), RoundError> {
+        let mut asks = PASSES;
+        loop {
+            let (records, unread) =
+                again_for_keys(|| self.records.again(self.replica, self.session, &[record_id]))?;
+            asks -= 1;
+            if asks == 0 || unread.iter().all(|one| one.why != Why::WrittenMeanwhile) {
+                return Ok((records, unread));
+            }
+        }
     }
 
     /// Whether the last pull brought a choice that was not asked yet. It costs

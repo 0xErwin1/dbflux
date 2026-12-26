@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use super::*;
 
 mod accept;
+mod blocked;
 mod delete;
 mod preview;
+mod races;
 mod set;
 mod simulation;
 

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::{Held, HeldWhy, RoundError, Run, again_for_keys, header};
 use crate::body::FORMAT;
+use crate::plan::Notice;
 
 /// Records asked for or deleted together, what one commit holds at most.
 const AT_ONCE: usize = 256;
@@ -41,8 +42,8 @@ impl<S: CopyStore> Run<'_, S> {
         for kind in self.deleting()? {
             // Its open commits are decided: the choice took a later place.
             self.settle()?;
-            let targets = self.targets(kind)?;
-            if self.delete_records(kind, targets)? {
+            let (targets, unread_later) = self.targets(kind)?;
+            if self.delete_records(kind, targets)? && !unread_later {
                 let off = KindChoice::Disable { collection: kind };
                 let space_id = self.space_id.to_string();
                 self.tracking.choose(&space_id, &[off], None)?;
@@ -54,25 +55,38 @@ impl<S: CopyStore> Run<'_, S> {
 
     /// What this device knows the account to hold of `kind`: what it has a
     /// version of that is not a deletion, and what it could not use and can
-    /// open now.
-    fn targets(&mut self, kind: SyncCollection) -> Result<Targets, RoundError> {
+    /// open now. Also whether a record it could not use may be one more and may
+    /// be read later.
+    fn targets(&mut self, kind: SyncCollection) -> Result<(Targets, bool), RoundError> {
         let mut targets = known(self.tracking, kind)?;
+        let mut unread_later = false;
         let mut after: Option<String> = None;
 
         loop {
             let ids = self.tracking.unread(after.as_deref(), AT_ONCE)?;
             let Some(last) = ids.last() else {
-                return Ok(targets);
+                return Ok((targets, unread_later));
             };
             after = Some(last.clone());
             let ids: Vec<RecordId> = ids
                 .iter()
                 .filter_map(|id| Uuid::parse_str(id).ok())
                 .map(RecordId::new)
+                // The choice is not a record of a kind.
+                .filter(|id| Some(*id) != self.choice_id)
                 .collect();
-            let (records, _) =
+            let (records, unread) =
                 again_for_keys(|| self.records.again(self.replica, self.session, &ids))?;
 
+            for one in unread {
+                unread_later |= may_be_read_later(&one.why);
+                let record_id = one.record_id.to_string();
+                let notice = Notice::Unread {
+                    record_id: record_id.clone(),
+                    why: one.why,
+                };
+                self.unread.insert(record_id, notice);
+            }
             for record in records {
                 let header = record.header;
                 if header.collection.as_str() == kind.name() && record.body.is_some() {
@@ -89,14 +103,16 @@ impl<S: CopyStore> Run<'_, S> {
         }
     }
 
-    /// `true` once none is left.
+    /// `true` once nothing is left of `targets` that may be deleted later.
+    /// What gives no usable answer leaves the list, so that it does not keep
+    /// the others from being deleted.
     fn delete_records(
         &mut self,
         kind: SyncCollection,
         mut targets: Targets,
     ) -> Result<bool, RoundError> {
         let mut stalls = 0;
-        let mut unreadable = false;
+        let mut later = false;
 
         while !targets.is_empty() && stalls < STALLS {
             let ids: Vec<String> = targets.keys().take(AT_ONCE).cloned().collect();
@@ -113,22 +129,26 @@ impl<S: CopyStore> Run<'_, S> {
 
             let left = targets.len();
             let mut deleted = Vec::new();
-            let mut moved = Vec::new();
+            let mut moved = BTreeMap::new();
             for (at, why) in prepared.refused {
                 let Some(id) = ids.get(at) else {
                     continue;
                 };
                 match why {
-                    NotSent::Conflict { record_id, .. } => moved.push((record_id, id.clone())),
-                    NotSent::Unreadable(Why::WrittenMeanwhile) => {}
-                    NotSent::NewerFormat | NotSent::Unreadable(_) | NotSent::TooLarge => {
-                        unreadable = true;
-                        targets.remove(id);
-                        self.hold_record(kind, id);
+                    NotSent::Conflict { record_id, .. } => {
+                        moved.insert(record_id, id.clone());
+                    }
+                    NotSent::Unreadable(why) => {
+                        later |= may_be_read_later(&why);
+                        self.leave(kind, id, &mut targets);
+                    }
+                    NotSent::NewerFormat | NotSent::TooLarge => {
+                        later = true;
+                        self.leave(kind, id, &mut targets);
                     }
                 }
             }
-            self.ask_again(moved, &mut targets, &mut deleted)?;
+            later |= self.ask_again(kind, moved, &mut targets, &mut deleted)?;
 
             if let Some(commit) = prepared.commit {
                 let carried: Vec<(String, u64)> = commit
@@ -151,37 +171,50 @@ impl<S: CopyStore> Run<'_, S> {
             stalls = if targets.len() < left { 0 } else { stalls + 1 };
         }
 
-        Ok(targets.is_empty() && !unreadable)
+        Ok(targets.is_empty() && !later)
     }
 
     /// The current version of records that have another one than expected: a
-    /// tombstone of this device whose answer was lost, or a rotation.
+    /// tombstone of this device whose answer was lost, or a rotation. `true`
+    /// if one that is not given may be given later.
     fn ask_again(
         &mut self,
-        moved: Vec<(RecordId, String)>,
+        kind: SyncCollection,
+        mut moved: BTreeMap<RecordId, String>,
         targets: &mut Targets,
         deleted: &mut Vec<(String, u64)>,
-    ) -> Result<(), RoundError> {
+    ) -> Result<bool, RoundError> {
         if moved.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let moved: BTreeMap<RecordId, String> = moved.into_iter().collect();
         let ids: Vec<RecordId> = moved.keys().copied().collect();
-        let (records, _) = again_for_keys(|| self.records.again(self.replica, self.session, &ids))?;
+        let (records, unread) =
+            again_for_keys(|| self.records.again(self.replica, self.session, &ids))?;
 
         for record in records {
-            let Some(id) = moved.get(&record.record_id) else {
+            let Some(id) = moved.remove(&record.record_id) else {
                 continue;
             };
             if record.body.is_none() {
-                deleted.push((id.clone(), record.version));
-            } else if let Some(target) = targets.get_mut(id) {
+                deleted.push((id, record.version));
+            } else if let Some(target) = targets.get_mut(&id) {
                 target.version = record.version;
                 target.format = record.header.format;
             }
         }
 
-        Ok(())
+        let mut later = false;
+        for (record_id, id) in moved {
+            later |= unread
+                .iter()
+                .find(|one| one.record_id == record_id)
+                .is_none_or(|one| may_be_read_later(&one.why));
+            // It is one record, also if it is kept as unread too.
+            self.known_unread.insert(record_id.to_string());
+            self.leave(kind, &id, targets);
+        }
+
+        Ok(later)
     }
 
     /// Saves the versions of the tombstones that are stored, so that they are
@@ -217,7 +250,9 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(())
     }
 
-    fn hold_record(&mut self, kind: SyncCollection, id: &str) {
+    /// Takes a record that cannot be deleted now off the list, and tells it.
+    fn leave(&mut self, kind: SyncCollection, id: &str, targets: &mut Targets) {
+        targets.remove(id);
         self.held_deletions.push(Held {
             collection: kind,
             id: id.to_string(),
@@ -225,6 +260,12 @@ impl<S: CopyStore> Run<'_, S> {
             why: HeldWhy::Unread,
         });
     }
+}
+
+/// Whether another answer of the server may give a record that this one did
+/// not: what breaks a rule or does not open stays as it is.
+fn may_be_read_later(why: &Why) -> bool {
+    !matches!(why, Why::Refused(_) | Why::DoesNotOpen)
 }
 
 /// The records of `kind` this device has a version of that is not a deletion,

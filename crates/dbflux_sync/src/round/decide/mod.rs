@@ -11,7 +11,7 @@ use dbflux_storage::{
 };
 use dbflux_sync_client::{CopyStore, Replica, Session};
 
-use super::{Engine, Round, RoundError, delete::known};
+use super::{Engine, Held, Round, RoundError, delete::known};
 use crate::body::NotUnderstood;
 use crate::choice::{Preferences, being_deleted};
 use crate::plan::{FirstSyncCounts, Notice};
@@ -39,8 +39,9 @@ pub enum KindState {
     /// Turned on, and its first sync is not finished.
     FirstSync,
     On,
-    /// The account has it off, and this device still has `left` of its records
-    /// to delete from the server. Rounds go on with it.
+    /// The account has it off, and this device still has `left` records to
+    /// delete from the server: those of the kind it knows, and those it could
+    /// not read, which may be of it. Rounds go on with it.
     Deleting {
         left: usize,
     },
@@ -54,6 +55,9 @@ pub struct Preview {
     /// that wants only some removes the others.
     pub kinds: Vec<KindPreview>,
     pub differences: Vec<Difference>,
+    /// Items of this device that would stay here, as this build cannot send
+    /// them.
+    pub stays_here: Vec<Held>,
     /// Records of the account that cannot be read. Their kind is not known.
     pub unreadable: Vec<Notice>,
 }
@@ -76,7 +80,7 @@ pub enum Difference {
         account: String,
     },
     /// Two snippets with one prefix: `renamed` gets `to`, and `kept` is the one
-    /// of this device that has `from`, if it is one of this device.
+    /// that has `from` afterwards.
     Prefix {
         kept: Option<String>,
         renamed: String,
@@ -235,7 +239,7 @@ impl Engine {
                 let state = match here {
                     None => KindState::Off,
                     Some(_) if deleting.contains(&collection) => KindState::Deleting {
-                        left: known(tracking, collection)?.len(),
+                        left: known(tracking, collection)?.len() + self.uncounted(tracking)?,
                     },
                     Some(kind) if !kind.first_sync_done => KindState::FirstSync,
                     Some(_) => KindState::On,
@@ -243,6 +247,26 @@ impl Engine {
                 Ok((collection, state))
             })
             .collect()
+    }
+}
+
+impl Engine {
+    /// The unread records that are not among the known ones of a deletion.
+    fn uncounted(&self, tracking: &ChangeTracking) -> Result<usize, RoundError> {
+        let mut count = 0;
+        let mut after: Option<String> = None;
+
+        loop {
+            let ids = tracking.unread(after.as_deref(), 256)?;
+            count += ids
+                .iter()
+                .filter(|id| !self.known_unread.contains(*id))
+                .count();
+            let Some(last) = ids.last() else {
+                return Ok(count);
+            };
+            after = Some(last.clone());
+        }
     }
 }
 

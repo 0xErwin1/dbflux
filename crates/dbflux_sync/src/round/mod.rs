@@ -8,6 +8,8 @@
 //!    round turns no kind on; those that wait for a first sync are told.
 //! 4. A kind this device is deleting from the server has its records deleted,
 //!    and is turned off here after the last one. Nothing else is done for it.
+//!    While a record was not read that may be one of it and may be read later,
+//!    it stays being deleted.
 //! 5. What was unread is asked again, then the feed is read from the saved
 //!    position, or from 0 while a first sync is not finished. Each piece is
 //!    planned on a new snapshot and applied with its position.
@@ -102,6 +104,9 @@ pub struct Engine {
     device_name: String,
     /// Deletions of items that never went up which a full space refused.
     refused_deletions: Vec<PendingChange>,
+    /// Records that a deletion knows and could not read, by record id, so that
+    /// they are not counted twice.
+    known_unread: BTreeSet<String>,
 }
 
 /// What a round did, and what the person has to be told.
@@ -187,6 +192,7 @@ impl Engine {
             space_id,
             device_name: device_name.into(),
             refused_deletions: Vec::new(),
+            known_unread: BTreeSet::new(),
         })
     }
 
@@ -247,6 +253,7 @@ impl Engine {
             space_id: self.space_id,
             device_name: &self.device_name,
             refused_deletions: &mut self.refused_deletions,
+            known_unread: &mut self.known_unread,
             deletions_refused: false,
             held_deletions: Vec::new(),
             held_changes: Vec::new(),
@@ -272,6 +279,7 @@ struct Run<'a, S> {
     space_id: SpaceId,
     device_name: &'a str,
     refused_deletions: &'a mut Vec<PendingChange>,
+    known_unread: &'a mut BTreeSet<String>,
     /// A full space refused the tombstones of a kind being deleted.
     deletions_refused: bool,
     new_id: &'a mut dyn FnMut() -> String,
