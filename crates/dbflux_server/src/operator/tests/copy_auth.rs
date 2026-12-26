@@ -1009,6 +1009,27 @@ async fn a_connection_with_its_own_static_key_keeps_it() {
 }
 
 #[tokio::test]
+async fn a_name_only_the_credentials_file_uses_is_taken() {
+    let Some(home) = isolated_home("a_name_only_the_credentials_file_uses_is_taken") else {
+        return;
+    };
+    let credentials = home.join(".aws/credentials");
+    let existing = "[dev]\naws_access_key_id = fake\naws_secret_access_key = fake\n";
+    std::fs::create_dir_all(home.join(".aws")).expect("the .aws directory");
+    std::fs::write(&credentials, existing).expect("seed the credentials file");
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+
+    let reply = copy(&mut peer, dev_copy()).await;
+
+    assert_copied(&reply, "dev-2", true);
+    assert_eq!(
+        std::fs::read_to_string(&credentials).expect("the credentials file"),
+        existing
+    );
+}
+
+#[tokio::test]
 async fn a_quoted_header_takes_its_name() {
     let Some(home) = isolated_home("a_quoted_header_takes_its_name") else {
         return;
