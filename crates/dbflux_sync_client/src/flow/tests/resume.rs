@@ -90,3 +90,28 @@ fn another_release_channel_neither_drops_nor_resumes() {
         assert_eq!(machine.copy.messages(), copy);
     }
 }
+
+#[test]
+fn a_store_that_this_build_cannot_read_is_not_tried_again() {
+    use crate::{
+        flow::Remedy,
+        replica::{OpenError, PullError},
+    };
+
+    let of_a_store = |error: StoreError| {
+        [
+            FlowError::Store(error.clone()),
+            FlowError::Pull(PullError::Store(error.clone())),
+            FlowError::Open(OpenError::Store(error)),
+        ]
+    };
+
+    for error in of_a_store(StoreError::Unreadable("newer".to_owned())) {
+        assert_eq!(error.remedy(), Remedy::Stop, "{error:?}");
+    }
+    for store in [StoreError::Changed, StoreError::Failed("disk".to_owned())] {
+        for error in of_a_store(store) {
+            assert_eq!(error.remedy(), Remedy::TryAgain, "{error:?}");
+        }
+    }
+}

@@ -4,11 +4,12 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
 
 use super::StorageRuntime;
 use crate::error::StorageError;
 use crate::paths;
+use crate::sqlite::open_existing;
 
 impl StorageRuntime {
     /// Writes a consistent copy of the database to `destination`, which must
@@ -68,17 +69,6 @@ impl StorageRuntime {
                 source,
             })
     }
-}
-
-/// Opens a database without ever creating it. SQLite waits for other writers as
-/// long as every connection of this crate does.
-fn open_existing(path: &Path, access: OpenFlags) -> Result<Connection, StorageError> {
-    Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|source| {
-        StorageError::Sqlite {
-            path: path.to_path_buf(),
-            source,
-        }
-    })
 }
 
 fn require_database(copy: &Path, source: &Path) -> Result<(), StorageError> {

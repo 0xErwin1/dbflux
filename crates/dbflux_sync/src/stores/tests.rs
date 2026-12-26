@@ -170,10 +170,18 @@ fn a_member_json() -> Value {
     value
 }
 
+/// A failure that another try may not meet.
 fn failure(result: Result<impl std::fmt::Debug, StoreError>) -> String {
     match result {
         Err(error @ StoreError::Failed(_)) => format!("{error} {error:?}"),
         other => panic!("not a failure: {other:?}"),
+    }
+}
+
+fn unreadable(result: Result<impl std::fmt::Debug, StoreError>) -> String {
+    match result {
+        Err(error @ StoreError::Unreadable(_)) => format!("{error} {error:?}"),
+        other => panic!("not unreadable: {other:?}"),
     }
 }
 
@@ -315,7 +323,7 @@ fn a_message_that_cannot_be_read_is_told_by_its_place_and_not_shown() {
                WHERE list LIKE '{list}%' AND place = {place}"#
         ));
 
-        let told = failure(CopyStore::load(&fixture.store));
+        let told = unreadable(CopyStore::load(&fixture.store));
 
         assert!(told.contains(&named), "{told}");
         assert!(
@@ -336,9 +344,9 @@ fn a_list_of_another_build_is_an_error_not_left_out() {
         fixture.append(&pulled(&[1], &[]));
         fixture.sql(&format!("UPDATE syn_store_messages SET list = '{list}'"));
 
-        let told = failure(CopyStore::load(&fixture.store));
+        let told = unreadable(CopyStore::load(&fixture.store));
 
-        assert!(told.contains("cannot be read"), "{list}: {told}");
+        assert!(told.contains("a list of the copy"), "{list}: {told}");
     }
 }
 
@@ -414,9 +422,9 @@ fn a_saved_state_this_build_does_not_understand_is_never_replaced() {
         fixture.save(&a_member());
         fixture.set_flow_text(&text);
 
-        let load = failure(FlowStore::load(&fixture.store));
-        let replace = failure(fixture.store.save(&a_member(), &Saved::default()));
-        let change = failure(fixture.store.save(&Saved::default(), &a_member()));
+        let load = unreadable(FlowStore::load(&fixture.store));
+        let replace = unreadable(fixture.store.save(&a_member(), &Saved::default()));
+        let change = unreadable(fixture.store.save(&Saved::default(), &a_member()));
 
         assert_eq!(fixture.flow_text(), text);
         for told in [load, replace, change] {
@@ -440,6 +448,52 @@ fn a_save_that_fails_keeps_what_was_there() {
     failure(fixture.store.save(&a_member(), &Saved::default()));
 
     assert_eq!(fixture.saved(), a_member());
+}
+
+#[test]
+fn what_a_newer_build_saved_is_unreadable_not_a_failure_to_try_again() {
+    let fixture = Fixture::new();
+    fixture.append(&pulled(&[1], &[]));
+    fixture.save(&a_member());
+    fixture.sql("UPDATE syn_store SET format = 2");
+
+    unreadable(CopyStore::load(&fixture.store));
+    unreadable(FlowStore::load(&fixture.store));
+    unreadable(
+        fixture
+            .store
+            .append(&Messages::default().marks(), &Messages::default()),
+    );
+    unreadable(fixture.store.clear());
+    unreadable(fixture.store.save(&a_member(), &Saved::default()));
+}
+
+#[test]
+fn stored_values_that_are_not_text_are_unreadable() {
+    let fixture = Fixture::new();
+    fixture.append(&pulled(&[1], &[]));
+    fixture.save(&a_member());
+    fixture.sql(
+        "UPDATE syn_store_messages SET body = CAST(body AS BLOB);
+         UPDATE syn_store SET flow_state = CAST(flow_state AS BLOB)",
+    );
+
+    unreadable(CopyStore::load(&fixture.store));
+    unreadable(FlowStore::load(&fixture.store));
+    unreadable(fixture.store.save(&a_member(), &Saved::default()));
+}
+
+/// Devices hold states of the first format, so this text is never edited: a
+/// build that cannot read it stops sync on all of them.
+const FIRST_FORMAT: &str = r#"{"approval":null,"approvals_ended":0,"change":null,"channel":"stable","enrolling":null,"leaving":false,"member":{"account_id":"00000000-0000-0000-0000-000000000001","device_id":"00000000-0000-0000-0000-000000000002"},"notices":[{"RecoveryAbandoned":{"account_id":"00000000-0000-0000-0000-000000000001","device_id":"00000000-0000-0000-0000-000000000003"}}],"revocation":null,"rotation":null,"stopped":[]}"#;
+
+#[test]
+fn a_saved_state_of_the_first_format_still_reads() {
+    let fixture = Fixture::new();
+    fixture.save(&a_member());
+    fixture.set_flow_text(FIRST_FORMAT);
+
+    assert_eq!(FlowStore::load(&fixture.store), Ok(a_member()));
 }
 
 /// The order of `Leaving::finish`: the copy, then the record.

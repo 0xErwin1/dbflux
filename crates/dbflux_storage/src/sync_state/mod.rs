@@ -7,9 +7,11 @@
 
 mod lock;
 
-use std::{collections::BTreeMap, fs::File, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, types::ValueRef};
+
+use self::lock::HeldLock;
 
 pub use self::lock::SyncLock;
 use crate::{change_tracking::immediate, error::StorageError};
@@ -35,11 +37,11 @@ CREATE TABLE IF NOT EXISTS syn_store_messages (
 /// are on disk when they return. It keeps the lock it came from held.
 pub struct SyncState {
     conn: Connection,
-    _lock: Arc<File>,
+    _lock: Arc<HeldLock>,
 }
 
 impl SyncState {
-    fn new(conn: Connection, lock: Arc<File>) -> Result<Self, StorageError> {
+    fn new(conn: Connection, lock: Arc<HeldLock>) -> Result<Self, StorageError> {
         // The other connections may lose their last commits in a power cut.
         // What sync saves names what the server already stored.
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -235,7 +237,15 @@ fn lengths(tx: &Transaction<'_>) -> Result<BTreeMap<String, u64>, StorageError> 
 }
 
 fn stored_flow_state(tx: &Transaction<'_>) -> Result<Option<String>, StorageError> {
-    Ok(tx.query_row("SELECT flow_state FROM syn_store", [], |row| row.get(0))?)
+    tx.query_row("SELECT flow_state FROM syn_store", [], |row| {
+        Ok(match row.get_ref(0)? {
+            ValueRef::Null => Ok(None),
+            value => value
+                .as_str()
+                .map(|text| Some(text.to_owned()))
+                .map_err(|_| StorageError::Data("the saved state of sync is not text".to_owned())),
+        })
+    })?
 }
 
 #[cfg(test)]

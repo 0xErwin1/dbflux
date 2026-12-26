@@ -362,12 +362,68 @@ fn the_lock_is_a_private_file_beside_the_database_under_any_of_its_names() {
     assert!(other_name.try_sync_lock().expect("try").is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_database_that_was_moved_is_an_error_and_not_a_new_one() {
+    let Fixture {
+        state,
+        lock,
+        runtime,
+    } = Fixture::new();
+    drop(state);
+    let path = runtime.dbflux_db_path();
+    std::fs::rename(path, path.with_file_name("moved.db")).expect("move");
+
+    assert!(lock.state().is_err());
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_pointed_elsewhere_does_not_move_what_the_lock_opens() {
+    let first = StorageRuntime::in_memory().expect("first");
+    let second = StorageRuntime::in_memory().expect("second");
+    let link = first.dbflux_db_path().with_file_name("link.db");
+    std::os::unix::fs::symlink(first.dbflux_db_path(), &link).expect("link");
+    let through_link = StorageRuntime::for_path(link.clone()).expect("runtime");
+    let lock = through_link.try_sync_lock().expect("try").expect("free");
+
+    std::fs::remove_file(&link).expect("unlink");
+    std::os::unix::fs::symlink(second.dbflux_db_path(), &link).expect("relink");
+    save(&lock.state().expect("state"), Some("flow")).expect("save");
+
+    let saved = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'syn_store'";
+    assert_eq!(
+        test_support::query_i64(&first, saved, &[]).expect("first"),
+        1
+    );
+    assert_eq!(
+        test_support::query_i64(&second, saved, &[]).expect("second"),
+        0
+    );
+}
+
+#[test]
+fn a_saved_state_that_is_not_text_is_told_without_its_content() {
+    let fixture = Fixture::new();
+    fixture.save(Some("secret"));
+    fixture.sql("UPDATE syn_store SET flow_state = CAST(flow_state AS BLOB)");
+
+    let error = fixture.state.flow_state().expect_err("not text");
+
+    assert_eq!(
+        error.to_string(),
+        "storage data error: the saved state of sync is not text"
+    );
+}
+
 const HELD: &str = "sync lock held";
 
-/// The other process of the test below, which gives it the database on its
-/// input. Ignored, so that a normal run does not wait on its own input.
+/// The other process of the tests below. One gives it the database on its
+/// input, one gives it nothing. Ignored, so that a normal run does not wait on
+/// its own input.
 #[test]
-#[ignore = "run by the_lock_of_a_killed_process_is_free"]
+#[ignore = "run by the tests of the lock that need a child process"]
 fn hold_the_lock_for_another_process() {
     let mut path = String::new();
     std::io::stdin().read_line(&mut path).expect("path");
@@ -382,6 +438,37 @@ fn hold_the_lock_for_another_process() {
     std::io::stdin()
         .read_line(&mut String::new())
         .expect("stdin");
+}
+
+#[test]
+fn the_lock_is_free_after_its_last_holder_though_a_child_has_the_file() {
+    let Fixture {
+        state,
+        lock,
+        runtime,
+    } = Fixture::new();
+    let copy = lock.copy_of_the_file().expect("copy");
+    let mut child = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "--ignored"])
+        .arg("sync_state::tests::hold_the_lock_for_another_process")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(copy))
+        .spawn()
+        .expect("child");
+
+    drop(lock);
+    assert!(runtime.try_sync_lock().expect("try").is_none());
+    drop(state);
+    let free = runtime.try_sync_lock().expect("try").is_some();
+
+    assert!(
+        child.try_wait().expect("child").is_none(),
+        "the child ended"
+    );
+    drop(child.stdin.take());
+    child.wait().expect("wait");
+    assert!(free);
 }
 
 #[test]

@@ -25,6 +25,10 @@ const COMMITS: &str = "commits";
 /// Where the copy and the saved state of the flows are kept. One account: the
 /// client refuses a copy of another one when it verifies it, and starts no flow
 /// while one is saved.
+///
+/// A write can wait 5 s for another writer of the database, so it is used off
+/// the interface thread. A database with two hard links is not supported: each
+/// name would have its own lock and its own write-ahead log.
 pub struct SyncStore(Mutex<SyncState>);
 
 impl SyncStore {
@@ -101,11 +105,17 @@ impl FlowStore for SyncStore {
 }
 
 fn failed(error: StorageError) -> StoreError {
-    StoreError::Failed(error.to_string())
+    match error {
+        // `Data` is what the state of sync gives for a value that is not text.
+        StorageError::SyncStateNewerFormat { .. } | StorageError::Data(_) => {
+            StoreError::Unreadable(error.to_string())
+        }
+        _ => StoreError::Failed(error.to_string()),
+    }
 }
 
 fn unreadable(what: &str) -> StoreError {
-    StoreError::Failed(format!("{what} cannot be read by this build"))
+    StoreError::Unreadable(what.to_owned())
 }
 
 fn list(kind: &str, space_id: &SpaceId) -> String {
