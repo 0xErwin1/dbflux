@@ -248,11 +248,18 @@ fn first_sync_done(fixture: &Fixture) -> Vec<(SyncCollection, bool)> {
         .collect()
 }
 
+fn generation_of(fixture: &Fixture, collection: SyncCollection) -> i64 {
+    generations(fixture)
+        .into_iter()
+        .find(|(kind, _)| *kind == collection)
+        .map_or(0, |(_, generation)| generation)
+}
+
 fn finish(fixture: &Fixture, position: i64, collection: SyncCollection) {
     let batch = RemoteBatch {
         space_id: "space-a".into(),
         feed_position: position,
-        first_sync_done: vec![collection],
+        first_sync_done: vec![(collection, generation_of(fixture, collection))],
         ..RemoteBatch::default()
     };
     fixture.tracking.apply(&batch).expect("finish");
@@ -321,7 +328,7 @@ fn a_first_sync_of_a_kind_that_is_off_cannot_end() {
         space_id: "space-a".into(),
         feed_position: 3,
         operations: vec![put("q", 1, query_content("a", "b"))],
-        first_sync_done: vec![SNIPPET],
+        first_sync_done: vec![(SNIPPET, 0)],
         ..RemoteBatch::default()
     };
 
@@ -667,4 +674,240 @@ fn a_sent_commit_of_an_upload_settles_on_an_upgraded_database() {
     assert_eq!(synced(&fixture, "q"), (2, Some(A)));
     assert_eq!(unread(&fixture), ["a"]);
     assert_eq!(preferences(&fixture), Some(PREFERENCES));
+}
+
+#[test]
+fn a_late_settlement_or_drop_never_reaches_a_later_commit() {
+    let fixture = Fixture::enabled();
+    insert(&fixture, "q");
+    let save = |name: &str| {
+        let change = sent(change_of(&fixture, "q"), 2, Some(A));
+        fixture.tracking.save_sent(name, &[change]).expect("save")
+    };
+    let later_is_untouched = |later: i64, case: &str| {
+        let open = fixture.tracking.sent().expect("sent");
+        assert_eq!(open.len(), 1, "{case}");
+        assert_eq!(open[0].id, later, "{case}");
+        assert_eq!(synced(&fixture, "q"), (0, None), "{case}");
+    };
+
+    let settled = save("settled elsewhere");
+    fixture.tracking.drop_sent(settled).expect("drop");
+    let later = save("after a drop");
+    fixture.tracking.settle_sent(settled).expect("late settle");
+    fixture.tracking.drop_sent(settled).expect("late drop");
+    later_is_untouched(later, "after a drop");
+
+    for collection in SyncCollection::ALL {
+        fixture.tracking.disable(collection).expect("disable");
+    }
+    fixture.enable("space-a").expect("enable");
+    let again = save("after everything was off");
+    fixture.tracking.settle_sent(later).expect("late settle");
+    fixture.tracking.drop_sent(later).expect("late drop");
+    later_is_untouched(again, "after everything was off");
+}
+
+#[test]
+fn sent_commits_are_listed_in_the_order_they_were_saved() {
+    let fixture = Fixture::enabled();
+    let save = |name: &str| fixture.tracking.save_sent(name, &[]).expect("save");
+    let names = ["0", "1", "2", "3", "4", "5", "6", "7"];
+    let ids = names.map(save);
+    fixture.tracking.drop_sent(ids[3]).expect("drop");
+    save("8");
+
+    let listed: Vec<String> = fixture
+        .tracking
+        .sent()
+        .expect("sent")
+        .into_iter()
+        .map(|sent| sent.commit)
+        .collect();
+
+    assert_eq!(listed, ["0", "1", "2", "4", "5", "6", "7", "8"]);
+}
+
+#[test]
+fn the_end_of_a_first_sync_of_another_generation_is_refused() {
+    let fixture = Fixture::enabled();
+    let batch = RemoteBatch {
+        space_id: "space-a".into(),
+        feed_position: 9,
+        operations: vec![put("q", 1, query_content("a", "b"))],
+        first_sync_done: vec![(SNIPPET, 0), (QUERY, 0)],
+        ..RemoteBatch::default()
+    };
+    fixture.tracking.forget(QUERY, 1).expect("forget");
+
+    let error = fixture.tracking.apply(&batch);
+
+    assert!(
+        matches!(
+            error,
+            Err(StorageError::TrackingGenerationMismatch {
+                enabled: 1,
+                requested: 0,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        first_sync_done(&fixture),
+        [(QUERY, false), (SNIPPET, false)]
+    );
+    assert_eq!(fixture.tracking.rows(QUERY).expect("rows"), Vec::new());
+    assert_eq!(fixture.tracking.feed_position().expect("position"), 0);
+}
+
+#[test]
+fn a_choice_of_an_older_record_is_refused() {
+    let fixture = Fixture::enabled();
+    fixture
+        .tracking
+        .choose("space-a", &[], Some(PREFERENCES))
+        .expect("save");
+    let older = PreferencesState {
+        version: 3,
+        digest: B,
+    };
+    let disable = KindChoice::Disable {
+        collection: SNIPPET,
+    };
+
+    let error = fixture.tracking.choose("space-a", &[disable], Some(older));
+
+    assert!(
+        matches!(
+            error,
+            Err(StorageError::StaleRemoteVersion {
+                version: 3,
+                applied: 4,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(generations(&fixture), [(QUERY, 0), (SNIPPET, 0)]);
+    fixture
+        .tracking
+        .choose("space-a", &[disable], Some(PREFERENCES))
+        .expect("the same version");
+    assert_eq!(generations(&fixture), [(QUERY, 0)]);
+}
+
+#[test]
+fn a_choice_cannot_forget_a_kind_that_is_off() {
+    let forget = KindChoice::Forget {
+        collection: SNIPPET,
+        generation: 2,
+    };
+    let enable = KindChoice::Enable {
+        collection: QUERY,
+        generation: 0,
+    };
+    for on in [false, true] {
+        let fixture = Fixture::new();
+        if on {
+            fixture
+                .tracking
+                .enable("space-a", QUERY, 0)
+                .expect("enable");
+        }
+
+        let error = fixture
+            .tracking
+            .choose("space-a", &[enable, forget], Some(PREFERENCES));
+
+        assert!(
+            matches!(
+                error,
+                Err(StorageError::TrackingOff {
+                    collection: "snippet"
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(generations(&fixture).len(), usize::from(on));
+        assert_eq!(preferences(&fixture), None);
+    }
+}
+
+#[test]
+fn a_commit_with_a_change_of_an_ended_life_is_not_saved() {
+    for disable in [false, true] {
+        let fixture = Fixture::enabled();
+        insert(&fixture, "q");
+        fixture.snippet();
+        let changes: Vec<_> = fixture
+            .pending()
+            .into_iter()
+            .rev()
+            .map(|change| sent(change, 1, Some(A)))
+            .collect();
+        if disable {
+            fixture.tracking.disable(QUERY).expect("disable");
+        } else {
+            fixture.tracking.forget(QUERY, 1).expect("forget");
+        }
+
+        let error = fixture.tracking.save_sent("commit", &changes);
+
+        assert!(
+            matches!(&error, Err(StorageError::StaleChange { id, .. }) if id == "q"),
+            "{error:?}"
+        );
+        assert_eq!(fixture.tracking.sent().expect("sent"), []);
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM syn_sent_changes"), 0);
+    }
+}
+
+#[test]
+fn settling_and_dropping_leave_nothing_of_the_commit() {
+    let fixture = Fixture::enabled();
+    let settled = three_sent(&fixture);
+    edit(&fixture, "current", "three");
+    let dropped = fixture
+        .tracking
+        .save_sent("other", &[sent(change_of(&fixture, "current"), 3, Some(C))])
+        .expect("save");
+    let left = "SELECT COUNT(*) FROM syn_sent_changes";
+
+    fixture.tracking.settle_sent(settled).expect("settle");
+    assert_eq!(fixture.count(left), 1);
+    fixture.tracking.drop_sent(dropped).expect("drop");
+    assert_eq!(fixture.count(left), 0);
+}
+
+#[test]
+fn the_same_version_again_brings_its_digest() {
+    let fixture = Fixture::enabled();
+    insert(&fixture, "q");
+    let read = change_of(&fixture, "q");
+    fixture
+        .tracking
+        .mark_synced(&read, 2, Some(A))
+        .expect("first answer");
+    fixture
+        .tracking
+        .mark_synced(&read, 2, Some(B))
+        .expect("the same version");
+    assert_eq!(synced(&fixture, "q"), (2, Some(B)));
+
+    fixture
+        .apply(1, vec![put_with("q", 2, C, false)])
+        .expect("put");
+    assert_eq!(synced(&fixture, "q"), (2, Some(C)));
+    fixture.apply(2, vec![delete_of("q", 2)]).expect("delete");
+    assert_eq!(synced(&fixture, "q"), (2, None));
+
+    for digest in [A, B] {
+        let saved = PreferencesState { version: 4, digest };
+        fixture
+            .tracking
+            .choose("space-a", &[], Some(saved))
+            .expect("save");
+        assert_eq!(preferences(&fixture), Some(saved));
+    }
 }

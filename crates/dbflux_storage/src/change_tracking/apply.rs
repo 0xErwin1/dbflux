@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Digest, RecordContent, RemoteBatch, RemoteOp, SyncCollection, unread};
+use super::{
+    Digest, EnabledCollection, RecordContent, RemoteBatch, RemoteOp, SyncCollection, unread,
+};
 use crate::error::StorageError;
 use crate::repositories::snp_snippets::{SnippetDraft, now_millis, validate};
 
@@ -78,7 +80,7 @@ pub(super) fn batch(conn: &Connection, batch: &RemoteBatch) -> Result<(), Storag
         [batch.feed_position],
     )?;
     unread::write(conn, &batch.unread, &batch.settled)?;
-    for collection in &batch.first_sync_done {
+    for (collection, _) in &batch.first_sync_done {
         conn.execute(
             "UPDATE syn_kinds SET first_sync_done = 1 WHERE collection = ?1",
             [collection.name()],
@@ -115,8 +117,9 @@ fn check(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
             collection: collection.name(),
         })
     };
-    for collection in &batch.first_sync_done {
-        require_on(*collection)?;
+    for &(collection, generation) in &batch.first_sync_done {
+        require_on(collection)?;
+        require_generation(&enabled, collection, generation)?;
     }
     for operation in &batch.operations {
         let (collection, id, taken) = operation.targets();
@@ -149,6 +152,26 @@ fn check(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
     }
 
     Ok(())
+}
+
+/// A first sync read before the kind was forgotten did not sync what it is now.
+fn require_generation(
+    enabled: &[EnabledCollection],
+    collection: SyncCollection,
+    generation: i64,
+) -> Result<(), StorageError> {
+    let current = enabled.iter().find(|kind| kind.collection == collection);
+
+    match current {
+        Some(kind) if kind.generation != generation => {
+            Err(StorageError::TrackingGenerationMismatch {
+                collection: collection.name(),
+                enabled: kind.generation,
+                requested: generation,
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 fn require_single_targets(operations: &[RemoteOp]) -> Result<(), StorageError> {

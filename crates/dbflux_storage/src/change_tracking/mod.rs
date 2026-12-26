@@ -63,8 +63,11 @@ CREATE TABLE syn_unread (
     record_id TEXT NOT NULL PRIMARY KEY
 );
 
+-- A late settle or drop names an id, so none is ever used again: it is random,
+-- and `place` keeps the order.
 CREATE TABLE syn_sent (
-    id          INTEGER NOT NULL PRIMARY KEY,
+    place       INTEGER NOT NULL PRIMARY KEY,
+    id          INTEGER NOT NULL UNIQUE,
     commit_text TEXT    NOT NULL
 );
 
@@ -96,7 +99,8 @@ CREATE TABLE syn_kinds (
 INSERT INTO syn_kinds (collection, generation, life)
     VALUES ('saved_sql_query', 0, random()), ('snippet', 0, random());
 CREATE TABLE syn_unread (record_id TEXT NOT NULL PRIMARY KEY);
-CREATE TABLE syn_sent (id INTEGER NOT NULL PRIMARY KEY, commit_text TEXT NOT NULL);
+CREATE TABLE syn_sent (
+    place INTEGER NOT NULL PRIMARY KEY, id INTEGER NOT NULL UNIQUE, commit_text TEXT NOT NULL);
 CREATE TABLE syn_sent_changes (
     sent_id INTEGER NOT NULL, collection TEXT NOT NULL, record_id TEXT NOT NULL,
     version INTEGER NOT NULL, digest BLOB, change_counter INTEGER NOT NULL,
@@ -113,7 +117,8 @@ pub struct PendingChange {
     pub record_id: String,
     /// The last synced version, 0 if the record was never synced.
     pub synced_version: i64,
-    /// Of the content at `synced_version`, `None` at version 0.
+    /// Of the content at `synced_version`, `None` at version 0 and if that
+    /// version is a deletion.
     pub digest: Option<Digest>,
     pub deleted: bool,
     /// Grows on every tracked change of the record.
@@ -202,6 +207,8 @@ impl ChangeTracking {
     }
 
     /// How far into the feed the applied changes go, 0 while tracking is off.
+    /// One position for every kind: forgetting or enabling a kind leaves it
+    /// where it is, so the first sync of that kind has to read from 0 itself.
     pub fn feed_position(&self) -> Result<i64, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
 

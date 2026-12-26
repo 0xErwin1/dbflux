@@ -24,7 +24,9 @@ pub struct SentCommit {
 
 impl ChangeTracking {
     /// Keeps `commit`, to be saved before it is sent, with the changes it
-    /// carries. Gives the id to settle or drop it by.
+    /// carries. Gives the id to settle or drop it by, which no other commit
+    /// gets. Fails with [`StorageError::StaleChange`], saving nothing, when
+    /// the life of one of the changes has ended.
     pub fn save_sent(&self, commit: &str, changes: &[SentChange]) -> Result<i64, StorageError> {
         let tx = immediate(&self.conn)?;
 
@@ -34,8 +36,11 @@ impl ChangeTracking {
             });
         }
 
-        tx.execute("INSERT INTO syn_sent (commit_text) VALUES (?1)", [commit])?;
-        let id = tx.last_insert_rowid();
+        let id: i64 = tx.query_row(
+            "INSERT INTO syn_sent (id, commit_text) VALUES (random(), ?1) RETURNING id",
+            [commit],
+            |row| row.get(0),
+        )?;
 
         for SentChange {
             change,
@@ -43,6 +48,13 @@ impl ChangeTracking {
             digest,
         } in changes
         {
+            if !is_of_this_life(&tx, change.collection.name(), change.life)? {
+                return Err(StorageError::StaleChange {
+                    collection: change.collection.name(),
+                    id: change.record_id.clone(),
+                });
+            }
+
             tx.execute(
                 "INSERT INTO syn_sent_changes
                      (sent_id, collection, record_id, version, digest, change_counter, life)
@@ -71,7 +83,7 @@ impl ChangeTracking {
             return Ok(Vec::new());
         }
 
-        let mut statement = tx.prepare("SELECT id, commit_text FROM syn_sent ORDER BY id")?;
+        let mut statement = tx.prepare("SELECT id, commit_text FROM syn_sent ORDER BY place")?;
         let sent = statement
             .query_map([], |row| {
                 Ok(SentCommit {

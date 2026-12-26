@@ -43,7 +43,8 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedItem {
     pub record: Record,
-    /// Of the content last synced, `None` at version 0.
+    /// Of the content last synced, `None` at version 0 and if the synced
+    /// version is a deletion.
     pub digest: Option<Digest>,
 }
 
@@ -51,7 +52,8 @@ pub struct TrackedItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordState {
     pub synced_version: i64,
-    /// Of the content at `synced_version`, `None` at version 0.
+    /// Of the content at `synced_version`, `None` at version 0 and if that
+    /// version is a deletion.
     pub digest: Option<Digest>,
     pub dirty: bool,
     pub deleted: bool,
@@ -180,7 +182,9 @@ pub struct RemoteBatch {
     /// Records that were unread and need not be asked for again.
     pub settled: Vec<String>,
     /// Collections whose first sync ends with this batch.
-    pub first_sync_done: Vec<SyncCollection>,
+    /// Each with the generation it was synced with: one that is not the
+    /// current one of its collection refuses the batch.
+    pub first_sync_done: Vec<(SyncCollection, i64)>,
 }
 
 pub(super) fn read(

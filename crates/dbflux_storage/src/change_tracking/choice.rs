@@ -56,13 +56,16 @@ impl ChangeTracking {
     /// go, and every item is pending as never synced, also one that had no
     /// state. Does nothing when the collection is off.
     pub fn forget(&self, collection: SyncCollection, generation: i64) -> Result<(), StorageError> {
-        self.change_kinds(|conn| forget(conn, collection, generation))
+        self.change_kinds(|conn| forget(conn, collection, generation).map(drop))
     }
 
     /// Makes `choices` in order and saves the record they come from, all or
     /// nothing. The tracking tables go only if no kind is on after the last
-    /// choice, and `preferences` is kept only while they exist. An older
-    /// version of the record does not replace a newer one.
+    /// choice, and `preferences` is kept only while they exist.
+    ///
+    /// Choices of an older version of the record than the saved one are
+    /// refused; without choices an older version changes nothing. Forgetting
+    /// a kind that is off is [`StorageError::TrackingOff`] here.
     pub fn choose(
         &self,
         space_id: &str,
@@ -72,6 +75,11 @@ impl ChangeTracking {
         self.change_kinds(|conn| {
             if is_on(conn)? {
                 require_space(conn, space_id)?;
+                if let Some(preferences) = preferences
+                    && !choices.is_empty()
+                {
+                    require_current(conn, preferences)?;
+                }
             }
 
             for choice in choices {
@@ -83,7 +91,13 @@ impl ChangeTracking {
                     KindChoice::Forget {
                         collection,
                         generation,
-                    } => forget(conn, collection, generation)?,
+                    } => {
+                        if !forget(conn, collection, generation)? {
+                            return Err(StorageError::TrackingOff {
+                                collection: collection.name(),
+                            });
+                        }
+                    }
                     KindChoice::Disable { collection } => disable(conn, collection)?,
                 }
             }
@@ -212,9 +226,9 @@ fn forget(
     conn: &Connection,
     collection: SyncCollection,
     generation: i64,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     if !is_on(conn)? {
-        return Ok(());
+        return Ok(false);
     }
 
     let tracked = conn.execute(
@@ -223,7 +237,7 @@ fn forget(
         params![collection.name(), generation],
     )?;
     if tracked == 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     conn.execute(
@@ -236,7 +250,8 @@ fn forget(
          WHERE collection = ?1",
         [collection.name()],
     )?;
-    record_existing_rows(conn, collection)
+    record_existing_rows(conn, collection)?;
+    Ok(true)
 }
 
 fn drop_if_unused(conn: &Connection) -> Result<(), StorageError> {
@@ -253,6 +268,23 @@ fn drop_if_unused(conn: &Connection) -> Result<(), StorageError> {
     }
 
     Ok(())
+}
+
+fn require_current(conn: &Connection, preferences: PreferencesState) -> Result<(), StorageError> {
+    let saved: Option<i64> =
+        conn.query_row("SELECT preferences_version FROM syn_meta", [], |row| {
+            row.get(0)
+        })?;
+
+    match saved {
+        Some(applied) if preferences.version < applied => Err(StorageError::StaleRemoteVersion {
+            collection: "preferences",
+            id: "sync".to_string(),
+            version: preferences.version,
+            applied,
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn save_preferences(conn: &Connection, preferences: PreferencesState) -> Result<(), StorageError> {
