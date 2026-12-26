@@ -339,3 +339,113 @@ fn a_resolution_from_before_a_rename_does_not_overwrite_the_id_that_came_back() 
         "{error:?}"
     );
 }
+
+thread_local! {
+    static TURN_OFF: RefCell<Option<ChangeTracking>> = const { RefCell::new(None) };
+    static STATEMENTS_BEFORE: Cell<u32> = const { Cell::new(0) };
+}
+
+fn turn_off_when_due(_: TraceEvent<'_>) {
+    if let Some(left) = STATEMENTS_BEFORE.get().checked_sub(1) {
+        STATEMENTS_BEFORE.set(left);
+    } else if let Some(other) = TURN_OFF.take() {
+        for collection in SyncCollection::ALL {
+            other.disable(collection).expect("turn off");
+        }
+    }
+}
+
+/// Runs `read` once for each statement it issues, with a second connection
+/// turning the last kind off just before that statement. What it gives has to
+/// be what was there before or what is there after, never an error.
+fn turn_off_during<T: PartialEq + std::fmt::Debug>(
+    read: impl Fn(&ChangeTracking) -> Result<T, StorageError>,
+) {
+    let mut fixture = Fixture::new();
+    fixture.query();
+
+    for statements in 0.. {
+        fixture.enable("space-a").expect("enable");
+        fixture.apply(7, Vec::new()).expect("position");
+        let before = read(&fixture.tracking).expect("before");
+
+        STATEMENTS_BEFORE.set(statements);
+        TURN_OFF.set(Some(fixture.runtime.change_tracking().expect("second")));
+        fixture
+            .tracking
+            .conn
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(turn_off_when_due))
+            .expect("trace");
+        let during = read(&fixture.tracking);
+        fixture
+            .tracking
+            .conn
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .expect("untrace");
+
+        if TURN_OFF.take().is_some() {
+            assert!(statements > 0, "the read issued no statement");
+            break;
+        }
+        let after = read(&fixture.tracking).expect("after");
+        let during = during
+            .unwrap_or_else(|error| panic!("turned off before statement {statements}: {error}"));
+        assert!(
+            during == before || during == after,
+            "turned off before statement {statements}: {during:?}"
+        );
+    }
+}
+
+/// Opening a `StorageRuntime` checks the tracking tables with this.
+#[test]
+fn opening_survives_tracking_turned_off_between_its_reads() {
+    turn_off_during(|tracking| restore_triggers(&tracking.conn));
+}
+
+#[test]
+fn the_enabled_kinds_are_read_at_one_moment() {
+    turn_off_during(ChangeTracking::enabled);
+}
+
+#[test]
+fn a_state_is_read_at_one_moment() {
+    turn_off_during(|tracking| {
+        let id: String = tracking
+            .conn
+            .query_row("SELECT id FROM st_saved_queries", [], |row| row.get(0))?;
+        tracking.state(QUERY, &id)
+    });
+}
+
+#[test]
+fn the_feed_position_is_read_at_one_moment() {
+    turn_off_during(ChangeTracking::feed_position);
+}
+
+#[test]
+fn a_snapshot_and_the_rows_are_read_at_one_moment() {
+    turn_off_during(ChangeTracking::snapshot);
+    turn_off_during(|tracking| tracking.rows(QUERY));
+}
+
+#[test]
+fn an_acknowledgement_from_before_a_snippet_was_built_in_does_not_settle_it() {
+    let fixture = Fixture::enabled();
+    let (id, _) = fixture.snippet();
+    let read = fixture.pending();
+
+    fixture.sql(&format!(
+        "UPDATE snp_snippets SET builtin_key = 'sql.mine' WHERE id = '{id}';
+         UPDATE snp_snippets SET builtin_key = NULL, body = 'two' WHERE id = '{id}'"
+    ));
+    let error = fixture.tracking.mark_synced(&read[0], 1);
+
+    assert!(
+        matches!(error, Err(StorageError::StaleChange { .. })),
+        "{error:?}"
+    );
+    assert_eq!(fixture.pending().len(), 1);
+    fixture.settle();
+    assert_eq!(fixture.pending(), Vec::new());
+}

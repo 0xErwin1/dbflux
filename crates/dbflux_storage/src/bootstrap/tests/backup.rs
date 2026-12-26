@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bootstrap::StorageRuntime;
 use crate::bootstrap::backup::{discard_partial, publish};
@@ -115,9 +116,17 @@ fn a_failed_backup_leaves_no_file() {
     assert_eq!(entries(dir.path()), Vec::<String>::new());
 }
 
+/// Closes the connection of `runtime` to its database, which Windows would
+/// otherwise refuse to remove.
+#[allow(clippy::arc_with_non_send_sync)]
+fn release_database(runtime: &mut StorageRuntime) {
+    runtime.dbflux_db = Arc::new(rusqlite::Connection::open_in_memory().expect("stand-in"));
+}
+
 #[test]
 fn a_backup_never_creates_the_database_it_copies() {
-    let runtime = seeded();
+    let mut runtime = seeded();
+    release_database(&mut runtime);
     std::fs::remove_file(runtime.dbflux_db_path()).expect("remove the database");
     let dir = tempfile::tempdir().expect("dir");
 
@@ -132,7 +141,8 @@ fn a_backup_never_creates_the_database_it_copies() {
 #[test]
 fn a_copy_of_something_else_does_not_get_the_name() {
     let dir = tempfile::tempdir().expect("dir");
-    let runtime = seeded();
+    let mut runtime = seeded();
+    release_database(&mut runtime);
     for suffix in ["", "-wal", "-shm"] {
         let mut file = runtime.dbflux_db_path().as_os_str().to_owned();
         file.push(suffix);

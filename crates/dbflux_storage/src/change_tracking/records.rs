@@ -99,7 +99,9 @@ pub enum RemoteOp {
         content: RecordContent,
         local_values_of: Option<String>,
     },
-    /// Changes the prefix of a built-in snippet, which is never synced.
+    /// Changes the prefix of a built-in snippet, which is never synced. The
+    /// new prefix has to be free before the batch: one that the same batch
+    /// frees is refused.
     RenameBuiltIn { id: String, prefix: String },
 }
 
@@ -130,7 +132,8 @@ pub struct RemoteBatch {
     pub operations: Vec<RemoteOp>,
     /// The unsynced changes the caller has merged into `operations`. A record
     /// that changed again after its entry was read, or whose collection was
-    /// turned off, forgotten or had a rename since, is still refused.
+    /// turned off, forgotten, had a rename or lost a snippet to the built-in
+    /// ones since, is still refused.
     pub resolved: Vec<PendingChange>,
 }
 

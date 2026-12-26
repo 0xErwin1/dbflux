@@ -18,10 +18,12 @@ const QUERY: SyncCollection = SyncCollection::SavedSqlQuery;
 const BUILT_IN_ID: &str = "0196a000-0000-7000-8000-000000000001";
 
 struct Fixture {
-    runtime: StorageRuntime,
     tracking: ChangeTracking,
     snippets: SnippetRepo,
     queries: SavedQueriesRepository,
+    /// Last, so that the other connections are closed when it removes its
+    /// directory: Windows refuses to remove an open file.
+    runtime: StorageRuntime,
 }
 
 impl Fixture {

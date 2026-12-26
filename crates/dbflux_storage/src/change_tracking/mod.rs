@@ -72,9 +72,9 @@ pub struct PendingChange {
     pub deleted: bool,
     /// Grows on every tracked change of the record.
     pub change_counter: i64,
-    /// Drawn anew each time the collection is enabled or forgotten and each
-    /// time one of its records is renamed, so that a change read before matches
-    /// nothing.
+    /// Drawn anew each time the collection is enabled or forgotten, one of its
+    /// records is renamed or a snippet of it becomes a built-in one, so that a
+    /// change read before matches nothing.
     life: i64,
 }
 
@@ -204,11 +204,13 @@ impl ChangeTracking {
 
     /// The tracked collections with their choice counters.
     pub fn enabled(&self) -> Result<Vec<EnabledCollection>, StorageError> {
-        if !is_on(&self.conn)? {
+        let tx = self.conn.unchecked_transaction()?;
+
+        if !is_on(&tx)? {
             return Ok(Vec::new());
         }
 
-        enabled_collections(&self.conn)
+        enabled_collections(&tx)
     }
 
     /// The items of the tracked collections and their unsynced changes, read
@@ -244,11 +246,13 @@ impl ChangeTracking {
         collection: SyncCollection,
         record_id: &str,
     ) -> Result<Option<RecordState>, StorageError> {
-        if !is_on(&self.conn)? {
+        let tx = self.conn.unchecked_transaction()?;
+
+        if !is_on(&tx)? {
             return Ok(None);
         }
 
-        record_state(&self.conn, collection, record_id)
+        record_state(&tx, collection, record_id)
     }
 
     /// The items of `collection` as they are stored, whether or not it is
@@ -259,13 +263,13 @@ impl ChangeTracking {
 
     /// How far into the feed the applied changes go, 0 while tracking is off.
     pub fn feed_position(&self) -> Result<i64, StorageError> {
-        if !is_on(&self.conn)? {
+        let tx = self.conn.unchecked_transaction()?;
+
+        if !is_on(&tx)? {
             return Ok(0);
         }
 
-        Ok(self
-            .conn
-            .query_row("SELECT feed_position FROM syn_meta", [], |row| row.get(0))?)
+        Ok(tx.query_row("SELECT feed_position FROM syn_meta", [], |row| row.get(0))?)
     }
 
     /// Applies what one pull brought, with its versions, delete marks and feed
@@ -338,7 +342,10 @@ impl ChangeTracking {
 /// rebuild dropped. Does nothing while tracking is off or belongs to a newer
 /// build.
 pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
-    let Some(format) = stored_format(conn)? else {
+    // Deferred, so that it waits for no writer, and one transaction, so that
+    // tracking turned off meanwhile is not seen halfway.
+    let read = conn.unchecked_transaction()?;
+    let Some(format) = stored_format(&read)? else {
         return Ok(());
     };
 
@@ -347,9 +354,10 @@ pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
         return Ok(());
     }
 
-    if format == FORMAT && outdated_triggers(conn)?.is_empty() {
+    if format == FORMAT && outdated_triggers(&read)?.is_empty() {
         return Ok(());
     }
+    drop(read);
 
     let tx = immediate(conn)?;
     restore_triggers_in(&tx)?;

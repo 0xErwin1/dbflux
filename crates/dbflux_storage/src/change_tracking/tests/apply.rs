@@ -962,3 +962,29 @@ fn an_add_taking_the_values_of_an_unknown_item_is_refused() {
     }
     assert_eq!(fixture.pending(), Vec::new());
 }
+
+#[test]
+fn a_built_in_cannot_take_a_prefix_the_same_batch_frees() {
+    let fixture = Fixture::enabled();
+    fixture
+        .apply(1, vec![put("a", 1, snippet_content("n", "one", "b"))])
+        .expect("insert");
+    let prefix = fixture.built_in_prefix();
+
+    let error = fixture.apply(
+        2,
+        vec![
+            put("a", 2, snippet_content("n", "two", "b")),
+            RemoteOp::RenameBuiltIn {
+                id: BUILT_IN_ID.into(),
+                prefix: "one".into(),
+            },
+        ],
+    );
+
+    assert!(
+        matches!(&error, Err(StorageError::SnippetPrefixTaken { holder, .. }) if holder == "a"),
+        "{error:?}"
+    );
+    assert_eq!(fixture.built_in_prefix(), prefix);
+}

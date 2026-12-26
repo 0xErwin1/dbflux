@@ -109,7 +109,8 @@ impl Collection {
         ];
 
         // A row that stops belonging is forgotten, not deleted: a delete mark
-        // would remove the item from the other devices.
+        // would remove the item from the other devices. It can come back and
+        // count from the start again, so the kind starts a new life.
         if self.only_where_null.is_some() {
             triggers.push(self.trigger(
                 "leave",
@@ -145,6 +146,9 @@ impl Collection {
         format!(
             "DELETE FROM syn_records
     WHERE collection = '{name}' AND record_id = {row}.{id_column}
+        AND EXISTS (SELECT 1 FROM syn_meta WHERE applying_remote = 0);
+    UPDATE syn_kinds SET life = random()
+    WHERE collection = '{name}'
         AND EXISTS (SELECT 1 FROM syn_meta WHERE applying_remote = 0);"
         )
     }
