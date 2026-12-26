@@ -5,6 +5,7 @@ mod apply;
 mod between_runs;
 mod kinds;
 mod lives;
+mod needs;
 mod raise;
 mod rename;
 use crate::bootstrap::StorageRuntime;

@@ -291,14 +291,14 @@ fn an_edit_between_the_reads_of_a_snapshot_is_not_acknowledged() {
             Some(edit_before_the_second_read),
         )
         .expect("trace");
-    let snapshot = fixture.tracking.snapshot().expect("snapshot");
+    let snapshot = fixture.tracking.snapshot(&[]).expect("snapshot");
     fixture
         .tracking
         .conn
         .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
         .expect("untrace");
 
-    assert_eq!(READS.get(), 2);
+    assert_eq!(READS.get(), 3);
     EDITED
         .take()
         .expect("the edit ran")
@@ -374,10 +374,13 @@ fn a_resolution_from_before_a_rename_does_not_overwrite_the_id_that_came_back() 
     );
 }
 
-const PREFERENCES: PreferencesState = PreferencesState {
-    version: 1,
-    digest: [7; 32],
-};
+fn account_preferences() -> PreferencesState {
+    PreferencesState {
+        version: 1,
+        digest: [7; 32],
+        body: "body".into(),
+    }
+}
 
 thread_local! {
     static TURN_OFF: RefCell<Option<ChangeTracking>> = const { RefCell::new(None) };
@@ -413,7 +416,7 @@ fn turn_off_during<T: PartialEq + std::fmt::Debug>(
         fixture.tracking.save_sent("commit", &[]).expect("sent");
         fixture
             .tracking
-            .choose("space-a", &[], Some(PREFERENCES))
+            .choose("space-a", &[], Some(account_preferences()))
             .expect("preferences");
         fixture.sql("INSERT INTO syn_unread (record_id) VALUES ('r')");
         let before = read(&fixture.tracking).expect("before");
@@ -478,7 +481,8 @@ fn the_feed_position_is_read_at_one_moment() {
 
 #[test]
 fn a_snapshot_and_the_rows_are_read_at_one_moment() {
-    turn_off_during(ChangeTracking::snapshot);
+    turn_off_during(|tracking| tracking.snapshot(&[]));
+    turn_off_during(|tracking| tracking.snapshot(&SyncCollection::ALL));
     turn_off_during(|tracking| tracking.rows(QUERY));
 }
 
@@ -535,7 +539,7 @@ fn the_built_in_prefixes_of_a_snapshot_are_of_the_moment_of_its_items() {
             Some(rename_built_in_before_it_is_read),
         )
         .expect("trace");
-    let snapshot = fixture.tracking.snapshot().expect("snapshot");
+    let snapshot = fixture.tracking.snapshot(&[]).expect("snapshot");
     fixture
         .tracking
         .conn
@@ -554,6 +558,6 @@ fn the_built_in_prefixes_of_a_snapshot_are_of_the_moment_of_its_items() {
             .map(|built_in| built_in.prefix)
     };
     assert_eq!(prefix_of_built_in(snapshot), Some("sel".into()));
-    let later = fixture.tracking.snapshot().expect("snapshot");
+    let later = fixture.tracking.snapshot(&[]).expect("snapshot");
     assert_eq!(prefix_of_built_in(later), Some("moved".into()));
 }

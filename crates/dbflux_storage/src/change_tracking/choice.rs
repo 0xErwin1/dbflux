@@ -27,10 +27,12 @@ pub enum KindChoice {
 }
 
 /// The record that holds the choice of kinds, as last synced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreferencesState {
     pub version: i64,
     pub digest: Digest,
+    /// The body of the record, which storage keeps and never reads.
+    pub body: String,
 }
 
 impl ChangeTracking {
@@ -75,7 +77,7 @@ impl ChangeTracking {
         self.change_kinds(|conn| {
             if is_on(conn)? {
                 require_space(conn, space_id)?;
-                if let Some(preferences) = preferences
+                if let Some(preferences) = &preferences
                     && !choices.is_empty()
                 {
                     require_current(conn, preferences)?;
@@ -102,7 +104,7 @@ impl ChangeTracking {
                 }
             }
 
-            match preferences {
+            match &preferences {
                 Some(preferences) if is_on(conn)? => save_preferences(conn, preferences),
                 _ => Ok(()),
             }
@@ -117,14 +119,18 @@ impl ChangeTracking {
             return Ok(None);
         }
 
-        let stored: (Option<i64>, Option<Digest>) = tx.query_row(
-            "SELECT preferences_version, preferences_digest FROM syn_meta",
+        let stored: (Option<i64>, Option<Digest>, Option<String>) = tx.query_row(
+            "SELECT preferences_version, preferences_digest, preferences_body FROM syn_meta",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
 
         Ok(match stored {
-            (Some(version), Some(digest)) => Some(PreferencesState { version, digest }),
+            (Some(version), Some(digest), Some(body)) => Some(PreferencesState {
+                version,
+                digest,
+                body,
+            }),
             _ => None,
         })
     }
@@ -270,7 +276,7 @@ fn drop_if_unused(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn require_current(conn: &Connection, preferences: PreferencesState) -> Result<(), StorageError> {
+fn require_current(conn: &Connection, preferences: &PreferencesState) -> Result<(), StorageError> {
     let saved: Option<i64> =
         conn.query_row("SELECT preferences_version FROM syn_meta", [], |row| {
             row.get(0)
@@ -287,11 +293,12 @@ fn require_current(conn: &Connection, preferences: PreferencesState) -> Result<(
     }
 }
 
-fn save_preferences(conn: &Connection, preferences: PreferencesState) -> Result<(), StorageError> {
+fn save_preferences(conn: &Connection, preferences: &PreferencesState) -> Result<(), StorageError> {
     conn.execute(
-        "UPDATE syn_meta SET preferences_version = ?1, preferences_digest = ?2
+        "UPDATE syn_meta
+         SET preferences_version = ?1, preferences_digest = ?2, preferences_body = ?3
          WHERE preferences_version IS NULL OR preferences_version <= ?1",
-        params![preferences.version, preferences.digest],
+        params![preferences.version, preferences.digest, preferences.body],
     )?;
     Ok(())
 }

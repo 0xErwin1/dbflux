@@ -73,7 +73,7 @@ fn a_state_is_found_by_the_whole_key() {
             }],
         )
         .expect("raise");
-    fixture.tracking.snapshot().expect("snapshot");
+    fixture.tracking.snapshot(&[]).expect("snapshot");
     fixture
         .tracking
         .conn
@@ -94,6 +94,7 @@ fn a_state_is_found_by_the_whole_key() {
         "SET synced_version = MAX",
         "SET synced_version = ?1",
         "LEFT JOIN syn_records",
+        "deleted = 1 AND dirty = 0",
     ] {
         assert!(
             statements.iter().any(|sql| sql.contains(expected)),
@@ -101,6 +102,12 @@ fn a_state_is_found_by_the_whole_key() {
         );
     }
     for sql in statements {
+        // A list of the delete marks of a kind has no record id to name.
+        let key = if sql.contains("deleted = 1 AND dirty = 0") {
+            "(space_id=? AND collection=?)"
+        } else {
+            "(space_id=? AND collection=? AND record_id=?)"
+        };
         let mut explain = fixture
             .tracking
             .conn
@@ -110,8 +117,7 @@ fn a_state_is_found_by_the_whole_key() {
         while let Some(row) = rows.next().expect("plan") {
             let step: String = row.get(3).expect("detail");
             assert!(
-                !step.contains("syn_records")
-                    || step.contains("(space_id=? AND collection=? AND record_id=?)"),
+                !step.contains("syn_records") || step.contains(key),
                 "{step}: {sql}"
             );
         }

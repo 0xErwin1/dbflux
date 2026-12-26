@@ -8,10 +8,13 @@ const A: Digest = [1; 32];
 const B: Digest = [2; 32];
 const C: Digest = [3; 32];
 
-const PREFERENCES: PreferencesState = PreferencesState {
-    version: 4,
-    digest: A,
-};
+fn account_preferences() -> PreferencesState {
+    PreferencesState {
+        version: 4,
+        digest: A,
+        body: "body".into(),
+    }
+}
 
 fn insert(fixture: &Fixture, id: &str) {
     fixture.sql(&format!(
@@ -46,7 +49,7 @@ fn synced(fixture: &Fixture, id: &str) -> (i64, Option<Digest>) {
 fn item_digests(fixture: &Fixture) -> Vec<Option<Digest>> {
     fixture
         .tracking
-        .snapshot()
+        .snapshot(&[])
         .expect("snapshot")
         .items
         .into_iter()
@@ -523,7 +526,7 @@ fn a_choice_is_saved_with_the_preferences_record() {
                     collection: SNIPPET,
                 },
             ],
-            Some(PREFERENCES),
+            Some(account_preferences()),
         )
         .expect("choose");
 
@@ -531,18 +534,19 @@ fn a_choice_is_saved_with_the_preferences_record() {
     let reopened = fixture.reopen().change_tracking().expect("tracking");
     assert_eq!(
         reopened.preferences().expect("preferences"),
-        Some(PREFERENCES)
+        Some(account_preferences())
     );
 
     let older = PreferencesState {
         version: 3,
         digest: B,
+        body: "older".into(),
     };
     fixture
         .tracking
         .choose("space-a", &[], Some(older))
         .expect("older");
-    assert_eq!(preferences(&fixture), Some(PREFERENCES));
+    assert_eq!(preferences(&fixture), Some(account_preferences()));
 }
 
 #[test]
@@ -556,13 +560,15 @@ fn a_choice_and_its_record_are_saved_together_or_not_at_all() {
         generation: 2,
     };
 
-    let error = fixture
-        .tracking
-        .choose("space-a", &[disable, other_generation], Some(PREFERENCES));
+    let error = fixture.tracking.choose(
+        "space-a",
+        &[disable, other_generation],
+        Some(account_preferences()),
+    );
     assert!(error.is_err(), "{error:?}");
     let other_space = fixture
         .tracking
-        .choose("space-b", &[disable], Some(PREFERENCES));
+        .choose("space-b", &[disable], Some(account_preferences()));
     assert!(
         matches!(other_space, Err(StorageError::TrackingSpaceMismatch { .. })),
         "{other_space:?}"
@@ -574,7 +580,7 @@ fn a_choice_and_its_record_are_saved_together_or_not_at_all() {
     );
     fixture
         .tracking
-        .choose("space-a", &[disable], Some(PREFERENCES))
+        .choose("space-a", &[disable], Some(account_preferences()))
         .expect_err("refused");
 
     assert_eq!(generations(&fixture), [(QUERY, 0), (SNIPPET, 0)]);
@@ -599,12 +605,12 @@ fn a_choice_that_swaps_the_only_kind_keeps_what_is_known() {
     ];
     fixture
         .tracking
-        .choose("space-a", &choices, Some(PREFERENCES))
+        .choose("space-a", &choices, Some(account_preferences()))
         .expect("choose");
 
     assert_eq!(generations(&fixture), [(SNIPPET, 1)]);
     assert_eq!(fixture.tracking.feed_position().expect("position"), 9);
-    assert_eq!(preferences(&fixture), Some(PREFERENCES));
+    assert_eq!(preferences(&fixture), Some(account_preferences()));
 }
 
 #[test]
@@ -614,7 +620,7 @@ fn a_choice_that_turns_everything_off_leaves_nothing() {
     let choices = SyncCollection::ALL.map(|collection| KindChoice::Disable { collection });
     fixture
         .tracking
-        .choose("space-a", &choices, Some(PREFERENCES))
+        .choose("space-a", &choices, Some(account_preferences()))
         .expect("choose");
 
     assert_eq!(fixture.tracking_objects(), 0);
@@ -668,12 +674,12 @@ fn a_sent_commit_of_an_upload_settles_on_an_upgraded_database() {
     finish(&fixture, 2, QUERY);
     fixture
         .tracking
-        .choose("space-a", &[], Some(PREFERENCES))
+        .choose("space-a", &[], Some(account_preferences()))
         .expect("preferences");
 
     assert_eq!(synced(&fixture, "q"), (2, Some(A)));
     assert_eq!(unread(&fixture), ["a"]);
-    assert_eq!(preferences(&fixture), Some(PREFERENCES));
+    assert_eq!(preferences(&fixture), Some(account_preferences()));
 }
 
 #[test]
@@ -766,11 +772,12 @@ fn a_choice_of_an_older_record_is_refused() {
     let fixture = Fixture::enabled();
     fixture
         .tracking
-        .choose("space-a", &[], Some(PREFERENCES))
+        .choose("space-a", &[], Some(account_preferences()))
         .expect("save");
     let older = PreferencesState {
         version: 3,
         digest: B,
+        body: "older".into(),
     };
     let disable = KindChoice::Disable {
         collection: SNIPPET,
@@ -792,7 +799,7 @@ fn a_choice_of_an_older_record_is_refused() {
     assert_eq!(generations(&fixture), [(QUERY, 0), (SNIPPET, 0)]);
     fixture
         .tracking
-        .choose("space-a", &[disable], Some(PREFERENCES))
+        .choose("space-a", &[disable], Some(account_preferences()))
         .expect("the same version");
     assert_eq!(generations(&fixture), [(QUERY, 0)]);
 }
@@ -816,9 +823,10 @@ fn a_choice_cannot_forget_a_kind_that_is_off() {
                 .expect("enable");
         }
 
-        let error = fixture
-            .tracking
-            .choose("space-a", &[enable, forget], Some(PREFERENCES));
+        let error =
+            fixture
+                .tracking
+                .choose("space-a", &[enable, forget], Some(account_preferences()));
 
         assert!(
             matches!(
@@ -903,10 +911,14 @@ fn the_same_version_again_brings_its_digest() {
     assert_eq!(synced(&fixture, "q"), (2, None));
 
     for digest in [A, B] {
-        let saved = PreferencesState { version: 4, digest };
+        let saved = PreferencesState {
+            version: 4,
+            digest,
+            body: "again".into(),
+        };
         fixture
             .tracking
-            .choose("space-a", &[], Some(saved))
+            .choose("space-a", &[], Some(saved.clone()))
             .expect("save");
         assert_eq!(preferences(&fixture), Some(saved));
     }

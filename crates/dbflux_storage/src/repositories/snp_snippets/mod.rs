@@ -40,6 +40,37 @@ pub struct SnippetDraft {
     pub body: String,
 }
 
+impl SnippetDraft {
+    /// The draft as it is stored, or why it cannot be.
+    pub fn validate(&self) -> Result<SnippetDraft, SnippetError> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(SnippetError::EmptyName);
+        }
+
+        let prefix = self.prefix.trim();
+        if prefix.is_empty() {
+            return Err(SnippetError::EmptyPrefix);
+        }
+
+        let language = normalize_language(&self.language);
+        if language.is_empty() {
+            return Err(SnippetError::EmptyLanguage);
+        }
+
+        if self.body.trim().is_empty() {
+            return Err(SnippetError::EmptyBody);
+        }
+
+        Ok(SnippetDraft {
+            name: name.to_string(),
+            prefix: prefix.to_string(),
+            language,
+            body: self.body.clone(),
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SnippetError {
     #[error("a snippet needs a name")]
@@ -111,7 +142,7 @@ impl SnippetRepo {
 
     /// Stores a new user snippet and returns it.
     pub fn insert(&self, draft: &SnippetDraft) -> Result<SnippetRecord, SnippetError> {
-        let draft = validate(draft)?;
+        let draft = draft.validate()?;
         let id = Uuid::now_v7().to_string();
         let now_ms = now_millis();
 
@@ -166,7 +197,7 @@ impl SnippetRepo {
         draft: &SnippetDraft,
         previous: Option<&SnippetRecord>,
     ) -> Result<SnippetRecord, SnippetError> {
-        let draft = validate(draft)?;
+        let draft = draft.validate()?;
         let now_ms = now_millis();
 
         let conn = self.conn.lock().map_err(lock_err)?;
@@ -240,34 +271,6 @@ impl SnippetRepo {
 
 fn normalize_language(language: &str) -> String {
     language.trim().to_lowercase()
-}
-
-pub(crate) fn validate(draft: &SnippetDraft) -> Result<SnippetDraft, SnippetError> {
-    let name = draft.name.trim();
-    if name.is_empty() {
-        return Err(SnippetError::EmptyName);
-    }
-
-    let prefix = draft.prefix.trim();
-    if prefix.is_empty() {
-        return Err(SnippetError::EmptyPrefix);
-    }
-
-    let language = normalize_language(&draft.language);
-    if language.is_empty() {
-        return Err(SnippetError::EmptyLanguage);
-    }
-
-    if draft.body.trim().is_empty() {
-        return Err(SnippetError::EmptyBody);
-    }
-
-    Ok(SnippetDraft {
-        name: name.to_string(),
-        prefix: prefix.to_string(),
-        language,
-        body: draft.body.clone(),
-    })
 }
 
 fn map_write_error(error: rusqlite::Error, draft: &SnippetDraft) -> SnippetError {

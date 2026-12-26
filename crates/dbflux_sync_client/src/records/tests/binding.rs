@@ -30,7 +30,11 @@ fn records_are_read_and_prepared_only_with_the_members_own() {
             .prepare(&mut replica, &mut session, &[put("one", b"1", 0)])
             .map(drop);
 
-        for done in [read, again, prepared] {
+        let id = records
+            .record_id(&mut replica, &mut session, &header("one"))
+            .map(drop);
+
+        for done in [read, again, prepared, id] {
             assert_eq!(done, Err(FlowError::NotMember), "pair {at}");
         }
         assert_eq!(

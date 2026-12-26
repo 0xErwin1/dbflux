@@ -43,8 +43,21 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedItem {
     pub record: Record,
+    /// The version last synced, 0 if never.
+    pub version: i64,
     /// Of the content last synced, `None` at version 0 and if the synced
     /// version is a deletion.
+    pub digest: Option<Digest>,
+}
+
+/// A synced deletion with nothing left to push: the item has no row and no
+/// pending change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteMark {
+    pub collection: SyncCollection,
+    pub record_id: String,
+    pub version: i64,
+    /// Of what the feed holds at `version`, `None` for a deletion.
     pub digest: Option<Digest>,
 }
 
@@ -69,13 +82,14 @@ pub struct EnabledCollection {
     pub first_sync_done: bool,
 }
 
-/// The tracked items and their unsynced changes, as of one moment.
+/// The items, their unsynced changes and delete marks, as of one moment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub items: Vec<TrackedItem>,
     pub pending: Vec<PendingChange>,
+    pub delete_marks: Vec<DeleteMark>,
     /// The prefixes the built-in snippets hold, which an incoming snippet has
-    /// to know. Empty while snippets are not tracked.
+    /// to know. Empty while snippets are neither tracked nor previewed.
     pub built_ins: Vec<BuiltInPrefix>,
 }
 
@@ -208,12 +222,58 @@ pub(super) fn read_tracked(
         id = definition.id_column,
     );
 
-    select(conn, collection, ", digest", &state, |row, record| {
+    select(
+        conn,
+        collection,
+        ", digest, synced_version",
+        &state,
+        |row, record| {
+            Ok(TrackedItem {
+                record,
+                digest: row.get(5)?,
+                version: row.get::<_, Option<i64>>(6)?.unwrap_or_default(),
+            })
+        },
+    )
+}
+
+/// The items of a collection that is off, as enabling it would give them.
+pub(super) fn read_untracked(
+    conn: &Connection,
+    collection: SyncCollection,
+) -> Result<Vec<TrackedItem>, StorageError> {
+    select(conn, collection, "", "", |_, record| {
         Ok(TrackedItem {
             record,
-            digest: row.get(5)?,
+            version: 0,
+            digest: None,
         })
     })
+}
+
+pub(super) fn read_delete_marks(
+    conn: &Connection,
+    collection: SyncCollection,
+) -> Result<Vec<DeleteMark>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT record_id, synced_version, digest FROM syn_records
+         WHERE space_id = (SELECT space_id FROM syn_meta)
+           AND collection = ?1 AND deleted = 1 AND dirty = 0
+         ORDER BY record_id",
+    )?;
+
+    let marks = statement
+        .query_map([collection.name()], |row| {
+            Ok(DeleteMark {
+                collection,
+                record_id: row.get(0)?,
+                version: row.get(1)?,
+                digest: row.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(marks)
 }
 
 /// The items of `collection`, each mapped from its record and its row, which

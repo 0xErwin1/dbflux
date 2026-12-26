@@ -9,7 +9,7 @@ use super::{
     Digest, EnabledCollection, RecordContent, RemoteBatch, RemoteOp, SyncCollection, unread,
 };
 use crate::error::StorageError;
-use crate::repositories::snp_snippets::{SnippetDraft, now_millis, validate};
+use crate::repositories::snp_snippets::{SnippetDraft, now_millis};
 
 pub(super) fn batch(conn: &Connection, batch: &RemoteBatch) -> Result<(), StorageError> {
     check(conn, batch)?;
@@ -434,7 +434,9 @@ fn store_snippet(conn: &Connection, id: &str, draft: &SnippetDraft) -> Result<()
 }
 
 fn storable(id: &str, draft: &SnippetDraft) -> Result<SnippetDraft, StorageError> {
-    validate(draft).map_err(|error| StorageError::Data(format!("snippet {id}: {error}")))
+    draft
+        .validate()
+        .map_err(|error| StorageError::Data(format!("snippet {id}: {error}")))
 }
 
 fn require_free_prefix(

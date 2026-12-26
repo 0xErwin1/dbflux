@@ -417,7 +417,7 @@ fn a_snapshot_gives_the_built_in_prefixes_while_snippets_are_tracked() {
         .enable("space-a", QUERY, 0)
         .expect("enable");
     assert_eq!(
-        fixture.tracking.snapshot().expect("snapshot").built_ins,
+        fixture.tracking.snapshot(&[]).expect("snapshot").built_ins,
         Vec::new()
     );
 
@@ -425,7 +425,7 @@ fn a_snapshot_gives_the_built_in_prefixes_while_snippets_are_tracked() {
         .tracking
         .enable("space-a", SNIPPET, 0)
         .expect("enable");
-    let built_ins = fixture.tracking.snapshot().expect("snapshot").built_ins;
+    let built_ins = fixture.tracking.snapshot(&[]).expect("snapshot").built_ins;
 
     let mut expected: Vec<_> = fixture
         .snippets

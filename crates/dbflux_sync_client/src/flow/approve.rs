@@ -146,11 +146,20 @@ impl CompareRequest {
     /// after this one ended stays.
     pub fn codes_differ(self) -> Result<Option<DeviceId>, FlowError> {
         let request_id = self.enrollment.request_id();
+        let end = |saved: &mut Saved| {
+            if saved.approvals_ended != self.ended {
+                return None;
+            }
+            saved.end_approval(|approval| approval.request_id == request_id)
+        };
+        // Nothing is saved when there is nothing to end, so that a failing
+        // store does not ask the person to try again for no reason.
+        if end(&mut self.host.saved_for(self.member)?).is_none() {
+            return Ok(None);
+        }
         let mut device = None;
         self.host.update_member(self.member, |saved| {
-            if saved.approvals_ended == self.ended {
-                device = saved.end_approval(|approval| approval.request_id == request_id);
-            }
+            device = end(saved);
             Ok(())
         })?;
 
