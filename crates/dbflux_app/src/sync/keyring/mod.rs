@@ -90,33 +90,35 @@ impl SystemKeyring {
     fn store_in(&self, account: &str, secret: &str) -> Result<(), KeyringError> {
         let secret = Zeroizing::new(secret.to_owned());
 
-        self.call(account, move |entry| entry.set_password(&secret))
+        self.call(account, move |entry| {
+            entry.set_password(&secret).map_err(keyring_error)
+        })
     }
 
     fn load_from(&self, account: &str) -> Result<Zeroizing<String>, KeyringError> {
-        self.call(account, |entry| entry.get_password().map(Zeroizing::new))
+        self.call(account, read)
     }
 
     fn delete_from(&self, account: &str) -> Result<(), KeyringError> {
         self.call(account, |entry| {
-            entry.delete_credential()?;
+            entry.delete_credential().map_err(keyring_error)?;
 
             // On macOS a delete that the keychain refuses also says that it worked.
-            Ok(entry.get_password().map(Zeroizing::new))
-        })
-        .and_then(|left| match left {
-            Err(keyring::Error::NoEntry) => Ok(()),
-            Ok(_) => Err(KeyringError::Failed),
-            Err(error) => Err(keyring_error(error)),
+            match read(entry) {
+                Err(KeyringError::NotFound) => Ok(()),
+                Err(error) => Err(error),
+                Ok(_) => Err(KeyringError::Failed),
+            }
         })
     }
 
     /// Runs `call` on the entry of `account`, on a thread of its own, and waits
-    /// for it until the bound.
+    /// for it until the bound. What `call` returns is dropped unseen when nobody
+    /// waits any more, so it must clear itself.
     fn call<T: Send + 'static>(
         &self,
         account: &str,
-        call: impl FnOnce(&keyring::Entry) -> keyring::Result<T> + Send + 'static,
+        call: impl FnOnce(&keyring::Entry) -> Result<T, KeyringError> + Send + 'static,
     ) -> Result<T, KeyringError> {
         let started = Instant::now();
         let turn = Turn::take(&self.turn, self.bound).ok_or(KeyringError::Locked)?;
@@ -137,7 +139,7 @@ impl SystemKeyring {
                             return Err(KeyringError::Unavailable);
                         }
 
-                        call(&entry).map_err(keyring_error)
+                        call(&entry)
                     });
 
                 if sender.send(outcome).is_err() {
@@ -177,9 +179,20 @@ impl Keyring for SystemKeyring {
     }
 }
 
+fn read(entry: &keyring::Entry) -> Result<Zeroizing<String>, KeyringError> {
+    entry
+        .get_password()
+        .map(Zeroizing::new)
+        .map_err(keyring_error)
+}
+
 fn keyring_error(error: keyring::Error) -> KeyringError {
     match error {
         keyring::Error::NoEntry => KeyringError::NotFound,
+        // On macOS it is a keychain that is missing, invalid or read-only.
+        keyring::Error::NoStorageAccess(_) if cfg!(target_os = "macos") => {
+            KeyringError::Unavailable
+        }
         keyring::Error::NoStorageAccess(_) => KeyringError::Locked,
         keyring::Error::PlatformFailure(_) => KeyringError::Unavailable,
         // This one carries what was read.

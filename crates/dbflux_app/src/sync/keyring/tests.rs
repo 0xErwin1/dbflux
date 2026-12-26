@@ -191,9 +191,14 @@ fn a_delete_that_leaves_the_entry_is_no_success() {
 
 #[test]
 fn maps_each_error_of_the_keyring() {
+    let no_access = match cfg!(target_os = "macos") {
+        true => KeyringError::Unavailable,
+        false => KeyringError::Locked,
+    };
+
     for (answer, expected) in [
         (Answer::NoEntry, KeyringError::NotFound),
-        (Answer::NoStorageAccess, KeyringError::Locked),
+        (Answer::NoStorageAccess, no_access),
         (Answer::PlatformFailure, KeyringError::Unavailable),
         (Answer::BadEncoding, KeyringError::Failed),
         (Answer::TooLong, KeyringError::Failed),
