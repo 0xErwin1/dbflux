@@ -25,6 +25,7 @@ pub mod proxy;
 pub mod remote_dashboard_cache;
 pub mod rpc_services;
 pub mod secret_provider_registry;
+pub mod sync;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 pub mod updates;
