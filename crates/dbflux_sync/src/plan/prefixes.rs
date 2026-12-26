@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use dbflux_storage::{RecordContent, RemoteOp, SnippetDraft};
+use dbflux_storage::{RecordContent, RemoteOp, SnippetDraft, SyncCollection};
 
 use super::{Notice, items::Planner};
 
@@ -31,9 +31,12 @@ pub(super) fn resolve<F: FnMut() -> String>(planner: &mut Planner<'_, F>) {
         .iter()
         .map(|built_in| (built_in.language.clone(), built_in.prefix.clone()))
         .collect();
-    let mut taken = untouched(planner, &here);
-    let mut wanted = built_ins.clone();
-    wanted.extend(
+    let mut slots = Slots {
+        taken: untouched(planner, &here),
+        wanted: built_ins,
+        next: HashMap::new(),
+    };
+    slots.wanted.extend(
         planner
             .puts
             .iter()
@@ -60,7 +63,7 @@ pub(super) fn resolve<F: FnMut() -> String>(planner: &mut Planner<'_, F>) {
 
     for put in &mut planner.puts {
         if let RecordContent::Snippet(snippet) = &mut put.content
-            && let Some(notice) = claim(&put.id, snippet, &mut taken, &wanted)
+            && let Some(notice) = slots.claim(&put.id, snippet)
         {
             put.upload = true;
             planner.notices.push(notice);
@@ -68,7 +71,7 @@ pub(super) fn resolve<F: FnMut() -> String>(planner: &mut Planner<'_, F>) {
     }
     for add in &mut planner.adds {
         if let RecordContent::Snippet(snippet) = &mut add.content
-            && let Some(notice) = claim(&add.id, snippet, &mut taken, &wanted)
+            && let Some(notice) = slots.claim(&add.id, snippet)
         {
             planner.notices.push(notice);
         }
@@ -76,14 +79,16 @@ pub(super) fn resolve<F: FnMut() -> String>(planner: &mut Planner<'_, F>) {
 
     // Storage checks a built-in's new prefix against what is stored before the
     // batch, so it cannot be one that the batch frees.
-    wanted.extend(here.iter().map(|(_, snippet)| slot(snippet)));
+    slots
+        .wanted
+        .extend(here.iter().map(|(_, snippet)| slot(snippet)));
     for built_in in &snapshot.built_ins {
         let held = (built_in.language.clone(), built_in.prefix.clone());
-        if !taken.contains(&held) {
+        if !slots.taken.contains(&held) {
             continue;
         }
-        let to = free(&held, &taken, &wanted);
-        taken.insert((held.0, to.clone()));
+        let to = slots.free(&held);
+        slots.taken.insert((held.0.clone(), to.clone()));
         planner.operations.push(RemoteOp::RenameBuiltIn {
             id: built_in.id.clone(),
             prefix: to.clone(),
@@ -101,6 +106,7 @@ fn untouched<F>(planner: &Planner<'_, F>, here: &[(&str, &SnippetDraft)]) -> Has
     let written: HashSet<&str> = planner
         .puts
         .iter()
+        .filter(|put| matches!(put.content, RecordContent::Snippet(_)))
         .flat_map(|put| [Some(put.id.as_str()), put.held_by.as_deref()])
         .flatten()
         .chain(
@@ -108,7 +114,11 @@ fn untouched<F>(planner: &Planner<'_, F>, here: &[(&str, &SnippetDraft)]) -> Has
                 .operations
                 .iter()
                 .filter_map(|operation| match operation {
-                    RemoteOp::Delete { id, .. } => Some(id.as_str()),
+                    RemoteOp::Delete {
+                        collection: SyncCollection::Snippet,
+                        id,
+                        ..
+                    } => Some(id.as_str()),
                     _ => None,
                 }),
         )
@@ -120,36 +130,43 @@ fn untouched<F>(planner: &Planner<'_, F>, here: &[(&str, &SnippetDraft)]) -> Has
         .collect()
 }
 
-/// Takes the prefix of `snippet`, or the first free one after it.
-fn claim(
-    id: &str,
-    snippet: &mut SnippetDraft,
-    taken: &mut HashSet<Slot>,
-    wanted: &HashSet<Slot>,
-) -> Option<Notice> {
-    if taken.insert(slot(snippet)) {
-        return None;
-    }
-
-    let to = free(&slot(snippet), taken, wanted);
-    let from = std::mem::replace(&mut snippet.prefix, to.clone());
-    taken.insert(slot(snippet));
-
-    Some(Notice::PrefixRenamed {
-        id: id.to_string(),
-        from,
-        to,
-    })
+/// The prefixes in use once the batch is applied, as far as it is known.
+struct Slots {
+    taken: HashSet<Slot>,
+    /// What a new suffix has to avoid too.
+    wanted: HashSet<Slot>,
+    /// The first suffix not yet tried of each prefix: the sets only grow.
+    next: HashMap<Slot, u64>,
 }
 
-/// The first of `p-2`, `p-3`... that is in neither set.
-fn free((language, prefix): &Slot, taken: &HashSet<Slot>, wanted: &HashSet<Slot>) -> String {
-    let mut number: u64 = 2;
-    loop {
-        let candidate = (language.clone(), format!("{prefix}-{number}"));
-        if !taken.contains(&candidate) && !wanted.contains(&candidate) {
-            return candidate.1;
+impl Slots {
+    /// Takes the prefix of `snippet`, or the first free one after it.
+    fn claim(&mut self, id: &str, snippet: &mut SnippetDraft) -> Option<Notice> {
+        let held = slot(snippet);
+        if self.taken.insert(held.clone()) {
+            return None;
         }
-        number += 1;
+
+        let to = self.free(&held);
+        let from = std::mem::replace(&mut snippet.prefix, to.clone());
+        self.taken.insert(slot(snippet));
+
+        Some(Notice::PrefixRenamed {
+            id: id.to_string(),
+            from,
+            to,
+        })
+    }
+
+    /// The first of `p-2`, `p-3`... that is in neither set.
+    fn free(&mut self, held: &Slot) -> String {
+        let number = self.next.entry(held.clone()).or_insert(2);
+        loop {
+            let candidate = (held.0.clone(), format!("{}-{number}", held.1));
+            *number += 1;
+            if !self.taken.contains(&candidate) && !self.wanted.contains(&candidate) {
+                return candidate.1;
+            }
+        }
     }
 }

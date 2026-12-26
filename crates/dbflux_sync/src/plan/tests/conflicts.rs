@@ -395,6 +395,7 @@ fn a_first_sync_is_counted_and_a_preview_needs_no_tracking() {
             records: &records,
             unread: &[],
             position: 4,
+            choice_understood: true,
         },
         &Local {
             snapshot: &snapshot,
@@ -458,4 +459,133 @@ fn an_item_that_was_synced_is_never_taken_over_nor_counted_as_new() {
         ..FirstSyncCounts::default()
     };
     assert_eq!(plan.first_sync[0], (QUERY, added_here));
+}
+
+/// `in` arrives with the prefix of `own`, so it is renamed here and not up yet.
+fn renamed_by_sync(prefix: &str) -> Device {
+    let mut device = Device::on();
+    device.synced("own", 1, snippet_content("own", prefix, "mine"));
+    device.pull(&[record("in", 1, &snippet_body("in", prefix, "v1"))]);
+    assert_eq!(device.prefixes()["in"], format!("{prefix}-2"));
+    device
+}
+
+#[test]
+fn a_newer_version_is_written_over_a_rename_made_by_sync() {
+    let mut device = renamed_by_sync("p");
+
+    let plan = device.pull(&[record("in", 2, &snippet_body("in", "p", "v2"))]);
+
+    assert_eq!(device.prefixes().len(), 2, "nobody edited `in` here");
+    assert_eq!(device.prefixes()["in"], "p-2");
+    assert!(device.dirty(SNIPPET, "in"));
+    assert!(matches!(plan.notices[..], [Notice::PrefixRenamed { .. }]));
+}
+
+#[test]
+fn a_deletion_deletes_a_snippet_that_only_sync_renamed() {
+    let mut device = renamed_by_sync("p");
+
+    let plan = device.pull(&[tombstone(SNIPPET, "in", 2)]);
+
+    assert!(!device.prefixes().contains_key("in"));
+    assert!(plan.notices.is_empty());
+    assert!(!device.dirty(SNIPPET, "in"));
+}
+
+#[test]
+fn a_suffix_on_a_suffix_is_a_rename_by_sync_too() {
+    let mut device = renamed_by_sync("p-2");
+
+    device.pull(&[record("in", 2, &snippet_body("in", "q", "v2"))]);
+
+    assert_eq!(device.prefixes().len(), 2);
+    assert_eq!(device.prefixes()["in"], "q");
+    assert!(!device.dirty(SNIPPET, "in"));
+}
+
+#[test]
+fn a_snippet_the_person_edited_or_renamed_is_not_a_rename_by_sync() {
+    // The body as well as the prefix.
+    let mut device = renamed_by_sync("p");
+    device.sql(
+        "UPDATE snp_snippets SET body = 'edited' WHERE id = 'in'",
+        &[],
+    );
+    device.pull(&[record("in", 2, &snippet_body("in", "p", "v2"))]);
+    assert_eq!(device.prefixes().len(), 3);
+
+    // A prefix that had its suffix from the start, taken off by the person.
+    let mut device = Device::on();
+    device.synced("x", 1, snippet_content("s", "a-2", "b"));
+    device.sql("UPDATE snp_snippets SET prefix = 'a' WHERE id = 'x'", &[]);
+    device.pull(&[tombstone(SNIPPET, "x", 2)]);
+    assert_eq!(device.prefixes()["x"], "a");
+
+    // Suffixes that sync never gives.
+    for typed in ["p-1", "p-02", "p-x", "p-"] {
+        let mut device = Device::on();
+        device.synced("x", 1, snippet_content("s", "p", "b"));
+        device.sql("UPDATE snp_snippets SET prefix = ?1", &[typed]);
+        device.pull(&[tombstone(SNIPPET, "x", 2)]);
+        assert_eq!(device.prefixes()["x"], typed);
+    }
+}
+
+#[test]
+fn a_query_with_the_id_of_a_snippet_does_not_free_its_prefix() {
+    let mut device = Device::on();
+    device.synced("same", 1, snippet_content("s", "p", "a"));
+
+    device.pull(&[
+        record("same", 1, &query_body("n", "q")),
+        record("in", 1, &snippet_body("in", "p", "x")),
+    ]);
+
+    assert_eq!(device.prefixes()["in"], "p-2");
+}
+
+#[test]
+fn a_prefix_is_unique_in_its_language_only() {
+    let mut device = Device::on();
+    device.sql(
+        "INSERT INTO snp_snippets (id, name, prefix, language, body, created_at, updated_at)
+         VALUES ('own', 'o', 'p', 'lua', 'b', 0, 0)",
+        &[],
+    );
+
+    let plan = device.pull(&[record("in", 1, &snippet_body("in", "p", "x"))]);
+
+    assert_eq!(device.prefixes()["in"], "p");
+    assert!(plan.notices.is_empty());
+}
+
+#[test]
+fn a_suffix_leaves_alone_the_prefix_a_conflict_copy_keeps() {
+    let mut device = Device::on();
+    device.synced("own", 1, snippet_content("o", "p", "mine"));
+    device.synced("x", 1, snippet_content("s", "p-2", "a"));
+    device.sql("UPDATE snp_snippets SET body = 'b' WHERE id = 'x'", &[]);
+
+    device.pull(&[
+        record("in", 1, &snippet_body("in", "p", "y")),
+        record("x", 2, &snippet_body("s", "q", "c")),
+    ]);
+
+    assert_eq!(device.prefixes()["laptop-1"], "p-2");
+    assert_eq!(device.prefixes()["in"], "p-3");
+}
+
+#[test]
+fn an_equal_item_that_takes_an_id_keeps_its_prefix() {
+    let mut device = Device::first_sync();
+    device.snippet("local", "s", "p", "body");
+
+    device.pull(&[
+        record("a", 1, &snippet_body("other", "p", "x")),
+        record("z", 1, &snippet_body("s", "p", "body")),
+    ]);
+
+    assert_eq!(device.prefixes()["z"], "p");
+    assert_eq!(device.prefixes()["a"], "p-2");
 }

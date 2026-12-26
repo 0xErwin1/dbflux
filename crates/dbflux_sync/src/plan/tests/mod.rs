@@ -18,6 +18,7 @@ use crate::choice::{KindPreference, KindStep, Preferences};
 mod choice;
 mod conflicts;
 mod property;
+mod simulation;
 mod table;
 
 pub(super) const SPACE: &str = "space-a";
@@ -92,6 +93,44 @@ pub(super) fn record_of(collection: &str, id: &str) -> String {
     record_id(collection, id).to_string()
 }
 
+/// A deterministic generator (xorshift).
+pub(super) struct Dice(pub(super) u64);
+
+impl Dice {
+    pub(super) fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 11) % limit as u64) as usize
+    }
+
+    pub(super) fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    pub(super) fn one<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len())]
+    }
+}
+
+/// Empties a device, so that one database serves many cases.
+pub(super) fn reset(device: &Device) {
+    for collection in SyncCollection::ALL {
+        device.tracking.disable(collection).expect("disable");
+    }
+    device.sql("DELETE FROM st_saved_queries", &[]);
+    device.sql("DELETE FROM snp_snippets", &[]);
+}
+
+/// Every item of a device, tracked or not.
+pub(super) fn contents(device: &Device) -> BTreeMap<(SyncCollection, String), RecordContent> {
+    SyncCollection::ALL
+        .into_iter()
+        .flat_map(|kind| device.tracking.rows(kind).expect("rows"))
+        .map(|row| ((row.content.collection(), row.id), row.content))
+        .collect()
+}
+
 /// One installation, on its own database.
 pub(super) struct Device {
     pub(super) runtime: StorageRuntime,
@@ -135,9 +174,13 @@ impl Device {
     }
 
     pub(super) fn finish_first_sync(&self) {
+        let enabled = self.tracking.enabled().expect("enabled");
         self.apply(&RemoteBatch {
             space_id: SPACE.into(),
-            first_sync_done: SyncCollection::ALL.to_vec(),
+            first_sync_done: enabled
+                .iter()
+                .map(|kind| (kind.collection, kind.generation))
+                .collect(),
             ..RemoteBatch::default()
         });
     }
@@ -210,6 +253,16 @@ impl Device {
     }
 
     pub(super) fn plan_of(&mut self, records: &[Record], unread: &[Unread], position: u64) -> Plan {
+        self.plan_with(records, unread, position, true)
+    }
+
+    pub(super) fn plan_with(
+        &mut self,
+        records: &[Record],
+        unread: &[Unread],
+        position: u64,
+        choice_understood: bool,
+    ) -> Plan {
         let snapshot = self.snapshot();
         let enabled = self.tracking.enabled().expect("enabled");
         let preferences = self.tracking.preferences().expect("preferences");
@@ -234,6 +287,7 @@ impl Device {
                 records,
                 unread,
                 position,
+                choice_understood,
             },
             &Local {
                 snapshot: &snapshot,

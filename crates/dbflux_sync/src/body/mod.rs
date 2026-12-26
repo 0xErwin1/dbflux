@@ -75,7 +75,9 @@ impl Body {
         check_header(collection, format)?;
 
         let body = if collection == PREFERENCES {
-            strict(bytes).map(Self::Preferences)
+            strict(bytes)
+                .filter(Preferences::has_valid_counters)
+                .map(Self::Preferences)
         } else if collection == SyncCollection::SavedSqlQuery.name() {
             strict(bytes).map(|query: SavedQueryBody<'static>| {
                 Self::Item(RecordContent::SavedSqlQuery(SavedQueryContent {
@@ -146,11 +148,14 @@ fn strict<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 }
 
 /// Only what storage keeps unchanged: it trims these fields, lowercases the
-/// language and refuses empty ones, with a check it does not make public.
+/// language and refuses empty ones, with a check it does not make public. A
+/// prefix that begins with a control character is refused too: storage parks
+/// prefixes under one while it applies a batch.
 fn snippet(snippet: SnippetBody<'static>) -> Option<Body> {
     let trimmed = |field: &str| !field.is_empty() && field.trim() == field;
     let storable = trimmed(&snippet.name)
         && trimmed(&snippet.prefix)
+        && !snippet.prefix.starts_with(char::is_control)
         && trimmed(&snippet.language)
         && snippet.language.to_lowercase() == snippet.language
         && !snippet.body.trim().is_empty();

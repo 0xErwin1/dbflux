@@ -1,7 +1,7 @@
 //! The table of [`super::plan`], one incoming item at a time, and the equal
 //! items of a first sync.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use dbflux_storage::{
     Digest, EnabledCollection, PendingChange, RecordContent, RecordState, RemoteOp, SyncCollection,
@@ -12,6 +12,9 @@ use super::{FirstSyncCounts, Local, Notice, read::Version};
 use crate::body::Body;
 
 type Key = (SyncCollection, String);
+
+/// What two items with other ids are one by.
+type Sameness = (SyncCollection, [String; 4]);
 
 /// An item to store as the feed has it.
 pub(super) struct Put {
@@ -43,10 +46,12 @@ pub(super) struct Planned {
 pub(super) struct Planner<'a, F> {
     pub(super) local: &'a Local<'a>,
     kinds: &'a [EnabledCollection],
-    choice_unreadable: bool,
     new_id: F,
     here: BTreeMap<(SyncCollection, &'a str), &'a TrackedItem>,
     pending: HashMap<(SyncCollection, &'a str), &'a PendingChange>,
+    /// The items a first sync can give an id of the account to, in the order of
+    /// their ids.
+    equal: HashMap<Sameness, VecDeque<&'a str>>,
     /// Local items that an incoming record has taken over.
     taken: HashSet<(SyncCollection, &'a str)>,
     pub(super) puts: Vec<Put>,
@@ -59,12 +64,7 @@ pub(super) struct Planner<'a, F> {
 }
 
 impl<'a, F: FnMut() -> String> Planner<'a, F> {
-    pub(super) fn new(
-        local: &'a Local<'a>,
-        kinds: &'a [EnabledCollection],
-        choice_unreadable: bool,
-        new_id: F,
-    ) -> Self {
+    pub(super) fn new(local: &'a Local<'a>, kinds: &'a [EnabledCollection], new_id: F) -> Self {
         let here = local
             .snapshot
             .items
@@ -89,10 +89,10 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         Self {
             local,
             kinds,
-            choice_unreadable,
             new_id,
             here,
             pending,
+            equal: HashMap::new(),
             taken: HashSet::new(),
             puts: Vec::new(),
             adds: Vec::new(),
@@ -107,6 +107,8 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         &mut self,
         incoming: &BTreeMap<Key, Version>,
     ) -> Result<(), serde_json::Error> {
+        self.index_equal_items(incoming);
+
         for (key, version) in incoming {
             if !self.kinds.iter().any(|kind| kind.collection == key.0) {
                 continue;
@@ -123,7 +125,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
                     self.raise(key, version.version, Some(*digest));
                 }
                 Some((content, digest)) => {
-                    self.content(incoming, key, state, version.version, content, *digest)?;
+                    self.content(key, state, version.version, content, *digest)?;
                 }
                 None => self.deletion(key, state, version.version)?,
             }
@@ -134,7 +136,6 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
 
     fn content(
         &mut self,
-        incoming: &BTreeMap<Key, Version>,
         key: &Key,
         state: Option<RecordState>,
         version: i64,
@@ -151,7 +152,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             held_by: None,
         };
         let Some(here) = self.content_of(collection, id) else {
-            self.new_here(incoming, &mut put);
+            self.new_here(&mut put);
             self.puts.push(put);
             return Ok(());
         };
@@ -163,7 +164,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
 
         if here_digest == digest {
             self.count(collection, |counts| counts.equal += 1);
-        } else if !clean && synced != Some(here_digest) {
+        } else if !clean && !is_unedited(here, synced)? {
             self.conflict(id, here);
         }
         put.held_by = Some(put.id.clone());
@@ -174,11 +175,11 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
 
     /// No item has the id of `put`: it is either new or equal to one that was
     /// never synced.
-    fn new_here(&mut self, incoming: &BTreeMap<Key, Version>, put: &mut Put) {
+    fn new_here(&mut self, put: &mut Put) {
         let collection = put.content.collection();
         let was_deleted_here = self.resolve(collection, &put.id);
 
-        if let Some(local_id) = self.equal_item(incoming, &put.content) {
+        if let Some(local_id) = self.equal_item(&put.content) {
             self.taken.insert((collection, local_id));
             self.resolve(collection, local_id);
             self.count(collection, |counts| counts.equal += 1);
@@ -201,29 +202,27 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         }
     }
 
-    /// The first item by id that was never synced, has no record of its own in
-    /// `incoming` and holds what `content` holds, during a first sync.
-    fn equal_item(
-        &self,
-        incoming: &BTreeMap<Key, Version>,
-        content: &RecordContent,
-    ) -> Option<&'a str> {
-        let collection = content.collection();
-        if !self.counts.contains_key(&collection) {
-            return None;
+    /// Of the items never synced that have no record of their own in
+    /// `incoming`, in the kinds whose first sync is not finished.
+    fn index_equal_items(&mut self, incoming: &BTreeMap<Key, Version>) {
+        let mut equal: HashMap<Sameness, VecDeque<&'a str>> = HashMap::new();
+        for ((collection, id), item) in &self.here {
+            if self.counts.contains_key(collection)
+                && self.never_synced(*collection, id)
+                && !incoming.contains_key(&(*collection, (*id).to_string()))
+            {
+                equal
+                    .entry(sameness(&item.record.content))
+                    .or_default()
+                    .push_back(id);
+            }
         }
+        self.equal = equal;
+    }
 
-        self.here
-            .iter()
-            .filter(|((kind, _), item)| {
-                *kind == collection && is_same_item(&item.record.content, content)
-            })
-            .map(|((_, id), _)| *id)
-            .find(|id| {
-                self.never_synced(collection, id)
-                    && !self.taken.contains(&(collection, *id))
-                    && !incoming.contains_key(&(collection, (*id).to_string()))
-            })
+    /// The first item by id that holds what `content` holds and is still free.
+    fn equal_item(&mut self, content: &RecordContent) -> Option<&'a str> {
+        self.equal.get_mut(&sameness(content))?.pop_front()
     }
 
     /// Of an item that is here.
@@ -294,10 +293,10 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             }
             Some(_) if state.synced_version == 0 => self.raise(key, version, None),
             Some(here) => {
-                let edited = self.pending.contains_key(&(collection, id))
-                    && synced != Some(Body::Item(here.clone()).digest()?);
+                let edited =
+                    self.pending.contains_key(&(collection, id)) && !is_unedited(here, synced)?;
 
-                if edited || self.choice_unreadable {
+                if edited {
                     self.notices.push(Notice::KeptOverDeletion {
                         collection,
                         id: id.to_string(),
@@ -393,12 +392,51 @@ fn name_of(content: &RecordContent) -> &str {
     }
 }
 
-/// Whether two items with other ids are one for a first sync.
-fn is_same_item(here: &RecordContent, incoming: &RecordContent) -> bool {
-    match (here, incoming) {
-        (RecordContent::SavedSqlQuery(here), RecordContent::SavedSqlQuery(incoming)) => {
-            here.name == incoming.name && here.sql == incoming.sql
+fn sameness(content: &RecordContent) -> Sameness {
+    let fields = match content {
+        RecordContent::SavedSqlQuery(query) => {
+            [query.name.as_str(), &query.sql, "", ""].map(str::to_string)
         }
-        _ => here == incoming,
+        RecordContent::Snippet(snippet) => [
+            &snippet.name,
+            &snippet.prefix,
+            &snippet.language,
+            &snippet.body,
+        ]
+        .map(Clone::clone),
+    };
+
+    (content.collection(), fields)
+}
+
+/// Whether `here` is what was last synced, apart from a prefix that sync gave
+/// it. Sync only adds one suffix to what the feed holds.
+fn is_unedited(here: &RecordContent, synced: Option<Digest>) -> Result<bool, serde_json::Error> {
+    let Some(synced) = synced else {
+        return Ok(false);
+    };
+    if Body::Item(here.clone()).digest()? == synced {
+        return Ok(true);
     }
+
+    Ok(match without_suffix(here) {
+        Some(content) => Body::Item(content).digest()? == synced,
+        None => false,
+    })
+}
+
+/// The snippet with the `-N` taken off its prefix, for an `N` that sync gives.
+fn without_suffix(content: &RecordContent) -> Option<RecordContent> {
+    let RecordContent::Snippet(snippet) = content else {
+        return None;
+    };
+    let (prefix, suffix) = snippet.prefix.rsplit_once('-')?;
+    let number: u64 = suffix.parse().ok()?;
+    if number < 2 || number.to_string() != suffix {
+        return None;
+    }
+
+    let mut snippet = snippet.clone();
+    snippet.prefix = prefix.to_string();
+    Some(RecordContent::Snippet(snippet))
 }

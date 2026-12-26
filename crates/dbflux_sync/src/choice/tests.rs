@@ -48,18 +48,14 @@ fn each_state_of_a_kind_here_against_the_account() {
             (true, 1),
             Some(KindStep::FirstSync { generation: 1 }),
         ),
-        (
-            Some((1, true)),
-            (true, 2),
-            Some(KindStep::Forget { generation: 2 }),
-        ),
-        (
-            Some((1, false)),
-            (true, 2),
-            Some(KindStep::Forget { generation: 2 }),
-        ),
+        // A newer counter: off first, and a first sync once it is off.
+        (Some((1, true)), (true, 2), Some(KindStep::TurnOff)),
+        (Some((1, false)), (true, 2), Some(KindStep::TurnOff)),
         // A counter this device is ahead of: its own change is not up yet.
         (Some((2, true)), (true, 1), None),
+        (Some((2, false)), (true, 1), None),
+        (Some((2, true)), (false, 1), None),
+        (Some((2, false)), (false, 1), None),
     ];
 
     for (state, (on, generation), expected) in cases {

@@ -11,6 +11,8 @@ enum Here {
     Back,
     Deleted,
     NeverSynced,
+    /// Made and deleted before it ever went up.
+    DeletedNew,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31,7 +33,7 @@ type Outcome = (
     &'static str,
 );
 
-const HERE: [Here; 7] = [
+const HERE: [Here; 8] = [
     Here::NoItem,
     Here::Gone,
     Here::Clean,
@@ -39,6 +41,7 @@ const HERE: [Here; 7] = [
     Here::Back,
     Here::Deleted,
     Here::NeverSynced,
+    Here::DeletedNew,
 ];
 
 const FEED: [Feed; 5] = [
@@ -52,7 +55,7 @@ const FEED: [Feed; 5] = [
 /// One row for each of `HERE`, one column for each of `FEED`. The content last
 /// synced is `a`, an edit makes it `b`, another device writes `c`.
 #[rustfmt::skip]
-const TABLE: [[Outcome; 5]; 7] = {
+const TABLE: [[Outcome; 5]; 8] = {
     const N: Option<&str> = None;
     const A: Option<&str> = Some("a");
     const B: Option<&str> = Some("b");
@@ -72,6 +75,8 @@ const TABLE: [[Outcome; 5]; 7] = {
         [(N, N, true, "raise"), (N, N, true, "raise"), (C, N, false, "put"), (N, N, false, "delete"), (N, N, true, "")],
         // NeverSynced: any version is newer.
         [(A, N, false, "put"), (A, N, false, "put"), (C, A, false, "add put"), (A, N, true, "raise"), (C, A, false, "add put")],
+        // DeletedNew: any version is newer.
+        [(A, N, false, "put"), (A, N, false, "put"), (C, N, false, "put"), (N, N, false, "delete"), (C, N, false, "put")],
     ]
 };
 
@@ -108,6 +113,10 @@ fn here(state: Here) -> Device {
             device.delete_query("x");
         }
         Here::NeverSynced => device.query("x", "n", "a"),
+        Here::DeletedNew => {
+            device.query("x", "n", "a");
+            device.delete_query("x");
+        }
     }
 
     device

@@ -22,8 +22,6 @@ pub(super) struct Version {
 pub(super) struct Read {
     pub(super) items: BTreeMap<(SyncCollection, String), Version>,
     pub(super) preferences: Option<(i64, Preferences, Digest)>,
-    /// The preferences record is here and is not understood.
-    pub(super) choice_unreadable: bool,
     pub(super) unread: Vec<String>,
     pub(super) settled: Vec<String>,
     pub(super) notices: Vec<Notice>,
@@ -56,15 +54,21 @@ pub(super) fn read(
         }
     }
 
+    let choice_understood = incoming.choice_understood
+        && latest
+            .get(&(PREFERENCES, PREFERENCES_ID))
+            .is_none_or(|record| decode(PREFERENCES, PREFERENCES_ID, record, snapshot).is_ok());
+
     for ((collection, id), record) in latest {
         let record_id = record.record_id.to_string();
         match decode(collection, id, record, snapshot) {
+            // A deletion may come from a kind turned off: it is asked for again.
+            Ok(None) if !choice_understood => read.unread.push(record_id),
             Ok(body) => {
                 read.settled.push(record_id);
                 keep(&mut read, id, signed(record.version), collection, body)?;
             }
             Err(why) => {
-                read.choice_unreadable |= collection == PREFERENCES && id == PREFERENCES_ID;
                 read.unread.push(record_id.clone());
                 read.notices.push(Notice::NotUnderstood { record_id, why });
             }

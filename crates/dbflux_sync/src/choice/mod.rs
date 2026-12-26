@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct KindPreference {
     pub on: bool,
     /// Grows each time the kind is turned off with deletion or turned on again.
+    /// From 0 to 2^53 - 1.
     pub generation: i64,
 }
 
@@ -34,6 +35,12 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(crate) fn has_valid_counters(&self) -> bool {
+        SyncCollection::ALL
+            .into_iter()
+            .all(|kind| (0..=MAX_COUNTER).contains(&self.of(kind).generation))
+    }
+
     pub fn of(&self, collection: SyncCollection) -> KindPreference {
         match collection {
             SyncCollection::SavedSqlQuery => self.saved_sql_query,
@@ -42,14 +49,16 @@ impl Preferences {
     }
 }
 
+/// The largest counter the protocol keeps exactly.
+const MAX_COUNTER: i64 = (1 << 53) - 1;
+
 /// What a kind needs for this device to follow the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KindStep {
-    /// `ChangeTracking::disable`: the copies stay.
+    /// `ChangeTracking::disable`: the copies stay, and what was known about the
+    /// feed goes. For a kind the account turned off, and for one with a newer
+    /// counter, whose tombstones must never be applied here.
     TurnOff,
-    /// `ChangeTracking::forget`: the copies stay, no tombstone read before is
-    /// applied, and a first sync follows.
-    Forget { generation: i64 },
     /// Show the preview; when the person accepts, enable with `generation`
     /// unless the kind is on already.
     FirstSync { generation: i64 },
@@ -57,6 +66,10 @@ pub enum KindStep {
 
 /// The steps of the kinds whose state here differs from `account`, `None` when
 /// the account has no preferences record.
+///
+/// A kind with a newer counter is turned off first; asked again with it off,
+/// this gives its `FirstSync`, so nothing of it is planned or pushed until the
+/// person accepts. An older counter than the one here gives no step.
 pub fn kind_steps(
     account: Option<&Preferences>,
     enabled: &[EnabledCollection],
@@ -72,10 +85,9 @@ pub fn kind_steps(
 
             let step = match here {
                 None => theirs.on.then_some(KindStep::FirstSync { generation }),
-                Some(_) if !theirs.on => Some(KindStep::TurnOff),
-                Some(here) if generation > here.generation => Some(KindStep::Forget { generation }),
-                Some(here) => (generation == here.generation && !here.first_sync_done)
-                    .then_some(KindStep::FirstSync { generation }),
+                Some(here) if generation < here.generation => None,
+                Some(here) if !theirs.on || generation > here.generation => Some(KindStep::TurnOff),
+                Some(here) => (!here.first_sync_done).then_some(KindStep::FirstSync { generation }),
             };
 
             step.map(|step| (collection, step))

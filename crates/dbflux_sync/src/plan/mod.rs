@@ -16,14 +16,21 @@ use crate::{
     choice::{KindStep, Preferences, kind_steps},
 };
 
-/// What the feed brought. With deletions or a change of choice in it, `records`
-/// has to be every piece up to the head.
+/// One piece of the feed, planned and applied on its own.
+///
+/// The choice of kinds comes first: the caller asks for the preferences record
+/// with `Records::again` before it reads any piece, saves what it asks for with
+/// `ChangeTracking::choose`, and then plans the pieces.
 #[derive(Clone, Copy)]
 pub struct Incoming<'a> {
     pub space_id: &'a str,
     pub records: &'a [Record],
     pub unread: &'a [Unread],
     pub position: u64,
+    /// Whether the preferences record of the account, if it has one, was read
+    /// and understood. While it was not, every incoming deletion goes to
+    /// `RemoteBatch::unread` and nothing else is done for it.
+    pub choice_understood: bool,
 }
 
 /// `ChangeTracking::state` of each incoming record that has one.
@@ -35,7 +42,8 @@ pub struct Local<'a> {
     pub snapshot: &'a Snapshot,
     pub states: &'a States,
     /// The kinds to plan for: `ChangeTracking::enabled`, and for a preview also
-    /// the kinds about to be enabled, with their rows in `snapshot`.
+    /// the kinds about to be enabled, with the counter of the account and their
+    /// rows in `snapshot`.
     pub enabled: &'a [EnabledCollection],
     /// `ChangeTracking::preferences`.
     pub preferences: Option<PreferencesState>,
@@ -48,7 +56,9 @@ pub struct AccountChoice {
     /// To save with the steps, `ChangeTracking::choose`.
     pub record: PreferencesState,
     pub preferences: Preferences,
-    /// None for a version that brought the choice last synced.
+    /// None for a version that brought the choice last synced. A kind turned off
+    /// for a newer counter gets its `FirstSync` from `kind_steps` once it is
+    /// off, so `preferences` has to be kept.
     pub steps: Vec<(SyncCollection, KindStep)>,
 }
 
@@ -159,19 +169,21 @@ impl fmt::Debug for Plan {
 /// | nothing, synced delete mark  | -       | -                 | `Put`              | `Raise`           |
 /// | item, clean                  | `Raise` | `Put`             | `Put`              | `Delete`          |
 /// | item, edited                 | `Raise` | `Put`             | `Put` + `Add` copy | `Raise`, kept     |
-/// | item, edited back to `S`     | `Raise` | -                 | `Put`              | `Delete`          |
+/// | item, pending but unedited   | `Raise` | `Put`             | `Put`              | `Delete`          |
 /// | item deleted, not yet up     | `Raise` | -                 | `Put`, restored    | `Delete`          |
 /// | item at version 0            | -       | `Put`             | `Put` + `Add` copy | `Raise`, goes up  |
 ///
-/// A `Raise` leaves a pending change pending. The `Delete` of the third and
-/// fifth rows becomes a `Raise` that keeps the item while the preferences
-/// record that was read is not understood, as the deletion may come from a kind
-/// turned off.
+/// A `Raise` leaves a pending change pending. A pending item is unedited when it
+/// holds `S` again, or when it is a snippet that holds `S` once the `-N` of a
+/// prefix renamed by sync is taken off; a rename from `p` to `p-2` that a person
+/// made and that did not go up reads the same, and loses too. While the choice
+/// of kinds is not understood the deletion column does not apply: see
+/// `Incoming::choice_understood`.
 ///
 /// On top of the table: during a first sync an incoming record that is new here
 /// takes over an equal item at version 0; prefixes are unique in each language
 /// once the whole batch is applied; and the records of a kind that the incoming
-/// choice turns off or forgets are left alone.
+/// choice turns off are left alone.
 pub fn plan(
     incoming: &Incoming<'_>,
     local: &Local<'_>,
@@ -180,11 +192,9 @@ pub fn plan(
     let read = read::read(incoming, local.snapshot)?;
     let account = account_choice(&read, local);
     let left_alone = |collection: SyncCollection| {
-        account.as_ref().is_some_and(|account| {
-            account.steps.iter().any(|(kind, step)| {
-                *kind == collection && !matches!(step, KindStep::FirstSync { .. })
-            })
-        })
+        account
+            .as_ref()
+            .is_some_and(|account| account.steps.contains(&(collection, KindStep::TurnOff)))
     };
     let kinds: Vec<EnabledCollection> = local
         .enabled
@@ -193,7 +203,7 @@ pub fn plan(
         .filter(|kind| !left_alone(kind.collection))
         .collect();
 
-    let mut planner = items::Planner::new(local, &kinds, read.choice_unreadable, new_id);
+    let mut planner = items::Planner::new(local, &kinds, new_id);
     planner.items(&read.items)?;
     prefixes::resolve(&mut planner);
     let planned = planner.finish(&read.items);

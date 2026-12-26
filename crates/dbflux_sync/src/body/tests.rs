@@ -149,3 +149,32 @@ fn a_snippet_that_storage_would_change_or_refuse_is_refused() {
     assert_eq!(snippet("n", "p", "sql", "  "), invalid);
     assert_eq!(snippet("n", "p", "sql", " b "), None);
 }
+
+#[test]
+fn a_counter_outside_what_the_protocol_holds_is_refused() {
+    let counter = |generation: &str| {
+        let body = format!(
+            r#"{{"saved_sql_query":{{"on":true,"generation":0}},"snippet":{{"on":true,"generation":{generation}}}}}"#
+        );
+        refused(PREFERENCES, FORMAT, &body)
+    };
+
+    assert_eq!(counter("0"), None);
+    assert_eq!(counter("9007199254740991"), None);
+    assert_eq!(counter("9007199254740992"), Some(NotUnderstood::Invalid));
+    assert_eq!(counter("-1"), Some(NotUnderstood::Invalid));
+}
+
+#[test]
+fn a_prefix_that_begins_with_a_control_character_is_refused() {
+    let snippet = |prefix: &str| {
+        let body = serde_json::json!({
+            "name": "n", "prefix": prefix, "language": "sql", "body": "b"
+        });
+        refused("snippet", FORMAT, &body.to_string())
+    };
+
+    assert_eq!(snippet("\u{1}b"), Some(NotUnderstood::Invalid));
+    assert_eq!(snippet("\u{7f}"), Some(NotUnderstood::Invalid));
+    assert_eq!(snippet("a\u{1}"), None);
+}
