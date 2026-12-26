@@ -51,7 +51,7 @@ const TABLES: [&str; 8] = [
 ];
 
 /// Fails the write of a row after `left` of them, until healed.
-fn fail_writes_after(peer: &Peer, left: usize) {
+pub(super) fn fail_writes_after(peer: &Peer, left: usize) {
     let mut sql = format!(
         "CREATE TABLE fail_after (left INTEGER NOT NULL);
          INSERT INTO fail_after VALUES ({left});"
@@ -72,7 +72,7 @@ fn fail_writes_after(peer: &Peer, left: usize) {
 
 /// A trigger is gone with its table, which a round that turns every kind off
 /// drops.
-fn heal(peer: &Peer) {
+pub(super) fn heal(peer: &Peer) {
     let mut sql = String::new();
     for table in TABLES {
         for operation in ["INSERT", "UPDATE", "DELETE"] {

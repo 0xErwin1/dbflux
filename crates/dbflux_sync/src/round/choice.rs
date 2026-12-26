@@ -1,9 +1,13 @@
 //! H1 and H3: the account's choice of kinds.
 
 use dbflux_storage::{KindChoice, Snapshot};
-use dbflux_sync_client::CopyStore;
+use dbflux_sync_client::{
+    CopyStore,
+    records::{Record, Unread, Why},
+};
+use dbflux_sync_protocol::RecordId;
 
-use super::{RoundError, Run};
+use super::{PASSES, RoundError, Run, again_for_keys};
 use crate::choice::{KindStep, Preferences};
 use crate::plan::{AccountChoice, Incoming, Local, Notice, plan};
 
@@ -27,9 +31,14 @@ impl<S: CopyStore> Run<'_, S> {
             return Ok(());
         }
 
-        let (records, unread) = self
-            .records
-            .again(self.replica, self.session, &[record_id])?;
+        let (records, unread) = self.choice_record(record_id)?;
+        // Not a choice that cannot be read: the next call reads it.
+        self.choice_rewritten = unread.iter().any(|one| one.why == Why::WrittenMeanwhile);
+        if self.choice_rewritten {
+            self.choice_understood = false;
+            self.unread.remove(&record_id.to_string());
+            return Ok(());
+        }
         self.choice_version = self.feed_choice_version();
         // Before the choice is followed: a commit of this device may have
         // carried it.
@@ -84,6 +93,23 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(())
     }
 
+    /// The record of the choice, asked again while another device is writing
+    /// it, a few times.
+    pub(super) fn choice_record(
+        &mut self,
+        record_id: RecordId,
+    ) -> Result<(Vec<Record>, Vec<Unread>), RoundError> {
+        let mut asks = PASSES;
+        loop {
+            let (records, unread) =
+                again_for_keys(|| self.records.again(self.replica, self.session, &[record_id]))?;
+            asks -= 1;
+            if asks == 0 || unread.iter().all(|one| one.why != Why::WrittenMeanwhile) {
+                return Ok((records, unread));
+            }
+        }
+    }
+
     /// Whether the last pull brought a choice that was not asked yet. It costs
     /// no request.
     pub(super) fn choice_moved(&self) -> bool {
@@ -101,10 +127,20 @@ impl<S: CopyStore> Run<'_, S> {
 
     /// Saves a newer choice with the kinds it turns off, in one write.
     fn follow(&mut self, account: AccountChoice) -> Result<(), RoundError> {
+        // A deletion goes on while the account says what it said when this
+        // device started it, also when the other kind changed.
+        let saved = self.tracking.preferences()?;
+        let saved = saved
+            .as_ref()
+            .and_then(|saved| Preferences::from_saved(saved).ok());
+        let mut deleting = self.deleting()?;
+        deleting.retain(|kind| {
+            saved.is_some_and(|saved| saved.of(*kind) == account.preferences.of(*kind))
+        });
         let choices: Vec<KindChoice> = account
             .steps
             .iter()
-            .filter(|(_, step)| *step == KindStep::TurnOff)
+            .filter(|(kind, step)| *step == KindStep::TurnOff && !deleting.contains(kind))
             .map(|(collection, _)| KindChoice::Disable {
                 collection: *collection,
             })

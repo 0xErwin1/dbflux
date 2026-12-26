@@ -6,14 +6,18 @@
 //! 2. Every saved commit is asked whether it was stored.
 //! 3. A newer choice is followed: kinds it turned off are turned off here. A
 //!    round turns no kind on; those that wait for a first sync are told.
-//! 4. What was unread is asked again, then the feed is read from the saved
+//! 4. A kind this device is deleting from the server has its records deleted,
+//!    and is turned off here after the last one. Nothing else is done for it.
+//!    While a record was not read that may be one of it and may be read later,
+//!    it stays being deleted.
+//! 5. What was unread is asked again, then the feed is read from the saved
 //!    position, or from 0 while a first sync is not finished. Each piece is
 //!    planned on a new snapshot and applied with its position.
-//! 5. Local changes go up, those of records the feed has first.
-//! 6. A first sync ends once the head was read, nothing is left to push and the
+//! 6. Local changes go up, those of records the feed has first.
+//! 7. A first sync ends once the head was read, nothing is left to push and the
 //!    feed holds nothing newer but commits of this round.
 //!
-//! What moved in the feed meanwhile goes back to 4, a few times: a conflict, a
+//! What moved in the feed meanwhile goes back to 5, a few times: a conflict, a
 //! newer choice, and during a first sync any commit of another device.
 //!
 //! # What is saved before what
@@ -40,26 +44,51 @@
 //!   space may refuse that one: it is then kept and not sent again, as nothing
 //!   of it is in the account and any commit that is stored ends the wait.
 //! - The first sync of a kind ends after its push is stored.
+//! - A tombstone is not saved before it is sent: one that was stored is found
+//!   as a deleted record, and its version is then saved.
+//!
+//! # What a cut leaves of a decision of the person
+//!
+//! | Cut after                        | This device                               | Others                |
+//! |----------------------------------|-------------------------------------------|-----------------------|
+//! | the choice is saved, not sent    | nothing turned on or off                  | nothing               |
+//! | the choice is stored, no answer  | the next round finds it and follows it    | follow it             |
+//! | off or on is saved here          | done                                      | follow it             |
+//! | off with deletion is saved here  | deleting; rounds go on with it            | turn it off, keep it  |
+//! | some tombstones are stored       | deleting; asked again they read deleted   | take none of them     |
+//! | the last one, not yet turned off | deleting; the next round turns it off     | take none of them     |
+//! | `Off` ends a deletion here       | off; what is left stays on the server     | nothing               |
+//! | the backup of a first sync       | nothing turned on; the file is left       | nothing               |
+//! | the kinds are enabled            | on, waiting for their first sync          | nothing until a round |
+//! | a preview                        | nothing                                   | nothing               |
+//!
+//! With every kind off there are no tables to save a choice in. Asked again,
+//! it is found in the account's choice and not sent twice.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
-use dbflux_storage::{ChangeTracking, PendingChange, SyncCollection, error::StorageError};
+use dbflux_storage::{
+    ChangeTracking, EnabledCollection, PendingChange, SyncCollection, error::StorageError,
+};
 use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
 use dbflux_sync_protocol::{CollectionName, LocalId, RecordHeader, RecordId, SpaceId};
 
 use crate::body::{FORMAT, PREFERENCES, PREFERENCES_ID};
-use crate::choice::Preferences;
+use crate::choice::{Preferences, being_deleted};
 use crate::plan::Notice;
 
 mod choice;
+mod decide;
+mod delete;
 mod finish;
 mod pull;
 mod push;
 mod saved;
 
+pub use decide::{Choice, ChoiceError, Difference, KindPreview, KindState, NotSet, Preview};
 use pull::{Pulled, Renames};
 use push::Pushed;
 
@@ -89,11 +118,16 @@ pub struct Round {
     /// The kinds the account has on that wait for their first sync.
     pub waiting: Vec<SyncCollection>,
     /// The account's choice of kinds was not read or not understood, so
-    /// nothing went up.
+    /// nothing went up. One that another device rewrote each time it was read
+    /// is not told so: it is only [`Round::left`].
     pub choice_unreadable: bool,
     /// The space takes nothing but deletions.
     pub space_full: bool,
-    /// Another round has work to do. What is held as [`HeldWhy::Unread`] is not
+    /// Records that may still be on the server after a deletion was ended
+    /// here, see [`Choice::Off`].
+    pub left_on_server: usize,
+    /// Another round has work to do, also when the choice was being written
+    /// each time it was read. What is held as [`HeldWhy::Unread`] is not
     /// counted: any later round tries it again, and it can last.
     pub left: bool,
 }
@@ -182,34 +216,14 @@ impl Engine {
         tracking: &ChangeTracking,
         new_id: &mut dyn FnMut() -> String,
     ) -> Result<Round, Stopped> {
-        let mut run = Run {
-            records: &mut self.records,
-            replica,
-            session,
-            tracking,
-            space_id: self.space_id,
-            device_name: &self.device_name,
-            refused_deletions: &mut self.refused_deletions,
-            new_id,
-            choice_id: None,
-            choice_understood: false,
-            account: None,
-            choice_version: 0,
-            feed_read: FeedRead::default(),
-            ask: BTreeSet::new(),
-            unread: BTreeMap::new(),
-            held_changes: Vec::new(),
-            round: Round::default(),
-        };
+        let mut run = self.start(replica, session, tracking, new_id);
         let ran = run.run();
         if ran.is_err()
             && let Err(error) = run.tell_choice()
         {
             log::warn!("a stopped sync round cannot tell which kinds wait: {error}");
         }
-        let unread = std::mem::take(&mut run.unread);
-        let mut round = run.round;
-        round.notices.extend(unread.into_values());
+        let mut round = run.done();
 
         match ran {
             Ok(()) => Ok(round),
@@ -224,7 +238,41 @@ impl Engine {
     }
 }
 
-/// One round, with what it has learned so far.
+impl Engine {
+    /// One call over what it borrows: a round, or a decision of the person.
+    fn start<'a, S: CopyStore>(
+        &'a mut self,
+        replica: &'a mut Replica<S>,
+        session: &'a mut Session,
+        tracking: &'a ChangeTracking,
+        new_id: &'a mut dyn FnMut() -> String,
+    ) -> Run<'a, S> {
+        Run {
+            records: &mut self.records,
+            replica,
+            session,
+            tracking,
+            space_id: self.space_id,
+            device_name: &self.device_name,
+            refused_deletions: &mut self.refused_deletions,
+            deletions_refused: false,
+            held_deletions: Vec::new(),
+            held_changes: Vec::new(),
+            new_id,
+            choice_id: None,
+            choice_understood: false,
+            choice_rewritten: false,
+            account: None,
+            choice_version: 0,
+            feed_read: FeedRead::default(),
+            ask: BTreeSet::new(),
+            unread: BTreeMap::new(),
+            round: Round::default(),
+        }
+    }
+}
+
+/// One call, with what it has learned so far.
 struct Run<'a, S> {
     records: &'a mut Records,
     replica: &'a mut Replica<S>,
@@ -233,11 +281,15 @@ struct Run<'a, S> {
     space_id: SpaceId,
     device_name: &'a str,
     refused_deletions: &'a mut Vec<PendingChange>,
+    /// A full space refused the tombstones of a kind being deleted.
+    deletions_refused: bool,
     new_id: &'a mut dyn FnMut() -> String,
     /// Of the preferences record.
     choice_id: Option<RecordId>,
     /// Whether the last answer about the account's choice could be used.
     choice_understood: bool,
+    /// It was being written each time it was last read.
+    choice_rewritten: bool,
     /// The account's choice, `None` while it has none.
     account: Option<Preferences>,
     /// The version of the preferences record when the choice was last asked, 0
@@ -251,6 +303,8 @@ struct Run<'a, S> {
     unread: BTreeMap<String, Notice>,
     /// The change each entry of `round.held` was decided on, in their order.
     held_changes: Vec<PendingChange>,
+    /// Records of a kind being deleted that could not be deleted.
+    held_deletions: Vec<Held>,
     round: Round,
 }
 
@@ -267,18 +321,60 @@ struct FeedRead {
 }
 
 impl<S: CopyStore> Run<'_, S> {
-    fn run(&mut self) -> Result<(), RoundError> {
+    /// What the call did and what it has to tell.
+    fn done(mut self) -> Round {
+        // One that was being written is read by the next call: nothing to tell.
+        if self.choice_rewritten
+            && let Some(record_id) = self.choice_id
+        {
+            self.unread.remove(&record_id.to_string());
+        }
+        let mut round = self.round;
+        round.space_full |= self.deletions_refused;
+        round.held.extend(self.held_deletions);
+        round.notices.extend(self.unread.into_values());
+        round
+    }
+
+    /// Pulls, and keeps the record id the account's choice is asked by. Every
+    /// call begins with it.
+    fn find_choice(&mut self) -> Result<(), RoundError> {
         // Refuses items that are tracked for another space, which would go up
         // into this one. It writes nothing.
         self.tracking
             .choose(&self.space_id.to_string(), &[], None)?;
 
         let header = header(PREFERENCES, PREFERENCES_ID)?;
-        self.choice_id = Some(
-            self.records
-                .record_id(self.replica, self.session, &header)?,
-        );
+        let record_id =
+            again_for_keys(|| self.records.record_id(self.replica, self.session, &header))?;
+        self.choice_id = Some(record_id);
+
+        Ok(())
+    }
+
+    /// The kinds that are on here and not being deleted.
+    fn syncing(&self) -> Result<Vec<EnabledCollection>, RoundError> {
+        let deleting = self.deleting()?;
+        let mut enabled = self.tracking.enabled()?;
+        enabled.retain(|kind| !deleting.contains(&kind.collection));
+
+        Ok(enabled)
+    }
+
+    fn deleting(&self) -> Result<Vec<SyncCollection>, RoundError> {
+        let saved = self.tracking.preferences()?;
+        // With one this build cannot read, nothing goes up anyway.
+        let saved = saved
+            .as_ref()
+            .and_then(|saved| Preferences::from_saved(saved).ok());
+
+        Ok(being_deleted(&self.tracking.enabled()?, saved.as_ref()))
+    }
+
+    fn run(&mut self) -> Result<(), RoundError> {
+        self.find_choice()?;
         self.ask_choice()?;
+        self.delete_from_server()?;
 
         let mut complete = false;
         for _ in 0..PASSES {
@@ -311,6 +407,14 @@ impl<S: CopyStore> Run<'_, S> {
         self.replica
             .space(&self.space_id)
             .map_or(0, |(_, feed)| feed.head().seq)
+    }
+}
+
+/// Tries once more without the keys: another device's rotation may be halfway.
+fn again_for_keys<T>(mut call: impl FnMut() -> Result<T, FlowError>) -> Result<T, FlowError> {
+    match call() {
+        Err(FlowError::KeysNotHeld(_)) => call(),
+        other => other,
     }
 }
 

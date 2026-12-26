@@ -20,8 +20,7 @@ impl<S: CopyStore> Run<'_, S> {
             return Ok(true);
         }
         let open: Vec<(SyncCollection, i64)> = self
-            .tracking
-            .enabled()?
+            .syncing()?
             .into_iter()
             .filter(|kind| !kind.first_sync_done)
             .map(|kind| (kind.collection, kind.generation))
@@ -64,8 +63,11 @@ impl<S: CopyStore> Run<'_, S> {
 
     pub(super) fn finish(&mut self, complete: bool) -> Result<(), RoundError> {
         self.settle()?;
+        let deleting = self.deleting()?;
         let pending = self.tracking.snapshot(&[])?.pending;
         self.round.left = !complete
+            || self.choice_rewritten
+            || !deleting.is_empty()
             || !self.tracking.sent()?.is_empty()
             || pending
                 .iter()
@@ -77,7 +79,7 @@ impl<S: CopyStore> Run<'_, S> {
     /// Tells what is known of the account's choice, also when an error ended
     /// the round.
     pub(super) fn tell_choice(&mut self) -> Result<(), RoundError> {
-        self.round.choice_unreadable = !self.choice_understood;
+        self.round.choice_unreadable = !self.choice_understood && !self.choice_rewritten;
         if !self.choice_understood {
             return Ok(());
         }

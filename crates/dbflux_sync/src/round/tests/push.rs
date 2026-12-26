@@ -164,17 +164,21 @@ fn send_choice(world: &World, peer: &mut Peer, body: Vec<u8>) {
 #[test]
 fn a_stored_commit_that_carried_the_choice_saves_it_before_it_is_followed() {
     let (world, mut laptop) = one();
+    laptop.device.snippet("s1", "n", "a", "snippet");
     laptop.sync(&world);
-    // A newer counter followed as another device's would turn the kind off.
+    // Followed as another device's it would turn the kind off and delete
+    // nothing.
     send_choice(&world, &mut laptop, choice((true, 0), (false, 1)));
 
     let round = laptop.sync(&world);
 
     assert_eq!(laptop.open_commits(), 0);
-    assert_eq!(laptop.enabled(), [(QUERY, true), (SNIPPET, true)]);
+    assert_eq!(version(&world, &laptop, "snippet", "s1"), Some(2));
+    assert_eq!(laptop.enabled(), [(QUERY, true)]);
+    assert_eq!(laptop.texts(), ["snippet"]);
     let saved = laptop.device.tracking.preferences().expect("read");
     assert_eq!(saved.expect("saved").version, 1);
-    assert!(round.waiting.is_empty());
+    assert!(round.waiting.is_empty() && !round.left);
 }
 
 #[test]
