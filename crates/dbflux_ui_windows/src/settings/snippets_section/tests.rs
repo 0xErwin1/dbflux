@@ -1362,3 +1362,178 @@ fn a_section_closed_with_a_save_in_flight_still_stores_it_and_updates_the_cache(
     assert_eq!(rows.len(), before.len() + 1);
     assert_eq!(cached, rows);
 }
+
+/// Another writer of the database, followed by nothing: the section has not
+/// been told yet.
+fn write_elsewhere(harness: &Harness, window: &mut VisualTestContext, id: &str, name: &str) {
+    window.update(|_, cx| {
+        let repo = harness.app_state.read(cx).snippets.repo();
+        let mut row = repo.get(id).expect("get").expect("row");
+        row.name = name.to_string();
+        repo.update(
+            id,
+            &dbflux_storage::SnippetDraft {
+                name: row.name,
+                prefix: row.prefix,
+                language: row.language,
+                body: row.body,
+            },
+        )
+        .expect("write");
+    });
+}
+
+fn read_again(harness: &Harness, window: &mut VisualTestContext) {
+    let app_state = harness.app_state.clone();
+    window.update(|_, cx| {
+        dbflux_ui_base::snippets::reload(&app_state, cx, |error, _| panic!("{error}"))
+    });
+    window.run_until_parked();
+}
+
+/// Opens a user snippet in the form and returns its id.
+fn open_own_snippet(harness: &Harness, window: &mut VisualTestContext) -> String {
+    save_new(harness, window, "Mine", "mine", "SELECT 1$0");
+    snippet_with_prefix(&repository_rows(harness, window), "mine").id
+}
+
+#[gpui::test]
+fn a_form_whose_snippet_changed_underneath_overwrites_nothing(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let id = open_own_snippet(&harness, window);
+    write_elsewhere(&harness, window, &id, "Theirs");
+    let toasts = toast_count(&harness, window);
+
+    type_name(&harness, window, "Typed here");
+    press_save(&harness, window);
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Theirs");
+    assert_eq!(form_name(&harness, window), "Typed here");
+    assert_eq!(toast_count(&harness, window), toasts + 1);
+    assert_eq!(
+        last_toast_title(&harness, window).as_deref(),
+        Some(dbflux_i18n::t!("settings.snippets.error.changed").as_str())
+    );
+    window.update(|_, cx| {
+        let listed = &harness.section.read(cx).snippets;
+        assert_eq!(snippet_with_prefix(listed, "mine").name, "Theirs");
+    });
+}
+
+#[gpui::test]
+fn a_form_whose_snippet_was_deleted_underneath_keeps_its_text(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let id = open_own_snippet(&harness, window);
+    window.update(|_, cx| {
+        let repo = harness.app_state.read(cx).snippets.repo();
+        assert!(repo.delete(&id).expect("delete"));
+    });
+    read_again(&harness, window);
+
+    type_name(&harness, window, "Typed here");
+    press_save(&harness, window);
+    window.run_until_parked();
+
+    assert_eq!(form_name(&harness, window), "Typed here");
+    assert_eq!(
+        last_toast_title(&harness, window).as_deref(),
+        Some(dbflux_i18n::t!("settings.snippets.error.gone").as_str())
+    );
+    assert!(
+        repository_rows(&harness, window)
+            .iter()
+            .all(|row| row.prefix != "mine")
+    );
+}
+
+#[gpui::test]
+fn reading_again_keeps_the_open_record_and_does_not_count_as_an_edit(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let id = open_own_snippet(&harness, window);
+    write_elsewhere(&harness, window, &id, "Theirs");
+
+    read_again(&harness, window);
+
+    assert_eq!(form_name(&harness, window), "Mine");
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert!(!section.has_unsaved_changes(cx));
+        assert_eq!(
+            snippet_with_prefix(&section.snippets, "mine").name,
+            "Theirs"
+        );
+    });
+    select(&harness, window, &id);
+    assert_eq!(form_name(&harness, window), "Theirs");
+}
+
+#[gpui::test]
+fn saving_twice_in_a_row_compares_with_the_record_just_saved(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    open_own_snippet(&harness, window);
+
+    type_name(&harness, window, "Second");
+    press_save(&harness, window);
+    window.run_until_parked();
+    type_name(&harness, window, "Third");
+    press_save(&harness, window);
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Third");
+}
+
+#[gpui::test]
+fn text_typed_while_a_save_runs_is_saved_by_the_next_one(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    open_own_snippet(&harness, window);
+
+    type_name(&harness, window, "Second");
+    press_save(&harness, window);
+    // Without letting the write end.
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            section
+                .input_name
+                .update(cx, |input, cx| input.set_value("Third", window, cx));
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(form_name(&harness, window), "Third");
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Second");
+
+    press_save(&harness, window);
+    window.run_until_parked();
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Third");
+}
+
+/// The form that was opened again never showed what the save stored.
+#[gpui::test]
+fn a_form_opened_again_during_a_save_does_not_overwrite_what_was_saved(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let id = open_own_snippet(&harness, window);
+
+    type_name(&harness, window, "Second");
+    press_save(&harness, window);
+    // Without letting the write end.
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            section.select_snippet(&id, window, cx);
+        });
+    });
+    window.run_until_parked();
+    assert_eq!(form_name(&harness, window), "Mine");
+
+    type_name(&harness, window, "Third");
+    press_save(&harness, window);
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(snippet_with_prefix(&rows, "mine").name, "Second");
+    assert_eq!(form_name(&harness, window), "Third");
+}

@@ -6,16 +6,15 @@ use crate::snippet_picker::{SnippetPicker, SnippetPickerEvent, snippet_language_
 use dbflux_components::vim::VimBinding;
 use dbflux_core::parse_snippet;
 use dbflux_storage::SnippetRecord;
-use dbflux_ui_base::snippets::SnippetsWarmed;
+use dbflux_ui_base::SavedItemsReloaded;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
 /// The open picker and the subscription that carries its choice back.
 pub(super) struct OpenSnippetPicker {
     pub(super) picker: Entity<SnippetPicker>,
     _subscription: Subscription,
-    /// Held only by a picker opened while the cache was not loaded; it
-    /// refills the list when the cache lands.
-    _warmed: Option<Subscription>,
+    /// Refills the list when the cache lands or is read again.
+    _reloaded: Subscription,
 }
 
 impl CodeDocument {
@@ -46,7 +45,6 @@ impl CodeDocument {
                 cx,
             );
         });
-        let opened_cold = !self.app_state.read(cx).snippets.is_loaded();
         let snippets = self
             .app_state
             .read(cx)
@@ -65,26 +63,23 @@ impl CodeDocument {
                 SnippetPickerEvent::Closed => this.close_snippet_picker(window, cx),
             },
         );
-        let warmed = opened_cold.then(|| {
+        let reloaded = cx.subscribe(&self.app_state.clone(), {
             let picker = picker.clone();
 
-            cx.subscribe(
-                &self.app_state.clone(),
-                move |this, _state, _: &SnippetsWarmed, cx| {
-                    let snippets = this
-                        .app_state
-                        .read(cx)
-                        .snippets
-                        .snippets_for_language(&language_id);
+            move |this, _state, _: &SavedItemsReloaded, cx| {
+                let snippets = this
+                    .app_state
+                    .read(cx)
+                    .snippets
+                    .snippets_for_language(&language_id);
 
-                    picker.update(cx, |picker, cx| picker.set_snippets(snippets, cx));
-                },
-            )
+                picker.update(cx, |picker, cx| picker.set_snippets(snippets, cx));
+            }
         });
         self.snippet_picker = Some(OpenSnippetPicker {
             picker,
             _subscription: subscription,
-            _warmed: warmed,
+            _reloaded: reloaded,
         });
         cx.notify();
         true

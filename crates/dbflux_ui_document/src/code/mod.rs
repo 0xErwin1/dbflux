@@ -35,7 +35,7 @@ use dbflux_core::{
     ValidationResult,
 };
 use dbflux_ui_base::toast::{Toast, copy_action, now_hms};
-use dbflux_ui_base::{AppStateChanged, AppStateEntity};
+use dbflux_ui_base::{AppStateChanged, AppStateEntity, SavedItemsReloaded};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -72,6 +72,8 @@ mod file_ops;
 mod file_persistence;
 mod focus;
 mod format;
+#[cfg(test)]
+mod history_keystrokes;
 mod live_output;
 pub(crate) mod pane;
 mod plan_tab;
@@ -986,42 +988,28 @@ impl CodeDocument {
                     },
                     on_save: {
                         let a = app.clone();
-                        Box::new(move |q, cx| {
-                            a.update(cx, |s, _| {
-                                s.add_saved_query(q);
-                            });
-                        })
+                        Box::new(move |q, cx| a.update(cx, |s, _| s.add_saved_query(q)))
                     },
                     on_rename: {
                         let a = app.clone();
-                        Box::new(move |id, name, sql, cx| {
-                            a.update(cx, |s, _| {
-                                s.update_saved_query(id, name, sql);
-                            });
+                        Box::new(move |id, name, cx| {
+                            a.update(cx, |s, _| s.update_saved_query_name(id, &name))
                         })
                     },
                     on_delete: {
                         let a = app.clone();
-                        Box::new(move |id, cx| {
-                            a.update(cx, |s, _| {
-                                s.remove_saved_query(id);
-                            });
-                        })
+                        Box::new(move |id, cx| a.update(cx, |s, _| s.remove_saved_query(id)))
                     },
-                    on_toggle_favorite: {
+                    on_set_favorite: {
                         let a = app.clone();
-                        Box::new(move |id, cx| {
-                            a.update(cx, |s, _| {
-                                s.toggle_saved_query_favorite(id);
-                            });
+                        Box::new(move |id, is_favorite, cx| {
+                            a.update(cx, |s, _| s.set_saved_query_favorite(id, is_favorite))
                         })
                     },
                     on_mark_used: {
                         let a = app.clone();
                         Box::new(move |id, cx| {
-                            a.update(cx, |s, _| {
-                                s.update_saved_query_last_used(id);
-                            });
+                            a.update(cx, |s, _| s.update_saved_query_last_used(id))
                         })
                     },
                 },
@@ -1044,6 +1032,16 @@ impl CodeDocument {
                 this.pending.history_focus_restore = true;
                 cx.notify();
             });
+
+        let history_reloaded_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, _: &SavedItemsReloaded, window, cx| {
+                this.history
+                    .history_panel
+                    .update(cx, |panel, cx| panel.saved_queries_reloaded(window, cx));
+            },
+        );
 
         let runner = {
             let mut r = DocumentTaskRunner::new(app_state.clone());
@@ -1326,7 +1324,11 @@ impl CodeDocument {
             plan: plan_tab::PlanSlot::default(),
             history: HistoryState {
                 history_panel,
-                _history_subscriptions: vec![query_selected_sub, history_closed_sub],
+                _history_subscriptions: vec![
+                    query_selected_sub,
+                    history_closed_sub,
+                    history_reloaded_sub,
+                ],
             },
             layout: SqlQueryLayout::EditorOnly,
             results_position,

@@ -8,7 +8,8 @@ use dbflux_storage::test_support;
 use dbflux_storage::{SnippetDraft, SnippetError, SnippetRecord};
 use gpui::{AppContext as _, Entity, TestAppContext};
 
-use super::{SnippetsWarmed, create_snippet, delete_snippet, ensure_loaded, update_snippet, warm};
+use super::{create_snippet, delete_snippet, ensure_loaded, reload, update_snippet, warm};
+use crate::SavedItemsReloaded;
 use crate::app_state_entity::AppStateEntity;
 
 type Done<T> = Rc<RefCell<Vec<Result<T, String>>>>;
@@ -113,7 +114,7 @@ fn count_warmed_events(
     let sink = count.clone();
 
     cx.update(|cx| {
-        cx.subscribe(app_state, move |_, _: &SnippetsWarmed, _| {
+        cx.subscribe(app_state, move |_, _: &SavedItemsReloaded, _| {
             sink.set(sink.get() + 1);
         })
         .detach();
@@ -140,6 +141,19 @@ fn start_create(
     done
 }
 
+fn missing_record(id: &str) -> SnippetRecord {
+    SnippetRecord {
+        id: id.to_string(),
+        name: "gone".to_string(),
+        prefix: "gone".to_string(),
+        language: "sql".to_string(),
+        body: "SELECT 1".to_string(),
+        builtin_key: None,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
 fn start_update(
     cx: &mut TestAppContext,
     app_state: &Entity<AppStateEntity>,
@@ -149,10 +163,13 @@ fn start_update(
     let done: Done<SnippetRecord> = Rc::default();
     let sink = done.clone();
     let draft = draft(prefix);
-    let id = id.to_string();
+    let previous = fresh(cx, app_state)
+        .into_iter()
+        .find(|row| row.id == id)
+        .unwrap_or_else(|| missing_record(id));
 
     cx.update(|cx| {
-        update_snippet(app_state, id, draft, cx, move |result, _| {
+        update_snippet(app_state, previous, draft, cx, move |result, _| {
             sink.borrow_mut().push(result.map_err(|e| e.to_string()))
         })
     });
@@ -510,4 +527,64 @@ fn a_write_finishes_and_updates_the_cache_when_its_caller_is_gone(cx: &mut TestA
     assert!(reached.get());
     assert_eq!(fresh(cx, &app_state).len(), 7);
     assert_eq!(cached(cx, &app_state), fresh(cx, &app_state));
+}
+
+// ---- reading again ---------------------------------------------------------
+
+#[gpui::test]
+fn reading_again_lists_a_snippet_another_writer_stored(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    let failed = counter();
+    let warmed = count_warmed_events(cx, &app_state);
+    cx.update(|cx| warm(&app_state, cx, reporter(&failed)));
+    cx.run_until_parked();
+    let repo = app_state.read_with(cx, |state, _| state.snippets.repo());
+    repo.insert(&draft("elsewhere")).expect("insert");
+
+    cx.update(|cx| reload(&app_state, cx, reporter(&failed)));
+    cx.run_until_parked();
+
+    assert!(prefixes(&cached(cx, &app_state)).contains(&"elsewhere"));
+    assert_eq!((warmed.get(), failed.get()), (2, 0));
+}
+
+#[gpui::test]
+fn a_failed_reread_is_told_and_keeps_the_cache(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    let failed = counter();
+    let warmed = count_warmed_events(cx, &app_state);
+    cx.update(|cx| warm(&app_state, cx, reporter(&failed)));
+    cx.run_until_parked();
+    let before = cached(cx, &app_state);
+    break_table(cx, &app_state);
+
+    cx.update(|cx| reload(&app_state, cx, reporter(&failed)));
+    cx.run_until_parked();
+
+    assert_eq!(cached(cx, &app_state), before);
+    assert_eq!((warmed.get(), failed.get()), (1, 1));
+}
+
+#[gpui::test]
+fn an_update_from_a_record_that_changed_meanwhile_overwrites_nothing(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    let repo = app_state.read_with(cx, |state, _| state.snippets.repo());
+    let opened = repo.insert(&draft("mine")).expect("insert");
+    repo.update(&opened.id, &draft("theirs")).expect("newer");
+    let done: Done<SnippetRecord> = Rc::default();
+    let sink = done.clone();
+
+    cx.update(|cx| {
+        update_snippet(&app_state, opened, draft("stale"), cx, move |result, _| {
+            sink.borrow_mut().push(result.map_err(|e| e.to_string()))
+        })
+    });
+    cx.run_until_parked();
+
+    assert!(
+        matches!(done.borrow().as_slice(), [Err(error)] if error.contains("changed since")),
+        "{done:?}"
+    );
+    assert!(prefixes(&fresh(cx, &app_state)).contains(&"theirs"));
+    assert!(!prefixes(&fresh(cx, &app_state)).contains(&"stale"));
 }

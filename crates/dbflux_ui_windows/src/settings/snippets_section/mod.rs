@@ -16,7 +16,7 @@ use dbflux_components::controls::{InputEvent, InputState};
 use dbflux_components::modals::{ConfirmOutcome, ModalConfirm};
 use dbflux_storage::{SnippetError, SnippetRecord};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
-use dbflux_ui_base::{AppStateEntity, SnippetsWarmed};
+use dbflux_ui_base::{AppStateEntity, SavedItemsReloaded};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme as _;
@@ -123,6 +123,8 @@ pub(super) struct Submission {
     pub(super) values: FormValues,
     pub(super) language: String,
     pub(super) editing_id: Option<String>,
+    /// [`SnippetsSection::form_fills`] when it was submitted.
+    form_fills: u64,
 }
 
 pub(super) struct SnippetsSection {
@@ -131,6 +133,12 @@ pub(super) struct SnippetsSection {
     pub(super) snippets: Vec<SnippetRecord>,
     /// The saved snippet the form edits; `None` while it holds a new one.
     pub(super) editing_id: Option<String>,
+    /// The record of `editing_id` as the form was filled from it. A save is
+    /// compared with it, so a newer row is never overwritten.
+    opened: Option<SnippetRecord>,
+    /// How often the form was filled anew. A save that ends after that says
+    /// nothing about the text the form shows now.
+    form_fills: u64,
     /// Snippet that was open when "New snippet" was pressed, for Cancel.
     pub(super) return_to_id: Option<String>,
     /// Whether the form holds a snippet that is not saved yet.
@@ -254,13 +262,15 @@ impl SnippetsSection {
         let warmed_sub = cx.subscribe_in(
             &app_state,
             window,
-            |this, _, _: &SnippetsWarmed, window, cx| this.snippets_warmed(window, cx),
+            |this, _, _: &SavedItemsReloaded, window, cx| this.snippets_warmed(window, cx),
         );
 
         let mut section = Self {
             app_state,
             snippets: Vec::new(),
             editing_id: None,
+            opened: None,
+            form_fills: 0,
             return_to_id: None,
             new_form_open: false,
             pending_delete_id: None,

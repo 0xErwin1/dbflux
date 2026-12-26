@@ -202,13 +202,19 @@ impl SnippetRepo {
 
         let conn = self.conn.lock().map_err(lock_err)?;
 
-        let changed = conn
-            .execute(
-                "UPDATE snp_snippets
-                 SET name = ?2, prefix = ?3, language = ?4, body = ?5, updated_at = ?6
-                 WHERE id = ?1
-                   AND (?7 IS NULL
-                        OR (name = ?7 AND prefix = ?8 AND language = ?9 AND body = ?10))",
+        // The record comes from the write itself: read afterwards, it could be
+        // what another process stored since, and pass for this one's.
+        // `query_one` runs it to its end, so a commit that fails is an error.
+        let written = conn
+            .query_one(
+                &format!(
+                    "UPDATE snp_snippets
+                     SET name = ?2, prefix = ?3, language = ?4, body = ?5, updated_at = ?6
+                     WHERE id = ?1
+                       AND (?7 IS NULL
+                            OR (name = ?7 AND prefix = ?8 AND language = ?9 AND body = ?10))
+                     RETURNING {COLUMNS}"
+                ),
                 rusqlite::params![
                     id,
                     draft.name,
@@ -221,23 +227,27 @@ impl SnippetRepo {
                     previous.map(|record| &record.language),
                     previous.map(|record| &record.body),
                 ],
-            )
-            .map_err(|error| map_write_error(error, &draft))?;
-
-        let stored = conn
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM snp_snippets WHERE id = ?1"),
-                [id],
                 map_row,
             )
             .optional()
+            .map_err(|error| map_write_error(error, &draft))?;
+        if let Some(record) = written {
+            return Ok(record);
+        }
+
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM snp_snippets WHERE id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
             .map_err(sqlite_err)?;
 
-        match stored {
-            Some(record) if changed > 0 => Ok(record),
-            Some(_) => Err(SnippetError::Changed(id.to_string())),
-            None => Err(SnippetError::NotFound(id.to_string())),
-        }
+        Err(if exists {
+            SnippetError::Changed(id.to_string())
+        } else {
+            SnippetError::NotFound(id.to_string())
+        })
     }
 
     /// Deletes snippet `id`. Returns whether a row was deleted.

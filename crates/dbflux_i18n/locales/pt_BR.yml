@@ -3219,6 +3219,11 @@ document:
       new_key: Nova chave…
       rename: Renomear
     history_modal:
+      error:
+        save: Não foi possível salvar a consulta
+        rename: Não foi possível renomear a consulta
+        delete: Não foi possível excluir a consulta
+        favorite: Não foi possível alterar o favorito
       empty:
         recent: Ainda não há histórico
         saved: Nenhuma consulta salva
@@ -6335,6 +6340,8 @@ settings:
       saved: "Snippet salvo"
       deleted: "Snippet excluído"
     error:
+      changed: "O snippet mudou desde que foi aberto e não foi salvo. Copie seu texto e abra o snippet novamente."
+      gone: "O snippet foi excluído e não foi salvo. Copie seu texto para um novo snippet."
       save: "Não foi possível salvar o snippet"
       delete: "Não foi possível excluir o snippet"
       load: "Não foi possível carregar os snippets"

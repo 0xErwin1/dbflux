@@ -6,11 +6,13 @@
 use dbflux_core::chrono::{DateTime, NaiveDateTime, Utc};
 use dbflux_core::{HistoryEntry, SavedQuery};
 use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::error::StorageError;
 use dbflux_storage::repositories::state::query_history::QueryHistoryRepository;
 use dbflux_storage::repositories::state::recent_items::RecentItemDto;
 use dbflux_storage::repositories::state::recent_items::RecentItemsRepository;
 use dbflux_storage::repositories::state::saved_queries::SavedQueriesRepository;
 use log::{error, info};
+use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -25,9 +27,14 @@ pub struct HistoryManager {
     // Cached in-memory entries for fast reads
     history_entries: Vec<HistoryEntry>,
     saved_queries: Vec<SavedQuery>,
+    /// Counts the changes of `saved_queries`, so an older read is not adopted.
+    saved_queries_revision: u64,
+    database_path: PathBuf,
     recent_files: Vec<RecentFile>,
     max_history_entries: usize,
 }
+
+const MAX_SAVED_QUERIES: usize = 500;
 
 impl HistoryManager {
     /// Creates a manager backed by `dbflux.db` repositories.
@@ -39,7 +46,10 @@ impl HistoryManager {
         let recent_items_repo = runtime.recent_items();
 
         let history_entries = Self::load_history(&history_repo);
-        let saved_queries = Self::load_saved_queries(&saved_queries_repo);
+        let saved_queries = read_saved_queries(&saved_queries_repo).unwrap_or_else(|e| {
+            log::warn!("Failed to load saved queries from dbflux.db: {}", e);
+            Vec::new()
+        });
         let recent_files = Self::load_recent_files(&recent_items_repo);
 
         info!(
@@ -55,6 +65,8 @@ impl HistoryManager {
             recent_items_repo,
             history_entries,
             saved_queries,
+            saved_queries_revision: 0,
+            database_path: runtime.dbflux_db_path().to_path_buf(),
             recent_files,
             max_history_entries: 1000,
         }
@@ -104,100 +116,66 @@ impl HistoryManager {
     }
 
     // --- Saved Queries ---
+    //
+    // The cache changes only after the row was written, so what it lists is
+    // what is stored.
 
-    pub fn add_saved_query(&mut self, query: SavedQuery) {
-        self.saved_queries.insert(0, query.clone());
+    pub fn add_saved_query(&mut self, query: SavedQuery) -> Result<(), StorageError> {
+        self.saved_queries_repo
+            .insert(&saved_query_dto_from_query(&query))?;
+        self.saved_queries_revision += 1;
 
-        const MAX_IN_MEMORY: usize = 500;
-        if self.saved_queries.len() > MAX_IN_MEMORY {
-            self.saved_queries.truncate(MAX_IN_MEMORY);
-        }
-
-        let dto = saved_query_dto_from_query(&query);
-        if let Err(e) = self.saved_queries_repo.insert(&dto) {
-            error!("Failed to save query: {:?}", e);
-        }
+        self.saved_queries.insert(0, query);
+        self.saved_queries.truncate(MAX_SAVED_QUERIES);
+        Ok(())
     }
 
-    pub fn update_saved_query(&mut self, id: Uuid, name: String, sql: String) -> bool {
-        if let Some(entry) = self.saved_queries.iter_mut().find(|e| e.id == id) {
-            entry.name = name.clone();
-            entry.sql = sql.clone();
+    pub fn remove_saved_query(&mut self, id: Uuid) -> Result<(), StorageError> {
+        self.saved_queries_repo.delete(&id.to_string())?;
+        self.saved_queries_revision += 1;
 
-            let dto = saved_query_dto_from_query(entry);
-            if let Err(e) = self.saved_queries_repo.update(&dto) {
-                error!("Failed to update saved query: {:?}", e);
-                return false;
-            }
-            return true;
-        }
-        false
-    }
-
-    pub fn remove_saved_query(&mut self, id: Uuid) -> bool {
-        let before = self.saved_queries.len();
         self.saved_queries.retain(|e| e.id != id);
-        let removed = self.saved_queries.len() != before;
-
-        if removed && let Err(e) = self.saved_queries_repo.delete(&id.to_string()) {
-            error!("Failed to remove saved query: {:?}", e);
-        }
-        removed
+        Ok(())
     }
 
-    pub fn toggle_saved_query_favorite(&mut self, id: Uuid) -> bool {
-        if let Some(entry) = self.saved_queries.iter_mut().find(|e| e.id == id) {
-            entry.is_favorite = !entry.is_favorite;
-        }
-
-        if let Ok(new_state) = self.saved_queries_repo.toggle_favorite(&id.to_string()) {
-            if let Some(entry) = self.saved_queries.iter_mut().find(|e| e.id == id) {
-                entry.is_favorite = new_state;
-            }
-            return new_state;
-        }
-        false
+    pub fn set_saved_query_favorite(
+        &mut self,
+        id: Uuid,
+        is_favorite: bool,
+    ) -> Result<(), StorageError> {
+        self.saved_queries_repo
+            .set_favorite(&id.to_string(), is_favorite)?;
+        self.change_cached_query(id, |entry| entry.is_favorite = is_favorite);
+        Ok(())
     }
 
-    pub fn update_saved_query_last_used(&mut self, id: Uuid) -> bool {
-        if let Some(entry) = self.saved_queries.iter_mut().find(|e| e.id == id) {
-            entry.last_used_at = Utc::now().timestamp();
-        }
-
-        if let Err(e) = self.saved_queries_repo.touch(&id.to_string()) {
-            error!("Failed to touch saved query: {:?}", e);
-            return false;
-        }
-        true
+    pub fn update_saved_query_last_used(&mut self, id: Uuid) -> Result<(), StorageError> {
+        self.saved_queries_repo.touch(&id.to_string())?;
+        self.change_cached_query(id, |entry| entry.last_used_at = Utc::now().timestamp());
+        Ok(())
     }
 
-    pub fn update_saved_query_sql(&mut self, id: Uuid, sql: &str) -> bool {
-        if let Some(entry) = self.saved_queries.iter_mut().find(|e| e.id == id) {
+    pub fn update_saved_query_sql(&mut self, id: Uuid, sql: &str) -> Result<(), StorageError> {
+        self.saved_queries_repo.set_sql(&id.to_string(), sql)?;
+        self.change_cached_query(id, |entry| {
             entry.sql = sql.to_string();
             entry.last_used_at = Utc::now().timestamp();
-
-            let dto = saved_query_dto_from_query(entry);
-            if let Err(e) = self.saved_queries_repo.update(&dto) {
-                error!("Failed to update saved query SQL: {:?}", e);
-                return false;
-            }
-            return true;
-        }
-        false
+        });
+        Ok(())
     }
 
-    pub fn update_saved_query_name(&mut self, id: Uuid, name: &str) -> bool {
-        if let Some(entry) = self.saved_queries.iter_mut().find(|e| e.id == id) {
-            entry.name = name.to_string();
+    pub fn update_saved_query_name(&mut self, id: Uuid, name: &str) -> Result<(), StorageError> {
+        self.saved_queries_repo.rename(&id.to_string(), name)?;
+        self.change_cached_query(id, |entry| entry.name = name.to_string());
+        Ok(())
+    }
 
-            let dto = saved_query_dto_from_query(entry);
-            if let Err(e) = self.saved_queries_repo.update(&dto) {
-                error!("Failed to update saved query name: {:?}", e);
-                return false;
-            }
-            return true;
+    fn change_cached_query(&mut self, id: Uuid, change: impl FnOnce(&mut SavedQuery)) {
+        self.saved_queries_revision += 1;
+
+        if let Some(entry) = self.saved_queries.iter_mut().find(|e| e.id == id) {
+            change(entry);
         }
-        false
     }
 
     pub fn get_saved_query(&self, id: Uuid) -> Option<&SavedQuery> {
@@ -206,6 +184,28 @@ impl HistoryManager {
 
     pub fn saved_queries_list(&self) -> &[SavedQuery] {
         &self.saved_queries
+    }
+
+    /// What reading the saved queries again needs, to run off the interface
+    /// thread. Its result goes to [`Self::apply_saved_queries`].
+    pub fn saved_queries_reload(&self) -> SavedQueriesReload {
+        SavedQueriesReload {
+            path: self.database_path.clone(),
+            revision: self.saved_queries_revision,
+        }
+    }
+
+    /// Adopts `read` unless the cache changed since the read was asked for,
+    /// which would make it older than the cache. Returns whether it was
+    /// adopted; when not, the caller reads again.
+    pub fn apply_saved_queries(&mut self, read: SavedQueriesRead) -> bool {
+        if read.revision != self.saved_queries_revision {
+            return false;
+        }
+
+        self.saved_queries_revision += 1;
+        self.saved_queries = read.queries;
+        true
     }
 
     // --- Recent Files (delegated) ---
@@ -281,36 +281,6 @@ impl HistoryManager {
         }
     }
 
-    fn load_saved_queries(repo: &SavedQueriesRepository) -> Vec<SavedQuery> {
-        match repo.all() {
-            Ok(entries) => entries
-                .into_iter()
-                .map(|dto| {
-                    let id = Uuid::parse_str(&dto.id).unwrap_or_else(|_| Uuid::new_v4());
-                    let connection_id = dto
-                        .connection_id
-                        .as_ref()
-                        .and_then(|s| Uuid::parse_str(s).ok());
-                    let created_at = parse_stored_timestamp(&dto.created_at);
-                    let last_used_at = parse_stored_timestamp(&dto.last_used_at);
-                    dbflux_core::SavedQuery {
-                        id,
-                        name: dto.name,
-                        sql: dto.sql,
-                        is_favorite: dto.is_favorite,
-                        connection_id,
-                        created_at,
-                        last_used_at,
-                    }
-                })
-                .collect(),
-            Err(e) => {
-                log::warn!("Failed to load saved queries from dbflux.db: {}", e);
-                Vec::new()
-            }
-        }
-    }
-
     fn load_recent_files(repo: &RecentItemsRepository) -> Vec<RecentFile> {
         match repo.all() {
             Ok(entries) => entries
@@ -332,6 +302,63 @@ impl HistoryManager {
             }
         }
     }
+}
+
+/// A pending read of the saved queries; see
+/// [`HistoryManager::saved_queries_reload`].
+pub struct SavedQueriesReload {
+    path: PathBuf,
+    revision: u64,
+}
+
+impl SavedQueriesReload {
+    pub fn read(&self) -> Result<SavedQueriesRead, StorageError> {
+        let repo = SavedQueriesRepository::open(&self.path)?;
+
+        Ok(SavedQueriesRead {
+            queries: read_saved_queries(&repo)?,
+            revision: self.revision,
+        })
+    }
+}
+
+/// The saved queries as a [`SavedQueriesReload`] found them.
+pub struct SavedQueriesRead {
+    queries: Vec<SavedQuery>,
+    revision: u64,
+}
+
+/// The stored queries. A row whose id is not a UUID is left out and stays as
+/// it is: under an id made up here, every write to it would miss the row.
+fn read_saved_queries(repo: &SavedQueriesRepository) -> Result<Vec<SavedQuery>, StorageError> {
+    let queries = repo
+        .all()?
+        .into_iter()
+        .filter_map(|dto| {
+            let Ok(id) = Uuid::parse_str(&dto.id) else {
+                log::warn!(
+                    "saved query {:?} is not listed: its id is not a UUID",
+                    dto.id
+                );
+                return None;
+            };
+
+            Some(SavedQuery {
+                id,
+                name: dto.name,
+                sql: dto.sql,
+                is_favorite: dto.is_favorite,
+                connection_id: dto
+                    .connection_id
+                    .as_ref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                created_at: parse_stored_timestamp(&dto.created_at),
+                last_used_at: parse_stored_timestamp(&dto.last_used_at),
+            })
+        })
+        .collect();
+
+    Ok(queries)
 }
 
 /// Parses a stored timestamp to a Unix timestamp. Rows hold either RFC 3339 or

@@ -33,6 +33,7 @@ pub mod profile_writes;
 pub mod saved_chart_manager;
 pub mod saved_document_queries;
 pub mod saved_document_query_manager;
+pub mod saved_items;
 pub mod saved_queries;
 pub mod saved_query_manager;
 pub mod schema_snapshot_manager;
@@ -73,8 +74,8 @@ pub use object_tree::{
 pub use saved_chart_manager::SavedChartManager;
 pub use saved_document_queries::SavedDocumentQueriesWarmed;
 pub use saved_document_query_manager::SavedDocumentQueryManager;
+pub use saved_items::SavedItemsReloaded;
 pub use saved_query_manager::{ConnectionTableProbe, SavedQueryManager, TableProbe};
 pub use schema_snapshot_manager::{CaptureOutcome, SchemaSnapshotManager};
 pub use snippet_manager::SnippetManager;
-pub use snippets::SnippetsWarmed;
 pub use user_error::{ErrorKind, UserFacingError, report_error, report_error_async};

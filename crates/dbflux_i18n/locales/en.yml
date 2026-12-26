@@ -3282,6 +3282,11 @@ document:
       new_key: New key…
       rename: Rename
     history_modal:
+      error:
+        save: Could not save the query
+        rename: Could not rename the query
+        delete: Could not delete the query
+        favorite: Could not change the favorite
       empty:
         recent: No history yet
         saved: No saved queries
@@ -6402,6 +6407,8 @@ settings:
       saved: "Snippet saved"
       deleted: "Snippet deleted"
     error:
+      changed: "The snippet changed since it was opened, so it was not saved. Copy your text, then open the snippet again."
+      gone: "The snippet was deleted, so it was not saved. Copy your text into a new snippet."
       save: "Could not save the snippet"
       delete: "Could not delete the snippet"
       load: "Could not load the snippets"
