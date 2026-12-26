@@ -12,16 +12,14 @@ use dbflux_ui_base::modals::test_host::host_modal;
 use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use uuid::Uuid;
 
-use super::egress::{footer_note, tls_text};
 use super::result::Travelled;
-use super::view::profile_text;
 use super::{CopyConnectionDialog, CopyMachineEvent, Load, Refusal};
 use crate::machines::model::EgressKind;
 use crate::machines::panel::MachinesPanel;
 use crate::machines::test_support::{enrolled_machine, test_host_with_connector, wait_until};
 use crate::table_loading::object_tree_adapter_tests::test_app_state;
-use dbflux_machine_link::{ProfileLine, TlsLine};
 
+mod auth_profile;
 mod machine_files;
 mod proxy_ca;
 
@@ -530,23 +528,6 @@ fn prefer(host: &str) -> ConnectionProfile {
     profile
 }
 
-#[gpui::test]
-fn a_verified_connection_to_a_ready_machine_says_ready_to_copy(cx: &mut TestAppContext) {
-    let (opened, window) = open_dialog(
-        cx,
-        postgres("db.example.com"),
-        StoreState::Unlocked,
-        copied(),
-    );
-    let capture = FrameCapture::observe(window);
-    window.run_until_parked();
-
-    let ids = node_ids(&capture.frame(window));
-
-    assert!(ids.contains(&"copy-machine-ready".to_string()), "{ids:?}");
-    drop(opened);
-}
-
 fn redis_cluster() -> ConnectionProfile {
     let mut profile = ConnectionProfile::new("orders-cache", DbConfig::default_redis());
     if let DbConfig::Redis {
@@ -588,10 +569,6 @@ fn a_connection_the_machines_mode_refuses_shows_why_and_sends_nothing(cx: &mut T
             ids.contains(&"copy-machine-egress-refusal".to_string()),
             "{mode:?}: {ids:?}"
         );
-        assert!(
-            !ids.contains(&"copy-machine-ready".to_string()),
-            "{mode:?}: {ids:?}"
-        );
         opened.dialog.read_with(window, |dialog, cx| {
             assert!(!dialog.can_copy(cx), "{mode:?}: Copy is disabled");
         });
@@ -613,7 +590,6 @@ fn a_relaxed_machine_takes_what_strict_would_refuse(cx: &mut TestAppContext) {
             !ids.contains(&"copy-machine-egress-refusal".to_string()),
             "{ids:?}"
         );
-        assert!(ids.contains(&"copy-machine-ready".to_string()), "{ids:?}");
         opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
         wait_until(window, |_| sent_copy(&opened.machine).is_some());
     }
@@ -655,37 +631,6 @@ fn the_refusal_offers_relaxed_mode_only_when_relaxed_would_take_it(cx: &mut Test
         assert!(body.starts_with("Nothing was sent to "), "{body}");
         assert_eq!(body.contains("/etc/dbflux/daemon.toml"), offers, "{body}");
     }
-}
-
-#[test]
-fn the_dialog_claims_verified_tls_only_where_the_mode_forces_it() {
-    for mode in [None, Some(DaemonEgressMode::Strict)] {
-        assert!(
-            footer_note(mode).contains("only over verified TLS"),
-            "{mode:?}"
-        );
-        let (verified, text) = tls_text(&verify_full(), "PostgreSQL", mode);
-        assert!(verified);
-        assert!(text.contains("what the machine requires"), "{text}");
-    }
-    let relaxed = Some(DaemonEgressMode::Relaxed);
-    let footer = footer_note(relaxed);
-    assert!(!footer.contains("verified TLS"), "{footer}");
-    let (verified, text) = tls_text(&verify_full(), "PostgreSQL", relaxed);
-    assert!(verified);
-    assert!(!text.contains("requires"), "{text}");
-    let unverified = TlsLine {
-        mode: "disable".to_string(),
-        verified: false,
-    };
-    let (verified, text) = tls_text(&unverified, "PostgreSQL", relaxed);
-    assert!(!verified);
-    assert!(!text.contains("refused"), "{text}");
-    let (_, strict_text) = tls_text(&unverified, "PostgreSQL", None);
-    assert!(
-        strict_text.contains("only over verified TLS"),
-        "{strict_text}"
-    );
 }
 
 fn reading_the_environment() -> ConnectionProfile {
@@ -773,13 +718,6 @@ fn a_localhost_connection_copies_with_a_warning_that_it_means_the_machine(cx: &m
     }
 }
 
-fn verify_full() -> TlsLine {
-    TlsLine {
-        mode: "verify-full".to_string(),
-        verified: true,
-    }
-}
-
 #[gpui::test]
 fn the_password_row_is_listed_and_the_password_travels_with_the_copy(cx: &mut TestAppContext) {
     let (opened, window) = open_dialog(
@@ -814,63 +752,42 @@ fn body_with_files(password: bool, tunnel: bool, proxy: bool, files: bool) -> St
         tunnel,
         proxy,
         files,
+        auth_profile: None,
     }
-    .body("vps-eu")
+    .body("vps-eu", None)
+    .unwrap_or_default()
 }
 
 #[test]
 fn the_success_toast_names_only_the_secrets_that_travelled() {
     assert_eq!(
         body(true, false, false),
-        "Stored in the secret store of vps-eu: the password. Hooks and Lua stayed here."
+        "Stored in the secret store of vps-eu: the password."
     );
     assert_eq!(
         body(false, true, false),
-        "Stored in the secret store of vps-eu: the SSH tunnel credentials. Hooks and Lua stayed here."
+        "Stored in the secret store of vps-eu: the SSH tunnel credentials."
     );
     assert_eq!(
         body(false, false, true),
-        "Stored in the secret store of vps-eu: the proxy credentials. Hooks and Lua stayed here."
+        "Stored in the secret store of vps-eu: the proxy credentials."
     );
     assert_eq!(
         body(true, true, true),
-        "Stored in the secret store of vps-eu: the password, the SSH tunnel credentials, the proxy credentials. Hooks and Lua stayed here."
+        "Stored in the secret store of vps-eu: the password, the SSH tunnel credentials, the proxy credentials."
     );
     assert_eq!(
         body(true, false, true),
-        "Stored in the secret store of vps-eu: the password, the proxy credentials. Hooks and Lua stayed here."
+        "Stored in the secret store of vps-eu: the password, the proxy credentials."
     );
-    assert_eq!(body(false, false, false), "Hooks and Lua stayed here.");
+    assert_eq!(body(false, false, false), "");
     assert_eq!(
         body_with_files(true, false, false, true),
-        "Stored in the secret store of vps-eu: the password, the key and certificate files. Hooks and Lua stayed here."
+        "Stored in the secret store of vps-eu: the password, the key and certificate files."
     );
     assert_eq!(
         body_with_files(false, false, false, true),
-        "Stored in the secret store of vps-eu: the key and certificate files. Hooks and Lua stayed here."
-    );
-}
-
-#[test]
-fn the_profile_row_reads_name_driver_version_environment() {
-    let line = |version: Option<&str>, environment: Option<&str>| ProfileLine {
-        name: "shop-pg".to_string(),
-        driver_label: "PostgreSQL".to_string(),
-        server_version: version.map(str::to_string),
-        environment: environment.map(str::to_string),
-    };
-
-    assert_eq!(
-        profile_text(&line(Some("16.2"), Some("production"))),
-        "shop-pg · PostgreSQL 16.2 · Production"
-    );
-    assert_eq!(
-        profile_text(&line(None, Some("development"))),
-        "shop-pg · PostgreSQL · Development"
-    );
-    assert_eq!(
-        profile_text(&line(Some("16.2"), None)),
-        "shop-pg · PostgreSQL 16.2"
+        "Stored in the secret store of vps-eu: the key and certificate files."
     );
 }
 

@@ -4716,6 +4716,18 @@ login:
     timed_out: O login expirou após 5 minutos
     no_url: Nenhuma URL de login está disponível para este provedor.
     no_url_provided: A URL de login não foi fornecida pelo provedor
+machines:
+  copy:
+    travel:
+      connection: "Conexão"
+      password: "senha"
+      tunnel: "túnel SSH"
+      proxy: "proxy"
+      auth_profile: "perfil de autenticação %{name}"
+    auth_unsupported_title: "%{machine} não aceita o perfil de autenticação"
+    auth_unsupported_body: "Atualize o servidor DBFlux dela."
+    result:
+      auth_profile_renamed: "Perfil de autenticação lá: %{name}."
 modals:
   close: Fechar
   active_query:

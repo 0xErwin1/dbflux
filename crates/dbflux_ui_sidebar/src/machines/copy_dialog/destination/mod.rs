@@ -68,6 +68,8 @@ pub(crate) struct Destination {
     /// Whether a copy would be sent as it stands: connected, taking copies
     /// and with an open store.
     pub(crate) ready: bool,
+    /// Whether the machine takes an auth profile with a copy.
+    pub(crate) takes_auth_profile: bool,
     pub(crate) action: Option<DestinationAction>,
 }
 
@@ -90,6 +92,7 @@ impl Destination {
             icon: row.state.icon(),
             selectable: false,
             ready: false,
+            takes_auth_profile: row.takes_auth_profile,
             action: None,
         };
 

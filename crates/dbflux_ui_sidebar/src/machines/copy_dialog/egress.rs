@@ -22,35 +22,17 @@ pub(super) fn machine_mode(destination: Option<&Destination>) -> DaemonEgressMod
         .map_or(DaemonEgressMode::Strict, EgressKind::mode)
 }
 
-pub(super) fn footer_note(mode: Option<DaemonEgressMode>) -> String {
-    match mode.unwrap_or_default() {
-        DaemonEgressMode::Strict => dbflux_i18n::t!("machines.copy.footer_note"),
-        DaemonEgressMode::Relaxed => dbflux_i18n::t!("machines.copy.footer_note_relaxed"),
-    }
-}
-
-/// The text of the TLS row, and whether it names a mode that verifies the
-/// server.
-pub(super) fn tls_text(
-    tls: &TlsLine,
-    driver: &str,
-    mode: Option<DaemonEgressMode>,
-) -> (bool, String) {
+/// What the TLS row warns about; nothing when the mode verifies the server.
+pub(super) fn tls_warning(tls: &TlsLine, mode: DaemonEgressMode) -> Option<String> {
     let ssl_mode = tls.mode.clone();
-    let text = match mode.unwrap_or_default() {
-        DaemonEgressMode::Strict if tls.verified => dbflux_i18n::t!(
-            "machines.copy.tls_verified",
-            mode = ssl_mode,
-            driver = driver
-        ),
+    (!tls.verified).then(|| match mode {
         DaemonEgressMode::Strict => {
             dbflux_i18n::t!("machines.copy.tls_unverified", mode = ssl_mode)
         }
         DaemonEgressMode::Relaxed => {
             dbflux_i18n::t!("machines.copy.tls_relaxed", mode = ssl_mode)
         }
-    };
-    (tls.verified, text)
+    })
 }
 
 impl CopyConnectionDialog {
@@ -83,6 +65,28 @@ impl CopyConnectionDialog {
                 reason = reason
             )
         })
+    }
+
+    pub(super) fn auth_profile_unsupported_box(
+        &self,
+        destination: &Destination,
+        cx: &App,
+    ) -> AnyElement {
+        BannerBlock::new(
+            BannerVariant::Danger,
+            dbflux_i18n::t!(
+                "machines.copy.auth_unsupported_title",
+                machine = destination.name.clone()
+            ),
+        )
+        .id("copy-machine-auth-profile-unsupported")
+        .with_icon(
+            Icon::new(AppIcon::CircleX)
+                .size(Heights::ICON_SM)
+                .color(cx.theme().danger),
+        )
+        .with_body(dbflux_i18n::t!("machines.copy.auth_unsupported_body"))
+        .into_any_element()
     }
 
     pub(super) fn egress_refusal_box(

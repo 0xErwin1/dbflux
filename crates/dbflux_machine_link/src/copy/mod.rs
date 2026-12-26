@@ -87,8 +87,6 @@ pub struct CopySource {
     pub profile: ConnectionProfile,
     /// The driver's name, as the preview shows it.
     pub driver_label: String,
-    /// The server's version, when the connection is open and told it.
-    pub server_version: Option<String>,
     /// The name of the auth profile the connection references, when it does.
     pub auth_profile_name: Option<String>,
     /// The saved SSH tunnel profile the connection references.
@@ -117,10 +115,6 @@ pub struct CopySource {
 pub struct ProfileLine {
     pub name: String,
     pub driver_label: String,
-    /// The server's version, when the connection is open and told it.
-    pub server_version: Option<String>,
-    /// The environment id (`production`), when the connection has one.
-    pub environment: Option<String>,
 }
 
 /// The TLS mode the connection sets, and whether it verifies the server.
@@ -227,13 +221,6 @@ impl CopyPreview {
                 .iter()
                 .all(|file| file.server_path.as_deref().is_none_or(is_machine_path))
     }
-
-    /// Whether the machine would refuse the connection when it connects: its
-    /// TLS mode does not verify the server. The copy still goes, and the
-    /// preview says so instead of promising it works.
-    pub fn refused_at_connect(&self) -> bool {
-        self.tls.as_ref().is_some_and(|tls| !tls.verified)
-    }
 }
 
 /// The part of an auth profile a copy can carry: an AWS SSO profile's
@@ -314,10 +301,6 @@ impl CopySource {
             profile: ProfileLine {
                 name: profile.name.clone(),
                 driver_label: self.driver_label.clone(),
-                server_version: self.server_version.clone(),
-                environment: profile
-                    .environment
-                    .map(|environment| environment.as_str().to_string()),
             },
             tls: profile.config.ssl_mode_id().map(|mode| TlsLine {
                 mode: mode.to_string(),

@@ -10,12 +10,11 @@ use std::sync::{Arc, RwLock};
 
 use dbflux_app::AppState;
 use dbflux_core::secrecy::{ExposeSecret as _, SecretString};
-use dbflux_core::{
-    AccessKind, Connection, ConnectionProfile, ExecutionClassification, HookKind, QueryRequest,
-    SecretStore, ValueRef,
+use dbflux_core::{AccessKind, ConnectionProfile, HookKind, SecretStore, ValueRef};
+use dbflux_ipc::daemon_socket::{CarriedAuthProfile, SecretValue};
+use dbflux_machine_link::{
+    CopySecrets, CopySource, HookCounts, carried_auth_profile, count_hooks, read_carried_files,
 };
-use dbflux_ipc::daemon_socket::SecretValue;
-use dbflux_machine_link::{CopySecrets, CopySource, HookCounts, count_hooks, read_carried_files};
 use uuid::Uuid;
 
 /// The password field's name, as a value reference and as a store entry.
@@ -26,14 +25,14 @@ type Keyring = Arc<RwLock<Box<dyn SecretStore>>>;
 /// What the foreground gathered; the rest is read off it.
 pub(super) struct Gathered {
     source: CopySource,
+    /// The auth profile that travels with the copy, when the connection's can.
+    auth: Option<CarriedAuthProfile>,
     keyring: Keyring,
     password_ref: Option<String>,
     remembered_password: Option<SecretString>,
     tunnel_ref: Option<String>,
     proxy_ref: Option<String>,
     tunnel_host: Option<(String, u16)>,
-    /// The connection to ask for the server's version, when it is open.
-    connection: Option<Arc<dyn Connection>>,
 }
 
 fn saved_tunnel_id(profile: &ConnectionProfile) -> Option<Uuid> {
@@ -64,12 +63,11 @@ pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
     let tunnel = saved_tunnel_id(&profile).and_then(|id| state.ssh_tunnel_profile(id).cloned());
     let proxy = saved_proxy_id(&profile)
         .and_then(|id| state.proxies().iter().find(|proxy| proxy.id == id).cloned());
-    let auth_profile_name = profile.auth_profile_id.and_then(|id| {
+    let auth_profile = profile.auth_profile_id.and_then(|id| {
         state
             .list_auth_profiles()
             .into_iter()
             .find(|auth| auth.id == id)
-            .map(|auth| auth.name)
     });
     let driver_label = state
         .driver_for_profile(&profile)
@@ -105,12 +103,11 @@ pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
         tunnel_ref: tunnel.as_ref().map(dbflux_core::HasSecretRef::secret_ref),
         proxy_ref: proxy.as_ref().map(dbflux_core::HasSecretRef::secret_ref),
         tunnel_host,
-        connection: state.get_connection(profile_id),
+        auth: auth_profile.as_ref().and_then(carried_auth_profile),
         source: CopySource {
             profile,
             driver_label,
-            server_version: None,
-            auth_profile_name,
+            auth_profile_name: auth_profile.map(|auth| auth.name),
             ssh_tunnel: tunnel,
             proxy,
             hooks,
@@ -129,10 +126,8 @@ impl Gathered {
         &self.source.profile.name
     }
 
-    /// Reads the keyring and the recorded host keys. Blocks. The third value is
-    /// what a linked machine said about the version read: that it ran without
-    /// an audit row. The dialog shows no result of it, so it tells the operator.
-    pub(super) fn resolve(self) -> (CopySource, CopySecrets, Vec<dbflux_core::AuditGap>) {
+    /// Reads the keyring and the recorded host keys. Blocks.
+    pub(super) fn resolve(self) -> (CopySource, Option<CarriedAuthProfile>, CopySecrets) {
         let mut source = self.source;
         let read = |secret_ref: &Option<String>| -> Option<SecretString> {
             let secret_ref = secret_ref.as_ref()?;
@@ -156,11 +151,6 @@ impl Gathered {
         let tunnel_secret = read(&self.tunnel_ref);
         let proxy_secret = read(&self.proxy_ref);
 
-        let (server_version, gap) = self
-            .connection
-            .as_deref()
-            .map_or((None, None), read_server_version);
-        source.server_version = server_version;
         source.has_password = password.is_some();
         source.has_tunnel_secret = tunnel_secret.is_some();
         source.has_proxy_secret = proxy_secret.is_some();
@@ -183,54 +173,12 @@ impl Gathered {
             proxy_secret: value(proxy_secret),
             files,
         };
-        (source, secrets, gap.into_iter().collect())
+        (source, self.auth, secrets)
     }
 }
 
 #[cfg(test)]
 mod tests;
-
-/// The server's version through the driver's own version query, as a
-/// metadata read. A driver without one, or a query that fails, leaves it
-/// unknown. Blocks.
-fn read_server_version(
-    connection: &dyn Connection,
-) -> (Option<String>, Option<dbflux_core::AuditGap>) {
-    let Ok(query) = connection.version_query() else {
-        return (None, None);
-    };
-    let request =
-        QueryRequest::new(query).with_confirmed_ceiling(ExecutionClassification::Metadata);
-    let Ok(result) = connection.execute(&QueryRequest {
-        limit: Some(1),
-        ..request
-    }) else {
-        return (None, None);
-    };
-    let version = result
-        .rows
-        .first()
-        .and_then(|row| row.first())
-        .and_then(|value| extract_version(&value.as_display_string()));
-
-    (version, result.audit_gap())
-}
-
-/// The first dotted number of a version banner (`PostgreSQL 16.2 (Debian…)`,
-/// `redis_version:7.2.4`, `8.0.36`).
-fn extract_version(answer: &str) -> Option<String> {
-    answer
-        .split(|character: char| character.is_whitespace() || character == ':' || character == ',')
-        .find(|token| token.starts_with(|first: char| first.is_ascii_digit()))
-        .map(|token| {
-            token
-                .chars()
-                .take_while(|character| character.is_ascii_digit() || *character == '.')
-                .collect::<String>()
-                .trim_end_matches('.')
-                .to_string()
-        })
-}
 
 /// The fingerprint this computer recorded for `host:port`.
 fn recorded_key(host: &str, port: u16) -> Option<String> {

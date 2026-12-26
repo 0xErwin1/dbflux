@@ -38,7 +38,6 @@ fn source(profile: ConnectionProfile) -> CopySource {
     CopySource {
         profile,
         driver_label: "PostgreSQL 16".to_string(),
-        server_version: None,
         auth_profile_name: None,
         ssh_tunnel: None,
         proxy: None,
@@ -104,14 +103,12 @@ fn reasons(preview: &CopyPreview) -> Vec<(ReferenceKind, String)> {
 
 #[test]
 fn a_plain_verified_profile_travels_and_is_ready_to_copy() {
-    let mut copy = source(postgres("db.example.com", Some("verify-full")));
-    copy.profile.environment = Some(dbflux_core::ConnectionEnvironment::Production);
+    let copy = source(postgres("db.example.com", Some("verify-full")));
 
     let preview = copy.preview();
 
     assert_eq!(preview.profile.name, "shop-pg");
     assert_eq!(preview.profile.driver_label, "PostgreSQL 16");
-    assert_eq!(preview.profile.environment.as_deref(), Some("production"));
     assert_eq!(
         preview.tls,
         Some(TlsLine {
@@ -122,19 +119,6 @@ fn a_plain_verified_profile_travels_and_is_ready_to_copy() {
     assert!(preview.password);
     assert!(preview.tunnel.is_none() && preview.proxy.is_none() && preview.bastion.is_none());
     assert!(preview.can_copy());
-}
-
-#[test]
-fn the_preview_carries_the_servers_version_only_when_it_is_known() {
-    let mut copy = source(postgres("db.example.com", Some("verify-full")));
-    assert_eq!(copy.preview().profile.server_version, None);
-
-    copy.server_version = Some("16.2".to_string());
-
-    assert_eq!(
-        copy.preview().profile.server_version.as_deref(),
-        Some("16.2")
-    );
 }
 
 #[test]
@@ -775,16 +759,15 @@ fn a_verified_connection_copies() {
     let preview = served.preview();
 
     assert!(preview.can_copy());
-    assert!(!preview.refused_at_connect());
 }
 
 #[test]
-fn an_unverified_tls_mode_is_refused_at_connect_but_still_copies() {
+fn an_unverified_tls_mode_still_copies() {
     let prefer = source(postgres("db.example.test", Some("prefer")));
 
     let preview = prefer.preview();
 
-    assert!(preview.refused_at_connect());
+    assert!(preview.tls.as_ref().is_some_and(|tls| !tls.verified));
     assert!(preview.can_copy());
 }
 

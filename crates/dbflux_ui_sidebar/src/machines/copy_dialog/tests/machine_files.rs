@@ -195,7 +195,6 @@ fn an_empty_or_relative_machine_path_blocks_with_its_message(cx: &mut TestAppCon
             has(&ids, format!("{ROOT_CA_ROW}-problem")),
             "{path:?}: {ids:?}"
         );
-        assert!(!has(&ids, "copy-machine-ready".to_string()), "{path:?}");
         assert!(!can_copy(window, &opened), "{path:?}");
         opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
         window.run_until_parked();
@@ -205,7 +204,6 @@ fn an_empty_or_relative_machine_path_blocks_with_its_message(cx: &mut TestAppCon
     type_path(window, &opened, ROOT_CA, MACHINE_PATH);
     let ids = frame_ids(window, &capture);
     assert!(!has(&ids, format!("{ROOT_CA_ROW}-problem")), "{ids:?}");
-    assert!(has(&ids, "copy-machine-ready".to_string()), "{ids:?}");
     assert!(can_copy(window, &opened));
 }
 
@@ -313,7 +311,6 @@ fn a_refused_file_stays_in_the_dialog_and_marks_its_row(cx: &mut TestAppContext)
         "{ids:?}"
     );
     assert!(has(&ids, format!("{ROOT_CA_ROW}-refused")), "{ids:?}");
-    assert!(!has(&ids, "copy-machine-ready".to_string()), "{ids:?}");
     assert_eq!(typed_path(window, &opened, ROOT_CA), MACHINE_PATH);
     assert!(can_copy(window, &opened), "the file can be fixed there");
 

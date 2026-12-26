@@ -147,7 +147,7 @@ impl CopyConnectionDialog {
         match state {
             RowState::Copied => vec![mono_sentence(
                 &dbflux_i18n::t!("machines.copy.file.copied"),
-                &dbflux_i18n::t!("machines.copy.file_line", path = file.path.clone()),
+                &file.path,
                 window,
                 cx,
             )],

@@ -1,18 +1,21 @@
 //! What the success toast says about the copy, worded from what travelled.
 
-use dbflux_machine_link::CopyPreview;
+use dbflux_ipc::daemon_socket::CarriedAuthProfile;
+use dbflux_machine_link::{CopiedAuthProfile, CopyPreview};
 
 /// The credentials that went into the machine's store with the copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Travelled {
     pub(crate) password: bool,
     pub(crate) tunnel: bool,
     pub(crate) proxy: bool,
     pub(crate) files: bool,
+    /// The name the auth profile has here, when it travels.
+    pub(crate) auth_profile: Option<String>,
 }
 
 impl Travelled {
-    pub(super) fn of(preview: &CopyPreview) -> Self {
+    pub(super) fn of(preview: &CopyPreview, auth: Option<&CarriedAuthProfile>) -> Self {
         Self {
             password: preview.password,
             tunnel: preview
@@ -24,12 +27,27 @@ impl Travelled {
                 .as_ref()
                 .is_some_and(|proxy| proxy.has_credentials),
             files: preview.files.iter().any(|file| file.server_path.is_none()),
+            auth_profile: auth.map(|auth| auth.name.clone()),
         }
     }
 
-    /// The toast body: what is now in the machine's store, when anything
-    /// travelled, and that hooks and Lua stayed.
-    pub(super) fn body(&self, machine: &str) -> String {
+    /// The toast body: what is now in the machine's store, and the auth
+    /// profile's name there when the machine used another one. `None` when
+    /// there is neither.
+    pub(super) fn body(&self, machine: &str, copied: Option<&CopiedAuthProfile>) -> Option<String> {
+        let renamed = copied
+            .filter(|copied| self.auth_profile.as_ref() != Some(&copied.name))
+            .map(|copied| {
+                dbflux_i18n::t!(
+                    "machines.copy.result.auth_profile_renamed",
+                    name = copied.name.clone()
+                )
+            });
+        let lines: Vec<String> = self.stored(machine).into_iter().chain(renamed).collect();
+        (!lines.is_empty()).then(|| lines.join(" "))
+    }
+
+    fn stored(&self, machine: &str) -> Option<String> {
         let items: Vec<String> = [
             (self.password, "machines.copy.result.item_password"),
             (self.tunnel, "machines.copy.result.item_tunnel"),
@@ -41,12 +59,12 @@ impl Travelled {
         .map(|(_, key)| dbflux_i18n::t!(key))
         .collect();
         if items.is_empty() {
-            return dbflux_i18n::t!("machines.copy.result.copied_plain");
+            return None;
         }
-        dbflux_i18n::t!(
+        Some(dbflux_i18n::t!(
             "machines.copy.result.copied_with_secrets",
             machine = machine,
             items = items.join(", ")
-        )
+        ))
     }
 }

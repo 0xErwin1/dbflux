@@ -14,16 +14,17 @@ mod files;
 mod refusal_text;
 mod result;
 mod source;
+mod summary;
 mod view;
 
 use std::collections::HashMap;
 
 use dbflux_components::controls::{InputEvent, InputState};
 use dbflux_components::modals::ModalFocus;
-use dbflux_ipc::daemon_socket::error_code;
+use dbflux_ipc::daemon_socket::{CarriedAuthProfile, error_code};
 use dbflux_machine_link::{
     CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, build_copy_op,
-    interpret_copy_failure, interpret_copy_reply,
+    build_copy_op_with_auth_profile, interpret_copy_failure, interpret_copy_reply,
 };
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::toast::Toast;
@@ -54,6 +55,15 @@ struct Loaded {
     source: CopySource,
     preview: CopyPreview,
     secrets: CopySecrets,
+    /// The auth profile that travels with the copy, when the connection's can.
+    auth: Option<CarriedAuthProfile>,
+}
+
+fn preview_of(source: &CopySource, auth: Option<&CarriedAuthProfile>) -> CopyPreview {
+    match auth {
+        Some(auth) => source.preview_with_auth_profile(auth),
+        None => source.preview(),
+    }
 }
 
 enum Load {
@@ -175,14 +185,11 @@ impl CopyConnectionDialog {
         cx.notify();
 
         self.task = Some(cx.spawn(async move |this, cx| {
-            let (source, secrets, gaps) = cx
+            let (source, auth, secrets) = cx
                 .background_executor()
                 .spawn(async move { gathered.resolve() })
                 .await;
-            for gap in &gaps {
-                dbflux_ui_base::user_error::report_audit_gap_async(&gap.machine, &gap.detail, cx);
-            }
-            this.update(cx, |this, cx| this.finish_load(source, secrets, cx))
+            this.update(cx, |this, cx| this.finish_load(source, auth, secrets, cx))
                 .ok();
         }));
     }
@@ -190,14 +197,16 @@ impl CopyConnectionDialog {
     pub(crate) fn finish_load(
         &mut self,
         source: CopySource,
+        auth: Option<CarriedAuthProfile>,
         secrets: CopySecrets,
         cx: &mut Context<Self>,
     ) {
-        let preview = source.preview();
+        let preview = preview_of(&source, auth.as_ref());
         self.load = Load::Ready(Box::new(Loaded {
             source,
             preview,
             secrets,
+            auth,
         }));
         if self.selected.is_none() {
             self.selected = self
@@ -282,8 +291,16 @@ impl CopyConnectionDialog {
             && matches!(self.refusal, None | Some((_, Refusal::File { .. })))
             && !self.name_on_machine(cx).is_empty()
             && self.selected_destination(cx).is_some_and(|destination| {
-                destination.ready && self.egress_refusal(&destination, cx).is_none()
+                destination.ready
+                    && !self.auth_profile_unsupported(&destination)
+                    && self.egress_refusal(&destination, cx).is_none()
             })
+    }
+
+    /// Whether the auth profile would travel to a machine that cannot take it.
+    fn auth_profile_unsupported(&self, destination: &Destination) -> bool {
+        matches!(&self.load, Load::Ready(loaded) if loaded.auth.is_some())
+            && !destination.takes_auth_profile
     }
 
     /// Sends the copy. The machine's answer decides what the dialog shows.
@@ -299,7 +316,14 @@ impl CopyConnectionDialog {
             return;
         };
         let name = self.name_on_machine(cx);
-        let operation = match build_copy_op(&loaded.source, &name, loaded.secrets.clone()) {
+        let secrets = loaded.secrets.clone();
+        let built = match &loaded.auth {
+            Some(auth) => {
+                build_copy_op_with_auth_profile(&loaded.source, &name, secrets, auth.clone())
+            }
+            None => build_copy_op(&loaded.source, &name, secrets),
+        };
+        let operation = match built {
             Ok(operation) => operation,
             Err(error) => {
                 self.report_build_failure(&error, cx);
@@ -307,7 +331,7 @@ impl CopyConnectionDialog {
             }
         };
         let source_name = loaded.source.profile.name.clone();
-        let travelled = Travelled::of(&loaded.preview);
+        let travelled = Travelled::of(&loaded.preview, loaded.auth.as_ref());
         let request = host.request(&destination.id, operation);
         self.usage = self.app_state.update(cx, |state, _| {
             state.machine_usage(dbflux_core::chrono::Utc::now())
@@ -361,9 +385,14 @@ impl CopyConnectionDialog {
             dbflux_app::machine_links::MachineUsage::none(),
         );
         match outcome {
-            CopyOutcome::Copied { warning, .. } => {
+            CopyOutcome::Copied {
+                warning,
+                auth_profile,
+                ..
+            } => {
                 usage.record(dbflux_app::machine_links::MachineFeature::CopyToMachine);
-                self.announce_copied(destination, source_name, name, travelled, warning, cx);
+                let body = travelled.body(&destination.name, auth_profile.as_ref());
+                self.announce_copied(destination, source_name, name, body, warning, cx);
                 self.panel
                     .update(cx, |panel, cx| panel.reload_listing(&destination.id, cx));
                 self.close(cx);
@@ -445,7 +474,7 @@ impl CopyConnectionDialog {
         destination: &Destination,
         source_name: &str,
         name: &str,
-        travelled: Travelled,
+        body: Option<String>,
         warning: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -458,15 +487,16 @@ impl CopyConnectionDialog {
                 ))
                 .push(cx),
             None => {
-                let body = travelled.body(&machine);
-                Toast::success(dbflux_i18n::t!(
+                let mut toast = Toast::success(dbflux_i18n::t!(
                     "machines.copy.result.copied_title",
                     profile = source_name,
                     machine = machine,
                     name = name
-                ))
-                .body(body)
-                .push(cx);
+                ));
+                if let Some(body) = body {
+                    toast = toast.body(body);
+                }
+                toast.push(cx);
             }
         }
     }
