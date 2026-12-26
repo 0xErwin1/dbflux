@@ -1,6 +1,9 @@
-use super::*;
+use super::{
+    reading::{newest_records_key, without_wraps_of, write_before_the_envelopes},
+    *,
+};
 use crate::{
-    ApiError, Moved, Refusal, ServerFault,
+    ApiError, FlowStore, Moved, Refusal, Saved, ServerFault,
     error::NetworkFault,
     flow::tests::rotate::{Write, pushes, rotate},
     records::{Carried, Landed, Outgoing, Pending, Why},
@@ -148,6 +151,86 @@ fn a_version_the_server_withholds_is_never_written_over() {
         [(0, NotSent::Unreadable(Why::Withheld))].into()
     );
     assert_eq!(outcome.sent, [(1, 2)].into());
+}
+
+#[test]
+fn a_record_written_while_it_is_pushed_is_told_to_be_pushed_again() {
+    let (world, laptop, phone) = two();
+    pushed(&world, &laptop, vec![put("one", b"1", 0)]);
+    write_before_the_envelopes(&world, &phone);
+
+    let meanwhile = push(&world, &laptop, vec![put("one", b"mine", 1)]).unwrap();
+    let later = push(&world, &laptop, vec![put("one", b"mine", 1)]).unwrap();
+
+    assert_eq!(
+        meanwhile.refused,
+        [(0, NotSent::Unreadable(Why::WrittenMeanwhile))].into()
+    );
+    assert_eq!(
+        later.refused,
+        [(0, NotSent::Conflict { current: 2 })].into()
+    );
+}
+
+/// The phone replaces the keys and gets no further than that: the records stay
+/// under the old one, which the laptop then gets no wrap of.
+#[test]
+fn a_record_under_a_key_this_device_lacks_is_never_written_over() {
+    let (world, laptop, phone) = two();
+    pushed(&world, &laptop, vec![put("one", b"1", 0)]);
+    let old = newest_records_key(&world);
+    world.state().limits.daily_commits = Some(0);
+    assert!(rotate(&world, &phone).is_err());
+    world.state().limits.daily_commits = None;
+    assert_ne!(newest_records_key(&world), old);
+    without_wraps_of(&world, old);
+    let before = pushes(&world).len();
+
+    let outcome = push(&world, &laptop, vec![put("one", b"mine", 1)]).unwrap();
+
+    assert_eq!(
+        outcome.refused,
+        [(0, NotSent::Unreadable(Why::KeyNotHeld))].into()
+    );
+    assert_eq!(pushes(&world).len(), before);
+}
+
+/// The documented way out of a full space, with what cannot go given first.
+#[test]
+fn after_a_full_space_the_deletions_are_prepared_alone() {
+    let (world, laptop, _) = two();
+    for number in 0..5 {
+        pushed(&world, &laptop, vec![put(&format!("n{number}"), b"x", 0)]);
+    }
+    world.state().limits.space_commits = Some(5);
+    let changes = || vec![put("new", b"n", 0), delete("n1", 1)];
+    let mut records = records(&world, &laptop);
+    let mut outcome = Outcome::default();
+    let full = Err(FlowError::Api(ApiError::Refused(Refusal::SpaceFull)));
+
+    let mixed = drive(&world, &laptop, &mut records, changes(), &mut outcome);
+    assert_eq!((mixed, outcome.sent.len()), (full, 0));
+    let deletions = changes()
+        .into_iter()
+        .filter(|change| change.body.is_none())
+        .collect();
+    drive(&world, &laptop, &mut records, deletions, &mut outcome).unwrap();
+
+    assert_eq!(outcome.sent, [(0, 2)].into());
+}
+
+#[test]
+fn a_commit_is_not_sent_for_a_member_that_is_not_the_saved_one() {
+    let (world, laptop, _) = two();
+    let mut built = Built::of(&world, &laptop);
+    let commit = built.prepare(put("one", b"1", 0));
+    let saved = laptop.flows.load().unwrap();
+    laptop.flows.save(&saved, &Saved::default()).unwrap();
+
+    let refused = built.send(commit);
+
+    assert_eq!(refused, Err(FlowError::NotMember));
+    assert_eq!(pushes(&world).len(), 0);
 }
 
 #[test]

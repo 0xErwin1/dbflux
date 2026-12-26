@@ -10,7 +10,8 @@
 //! since, with the position after it. The caller saves both at once and reads
 //! again while [`Read::more`] says so. An error gives nothing, so the saved
 //! position stays. What could not be used is in [`Read::unread`]: keep its
-//! record ids and ask for them with [`Records::again`].
+//! record ids and ask for them with [`Records::again`], in batches: it holds
+//! all that it is asked for in memory.
 //!
 //! A rotation seals every record again, which raises its version and changes
 //! nothing else. Only the content tells that apart from a change.
@@ -22,12 +23,25 @@
 //! ones will not go and why. The caller drops those and the ones the commit
 //! carries, and calls again until none is left.
 //!
+//! In a full space [`Records::send`] fails with
+//! [`Refusal::SpaceFull`](crate::Refusal::SpaceFull), and deletions are still
+//! taken on their own. Prepare the deletions alone then: a commit is built from
+//! the first change on, so one that cannot go would otherwise stay ahead of
+//! them for ever. The order is kept because a change may have to go up before a
+//! deletion.
+//!
+//! Keep one [`Records`] between attempts: it remembers how small a commit a
+//! slow link takes.
+//!
 //! # A lost answer
 //!
 //! Save [`Outgoing::pending`] before [`Records::send`], with whatever links its
 //! records to rows. It holds ids, versions and the hash of the commit, no body.
 //! After an error, or at the next start, read and then ask
-//! [`Pending::landed`]:
+//! [`Pending::landed`]. Ask every `Pending` that is still kept again after each
+//! [`Records::prepare`], which pulls, and before a
+//! [`NotSent::Conflict`] is believed: a server may store a commit late, or lie
+//! about it, and the device then meets its own commit.
 //!
 //! - [`Landed::Stored`]: the records have the versions it names. Nothing is
 //!   sent again.

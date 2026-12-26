@@ -77,6 +77,35 @@ fn a_key_that_does_not_know_the_newest_revocation_takes_no_push() {
 }
 
 #[test]
+fn a_records_key_introduced_just_before_the_revocation_takes_no_push() {
+    let (world, laptop, phone, tablet) = three();
+    rotate::start(
+        laptop.host(&world),
+        Scope::Account,
+        &mut laptop.replica(&world),
+        &mut laptop.session(&world),
+    )
+    .unwrap();
+    finish_rotation(&world, &laptop);
+    deciding_revocation(&world, &phone, &tablet);
+    {
+        let space = world.space_of();
+        let state = world.state();
+        let chain = &state.spaces[&space].chain;
+        let key = chain.newest_records_key(chain.head().seq).unwrap();
+        // Its writer knew the chain up to the entry before the revocation.
+        assert_eq!(
+            chain.introducing_identity_seq(&key),
+            state.identity.newest_revocation_seq().map(|seq| seq - 1)
+        );
+    }
+
+    let refused = refusal(&world, &laptop);
+
+    assert_eq!(refused, FlowError::RotationDue(world.space_of()));
+}
+
+#[test]
 fn the_revoking_device_is_told_to_finish_its_rotation() {
     let (world, laptop, _, tablet) = three();
     deciding_revocation(&world, &laptop, &tablet);

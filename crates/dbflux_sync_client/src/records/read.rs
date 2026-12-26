@@ -42,6 +42,9 @@ impl fmt::Debug for Record {
 pub enum Why {
     /// The server did not give it.
     Withheld,
+    /// Another device wrote the record after this call pulled: call again. A
+    /// server that keeps saying so does not give the version its feed shows.
+    WrittenMeanwhile,
     /// It breaks a rule of the feed.
     Refused(dbflux_sync_verify::Error),
     /// It passes the feed and breaks a rule of a record.
@@ -53,8 +56,8 @@ pub enum Why {
 impl From<Unusable> for Why {
     fn from(unusable: Unusable) -> Self {
         match unusable {
-            // A version the next pull does not show is not given either.
-            Unusable::Withheld | Unusable::Newer => Self::Withheld,
+            Unusable::Withheld => Self::Withheld,
+            Unusable::Newer => Self::WrittenMeanwhile,
             Unusable::Refused(error) => Self::Refused(error),
         }
     }

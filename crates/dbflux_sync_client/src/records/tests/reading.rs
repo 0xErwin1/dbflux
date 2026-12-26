@@ -142,7 +142,25 @@ fn tamper_envelopes(
     });
 }
 
-fn newest_records_key(world: &World) -> KeyId {
+/// The server gives no wrap of `key` from now on.
+pub(crate) fn without_wraps_of(world: &World, key: KeyId) {
+    world.tamper(move |_, request: &Request, reply| {
+        if request.method != "GET" || !request.path.ends_with("/key-wraps") {
+            return reply;
+        }
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        let wraps: Vec<&Value> = body["key_wraps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            // The page after the last one stays empty.
+            .filter(|wrap| request.query.is_empty() && wrap["key_id"] != json!(key))
+            .collect();
+        Reply::json(json!({ "key_wraps": wraps }))
+    });
+}
+
+pub(crate) fn newest_records_key(world: &World) -> KeyId {
     let space = world.space_of();
     let state = world.state();
     let chain = &state.spaces[&space].chain;
@@ -194,6 +212,40 @@ fn a_record_the_server_withholds_is_told_and_the_others_are_read() {
     asked_again(&world, &laptop, &all);
 }
 
+/// The other device writes `one` before the server answers the first request
+/// for envelopes. The server is honest.
+pub(crate) fn write_before_the_envelopes(world: &World, writer_at: &Machine) {
+    let writer = other(world, writer_at);
+    let space_id = world.space_of();
+    let mut done = false;
+    world.tamper(move |state, request: &Request, reply| {
+        if done || !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        done = true;
+        writer.push(state, space_id, &[("one", Write::Body(b"theirs"))]);
+        let ids: Vec<RecordId> =
+            serde_json::from_value(request.json()["record_ids"].clone()).unwrap();
+        let envelopes = &state.spaces[&space_id].envelopes;
+        let records: Vec<_> = ids.iter().filter_map(|id| envelopes.get(id)).collect();
+        Reply::json(json!({ "records": records }))
+    });
+}
+
+#[test]
+fn a_record_written_while_it_is_read_is_told_to_be_asked_again() {
+    let (world, laptop, phone) = two();
+    pushed(&world, &phone, vec![put("one", b"1", 0)]);
+    write_before_the_envelopes(&world, &phone);
+
+    let first = read(&world, &laptop);
+
+    assert_eq!(whys(&first), [Why::WrittenMeanwhile]);
+    assert_eq!(first.position(), 1);
+    let next = read_from(&world, &laptop, first.position()).unwrap();
+    assert_eq!(next.body("one"), Some(&b"theirs"[..]));
+}
+
 #[test]
 fn a_record_that_breaks_the_feed_is_refused() {
     let (world, laptop, phone) = two();
@@ -243,24 +295,7 @@ fn a_record_whose_header_does_not_give_its_id_is_not_used() {
 fn a_record_under_a_key_this_device_lacks_is_told() {
     let (world, laptop, phone) = two();
     other(&world, &phone).write(&world, &[("one", Write::Body(b"1"))]);
-    let key = newest_records_key(&world);
-    world.tamper(move |_, request: &Request, reply| {
-        if request.method != "GET" || !request.path.ends_with("/key-wraps") {
-            return reply;
-        }
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        let wraps: Vec<Value> = body["key_wraps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|wrap| wrap["key_id"] != json!(key))
-            .cloned()
-            .collect();
-        // The page after the last one stays empty.
-        Reply::json(
-            json!({ "key_wraps": if request.query.is_empty() { wraps } else { Vec::new() } }),
-        )
-    });
+    without_wraps_of(&world, newest_records_key(&world));
 
     let all = read(&world, &laptop);
 

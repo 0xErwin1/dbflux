@@ -254,8 +254,9 @@ impl Records {
     /// Sends a commit and pulls. Gives, for each change it carried, its place
     /// and the version it got.
     ///
-    /// After [`ApiError::PullFirst`] nothing was stored: read, then prepare
-    /// again. After any other error it may have been: see [`Pending::landed`].
+    /// After an error the commit may be stored, whatever the server said: see
+    /// [`Pending::landed`]. After [`ApiError::PullFirst`], read and then
+    /// prepare again.
     pub fn send<S: CopyStore>(
         &mut self,
         outgoing: Outgoing,
