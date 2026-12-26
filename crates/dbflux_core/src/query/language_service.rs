@@ -618,9 +618,8 @@ fn redis_command_classification(command: &str) -> ExecutionClassification {
         "" => ExecutionClassification::Metadata,
         "flushall" | "flushdb" | "del" | "unlink" | "getdel" | "hdel" | "hgetdel" | "srem"
         | "zrem" | "zremrangebylex" | "zremrangebyrank" | "zremrangebyscore" | "lrem" | "ltrim"
-        | "xdel" | "xdelex" | "xackdel" | "xtrim" | "json.del" | "json.forget" | "json.clear" | "json.arrtrim" | "ts.del" | "cf.del" => {
-            ExecutionClassification::Destructive
-        }
+        | "xdel" | "xdelex" | "xackdel" | "xtrim" | "json.del" | "json.forget" | "json.clear"
+        | "json.arrtrim" | "ts.del" | "cf.del" => ExecutionClassification::Destructive,
         "keys" | "info" | "dbsize" | "type" | "ttl" | "pttl" | "exists" | "llen" | "hget"
         | "hmget" | "hkeys" | "hvals" | "lrange" | "zrange" | "smembers" | "get" | "mget"
         | "scan" => ExecutionClassification::Read,
