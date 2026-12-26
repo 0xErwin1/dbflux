@@ -5,7 +5,13 @@ use super::{
 use crate::{
     ApiError, FlowStore, Moved, Refusal, Saved, ServerFault,
     error::NetworkFault,
-    flow::tests::rotate::{Write, pushes, rotate},
+    flow::{
+        rotate::{self, Scope},
+        tests::{
+            deciding_revocation,
+            rotate::{Write, pushes, rotate, second_space},
+        },
+    },
     records::{Carried, Landed, Outgoing, Pending, Why},
     test_support::{Reply, Request},
 };
@@ -380,6 +386,123 @@ fn a_feed_that_moved_is_told_and_nothing_is_stored() {
     let mut built = Built::of(&world, &laptop);
     let commit = built.prepare(put("one", b"1", 0));
     assert_eq!(built.send(commit), Ok(vec![(0, 1)]));
+}
+
+/// A commit that `send` must not upload.
+fn refused_without_a_push(world: &World, built: &mut Built, commit: Outgoing) -> FlowError {
+    let refused = built.send(commit).unwrap_err();
+
+    assert_eq!(pushes(world).len(), 0);
+    refused
+}
+
+impl Built {
+    fn pulls(&mut self) {
+        self.replica.pull(&mut self.session).unwrap();
+    }
+}
+
+#[test]
+fn a_revocation_pulled_before_the_send_keeps_the_commit_here() {
+    let (world, laptop, phone) = two();
+    let tablet = join(&world, &laptop);
+    let mut built = Built::of(&world, &laptop);
+    let commit = built.prepare(put("one", b"1", 0));
+    deciding_revocation(&world, &phone, &tablet);
+    built.pulls();
+
+    let refused = refused_without_a_push(&world, &mut built, commit);
+
+    assert_eq!(refused, FlowError::RotationDue(world.space_of()));
+}
+
+#[test]
+fn a_revocation_of_this_device_pulled_before_the_send_keeps_the_commit_here() {
+    let (world, laptop, phone) = two();
+    let mut built = Built::of(&world, &phone);
+    let commit = built.prepare(put("one", b"1", 0));
+    deciding_revocation(&world, &laptop, &phone);
+    built.pulls();
+
+    let refused = refused_without_a_push(&world, &mut built, commit);
+
+    assert_eq!(refused, FlowError::Revoked);
+}
+
+#[test]
+fn a_rotation_saved_before_the_send_keeps_the_commit_here() {
+    let (world, laptop, _) = two();
+    let mut built = Built::of(&world, &laptop);
+    let commit = built.prepare(put("one", b"1", 0));
+    rotate::start(
+        laptop.host(&world),
+        Scope::Account,
+        &mut built.replica,
+        &mut built.session,
+    )
+    .unwrap();
+
+    let refused = refused_without_a_push(&world, &mut built, commit);
+
+    assert_eq!(refused, FlowError::RotationPending);
+}
+
+fn moved_to(refused: FlowError) -> Moved {
+    let FlowError::Api(ApiError::PullFirst { moved, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+
+    moved
+}
+
+#[test]
+fn a_new_records_key_pulled_before_the_send_keeps_the_commit_here() {
+    let (world, laptop, phone) = two();
+    let mut built = Built::of(&world, &laptop);
+    let commit = built.prepare(put("one", b"1", 0));
+    assert_eq!(rotate(&world, &phone).map(|_| ()), Ok(()));
+    built.pulls();
+
+    let refused = refused_without_a_push(&world, &mut built, commit);
+
+    assert_eq!(moved_to(refused), Moved::SpaceChain);
+    let commit = built.prepare(put("one", b"1", 0));
+    assert_eq!(built.send(commit), Ok(vec![(0, 1)]));
+}
+
+#[test]
+fn a_feed_the_copy_has_passed_keeps_the_commit_here() {
+    let (world, laptop, phone) = two();
+    let mut built = Built::of(&world, &laptop);
+    let commit = built.prepare(put("one", b"1", 0));
+    other(&world, &phone).write(&world, &[("two", Write::Body(b"2"))]);
+    built.pulls();
+
+    let refused = refused_without_a_push(&world, &mut built, commit);
+
+    assert_eq!(moved_to(refused), Moved::Appended);
+}
+
+#[test]
+fn a_commit_of_another_space_is_not_sent() {
+    let (world, laptop, words) = account();
+    let space = world.space_of();
+    let second = second_space(&world, &laptop, &words);
+    let mut built = Built {
+        records: Records::of(laptop.host(&world), space).unwrap(),
+        replica: laptop.replica(&world),
+        session: laptop.session(&world),
+    };
+    let commit = built.prepare(put("one", b"1", 0));
+    built.records = Records::of(laptop.host(&world), second).unwrap();
+
+    let refused = refused_without_a_push(&world, &mut built, commit);
+
+    let other_space = dbflux_sync_verify::Error::OtherSpace {
+        expected: second,
+        found: space,
+    };
+    assert_eq!(refused, FlowError::Verify(other_space));
 }
 
 #[test]

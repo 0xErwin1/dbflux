@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::{Change, Records, Why};
 use crate::{
     copy::CopyStore,
-    error::{ApiError, Refusal, ServerFault},
+    error::{ApiError, Moved, Refusal, ServerFault},
     flow::{
         FlowError, LostKey,
         build::{author, commit_push, push_bytes, signed_record},
@@ -254,7 +254,12 @@ impl Records {
     /// Sends a commit and pulls. Gives, for each change it carried, its place
     /// and the version it got.
     ///
-    /// After an error the commit may be stored, whatever the server said: see
+    /// Nothing is uploaded if the commit is of another space, or if the copy
+    /// and the saved state, read as they are, no longer allow it: the error
+    /// [`Records::prepare`] would give, or [`ApiError::PullFirst`] if a head it
+    /// was built on has been passed.
+    ///
+    /// After any other error the commit may be stored, whatever the server said: see
     /// [`Pending::landed`]. After [`ApiError::PullFirst`], read and then
     /// prepare again.
     pub fn send<S: CopyStore>(
@@ -263,13 +268,13 @@ impl Records {
         replica: &mut Replica<S>,
         session: &mut Session,
     ) -> Result<Vec<(usize, u64)>, FlowError> {
-        self.host.saved_for(self.member)?;
         let Outgoing {
             pending,
             push,
             changes,
             size,
         } = outgoing;
+        self.still_allowed(replica, pending.space_id, &push)?;
 
         if let Err(error) = session.push(pending.space_id, &push) {
             self.size.shrink(&error, push.records.len(), size);
@@ -304,24 +309,8 @@ impl Records {
         session: &mut Session,
     ) -> Result<(Held, KeyId), FlowError> {
         let held = self.pulled(keys, replica, session)?;
-        let saved = self.host.saved_for(self.member)?;
-        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+        let key_id = self.sealing_key(replica)?;
         let (chain, _) = replica.space(&self.space_id).ok_or(FlowError::NotMember)?;
-        let revoked_at = identity.newest_revocation_seq().unwrap_or(0);
-        let newest = chain.newest_records_key(chain.head().seq);
-
-        if let (Some(rotation), Some(key_id)) = (&saved.rotation, newest)
-            && rotation.replaces(self.space_id, chain, key_id, revoked_at)
-        {
-            return Err(FlowError::RotationPending);
-        }
-        let key_id = newest
-            .filter(|key_id| {
-                chain
-                    .introducing_identity_seq(key_id)
-                    .is_some_and(|seq| seq >= revoked_at)
-            })
-            .ok_or(FlowError::RotationDue(self.space_id))?;
 
         if held.cipher(self.space_id, key_id)?.is_none() {
             let needed = |lost: &&LostKey| {
@@ -336,6 +325,63 @@ impl Records {
         }
 
         Ok((held, key_id))
+    }
+
+    /// The records key to seal under, by the copy and the saved state as they
+    /// are.
+    fn sealing_key<S: CopyStore>(&self, replica: &Replica<S>) -> Result<KeyId, FlowError> {
+        let saved = self.host.saved_for(self.member)?;
+        if replica.revocation().is_some() {
+            return Err(FlowError::Revoked);
+        }
+        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+        let (chain, _) = replica.space(&self.space_id).ok_or(FlowError::NotMember)?;
+        let revoked_at = identity.newest_revocation_seq().unwrap_or(0);
+        let newest = chain.newest_records_key(chain.head().seq);
+
+        if let (Some(rotation), Some(key_id)) = (&saved.rotation, newest)
+            && rotation.replaces(self.space_id, chain, key_id, revoked_at)
+        {
+            return Err(FlowError::RotationPending);
+        }
+
+        newest
+            .filter(|key_id| {
+                chain
+                    .introducing_identity_seq(key_id)
+                    .is_some_and(|seq| seq >= revoked_at)
+            })
+            .ok_or(FlowError::RotationDue(self.space_id))
+    }
+
+    /// Whether a built commit may still be uploaded, without asking the server.
+    /// A new records key is a new entry of the space chain, so the check of its
+    /// head also refuses a commit sealed under a key that is no longer the one.
+    fn still_allowed<S: CopyStore>(
+        &self,
+        replica: &Replica<S>,
+        space_id: SpaceId,
+        push: &CommitPush,
+    ) -> Result<(), FlowError> {
+        if space_id != self.space_id {
+            let other = dbflux_sync_verify::Error::OtherSpace {
+                expected: self.space_id,
+                found: space_id,
+            };
+            return Err(other.into());
+        }
+        self.sealing_key(replica)?;
+        let (chain, feed) = replica.space(&space_id).ok_or(FlowError::NotMember)?;
+        let passed = |moved, head| Err(ApiError::PullFirst { moved, head }.into());
+
+        if push.commit.space_head != chain.head().hash {
+            return passed(Moved::SpaceChain, chain.head());
+        }
+        if push.commit.prev != feed.head().hash {
+            return passed(Moved::Appended, feed.head());
+        }
+
+        Ok(())
     }
 
     fn placed<'a, S: CopyStore>(
