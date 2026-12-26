@@ -242,3 +242,40 @@ fn an_item_equal_to_one_of_the_account_is_not_set_apart_for_its_own_id() {
     assert!(preview.stays_here.is_empty(), "{:?}", preview.stays_here);
     assert_eq!(preview.kinds[0].counts.equal, 1);
 }
+
+/// An item whose own id is deleted in the account goes up under it, so it does
+/// not unite with an equal one, and the preview must not say so.
+#[test]
+fn an_id_that_the_account_deleted_does_not_count_as_equal_to_another() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop.device.query("q1", "same", "same");
+    laptop.sync(&world);
+    write(&world, &laptop, &[(QUERY.name(), "q1", FORMAT, None)]);
+    laptop.device.query("q2", "same", "same");
+    laptop.sync(&world);
+    phone.device.query("q1", "same", "same");
+    phone.device.query("q9", "mine", "mine");
+    let before = phone.items().len();
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert_eq!(
+        preview.kinds[0].counts,
+        FirstSyncCounts {
+            added_here: 1,
+            added_to_account: 2,
+            equal: 0,
+            conflicts: 0,
+        }
+    );
+    assert!(preview.stays_here.is_empty(), "{:?}", preview.stays_here);
+
+    let backup = phone.backup("equal.db");
+    phone.accept(&world, &preview, &backup).expect("accept");
+    phone.sync(&world);
+
+    assert_eq!(phone.items().len(), before + 1);
+}

@@ -22,8 +22,8 @@ const SURELY_FITS: usize = MAX_CIPHERTEXT_BYTES - 4096;
 /// Pieces past those the feed had when the read started, as in a pull.
 const SPARE_PIECES: u64 = 8;
 
-/// What a preview keeps of the feed: the live records of the kinds that are off
-/// here, and what was not read.
+/// What a preview keeps of the feed: the records of the kinds that are off here,
+/// deleted ones too, as a round plans with them, and what was not read.
 #[derive(Default)]
 struct Feed {
     records: BTreeMap<RecordId, Record>,
@@ -199,14 +199,11 @@ impl<S: CopyStore> Run<'_, S> {
             let read = again_for_keys(|| self.records.read(self.replica, self.session, after))?;
             for record in read.records {
                 feed.unread.remove(&record.record_id);
-                let wanted = record.body.is_some()
-                    && off
-                        .iter()
-                        .any(|kind| record.header.collection.as_str() == kind.name());
+                let wanted = off
+                    .iter()
+                    .any(|kind| record.header.collection.as_str() == kind.name());
                 if wanted {
                     feed.records.insert(record.record_id, record);
-                } else {
-                    feed.records.remove(&record.record_id);
                 }
             }
             for unread in read.unread {
@@ -347,9 +344,11 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
         .collect()
 }
 
+/// The records that are not deleted.
 fn by_local_id(records: &[Record]) -> BTreeMap<(&str, &str), &Record> {
     records
         .iter()
+        .filter(|record| record.body.is_some())
         .map(|record| {
             let header = &record.header;
             let key = (header.collection.as_str(), header.local_id.as_str());
