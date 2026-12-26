@@ -1,0 +1,55 @@
+use std::sync::mpsc;
+
+use dbflux_storage::GateReason;
+
+use super::*;
+use crate::sync::worker::{StoppedReason, WorkerGone};
+
+#[test]
+fn stop_does_not_wait_for_a_request_that_hangs() {
+    let (rig, _laptop, _) = member();
+    let (release, hold) = mpsc::channel::<()>();
+    let (asked, arrived) = mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    rig.world.before_each_request(move |_| {
+        asked.send(()).ok();
+        // Returns once the test drops the sender.
+        hold.lock().expect("hold").recv().ok();
+    });
+    let (sender, _events) = mpsc::channel();
+    let worker = Worker::start(WorkerConfig {
+        database: rig.database.clone(),
+        gate: rig.ui.sync_gate(),
+        keyring: rig.keyring.clone(),
+        server: rig.world.origin(),
+        device_name: "desk".to_owned(),
+        audit: rig.audit.clone(),
+        events: Box::new(move |event| {
+            sender.send(event).ok();
+        }),
+    })
+    .expect("worker");
+    arrived.recv_timeout(secs(60)).expect("a request");
+
+    let began = Instant::now();
+    let stopped = worker.stop();
+
+    assert!(!stopped);
+    assert!(began.elapsed() < secs(30), "{:?}", began.elapsed());
+    drop(release);
+    rig.world.honest_again();
+}
+
+#[test]
+fn a_panic_in_a_round_does_not_leave_the_gate_open() {
+    let (mut rig, _laptop, _) = up_to_date();
+    rig.keyring.panic_from_now();
+
+    rig.sync_now();
+
+    assert_eq!(rig.status(), Status::Stopped(StoppedReason::Crashed));
+    assert_eq!(rig.gate().closes(QUERY), Some(GateReason::Stopped));
+    assert_eq!(rig.audit.rows().len(), 1);
+    assert_eq!(rig.worker().send(Request::SyncNow), Err(WorkerGone));
+    rig.stop();
+}

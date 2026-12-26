@@ -1,0 +1,237 @@
+//! The thread of the worker: it waits on its queue until the [`Schedule`] has
+//! something due, and does it.
+
+mod account;
+mod leave;
+mod report;
+
+#[cfg(test)]
+use std::{sync::mpsc::Sender, time::Duration};
+use std::{
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, RecvTimeoutError, TryRecvError},
+    },
+    time::Instant,
+};
+
+use dbflux_storage::{ChangeTracking, PendingChange, StorageRuntime};
+use dbflux_sync::SyncStore;
+use dbflux_sync_client::Client;
+
+use self::account::Account;
+use super::{
+    Request, WorkerConfig,
+    failure::{Failure, Fault},
+    schedule::{Schedule, Wake},
+    state::{Revocation, Status, SyncState},
+};
+
+pub(super) enum Message {
+    Request(Request),
+    Stop,
+    /// The clock was moved.
+    #[cfg(test)]
+    Wake,
+    /// The sender is dropped once nothing is due.
+    #[cfg(test)]
+    Settle(Sender<()>),
+}
+
+/// The time the schedule goes by. Tests move it.
+#[derive(Clone, Default)]
+pub(super) struct Clock {
+    #[cfg(test)]
+    ahead: Arc<Mutex<Duration>>,
+}
+
+impl Clock {
+    pub(super) fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            let ahead = *self.ahead.lock().unwrap_or_else(|held| held.into_inner());
+            Instant::now() + ahead
+        }
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance(&self, by: Duration) {
+        *self.ahead.lock().unwrap_or_else(|held| held.into_inner()) += by;
+    }
+}
+
+pub(super) struct Runner {
+    config: WorkerConfig,
+    shared: Arc<Mutex<SyncState>>,
+    clock: Clock,
+    schedule: Schedule,
+    client: Option<Client>,
+    runtime: Option<StorageRuntime>,
+    /// Holds the lock of sync from when it is taken until the thread ends.
+    store: Option<SyncStore>,
+    tracking: Option<ChangeTracking>,
+    account: Option<Account>,
+    /// What was cut is to be looked at again before the next round.
+    flows_due: bool,
+    /// The local changes that were there when the last round began, or that the
+    /// schedule was told of.
+    seen: Vec<PendingChange>,
+    data_version: Option<i64>,
+    revoked: Option<Revocation>,
+    /// The failure the last audit row is of, until a round ends well.
+    audited: Option<Status>,
+    told: report::Told,
+    #[cfg(test)]
+    settling: Vec<Sender<()>>,
+}
+
+impl Runner {
+    pub(super) fn new(config: WorkerConfig, shared: Arc<Mutex<SyncState>>, clock: Clock) -> Self {
+        let schedule = Schedule::new(clock.now());
+
+        Self {
+            config,
+            shared,
+            clock,
+            schedule,
+            client: None,
+            runtime: None,
+            store: None,
+            tracking: None,
+            account: None,
+            flows_due: true,
+            seen: Vec::new(),
+            data_version: None,
+            revoked: None,
+            audited: None,
+            told: report::Told::default(),
+            #[cfg(test)]
+            settling: Vec::new(),
+        }
+    }
+
+    /// Returns when it is asked to stop or nobody holds the worker.
+    pub(super) fn run(&mut self, inbox: &Receiver<Message>) {
+        loop {
+            let Some(message) = self.next_message(inbox) else {
+                return;
+            };
+
+            match message {
+                Message::Request(Request::SyncNow) => {
+                    self.flows_due = true;
+                    self.schedule.asked(self.clock.now());
+                }
+                Message::Stop => return,
+                #[cfg(test)]
+                Message::Wake => {}
+                #[cfg(test)]
+                Message::Settle(sender) => self.settling.push(sender),
+            }
+        }
+    }
+
+    /// Does what is due until a message arrives. The queue comes first, so that
+    /// a stop is not kept waiting by rounds that follow each other.
+    fn next_message(&mut self, inbox: &Receiver<Message>) -> Option<Message> {
+        loop {
+            match inbox.try_recv() {
+                Ok(message) => return Some(message),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {}
+            }
+
+            let now = self.clock.now();
+            let wait = match self.schedule.next() {
+                Some((at, wake)) if at <= now => {
+                    self.perform(wake);
+                    continue;
+                }
+                due => due.map(|(at, _)| at - now),
+            };
+            #[cfg(test)]
+            self.settling.clear();
+
+            match wait {
+                None => return inbox.recv().ok(),
+                Some(wait) => match inbox.recv_timeout(wait) {
+                    Ok(message) => return Some(message),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                },
+            }
+        }
+    }
+
+    fn perform(&mut self, wake: Wake) {
+        let done = match wake {
+            Wake::Run => self.attempt(),
+            Wake::Poll => self.poll(),
+        };
+
+        if let Err(fault) = done {
+            self.fail(fault);
+        }
+    }
+
+    /// Tells the schedule of a local change that no round has seen.
+    fn poll(&mut self) -> Result<(), Fault> {
+        let now = self.clock.now();
+        self.schedule.polled(now);
+        let Some(tracking) = &self.tracking else {
+            return Ok(());
+        };
+
+        let version = tracking.data_version()?;
+        if self.data_version.replace(version) == Some(version) {
+            return Ok(());
+        }
+        let pending = tracking.snapshot(&[])?.pending;
+        if pending.iter().any(|change| !self.seen.contains(change)) {
+            self.seen = pending;
+            self.schedule.wrote(now);
+        }
+
+        Ok(())
+    }
+
+    fn fail(&mut self, fault: Fault) {
+        let now = self.clock.now();
+        log::warn!("sync: {}", fault.detail);
+        self.flows_due = true;
+
+        match fault.failure {
+            Failure::Offline => {
+                self.schedule.failed(now, None);
+                self.retrying(Status::Offline);
+            }
+            Failure::Server(asked) => {
+                self.schedule.failed(now, asked);
+                self.retrying(Status::ServerError);
+                self.audit_once(Status::ServerError, &fault.detail);
+            }
+            Failure::Reopen => {
+                self.account = None;
+                self.schedule.failed(now, None);
+            }
+            Failure::Stop(reason) => self.stop_rounds(Status::Stopped(reason), &fault.detail),
+            Failure::Revoked => {
+                if let Err(fault) = self.leave_revoked() {
+                    self.fail(fault);
+                }
+            }
+            Failure::RotationDue(space_id) => match self.rotate(space_id) {
+                // As what a round leaves: at once, and not for ever.
+                Ok(()) => self.schedule.ran(now, true, false),
+                Err(mut fault) => {
+                    if matches!(fault.failure, Failure::RotationDue(_)) {
+                        fault.failure = Failure::Server(None);
+                    }
+                    self.fail(fault);
+                }
+            },
+        }
+    }
+}

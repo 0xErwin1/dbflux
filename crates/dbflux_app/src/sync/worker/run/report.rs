@@ -1,0 +1,178 @@
+//! What the worker tells: the state, the events, the gate and the audit log.
+
+use std::sync::PoisonError;
+
+use dbflux_core::{
+    chrono::Utc,
+    observability::{EventCategory, EventOutcome, EventRecord, EventSeverity},
+};
+use dbflux_storage::{GateReason, GateState, SyncCollection};
+use dbflux_sync::{Held, KindState, Notice, Round};
+
+use super::Runner;
+use crate::sync::worker::state::{Status, StoppedReason, SyncEvent, SyncState};
+
+/// What the person was told of the last round and of the account.
+#[derive(Default)]
+pub(super) struct Told {
+    notices: Vec<Notice>,
+    held: Vec<Held>,
+    account: Vec<dbflux_sync_client::Notice>,
+    space_full: bool,
+}
+
+impl Runner {
+    pub(super) fn publish(&mut self, change: impl FnOnce(&mut SyncState)) {
+        let changed = {
+            let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = shared.clone();
+            change(&mut state);
+            (state != *shared).then(|| {
+                shared.clone_from(&state);
+                state
+            })
+        };
+
+        if let Some(state) = changed {
+            (self.config.events)(SyncEvent::State(state));
+        }
+    }
+
+    pub(super) fn set_status(&mut self, status: Status) {
+        self.publish(|state| state.status = status);
+    }
+
+    pub(super) fn status(&self) -> Status {
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+
+        shared.status.clone()
+    }
+
+    pub(super) fn open_gate(&self) {
+        self.config.gate.set(GateState::Open);
+    }
+
+    /// Kinds that are off or being deleted stay editable.
+    pub(super) fn close_gate(&self, reason: GateReason) {
+        self.config.gate.set(GateState::Closed {
+            reason,
+            open_kinds: self.open_kinds(),
+        });
+    }
+
+    fn open_kinds(&self) -> Vec<SyncCollection> {
+        let (Some(account), Some(tracking)) = (&self.account, &self.tracking) else {
+            return Vec::new();
+        };
+
+        match account.engine.kinds(tracking) {
+            Ok(kinds) => kinds
+                .into_iter()
+                .filter(|(_, state)| matches!(state, KindState::Off | KindState::Deleting { .. }))
+                .map(|(collection, _)| collection)
+                .collect(),
+            Err(error) => {
+                log::warn!("sync: which kinds are off could not be read: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Rounds are tried again by themselves.
+    pub(super) fn retrying(&mut self, status: Status) {
+        self.close_gate(GateReason::Offline);
+        self.set_status(status);
+    }
+
+    /// No round runs until the person asks.
+    pub(super) fn stop_rounds(&mut self, status: Status, detail: &str) {
+        self.schedule.halt();
+        self.close_gate(GateReason::Stopped);
+        self.account = None;
+        self.set_status(status.clone());
+        self.audit_once(status, detail);
+    }
+
+    /// One row when a failure starts, not one for each try.
+    pub(super) fn audit_once(&mut self, status: Status, detail: &str) {
+        if self.audited.as_ref() == Some(&status) {
+            return;
+        }
+        let summary = match &status {
+            Status::ServerError => "Sync failed: the server answered with an error",
+            Status::Stopped(StoppedReason::Crashed) => "Sync stopped: the worker failed",
+            _ => "Sync stopped",
+        };
+        self.audited = Some(status);
+        self.audit(summary, detail);
+    }
+
+    pub(super) fn audit(&self, summary: &str, detail: &str) {
+        let event = EventRecord::new(
+            Utc::now().timestamp_millis(),
+            EventSeverity::Error,
+            EventCategory::System,
+            EventOutcome::Failure,
+        )
+        .with_action("sync_failure")
+        .with_summary(summary)
+        .with_error("sync", detail)
+        .with_actor_id("system");
+
+        if let Err(error) = self.config.audit.record(event) {
+            log::warn!("sync: the audit row could not be written: {error}");
+        }
+    }
+
+    pub(super) fn tell_round(&mut self, round: Round) {
+        if !round.changed.is_empty() {
+            (self.config.events)(SyncEvent::ItemsChanged(round.changed));
+        }
+
+        let new: Vec<Notice> = round
+            .notices
+            .iter()
+            .filter(|notice| !self.told.notices.contains(notice))
+            .cloned()
+            .collect();
+        self.told.notices = round.notices;
+        if !new.is_empty() {
+            (self.config.events)(SyncEvent::Notices(new));
+        }
+
+        if round.held != self.told.held {
+            self.told.held.clone_from(&round.held);
+            (self.config.events)(SyncEvent::Held(round.held));
+        }
+    }
+
+    pub(super) fn tell_space(&mut self, full: bool) {
+        if full && !self.told.space_full {
+            self.audit("Sync cannot upload: the space is full", "the space is full");
+        }
+        self.told.space_full = full;
+        self.publish(|state| state.space_full = full);
+    }
+
+    pub(super) fn tell_account_notices(&mut self, notices: &[dbflux_sync_client::Notice]) {
+        let new: Vec<_> = notices
+            .iter()
+            .filter(|notice| !self.told.account.contains(notice))
+            .cloned()
+            .collect();
+        self.told.account = notices.to_vec();
+        if !new.is_empty() {
+            (self.config.events)(SyncEvent::AccountNotices(new));
+        }
+    }
+
+    /// Ends a thread that panicked: nothing runs from now on, so nothing may be
+    /// left as if it did.
+    pub(in crate::sync::worker) fn crashed(&mut self) {
+        self.account = None;
+        self.close_gate(GateReason::Stopped);
+        let status = Status::Stopped(StoppedReason::Crashed);
+        self.set_status(status.clone());
+        self.audit_once(status, "the sync worker panicked");
+    }
+}

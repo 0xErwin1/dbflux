@@ -1,0 +1,135 @@
+//! When the worker does what, by the instants it is given. No thread and no
+//! clock of its own.
+
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+
+const PERIOD: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_secs(1);
+const AFTER_A_WRITE: Duration = Duration::from_secs(2);
+const AT_MOST_AFTER_THE_FIRST_WRITE: Duration = Duration::from_secs(10);
+const LOCKED_OUT: Duration = Duration::from_secs(10);
+const FIRST_WAIT: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// Rounds run at once, one after another, while nothing moves.
+const AT_ONCE: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wake {
+    /// Take the lock, finish what was cut, and run a round.
+    Run,
+    /// Look whether the database has a local change.
+    Poll,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Writes {
+    first: Instant,
+    due: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Schedule {
+    run: Option<Instant>,
+    /// `Some` only after a round that ended well: what else waits is not
+    /// hurried by a write.
+    poll: Option<Instant>,
+    writes: Option<Writes>,
+    failures: u32,
+    stalled: u32,
+}
+
+impl Schedule {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            run: Some(now),
+            ..Self::default()
+        }
+    }
+
+    /// What to do next and when. A round comes before a check due with it.
+    pub(super) fn next(&self) -> Option<(Instant, Wake)> {
+        let written = self.writes.map(|writes| writes.due);
+        let run = self.run.into_iter().chain(written).min();
+
+        match (run, self.poll) {
+            (Some(run), Some(poll)) if poll < run => Some((poll, Wake::Poll)),
+            (Some(run), _) => Some((run, Wake::Run)),
+            (None, poll) => poll.map(|poll| (poll, Wake::Poll)),
+        }
+    }
+
+    /// A round ended well. `left` as the round says it, and `progressed` if it
+    /// moved anything.
+    pub(super) fn ran(&mut self, now: Instant, left: bool, progressed: bool) {
+        self.failures = 0;
+        self.writes = None;
+        self.stalled = match (left, progressed) {
+            (true, false) => self.stalled.saturating_add(1),
+            _ => 0,
+        };
+        let wait = match (left, self.stalled.checked_sub(AT_ONCE)) {
+            (false, _) => PERIOD,
+            (true, Some(over @ 1..)) => backoff(over),
+            (true, _) => Duration::ZERO,
+        };
+        self.run = Some(now + wait);
+        self.poll = Some(now + POLL);
+    }
+
+    /// Something failed that is tried again, after at least what the server
+    /// `asked` for.
+    pub(super) fn failed(&mut self, now: Instant, asked: Option<Duration>) {
+        self.failures = self.failures.saturating_add(1);
+        let wait = backoff(self.failures).max(asked.unwrap_or_default());
+        self.wait_until(now + wait);
+    }
+
+    pub(super) fn locked_out(&mut self, now: Instant) {
+        self.wait_until(now + LOCKED_OUT);
+    }
+
+    /// Nothing is due until the person asks.
+    pub(super) fn halt(&mut self) {
+        self.run = None;
+        self.poll = None;
+        self.writes = None;
+    }
+
+    pub(super) fn asked(&mut self, now: Instant) {
+        self.failures = 0;
+        self.stalled = 0;
+        self.run = Some(now);
+    }
+
+    pub(super) fn wrote(&mut self, now: Instant) {
+        if self.poll.is_none() {
+            return;
+        }
+        let first = self.writes.map_or(now, |writes| writes.first);
+        let due = (now + AFTER_A_WRITE).min(first + AT_MOST_AFTER_THE_FIRST_WRITE);
+        self.writes = Some(Writes { first, due });
+    }
+
+    pub(super) fn polled(&mut self, now: Instant) {
+        self.poll = self.poll.map(|_| now + POLL);
+    }
+
+    fn wait_until(&mut self, at: Instant) {
+        self.run = Some(at);
+        self.poll = None;
+        self.writes = None;
+    }
+}
+
+/// 5 s, 10 s, 20 s and so on for the first, second and third time, at most
+/// 5 min.
+fn backoff(time: u32) -> Duration {
+    let doubled = 1_u32
+        .checked_shl(time.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+
+    FIRST_WAIT.saturating_mul(doubled).min(LONGEST_WAIT)
+}

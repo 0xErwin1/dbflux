@@ -5,6 +5,7 @@ use std::path::Path;
 use dbflux_core::ReleaseChannel;
 
 pub mod keyring;
+pub mod worker;
 
 /// The release channel in the names of the keys of sync.
 ///
