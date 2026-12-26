@@ -7,11 +7,13 @@ use dbflux_storage::{
 };
 use dbflux_sync_client::{
     ApiError, CopyStore, FlowError, Refusal,
-    records::{Change, NotSent, Outgoing},
+    records::{Change, NotSent, Outgoing, Why},
 };
+use dbflux_sync_protocol::{LocalId, RecordId};
 
-use super::{Held, HeldWhy, RoundError, Run, header, saved::Key, saved::SavedCommit};
-use crate::body::{Body, FORMAT};
+use super::{Held, HeldWhy, RoundError, Run, header, pull::Key, saved::SavedCommit};
+use crate::body::{Body, FORMAT, NotUnderstood};
+use crate::plan::Notice;
 use crate::push::push_order;
 
 /// Changes given to the client at once: what one commit holds at most, so that
@@ -47,8 +49,8 @@ enum Sent {
 type Items<'a> = HashMap<(SyncCollection, &'a str), &'a RecordContent>;
 
 impl<S: CopyStore> Run<'_, S> {
-    /// Pushes the pending changes, or with `only` those of these records.
-    pub(super) fn push(&mut self, only: Option<&HashSet<Key>>) -> Result<Pushed, RoundError> {
+    /// Pushes the pending changes, but not those of the items in `kept_back`.
+    pub(super) fn push(&mut self, kept_back: &HashSet<Key>) -> Result<Pushed, RoundError> {
         self.round.held.clear();
         self.round.space_full = false;
         if !self.choice_understood || self.tracking.enabled()?.is_empty() {
@@ -56,7 +58,7 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         let snapshot = self.tracking.snapshot(&[])?;
-        let changes = self.with_something_to_send(&snapshot, only)?;
+        let changes = self.with_something_to_send(&snapshot, kept_back)?;
         let items: Items<'_> = snapshot
             .items
             .iter()
@@ -68,7 +70,7 @@ impl<S: CopyStore> Run<'_, S> {
                 )
             })
             .collect();
-        let changes = self.hold_the_not_understood(changes, &items)?;
+        let changes = self.hold_the_unsendable(changes, &items)?;
         let unread = self.unread_ids()?;
         let order = push_order(&changes);
 
@@ -85,61 +87,63 @@ impl<S: CopyStore> Run<'_, S> {
     }
 
     /// The pending changes that have something to send. A deletion of what
-    /// never went up is dropped once no commit can still store it.
+    /// never went up is dropped once no commit can still store it: none is
+    /// open, or the protocol does not take its id.
     fn with_something_to_send(
         &mut self,
         snapshot: &Snapshot,
-        only: Option<&HashSet<Key>>,
+        kept_back: &HashSet<Key>,
     ) -> Result<Vec<PendingChange>, RoundError> {
         let open = !self.tracking.sent()?.is_empty();
         let mut changes = Vec::new();
 
         for change in &snapshot.pending {
-            let key = || {
-                (
-                    change.collection.name().to_string(),
-                    change.record_id.clone(),
-                )
-            };
-            if only.is_some_and(|only| !only.contains(&key())) {
+            if kept_back.contains(&(change.collection, change.record_id.clone())) {
                 continue;
             }
-            if !change.deleted || change.synced_version > 0 {
+            let never_sent = change.deleted
+                && change.synced_version == 0
+                && (!open || LocalId::new(change.record_id.as_str()).is_err());
+            if !never_sent {
                 changes.push(change.clone());
-            } else if !open {
-                match self.tracking.mark_synced(change, 0, None) {
-                    Ok(()) | Err(StorageError::StaleChange { .. }) => {}
-                    Err(error) => return Err(error.into()),
-                }
+                continue;
+            }
+            match self.tracking.mark_synced(change, 0, None) {
+                Ok(()) | Err(StorageError::StaleChange { .. }) => {}
+                Err(error) => return Err(error.into()),
             }
         }
 
         Ok(changes)
     }
 
-    /// Keeps back what this build writes and would not read, so that no device
-    /// gets a record it cannot use.
-    fn hold_the_not_understood(
+    /// Keeps back what the protocol does not take and what this build writes
+    /// and would not read, so that no device gets a record it cannot use.
+    fn hold_the_unsendable(
         &mut self,
         changes: Vec<PendingChange>,
         items: &Items<'_>,
     ) -> Result<Vec<PendingChange>, RoundError> {
-        let mut understood = Vec::with_capacity(changes.len());
+        let mut sendable = Vec::with_capacity(changes.len());
 
         for pending in changes {
+            if LocalId::new(pending.record_id.as_str()).is_err() {
+                self.hold(&pending, items, HeldWhy::InvalidId);
+                continue;
+            }
             let collection = pending.collection.name();
             let reads = match change(&pending, items)?.0.body {
                 Some(body) => Body::decode(collection, FORMAT, &body).is_ok(),
                 None => true,
             };
             if reads {
-                understood.push(pending);
+                sendable.push(pending);
             } else {
                 self.hold(&pending, items, HeldWhy::NotUnderstood);
             }
         }
 
-        Ok(understood)
+        Ok(sendable)
     }
 
     fn unread_ids(&self) -> Result<HashSet<String>, RoundError> {
@@ -178,18 +182,33 @@ impl<S: CopyStore> Run<'_, S> {
             let prepared = self.records.prepare(self.replica, self.session, &changes)?;
             // It pulled, so a commit of an earlier round may have landed.
             self.settle()?;
+            // Nothing of a kind goes up once the account turned it off.
+            if self.choice_moved() {
+                self.ask_choice()?;
+                return Ok(Part::Again);
+            }
+            // What arrived may be equal to what a first sync is about to add.
+            if !self.feed_read.from_start.is_empty() && self.feed_grew() {
+                return Ok(Part::Again);
+            }
             let mut done = HashSet::new();
             for (at, why) in prepared.refused {
                 done.insert(at);
                 let why = match why {
-                    NotSent::Conflict { .. } => {
-                        // One of an unread record stays; any other means that
-                        // the feed has more to say.
-                        if !self.is_unread(changes.get(at), unread)? {
+                    // One of an unread record stays; any other means that the
+                    // feed has more to say.
+                    NotSent::Conflict { record_id, .. } => match self.why_unread(record_id, unread)
+                    {
+                        Some(why) => why,
+                        None => {
+                            self.ask_if_not_brought(record_id)?;
                             moved = true;
                             continue;
                         }
-                        HeldWhy::Unread
+                    },
+                    NotSent::Unreadable(Why::WrittenMeanwhile) => {
+                        moved = true;
+                        continue;
                     }
                     NotSent::TooLarge => HeldWhy::TooLarge,
                     NotSent::NewerFormat => HeldWhy::NewerFormat,
@@ -236,19 +255,36 @@ impl<S: CopyStore> Run<'_, S> {
         })
     }
 
-    fn is_unread(
-        &mut self,
-        change: Option<&Change>,
-        unread: &HashSet<String>,
-    ) -> Result<bool, RoundError> {
-        let Some(change) = change.filter(|_| !unread.is_empty()) else {
-            return Ok(false);
-        };
-        let record_id = self
-            .records
-            .record_id(self.replica, self.session, &change.header)?;
+    /// Why a record in conflict is not used, if it is an unread one.
+    fn why_unread(&self, record_id: RecordId, unread: &HashSet<String>) -> Option<HeldWhy> {
+        let record_id = record_id.to_string();
+        if !unread.contains(&record_id) {
+            return None;
+        }
 
-        Ok(unread.contains(&record_id.to_string()))
+        Some(match self.unread.get(&record_id) {
+            Some(Notice::NotUnderstood {
+                why: NotUnderstood::NewerFormat,
+                ..
+            }) => HeldWhy::NewerFormat,
+            _ => HeldWhy::Unread,
+        })
+    }
+
+    /// Keeps a record in conflict to be asked by its id, if the next pull does
+    /// not reach the commit that wrote it.
+    fn ask_if_not_brought(&mut self, record_id: RecordId) -> Result<(), RoundError> {
+        let position = self.position()?;
+        let passed = self
+            .replica
+            .space(&self.space_id)
+            .and_then(|(_, feed)| feed.record(&record_id))
+            .is_some_and(|state| state.commit_seq <= position);
+        if passed {
+            self.ask.insert(record_id);
+        }
+
+        Ok(())
     }
 
     fn hold(&mut self, change: &PendingChange, items: &Items<'_>, why: HeldWhy) {
@@ -300,8 +336,11 @@ impl<S: CopyStore> Run<'_, S> {
             Err(error) => return Err(error.into()),
         };
 
+        // The commit was built on the head of the replica.
+        let place = self.head() + 1;
         match self.records.send(commit, self.replica, self.session) {
             Ok(_) => {
+                self.feed_read.own.insert(place);
                 self.tracking.settle_sent(id)?;
                 Ok(Sent::Stored)
             }

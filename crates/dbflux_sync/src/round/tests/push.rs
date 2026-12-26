@@ -299,54 +299,6 @@ fn an_item_made_and_deleted_before_it_went_up_is_dropped() {
     assert_eq!(head(&world, &laptop), before);
 }
 
-#[test]
-fn a_deletion_of_a_new_item_waits_while_a_commit_is_open() {
-    let (world, mut laptop) = one();
-    laptop.device.query("q1", "n", "one");
-    lose_the_commit(&world, &mut laptop, false);
-    laptop.device.delete_query("q1");
-    let pending = laptop.device.snapshot().pending;
-    assert_eq!((pending.len(), pending[0].synced_version), (1, 0));
-
-    let round = laptop.sync(&world);
-
-    // The commit that made it may still be stored.
-    assert!(round.left);
-    assert_eq!((laptop.pending(), laptop.open_commits()), (1, 1));
-    // Once something takes its place, the deletion is known to be of nothing.
-    laptop.device.query("q2", "n", "two");
-    laptop.sync(&world);
-    let round = laptop.sync(&world);
-    assert!(!round.left);
-    assert_eq!((laptop.pending(), laptop.open_commits()), (0, 0));
-}
-
-/// L20: a rename would end the life of the changes of an open commit.
-#[test]
-fn a_rename_waits_until_the_open_commit_is_resolved() {
-    let (world, mut laptop, mut phone) = two();
-    phone.device.query("theirs", "n", "same");
-    phone.sync(&world);
-    laptop.device.query("mine", "n", "draft");
-    // The server keeps the other item back while the commit is built.
-    world.tamper_replies(|request, reply| {
-        if !request.path.ends_with("/envelopes/read") {
-            return reply;
-        }
-        Reply::json(serde_json::json!({ "records": [] }))
-    });
-    lose_the_commit(&world, &mut laptop, false);
-    world.honest_again();
-    // Now what is here is what the account holds under another id.
-    laptop.device.set_sql("mine", "same");
-
-    settle(&world, &mut [&mut laptop, &mut phone]);
-
-    assert_eq!(laptop.open_commits(), 0);
-    assert_eq!(laptop.items(), phone.items());
-    assert_eq!(laptop.texts(), ["same", "same"]);
-}
-
 pub(super) fn versions(world: &World, peer: &Peer, ids: &[&str]) -> BTreeMap<String, u64> {
     ids.iter()
         .filter_map(|id| {

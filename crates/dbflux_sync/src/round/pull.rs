@@ -10,7 +10,7 @@ use dbflux_sync_client::{
 use dbflux_sync_protocol::RecordId;
 use uuid::Uuid;
 
-use super::{RoundError, Run, saved::Key};
+use super::{RoundError, Run};
 use crate::body::PREFERENCES;
 use crate::plan::{Incoming, Local, Notice, plan};
 
@@ -22,12 +22,15 @@ const SPARE_PIECES: u64 = 8;
 /// How often a piece is planned while what is here keeps changing.
 const PLANS: usize = 3;
 
+/// A local item, by collection and id.
+pub(super) type Key = (SyncCollection, String);
+
 /// How far a round got with the feed.
 pub(super) enum Pulled {
     Head,
     /// Something is left for the next round.
     Short,
-    /// A rename waits for the open commits, which carry these records.
+    /// A rename waits for the open commits. These items are to be renamed.
     Held(HashSet<Key>),
 }
 
@@ -35,51 +38,63 @@ pub(super) enum Pulled {
 enum Piece {
     Applied,
     Changing,
+    /// Not applied: what it would rename.
     Held(HashSet<Key>),
-}
-
-impl Piece {
-    /// What ends the pull, if this piece does.
-    fn stops(self) -> Option<Pulled> {
-        match self {
-            Self::Applied => None,
-            Self::Changing => Some(Pulled::Short),
-            Self::Held(open) => Some(Pulled::Held(open)),
-        }
-    }
 }
 
 impl<S: CopyStore> Run<'_, S> {
     pub(super) fn pull(&mut self) -> Result<Pulled, RoundError> {
-        if let Some(stopped) = self.pull_unread()? {
-            return Ok(stopped);
-        }
         let enabled = self.tracking.enabled()?;
+        self.feed_read.from_start = enabled
+            .iter()
+            .filter(|kind| !kind.first_sync_done)
+            .map(|kind| (kind.collection, kind.generation))
+            .collect();
+        self.feed_read.head = self.head();
+
+        let mut renamed = HashSet::new();
+        let mut held = false;
+        if !self.pull_again(&mut renamed, &mut held)? {
+            return Ok(Pulled::Short);
+        }
         if enabled.is_empty() {
             return Ok(Pulled::Head);
         }
 
         // A first sync sees the whole feed. The saved position never goes back,
         // so what the other kinds have seen is planned again to no effect.
-        let mut after = if enabled.iter().any(|kind| !kind.first_sync_done) {
-            0
-        } else {
+        let mut after = if self.feed_read.from_start.is_empty() {
             self.position()?
+        } else {
+            0
         };
-        let head = self
-            .replica
-            .space(&self.space_id)
-            .map_or(0, |(_, feed)| feed.head().seq);
-
         // Each piece reaches further than the one before.
-        for _ in 0..head.saturating_add(SPARE_PIECES) {
+        let pieces = self
+            .head()
+            .saturating_sub(after)
+            .saturating_add(SPARE_PIECES);
+        // A held piece keeps the position, so what follows it is only planned,
+        // for what it would rename.
+        let mut apply = true;
+
+        for _ in 0..pieces {
             let read = self.records.read(self.replica, self.session, after)?;
-            let piece = self.piece(&read.records, &read.unread, read.position)?;
-            if let Some(stopped) = piece.stops() {
-                return Ok(stopped);
+            self.feed_read.head = self.head();
+            match self.piece(&read.records, &read.unread, read.position, apply)? {
+                Piece::Applied => {}
+                Piece::Changing => return Ok(Pulled::Short),
+                Piece::Held(more) => {
+                    renamed.extend(more);
+                    held = true;
+                    apply = false;
+                }
             }
             if !read.more {
-                return Ok(Pulled::Head);
+                return Ok(if held {
+                    Pulled::Held(renamed)
+                } else {
+                    Pulled::Head
+                });
             }
             after = read.position;
         }
@@ -87,9 +102,21 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(Pulled::Short)
     }
 
-    fn pull_unread(&mut self) -> Result<Option<Pulled>, RoundError> {
-        let mut after: Option<String> = None;
+    /// Asks for the records the feed does not bring again: those in conflict
+    /// and those unread. `false` if a piece is left for the next round.
+    fn pull_again(
+        &mut self,
+        renamed: &mut HashSet<Key>,
+        held: &mut bool,
+    ) -> Result<bool, RoundError> {
+        let conflicts: Vec<RecordId> = std::mem::take(&mut self.ask).into_iter().collect();
+        for ids in conflicts.chunks(UNREAD_AT_ONCE) {
+            if !self.ask_for(ids, renamed, held)? {
+                return Ok(false);
+            }
+        }
 
+        let mut after: Option<String> = None;
         while !self.tracking.enabled()?.is_empty() {
             let ids = self.tracking.unread(after.as_deref(), UNREAD_AT_ONCE)?;
             let Some(last) = ids.last() else {
@@ -101,17 +128,35 @@ impl<S: CopyStore> Run<'_, S> {
                 .filter_map(|id| Uuid::parse_str(id).ok())
                 .map(RecordId::new)
                 .collect();
-            let (records, unread) = self.records.again(self.replica, self.session, &ids)?;
-            let position = self.position()?;
-            if let Some(stopped) = self.piece(&records, &unread, position)?.stops() {
-                return Ok(Some(stopped));
+            if !self.ask_for(&ids, renamed, held)? {
+                return Ok(false);
             }
         }
 
-        Ok(None)
+        Ok(true)
     }
 
-    fn position(&self) -> Result<u64, RoundError> {
+    fn ask_for(
+        &mut self,
+        ids: &[RecordId],
+        renamed: &mut HashSet<Key>,
+        held: &mut bool,
+    ) -> Result<bool, RoundError> {
+        let (records, unread) = self.records.again(self.replica, self.session, ids)?;
+        let position = self.position()?;
+
+        Ok(match self.piece(&records, &unread, position, true)? {
+            Piece::Applied => true,
+            Piece::Changing => false,
+            Piece::Held(more) => {
+                renamed.extend(more);
+                *held = true;
+                true
+            }
+        })
+    }
+
+    pub(super) fn position(&self) -> Result<u64, RoundError> {
         Ok(u64::try_from(self.tracking.feed_position()?).unwrap_or(0))
     }
 
@@ -121,6 +166,7 @@ impl<S: CopyStore> Run<'_, S> {
         records: &[Record],
         unread: &[Unread],
         position: u64,
+        apply: bool,
     ) -> Result<Piece, RoundError> {
         // Asked after the piece was read, so that the choice is not older than
         // it: a kind may have been turned off with deletion meanwhile.
@@ -162,13 +208,19 @@ impl<S: CopyStore> Run<'_, S> {
                 &mut *self.new_id,
             )?;
 
-            let renames = planned
+            let renamed: HashSet<Key> = planned
                 .batch
                 .operations
                 .iter()
-                .any(|operation| matches!(operation, RemoteOp::Rename { .. }));
-            if renames && let Some(open) = self.open_records()? {
-                return Ok(Piece::Held(open));
+                .filter_map(|operation| match operation {
+                    RemoteOp::Rename {
+                        collection, from, ..
+                    } => Some((*collection, from.clone())),
+                    _ => None,
+                })
+                .collect();
+            if !apply || (!renamed.is_empty() && !self.tracking.sent()?.is_empty()) {
+                return Ok(Piece::Held(renamed));
             }
 
             match self.tracking.apply(&planned.batch) {
@@ -222,8 +274,6 @@ fn changed_meanwhile(error: &StorageError) -> bool {
         error,
         StorageError::UnsyncedChange { .. }
             | StorageError::SnippetPrefixTaken { .. }
-            | StorageError::StaleChange { .. }
             | StorageError::StaleRemoteVersion { .. }
-            | StorageError::TrackingGenerationMismatch { .. }
     )
 }

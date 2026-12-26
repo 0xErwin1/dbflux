@@ -10,9 +10,11 @@
 //!    position, or from 0 while a first sync is not finished. Each piece is
 //!    planned on a new snapshot and applied with its position.
 //! 5. Local changes go up, those of records the feed has first.
-//! 6. A first sync ends once the head was read and nothing is left to push.
+//! 6. A first sync ends once the head was read, nothing is left to push and the
+//!    feed holds nothing newer but commits of this round.
 //!
-//! A feed that moved goes back to 4, a few times.
+//! What moved in the feed meanwhile goes back to 4, a few times: a conflict, a
+//! newer choice, and during a first sync any commit of another device.
 //!
 //! # What is saved before what
 //!
@@ -30,24 +32,28 @@
 //! - The choice a commit carried is saved before the commit is settled, so
 //!   that it is not then followed as another device's.
 //! - A commit is settled before a batch with a rename is applied, as a rename
-//!   ends what its changes are known by; and a deletion of an item that never
-//!   went up is dropped only when no commit can still store it.
+//!   ends what its changes are known by. Until then the items it renames are
+//!   kept back and everything else goes up, as any stored commit takes the
+//!   place of the open ones.
+//! - A deletion of an item that never went up is dropped only when no commit
+//!   can still store the item; while one can, it goes up as a tombstone.
 //! - The first sync of a kind ends after its push is stored.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
 };
 
-use dbflux_storage::{ChangeTracking, RemoteBatch, SyncCollection, error::StorageError};
+use dbflux_storage::{ChangeTracking, SyncCollection, error::StorageError};
 use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
 use dbflux_sync_protocol::{CollectionName, LocalId, RecordHeader, RecordId, SpaceId};
 
 use crate::body::{FORMAT, PREFERENCES, PREFERENCES_ID};
-use crate::choice::{KindStep, Preferences, kind_steps};
+use crate::choice::Preferences;
 use crate::plan::Notice;
 
 mod choice;
+mod finish;
 mod pull;
 mod push;
 mod saved;
@@ -78,7 +84,8 @@ pub struct Round {
     pub changed: BTreeSet<SyncCollection>,
     /// The kinds the account has on that wait for their first sync.
     pub waiting: Vec<SyncCollection>,
-    /// The account's choice of kinds could not be read, so nothing went up.
+    /// The account's choice of kinds was not read or not understood, so
+    /// nothing went up.
     pub choice_unreadable: bool,
     /// The space takes nothing but deletions.
     pub space_full: bool,
@@ -109,7 +116,10 @@ pub enum HeldWhy {
     /// No other device would understand it: today a snippet whose prefix
     /// begins with a control character.
     NotUnderstood,
+    /// An id the protocol does not take.
+    InvalidId,
     /// The account's version has a newer format, which is not written over.
+    /// It comes with DBFlux being updated, so it holds no first sync open.
     NewerFormat,
     /// The account's version was not read, so it is not written over.
     Unread,
@@ -177,10 +187,18 @@ impl Engine {
             choice_id: None,
             choice_understood: false,
             account: None,
+            choice_version: 0,
+            feed_read: FeedRead::default(),
+            ask: BTreeSet::new(),
             unread: BTreeMap::new(),
             round: Round::default(),
         };
         let ran = run.run();
+        if ran.is_err()
+            && let Err(error) = run.tell_choice()
+        {
+            log::warn!("a stopped sync round cannot tell which kinds wait: {error}");
+        }
         let unread = std::mem::take(&mut run.unread);
         let mut round = run.round;
         round.notices.extend(unread.into_values());
@@ -213,10 +231,28 @@ struct Run<'a, S> {
     choice_understood: bool,
     /// The account's choice, `None` while it has none.
     account: Option<Preferences>,
+    /// The version of the preferences record when the choice was last asked, 0
+    /// while the feed had none.
+    choice_version: u64,
+    feed_read: FeedRead,
+    /// Records in conflict that the feed does not bring again.
+    ask: BTreeSet<RecordId>,
     /// The notices about records that were not used, by record id, so that one
     /// that is read after all is told no more.
     unread: BTreeMap<String, Notice>,
     round: Round,
+}
+
+/// What the last read of the feed covered.
+#[derive(Default)]
+struct FeedRead {
+    /// The kinds whose first sync it reads the whole feed for, each with its
+    /// generation.
+    from_start: Vec<(SyncCollection, i64)>,
+    /// The head of the feed it saw.
+    head: u64,
+    /// Where this round stored its own commits.
+    own: BTreeSet<u64>,
 }
 
 impl<S: CopyStore> Run<'_, S> {
@@ -230,90 +266,26 @@ impl<S: CopyStore> Run<'_, S> {
 
         let mut complete = false;
         for _ in 0..PASSES {
-            let held = match self.pull()? {
-                Pulled::Head => None,
+            let (renamed, head_read) = match self.pull()? {
+                Pulled::Head => (HashSet::new(), true),
                 Pulled::Short => break,
-                Pulled::Held(open) => Some(open),
+                Pulled::Held(renamed) => (renamed, false),
             };
-            let pushed = self.push(held.as_ref())?;
-            if held.is_none() && pushed == Pushed::Done {
+            let pushed = self.push(&renamed)?;
+            if head_read && pushed == Pushed::Done && self.end_first_syncs()? {
                 complete = true;
                 break;
             }
         }
 
-        if complete {
-            self.end_first_syncs()?;
-        }
         self.finish(complete)
     }
 
-    fn end_first_syncs(&mut self) -> Result<(), RoundError> {
-        if !self.choice_understood {
-            return Ok(());
-        }
-        let pending = self.tracking.snapshot(&[])?.pending;
-        let ready: Vec<(SyncCollection, i64)> = self
-            .tracking
-            .enabled()?
-            .into_iter()
-            .filter(|kind| !kind.first_sync_done)
-            .filter(|kind| {
-                pending
-                    .iter()
-                    .filter(|change| change.collection == kind.collection)
-                    // What can never go up does not hold it open.
-                    .all(|change| {
-                        self.round.held.iter().any(|held| {
-                            matches!(held.why, HeldWhy::TooLarge | HeldWhy::NotUnderstood)
-                                && held.collection == change.collection
-                                && held.id == change.record_id
-                        })
-                    })
-            })
-            .map(|kind| (kind.collection, kind.generation))
-            .collect();
-
-        if !ready.is_empty() {
-            self.tracking.apply(&RemoteBatch {
-                space_id: self.space_id.to_string(),
-                first_sync_done: ready,
-                ..RemoteBatch::default()
-            })?;
-        }
-
-        Ok(())
-    }
-
-    fn finish(&mut self, complete: bool) -> Result<(), RoundError> {
-        self.settle()?;
-        let enabled = self.tracking.enabled()?;
-        let pending = self.tracking.snapshot(&[])?.pending;
-        let held = |id: &str, collection| {
-            self.round
-                .held
-                .iter()
-                .any(|held| held.id == id && held.collection == collection)
-        };
-        self.round.left = !complete
-            || !self.tracking.sent()?.is_empty()
-            || pending
-                .iter()
-                .any(|change| !held(&change.record_id, change.collection));
-        self.round.choice_unreadable = !self.choice_understood;
-
-        if self.choice_understood {
-            self.round.waiting = kind_steps(self.account.as_ref(), &enabled)
-                .into_iter()
-                .filter(|(collection, step)| {
-                    matches!(step, KindStep::FirstSync { .. })
-                        && !enabled.iter().any(|kind| kind.collection == *collection)
-                })
-                .map(|(collection, _)| collection)
-                .collect();
-        }
-
-        Ok(())
+    /// The head of the feed in the replica.
+    fn head(&self) -> u64 {
+        self.replica
+            .space(&self.space_id)
+            .map_or(0, |(_, feed)| feed.head().seq)
     }
 }
 

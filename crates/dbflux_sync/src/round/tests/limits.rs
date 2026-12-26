@@ -75,7 +75,7 @@ fn a_record_of_the_feed_that_was_not_read_is_never_written_over() {
             collection: QUERY,
             id: "q1".into(),
             name: Some("same id".into()),
-            why: HeldWhy::Unread,
+            why: HeldWhy::NewerFormat,
         }]
     );
     assert_eq!(
@@ -177,4 +177,74 @@ fn nothing_of_a_record_is_in_a_debug_or_an_error() {
     ] {
         assert!(!shown.contains(secret), "{secret} in {shown}");
     }
+}
+
+#[test]
+fn an_open_commit_with_nothing_to_send_leaves_the_round_unfinished() {
+    let (world, mut laptop) = one();
+    laptop.sync(&world);
+    laptop.device.query("q1", "n", "one");
+    lose_commit(&world, &mut laptop);
+    laptop.device.set_sql("q1", &"x".repeat(1_100_000));
+
+    let round = laptop.sync(&world);
+
+    assert_eq!(round.held[0].why, HeldWhy::TooLarge);
+    assert_eq!(laptop.open_commits(), 1);
+    assert!(round.left);
+}
+
+/// One record in each answer about envelopes.
+pub(super) fn one_record_an_answer(world: &World) {
+    world.tamper_replies(|request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        let body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+        let first: Vec<_> = body["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .take(1)
+            .collect();
+        Reply::json(serde_json::json!({ "records": first }))
+    });
+}
+
+/// The bound of a pull counts from where it starts: a writer that keeps the
+/// feed ahead of a round does not keep it for as long as the feed is.
+#[test]
+fn a_writer_that_never_stops_does_not_keep_a_round_for_the_length_of_the_feed() {
+    let (world, mut laptop, phone) = two();
+    let write_one = |at: usize| {
+        let body = Body::Item(query_content("n", "filler"));
+        let id = format!("w{at}");
+        write(
+            &world,
+            &phone,
+            &[("saved_sql_query", &id, FORMAT, Some(bytes(&body)))],
+        );
+    };
+    (0..40).for_each(write_one);
+    laptop.sync(&world);
+    write_one(40);
+    write_one(41);
+    one_record_an_answer(&world);
+    let asked = world.request_paths().len();
+    let mut written = 42;
+
+    let round = run_meanwhile(&world, &mut laptop, is_heads, || {
+        if written < 142 {
+            write_one(written);
+            written += 1;
+        }
+    })
+    .expect("round");
+
+    let pieces = world.request_paths()[asked..]
+        .iter()
+        .filter(|path| path.ends_with("/envelopes/read"))
+        .count();
+    assert!(pieces < 20, "{pieces} pieces");
+    assert!(round.left);
 }

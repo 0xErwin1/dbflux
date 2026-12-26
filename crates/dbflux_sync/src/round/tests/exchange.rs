@@ -1,5 +1,6 @@
 //! H4: what arrives, and the first syncs (H6).
 
+use dbflux_storage::{RemoteBatch, RemoteOp};
 use dbflux_sync_client::records::Why;
 
 use super::*;
@@ -325,4 +326,43 @@ fn a_kind_turned_on_later_reads_from_the_start_and_keeps_the_position() {
     assert!(!round.left);
     assert_eq!(phone.enabled(), [(QUERY, true), (SNIPPET, true)]);
     assert!(phone.device.tracking.feed_position().expect("position") >= position);
+}
+
+/// Another writer of the database gives a record a newer version than the one
+/// the piece was planned with: storage refuses it, and it is planned again.
+#[test]
+fn a_piece_older_than_what_is_here_by_now_is_planned_again() {
+    let (world, mut laptop, mut phone) = diverged();
+    assert_converged(&world, &mut laptop, &mut phone, "");
+    phone.device.set_sql("q1", "their next");
+    phone.device.set_sql("q3", "their other");
+    phone.sync(&world);
+    laptop.device.set_sql("q1", "my next");
+    let other = laptop.device.shadow();
+    let mut done = false;
+
+    let ran = laptop.run_between(&world, || {
+        if std::mem::replace(&mut done, true) {
+            return;
+        }
+        let state = other
+            .tracking
+            .state(QUERY, "q3")
+            .expect("state")
+            .expect("tracked");
+        other.apply(&RemoteBatch {
+            space_id: world.space_of().to_string(),
+            operations: vec![RemoteOp::Raise {
+                collection: QUERY,
+                id: "q3".into(),
+                version: state.synced_version + 5,
+                digest: state.digest,
+            }],
+            ..RemoteBatch::default()
+        });
+    });
+
+    assert!(done);
+    ran.expect("planned again");
+    assert!(laptop.texts().contains(&"their next".to_string()));
 }

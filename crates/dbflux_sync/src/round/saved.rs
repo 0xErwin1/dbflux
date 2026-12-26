@@ -1,7 +1,5 @@
 //! H2: the commits that are not yet known to be stored.
 
-use std::collections::HashSet;
-
 use dbflux_storage::{Digest, PreferencesState};
 use dbflux_sync_client::{
     CopyStore,
@@ -10,9 +8,6 @@ use dbflux_sync_client::{
 use serde::{Deserialize, Serialize};
 
 use super::{RoundError, Run};
-
-/// A record, by collection and local id.
-pub(super) type Key = (String, String);
 
 /// The text of a saved commit. Read strictly: one that does not read is
 /// dropped, which loses nothing, as its changes are still pending and what it
@@ -69,35 +64,5 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         Ok(())
-    }
-
-    /// The records that the commits still open carry. Only call it after
-    /// [`Run::settle`].
-    pub(super) fn open_records(&self) -> Result<Option<HashSet<Key>>, RoundError> {
-        let sent = self.tracking.sent()?;
-        if sent.is_empty() {
-            return Ok(None);
-        }
-
-        let records = sent
-            .iter()
-            .filter_map(|sent| serde_json::from_str::<SavedCommit>(&sent.commit).ok())
-            .flat_map(|saved| {
-                saved
-                    .pending
-                    .records()
-                    .iter()
-                    .map(|carried| {
-                        let header = &carried.header;
-                        (
-                            header.collection.as_str().to_string(),
-                            header.local_id.as_str().to_string(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        Ok(Some(records))
     }
 }

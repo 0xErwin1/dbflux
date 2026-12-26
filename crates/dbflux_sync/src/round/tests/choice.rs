@@ -285,3 +285,48 @@ fn a_kind_the_person_already_turned_off_stays_off() {
     assert_eq!(laptop.enabled(), [(QUERY, true)]);
     assert!(round.waiting.is_empty());
 }
+
+/// The choice is turned over after the first lookup of a round that has nothing
+/// to delete or push: only the piece brings it.
+#[test]
+fn a_choice_a_piece_brings_is_followed_in_the_same_round() {
+    let (world, mut laptop, mut phone) = two();
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let before = answers_now(&world, &phone);
+    write_choice(&world, &laptop, choice((true, 0), (false, 0)));
+    answer_first(&world, before);
+
+    phone.sync(&world);
+
+    assert_eq!(phone.enabled(), [(QUERY, true)]);
+}
+
+#[test]
+fn a_choice_withheld_from_the_piece_that_brings_it_is_told() {
+    let (world, mut laptop, mut phone) = two();
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let (heads, envelopes) = answers_now(&world, &phone);
+    write_choice(&world, &laptop, choice((true, 0), (false, 0)));
+    // The first lookup is answered as before, every later one with nothing.
+    let (mut heads_left, mut first) = (2, Some(envelopes));
+    world.tamper_replies(move |request, reply| {
+        if request.path == "/v1/heads" && heads_left > 0 {
+            heads_left -= 1;
+            return Reply::new(200, heads.clone());
+        }
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        match first.take() {
+            Some(envelopes) => Reply::new(200, envelopes),
+            None => Reply::json(serde_json::json!({ "records": [] })),
+        }
+    });
+
+    let round = phone.sync(&world);
+
+    assert!(round.choice_unreadable, "{round:?}");
+    assert_eq!(phone.enabled(), [(QUERY, true), (SNIPPET, true)]);
+}

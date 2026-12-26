@@ -801,6 +801,7 @@ fn page<T: serde::Serialize>(name: &str, list: &[T], after: u64) -> Reply {
 
 type Tamper = Box<dyn FnMut(&mut State, &Request, Reply) -> Reply + Send>;
 type Instead = Box<dyn FnMut(&Request) -> Option<Reply> + Send>;
+type Before = Arc<dyn Fn(&Request) + Send + Sync>;
 
 /// The double: honest state behind HTTP, and a hook that makes it lie.
 #[derive(Clone)]
@@ -809,6 +810,7 @@ pub(crate) struct Honest {
     tamper: Arc<Mutex<Option<Tamper>>>,
     cut: Arc<Mutex<Option<Cut>>>,
     pub(super) instead: Arc<Mutex<Option<Instead>>>,
+    pub(super) before: Arc<Mutex<Option<Before>>>,
 }
 
 /// The connection lost at one request: after `left` more of them, and either
@@ -851,11 +853,17 @@ impl World {
             tamper: Arc::default(),
             cut: Arc::default(),
             instead: Arc::default(),
+            before: Arc::default(),
         };
         let double = honest.clone();
         let origin = Arc::new(std::sync::OnceLock::new());
         let bound = Arc::clone(&origin);
         let server = TestServer::start(move |request| {
+            // No lock is held while it runs, so it may make requests of its own.
+            let before = double.before.lock().unwrap().clone();
+            if let Some(before) = before {
+                before(request);
+            }
             let mut state = double.state.lock().unwrap();
             let mut cut = double.cut.lock().unwrap();
             if cut.as_ref().is_some_and(|cut| cut.left == 0) {
@@ -914,6 +922,7 @@ impl World {
     pub fn honest_again(&self) {
         *self.honest.tamper.lock().unwrap() = None;
         *self.honest.instead.lock().unwrap() = None;
+        *self.honest.before.lock().unwrap() = None;
     }
 
     pub(crate) fn commit(&self, writer: u8, record: u32) {

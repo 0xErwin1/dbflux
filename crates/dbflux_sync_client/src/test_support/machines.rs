@@ -3,9 +3,9 @@
 use std::{sync::Arc, time::Instant};
 
 use dbflux_sync_crypto::DeviceKeys;
-use dbflux_sync_protocol::{DeviceName, DeviceSystem, SpaceId};
+use dbflux_sync_protocol::{CommitPush, DeviceName, DeviceSystem, SpaceId};
 
-use super::{INVITE, MemoryFlows, MemoryKeyring, MemoryStore, Reply, Request, World};
+use super::{INVITE, MemoryFlows, MemoryKeyring, MemoryStore, Reply, Request, State, World};
 use crate::{
     Replica, Session,
     flow::{
@@ -27,6 +27,19 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// A second process of this installation: the same keys and saved state,
+    /// and its own replica of the copy as it is now.
+    pub fn twin(&self) -> Self {
+        let copy = MemoryStore::default();
+        copy.set(self.copy.messages());
+
+        Self {
+            keyring: self.keyring.clone(),
+            flows: self.flows.clone(),
+            copy,
+        }
+    }
+
     pub fn host(&self, world: &World) -> Host {
         Host::new(
             world.client.clone(),
@@ -165,6 +178,51 @@ impl World {
     /// them.
     pub fn answer_instead(&self, instead: impl FnMut(&Request) -> Option<Reply> + Send + 'static) {
         *self.honest.instead.lock().unwrap() = Some(Box::new(instead));
+    }
+
+    /// Runs `hook` before the server takes each request.
+    pub fn before_each_request(&self, hook: impl Fn(&Request) + Send + Sync + 'static) {
+        *self.honest.before.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    /// The path of every request the server has got.
+    pub fn request_paths(&self) -> Vec<String> {
+        self.server.seen().into_iter().map(|r| r.path).collect()
+    }
+
+    /// The commits the server was asked to store, oldest first.
+    pub fn commit_bodies(&self) -> Vec<Vec<u8>> {
+        self.server
+            .seen()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/commits"))
+            .map(|r| r.body)
+            .collect()
+    }
+
+    /// Stores a commit it was sent before, as a server that takes it late
+    /// would. `false` if it is stored already or no longer fits.
+    pub fn store_late(&self, body: &[u8]) -> bool {
+        let push: CommitPush = serde_json::from_slice(body).unwrap();
+        let space_id = self.space_of();
+        let mut state = self.state();
+        let State {
+            spaces, identity, ..
+        } = &mut *state;
+        let space = spaces.get_mut(&space_id).unwrap();
+        if space.log.iter().any(|held| held.commit == push.commit)
+            || space
+                .feed
+                .apply_push(&push, &space.chain, identity)
+                .is_err()
+        {
+            return false;
+        }
+        for envelope in &push.records {
+            space.envelopes.insert(envelope.record_id, envelope.clone());
+        }
+        space.log.push(push);
+        true
     }
 
     /// Takes no further commit of a space past `most`, but deletions.

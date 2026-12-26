@@ -21,6 +21,7 @@ impl<S: CopyStore> Run<'_, S> {
             .space(&self.space_id)
             .is_some_and(|(_, feed)| feed.record(&record_id).is_some());
         if !in_feed {
+            self.choice_version = 0;
             self.choice_understood = true;
             self.account = None;
             return Ok(());
@@ -29,6 +30,7 @@ impl<S: CopyStore> Run<'_, S> {
         let (records, unread) = self
             .records
             .again(self.replica, self.session, &[record_id])?;
+        self.choice_version = self.feed_choice_version();
         // Before the choice is followed: a commit of this device may have
         // carried it.
         self.settle()?;
@@ -53,7 +55,7 @@ impl<S: CopyStore> Run<'_, S> {
         )?;
 
         // What is told of this record is why it cannot be used.
-        self.choice_understood = answer.notices.is_empty() && !records.is_empty();
+        self.choice_understood = answer.notices.is_empty();
         self.unread.remove(&record_id.to_string());
         for notice in answer.notices {
             if let Notice::Unread { record_id, .. } | Notice::NotUnderstood { record_id, .. } =
@@ -80,6 +82,21 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         Ok(())
+    }
+
+    /// Whether the last pull brought a choice that was not asked yet. It costs
+    /// no request.
+    pub(super) fn choice_moved(&self) -> bool {
+        self.feed_choice_version() > self.choice_version
+    }
+
+    fn feed_choice_version(&self) -> u64 {
+        self.choice_id
+            .and_then(|record_id| {
+                let (_, feed) = self.replica.space(&self.space_id)?;
+                feed.record(&record_id)
+            })
+            .map_or(0, |state| state.version)
     }
 
     /// Saves a newer choice with the kinds it turns off, in one write.

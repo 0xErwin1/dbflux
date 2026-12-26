@@ -165,6 +165,21 @@ impl Device {
         device
     }
 
+    /// The same database through another connection, as a second process or a
+    /// writer beside the engine has it.
+    pub(crate) fn shadow(&self) -> Self {
+        let runtime =
+            StorageRuntime::for_path(self.runtime.dbflux_db_path().to_path_buf()).expect("runtime");
+        let tracking = runtime.change_tracking().expect("tracking");
+
+        Self {
+            runtime,
+            tracking,
+            name: self.name,
+            ids: 0,
+        }
+    }
+
     /// Both kinds on, their first sync finished.
     pub(crate) fn on() -> Self {
         let device = Self::first_sync();

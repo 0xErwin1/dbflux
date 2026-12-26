@@ -28,7 +28,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotSent {
     /// The record has another version than the change is based on.
-    Conflict { current: u64 },
+    Conflict { current: u64, record_id: RecordId },
     /// Sealed, it is over the limit of a record.
     TooLarge,
     /// The current version was not opened here, so it is not written over.
@@ -190,7 +190,11 @@ impl Records {
                 continue;
             }
             if change.base != version {
-                refused.push((at, NotSent::Conflict { current: version }));
+                let conflict = NotSent::Conflict {
+                    current: version,
+                    record_id,
+                };
+                refused.push((at, conflict));
                 continue;
             }
             if version > 0 {

@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dbflux_storage::{RecordContent, SyncCollection};
+use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering, mpsc};
+
 use dbflux_sync_client::{
     flow::{revoke, rotate},
     records::{Change, Records},
-    test_support::{Machine, Reply, World, account, join},
+    test_support::{Machine, Reply, Request, World, account, join},
 };
 use dbflux_sync_protocol::{CollectionName, LocalId, RecordHeader};
 use zeroize::Zeroizing;
@@ -19,6 +21,8 @@ use crate::plan::tests::{Device, QUERY, SNIPPET, contents, query_content};
 mod choice;
 mod cuts;
 mod exchange;
+mod first_sync;
+mod goes_up;
 mod limits;
 mod push;
 mod simulation;
@@ -68,21 +72,15 @@ impl Peer {
     pub(super) fn run_between(
         &mut self,
         world: &World,
-        mut between: impl FnMut(),
+        between: impl FnMut(),
     ) -> Result<Round, Stopped> {
-        let mut replica = self.machine.replica(world);
-        let mut session = self.machine.session(world);
-        let (name, next) = (self.device.name, &mut self.next_id);
-
-        self.engine.round_with_ids(
-            &mut replica,
-            &mut session,
-            &self.device.tracking,
-            &mut || {
-                between();
-                *next += 1;
-                format!("copy-{name}-{next}")
-            },
+        run_round(
+            &mut self.engine,
+            &self.machine,
+            world,
+            &mut self.device.tracking,
+            (self.device.name, &mut self.next_id),
+            between,
         )
     }
 
@@ -122,6 +120,25 @@ impl Peer {
     pub(super) fn unread(&self) -> Vec<String> {
         self.device.tracking.unread(None, 10_000).expect("unread")
     }
+}
+
+/// Over the parts of a [`Peer`] that can cross threads.
+fn run_round(
+    engine: &mut Engine,
+    machine: &Machine,
+    world: &World,
+    tracking: &mut ChangeTracking,
+    (name, next): (&str, &mut u32),
+    mut between: impl FnMut(),
+) -> Result<Round, Stopped> {
+    let mut replica = machine.replica(world);
+    let mut session = machine.session(world);
+
+    engine.round_with_ids(&mut replica, &mut session, tracking, &mut || {
+        between();
+        *next += 1;
+        format!("copy-{name}-{next}")
+    })
 }
 
 pub(super) fn text(content: &RecordContent) -> String {
@@ -231,6 +248,7 @@ pub(super) fn in_feed(
 /// Writes records into the account as another build or a person's other device
 /// would, without the loop.
 pub(super) fn write(world: &World, peer: &Peer, changes: &[(&str, &str, u32, Option<Vec<u8>>)]) {
+    head(world, peer);
     let mut records = Records::of(peer.machine.host(world), world.space_of()).expect("records");
     let mut replica = peer.machine.replica(world);
     let mut session = peer.machine.session(world);
@@ -328,4 +346,133 @@ pub(super) fn assert_converged(world: &World, laptop: &mut Peer, phone: &mut Pee
             "{context}"
         );
     }
+}
+
+enum Paused {
+    Reached,
+    Done,
+}
+
+/// Says that the round is over, also if it panics.
+struct Ends(mpsc::Sender<Paused>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let _gone = self.0.send(Paused::Done);
+    }
+}
+
+/// A round of `peer` that waits before each request `at` picks, while `during`
+/// runs on this thread. The requests `during` makes are not picked.
+pub(super) fn run_meanwhile(
+    world: &World,
+    peer: &mut Peer,
+    at: impl FnMut(&Request) -> bool + Send + 'static,
+    during: impl FnMut(),
+) -> Result<Round, Stopped> {
+    run_paused(world, peer, at, false, during)
+}
+
+/// [`run_meanwhile`] that with `at_copies` also waits at each conflict copy,
+/// between the snapshot and the apply.
+pub(super) fn run_paused(
+    world: &World,
+    peer: &mut Peer,
+    mut at: impl FnMut(&Request) -> bool + Send + 'static,
+    at_copies: bool,
+    mut during: impl FnMut(),
+) -> Result<Round, Stopped> {
+    let (paused, pauses) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_there = armed.clone();
+    let turn = Arc::new(Mutex::new((paused.clone(), resumed)));
+    let wait = move || {
+        if !armed_there.load(Ordering::SeqCst) {
+            return;
+        }
+        let turn = turn.lock().expect("lock");
+        if turn.0.send(Paused::Reached).is_ok() {
+            let _gone = turn.1.recv();
+        }
+    };
+    let wait = Arc::new(wait);
+    let at_request = wait.clone();
+    let at = Mutex::new(move |request: &Request| at(request));
+    world.before_each_request(move |request| {
+        if (at.lock().expect("lock"))(request) {
+            at_request();
+        }
+    });
+
+    let Peer {
+        device,
+        machine,
+        engine,
+        next_id,
+    } = peer;
+    let (name, tracking) = (device.name, &mut device.tracking);
+    let ran = std::thread::scope(|scope| {
+        let round = scope.spawn(move || {
+            let _ends = Ends(paused);
+            run_round(engine, machine, world, tracking, (name, next_id), || {
+                if at_copies {
+                    wait();
+                }
+            })
+        });
+        let resume = resume;
+        while matches!(pauses.recv(), Ok(Paused::Reached)) {
+            armed.store(false, Ordering::SeqCst);
+            during();
+            armed.store(true, Ordering::SeqCst);
+            if resume.send(()).is_err() {
+                break;
+            }
+        }
+        round.join().expect("round")
+    });
+    armed.store(false, Ordering::SeqCst);
+
+    ran
+}
+
+/// Picks the request number `number`, counted from 1, among those `of` picks.
+pub(super) fn nth(
+    number: usize,
+    of: impl Fn(&Request) -> bool + Send + 'static,
+) -> impl FnMut(&Request) -> bool + Send + 'static {
+    let mut seen = 0;
+
+    move |request| {
+        if !of(request) {
+            return false;
+        }
+        seen += 1;
+        seen == number
+    }
+}
+
+pub(super) fn is_heads(request: &Request) -> bool {
+    request.path == "/v1/heads"
+}
+
+/// A request to store a commit that does not arrive.
+pub(super) fn never_arrives(world: &World) {
+    world.answer_instead(|request| {
+        (request.method == "POST" && request.path.ends_with("/commits")).then(Reply::dropped)
+    });
+}
+
+/// Loses the commit of the next round of `peer` on the way.
+pub(super) fn lose_commit(world: &World, peer: &mut Peer) {
+    never_arrives(world);
+    peer.run(world).expect_err("lost");
+    world.honest_again();
+    assert!(peer.open_commits() > 0);
+}
+
+/// The version the feed holds of a record.
+pub(super) fn version(world: &World, peer: &Peer, collection: &str, id: &str) -> Option<u64> {
+    in_feed(world, peer, collection, id).map(|(version, _)| version)
 }

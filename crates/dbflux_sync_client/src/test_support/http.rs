@@ -62,7 +62,7 @@ impl Reply {
         }
     }
 
-    pub(crate) fn dropped() -> Self {
+    pub fn dropped() -> Self {
         Self {
             dropped: true,
             ..Self::new(200, "")
