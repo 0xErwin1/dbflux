@@ -216,3 +216,25 @@ fn closing_names_the_device_of_the_approval_it_ended() {
     assert_eq!(named, Some(successor_id));
     assert!(laptop.host(&world).saved().unwrap().approval().is_none());
 }
+
+/// An old comparison is about an approval that is over, not about the one that
+/// was started since under the same code.
+#[test]
+fn an_old_comparison_does_not_end_the_approval_that_followed() {
+    let (world, laptop, _) = account();
+    let (_request, code) = requesting(&world, &Machine::default());
+    let old = comparing(&world, &laptop, &code);
+    let mut first = comparing(&world, &laptop, &code).codes_match();
+    refuse_wraps(&world);
+    run(&world, &laptop, &mut first).unwrap_err();
+    close(&laptop.host(&world)).unwrap().unwrap();
+    let mut second = comparing(&world, &laptop, &code).codes_match();
+    run(&world, &laptop, &mut second).unwrap_err();
+    world.honest_again();
+    let saved = laptop.flows.json();
+
+    assert_eq!(old.codes_differ(), Ok(None));
+
+    assert_eq!(laptop.flows.json(), saved);
+    run(&world, &laptop, &mut second).unwrap();
+}

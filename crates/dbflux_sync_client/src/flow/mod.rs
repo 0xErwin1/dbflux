@@ -824,15 +824,16 @@ impl Host {
     }
 
     /// The flow ended well: from now on this device is a member. `notice` is
-    /// saved with it.
+    /// saved with it, once: not when the flow had ended before.
     pub(crate) fn finish(&self, member: Member, notice: Option<Notice>) -> Result<(), FlowError> {
         self.update(|saved| {
             if saved.member != Some(member) && !holds_flow(saved, member.device_id) {
                 return Err(FlowError::InProgress);
             }
+            let ends = holds_flow(saved, member.device_id);
             saved.member = Some(member);
             saved.enrolling = None;
-            if let Some(notice) = notice {
+            if let Some(notice) = notice.filter(|_| ends) {
                 saved.tell(notice);
             }
             Ok(())

@@ -142,16 +142,19 @@ impl CompareRequest {
     }
 
     /// The request is not the new device's. Gives the device an earlier run of
-    /// this approval may have added, to revoke.
+    /// this approval may have added, to revoke. An approval that was started
+    /// after this one ended stays.
     pub fn codes_differ(self) -> Result<Option<DeviceId>, FlowError> {
         let request_id = self.enrollment.request_id();
-        match self.host.saved_for(self.member)?.approval() {
-            Some((held, device)) if held == request_id => {
-                end(&self.host, self.member, request_id, device, None)?;
-                Ok(Some(device))
+        let mut device = None;
+        self.host.update_member(self.member, |saved| {
+            if saved.approvals_ended == self.ended {
+                device = saved.end_approval(|approval| approval.request_id == request_id);
             }
-            _ => Ok(None),
-        }
+            Ok(())
+        })?;
+
+        Ok(device)
     }
 }
 

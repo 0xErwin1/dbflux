@@ -137,6 +137,10 @@ fn keys_a_recovery_could_not_open_are_told_until_they_were_shown() {
     assert_eq!(notices(&world, &new), std::slice::from_ref(&told));
     shown(&world, &new, &told);
     assert_eq!(notices(&world, &new), []);
+
+    // The same value again finds the flow over: nothing new is told.
+    flow.run(&new.copy).unwrap();
+    assert_eq!(notices(&world, &new), []);
 }
 
 /// An approval whose device was added and whose reply was not kept, or not sent.
