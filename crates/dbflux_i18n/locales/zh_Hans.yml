@@ -3282,6 +3282,11 @@ document:
       new_key: 新建键…
       rename: 重命名
     history_modal:
+      error:
+        save: 无法保存查询
+        rename: 无法重命名查询
+        delete: 无法删除查询
+        favorite: 无法更改收藏
       empty:
         recent: 暂无历史
         saved: 无已保存查询
@@ -6402,6 +6407,8 @@ settings:
       saved: "代码片段已保存"
       deleted: "代码片段已删除"
     error:
+      changed: "该代码片段在打开后已被更改，因此未保存。请复制您的文本，然后重新打开该片段。"
+      gone: "该代码片段已被删除，因此未保存。请将您的文本复制到新片段中。"
       save: "无法保存代码片段"
       delete: "无法删除代码片段"
       load: "无法加载代码片段"

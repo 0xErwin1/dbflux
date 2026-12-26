@@ -10,23 +10,19 @@
 //! caller-owned task can cancel the work. `on_done` is where a caller reaches
 //! back to its own, possibly dropped, entities.
 //!
-//! The cache is warmed by [`warm`]; [`SnippetsWarmed`] tells whoever shows a
-//! snippet list to read it again.
+//! The cache is warmed by [`warm`] and read again by [`reload`];
+//! [`SavedItemsReloaded`] tells whoever shows a snippet list to read it again.
 
 use dbflux_storage::{SnippetDraft, SnippetError, SnippetRecord, SnippetRepo};
-use gpui::{App, Entity, EventEmitter};
+use gpui::{App, Entity};
 use std::sync::Arc;
 
 use crate::app_state_entity::AppStateEntity;
+use crate::saved_items::SavedItemsReloaded;
 use crate::snippet_manager::Operation;
 
 #[cfg(test)]
 mod tests;
-
-/// Emitted by the app state when a warm-up filled the cache.
-pub struct SnippetsWarmed;
-
-impl EventEmitter<SnippetsWarmed> for AppStateEntity {}
 
 /// What a background write returns: its result and the fresh list, `None`
 /// when that list could not be read after the write committed.
@@ -36,7 +32,7 @@ struct Written<T> {
 }
 
 /// Reads every snippet on the background executor, adopts them into the
-/// manager's cache and emits [`SnippetsWarmed`]. Does nothing while a warm-up
+/// manager's cache and emits [`SavedItemsReloaded`]. Does nothing while a warm-up
 /// is in flight or once one succeeded. When the attempt fails, `on_failed`
 /// reports the error where the caller reports a listing failure, and a later
 /// request may try again. A failure that leaves the cache loaded by a newer
@@ -67,7 +63,7 @@ pub fn warm(
             cx.update(|cx| {
                 app_state.update(cx, |state, cx| {
                     state.snippets.apply_rows(sequence, rows);
-                    cx.emit(SnippetsWarmed);
+                    cx.emit(SavedItemsReloaded);
                 });
             });
         }
@@ -81,6 +77,36 @@ pub fn warm(
                 }
             });
         }
+    })
+    .detach();
+}
+
+/// Reads every snippet again, for changes that did not come through this
+/// manager, then adopts them and emits [`SavedItemsReloaded`]. A failure keeps
+/// the cache as it is and goes to `on_failed`.
+pub fn reload(
+    app_state: &Entity<AppStateEntity>,
+    cx: &mut App,
+    on_failed: impl FnOnce(&SnippetError, &mut App) + 'static,
+) {
+    let (repo, Operation { mut turn, sequence }) = begin(app_state, cx);
+    let background = cx.background_executor().spawn(async move {
+        turn.wait().await;
+
+        repo.list_all()
+    });
+    let app_state = app_state.clone();
+
+    cx.spawn(async move |cx| {
+        let listed = background.await;
+
+        cx.update(|cx| match listed {
+            Ok(rows) => app_state.update(cx, |state, cx| {
+                state.snippets.apply_rows(sequence, rows);
+                cx.emit(SavedItemsReloaded);
+            }),
+            Err(error) => on_failed(&error, cx),
+        });
     })
     .detach();
 }
@@ -111,15 +137,22 @@ pub fn create_snippet(
     write(app_state, cx, move |repo| repo.insert(&draft), on_done);
 }
 
-/// Replaces snippet `id` off the foreground; see [`create_snippet`].
+/// Replaces `previous`, the record the edit started from, off the foreground;
+/// fails with [`SnippetError::Changed`] when the stored one is no longer that.
+/// See [`create_snippet`].
 pub fn update_snippet(
     app_state: &Entity<AppStateEntity>,
-    id: String,
+    previous: SnippetRecord,
     draft: SnippetDraft,
     cx: &mut App,
     on_done: impl FnOnce(Result<SnippetRecord, SnippetError>, &mut App) + 'static,
 ) {
-    write(app_state, cx, move |repo| repo.update(&id, &draft), on_done);
+    write(
+        app_state,
+        cx,
+        move |repo| repo.update_if_unchanged(&previous, &draft),
+        on_done,
+    );
 }
 
 /// Deletes snippet `id` off the foreground, then updates the cache and calls
@@ -149,7 +182,7 @@ fn write<T: Send + 'static>(
 
         Ok(Written {
             value,
-            rows: reload(&repo),
+            rows: list_after_write(&repo),
         })
     });
     let app_state = app_state.clone();
@@ -187,7 +220,7 @@ fn begin(app_state: &Entity<AppStateEntity>, cx: &mut App) -> (Arc<SnippetRepo>,
 
 /// The list after a committed write. A failure is logged and the write still
 /// succeeds; the cache is then marked not loaded.
-fn reload(repo: &SnippetRepo) -> Option<Vec<SnippetRecord>> {
+fn list_after_write(repo: &SnippetRepo) -> Option<Vec<SnippetRecord>> {
     match repo.list_all() {
         Ok(rows) => Some(rows),
         Err(error) => {

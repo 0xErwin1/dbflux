@@ -186,6 +186,7 @@ impl SnippetsSection {
         };
 
         self.editing_id = Some(record.id.clone());
+        self.opened = Some(record.clone());
         self.new_form_open = false;
         self.return_to_id = None;
         self.write_form(
@@ -299,6 +300,7 @@ impl SnippetsSection {
 
     fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_id = None;
+        self.opened = None;
         self.list_idx = None;
         self.write_form(&FormValues::default(), super::SQL_LANGUAGE_ID, window, cx);
         cx.notify();
@@ -336,12 +338,8 @@ impl SnippetsSection {
 
     pub(super) fn has_unsaved_changes(&self, cx: &App) -> bool {
         let values = self.form_values(cx);
-        let saved = self
-            .editing_id
-            .as_ref()
-            .and_then(|id| self.snippets.iter().find(|snippet| &snippet.id == id));
 
-        match saved {
+        match &self.opened {
             Some(saved) => {
                 values.name != saved.name
                     || values.prefix != saved.prefix
@@ -426,7 +424,6 @@ impl SnippetsSection {
             language: draft.language.clone(),
             editing_id: self.editing_id.clone(),
         };
-        let editing_id = submission.editing_id.clone();
         let on_done =
             Self::write_completion(
                 window,
@@ -438,10 +435,14 @@ impl SnippetsSection {
             );
 
         self.write_in_flight = true;
-        match editing_id {
-            Some(id) => {
-                dbflux_ui_base::snippets::update_snippet(&self.app_state, id, draft, cx, on_done)
-            }
+        match self.opened.clone() {
+            Some(previous) => dbflux_ui_base::snippets::update_snippet(
+                &self.app_state,
+                previous,
+                draft,
+                cx,
+                on_done,
+            ),
             None => dbflux_ui_base::snippets::create_snippet(&self.app_state, draft, cx, on_done),
         }
     }
@@ -482,6 +483,9 @@ impl SnippetsSection {
         // refresh below cannot read the store back.
         upsert_record(&mut self.snippets, record.clone());
         self.reload_snippets(cx);
+        if self.editing_id.as_ref() == Some(&record.id) {
+            self.opened = Some(record.clone());
+        }
 
         // The list and the toast always follow the write. The form and the
         // selection only move on when the user left the form as it was
@@ -534,6 +538,14 @@ impl SnippetsSection {
                     "settings.snippets.validation.body_required"
                 ));
             }
+            SnippetError::Changed(_) => {
+                self.report_stale(dbflux_i18n::t!("settings.snippets.error.changed"), cx);
+                return;
+            }
+            SnippetError::NotFound(_) => {
+                self.report_stale(dbflux_i18n::t!("settings.snippets.error.gone"), cx);
+                return;
+            }
             other => {
                 report_error(
                     UserFacingError::new(
@@ -548,6 +560,13 @@ impl SnippetsSection {
         }
 
         self.show_late_errors(errors, submission, window, cx);
+    }
+
+    /// The form started from a record that is not the stored one any more:
+    /// says so, leaves the form as it is and lists what is stored now.
+    fn report_stale(&mut self, message: String, cx: &mut Context<Self>) {
+        report_error(UserFacingError::new(ErrorKind::Storage, message), cx);
+        dbflux_ui_base::snippets::reload(&self.app_state, cx, report_load_failed);
     }
 
     /// Shows the inline errors of a write that was rejected after it was

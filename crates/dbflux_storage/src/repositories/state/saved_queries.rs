@@ -15,6 +15,22 @@ pub struct SavedQueriesRepository {
     conn: OwnedConnection,
 }
 
+fn sqlite_error(source: rusqlite::Error) -> StorageError {
+    StorageError::Sqlite {
+        path: "dbflux.db".into(),
+        source,
+    }
+}
+
+/// A write that matched no row saved nothing, so it is an error.
+fn written(rows: rusqlite::Result<usize>) -> Result<(), StorageError> {
+    match rows {
+        Ok(0) => Err(sqlite_error(rusqlite::Error::QueryReturnedNoRows)),
+        Ok(_) => Ok(()),
+        Err(source) => Err(sqlite_error(source)),
+    }
+}
+
 impl SavedQueriesRepository {
     pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
@@ -22,6 +38,14 @@ impl SavedQueriesRepository {
 
     fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// A repository over its own connection to `path`, for a read that runs
+    /// off the thread that owns the runtime's connection.
+    pub fn open(path: &std::path::Path) -> Result<Self, StorageError> {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let conn = std::sync::Arc::new(crate::sqlite::open_database(path)?);
+        Ok(Self::new(conn))
     }
 
     // --- Folders ---
@@ -295,34 +319,28 @@ impl SavedQueriesRepository {
         Ok(())
     }
 
-    /// Toggles favorite flag.
-    pub fn toggle_favorite(&self, id: &str) -> Result<bool, StorageError> {
-        self.conn()
-            .execute(
-                "UPDATE st_saved_queries SET is_favorite = NOT is_favorite WHERE id = ?1",
-                [id],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+    /// Changes the name and nothing else.
+    pub fn rename(&self, id: &str, name: &str) -> Result<(), StorageError> {
+        written(self.conn().execute(
+            "UPDATE st_saved_queries SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        ))
+    }
 
-        let mut stmt = self
-            .conn()
-            .prepare("SELECT is_favorite FROM st_saved_queries WHERE id = ?1")
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+    /// Changes the SQL text and, with it, the date of last use.
+    pub fn set_sql(&self, id: &str, sql: &str) -> Result<(), StorageError> {
+        written(self.conn().execute(
+            "UPDATE st_saved_queries SET sql = ?2, last_used_at = datetime('now') WHERE id = ?1",
+            params![id, sql],
+        ))
+    }
 
-        let fav: i32 =
-            stmt.query_row([id], |row| row.get(0))
-                .map_err(|source| StorageError::Sqlite {
-                    path: "dbflux.db".into(),
-                    source,
-                })?;
-
-        Ok(fav != 0)
+    /// Sets the favorite flag to `is_favorite`, whatever it was.
+    pub fn set_favorite(&self, id: &str, is_favorite: bool) -> Result<(), StorageError> {
+        written(self.conn().execute(
+            "UPDATE st_saved_queries SET is_favorite = ?2 WHERE id = ?1",
+            params![id, is_favorite],
+        ))
     }
 
     /// Updates the last_used_at timestamp.
@@ -541,9 +559,7 @@ mod tests {
         let dto = SavedQueryDto::new("Test Query".to_string(), "SELECT 1".to_string(), None);
         repo.insert(&dto).expect("should insert");
 
-        let mut updated = dto.clone();
-        updated.name = "Updated".to_string();
-        repo.update(&updated).expect("should update");
+        repo.rename(&dto.id, "Updated").expect("should rename");
 
         let fetched = repo
             .get(&dto.id)
@@ -609,8 +625,7 @@ mod tests {
         let results = repo.search("users", 10).expect("should search");
         assert_eq!(results.len(), 1);
 
-        let fav = repo.toggle_favorite(&results[0].id).expect("toggle");
-        assert!(fav);
+        repo.set_favorite(&results[0].id, true).expect("favorite");
 
         let favs = repo.favorites().expect("should list favs");
         assert_eq!(favs.len(), 1);
@@ -682,5 +697,82 @@ mod tests {
             (stored.name, stored.folder_id),
             ("name".into(), Some("folder".into()))
         );
+    }
+
+    fn saved(runtime: &crate::bootstrap::StorageRuntime) -> SavedQueryDto {
+        let dto = SavedQueryDto::new("name".into(), "SELECT 1".into(), None);
+        runtime.saved_queries().insert(&dto).expect("insert");
+        dto
+    }
+
+    #[test]
+    fn each_targeted_write_changes_only_its_column() {
+        let runtime = crate::bootstrap::StorageRuntime::in_memory().expect("runtime");
+        let repo = runtime.saved_queries();
+        let dto = saved(&runtime);
+        repo.create_folder(&SavedQueryFolderDto {
+            id: "folder".into(),
+            parent_id: None,
+            name: "f".into(),
+            position: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .expect("folder");
+        crate::test_support::execute_batch(
+            &runtime,
+            "UPDATE st_saved_queries SET folder_id = 'folder', last_used_at = '2001-01-01 00:00:00'",
+        )
+        .expect("move");
+        let row = || repo.get(&dto.id).expect("get").expect("row");
+        let before = row();
+
+        repo.rename(&dto.id, "renamed").expect("rename");
+        assert_eq!(
+            row(),
+            SavedQueryDto {
+                name: "renamed".into(),
+                ..before.clone()
+            }
+        );
+
+        repo.set_favorite(&dto.id, true).expect("set");
+        repo.set_favorite(&dto.id, true).expect("set again");
+        assert_eq!(
+            row(),
+            SavedQueryDto {
+                name: "renamed".into(),
+                is_favorite: true,
+                ..before.clone()
+            }
+        );
+
+        repo.set_sql(&dto.id, "SELECT 2").expect("sql");
+        let after = row();
+        assert_eq!(
+            (after.sql.as_str(), after.folder_id.as_deref()),
+            ("SELECT 2", Some("folder"))
+        );
+        assert_ne!(after.last_used_at, before.last_used_at);
+    }
+
+    #[test]
+    fn a_write_to_a_row_that_is_gone_is_an_error() {
+        let runtime = crate::bootstrap::StorageRuntime::in_memory().expect("runtime");
+        let repo = runtime.saved_queries();
+
+        assert!(repo.rename("missing", "name").is_err());
+        assert!(repo.set_sql("missing", "SELECT 1").is_err());
+        assert!(repo.set_favorite("missing", true).is_err());
+    }
+
+    #[test]
+    fn a_repository_opened_by_path_reads_the_same_rows() {
+        let runtime = crate::bootstrap::StorageRuntime::in_memory().expect("runtime");
+        let dto = saved(&runtime);
+
+        let opened = SavedQueriesRepository::open(runtime.dbflux_db_path()).expect("open");
+
+        assert_eq!(opened.all().expect("all")[0].id, dto.id);
     }
 }

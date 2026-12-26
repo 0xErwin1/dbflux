@@ -139,12 +139,17 @@ impl SnippetPicker {
         }
     }
 
-    /// Replaces the listed snippets, keeping what the user typed: the query is
-    /// applied again to the new list.
+    /// Replaces the listed snippets, keeping what the user typed and the
+    /// highlighted snippet: the query is applied again to the new list.
     pub(crate) fn set_snippets(&mut self, snippets: Vec<SnippetRecord>, cx: &mut Context<Self>) {
+        let highlighted = self.selected_snippet().map(|snippet| snippet.id.clone());
         self.snippets = snippets;
         self.matches = filter_snippets(&self.snippets, &self.query);
-        self.select(0, cx);
+
+        let kept = self.matches.iter().position(|&index| {
+            self.snippets.get(index).map(|snippet| &snippet.id) == highlighted.as_ref()
+        });
+        self.select(kept.unwrap_or(0), cx);
     }
 
     fn selected_snippet(&self) -> Option<&SnippetRecord> {

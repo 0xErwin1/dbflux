@@ -3282,6 +3282,11 @@ document:
       new_key: Nueva clave…
       rename: Renombrar
     history_modal:
+      error:
+        save: No se pudo guardar la consulta
+        rename: No se pudo cambiar el nombre de la consulta
+        delete: No se pudo eliminar la consulta
+        favorite: No se pudo cambiar el favorito
       empty:
         recent: Aún no hay historial
         saved: No hay consultas guardadas
@@ -6402,6 +6407,8 @@ settings:
       saved: "Fragmento guardado"
       deleted: "Fragmento eliminado"
     error:
+      changed: "El fragmento cambió desde que se abrió y no se guardó. Copia tu texto y vuelve a abrir el fragmento."
+      gone: "El fragmento se eliminó y no se guardó. Copia tu texto en un fragmento nuevo."
       save: "No se pudo guardar el fragmento"
       delete: "No se pudo eliminar el fragmento"
       load: "No se pudieron cargar los fragmentos"

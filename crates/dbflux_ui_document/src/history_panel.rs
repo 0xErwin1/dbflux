@@ -17,7 +17,9 @@ use dbflux_components::primitives::{Icon, SegmentedControl, SegmentedItem, Text}
 use dbflux_components::tokens::{ChromeColors, Heights, HistoryPanelMetrics, Radii};
 use dbflux_components::typography::AppFonts;
 use dbflux_core::{HistoryEntry, SavedQuery};
+use dbflux_storage::error::StorageError;
 use dbflux_ui_base::toast::{Toast, now_hms};
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -57,11 +59,12 @@ enum PanelMode {
 // These keep the struct field types short enough to satisfy the type_complexity lint.
 type HistoryProviderFn = Box<dyn Fn(&App) -> Vec<HistoryEntry>>;
 type SavedProviderFn = Box<dyn Fn(&App) -> Vec<SavedQuery>>;
-type OnSaveFn = Box<dyn Fn(SavedQuery, &mut App)>;
-type OnRenameFn = Box<dyn Fn(Uuid, String, String, &mut App)>;
-type OnDeleteFn = Box<dyn Fn(Uuid, &mut App)>;
-type OnToggleFavoriteFn = Box<dyn Fn(Uuid, &mut App)>;
-type OnMarkUsedFn = Box<dyn Fn(Uuid, &mut App)>;
+type WriteResult = Result<(), StorageError>;
+type OnSaveFn = Box<dyn Fn(SavedQuery, &mut App) -> WriteResult>;
+type OnRenameFn = Box<dyn Fn(Uuid, String, &mut App) -> WriteResult>;
+type OnDeleteFn = Box<dyn Fn(Uuid, &mut App) -> WriteResult>;
+type OnSetFavoriteFn = Box<dyn Fn(Uuid, bool, &mut App) -> WriteResult>;
+type OnMarkUsedFn = Box<dyn Fn(Uuid, &mut App) -> WriteResult>;
 
 /// Injected callbacks that give `HistoryPanel` read and write access to the
 /// owner's `AppStateEntity` without holding a direct entity reference.
@@ -72,12 +75,12 @@ pub struct HistoryPanelCallbacks {
     pub saved_provider: SavedProviderFn,
     /// Persists a new saved query.
     pub on_save: OnSaveFn,
-    /// Renames a saved query (id, new_name, sql).
+    /// Renames a saved query (id, new_name).
     pub on_rename: OnRenameFn,
     /// Deletes a saved query by id.
     pub on_delete: OnDeleteFn,
-    /// Toggles the favorite flag on a saved query by id.
-    pub on_toggle_favorite: OnToggleFavoriteFn,
+    /// Sets the favorite flag of a saved query to the given value.
+    pub on_set_favorite: OnSetFavoriteFn,
     /// Records that a saved query was used (updates last-used timestamp).
     pub on_mark_used: OnMarkUsedFn,
 }
@@ -94,10 +97,14 @@ pub struct HistoryPanel {
     focus_handle: FocusHandle,
     active_tab: HistoryTab,
     selected_index: Option<usize>,
+    /// The highlighted entry, so the highlight follows it when the list moves.
+    selected_id: Option<Uuid>,
     search_query: String,
     search_input: Entity<InputState>,
     rename_input: Entity<InputState>,
     editing_id: Option<Uuid>,
+    /// The name the open rename started from.
+    rename_from: String,
     mode: PanelMode,
     save_name_input: Entity<InputState>,
     _focus_subscriptions: [Subscription; 2],
@@ -175,10 +182,12 @@ impl HistoryPanel {
             focus_handle,
             active_tab: HistoryTab::default(),
             selected_index: None,
+            selected_id: None,
             search_query: String::new(),
             search_input,
             rename_input,
             editing_id: None,
+            rename_from: String::new(),
             mode: PanelMode::Browse,
             save_name_input,
             _focus_subscriptions: focus_subscriptions,
@@ -221,12 +230,12 @@ impl HistoryPanel {
         self.visible = true;
         self.mode = PanelMode::Browse;
         self.active_tab = tab;
-        self.selected_index = Some(0);
         self.search_open = false;
         self.search_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
         self.search_query.clear();
+        self.select_at(0, cx);
         self.editing_id = None;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -234,7 +243,7 @@ impl HistoryPanel {
 
     fn set_active_tab(&mut self, tab: HistoryTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
-        self.selected_index = Some(0);
+        self.select_at(0, cx);
         self.editing_id = None;
         cx.notify();
     }
@@ -291,17 +300,68 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    /// The saved queries were read from the database again: the highlight and
+    /// an open rename stay with their query, not with their row.
+    pub fn saved_queries_reloaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.editing_id
+            && !(self.callbacks.saved_provider)(cx)
+                .iter()
+                .any(|query| query.id == id)
+        {
+            if self.rename_input.focus_handle(cx).is_focused(window) {
+                self.focus_handle.focus(window, cx);
+            }
+            self.editing_id = None;
+        }
+
+        if let Some(index) = self.current_index(cx) {
+            self.select_at(index, cx);
+        }
+        cx.notify();
+    }
+
+    fn list_ids(&self, cx: &Context<Self>) -> Vec<Uuid> {
+        match self.active_tab {
+            HistoryTab::Recent => self
+                .filtered_history_entries(cx)
+                .iter()
+                .map(|entry| entry.id)
+                .collect(),
+            HistoryTab::Saved => self
+                .filtered_saved_queries(cx)
+                .iter()
+                .map(|query| query.id)
+                .collect(),
+        }
+    }
+
+    /// The highlighted row: where the highlighted entry is now, or the closest
+    /// row to where it was once it is gone.
+    fn current_index(&self, cx: &Context<Self>) -> Option<usize> {
+        let index = self.selected_index?;
+        let ids = self.list_ids(cx);
+
+        ids.iter()
+            .position(|id| Some(*id) == self.selected_id)
+            .or_else(|| ids.len().checked_sub(1).map(|last| index.min(last)))
+    }
+
+    fn select_at(&mut self, index: usize, cx: &Context<Self>) {
+        self.selected_index = Some(index);
+        self.selected_id = self.list_ids(cx).get(index).copied();
+    }
+
     pub fn select_next(&mut self, cx: &mut Context<Self>) {
         let count = self.current_list_count(cx);
         if count == 0 {
             return;
         }
 
-        let next = match self.selected_index {
+        let next = match self.current_index(cx) {
             Some(idx) => (idx + 1).min(count.saturating_sub(1)),
             None => 0,
         };
-        self.selected_index = Some(next);
+        self.select_at(next, cx);
         cx.notify();
     }
 
@@ -311,20 +371,21 @@ impl HistoryPanel {
             return;
         }
 
-        let prev = match self.selected_index {
+        let prev = match self.current_index(cx) {
             Some(idx) => idx.saturating_sub(1),
             None => count.saturating_sub(1),
         };
-        self.selected_index = Some(prev);
+        self.select_at(prev, cx);
         cx.notify();
     }
 
     pub fn execute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.mode {
             PanelMode::Browse => {
-                let Some(idx) = self.selected_index else {
+                let Some(idx) = self.current_index(cx) else {
                     return;
                 };
+                self.select_at(idx, cx);
 
                 let (sql, name, saved_query_id) = match self.active_tab {
                     HistoryTab::Recent => {
@@ -339,7 +400,7 @@ impl HistoryPanel {
                         if let Some(entry) = entries.get(idx) {
                             let id = entry.id;
                             let result = (entry.sql.clone(), Some(entry.name.clone()), Some(id));
-                            (self.callbacks.on_mark_used)(id, cx);
+                            self.mark_used(id, cx);
                             result
                         } else {
                             (String::new(), None, None)
@@ -361,64 +422,70 @@ impl HistoryPanel {
         }
     }
 
-    pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
+    /// The highlighted saved query, while the saved list is being browsed.
+    fn highlighted_saved(&mut self, cx: &Context<Self>) -> Option<(usize, SavedQuery)> {
         if !matches!(self.mode, PanelMode::Browse) || self.active_tab != HistoryTab::Saved {
-            return;
+            return None;
         }
 
-        let entries = self.filtered_saved_queries(cx);
-        let Some(idx) = self.selected_index else {
+        let index = self.current_index(cx)?;
+        self.select_at(index, cx);
+        let entry = self.filtered_saved_queries(cx).into_iter().nth(index)?;
+        Some((index, entry))
+    }
+
+    pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some((index, entry)) = self.highlighted_saved(cx) else {
             return;
         };
 
-        if let Some(entry) = entries.get(idx) {
-            let entry_id = entry.id;
-            (self.callbacks.on_delete)(entry_id, cx);
-
-            let new_count = self.filtered_saved_queries(cx).len();
-            self.selected_index = if new_count == 0 {
-                None
-            } else {
-                Some(idx.min(new_count.saturating_sub(1)))
-            };
-            cx.notify();
+        let deleted = (self.callbacks.on_delete)(entry.id, cx);
+        let failure = dbflux_i18n::t!("document.key_value.history_modal.error.delete");
+        if !stored(deleted, failure, cx) {
+            return;
         }
+
+        match self.filtered_saved_queries(cx).len().checked_sub(1) {
+            Some(last) => self.select_at(index.min(last), cx),
+            None => self.selected_index = None,
+        }
+        cx.notify();
     }
 
     pub fn toggle_favorite_selected(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.mode, PanelMode::Browse) || self.active_tab != HistoryTab::Saved {
-            return;
+        if let Some((_, entry)) = self.highlighted_saved(cx) {
+            self.set_favorite(entry.id, !entry.is_favorite, cx);
         }
+    }
 
-        let entries = self.filtered_saved_queries(cx);
-        let Some(idx) = self.selected_index else {
-            return;
-        };
+    /// Asks for the value the person saw being asked for, not for a toggle of
+    /// whatever is stored by now.
+    fn set_favorite(&mut self, id: Uuid, is_favorite: bool, cx: &mut Context<Self>) {
+        let changed = (self.callbacks.on_set_favorite)(id, is_favorite, cx);
+        let failure = dbflux_i18n::t!("document.key_value.history_modal.error.favorite");
+        stored(changed, failure, cx);
+        cx.notify();
+    }
 
-        if let Some(entry) = entries.get(idx) {
-            (self.callbacks.on_toggle_favorite)(entry.id, cx);
-            cx.notify();
+    /// The query is loaded all the same, so a failure is only logged.
+    fn mark_used(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Err(error) = (self.callbacks.on_mark_used)(id, cx) {
+            log::warn!("could not record the use of a saved query: {error}");
         }
     }
 
     pub fn start_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, PanelMode::Browse) || self.active_tab != HistoryTab::Saved {
-            return;
-        }
-
-        let entries = self.filtered_saved_queries(cx);
-        let Some(idx) = self.selected_index else {
+        let Some((_, entry)) = self.highlighted_saved(cx) else {
             return;
         };
 
-        if let Some(entry) = entries.get(idx) {
-            self.editing_id = Some(entry.id);
-            self.rename_input.update(cx, |state, cx| {
-                state.set_value(&entry.name, window, cx);
-                state.focus(window, cx);
-            });
-            cx.notify();
-        }
+        self.editing_id = Some(entry.id);
+        self.rename_from = entry.name.clone();
+        self.rename_input.update(cx, |state, cx| {
+            state.set_value(&entry.name, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,7 +505,7 @@ impl HistoryPanel {
         }
 
         let entries = self.filtered_history_entries(cx);
-        let Some(idx) = self.selected_index else {
+        let Some(idx) = self.current_index(cx) else {
             return;
         };
 
@@ -464,13 +531,13 @@ impl HistoryPanel {
             return;
         }
 
-        let sql = (self.callbacks.saved_provider)(cx)
-            .into_iter()
-            .find(|q| q.id == id)
-            .map(|q| q.sql);
-
-        if let Some(sql) = sql {
-            (self.callbacks.on_rename)(id, new_name.to_string(), sql, cx);
+        // An untouched name is not written: it would undo a newer one.
+        if new_name.as_ref() != self.rename_from {
+            let renamed = (self.callbacks.on_rename)(id, new_name.to_string(), cx);
+            let failure = dbflux_i18n::t!("document.key_value.history_modal.error.rename");
+            if !stored(renamed, failure, cx) {
+                return;
+            }
         }
 
         self.editing_id = None;
@@ -496,7 +563,11 @@ impl HistoryPanel {
         let name = name.to_string();
         let query = SavedQuery::new(name.clone(), sql.clone(), None);
         let id = query.id;
-        (self.callbacks.on_save)(query, cx);
+        let added = (self.callbacks.on_save)(query, cx);
+        let failure = dbflux_i18n::t!("document.key_value.history_modal.error.save");
+        if !stored(added, failure, cx) {
+            return;
+        }
         cx.emit(QuerySaved { id, name });
         Toast::success(dbflux_i18n::t!(
             "document.key_value.history_modal.save.success_toast"
@@ -625,7 +696,7 @@ impl HistoryPanel {
         let show_search = self.search_open || !self.search_query.is_empty();
         let search_input = self.search_input.clone();
         let rename_input = self.rename_input.clone();
-        let selected = self.selected_index.unwrap_or(0);
+        let selected = self.current_index(cx).unwrap_or(0);
 
         div()
             .flex()
@@ -729,7 +800,7 @@ impl HistoryPanel {
 
                     Self::entry_frame(("history-entry", index).into(), is_selected, &theme)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_index = Some(index);
+                            this.select_at(index, cx);
                             cx.emit(HistoryQuerySelected {
                                 sql: sql.clone(),
                                 name: None,
@@ -797,8 +868,7 @@ impl HistoryPanel {
                         .hover(|star| star.bg(theme.secondary))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            (this.callbacks.on_toggle_favorite)(id, cx);
-                            cx.notify();
+                            this.set_favorite(id, !is_favorite, cx);
                         }))
                         .child(
                             Icon::new(AppIcon::Star)
@@ -808,13 +878,13 @@ impl HistoryPanel {
 
                     Self::entry_frame(("saved-query", index).into(), is_selected, &theme)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_index = Some(index);
+                            this.select_at(index, cx);
                             cx.emit(HistoryQuerySelected {
                                 sql: sql.clone(),
                                 name: Some(entry_name.clone()),
                                 saved_query_id: Some(id),
                             });
-                            (this.callbacks.on_mark_used)(id, cx);
+                            this.mark_used(id, cx);
                             cx.notify();
                         }))
                         .child(
@@ -877,6 +947,19 @@ impl HistoryPanel {
             ))
             .into_any_element()
     }
+}
+
+/// Tells the person that a write was not stored. Returns whether it was.
+fn stored(written: Result<(), StorageError>, failure: String, cx: &mut App) -> bool {
+    let Err(error) = written else {
+        return true;
+    };
+
+    report_error(
+        UserFacingError::new(ErrorKind::Storage, failure).with_cause(error.to_string()),
+        cx,
+    );
+    false
 }
 
 /// Meta line of a recent query (IslEditor): how long ago it ran, the rows it
@@ -1076,12 +1159,15 @@ mod tests {
 mod panel_tests {
     use super::{
         HistoryPanel, HistoryPanelCallbacks, HistoryPanelClosed, HistoryQuerySelected, PanelMode,
-        history_age_label, history_entry_meta,
+        QuerySaved, history_age_label, history_entry_meta,
     };
     use dbflux_components::theme;
-    use dbflux_core::HistoryEntry;
+    use dbflux_core::{HistoryEntry, SavedQuery};
+    use dbflux_storage::error::StorageError;
     use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
-    use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
+    use gpui::{
+        AppContext as _, Context, Entity, Focusable as _, TestAppContext, VisualTestContext, Window,
+    };
     use gpui_component::Root;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1101,11 +1187,11 @@ mod panel_tests {
         HistoryPanelCallbacks {
             history_provider: Box::new(move |_| entries.clone()),
             saved_provider: Box::new(|_| Vec::new()),
-            on_save: Box::new(|_, _| {}),
-            on_rename: Box::new(|_, _, _, _| {}),
-            on_delete: Box::new(|_, _| {}),
-            on_toggle_favorite: Box::new(|_, _| {}),
-            on_mark_used: Box::new(|_, _| {}),
+            on_save: Box::new(|_, _| Ok(())),
+            on_rename: Box::new(|_, _, _| Ok(())),
+            on_delete: Box::new(|_, _| Ok(())),
+            on_set_favorite: Box::new(|_, _, _| Ok(())),
+            on_mark_used: Box::new(|_, _| Ok(())),
         }
     }
 
@@ -1301,5 +1387,286 @@ mod panel_tests {
             history_entry_meta(&without_rows, without_rows.timestamp + 120),
             "2 min ago · 12 ms"
         );
+    }
+
+    /// The saved queries a panel shows, and what its writes asked for.
+    #[derive(Default)]
+    struct Store {
+        queries: Vec<SavedQuery>,
+        refused: bool,
+        writes: Vec<String>,
+    }
+
+    impl Store {
+        fn write(&mut self, write: String) -> Result<(), StorageError> {
+            self.writes.push(write);
+            if self.refused {
+                return Err(StorageError::Data("refused".into()));
+            }
+            Ok(())
+        }
+    }
+
+    fn saved(name: &str, last_used_at: i64) -> SavedQuery {
+        let mut query = SavedQuery::new(name.to_string(), format!("SELECT '{name}'"), None);
+        query.last_used_at = last_used_at;
+        query
+    }
+
+    fn stored_callbacks(store: &Rc<RefCell<Store>>) -> HistoryPanelCallbacks {
+        let provider = store.clone();
+        let save = store.clone();
+        let rename = store.clone();
+        let delete = store.clone();
+        let favorite = store.clone();
+        let used = store.clone();
+
+        HistoryPanelCallbacks {
+            history_provider: Box::new(|_| vec![entry("SELECT 1", None, 1)]),
+            saved_provider: Box::new(move |_| provider.borrow().queries.clone()),
+            on_save: Box::new(move |query, _| {
+                save.borrow_mut().write(format!("save {}", query.name))
+            }),
+            on_rename: Box::new(move |_, name, _| {
+                rename.borrow_mut().write(format!("rename {name}"))
+            }),
+            on_delete: Box::new(move |_, _| delete.borrow_mut().write("delete".into())),
+            on_set_favorite: Box::new(move |id, value, _| {
+                let mut store = favorite.borrow_mut();
+                store.write(format!("favorite {value}"))?;
+                if let Some(query) = store.queries.iter_mut().find(|query| query.id == id) {
+                    query.is_favorite = value;
+                }
+                Ok(())
+            }),
+            on_mark_used: Box::new(move |_, _| used.borrow_mut().write("used".into())),
+        }
+    }
+
+    struct Stored<'a> {
+        window: &'a mut VisualTestContext,
+        panel: Entity<HistoryPanel>,
+        store: Rc<RefCell<Store>>,
+        toasts: Entity<ToastHost>,
+        selected: Rc<RefCell<Vec<String>>>,
+        saved: Rc<RefCell<usize>>,
+    }
+
+    /// A panel on the saved queries "first", "second" and "third".
+    fn stored(cx: &mut TestAppContext) -> Stored<'_> {
+        cx.update(gpui_component::init);
+        cx.update(theme::init);
+        let toasts = cx.update(|cx| {
+            let host = cx.new(|_| ToastHost::new());
+            cx.set_global(ToastGlobal { host: host.clone() });
+            host
+        });
+        let store = Rc::new(RefCell::new(Store {
+            queries: vec![saved("first", 30), saved("second", 20), saved("third", 10)],
+            ..Store::default()
+        }));
+
+        let holder: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::default();
+        let writer = holder.clone();
+        let callbacks = stored_callbacks(&store);
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let panel = cx.new(|cx| HistoryPanel::new(callbacks, window, cx));
+            writer.replace(Some(panel.clone()));
+            Root::new(panel, window, cx)
+        });
+        let panel = holder.borrow().clone().expect("panel is created");
+
+        let selected: Rc<RefCell<Vec<String>>> = Rc::default();
+        let saved: Rc<RefCell<usize>> = Rc::default();
+        window.update(|_, cx| {
+            let sink = selected.clone();
+            cx.subscribe(&panel, move |_, event: &HistoryQuerySelected, _| {
+                sink.borrow_mut().push(event.sql.clone());
+            })
+            .detach();
+            let sink = saved.clone();
+            cx.subscribe(&panel, move |_, _: &QuerySaved, _| *sink.borrow_mut() += 1)
+                .detach();
+        });
+        window.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.open_saved_tab(window, cx));
+        });
+
+        Stored {
+            window,
+            panel,
+            store,
+            toasts,
+            selected,
+            saved,
+        }
+    }
+
+    impl Stored<'_> {
+        fn act(
+            &mut self,
+            action: impl FnOnce(&mut HistoryPanel, &mut Window, &mut Context<HistoryPanel>),
+        ) {
+            let panel = self.panel.clone();
+            self.window.update(|window, cx| {
+                panel.update(cx, |panel, cx| action(panel, window, cx));
+            });
+            self.window.run_until_parked();
+        }
+
+        fn toasts(&mut self) -> (usize, Option<String>) {
+            let host = self.toasts.clone();
+            self.window.update(|_, cx| {
+                let host = host.read(cx);
+                (host.toast_count(), host.last_toast_title())
+            })
+        }
+
+        /// The name of the saved query Enter would load.
+        fn highlighted(&mut self) -> String {
+            self.selected.borrow_mut().clear();
+            self.act(|panel, window, cx| panel.execute_selected(window, cx));
+            self.selected.borrow().first().cloned().unwrap_or_default()
+        }
+
+        fn type_rename(&mut self, name: &str) {
+            self.act(|panel, window, cx| {
+                panel.start_rename_selected(window, cx);
+                panel
+                    .rename_input
+                    .update(cx, |input, cx| input.set_value(name, window, cx));
+                panel.finish_rename(window, cx);
+            });
+        }
+
+        fn writes(&self) -> Vec<String> {
+            self.store.borrow().writes.clone()
+        }
+    }
+
+    #[gpui::test]
+    fn a_refused_save_is_told_once_and_keeps_the_typed_name(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+        stored.store.borrow_mut().refused = true;
+
+        stored.act(|panel, window, cx| {
+            panel.mode = PanelMode::Save {
+                sql: "SELECT 1".into(),
+            };
+            panel
+                .save_name_input
+                .update(cx, |input, cx| input.set_value("mine", window, cx));
+            panel.confirm_save(window, cx);
+        });
+
+        assert_eq!(
+            stored.toasts(),
+            (1, Some("Could not save the query".to_string()))
+        );
+        assert_eq!(*stored.saved.borrow(), 0);
+        stored.act(|panel, _, cx| {
+            assert!(matches!(panel.mode, PanelMode::Save { .. }));
+            assert_eq!(panel.save_name_input.read(cx).value(), "mine");
+        });
+    }
+
+    #[gpui::test]
+    fn a_refused_rename_is_told_once_and_stays_open_with_its_text(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+        stored.store.borrow_mut().refused = true;
+
+        stored.type_rename("renamed");
+
+        assert_eq!(
+            stored.toasts(),
+            (1, Some("Could not rename the query".to_string()))
+        );
+        stored.act(|panel, _, cx| {
+            assert!(panel.editing_id.is_some());
+            assert_eq!(panel.rename_input.read(cx).value(), "renamed");
+        });
+    }
+
+    #[gpui::test]
+    fn a_rename_left_as_it_was_writes_nothing(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+
+        stored.type_rename("first");
+
+        assert!(stored.writes().is_empty(), "{:?}", stored.writes());
+        stored.act(|panel, _, _| assert!(panel.editing_id.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_refused_delete_and_favorite_are_each_told(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+        stored.store.borrow_mut().refused = true;
+
+        stored.act(|panel, _, cx| panel.delete_selected(cx));
+        assert_eq!(
+            stored.toasts(),
+            (1, Some("Could not delete the query".to_string()))
+        );
+
+        stored.act(|panel, _, cx| panel.toggle_favorite_selected(cx));
+        assert_eq!(
+            stored.toasts(),
+            (2, Some("Could not change the favorite".to_string()))
+        );
+    }
+
+    #[gpui::test]
+    fn a_refused_date_of_use_tells_nothing_and_the_query_still_loads(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+        stored.store.borrow_mut().refused = true;
+
+        assert_eq!(stored.highlighted(), "SELECT 'first'");
+
+        assert_eq!(stored.toasts(), (0, None));
+    }
+
+    #[gpui::test]
+    fn a_favorite_asks_for_the_opposite_of_what_is_shown(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+
+        stored.act(|panel, _, cx| panel.toggle_favorite_selected(cx));
+        stored.act(|panel, _, cx| panel.toggle_favorite_selected(cx));
+
+        assert_eq!(stored.writes(), ["favorite true", "favorite false"]);
+    }
+
+    #[gpui::test]
+    fn the_selection_follows_its_query_when_the_list_changes(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+        stored.act(|panel, _, cx| panel.select_next(cx));
+
+        // A favorite moves "second" to the top.
+        stored.act(|panel, _, cx| panel.toggle_favorite_selected(cx));
+        assert_eq!(stored.highlighted(), "SELECT 'second'");
+
+        stored
+            .store
+            .borrow_mut()
+            .queries
+            .insert(0, saved("newer", 40));
+        stored.act(|panel, window, cx| panel.saved_queries_reloaded(window, cx));
+        assert_eq!(stored.highlighted(), "SELECT 'second'");
+    }
+
+    #[gpui::test]
+    fn a_query_that_is_gone_after_reading_again_drops_its_rename(cx: &mut TestAppContext) {
+        let mut stored = stored(cx);
+        stored.act(|panel, _, cx| panel.select_next(cx));
+        stored.act(|panel, window, cx| panel.start_rename_selected(window, cx));
+
+        stored
+            .store
+            .borrow_mut()
+            .queries
+            .retain(|query| query.name != "second");
+        stored.act(|panel, window, cx| panel.saved_queries_reloaded(window, cx));
+
+        stored.act(|panel, _, _| assert!(panel.editing_id.is_none()));
+        assert_eq!(stored.highlighted(), "SELECT 'third'");
     }
 }

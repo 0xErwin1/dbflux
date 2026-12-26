@@ -20,6 +20,7 @@ use dbflux_core::{
     TaskId, TaskKind, TaskSnapshot,
 };
 use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::error::StorageError;
 use dbflux_storage::repositories::sch_schema_snapshots::SchemaSnapshotRepo;
 use dbflux_storage::repositories::script_roots::ScriptRootDto;
 use dbflux_storage::repositories::viz_dashboard_panels::DashboardPanelsRepository;
@@ -54,6 +55,7 @@ use crate::access_write::{
 use crate::auth_provider_registry::AuthProviderRegistry;
 use crate::config_loader::AuthProfileRow;
 use crate::config_loader::EditableGlobalHook;
+use crate::history_manager_sqlite::{SavedQueriesRead, SavedQueriesReload};
 use crate::machine_links::{MachineUsage, SeenServers};
 use crate::rpc_services::ExternalDriverDiagnostic;
 
@@ -2360,34 +2362,42 @@ impl AppState {
         None
     }
 
-    pub fn add_saved_query(&mut self, query: SavedQuery) {
-        self.history_manager.add_saved_query(query);
+    pub fn add_saved_query(&mut self, query: SavedQuery) -> Result<(), StorageError> {
+        self.history_manager.add_saved_query(query)
     }
 
-    pub fn update_saved_query(&mut self, id: Uuid, name: String, sql: String) -> bool {
-        self.history_manager.update_saved_query(id, name, sql)
-    }
-
-    pub fn remove_saved_query(&mut self, id: Uuid) -> bool {
+    pub fn remove_saved_query(&mut self, id: Uuid) -> Result<(), StorageError> {
         self.history_manager.remove_saved_query(id)
     }
 
-    pub fn toggle_saved_query_favorite(&mut self, id: Uuid) -> bool {
-        self.history_manager.toggle_saved_query_favorite(id)
+    pub fn set_saved_query_favorite(
+        &mut self,
+        id: Uuid,
+        is_favorite: bool,
+    ) -> Result<(), StorageError> {
+        self.history_manager
+            .set_saved_query_favorite(id, is_favorite)
     }
 
-    pub fn update_saved_query_last_used(&mut self, id: Uuid) -> bool {
+    pub fn update_saved_query_last_used(&mut self, id: Uuid) -> Result<(), StorageError> {
         self.history_manager.update_saved_query_last_used(id)
     }
 
     #[allow(dead_code)]
-    pub fn update_saved_query_sql(&mut self, id: Uuid, sql: &str) -> bool {
+    pub fn update_saved_query_sql(&mut self, id: Uuid, sql: &str) -> Result<(), StorageError> {
         self.history_manager.update_saved_query_sql(id, sql)
     }
 
-    #[allow(dead_code)]
-    pub fn update_saved_query_name(&mut self, id: Uuid, name: &str) -> bool {
+    pub fn update_saved_query_name(&mut self, id: Uuid, name: &str) -> Result<(), StorageError> {
         self.history_manager.update_saved_query_name(id, name)
+    }
+
+    pub fn saved_queries_reload(&self) -> SavedQueriesReload {
+        self.history_manager.saved_queries_reload()
+    }
+
+    pub fn apply_saved_queries(&mut self, read: SavedQueriesRead) -> bool {
+        self.history_manager.apply_saved_queries(read)
     }
 
     #[allow(dead_code)]

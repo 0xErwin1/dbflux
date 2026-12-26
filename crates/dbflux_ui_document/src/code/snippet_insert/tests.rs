@@ -118,6 +118,12 @@ impl Fixture<'_> {
         })
     }
 
+    fn highlighted(&mut self) -> Option<String> {
+        let document = self.document.clone();
+        self.window
+            .update(|_, cx| document.read(cx).snippet_picker_highlighted_name(cx))
+    }
+
     fn sql_snippet_count(&mut self) -> usize {
         self.app_state.read_with(self.window, |state, _| {
             state.snippets.snippets_for_language("sql").len()
@@ -182,39 +188,39 @@ fn a_picker_opened_on_a_cold_cache_lists_nothing_then_fills_in_keeping_the_query
 }
 
 #[gpui::test]
-fn a_picker_opened_on_a_loaded_cache_is_not_refreshed(cx: &mut TestAppContext) {
+fn an_open_picker_lists_what_was_read_again_and_keeps_its_highlight(cx: &mut TestAppContext) {
     let mut editor = open(cx, true);
-
     editor.open_picker();
     editor.window.run_until_parked();
-    editor.window.simulate_input("cnt");
-    let before = editor.picker_state();
-    assert!(!before.1.is_empty());
+    let document = editor.document.clone();
+    editor.window.update(|window, cx| {
+        document.update(cx, |document, cx| {
+            document.dispatch_to_snippet_picker(Command::SelectNext, window, cx);
+        })
+    });
+    let highlighted = editor.highlighted();
 
     let state = editor.app_state.clone();
-    editor.window.update(|_, cx| {
-        dbflux_ui_base::snippets::create_snippet(
-            &state,
-            dbflux_storage::SnippetDraft {
-                name: "Count more".to_string(),
-                prefix: "cnt2".to_string(),
-                language: "sql".to_string(),
-                body: "SELECT 1".to_string(),
-            },
-            cx,
-            |result, _| assert!(result.is_ok()),
-        );
-    });
-    editor.window.run_until_parked();
-    let state = editor.app_state.clone();
-    editor.window.update(|_, cx| {
-        state.update(cx, |_, cx| {
-            cx.emit(dbflux_ui_base::snippets::SnippetsWarmed)
-        });
-    });
+    let repo = editor.window.update(|_, cx| state.read(cx).snippets.repo());
+    repo.insert(&dbflux_storage::SnippetDraft {
+        name: "Added elsewhere".to_string(),
+        prefix: "aaa".to_string(),
+        language: "sql".to_string(),
+        body: "SELECT 1".to_string(),
+    })
+    .expect("insert");
+    editor
+        .window
+        .update(|_, cx| dbflux_ui_base::snippets::reload(&state, cx, |error, _| panic!("{error}")));
     editor.window.run_until_parked();
 
-    assert_eq!(editor.picker_state(), before, "the list is left as opened");
+    let (_, listed) = editor.picker_state();
+    assert_eq!(
+        listed.first().map(String::as_str),
+        Some("aaa"),
+        "{listed:?}"
+    );
+    assert_eq!(editor.highlighted(), highlighted);
 }
 
 #[gpui::test]
@@ -248,4 +254,39 @@ fn a_failed_load_is_reported_once_per_failed_retry(cx: &mut TestAppContext) {
     editor.open_picker();
     editor.window.run_until_parked();
     assert_eq!(errors(&mut editor), 2, "a successful retry reports nothing");
+}
+
+/// The document hosts the history panel, so it is what carries the reload
+/// event to it.
+#[gpui::test]
+fn reading_the_saved_queries_again_reaches_the_history_panel(cx: &mut TestAppContext) {
+    let editor = open(cx, false);
+    let state = editor.app_state.clone();
+    let panel = editor
+        .window
+        .update(|_, cx| editor.document.read(cx).history.history_panel.clone());
+    let query = dbflux_core::SavedQuery::new("mine".to_string(), "SELECT 1".to_string(), None);
+    let id = query.id.to_string();
+    editor.window.update(|window, cx| {
+        state.update(cx, |state, _| state.add_saved_query(query).expect("save"));
+        panel.update(cx, |panel, cx| {
+            panel.open_saved_tab(window, cx);
+            panel.start_rename_selected(window, cx);
+            assert!(panel.is_input_mode());
+        });
+    });
+
+    editor.window.update(|_, cx| {
+        let storage = state.read(cx).storage_runtime();
+        storage
+            .saved_queries()
+            .delete(&id)
+            .expect("delete elsewhere");
+        dbflux_ui_base::saved_items::reload_saved_sql_queries(&state, cx, |error, _| {
+            panic!("{error}")
+        });
+    });
+    editor.window.run_until_parked();
+
+    assert!(!editor.window.update(|_, cx| panel.read(cx).is_input_mode()));
 }
