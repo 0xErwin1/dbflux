@@ -18,9 +18,13 @@ use crate::{
 
 /// One piece of the feed, planned and applied on its own.
 ///
-/// The choice of kinds comes first: the caller asks for the preferences record
-/// with `Records::again` before it reads any piece, saves what it asks for with
-/// `ChangeTracking::choose`, and then plans the pieces.
+/// A deletion may come from a kind that another device turned off, and the
+/// preferences record that says so may be in a later piece. So the caller reads
+/// a piece, then asks for the preferences record with `Records::again`, saves
+/// what it asks for with `ChangeTracking::choose`, and only then plans the piece.
+///
+/// Plan and apply one batch at a time, each on a snapshot taken after the one
+/// before was applied.
 #[derive(Clone, Copy)]
 pub struct Incoming<'a> {
     pub space_id: &'a str,
@@ -28,8 +32,8 @@ pub struct Incoming<'a> {
     pub unread: &'a [Unread],
     pub position: u64,
     /// Whether the preferences record of the account, if it has one, was read
-    /// and understood. While it was not, every incoming deletion goes to
-    /// `RemoteBatch::unread` and nothing else is done for it.
+    /// after this piece and understood. While it was not, every incoming
+    /// deletion goes to `RemoteBatch::unread` and nothing else is done for it.
     pub choice_understood: bool,
 }
 
