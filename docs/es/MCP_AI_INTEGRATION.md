@@ -212,7 +212,7 @@ clase de ejecución una decisión:
 `metadata` y `read` solo leen. Las otras cinco clases modifican datos o schema y
 más abajo se llaman clases que modifican datos.
 
-Toda sentencia que elimina filas o documentos almacenados es `destructive`, nunca `write`: el `DELETE` de SQL (también dentro de una CTE o como acción de un `MERGE`) y `deleteOne`, `deleteMany` y sus equivalentes de MongoDB. Una política que cubre `write` pero no `destructive`, como la política integrada Write, las deniega. SQL Server es más estricto: una sentencia que no empieza por `SELECT` o `WITH`, incluido un `DELETE` simple, se clasifica como `admin`.
+Toda sentencia que elimina filas o documentos almacenados es `destructive`, nunca `write`: el `DELETE` de SQL (también dentro de una CTE o como acción de un `MERGE`) `deleteOne`, `deleteMany` y sus equivalentes de MongoDB, y los comandos de Redis `DEL`, `UNLINK`, `GETDEL`, `HDEL`, `HGETDEL`, `SREM`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `LREM`, `LTRIM`, `XDEL`, `XDELEX`, `XTRIM`, `JSON.DEL` y `XACKDEL`, `JSON.CLEAR`, `JSON.ARRTRIM`, `TS.DEL`, `CF.DEL` y `JSON.FORGET`. Las extracciones de Redis como `LPOP`, `SPOP` y `ZPOPMIN` siguen siendo `write`. Una política que cubre `write` pero no `destructive`, como la política integrada Write, las deniega. SQL Server es más estricto: una sentencia que no empieza por `SELECT` o `WITH`, incluido un `DELETE` simple, se clasifica como `admin`.
 
 ### Cómo se combinan las policies
 

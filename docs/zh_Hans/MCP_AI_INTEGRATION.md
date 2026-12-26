@@ -175,7 +175,7 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 
 `metadata` 与 `read` 只做读取。其余五个类别会修改数据或 Schema，下文称为变更类别。
 
-凡是删除已存储的行或文档的语句都属于 `destructive`，而不是 `write`：SQL 的 `DELETE`（包括 CTE 中的和作为 `MERGE` 动作的），以及 MongoDB 的 `deleteOne`、`deleteMany` 及其等价操作。只覆盖 `write` 而不覆盖 `destructive` 的策略（例如内置的 Write 策略）会拒绝它们。SQL Server 更严格：不以 `SELECT` 或 `WITH` 开头的语句（包括普通的 `DELETE`）归类为 `admin`。
+凡是删除已存储的行或文档的语句都属于 `destructive`，而不是 `write`：SQL 的 `DELETE`（包括 CTE 中的和作为 `MERGE` 动作的），以及 MongoDB 的 `deleteOne`、`deleteMany` 及其等价操作，以及 Redis 命令 `DEL`, `UNLINK`, `GETDEL`, `HDEL`, `HGETDEL`, `SREM`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `LREM`, `LTRIM`, `XDEL`, `XDELEX`, `XTRIM`, `JSON.DEL` 和 `XACKDEL`, `JSON.CLEAR`, `JSON.ARRTRIM`, `TS.DEL`, `CF.DEL` 和 `JSON.FORGET`。`LPOP`、`SPOP`、`ZPOPMIN` 等 Redis 弹出命令仍为 `write`。只覆盖 `write` 而不覆盖 `destructive` 的策略（例如内置的 Write 策略）会拒绝它们。SQL Server 更严格：不以 `SELECT` 或 `WITH` 开头的语句（包括普通的 `DELETE`）归类为 `admin`。
 
 ### 策略如何组合
 

@@ -616,7 +616,11 @@ fn redis_words_classification(name: &str, subcommand: &str) -> ExecutionClassifi
 fn redis_command_classification(command: &str) -> ExecutionClassification {
     match command.to_ascii_lowercase().as_str() {
         "" => ExecutionClassification::Metadata,
-        "flushall" | "flushdb" => ExecutionClassification::Destructive,
+        "flushall" | "flushdb" | "del" | "unlink" | "getdel" | "hdel" | "hgetdel" | "srem"
+        | "zrem" | "zremrangebylex" | "zremrangebyrank" | "zremrangebyscore" | "lrem" | "ltrim"
+        | "xdel" | "xdelex" | "xackdel" | "xtrim" | "json.del" | "json.forget" | "json.clear" | "json.arrtrim" | "ts.del" | "cf.del" => {
+            ExecutionClassification::Destructive
+        }
         "keys" | "info" | "dbsize" | "type" | "ttl" | "pttl" | "exists" | "llen" | "hget"
         | "hmget" | "hkeys" | "hvals" | "lrange" | "zrange" | "smembers" | "get" | "mget"
         | "scan" => ExecutionClassification::Read,
@@ -2793,6 +2797,75 @@ END $$;"#;
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn redis_commands_that_delete_data_are_destructive() {
+        let classify =
+            |query: &str| classify_query_for_language(&QueryLanguage::RedisCommands, query);
+
+        for command in [
+            "DEL k",
+            "del a b",
+            "UNLINK k",
+            "GETDEL k",
+            "HDEL h f",
+            "HGETDEL h FIELDS 1 f",
+            "SREM s m",
+            "ZREM z m",
+            "ZREMRANGEBYLEX z - +",
+            "ZREMRANGEBYRANK z 0 -1",
+            "ZREMRANGEBYSCORE z -inf +inf",
+            "LREM l 0 v",
+            "LTRIM l 1 0",
+            "XDEL x 1-0",
+            "XDELEX x IDS 1 1-0",
+            "XTRIM x MAXLEN 0",
+            "JSON.DEL doc $",
+            "json.forget doc",
+            "XACKDEL x g IDS 1 1-0",
+            "JSON.CLEAR doc",
+            "JSON.ARRTRIM doc $ 0 0",
+            "TS.DEL t 0 1",
+            "CF.DEL f v",
+            "DEL;",
+            "\"DEL\" k",
+            "'un'link k",
+            "D\\EL k",
+            "# note\nHDEL h f",
+            "  # note\r\nxtrim x maxlen 0;",
+            "DEL\nk",
+            "DEL \"unterminated",
+        ] {
+            assert_eq!(
+                classify(command),
+                ExecutionClassification::Destructive,
+                "{command}"
+            );
+        }
+
+        for command in [
+            "JSON.ARRPOP doc",
+            "LPOP l",
+            "RPOP l",
+            "SPOP s",
+            "ZPOPMIN z",
+            "BLPOP l 0",
+            "SET k del",
+            "EXPIRE k 0",
+            "RENAME a b",
+            "LSET l 0 v",
+            "XADD x MAXLEN 0 * f v",
+            "# DEL k\nSET k v",
+        ] {
+            assert_eq!(
+                classify(command),
+                ExecutionClassification::Write,
+                "{command}"
+            );
+        }
+
+        assert_eq!(classify("GET del"), ExecutionClassification::Read);
     }
 
     #[test]
