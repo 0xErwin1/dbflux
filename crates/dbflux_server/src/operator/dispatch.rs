@@ -408,18 +408,31 @@ impl OperatorServer {
                 bastion_host_key,
                 ssh_tunnel_profile,
                 proxy_profile,
+                auth_profile,
             } => {
                 let inline = super::profile_copy::InlineFrames {
                     ssh_tunnel_profile,
                     proxy_profile,
                     declared: features.copy_inline_access,
                 };
+                let auth = super::copy_auth::AuthFrame {
+                    profile: auth_profile,
+                    declared: features.copy_auth_profile,
+                };
                 let copied = self
-                    .copy_profile(uid, profile, secrets, bastion_host_key, inline)
+                    .copy_profile(uid, profile, secrets, bastion_host_key, inline, auth)
                     .await?;
-                Ok(OperatorReply::ProfileCopied {
-                    profile_id: copied.profile_id,
-                    warning: copied.warning,
+                Ok(match copied.auth {
+                    None => OperatorReply::ProfileCopied {
+                        profile_id: copied.profile_id,
+                        warning: copied.warning,
+                    },
+                    Some(auth) => OperatorReply::ProfileCopiedWithAuth {
+                        profile_id: copied.profile_id,
+                        warning: copied.warning,
+                        auth_profile_name: auth.name,
+                        auth_profile_added: auth.added,
+                    },
                 })
             }
             OperatorOp::ListPendingApprovals => Ok(OperatorReply::PendingApprovals {

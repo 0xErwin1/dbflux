@@ -37,6 +37,7 @@ mod carry;
 mod confirmation;
 mod connect;
 mod copy;
+mod copy_auth;
 mod dispatch;
 mod events;
 mod governance;
@@ -123,6 +124,7 @@ struct ClientFeatures {
     push_events: bool,
     approval_detail: bool,
     profile_admin: bool,
+    copy_auth_profile: bool,
 }
 
 impl ClientFeatures {
@@ -137,6 +139,7 @@ impl ClientFeatures {
             push_events: capabilities.contains(&OperatorCapability::PushEvents),
             approval_detail: capabilities.contains(&OperatorCapability::ApprovalDetail),
             profile_admin: capabilities.contains(&OperatorCapability::ProfileAdmin),
+            copy_auth_profile: capabilities.contains(&OperatorCapability::CopyAuthProfile),
         }
     }
 }

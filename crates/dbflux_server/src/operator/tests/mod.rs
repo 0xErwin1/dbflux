@@ -11,6 +11,15 @@ mod audit_trail_gaps;
 #[cfg(feature = "postgres")]
 mod confirmation;
 mod copy;
+#[cfg(all(
+    feature = "postgres",
+    feature = "aws",
+    feature = "dynamodb",
+    feature = "cloudwatch",
+    feature = "s3",
+    feature = "aws_secrets"
+))]
+mod copy_auth;
 mod copy_files;
 mod copy_proxy_ca;
 #[cfg(feature = "postgres")]

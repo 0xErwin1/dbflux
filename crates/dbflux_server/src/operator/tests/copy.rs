@@ -849,6 +849,7 @@ fn declared(
         ssh_tunnel,
         proxy,
         declared: true,
+        auth_profile: None,
     }
 }
 

@@ -38,6 +38,9 @@ pub(crate) struct InlineAccess {
     /// reference to a saved profile be answered, and only then is a refusal of
     /// one phrased around what was not carried.
     pub declared: bool,
+    /// The desktop id of the auth profile the copy carries, already checked to
+    /// be one the daemon can write.
+    pub auth_profile: Option<Uuid>,
 }
 
 /// Why a copy is refused: the code its reply carries and the reason it names.
@@ -65,6 +68,7 @@ impl From<String> for CopyRefusal {
 pub(crate) struct CarriedAccess {
     ssh_tunnel: Option<SshTunnelProfile>,
     proxy: Option<ProxyProfile>,
+    auth_profile: Option<Uuid>,
 }
 
 /// The ids of the saved SSH tunnel profile the profile references, from its
@@ -147,9 +151,18 @@ pub(crate) fn match_carried_access(
             .into());
         }
     }
+    if access.auth_profile.is_some() && access.auth_profile != profile.auth_profile_id {
+        return Err(
+            "the copy carries an auth profile the profile does not reference; send the one the \
+             profile uses, and only with it"
+                .to_string()
+                .into(),
+        );
+    }
     Ok(CarriedAccess {
         ssh_tunnel: access.ssh_tunnel,
         proxy: access.proxy,
+        auth_profile: access.auth_profile,
     })
 }
 
@@ -160,7 +173,9 @@ pub(crate) fn refuse_cross_profile_references(
     carried: &CarriedAccess,
     declared: bool,
 ) -> Result<(), CopyRefusal> {
-    if let Some(auth) = profile.auth_profile_id {
+    if let Some(auth) = profile.auth_profile_id
+        && carried.auth_profile.is_none()
+    {
         return Err(format!(
             "the profile uses an auth profile ({auth}), which is a reference to another \
              profile the daemon does not have; connect without it or configure \

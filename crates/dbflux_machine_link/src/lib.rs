@@ -60,10 +60,12 @@ pub use backoff::{Backoff, BackoffPolicy, Clock, TokioClock};
 pub use client::{ClientConfig, ClientError, Noticed, OperatorClient, ServerHello};
 pub use connector::{Connector, ExitReport, SshConnector, Transport, TransportProcess};
 pub use copy::{
-    BastionLine, CarriedFileRef, CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource,
-    FileLine, FileProblem, FileProblemEntry, HookCounts, ProfileLine, ProxyLine, ReferenceKind,
-    Refusal, TlsLine, TunnelLine, build_copy_op, count_hooks, field_of, interpret_copy_failure,
-    interpret_copy_reply, is_machine_path, read_carried_file, read_carried_files,
+    BastionLine, CarriedFileRef, CopiedAuthProfile, CopyBuildError, CopyOutcome, CopyPreview,
+    CopySecrets, CopySource, FileLine, FileProblem, FileProblemEntry, HookCounts, ProfileLine,
+    ProxyLine, ReferenceKind, Refusal, TlsLine, TunnelLine, build_copy_op,
+    build_copy_op_with_auth_profile, carried_auth_profile, count_hooks, field_of,
+    interpret_copy_failure, interpret_copy_reply, is_machine_path, read_carried_file,
+    read_carried_files,
 };
 pub use enrollment::{
     ConfirmationProblem, EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment,

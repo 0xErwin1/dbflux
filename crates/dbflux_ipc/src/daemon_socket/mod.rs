@@ -105,9 +105,9 @@ pub use listener::{
 };
 pub use operator_protocol::{
     ALL_CAPABILITIES, AUDIT_UNAVAILABLE_KEY, ApprovalClient, ApprovalConnection, ApprovalDetail,
-    ApprovalPlan, ApprovalRule, AuditEventSummary, ConfirmationChallenge, DEFAULT_AUDIT_EVENTS,
-    EventFrameType, Handshake, HandshakeViolation, MAX_AUDIT_EVENTS, MAX_FRAME_BYTES,
-    MAX_PAGE_BYTES, MAX_PAGE_ROWS, MAX_RETAINED_BYTES, MAX_RETAINED_ROWS,
+    ApprovalPlan, ApprovalRule, AuditEventSummary, CarriedAuthProfile, ConfirmationChallenge,
+    DEFAULT_AUDIT_EVENTS, EventFrameType, Handshake, HandshakeViolation, MAX_AUDIT_EVENTS,
+    MAX_FRAME_BYTES, MAX_PAGE_BYTES, MAX_PAGE_ROWS, MAX_RETAINED_BYTES, MAX_RETAINED_ROWS,
     OPERATOR_PROTOCOL_VERSION, OperatorCapability, OperatorEvent, OperatorEventFrame, OperatorOp,
     OperatorReply, OperatorRequest, OperatorResponse, OperatorSecret, PageInfo,
     PendingApprovalSummary, ProfileSummary, RowEstimate, RowSample, SecretValue, ServerFrame,

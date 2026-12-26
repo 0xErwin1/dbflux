@@ -238,7 +238,13 @@ pub(crate) fn copy_event(
     name: &str,
     entries: usize,
     not_durable: Option<&str>,
+    auth_profile: Option<(&str, bool)>,
 ) -> EventRecord {
+    let auth_note = match auth_profile {
+        None => String::new(),
+        Some((name, true)) => format!("; added AWS auth profile '{name}' to this user's config"),
+        Some((name, false)) => format!("; reused AWS auth profile '{name}'"),
+    };
     let severity = if not_durable.is_some() {
         EventSeverity::Warn
     } else {
@@ -256,7 +262,7 @@ pub(crate) fn copy_event(
         format!(
             "Operator uid {uid} copied profile '{name}' ({source_profile_id}) from the desktop \
              as {new_profile_id}, with {entries} secret(s) written into the encrypted store\
-             {durability_note}"
+             {durability_note}{auth_note}"
         ),
         "connection_profile",
         new_profile_id,
@@ -315,8 +321,7 @@ pub(crate) fn copy_rollback_failed_event(
         EventOutcome::Failure,
         format!(
             "Operator uid {uid} tried to copy profile {source_profile_id} as {new_profile_id}; the \
-             copy failed ({reason}) and its rollback could not remove everything, so secret entries \
-             may remain under profile id {new_profile_id}: {}",
+             copy failed ({reason}) and its rollback could not remove everything written for it: {}",
             cleanup_failures.join("; ")
         ),
         "connection_profile",
@@ -327,7 +332,7 @@ pub(crate) fn copy_rollback_failed_event(
     .with_actor_id(operator_actor(uid))
     .with_error(
         "copy_rollback_failed",
-        "the failed copy left store entries behind",
+        "the failed copy left something behind",
     )
 }
 

@@ -7,6 +7,7 @@ mod parameters;
 #[cfg(feature = "rds-iam")]
 pub mod rds_iam;
 mod secrets;
+mod sso_copy;
 
 pub use accounts::{
     AwsSsoAccount, list_sso_account_roles, list_sso_account_roles_blocking, list_sso_accounts,
@@ -24,6 +25,7 @@ pub use config::{
 };
 pub use parameters::AwsSsmParameterProvider;
 pub use secrets::AwsSecretsManagerProvider;
+pub use sso_copy::{ConfigUndo, PlacedSsoProfile, SsoProfileSpec, place_sso_profile};
 
 /// Serializes the tests of this crate that bind a listening TCP socket or
 /// compare the process's listening sockets: the count is process-wide, so a

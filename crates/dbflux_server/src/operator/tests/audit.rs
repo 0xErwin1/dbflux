@@ -187,10 +187,10 @@ fn the_channel_s_own_refusal_messages_reach_the_audit_row() {
 fn a_copy_that_is_not_durable_is_a_warning_event_and_a_durable_one_is_info() {
     use dbflux_core::observability::types::EventSeverity;
 
-    let durable = copy_event(1000, "src", "new", "db", 2, None);
+    let durable = copy_event(1000, "src", "new", "db", 2, None, None);
     assert_eq!(durable.level, EventSeverity::Info);
 
-    let not_durable = copy_event(1000, "src", "new", "db", 2, Some("sync failed"));
+    let not_durable = copy_event(1000, "src", "new", "db", 2, Some("sync failed"), None);
     assert_eq!(not_durable.level, EventSeverity::Warn);
     assert!(
         not_durable.summary.contains("not durable"),
