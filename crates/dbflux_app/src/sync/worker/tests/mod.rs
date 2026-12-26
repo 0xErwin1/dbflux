@@ -204,7 +204,6 @@ impl Rig {
             database: self.database.clone(),
             gate: self.ui.sync_gate(),
             keyring: self.keyring.clone(),
-            server: self.world.origin(),
             device_name: "desk".to_owned(),
             audit: self.audit.clone(),
             events: Box::new(move |event| {
@@ -254,6 +253,16 @@ impl Rig {
 
     pub(super) fn stop(&mut self) {
         assert!(self.worker.take().expect("started").stop());
+    }
+
+    pub(super) fn lock_file(&self) -> PathBuf {
+        let mut name = self.database.clone().into_os_string();
+        name.push(".sync-lock");
+        PathBuf::from(name)
+    }
+
+    pub(super) fn lock_is_free(&self) -> bool {
+        self.ui.try_sync_lock().expect("lock").is_some()
     }
 
     pub(super) fn save_query(&self, name: &str, sql: &str) -> String {
@@ -345,13 +354,17 @@ pub(super) fn enable(runtime: &StorageRuntime, world: &World, kinds: &[SyncColle
 /// Makes the database of `rig` a device that `active` approves. Both kinds
 /// are still off.
 pub(super) fn join(rig: &Rig, active: &Machine) -> DeviceId {
+    join_on(rig, &rig.store(), active)
+}
+
+/// [`join`] with stores that the caller keeps, as another process does.
+pub(super) fn join_on(rig: &Rig, store: &SyncStore, active: &Machine) -> DeviceId {
     let world = &rig.world;
-    let store = rig.store();
-    let host = rig.host(&store);
+    let host = rig.host(store);
     let now = Instant::now();
     let name = DeviceName::new("desk").expect("name");
     let mut request =
-        join::start(host.clone(), name, DeviceSystem::Linux, now, &store).expect("join");
+        join::start(host.clone(), name, DeviceSystem::Linux, now, store).expect("join");
     request.send(now).expect("send");
     let code = request.codes().expect("code").0.to_string();
 
@@ -369,7 +382,7 @@ pub(super) fn join(rig: &Rig, active: &Machine) -> DeviceId {
     let Poll::Answered(reply) = request.poll(Instant::now()).expect("poll") else {
         panic!("expected a reply");
     };
-    reply.codes_match().run(&store).expect("joined");
+    reply.codes_match().run(store).expect("joined");
 
     host.saved()
         .expect("saved")

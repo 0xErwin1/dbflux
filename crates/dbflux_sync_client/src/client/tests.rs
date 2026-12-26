@@ -87,7 +87,7 @@ fn a_status_other_than_the_routes_own_is_a_fault() {
 
     assert_eq!(
         check(&client(&server)),
-        Err(ApiError::Server(ServerFault::Unexpected))
+        Err(ApiError::Server(ServerFault::Status(200)))
     );
 }
 

@@ -1,8 +1,10 @@
 use std::time::Duration;
 
+use dbflux_storage::error::StorageError;
 use dbflux_sync_client::{ApiError, FlowError, StoreError};
 
 use super::{Failure, Fault};
+use crate::sync::worker::StoppedReason;
 
 fn of(error: impl Into<Fault>) -> Failure {
     error.into().failure
@@ -23,7 +25,25 @@ fn what_the_server_asks_to_wait_is_kept() {
     let asked = Some(Duration::from_secs(30));
 
     assert_eq!(
-        of(FlowError::Api(ApiError::Wait { retry_after: asked })),
-        Failure::Server(asked)
+        of(FlowError::Api(ApiError::Wait {
+            retry_after: asked,
+            status: 503
+        })),
+        Failure::Server {
+            wait: asked,
+            status: Some(503)
+        }
     );
+}
+
+#[test]
+fn a_database_that_fails_is_tried_again_and_what_cannot_be_read_waits() {
+    let busy = StoreError::Failed("database is locked".to_owned());
+    let newer = StorageError::TrackingNewerFormat { found: 99 };
+    let unreadable = StoreError::Unreadable("newer".to_owned());
+    let waits = Failure::Stop(StoppedReason::Storage);
+
+    assert_eq!(of(busy), Failure::Storage);
+    assert_eq!(of(newer), waits);
+    assert_eq!(of(unreadable), waits);
 }

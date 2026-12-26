@@ -27,7 +27,6 @@ use std::{
 use dbflux_core::observability::EventSink;
 use dbflux_storage::SyncGate;
 use dbflux_sync_client::Keyring;
-use dbflux_sync_protocol::Origin;
 
 use self::run::{Clock, Message, Runner};
 
@@ -40,8 +39,6 @@ pub struct WorkerConfig {
     /// The gate of the `StorageRuntime` the interface writes through.
     pub gate: SyncGate,
     pub keyring: Arc<dyn Keyring>,
-    /// The server of the account.
-    pub server: Origin,
     /// Names the conflict copies this device makes.
     pub device_name: String,
     pub audit: Arc<dyn EventSink>,

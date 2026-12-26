@@ -53,8 +53,9 @@ impl Runner {
         Ok(())
     }
 
-    /// Deletes every item of the kinds that are tracked, without recording it
-    /// as a change of this device.
+    /// Deletes every item of the tracked kinds that the account has a version
+    /// of, without recording it as a change of this device. What was never
+    /// synced stays.
     fn delete_tracked(&self, space_id: SpaceId) -> Result<BTreeMap<SyncCollection, usize>, Fault> {
         let mut deleted = BTreeMap::new();
         let Some(tracking) = &self.tracking else {
@@ -64,6 +65,7 @@ impl Runner {
         let operations: Vec<RemoteOp> = snapshot
             .items
             .into_iter()
+            .filter(|item| item.version > 0)
             .map(|item| {
                 let collection = item.record.content.collection();
                 *deleted.entry(collection).or_default() += 1;

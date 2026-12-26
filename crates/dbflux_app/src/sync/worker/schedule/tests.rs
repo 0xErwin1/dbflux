@@ -18,6 +18,7 @@ fn next_run(schedule: &mut Schedule, from: Instant) -> Option<Instant> {
         match schedule.next()? {
             (at, Wake::Run) => return Some(at),
             (at, Wake::Poll) => schedule.polled(at.max(from)),
+            (at, Wake::Look) => schedule.looked(at.max(from)),
         }
     }
 }
@@ -172,4 +173,20 @@ fn a_lock_held_elsewhere_is_tried_every_10_s() {
         schedule.locked_out(start);
         assert_eq!(schedule.next(), Some((start + secs(10), Wake::Run)));
     }
+}
+
+#[test]
+fn a_schedule_that_watches_looks_every_10_s_until_asked() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+
+    schedule.watch(start);
+    assert_eq!(schedule.next(), Some((start + secs(10), Wake::Look)));
+    schedule.looked(start + secs(10));
+    assert_eq!(schedule.next(), Some((start + secs(20), Wake::Look)));
+
+    schedule.asked(start + secs(11));
+    assert_eq!(schedule.next(), Some((start + secs(11), Wake::Run)));
+    schedule.ran(start + secs(11), false, false);
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(41)));
 }

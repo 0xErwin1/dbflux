@@ -2,6 +2,7 @@ use super::{
     revoke::{assert_recovery_opens_all, deciding, id_of, run, with_phone},
     *,
 };
+use crate::flow::tests::moved_to;
 use crate::{
     ApiError, KeyRef, Keyring, KeyringError, Remedy,
     flow::{
@@ -501,13 +502,14 @@ fn a_leaving_of_another_account_deletes_nothing() {
         .unwrap();
     let other = World::empty();
     create(&other, &laptop);
+    moved_to(&world, &laptop);
 
     let error = old.finish(&laptop.copy).unwrap_err();
 
     assert_eq!(error, FlowError::NotMember);
     assert!(!laptop.keyring.names().is_empty());
     assert_ne!(laptop.copy.messages(), Messages::default());
-    assert!(!laptop.host(&other).saved().unwrap().leaving);
+    assert!(!laptop.host(&world).saved().unwrap().leaving);
 }
 
 #[test]

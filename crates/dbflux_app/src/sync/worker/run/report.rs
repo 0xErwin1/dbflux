@@ -84,9 +84,8 @@ impl Runner {
         self.set_status(status);
     }
 
-    /// No round runs until the person asks.
+    /// No round runs. The caller tells the schedule when, if ever, to try.
     pub(super) fn stop_rounds(&mut self, status: Status, detail: &str) {
-        self.schedule.halt();
         self.close_gate(GateReason::Stopped);
         self.account = None;
         self.set_status(status.clone());
@@ -95,11 +94,15 @@ impl Runner {
 
     /// One row when a failure starts, not one for each try.
     pub(super) fn audit_once(&mut self, status: Status, detail: &str) {
-        if self.audited.as_ref() == Some(&status) {
+        let same = matches!(
+            (&self.audited, &status),
+            (Some(Status::ServerError(_)), Status::ServerError(_))
+        ) || self.audited.as_ref() == Some(&status);
+        if same {
             return;
         }
         let summary = match &status {
-            Status::ServerError => "Sync failed: the server answered with an error",
+            Status::ServerError(_) => "Sync failed: the server answered with an error",
             Status::Stopped(StoppedReason::Crashed) => "Sync stopped: the worker failed",
             _ => "Sync stopped",
         };

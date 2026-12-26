@@ -10,8 +10,9 @@
 //! # What survives a cut
 //!
 //! [`Saved`], in the [`FlowStore`] next to the copy, holds only public and sealed
-//! data, and the release channel that wrote it: another channel gets
-//! [`FlowError::OtherChannel`] and changes nothing. The keyring holds the device
+//! data, the release channel that wrote it and the server it is on: another
+//! channel gets [`FlowError::OtherChannel`], a host of another server gets
+//! [`FlowError::OtherServer`], and neither changes or sends anything. The keyring holds the device
 //! keys and nothing else. The phrase, the enrollment code, the space keys and the
 //! session token stay in memory. [`resume`] is what the next start calls.
 //!
@@ -202,7 +203,7 @@ use std::{sync::Arc, time::Duration};
 
 use dbflux_sync_crypto::DeviceKeys;
 use dbflux_sync_protocol::{
-    AccountId, DeviceEntry, DeviceId, EnrollmentReply, RequestId, SealedEnrollment, SpaceId,
+    AccountId, DeviceEntry, DeviceId, EnrollmentReply, Origin, RequestId, SealedEnrollment, SpaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -269,6 +270,9 @@ pub enum FlowError {
     KeysNotHeld(Vec<LostKey>),
     #[error("sync was set up here by another release channel")]
     OtherChannel,
+    /// The account or the flow that is saved here is on another server.
+    #[error("sync was set up here with another server")]
+    OtherServer,
     #[error("the account was created under the email given before")]
     OtherEmail,
     /// The keys of a member are no longer in the keyring.
@@ -466,7 +470,9 @@ fn api_remedy(error: &ApiError) -> Remedy {
         ApiError::Network(_) | ApiError::SessionEnded | ApiError::PullFirst { .. } => {
             Remedy::TryAgain
         }
-        ApiError::Wait { retry_after } => retry_after.map_or(Remedy::TryAgain, Remedy::TryAfter),
+        ApiError::Wait { retry_after, .. } => {
+            retry_after.map_or(Remedy::TryAgain, Remedy::TryAfter)
+        }
         ApiError::Refused(Refusal::InviteInvalid | Refusal::AlreadyExists) => Remedy::EnterAgain,
         ApiError::Refused(Refusal::SpaceFull) => Remedy::MakeRoom,
         _ => Remedy::Stop,
@@ -481,6 +487,28 @@ pub struct Member {
     pub device_id: DeviceId,
 }
 
+/// An [`Origin`] as text, read back through its own checks.
+mod stored_origin {
+    use dbflux_sync_protocol::Origin;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        origin: &Option<Origin>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        origin.as_ref().map(Origin::as_str).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Origin>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(Origin::new)
+            .transpose()
+            .map_err(D::Error::custom)
+    }
+}
+
 /// Everything the flows keep between starts. It is public or sealed data only,
 /// and an application stores it as it is, for example as JSON.
 ///
@@ -492,6 +520,9 @@ pub struct Member {
 pub struct Saved {
     /// The release channel that wrote it, `None` while it holds nothing.
     pub(crate) channel: Option<String>,
+    /// The server of the account or of the flow, `None` while there is neither.
+    #[serde(default, with = "stored_origin")]
+    pub(crate) origin: Option<Origin>,
     pub(crate) member: Option<Member>,
     pub(crate) enrolling: Option<Enrolling>,
     pub(crate) approval: Option<ApprovalRecord>,
@@ -514,6 +545,11 @@ pub struct Saved {
 impl Saved {
     pub fn member(&self) -> Option<Member> {
         self.member
+    }
+
+    /// The server the saved account or flow is on.
+    pub fn origin(&self) -> Option<&Origin> {
+        self.origin.as_ref()
     }
 
     /// The member, unless this device is leaving the account: then no flow of
@@ -633,14 +669,27 @@ impl Host {
     }
 
     /// Fails with [`FlowError::OtherChannel`] on what another release channel
-    /// saved, and so does every step that reads or writes it.
+    /// saved, and with [`FlowError::OtherServer`] on what is on another server,
+    /// and so does every step that reads or writes it.
     pub fn saved(&self) -> Result<Saved, FlowError> {
         let saved = self.store.load()?;
 
-        match &saved.channel {
-            Some(channel) if *channel != self.channel => Err(FlowError::OtherChannel),
-            _ => Ok(saved),
+        if saved
+            .channel
+            .as_ref()
+            .is_some_and(|channel| *channel != self.channel)
+        {
+            return Err(FlowError::OtherChannel);
         }
+        if saved
+            .origin
+            .as_ref()
+            .is_some_and(|origin| origin != self.client.origin())
+        {
+            return Err(FlowError::OtherServer);
+        }
+
+        Ok(saved)
     }
 
     /// A session of this device, with its keys from the keyring.
@@ -786,8 +835,10 @@ impl Host {
             || saved.rotation.is_some()
             || saved.revocation.is_some()
             || saved.leaving;
-        // Notices alone belong to no release channel: they keep none out.
+        // Notices alone belong to no release channel and no server: they keep
+        // none out.
         saved.channel = holds.then(|| self.channel.clone());
+        saved.origin = holds.then(|| self.client.origin().clone());
 
         Ok(self.store.save(&base, &saved)?)
     }

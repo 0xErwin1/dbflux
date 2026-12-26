@@ -21,6 +21,7 @@ fn without_an_account_nothing_is_done_that_anyone_can_notice() {
     assert_eq!(rig.world.requests(), before);
     assert_eq!(rig.keyring.calls(), 0);
     assert_eq!(rig.tables_of_sync(), Vec::<String>::new());
+    assert!(!rig.lock_file().exists());
     assert!(rig.audit.rows().is_empty());
     assert!(!id.is_empty());
 }
@@ -208,4 +209,80 @@ fn a_cut_join_is_dropped_at_start_and_told() {
         "{notices:?}"
     );
     assert!(rig.keyring.is_empty());
+}
+
+#[test]
+fn a_second_window_without_an_account_never_says_another_process() {
+    let (world, _laptop, _) = account();
+    let mut rig = Rig::new(world);
+    rig.start();
+    let first = rig.worker.take().expect("started");
+
+    rig.start();
+
+    assert_eq!(rig.status(), Status::Off);
+    assert_eq!(rig.gate(), GateState::Open);
+    assert!(first.stop());
+}
+
+#[test]
+fn an_account_made_by_another_process_closes_the_gate_of_this_one() {
+    let (world, laptop, _) = account();
+    let mut rig = Rig::new(world);
+    rig.start();
+    assert_eq!(rig.status(), Status::Off);
+
+    let store = rig.store();
+    join_on(&rig, &store, &laptop);
+    enable(&rig.ui, &rig.world, &[QUERY, SNIPPET]);
+    rig.advance(secs(10));
+
+    assert_eq!(rig.status(), Status::OtherProcess);
+    assert_eq!(rig.gate().closes(QUERY), Some(GateReason::OtherProcess));
+
+    drop(store);
+    rig.advance(secs(10));
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.gate(), GateState::Open);
+}
+
+#[test]
+fn the_lock_is_let_go_when_nothing_is_saved() {
+    let (world, _laptop, _) = account();
+    let mut rig = Rig::new(world);
+    {
+        let lock = rig.ui.try_sync_lock().expect("lock").expect("free");
+        let added = [("identity".to_owned(), vec!["{}".to_owned()])];
+        lock.state()
+            .expect("state")
+            .append_messages(&BTreeMap::new(), &added.into_iter().collect())
+            .expect("append");
+    }
+
+    rig.start();
+
+    assert_eq!(rig.status(), Status::Off);
+    assert!(rig.lock_is_free());
+}
+
+#[test]
+fn an_item_too_large_is_told_as_held_once() {
+    let (rig, _laptop, _) = up_to_date();
+    rig.save_query("large", &"x".repeat(3_000_000));
+    rig.events();
+
+    rig.sync_now();
+    rig.sync_now();
+
+    let held: Vec<_> = rig
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            SyncEvent::Held(held) => Some(held),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0][0].why, dbflux_sync::HeldWhy::TooLarge);
 }

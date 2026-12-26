@@ -11,6 +11,7 @@ const POLL: Duration = Duration::from_secs(1);
 const AFTER_A_WRITE: Duration = Duration::from_secs(2);
 const AT_MOST_AFTER_THE_FIRST_WRITE: Duration = Duration::from_secs(10);
 const LOCKED_OUT: Duration = Duration::from_secs(10);
+const LOOK: Duration = Duration::from_secs(10);
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
 /// Rounds run at once, one after another, while nothing moves.
@@ -22,6 +23,8 @@ pub(super) enum Wake {
     Run,
     /// Look whether the database has a local change.
     Poll,
+    /// Look whether another process wrote, while sync is off here.
+    Look,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +40,7 @@ pub(super) struct Schedule {
     /// hurried by a write.
     poll: Option<Instant>,
     writes: Option<Writes>,
+    look: Option<Instant>,
     failures: u32,
     stalled: u32,
 }
@@ -57,7 +61,9 @@ impl Schedule {
         match (run, self.poll) {
             (Some(run), Some(poll)) if poll < run => Some((poll, Wake::Poll)),
             (Some(run), _) => Some((run, Wake::Run)),
-            (None, poll) => poll.map(|poll| (poll, Wake::Poll)),
+            (None, poll) => poll
+                .map(|poll| (poll, Wake::Poll))
+                .or_else(|| self.look.map(|look| (look, Wake::Look))),
         }
     }
 
@@ -66,6 +72,7 @@ impl Schedule {
     pub(super) fn ran(&mut self, now: Instant, left: bool, progressed: bool) {
         self.failures = 0;
         self.writes = None;
+        self.look = None;
         self.stalled = match (left, progressed) {
             (true, false) => self.stalled.saturating_add(1),
             _ => 0,
@@ -96,11 +103,24 @@ impl Schedule {
         self.run = None;
         self.poll = None;
         self.writes = None;
+        self.look = None;
+    }
+
+    /// Nothing is due but a look at the database, for what another process
+    /// wrote.
+    pub(super) fn watch(&mut self, now: Instant) {
+        self.halt();
+        self.look = Some(now + LOOK);
+    }
+
+    pub(super) fn looked(&mut self, now: Instant) {
+        self.look = self.look.map(|_| now + LOOK);
     }
 
     pub(super) fn asked(&mut self, now: Instant) {
         self.failures = 0;
         self.stalled = 0;
+        self.look = None;
         self.run = Some(now);
     }
 
@@ -121,6 +141,7 @@ impl Schedule {
         self.run = Some(at);
         self.poll = None;
         self.writes = None;
+        self.look = None;
     }
 }
 

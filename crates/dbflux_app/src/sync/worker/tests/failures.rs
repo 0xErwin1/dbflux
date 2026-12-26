@@ -72,18 +72,18 @@ fn a_kind_that_is_off_stays_editable_while_the_gate_is_closed() {
 
 #[test]
 fn server_errors_are_tried_again_and_audited_once() {
-    for reply in [
-        Reply::error(503, "busy"),
-        Reply::error(500, "internal"),
-        Reply::error(429, "too_many_requests"),
-        Reply::new(502, "a proxy says no"),
+    for (status, reply) in [
+        (503, Reply::error(503, "busy")),
+        (500, Reply::error(500, "internal")),
+        (429, Reply::error(429, "too_many_requests")),
+        (502, Reply::new(502, "a proxy says no")),
     ] {
         let (mut rig, _laptop, _) = member();
         rig.world.answer_instead(move |_| Some(reply.clone()));
 
         rig.start();
 
-        assert_eq!(rig.status(), Status::ServerError);
+        assert_eq!(rig.status(), Status::ServerError(Some(status)));
         assert_eq!(rig.gate(), offline_with(&[]));
         let before = rig.world.requests();
         rig.advance(secs(5));
@@ -204,4 +204,86 @@ fn a_choice_of_a_newer_format_stops() {
     assert_eq!(rig.status(), Status::Stopped(StoppedReason::NewerChoice));
     stopped_gate(&rig);
     no_next_try(&rig);
+}
+
+#[test]
+fn a_database_that_fails_is_tried_again() {
+    let (rig, _laptop, _) = up_to_date();
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        test_support::execute_batch_at(&rig.database, &sql).expect("rename");
+    };
+    rename("st_saved_queries", "away");
+
+    rig.sync_now();
+
+    assert_eq!(rig.status(), Status::Stopped(StoppedReason::Storage));
+    stopped_gate(&rig);
+    rig.advance(secs(5));
+    assert_eq!(rig.status(), Status::Stopped(StoppedReason::Storage));
+    assert_eq!(rig.audit.rows().len(), 1);
+
+    rename("away", "st_saved_queries");
+    rig.advance(secs(10));
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.gate(), GateState::Open);
+}
+
+#[test]
+fn tracking_of_a_newer_build_waits_for_the_person() {
+    let (rig, _laptop, _) = up_to_date();
+    test_support::execute_batch_at(&rig.database, "UPDATE syn_meta SET format = 99")
+        .expect("newer");
+
+    rig.sync_now();
+
+    assert_eq!(rig.status(), Status::Stopped(StoppedReason::Storage));
+    no_next_try(&rig);
+}
+
+#[test]
+fn a_copy_that_changed_under_the_replica_is_opened_again() {
+    let (rig, mut laptop, _) = up_to_date();
+    save_query(&laptop.runtime, "one", "select 1");
+    laptop.sync(&rig.world);
+    rig.sync_now();
+    test_support::execute_batch_at(
+        &rig.database,
+        "DELETE FROM syn_store_messages WHERE list LIKE 'commits/%'
+         AND place = (SELECT MAX(place) FROM syn_store_messages WHERE list LIKE 'commits/%')",
+    )
+    .expect("shorten");
+    save_query(&laptop.runtime, "two", "select 2");
+    laptop.sync(&rig.world);
+
+    rig.sync_now();
+    assert_eq!(rig.queries(), ["select 1"]);
+    rig.advance(secs(5));
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.queries(), ["select 1", "select 2"]);
+}
+
+#[test]
+fn keys_not_given_yet_count_as_the_network() {
+    let (rig, _laptop, _) = up_to_date();
+    rig.world.tamper_replies(|request, reply| {
+        if !request.path.ends_with("/key-wraps") {
+            return reply;
+        }
+        let mut body: serde_json::Value = serde_json::from_slice(reply.body()).expect("wraps");
+        for list in body.as_object_mut().expect("object").values_mut() {
+            *list = serde_json::Value::Array(Vec::new());
+        }
+        Reply::json(body)
+    });
+
+    rig.sync_now();
+
+    assert_eq!(rig.status(), Status::Offline);
+    assert!(rig.audit.rows().is_empty());
+    rig.world.honest_again();
+    rig.advance(secs(5));
+    assert_eq!(rig.status(), Status::UpToDate);
 }

@@ -5,10 +5,10 @@ use std::{sync::Arc, time::SystemTime};
 use dbflux_storage::{GateReason, StorageRuntime};
 use dbflux_sync::{Engine, Stopped, SyncStore};
 use dbflux_sync_client::{
-    Client, FlowError, FlowStore, Host, Member, Replica, Saved, Session,
+    Client, FlowError, FlowStore, Host, Member, Replica, Session,
     flow::{Resumed, change, resume, revoke, rotate},
 };
-use dbflux_sync_protocol::SpaceId;
+use dbflux_sync_protocol::{Origin, SpaceId};
 
 use super::Runner;
 use crate::sync::{
@@ -41,6 +41,18 @@ impl Account {
 impl Runner {
     /// Everything up to a round, as far as this device gets.
     pub(super) fn attempt(&mut self) -> Result<(), Fault> {
+        // Read before anything is asked, so that no later write is missed.
+        self.open()?;
+        let (Some(runtime), Some(tracking)) = (&self.runtime, &self.tracking) else {
+            return Ok(());
+        };
+        self.data_version = Some(tracking.data_version()?);
+        // Nobody without sync takes the lock.
+        if !runtime.has_sync_state()? {
+            self.off(Vec::new());
+            return Ok(());
+        }
+
         let Some(store) = self.lock()? else {
             self.schedule.locked_out(self.clock.now());
             self.close_gate(GateReason::OtherProcess);
@@ -48,14 +60,16 @@ impl Runner {
             return Ok(());
         };
 
-        // Without anything saved there is nothing to build a client or to ask
-        // the keyring for.
-        if FlowStore::load(&store)? == Saved::default() {
+        // Without an account or a flow there is no server to build a client for
+        // and nothing to ask the keyring.
+        let saved = FlowStore::load(&store)?;
+        let Some(origin) = saved.origin() else {
+            self.tell_account_notices(saved.notices());
             self.off(Vec::new());
             return Ok(());
-        }
+        };
 
-        if (self.account.is_none() || self.flows_due) && !self.open_account(&store)? {
+        if (self.account.is_none() || self.flows_due) && !self.open_account(&store, origin)? {
             return Ok(());
         }
         if self.flows_due {
@@ -66,35 +80,42 @@ impl Runner {
         self.round()
     }
 
+    /// Opens the connections that need no lock and write nothing.
+    fn open(&mut self) -> Result<(), Fault> {
+        if self.runtime.is_none() {
+            self.runtime = Some(StorageRuntime::for_path(self.config.database.clone())?);
+        }
+        if self.tracking.is_none()
+            && let Some(runtime) = &self.runtime
+        {
+            self.tracking = Some(runtime.change_tracking()?);
+        }
+
+        Ok(())
+    }
+
     /// The stores, with the lock. `None` while another process holds it.
     fn lock(&mut self) -> Result<Option<SyncStore>, Fault> {
         if let Some(store) = &self.store {
             return Ok(Some(store.clone()));
         }
-
-        let runtime = match &self.runtime {
-            Some(runtime) => runtime,
-            None => {
-                let opened = StorageRuntime::for_path(self.config.database.clone())?;
-                self.runtime.insert(opened)
-            }
+        let Some(runtime) = &self.runtime else {
+            return Ok(None);
         };
         let Some(lock) = runtime.try_sync_lock()? else {
             return Ok(None);
         };
-        let tracking = runtime.change_tracking()?;
         let store = SyncStore::open(&lock)?;
-        self.tracking = Some(tracking);
         self.store = Some(store.clone());
 
         Ok(Some(store))
     }
 
-    fn host(&mut self, store: &SyncStore) -> Result<Host, Fault> {
+    fn host(&mut self, store: &SyncStore, origin: &Origin) -> Result<Host, Fault> {
         let client = match &self.client {
-            Some(client) => client.clone(),
-            None => {
-                let built = Client::new(self.config.server.clone()).map_err(FlowError::from)?;
+            Some(client) if client.origin() == origin => client.clone(),
+            _ => {
+                let built = Client::new(origin.clone()).map_err(FlowError::from)?;
                 self.client.insert(built).clone()
             }
         };
@@ -109,8 +130,8 @@ impl Runner {
 
     /// Goes on from what is saved. `false` if this device is part of no
     /// account.
-    fn open_account(&mut self, store: &SyncStore) -> Result<bool, Fault> {
-        let host = self.host(store)?;
+    fn open_account(&mut self, store: &SyncStore, origin: &Origin) -> Result<bool, Fault> {
+        let host = self.host(store, origin)?;
         let resumed = resume(host.clone(), store)?;
         self.tell_account_notices(host.saved()?.notices());
 
@@ -166,7 +187,18 @@ impl Runner {
     /// Sync is not on here: no account, or a flow that waits.
     pub(super) fn off(&mut self, unfinished: Vec<FlowKind>) {
         self.account = None;
-        self.schedule.halt();
+        // The lock is kept only for what only its holder can go on with.
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| FlowStore::load(store).is_ok_and(|saved| saved.origin().is_none()))
+        {
+            self.store = None;
+        }
+        match self.store {
+            Some(_) => self.schedule.halt(),
+            None => self.schedule.watch(self.clock.now()),
+        }
         self.open_gate();
         let status = self.revoked.clone().map_or(Status::Off, Status::Revoked);
         self.publish(|state| {

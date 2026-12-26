@@ -1,10 +1,16 @@
 use std::collections::BTreeMap;
 
-use dbflux_storage::GateState;
+use dbflux_storage::{GateReason, GateState};
+use dbflux_sync::Choice;
 use dbflux_sync_client::{
     KeyringError, Saved,
-    flow::{change, create, revoke, rotate},
-    test_support::{Reply, account, join as join_machine},
+    flow::{
+        approve::{self, Approve},
+        change, create,
+        join::{self, Poll},
+        recover, revoke, rotate,
+    },
+    test_support::{MemoryStore, Reply, account, join as join_machine},
 };
 
 use super::*;
@@ -211,6 +217,7 @@ fn a_revoked_device_leaves_and_keeps_or_deletes_as_ordered() {
         rig.save_query("mine", "select 1");
         rig.sync_now();
         revoke_the_rig(&rig, &laptop, device, wipe);
+        rig.save_query("never synced", "select 9");
         rig.events();
 
         rig.sync_now();
@@ -230,7 +237,11 @@ fn a_revoked_device_leaves_and_keeps_or_deletes_as_ordered() {
             false => BTreeMap::new(),
         };
         assert_eq!(revocation.deleted, deleted);
-        assert_eq!(rig.queries().len(), usize::from(!wipe), "wipe {wipe}");
+        let kept: &[&str] = match wipe {
+            true => &["select 9"],
+            false => &["select 1", "select 9"],
+        };
+        assert_eq!(rig.queries(), kept, "wipe {wipe}");
         assert_eq!(rig.gate(), GateState::Open);
         assert!(rig.keyring.is_empty());
         let tracking = rig.ui.change_tracking().expect("tracking");
@@ -289,5 +300,143 @@ fn a_leave_that_the_keyring_cuts_is_finished_when_asked() {
         panic!("expected to be revoked, not {:?}", rig.status());
     };
     assert_eq!(revocation.deleted, [(QUERY, 1)].into_iter().collect());
+    assert_eq!(rig.gate(), GateState::Open);
+}
+
+#[test]
+fn a_kind_being_deleted_stays_editable_while_the_gate_is_closed() {
+    let (mut rig, _laptop, _) = up_to_date();
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    rig.stop();
+    with_member(&rig, |host, replica, session| {
+        // The choice is saved and sent. The deletions are for the next round.
+        let tracking = rig.ui.change_tracking().expect("tracking");
+        Engine::of(host, rig.world.space_of(), "desk")
+            .expect("engine")
+            .set_kind(replica, session, &tracking, QUERY, Choice::OffAndDelete)
+            .expect("set");
+    });
+    rig.world.answer_instead(|_| Some(Reply::dropped()));
+
+    rig.start();
+
+    assert_eq!(
+        rig.gate(),
+        GateState::Closed {
+            reason: GateReason::Offline,
+            open_kinds: vec![QUERY],
+        }
+    );
+}
+
+#[test]
+fn a_cut_recovery_is_told_and_not_run() {
+    let (world, _laptop, words) = account();
+    let mut rig = Rig::new(world);
+    {
+        let store = rig.store();
+        let mut recovering =
+            recover::start(rig.host(&store), "ana@example.com", &words).expect("start");
+        rig.world.answer_instead(|request| {
+            (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
+        });
+        recovering.run(&store).expect_err("cut");
+    }
+
+    assert_waits_without_an_account(&mut rig, FlowKind::Recovering);
+}
+
+#[test]
+fn a_join_cut_after_its_codes_is_told_and_not_run() {
+    let (world, laptop, _) = account();
+    let mut rig = Rig::new(world);
+    {
+        let world = &rig.world;
+        let store = rig.store();
+        let now = Instant::now();
+        let name = DeviceName::new("desk").expect("name");
+        let mut request =
+            join::start(rig.host(&store), name, DeviceSystem::Linux, now, &store).expect("join");
+        request.send(now).expect("send");
+        let code = request.codes().expect("code").0.to_string();
+        let Approve::Compare(compare) =
+            approve::start(laptop.host(world), &mut laptop.session(world), &code).expect("approve")
+        else {
+            panic!("expected a request to compare");
+        };
+        compare
+            .codes_match()
+            .run(&mut laptop.replica(world), &mut laptop.session(world))
+            .expect("add");
+        let Poll::Answered(reply) = request.poll(Instant::now()).expect("poll") else {
+            panic!("expected a reply");
+        };
+        world.answer_instead(|_| Some(Reply::dropped()));
+        reply.codes_match().run(&store).expect_err("cut");
+    }
+
+    assert_waits_without_an_account(&mut rig, FlowKind::Joining);
+}
+
+fn assert_waits_without_an_account(rig: &mut Rig, kind: FlowKind) {
+    rig.world.honest_again();
+    let before = rig.world.requests();
+
+    rig.start();
+    rig.advance(secs(3600));
+
+    assert_eq!(rig.status(), Status::Off);
+    assert_eq!(rig.state().unfinished, [kind]);
+    assert_eq!(rig.world.requests(), before);
+}
+
+#[test]
+fn a_cut_approval_is_told_while_rounds_go_on() {
+    let (mut rig, _laptop, _) = member();
+    with_member(&rig, |host, replica, session| {
+        let new = Machine::default();
+        let now = Instant::now();
+        let name = DeviceName::new("phone").expect("name");
+        let copy = MemoryStore::default();
+        let mut request =
+            join::start(new.host(&rig.world), name, DeviceSystem::Linux, now, &copy).expect("join");
+        request.send(now).expect("send");
+        let code = request.codes().expect("code").0.to_string();
+        let Approve::Compare(compare) = approve::start(host, session, &code).expect("approve")
+        else {
+            panic!("expected a request to compare");
+        };
+        rig.world.answer_instead(|request| {
+            (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
+        });
+        compare
+            .codes_match()
+            .run(replica, session)
+            .expect_err("cut");
+    });
+    rig.world.honest_again();
+
+    rig.start();
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.state().unfinished, [FlowKind::Approval]);
+}
+
+#[test]
+fn a_rotation_that_could_not_finish_is_told_while_rounds_go_on() {
+    let (mut rig, _laptop, _) = member();
+    with_member(&rig, |host, replica, session| {
+        rotate::start(host, rotate::Scope::Account, replica, session).expect("start");
+    });
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path.ends_with("/entries"))
+            .then(|| Reply::error(422, "space_full"))
+    });
+
+    rig.start();
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.state().unfinished, [FlowKind::Rotation]);
     assert_eq!(rig.gate(), GateState::Open);
 }

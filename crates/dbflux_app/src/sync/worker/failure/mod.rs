@@ -5,7 +5,7 @@ use std::time::Duration;
 use dbflux_storage::error::StorageError;
 use dbflux_sync::RoundError;
 use dbflux_sync_client::{ApiError, FlowError, KeyringError, PullError, Remedy, StoreError};
-use dbflux_sync_client::{OpenError, Refusal};
+use dbflux_sync_client::{OpenError, Refusal, ServerFault};
 use dbflux_sync_protocol::SpaceId;
 
 use super::state::StoppedReason;
@@ -18,7 +18,12 @@ pub(super) enum Failure {
     /// The server does not answer, or another try can go better.
     Offline,
     /// The server answers with an error, perhaps with how long to wait.
-    Server(Option<Duration>),
+    Server {
+        wait: Option<Duration>,
+        status: Option<u16>,
+    },
+    /// The database of this device failed, and is tried again.
+    Storage,
     /// The copy changed under the replica, which is opened again.
     Reopen,
     Stop(StoppedReason),
@@ -60,7 +65,10 @@ impl From<StoreError> for Fault {
 
 impl From<StorageError> for Fault {
     fn from(error: StorageError) -> Self {
-        Self::stop(StoppedReason::Storage, error.to_string())
+        Self {
+            failure: of_storage(&error),
+            detail: error.to_string(),
+        }
     }
 }
 
@@ -95,7 +103,8 @@ fn of_flow(error: &FlowError) -> Failure {
         | FlowError::Pull(PullError::Store(error))
         | FlowError::Open(OpenError::Store(error)) => match error {
             StoreError::Changed => Failure::Reopen,
-            _ => Failure::Stop(StoppedReason::Storage),
+            StoreError::Failed(_) => Failure::Storage,
+            StoreError::Unreadable(_) => Failure::Stop(StoppedReason::Storage),
         },
         FlowError::Keyring(error) => Failure::Stop(StoppedReason::Keyring(*error)),
         FlowError::KeyringNotKept => Failure::Stop(StoppedReason::Keyring(KeyringError::Failed)),
@@ -117,13 +126,36 @@ fn of_flow(error: &FlowError) -> Failure {
     }
 }
 
+/// What cannot be read does not get better with another try.
+fn of_storage(error: &StorageError) -> Failure {
+    match error {
+        StorageError::TrackingNewerFormat { .. }
+        | StorageError::SyncStateNewerFormat { .. }
+        | StorageError::Data(_) => Failure::Stop(StoppedReason::Storage),
+        _ => Failure::Storage,
+    }
+}
+
 fn of_api(error: &ApiError) -> Failure {
     match error {
         ApiError::Network(_) | ApiError::SessionEnded | ApiError::PullFirst { .. } => {
             Failure::Offline
         }
-        ApiError::Wait { retry_after } => Failure::Server(*retry_after),
-        ApiError::Server(_) | ApiError::Refused(Refusal::SpaceFull) => Failure::Server(None),
+        ApiError::Wait {
+            retry_after,
+            status,
+        } => Failure::Server {
+            wait: *retry_after,
+            status: Some(*status),
+        },
+        ApiError::Server(ServerFault::Status(status)) => Failure::Server {
+            wait: None,
+            status: Some(*status),
+        },
+        ApiError::Server(_) | ApiError::Refused(Refusal::SpaceFull) => Failure::Server {
+            wait: None,
+            status: None,
+        },
         ApiError::LoginFailed | ApiError::Refused(_) | ApiError::Request => {
             Failure::Stop(StoppedReason::Refused)
         }

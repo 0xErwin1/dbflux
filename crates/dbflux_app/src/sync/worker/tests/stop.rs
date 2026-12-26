@@ -21,7 +21,6 @@ fn stop_does_not_wait_for_a_request_that_hangs() {
         database: rig.database.clone(),
         gate: rig.ui.sync_gate(),
         keyring: rig.keyring.clone(),
-        server: rig.world.origin(),
         device_name: "desk".to_owned(),
         audit: rig.audit.clone(),
         events: Box::new(move |event| {

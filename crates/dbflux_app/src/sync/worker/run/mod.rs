@@ -24,7 +24,7 @@ use super::{
     Request, WorkerConfig,
     failure::{Failure, Fault},
     schedule::{Schedule, Wake},
-    state::{Revocation, Status, SyncState},
+    state::{Revocation, Status, StoppedReason, SyncState},
 };
 
 pub(super) enum Message {
@@ -169,6 +169,7 @@ impl Runner {
         let done = match wake {
             Wake::Run => self.attempt(),
             Wake::Poll => self.poll(),
+            Wake::Look => self.look(),
         };
 
         if let Err(fault) = done {
@@ -197,6 +198,20 @@ impl Runner {
         Ok(())
     }
 
+    /// Asks everything again if another process wrote while sync is off.
+    fn look(&mut self) -> Result<(), Fault> {
+        self.schedule.looked(self.clock.now());
+        let Some(tracking) = &self.tracking else {
+            return Ok(());
+        };
+        if self.data_version == Some(tracking.data_version()?) {
+            return Ok(());
+        }
+        self.flows_due = true;
+
+        self.attempt()
+    }
+
     fn fail(&mut self, fault: Fault) {
         let now = self.clock.now();
         log::warn!("sync: {}", fault.detail);
@@ -207,16 +222,23 @@ impl Runner {
                 self.schedule.failed(now, None);
                 self.retrying(Status::Offline);
             }
-            Failure::Server(asked) => {
-                self.schedule.failed(now, asked);
-                self.retrying(Status::ServerError);
-                self.audit_once(Status::ServerError, &fault.detail);
+            Failure::Server { wait, status } => {
+                self.schedule.failed(now, wait);
+                self.retrying(Status::ServerError(status));
+                self.audit_once(Status::ServerError(status), &fault.detail);
             }
             Failure::Reopen => {
                 self.account = None;
                 self.schedule.failed(now, None);
             }
-            Failure::Stop(reason) => self.stop_rounds(Status::Stopped(reason), &fault.detail),
+            Failure::Storage => {
+                self.schedule.failed(now, None);
+                self.stop_rounds(Status::Stopped(StoppedReason::Storage), &fault.detail);
+            }
+            Failure::Stop(reason) => {
+                self.schedule.halt();
+                self.stop_rounds(Status::Stopped(reason), &fault.detail);
+            }
             Failure::Revoked => {
                 if let Err(fault) = self.leave_revoked() {
                     self.fail(fault);
@@ -227,7 +249,10 @@ impl Runner {
                 Ok(()) => self.schedule.ran(now, true, false),
                 Err(mut fault) => {
                     if matches!(fault.failure, Failure::RotationDue(_)) {
-                        fault.failure = Failure::Server(None);
+                        fault.failure = Failure::Server {
+                            wait: None,
+                            status: None,
+                        };
                     }
                     self.fail(fault);
                 }

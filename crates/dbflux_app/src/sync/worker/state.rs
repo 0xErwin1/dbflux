@@ -43,7 +43,8 @@ pub enum Status {
     /// The server does not answer. It is tried again.
     Offline,
     /// The server answers with an error. It is tried again.
-    ServerError,
+    /// With the HTTP status, if the answer had one that says it.
+    ServerError(Option<u16>),
     /// Nothing runs until the person asks.
     Stopped(StoppedReason),
     /// This device was revoked and left the account.

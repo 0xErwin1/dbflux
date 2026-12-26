@@ -10,7 +10,10 @@ fn answer(status: u16, code: &str) -> ApiError {
 
 #[test]
 fn each_code_says_what_to_do_next() {
-    let wait = ApiError::Wait { retry_after: None };
+    let wait = |status| ApiError::Wait {
+        retry_after: None,
+        status,
+    };
     let refused = ApiError::Refused;
     let cases = [
         (400, "malformed", refused(Refusal::Malformed)),
@@ -34,10 +37,10 @@ fn each_code_says_what_to_do_next() {
         (422, "rejected", refused(Refusal::Rejected)),
         (422, "space_full", refused(Refusal::SpaceFull)),
         (422, "account_full", refused(Refusal::AccountFull)),
-        (429, "too_many_requests", wait.clone()),
-        (500, "internal", wait.clone()),
-        (503, "database_unavailable", wait.clone()),
-        (503, "busy", wait),
+        (429, "too_many_requests", wait(429)),
+        (500, "internal", wait(500)),
+        (503, "database_unavailable", wait(503)),
+        (503, "busy", wait(503)),
     ];
 
     for (status, code, expected) in cases {
@@ -61,7 +64,10 @@ fn a_moved_head_carries_where_to_pull_to() {
             from_answer(409, None, body.as_bytes()),
             ApiError::PullFirst { moved, head }
         );
-        assert_eq!(answer(409, code), ApiError::Server(ServerFault::Unexpected));
+        assert_eq!(
+            answer(409, code),
+            ApiError::Server(ServerFault::Status(409))
+        );
     }
 }
 
@@ -91,13 +97,17 @@ fn the_lists_of_a_refusal_are_kept() {
 
 #[test]
 fn an_unknown_answer_is_a_fault_of_the_server() {
-    let fault = ApiError::Server(ServerFault::Unexpected);
+    let fault = |status| ApiError::Server(ServerFault::Status(status));
 
-    assert_eq!(answer(401, "some_new_code"), fault);
-    assert_eq!(answer(200, "session_required"), fault);
-    assert_eq!(answer(500, "session_required"), fault);
+    assert_eq!(answer(401, "some_new_code"), fault(401));
+    assert_eq!(answer(200, "session_required"), fault(200));
+    assert_eq!(answer(500, "session_required"), fault(500));
     for body in ["", "<html>nginx</html>", "[]", r#"{"error":5}"#] {
-        assert_eq!(from_answer(401, None, body.as_bytes()), fault, "{body}");
+        assert_eq!(
+            from_answer(401, None, body.as_bytes()),
+            fault(401),
+            "{body}"
+        );
     }
     assert_eq!(
         from_answer(302, None, b""),
@@ -108,7 +118,7 @@ fn an_unknown_answer_is_a_fault_of_the_server() {
 #[test]
 fn retry_after_is_read_and_bounded() {
     let waits = |header| match from_answer(429, header, br#"{"error":"too_many_requests"}"#) {
-        ApiError::Wait { retry_after } => retry_after,
+        ApiError::Wait { retry_after, .. } => retry_after,
         other => panic!("{other}"),
     };
 
@@ -131,5 +141,15 @@ fn no_error_repeats_what_the_server_sent() {
         let error = from_answer(422, None, body.as_bytes());
 
         assert!(!format!("{error} {error:?}").contains(secret));
+    }
+}
+
+#[test]
+fn an_answer_the_api_does_not_name_keeps_its_status() {
+    for (status, body) in [(502, "a proxy"), (409, r#"{"error":"unheard_of"}"#)] {
+        assert_eq!(
+            from_answer(status, None, body.as_bytes()),
+            ApiError::Server(ServerFault::Status(status))
+        );
     }
 }

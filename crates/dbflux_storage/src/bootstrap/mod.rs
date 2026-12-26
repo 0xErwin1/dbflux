@@ -474,6 +474,12 @@ impl StorageRuntime {
         Ok(ChangeTracking::new(self.open_dbflux_db()?))
     }
 
+    /// Whether sync has anything saved in this database. It takes no lock and
+    /// writes nothing.
+    pub fn has_sync_state(&self) -> Result<bool, StorageError> {
+        crate::sync_state::has_tables(&self.dbflux_db)
+    }
+
     /// The gate that the repositories of saved queries and snippets of this
     /// runtime ask before a write. The sync engine sets it.
     pub fn sync_gate(&self) -> SyncGate {
