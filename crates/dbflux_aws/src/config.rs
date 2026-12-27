@@ -1029,15 +1029,30 @@ fn write_temp(temp_path: &Path, content: &str, mode: u32) -> Result<(), io::Erro
 }
 
 /// Atomically replaces `path` keeping its mode, with no backup: for a caller
-/// that only ever adds to the file, or takes its own addition back. The caller
-/// holds [`aws_config_lock`].
-pub(crate) fn replace_without_backup(path: &Path, content: &str) -> Result<(), io::Error> {
-    replace_owned_by(path, content, owner_of(path))
+/// that takes its own addition back. Nothing is replaced unless the file still
+/// holds `read`. The caller holds [`aws_config_lock`].
+pub(crate) fn replace_without_backup(
+    path: &Path,
+    content: &str,
+    read: &[u8],
+) -> Result<(), io::Error> {
+    replace_owned_by(path, content, owner_of(path), Some(read))
+}
+
+/// Fails unless the file still holds `read`.
+pub(crate) fn unchanged(path: &Path, read: &[u8]) -> Result<(), io::Error> {
+    if fs::read(path)? == read {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "another program changed the AWS config while it was being restored, so the added \
+         sections remain in it",
+    ))
 }
 
 /// The user and group of the file, or `None` when it cannot be read or the
 /// platform has none.
-fn owner_of(path: &Path) -> Option<(u32, u32)> {
+pub(crate) fn owner_of(path: &Path) -> Option<(u32, u32)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1052,14 +1067,37 @@ fn owner_of(path: &Path) -> Option<(u32, u32)> {
     }
 }
 
-/// [`replace_without_backup`] for a file that belongs to `owner`. The rename
-/// gives the file the owner of the new one, so it happens only when that is the
-/// same.
+/// [`replace_without_backup`] for a file that belongs to `owner`.
 pub(crate) fn replace_owned_by(
     path: &Path,
     content: &str,
     owner: Option<(u32, u32)>,
+    read: Option<&[u8]>,
 ) -> Result<(), io::Error> {
+    let temp_path = temporary_beside(path, content, owner)?;
+    let written = read
+        .map_or(Ok(()), |read| unchanged(path, read))
+        .and_then(|()| fs::rename(&temp_path, path));
+    if written.is_err() {
+        remove_temporary(&temp_path);
+    }
+    written
+}
+
+/// Fails unless a new file beside `path` can be made and gets `owner`, which
+/// is what rewriting `path` by rename needs.
+pub(crate) fn check_replaceable(path: &Path, owner: Option<(u32, u32)>) -> Result<(), io::Error> {
+    remove_temporary(&temporary_beside(path, "", owner)?);
+    Ok(())
+}
+
+/// A rename gives the file the owner of the new one, so the temporary file has
+/// to get the same.
+fn temporary_beside(
+    path: &Path,
+    content: &str,
+    owner: Option<(u32, u32)>,
+) -> Result<PathBuf, io::Error> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
@@ -1074,15 +1112,23 @@ pub(crate) fn replace_owned_by(
                 "it belongs to another user or group, which replacing it would change",
             ));
         }
-        fs::rename(&temp_path, path)
+        Ok(())
     });
-    if written.is_err()
-        && let Err(error) = fs::remove_file(&temp_path)
+    match written {
+        Ok(()) => Ok(temp_path),
+        Err(error) => {
+            remove_temporary(&temp_path);
+            Err(error)
+        }
+    }
+}
+
+fn remove_temporary(temp_path: &Path) {
+    if let Err(error) = fs::remove_file(temp_path)
         && error.kind() != io::ErrorKind::NotFound
     {
         log::warn!("a temporary AWS config file could not be removed: {error}");
     }
-    written
 }
 
 /// Replaces or appends a `[NAME]` section block in a credentials-file string.

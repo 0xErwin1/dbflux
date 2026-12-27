@@ -471,8 +471,25 @@ async fn two_copies_at_once_lose_no_write_and_never_share_a_free_name() {
         );
     }
     assert_eq!(written.matches("[sso-session ").count(), 1, "{written}");
-    bound_auth(&harness, &left).await;
-    bound_auth(&harness, &right).await;
+    for (reply, account_id) in [(&left, "111122223333"), (&right, "444455556666")] {
+        let name = reply["auth_profile_name"]
+            .as_str()
+            .expect("a name")
+            .to_string();
+        assert_eq!(
+            bound_auth(&harness, reply).await,
+            (name.clone(), name),
+            "{reply}"
+        );
+        assert_eq!(
+            listed_fields(&harness, reply)
+                .await
+                .get("sso_account_id")
+                .map(String::as_str),
+            Some(account_id),
+            "{reply}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -987,13 +1004,17 @@ async fn a_connection_with_its_own_static_key_keeps_it() {
     };
     let harness = daemon().await;
     let mut peer = harness.full_peer().await;
-    let mut copies: Vec<Value> = static_key_configs(Some("FAKEACCESSKEY"))
-        .into_iter()
-        .map(copy_of)
-        .collect();
+    let secret = json!({"field": "password", "value": "fake-key"});
+    let mut copies: Vec<Value> = Vec::new();
+    for config in static_key_configs(Some("FAKEACCESSKEY")) {
+        let mut with_secret = copy_of(config);
+        with_secret["secrets"] = json!([secret]);
+        copies.push(with_secret);
+    }
     for config in static_key_configs(None) {
         let mut by_secret = copy_of(config);
-        by_secret["secrets"] = json!([{"field": "access_key_id", "value": "FAKEACCESSKEY"}]);
+        by_secret["secrets"] =
+            json!([{"field": "access_key_id", "value": "FAKEACCESSKEY"}, secret]);
         copies.push(by_secret);
     }
 
@@ -1049,4 +1070,58 @@ async fn a_quoted_header_takes_its_name() {
         written.lines().any(|line| line == "[sso-session corp-2]"),
         "{written}"
     );
+}
+
+#[tokio::test]
+async fn an_access_key_setting_the_driver_does_not_read_keeps_no_exception() {
+    let Some(_home) =
+        isolated_home("an_access_key_setting_the_driver_does_not_read_keeps_no_exception")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+
+    for config in static_key_configs(None) {
+        let mut op = copy_of(config);
+        op["profile"]["connection_settings"] = json!({"access_key_id": "FAKEACCESSKEY"});
+
+        let reply = copy(&mut peer, op).await;
+
+        let stored = stored_config(&harness, &reply).await;
+        let settings = stored
+            .as_object()
+            .and_then(|object| object.values().next())
+            .expect("the variant");
+        assert_eq!(settings["profile"], "dev", "{stored}");
+    }
+}
+
+#[tokio::test]
+async fn an_access_key_without_its_secret_refuses_the_copy() {
+    let Some(home) = isolated_home("an_access_key_without_its_secret_refuses_the_copy") else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    let mut copies: Vec<Value> = static_key_configs(Some("FAKEACCESSKEY"))
+        .into_iter()
+        .map(copy_of)
+        .collect();
+    for config in static_key_configs(None) {
+        let mut by_secret = copy_of(config);
+        by_secret["secrets"] = json!([{"field": "access_key_id", "value": "FAKEACCESSKEY"}]);
+        copies.push(by_secret);
+    }
+
+    for op in copies {
+        let reply = copy(&mut peer, op).await;
+
+        assert_eq!(reply["code"], "invalid_profile", "{reply}");
+        let message = reply["message"].as_str().expect("a message");
+        assert!(message.contains("secret"), "{message}");
+        assert!(!message.contains("FAKEACCESSKEY"), "{message}");
+    }
+    assert!(!config_path(&home).exists());
+    assert_eq!(copied_rows(&harness).await, 0);
 }

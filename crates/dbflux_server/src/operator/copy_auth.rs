@@ -176,8 +176,9 @@ mod placing {
             let unwritable = |error: serde_json::Error| {
                 format!("the copied connection could not be rebound to the auth profile: {error}")
             };
-            let mut values = driver.extract_values(&connection.config);
-            values.extend(connection.connection_settings.clone().unwrap_or_default());
+            // What the driver reads at connect: its config, and the settings
+            // it declares. Any other stored setting signs nothing in.
+            let mut values = driver.extract_profile_values(connection);
             // What the connect path will patch over the config.
             values.extend(connection.value_refs.iter().map(|(field, value_ref)| {
                 let value = match value_ref {
@@ -229,6 +230,17 @@ mod placing {
                     filled.insert(field.id.clone(), name.to_string());
                     if driver.build_config(&values).is_ok() && driver.build_config(&filled).is_err()
                     {
+                        // Without its secret the driver would sign in with
+                        // the daemon's default credentials.
+                        if !connection.value_refs.contains_key("password") {
+                            return Err(
+                                "the connection has its own access key and no secret for it, so \
+                                 it would not sign in with its auth profile; save the secret on \
+                                 the desktop or remove the access key, and copy the connection \
+                                 again"
+                                    .to_string(),
+                            );
+                        }
                         continue;
                     }
                 }

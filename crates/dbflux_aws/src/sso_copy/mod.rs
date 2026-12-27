@@ -2,14 +2,16 @@
 //! user's `~/.aws/config`, by appending only: no byte that is there changes.
 //!
 //! The decision (reuse, or add under a free name) and the write happen in one
-//! critical section of the config writer, so two callers cannot pick the same
-//! name or lose each other's section. A profile is accepted only when the
-//! SDK's parser, which reads it at connect time, and the one DBFlux lists
-//! profiles with both read exactly the copied values.
+//! critical section of the config writer, so two callers in this process
+//! cannot pick the same name. Another program is not held back by it, so the
+//! sections are appended in one write and the file is read back: a profile is
+//! accepted only when each added section is there once, and the SDK's parser,
+//! which reads it at connect time, and the one DBFlux lists profiles with
+//! both read exactly the copied values.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use aws_config::profile::ProfileSet;
@@ -17,8 +19,8 @@ use uuid::Uuid;
 
 use crate::auth::AwsSsoAuthProvider;
 use crate::config::{
-    aws_config_lock, config_file_path, credentials_file_path, parse_aws_config_str,
-    replace_without_backup,
+    aws_config_lock, check_replaceable, config_file_path, credentials_file_path, owner_of,
+    parse_aws_config_str, replace_without_backup, unchanged,
 };
 
 const MAX_NAME: usize = 128;
@@ -220,56 +222,147 @@ pub struct PlacedSsoProfile {
 pub struct ConfigUndo {
     /// The file that was written, with symlinks followed.
     path: PathBuf,
-    /// `None` when there was no config file.
-    previous: Option<String>,
-    written: String,
+    /// Whether the write made the file.
+    created: bool,
+    /// The bytes the write added at the end of the file.
+    appended: Vec<u8>,
 }
 
 impl ConfigUndo {
-    /// Restores the file byte for byte. When something else changed it since,
-    /// only the appended sections are removed, and it is an error when they
-    /// cannot be removed without changing what another program wrote.
+    /// Removes the appended sections and nothing else. It is an error when
+    /// they cannot be removed without changing what another program wrote,
+    /// which includes a change made while they are being removed.
     pub fn undo(&self) -> io::Result<()> {
         let _guard = aws_config_lock()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let Some(current) = read_if_present(&self.path)? else {
-            return Ok(());
+        self.take_back()
+    }
+
+    /// [`Self::undo`] for a caller that holds the config lock.
+    fn take_back(&self) -> io::Result<()> {
+        let current = match fs::read(&self.path) {
+            Ok(current) => current,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
         };
-        if current == self.written {
-            return match &self.previous {
-                Some(previous) => replace_without_backup(&self.path, previous),
-                None => fs::remove_file(&self.path),
-            };
+
+        // Cutting our bytes off the end keeps the file, and a file another
+        // program has meanwhile put in its place is left alone.
+        if current.ends_with(&self.appended) {
+            let kept = current.len() - self.appended.len();
+            if self.created && kept == 0 {
+                unchanged(&self.path, &current)?;
+                return fs::remove_file(&self.path);
+            }
+            return truncate_if_unchanged(&self.path, &current, kept);
         }
 
-        let previous = self.previous.as_deref().unwrap_or_default();
-        let appended = self.written.strip_prefix(previous).unwrap_or(&self.written);
-        match current.split_once(appended) {
-            Some((before, after)) if starts_a_section(after) => {
-                let mut kept = before.to_string();
-                if !after.is_empty() && !kept.is_empty() && !kept.ends_with('\n') {
-                    kept.push('\n');
-                }
-                kept.push_str(after);
-                replace_without_backup(&self.path, &kept)
+        let text = String::from_utf8_lossy(&current);
+        let appended = String::from_utf8_lossy(&self.appended);
+        if let Ok(exact) = std::str::from_utf8(&current)
+            && let Some((before, after)) = exact.split_once(appended.as_ref())
+            && starts_a_section(after)
+        {
+            let mut kept = before.to_string();
+            if !after.is_empty() && !kept.is_empty() && !kept.ends_with('\n') {
+                kept.push('\n');
             }
-            _ => {
-                let remains = appended
-                    .lines()
-                    .filter(|line| line.starts_with('['))
-                    .any(|header| current.lines().any(|line| line.trim() == header));
-                if remains {
-                    Err(io::Error::other(
-                        "another program edited the AWS config, so the added sections remain \
-                         in it",
-                    ))
-                } else {
-                    Ok(())
-                }
-            }
+            kept.push_str(after);
+            return replace_without_backup(&self.path, &kept, &current);
+        }
+
+        let left = section_names(&text);
+        let remains = text.contains(appended.as_ref())
+            || section_names(&appended)
+                .iter()
+                .any(|name| left.contains(name));
+        if remains {
+            Err(io::Error::other(
+                "another program edited the AWS config, so the added sections remain in it",
+            ))
+        } else {
+            Ok(())
         }
     }
+}
+
+/// Appends `sections` to `target`, which `path` leads to and which held
+/// `previous` when it was read. The file is opened for appending and written
+/// once, so nothing another program wrote meanwhile is written over.
+fn append_sections(
+    path: &Path,
+    target: &Path,
+    previous: Option<&str>,
+    sections: &str,
+) -> io::Result<ConfigUndo> {
+    if let Some(directory) = path.parent() {
+        create_private_directory(directory)?;
+    }
+    // Taking the sections back may need a rewrite that keeps the owner.
+    check_replaceable(target, owner_of(target))?;
+
+    let mut options = fs::OpenOptions::new();
+    options.append(true);
+    if previous.is_none() {
+        options.create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let mut file = options.open(target)?;
+
+    // The leading line break also ends a line another program left open.
+    let separator = match previous {
+        Some(previous) if !previous.is_empty() && !previous.ends_with('\n') => "\n\n",
+        _ => "\n",
+    };
+    let mut undo = ConfigUndo {
+        path: target.to_path_buf(),
+        created: previous.is_none(),
+        appended: format!("{separator}{sections}").into_bytes(),
+    };
+    let (count, result) = match file.write(&undo.appended) {
+        Ok(count) if count == undo.appended.len() => (count, file.sync_all()),
+        Ok(count) => (
+            count,
+            Err(io::Error::other(
+                "only part of the sections could be written",
+            )),
+        ),
+        Err(error) => (0, Err(error)),
+    };
+    let Err(error) = result else {
+        return Ok(undo);
+    };
+    undo.appended.truncate(count);
+    match undo.take_back() {
+        Ok(()) => Err(error),
+        Err(failure) => Err(io::Error::other(format!("{error}; and {failure}"))),
+    }
+}
+
+/// Whether each section of `sections` is in `current` exactly once, however
+/// its header is spelled.
+fn added_once(current: &str, sections: &str) -> bool {
+    let present = section_names(current);
+    section_names(sections)
+        .iter()
+        .all(|added| present.iter().filter(|name| *name == added).count() == 1)
+}
+
+fn section_names(config: &str) -> Vec<String> {
+    headers_of(config, "")
+        .into_iter()
+        .map(|header| header.text)
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Cuts `path` to `length`, unless it no longer holds `read`.
+fn truncate_if_unchanged(path: &Path, read: &[u8], length: usize) -> io::Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    unchanged(path, read)?;
+    file.set_len(length as u64)
 }
 
 /// Whether what follows the appended text stays where it is without it.
@@ -302,50 +395,57 @@ pub fn place_sso_profile(spec: &SsoProfileSpec) -> Result<PlacedSsoProfile, Stri
             .unwrap_or_else(|poison| poison.into_inner());
         let target = resolve_links(&path).map_err(unreadable)?;
         let previous = read_if_present(&target).map_err(unreadable)?;
-        let existing = previous.clone().unwrap_or_default();
-        let (name, updated) = plan(&existing, spec)?;
-        let undo = match updated {
-            None => None,
-            Some(written) => {
-                write_config(&path, &target, &written).map_err(|error| {
+        let (name, sections) = plan(previous.as_deref().unwrap_or_default(), spec)?;
+        let undo = sections
+            .map(|sections| {
+                append_sections(&path, &target, previous.as_deref(), &sections).map_err(|error| {
                     format!(
                         "the AWS config at {} is not writable by this daemon: {error}",
                         target.display()
                     )
-                })?;
-                Some(ConfigUndo {
-                    path: target,
-                    previous,
-                    written,
                 })
-            }
-        };
+            })
+            .transpose()?;
         (name, undo)
     };
 
     // The added profile has to pass the same judgement as a reused one.
-    if let Some(undo) = &undo {
-        let checked = load_config().and_then(|sections| {
-            accepts(&sections, &undo.written, &name, spec)?
-                .then_some(())
-                .ok_or_else(|| {
-                    format!(
-                        "the AWS config of this machine does not read the added profile \
-                         '{name}' back as it was copied"
-                    )
-                })
-        });
-        if let Err(error) = checked {
-            undo.undo()
-                .map_err(|failure| format!("{error}; and {failure}"))?;
-            return Err(error);
-        }
+    if let Some(undo) = &undo
+        && let Err(error) = read_back(&path, undo, &name, spec)
+    {
+        undo.undo()
+            .map_err(|failure| format!("{error}; and {failure}"))?;
+        return Err(error);
     }
     Ok(PlacedSsoProfile {
         profile_id: dbflux_core::auth::aws_profile_uuid("aws-sso", &name),
         name,
         undo,
     })
+}
+
+/// Reads the config again after the write, as `path` leads to it now, so a
+/// file another program put in its place or edited is judged as it is.
+fn read_back(
+    path: &Path,
+    undo: &ConfigUndo,
+    name: &str,
+    spec: &SsoProfileSpec,
+) -> Result<(), String> {
+    let current = resolve_links(path)
+        .and_then(|target| read_if_present(&target))
+        .map_err(|error| format!("the AWS config cannot be read: {error}"))?
+        .unwrap_or_default();
+    let sections = load_config()?;
+    if added_once(&current, &String::from_utf8_lossy(&undo.appended))
+        && accepts(&sections, &current, name, spec)?
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "the AWS config of this machine does not read the added profile '{name}' back as it was \
+         copied"
+    ))
 }
 
 /// The file a write to `path` has to change, so a symlinked config stays one.
@@ -376,20 +476,7 @@ fn read_if_present(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn write_config(path: &Path, target: &Path, contents: &str) -> io::Result<()> {
-    if let Some(directory) = path.parent() {
-        create_private_directory(directory)?;
-    }
-    // A rename replaces a read-only file in a writable directory.
-    if let Err(error) = fs::OpenOptions::new().write(true).open(target)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error);
-    }
-    replace_without_backup(target, contents)
-}
-
-/// The name the profile has after this call, and the new file content when
+/// The name the profile has after this call, and the sections to append when
 /// something has to be written.
 fn plan(existing: &str, spec: &SsoProfileSpec) -> Result<(String, Option<String>), String> {
     let sections = load_config()?;
@@ -413,7 +500,7 @@ fn plan(existing: &str, spec: &SsoProfileSpec) -> Result<(String, Option<String>
         }
     };
 
-    let mut content = existing.to_string();
+    let mut content = String::new();
     let session = spec.session.as_deref().map(|wanted| {
         let mut number = 1;
         loop {
@@ -461,9 +548,6 @@ fn plan(existing: &str, spec: &SsoProfileSpec) -> Result<(String, Option<String>
 
 fn append_section(content: &mut String, header: &str, fields: &[(&str, &str)]) {
     if !content.is_empty() {
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
         content.push('\n');
     }
     content.push_str(&format!("[{header}]\n"));

@@ -766,20 +766,25 @@ puts it. `copy_profile` takes one more optional field, from a client that declar
   `endpoint_url`, `services`, `use_fips_endpoint`, `use_dualstack_endpoint`, a
   nested block that sets an endpoint, and the like) never means the same.
 - **Added.** Otherwise the daemon appends `[profile <name>]`, and its
-  `[sso-session <name>]` when it has one, to `~/.aws/config`. It only appends: no
-  byte already in the file changes, so it makes no backup. A name any header of
-  either AWS file uses, whatever its case or spacing, is taken, and the copy gets
-  the first free `<name>-2`, `<name>-3`. A symlinked config stays a link and its
-  target is written. A config that belongs to another user or group refuses the
-  copy. A new directory and file are private to the daemon's user.
+  `[sso-session <name>]` when it has one, to `~/.aws/config`. It only appends, in
+  one write: no byte already in the file changes, so it makes no backup. Then it
+  reads the file back, and refuses the copy when an added section is missing, is
+  there twice or does not read as copied. A name any header of either AWS file
+  uses, whatever its case or spacing, is taken, and the copy gets the first free
+  `<name>-2`, `<name>-3`. A symlinked config stays a link and its target is
+  written. A config that cannot be written, one that belongs to another user or
+  group, or one in a directory the daemon cannot write refuses the copy. A new
+  directory and file are private to the daemon's user.
 - **Bound.** The copied connection references the daemon's own id for that profile.
   Every driver setting that names an AWS profile (the profile field of the AWS
   drivers, `awsProfile` in a PostgreSQL RDS IAM URI) gets its name. A connection
-  that signs with its own access key keeps it, and its profile field stays empty.
-  The copy is refused when a setting names a different profile, matched with exact
-  case, or when a value reference or a sent value is named like the driver's
-  profile field. A session still needs a signed-in SSO token (see
-  [AWS drivers](#aws-drivers)).
+  that signs with its own access key keeps it, and its profile field stays empty;
+  without the secret for that key the copy is refused, because it would sign in
+  with the daemon's default credentials. A setting the driver does not read when it
+  connects does not count as a key. The copy is refused when a setting names a
+  different profile, matched with exact case, or when a value reference or a sent
+  value is named like the driver's profile field. A session still needs a signed-in
+  SSO token (see [AWS drivers](#aws-drivers)).
 - **Refused.** The name `default` (rename the profile on the desktop), a field other
   than the ones above, an over-long value, or one that would not read back exactly
   (a line break, whitespace, a leading `#` or `;`) refuses the copy with
@@ -789,7 +794,11 @@ puts it. `copy_profile` takes one more optional field, from a client that declar
 - **Audit and undo.** The copy's row names the auth profile and says whether it was
   added or reused. A copy that fails, or whose row cannot be written, takes back
   what it appended. When another program has edited the file so that this cannot be
-  done safely, the reply and an audit row say that the sections remain.
+  done safely, the reply and an audit row say that the sections remain. A section
+  another program has renamed is not recognised. A program that does not wait for
+  the daemon can still lose an edit, or the added sections, if it writes in the
+  instant between the daemon's last read and its removal of them, or rewrites the
+  file from a copy it read earlier.
 
 A client that did not declare the capability and sends the field gets
 `not_supported`, and a daemon without the capability is never sent it.
