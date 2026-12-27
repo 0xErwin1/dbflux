@@ -47,8 +47,13 @@ impl<S: CopyStore> Run<'_, S> {
             // What is chosen next is built on this version and on no other,
             // whatever is followed before it is sent.
             let built_on = self.choice_version;
-            let Next::Write(chosen) = self.next_choice(account, collection, choice)? else {
-                return Ok(());
+            let chosen = match self.next_choice(account, collection, choice)? {
+                Next::Write(chosen) => chosen,
+                // An earlier choice of this device, whose answer was lost,
+                // could still be stored and undo this one. Writing what the
+                // account says already takes its place in the feed.
+                Next::Done if self.choice_is_open()? => account,
+                Next::Done => return Ok(()),
             };
             // A device deletes what it has read, so it reads all there is
             // before the choice takes its place in the feed.

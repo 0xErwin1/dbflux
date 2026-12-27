@@ -281,3 +281,50 @@ fn a_choice_written_while_an_accept_read_it_is_read_again() {
         accepted.unwrap_or_else(|error| panic!("accept, read {number}: {error:?}"));
     }
 }
+
+/// The first choice is sent and its answer is lost. The account still says what
+/// is asked for next, which is no reason to do nothing: the first could be
+/// stored after it.
+#[test]
+fn a_choice_whose_answer_was_lost_does_not_win_over_the_next_one() {
+    for (first, next) in [
+        (Choice::OffAndDelete, Choice::On),
+        (Choice::Off, Choice::On),
+        (Choice::OffAndDelete, Choice::Off),
+    ] {
+        let (world, mut laptop, phone) = synced();
+        never_arrives(&world);
+        laptop.set(&world, SNIPPET, first).expect_err("lost");
+        world.honest_again();
+        let lost = world.commit_bodies().pop().expect("commit");
+
+        laptop.set(&world, SNIPPET, next).expect("next");
+        let late = world.store_late(&lost);
+        laptop.sync(&world);
+
+        let context = format!("{first:?} then {next:?}");
+        assert!(!late, "{context}");
+        assert_eq!(laptop.open_commits(), 0, "{context}");
+        assert_eq!(
+            live(&world, &phone, SNIPPET, &["s1", "s2"]).len(),
+            2,
+            "{context}"
+        );
+        let on = next == Choice::On;
+        assert_eq!(
+            laptop.enabled(),
+            [(QUERY, true), (SNIPPET, true)][..1 + usize::from(on)]
+        );
+    }
+}
+
+/// Turning on what is on writes nothing while no choice of this device is open.
+#[test]
+fn a_choice_the_account_has_already_sends_nothing() {
+    let (world, mut laptop, _phone) = synced();
+    let before = world.commit_bodies().len();
+
+    laptop.set(&world, SNIPPET, Choice::On).expect("on");
+
+    assert_eq!(world.commit_bodies().len(), before);
+}

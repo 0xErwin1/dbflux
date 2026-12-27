@@ -66,6 +66,16 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(())
     }
 
+    /// Whether a choice of this device was sent and may still be stored.
+    pub(super) fn choice_is_open(&self) -> Result<bool, RoundError> {
+        let sent = self.tracking.sent()?;
+
+        Ok(sent
+            .iter()
+            .filter_map(|sent| serde_json::from_str::<SavedCommit>(&sent.commit).ok())
+            .any(|saved| saved.preferences.is_some()))
+    }
+
     /// Saves a choice this device made, with what it turns off here, in one
     /// write. A kind it turns off with deletion stays on: that says it is being
     /// deleted.
