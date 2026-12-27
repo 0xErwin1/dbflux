@@ -4668,6 +4668,7 @@ dependencies = [
  "dbflux_ssh",
  "dbflux_storage",
  "dbflux_sync_client",
+ "dbflux_sync_protocol",
  "dbflux_ui_base",
  "dirs 6.0.0",
  "gpui",

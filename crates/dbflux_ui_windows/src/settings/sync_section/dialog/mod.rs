@@ -10,13 +10,17 @@ use dbflux_app::sync::worker::{
 use dbflux_components::composites::PopoverState;
 use dbflux_components::controls::InputState;
 use dbflux_components::modals::ModalFocus;
-use dbflux_ui_base::sync::{self, SyncHandle, SyncNews, Words};
+use dbflux_ui_base::sync::{self, DeviceId, SyncHandle, SyncNews, Words};
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Subscription, Window};
 
-use super::report_failure;
-use screen::{AskForm, ChangeForm, CreateForm, RecoverForm, Screen, secret_of, spaced, text_of};
+use super::{report_failure, report_line};
+use screen::{
+    AskForm, ChangeForm, CreateForm, RecoverForm, RevokeForm, Screen, secret_of, spaced, text_of,
+};
 
+mod devices;
+mod remove;
 mod render;
 mod screen;
 #[cfg(test)]
@@ -30,15 +34,27 @@ pub(super) enum DialogKind {
     Create,
     Recover,
     Change,
+    Join,
+    Approve,
+    /// `None` for a revocation that was not finished.
+    Revoke(Option<DeviceId>),
+    TurnOff,
 }
 
 impl DialogKind {
-    fn flow(self) -> FlowKind {
-        match self {
+    /// What the worker calls a flow of this kind that was not finished.
+    fn flow(self) -> Option<FlowKind> {
+        let kind = match self {
             Self::Create => FlowKind::Creating,
             Self::Recover => FlowKind::Recovering,
             Self::Change => FlowKind::ChangingWords,
-        }
+            Self::Join => FlowKind::Joining,
+            Self::Approve => FlowKind::Approval,
+            Self::Revoke(_) => FlowKind::Revocation,
+            Self::TurnOff => return None,
+        };
+
+        Some(kind)
     }
 }
 
@@ -70,12 +86,25 @@ pub(in crate::settings) struct FlowDialog {
     /// Kept to draw them again: neither is secret.
     server: String,
     name: String,
+    /// "They are different" was answered.
+    differed: bool,
+    /// The name of the device that is revoked, if it is known.
+    target: Option<String>,
+    /// The decision is being taken back.
+    cancelling: bool,
+    /// The name of the device that asked to be added.
+    compared: Option<String>,
     focus: ModalFocus,
     cancel_focus: FocusHandle,
     focus_next: bool,
     title_help: Entity<PopoverState>,
     invite_help: Entity<PopoverState>,
     seen_help: Entity<PopoverState>,
+    check_help: Entity<PopoverState>,
+    wipe_help: Entity<PopoverState>,
+    keys_help: Entity<PopoverState>,
+    delete_help: Entity<PopoverState>,
+    differ_help: Entity<PopoverState>,
     fields: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -122,18 +151,29 @@ impl FlowDialog {
             continuing,
             server: String::new(),
             name: sync::default_device_name(),
+            differed: false,
+            compared: None,
+            target: None,
+            cancelling: false,
             focus: ModalFocus::new(cx),
             cancel_focus: cx.focus_handle(),
             focus_next: true,
             title_help: cx.new(PopoverState::help),
             invite_help: cx.new(PopoverState::help),
             seen_help: cx.new(PopoverState::help),
+            check_help: cx.new(PopoverState::help),
+            wipe_help: cx.new(PopoverState::help),
+            keys_help: cx.new(PopoverState::help),
+            delete_help: cx.new(PopoverState::help),
+            differ_help: cx.new(PopoverState::help),
             fields: Vec::new(),
             _subscriptions: subscriptions,
         };
 
-        if continuing {
-            dialog.open_flow(Request::Continue(kind.flow()), window, cx);
+        if matches!(kind, DialogKind::Revoke(_) | DialogKind::TurnOff) {
+            dialog.open_removal(window, cx);
+        } else if let Some(flow) = kind.flow().filter(|_| continuing) {
+            dialog.open_flow(Request::Continue(flow), window, cx);
         } else {
             dialog.show_form(window, cx);
         }
@@ -157,6 +197,13 @@ impl FlowDialog {
     fn show_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut fields = Vec::new();
         let screen = match self.kind {
+            DialogKind::Join => self.join_form(&mut fields, window, cx),
+            DialogKind::Approve => self.code_form(&mut fields, window, cx),
+            DialogKind::Revoke(_) => Screen::Revoke(RevokeForm::default()),
+            DialogKind::TurnOff => Screen::TurnOff {
+                delete: false,
+                anyway: false,
+            },
             DialogKind::Create => Screen::Create(self.create_form(true, &mut fields, window, cx)),
             DialogKind::Recover => {
                 let account = [
@@ -222,6 +269,31 @@ impl FlowDialog {
         cx.notify();
     }
 
+    /// A wrong number of words is not said any more once they are edited.
+    fn words_edited(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.reason, Some(Reason::WordCount(_))) {
+            self.reason = None;
+        }
+        cx.notify();
+    }
+
+    /// Says how many words there are if a phrase has another number, and
+    /// whether it did.
+    fn refuses_the_count(&mut self, cx: &mut Context<Self>) -> bool {
+        let words = match &self.screen {
+            Screen::Recover(form) => &form.words,
+            Screen::Change(form) => &form.words,
+            _ => return false,
+        };
+        let Some(count) = screen::wrong_count(words, cx) else {
+            return false;
+        };
+        self.reason = Some(Reason::WordCount(count));
+        cx.notify();
+
+        true
+    }
+
     fn send(
         &mut self,
         request: Request,
@@ -242,6 +314,7 @@ impl FlowDialog {
     fn open_flow(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         self.reason = None;
         self.ended = None;
+        self.differed = false;
         self.working = false;
         self.alive = false;
         self.closed_by_worker = false;
@@ -264,12 +337,19 @@ impl FlowDialog {
     }
 
     fn can_act(&self, cx: &gpui::App) -> bool {
-        !self.is_busy() && self.reason != Some(Reason::InviteInvalid) && self.screen.is_filled(cx)
+        // A revocation is decided on what the worker asks.
+        let unasked =
+            matches!(&self.screen, Screen::Revoke(form) if !form.asked) && self.reason.is_none();
+
+        !self.is_busy()
+            && !unasked
+            && self.reason != Some(Reason::InviteInvalid)
+            && self.screen.is_filled(cx)
     }
 
     /// The main button, and Enter.
     fn act(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_act(cx) {
+        if !self.can_act(cx) || self.refuses_the_count(cx) {
             return;
         }
 
@@ -331,7 +411,12 @@ impl FlowDialog {
                 self.step(Step::AskedWords(words), window, cx);
             }
             Screen::Waiting if self.alive => self.step(Step::TryAgain, window, cx),
-            Screen::Waiting => self.open_flow(Request::Continue(self.kind.flow()), window, cx),
+            Screen::Waiting => {
+                if let Some(flow) = self.kind.flow() {
+                    self.open_flow(Request::Continue(flow), window, cx);
+                }
+            }
+            Screen::Revoke(_) | Screen::TurnOff { .. } => self.act_on_removal(window, cx),
             Screen::Unconfirmed => self.step(Step::TryAgain, window, cx),
             Screen::LoseKeys => self.step(Step::GiveUpKeys, window, cx),
             Screen::Outcome(Words::Neither) => {
@@ -339,6 +424,11 @@ impl FlowDialog {
                 self.close(window, cx);
             }
             Screen::Outcome(_) => self.close(window, cx),
+            Screen::Join { .. } | Screen::Code(_) | Screen::Added { .. } | Screen::Ended { .. } => {
+                self.act_on_devices(window, cx)
+            }
+            // Nothing but its own buttons answer those.
+            Screen::JoinCode { .. } | Screen::Compare { .. } => {}
         }
     }
 
@@ -385,19 +475,29 @@ impl FlowDialog {
         cx.notify();
     }
 
-    fn copy_words(&mut self, cx: &mut Context<Self>) {
-        let Screen::Words { words, copied } = &mut self.screen else {
+    /// Copies the words or the code that is shown.
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let (Screen::Words {
+            words: text,
+            copied,
+        }
+        | Screen::JoinCode {
+            code: text, copied, ..
+        }) = &mut self.screen
+        else {
             return;
         };
         // gpui cannot mark what it puts on the clipboard as sensitive.
-        cx.write_to_clipboard(ClipboardItem::new_string(words.expose().to_owned()));
+        cx.write_to_clipboard(ClipboardItem::new_string(text.expose().to_owned()));
         *copied = true;
 
         let timer = cx.background_executor().timer(COPIED_FOR);
         cx.spawn(async move |this, cx| {
             timer.await;
             let shown = this.update(cx, |this, cx| {
-                if let Screen::Words { copied, .. } = &mut this.screen {
+                if let Screen::Words { copied, .. } | Screen::JoinCode { copied, .. } =
+                    &mut this.screen
+                {
                     *copied = false;
                     cx.notify();
                 }
@@ -472,6 +572,12 @@ impl FlowDialog {
                 };
                 self.set_screen(Screen::Recover(form), window, cx);
             }
+            FlowStep::Revoking { added, .. } => self.ask_about(added, cx),
+            FlowStep::LoseKeys(_) if matches!(self.screen, Screen::Revoke(_)) => {
+                if let Screen::Revoke(form) = &mut self.screen {
+                    form.keys_lost = true;
+                }
+            }
             FlowStep::LoseKeys(_) => {
                 self.working = false;
                 self.fields.clear();
@@ -482,26 +588,72 @@ impl FlowDialog {
                 self.set_screen(Screen::Outcome(*words), window, cx);
             }
             FlowStep::Ended(reason) => self.ended = Some(reason.clone()),
-            FlowStep::Closed => {
-                self.alive = false;
-                self.closed_by_worker = true;
-                // With a request under way, its answer says how it ended.
-                if self.pending.is_none() {
-                    if self.ended.is_some() {
-                        report_failure(cx);
-                    }
-                    if !matches!(self.screen, Screen::Outcome(_)) {
-                        self.close(window, cx);
-                    }
-                }
+            FlowStep::Closed => self.follow_close(window, cx),
+            FlowStep::JoinCode { code, check, until } => {
+                self.show_join_code(code.clone(), check.clone(), *until, window, cx);
+            }
+            FlowStep::JoinCompare { check } => {
+                let screen = Screen::Compare {
+                    check: check.clone(),
+                    device: None,
+                };
+                self.set_screen(screen, window, cx);
+            }
+            FlowStep::Compare {
+                name,
+                system,
+                check,
+            } => {
+                self.compared = Some(name.clone());
+                let screen = Screen::Compare {
+                    check: check.clone(),
+                    device: Some((name.clone(), *system)),
+                };
+                self.set_screen(screen, window, cx);
+            }
+            FlowStep::Added { check, .. } => {
+                let screen = Screen::Added {
+                    check: check.clone(),
+                };
+                self.set_screen(screen, window, cx);
             }
             // Of the flows of other dialogs.
             _ => {}
         }
     }
 
+    fn follow_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.alive = false;
+        self.closed_by_worker = true;
+        // With a request under way, its answer says how it ended.
+        if self.pending.is_some() {
+            return;
+        }
+        if self.adds_a_device()
+            && let Some(reason) = self.ended.take()
+        {
+            self.ended_screen(&reason, window, cx);
+            return;
+        }
+        if self.ended.is_some() {
+            report_failure(cx);
+        }
+        if !matches!(self.screen, Screen::Outcome(_)) {
+            self.close(window, cx);
+        }
+    }
+
     fn answered(&mut self, answer: &Answer, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.kind, DialogKind::Revoke(_) | DialogKind::TurnOff) {
+            self.answered_removal(answer, window, cx);
+            return;
+        }
+
         let reason = match answer {
+            Answer::Done if self.closed_by_worker && self.differed => {
+                self.show_differ(window, cx);
+                return;
+            }
             Answer::Done => {
                 let stays = matches!(self.screen, Screen::Outcome(words) if words != Words::New);
                 if self.closed_by_worker && !stays {
@@ -515,6 +667,11 @@ impl FlowDialog {
             }
             Answer::Failed(reason) => reason.clone(),
         };
+
+        if self.adds_a_device() {
+            self.failed_to_add(reason, window, cx);
+            return;
+        }
 
         // The flow is over, so the form it started from is what is left.
         if std::mem::take(&mut self.closed_by_worker) {

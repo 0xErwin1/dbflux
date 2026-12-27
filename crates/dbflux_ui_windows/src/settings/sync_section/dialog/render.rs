@@ -13,13 +13,15 @@ use gpui::*;
 use gpui_component::ActiveTheme;
 use gpui_component::input::{Textarea, TextareaState};
 
-use super::screen::{AskForm, ChangeForm, CreateForm, RecoverForm, Screen};
+use super::screen::{AskForm, ChangeForm, CreateForm, RecoverForm, Retry, Screen};
 use super::{DialogKind, FlowDialog};
 
 /// Where the artboards put what went wrong.
 enum Problem {
     Invite(String),
     Words(String),
+    Server(String),
+    Name(String),
     Banner(String),
 }
 
@@ -49,6 +51,20 @@ impl FlowDialog {
             (Reason::InviteInvalid, Screen::Create(_)) => {
                 Problem::Invite(text("sync.dialog.invite_invalid"))
             }
+            (
+                Reason::ServerAddress,
+                Screen::Create(_) | Screen::Recover(_) | Screen::Join { .. },
+            ) => Problem::Server(text("sync.dialog.server_invalid")),
+            (Reason::DeviceName, Screen::Create(_) | Screen::Recover(_) | Screen::Join { .. }) => {
+                Problem::Name(text("sync.dialog.name_long"))
+            }
+            (Reason::WordCount(count), Screen::Recover(_) | Screen::Change(_)) => {
+                Problem::Words(dbflux_i18n::t!("sync.dialog.word_count", n = count))
+            }
+            (
+                Reason::BadCode | Reason::NoRequest | Reason::NotThisCode | Reason::Expired { .. },
+                Screen::Code(_),
+            ) => Problem::Invite(text("sync.dialog.no_request")),
             (Reason::UnknownWords(positions), Screen::Recover(_) | Screen::Change(_)) => {
                 let first = positions.first().copied().unwrap_or_default();
                 Problem::Words(dbflux_i18n::t!("sync.dialog.unknown_word", n = first))
@@ -71,10 +87,42 @@ impl FlowDialog {
                 lost(self.kind == DialogKind::Create)
             }
             (Reason::Offline, Screen::Recover(_)) => lost(false),
-            _ => Problem::Banner(text("sync.state.server_error")),
+            (Reason::Offline, Screen::Revoke(_)) => {
+                Problem::Banner(self.revoke_failed("sync.dialog.revoke_unreachable"))
+            }
+            (Reason::Offline, Screen::TurnOff { .. }) => {
+                Problem::Banner(text("sync.dialog.turn_off_unreachable"))
+            }
+            _ => Problem::Banner(self.general(reason)),
         };
 
         Some(problem)
+    }
+
+    /// A failure no artboard names: what the server answered, or what was not
+    /// done.
+    pub(super) fn general(&self, reason: &Reason) -> String {
+        if let Reason::Server(Some(status)) = reason {
+            return dbflux_i18n::t!("sync.state.server_answered", status = status);
+        }
+
+        dbflux_i18n::t!(match self.kind {
+            DialogKind::Create => "sync.dialog.failed_create",
+            DialogKind::Recover => "sync.dialog.failed_recover",
+            DialogKind::Change => "sync.dialog.failed_change",
+            DialogKind::Join => "sync.dialog.failed_join",
+            DialogKind::Approve => "sync.dialog.failed_approve",
+            DialogKind::Revoke(_) => return self.revoke_failed("sync.dialog.failed_revoke"),
+            DialogKind::TurnOff => "sync.dialog.failed_turn_off",
+        })
+    }
+
+    /// A line about the device that is revoked, which may have no name here.
+    fn revoke_failed(&self, key: &str) -> String {
+        match &self.target {
+            Some(device) => dbflux_i18n::t!(key, device = device),
+            None => dbflux_i18n::t!(format!("{key}_unnamed").as_str()),
+        }
     }
 
     /// Whether the main button offers the same again.
@@ -86,6 +134,11 @@ impl FlowDialog {
     fn title(&self) -> (String, AppIcon) {
         let change = self.kind == DialogKind::Change;
         let key = match &self.screen {
+            Screen::JoinCode { .. } => "sync.dialog.code_title",
+            Screen::Compare { .. } => "sync.dialog.compare_title",
+            Screen::Added { .. } => "sync.dialog.added_title",
+            Screen::Ended { .. } if self.kind == DialogKind::Join => "sync.dialog.failed_join",
+            Screen::Ended { .. } => "sync.dialog.failed_approve",
             Screen::Words { .. } if change => "sync.dialog.new_words_title",
             Screen::Words { .. } => "sync.dialog.words_title",
             Screen::Ask(_) if change => "sync.dialog.check_new_title",
@@ -94,9 +147,21 @@ impl FlowDialog {
                 DialogKind::Create => "sync.dialog.create_title",
                 DialogKind::Recover => "sync.turn_on.recover",
                 DialogKind::Change => "sync.dialog.change_title",
+                DialogKind::Join => "sync.dialog.join_title",
+                DialogKind::Approve => "sync.dialog.add_title",
+                DialogKind::Revoke(_) => "sync.unfinished.revocation",
+                DialogKind::TurnOff => "sync.dialog.turn_off_title",
             },
         };
         let icon = match &self.screen {
+            Screen::Revoke(_) => AppIcon::Trash2,
+            Screen::TurnOff { .. } => AppIcon::CircleSlash,
+            Screen::Ended { .. } => AppIcon::TriangleAlert,
+            Screen::Compare { .. } => AppIcon::Shield,
+            Screen::Added { .. } => AppIcon::CircleCheck,
+            Screen::JoinCode { .. } => AppIcon::KeyRound,
+            _ if self.kind == DialogKind::Join => AppIcon::RefreshCcw,
+            _ if self.kind == DialogKind::Approve => AppIcon::Plus,
             Screen::Unconfirmed | Screen::Outcome(Words::Neither) => AppIcon::TriangleAlert,
             _ if self.kind == DialogKind::Create
                 && matches!(self.screen, Screen::Create(_) | Screen::Waiting) =>
@@ -106,7 +171,14 @@ impl FlowDialog {
             _ => AppIcon::KeyRound,
         };
 
-        (dbflux_i18n::t!(key), icon)
+        let title = match (&self.screen, &self.target) {
+            (Screen::Revoke(_), Some(device)) => {
+                dbflux_i18n::t!("sync.dialog.revoke_title", device = device)
+            }
+            _ => dbflux_i18n::t!(key),
+        };
+
+        (title, icon)
     }
 
     /// The main button: its label, its icon and what it says while busy.
@@ -128,18 +200,56 @@ impl FlowDialog {
                 ("sync.dialog.turn_off_here", Some(AppIcon::CircleSlash))
             }
             Screen::Outcome(_) => ("sync.action.close", Some(AppIcon::Check)),
+            Screen::Join { .. } => ("sync.dialog.get_code", Some(AppIcon::ArrowRight)),
+            Screen::Code(_) => ("sync.action.continue", Some(AppIcon::ArrowRight)),
+            Screen::Added { .. } => ("sync.dialog.done", Some(AppIcon::Check)),
+            Screen::Ended {
+                retry: Retry::NewCode,
+                ..
+            } => ("sync.dialog.new_code", Some(AppIcon::RefreshCcw)),
+            Screen::Ended { .. } => ("sync.dialog.try_again", Some(AppIcon::RefreshCcw)),
+            Screen::Revoke(form) => {
+                let label = if form.keys_lost {
+                    "sync.dialog.revoke_anyway"
+                } else if self.reason.is_some() {
+                    "sync.dialog.try_again"
+                } else {
+                    "sync.dialog.revoke"
+                };
+                (label, Some(AppIcon::Trash2))
+            }
+            Screen::TurnOff { anyway, .. } => {
+                let label = if *anyway {
+                    "sync.dialog.turn_off_anyway"
+                } else {
+                    "sync.dialog.turn_off"
+                };
+                (label, Some(AppIcon::CircleSlash))
+            }
+            // Those have no main button.
+            Screen::JoinCode { .. } | Screen::Compare { .. } => ("sync.dialog.match", None),
         };
         let busy = match &self.screen {
             Screen::Create(form) if !form.fixed => "sync.dialog.checking",
             Screen::Change(_) | Screen::Words { .. } => "sync.dialog.checking",
+            Screen::Join { .. } => "sync.dialog.sending",
+            // Until it is decided, the worker is only asking.
+            Screen::Revoke(form) if form.decided => "sync.dialog.revoking",
+            Screen::Revoke(_) => "sync.dialog.revoke",
+            Screen::TurnOff { .. } => "sync.dialog.turning_off",
+            Screen::Code(_) => "sync.dialog.checking",
             _ => match self.kind {
+                DialogKind::Join | DialogKind::Approve => "sync.dialog.adding",
+                DialogKind::Revoke(_) => "sync.dialog.revoking",
+                DialogKind::TurnOff => "sync.dialog.turning_off",
                 DialogKind::Create => "sync.dialog.creating",
                 DialogKind::Recover => "sync.dialog.recovering",
                 DialogKind::Change => "sync.dialog.changing",
             },
         };
 
-        if self.offers_retry() {
+        let removes = matches!(self.screen, Screen::Revoke(_) | Screen::TurnOff { .. });
+        if self.offers_retry() && !removes {
             let icon = if matches!(self.screen, Screen::Recover(_)) {
                 AppIcon::Check
             } else {
@@ -153,12 +263,19 @@ impl FlowDialog {
 
     fn cancel_label(&self) -> Option<&'static str> {
         let under_way = self.is_busy()
-            && matches!(
-                self.screen,
-                Screen::Ask(_) | Screen::Recover(_) | Screen::Unconfirmed | Screen::Waiting
-            );
+            && match &self.screen {
+                Screen::Revoke(form) => form.decided,
+                Screen::Ask(_)
+                | Screen::Recover(_)
+                | Screen::Unconfirmed
+                | Screen::Waiting
+                | Screen::TurnOff { .. } => true,
+                _ => false,
+            };
 
         match &self.screen {
+            Screen::Added { .. } => None,
+            Screen::Ended { .. } if self.kind == DialogKind::Approve => Some("sync.action.close"),
             Screen::Outcome(Words::Neither) => Some("sync.action.close"),
             Screen::Outcome(_) => None,
             _ if under_way => Some("sync.action.close"),
@@ -168,6 +285,9 @@ impl FlowDialog {
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> Div {
+        if matches!(self.screen, Screen::Compare { .. }) {
+            return self.question_footer(cx);
+        }
         let (label, icon, busy) = self.main_action();
         let cancel = self.cancel_label().map(|key| {
             Button::new("sync-cancel", dbflux_i18n::t!(key))
@@ -176,7 +296,7 @@ impl FlowDialog {
                     shortcut_label(ContextId::Modal, Command::Cancel),
                     Button::kbd,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))
         });
         let start_over = (self.kind == DialogKind::Recover
             && self.reason == Some(Reason::OtherWords))
@@ -193,7 +313,10 @@ impl FlowDialog {
             dbflux_i18n::t!(if self.is_busy() { busy } else { label }),
         )
         .map(|button| match self.screen {
-            Screen::LoseKeys | Screen::Outcome(Words::Neither) => button.danger(),
+            Screen::LoseKeys
+            | Screen::Outcome(Words::Neither)
+            | Screen::Revoke(_)
+            | Screen::TurnOff { .. } => button.danger(),
             _ => button.primary(),
         })
         .disabled(!self.can_act(cx))
@@ -213,11 +336,26 @@ impl FlowDialog {
             .gap(ModalMetrics::FOOTER_GAP)
             .children(start_over)
             .children(cancel)
-            .child(main)
+            .children(
+                (!matches!(
+                    self.screen,
+                    Screen::JoinCode { .. }
+                        | Screen::Ended {
+                            retry: Retry::None,
+                            ..
+                        }
+                ))
+                .then_some(main),
+            )
     }
 
     fn body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let problem = self.problem();
+        let (server, name) = match &problem {
+            Some(Problem::Server(text)) => (Some(text.clone()), None),
+            Some(Problem::Name(text)) => (None, Some(text.clone())),
+            _ => (None, None),
+        };
         let (invite, words) = match &problem {
             Some(Problem::Invite(text)) => (Some(text.clone()), None),
             Some(Problem::Words(text)) => (None, Some(text.clone())),
@@ -225,8 +363,31 @@ impl FlowDialog {
         };
         let body = div().flex().flex_col().gap(Spacing::MD);
         let body = match &self.screen {
-            Screen::Create(form) => body.children(self.create_fields(form, invite, cx)),
-            Screen::Recover(form) => body.children(self.recover_fields(form, words, window, cx)),
+            Screen::Join {
+                server: input,
+                name: device,
+            } => body.children(self.join_fields(input, device, [server, name], cx)),
+            Screen::Code(code) => body.child(self.code_field(code, invite, cx)),
+            Screen::JoinCode {
+                code,
+                check,
+                deadline,
+                copied,
+                ..
+            } => body.children(self.join_code(code, check, *deadline, *copied, cx)),
+            Screen::Compare { check, device } => {
+                body.children(self.question(check, device.as_ref(), cx))
+            }
+            Screen::Added { check } => body.children(self.added(check, cx)),
+            Screen::Revoke(form) => body.children(self.revoke_body(form, cx)),
+            Screen::TurnOff { delete, .. } => body.children(self.turn_off_body(*delete, cx)),
+            Screen::Ended { message, .. } => body.child(Self::danger(message.clone())),
+            Screen::Create(form) => {
+                body.children(self.create_fields(form, [server, invite, name], cx))
+            }
+            Screen::Recover(form) => {
+                body.children(self.recover_fields(form, [server, words, name], window, cx))
+            }
             Screen::Change(form) => body.children(self.change_fields(form, words, window, cx)),
             Screen::Words { words, copied } => body
                 .child(self.copy_button(*copied, cx))
@@ -260,20 +421,20 @@ impl FlowDialog {
         body.children(banner)
     }
 
-    fn danger(text: String) -> AnyElement {
+    pub(super) fn danger(text: String) -> AnyElement {
         BannerBlock::new(BannerVariant::Danger, text)
             .id("sync-dialog-banner")
             .into_any_element()
     }
 
-    fn warning(id: &'static str, key: &str) -> AnyElement {
+    pub(super) fn warning(id: &'static str, key: &str) -> AnyElement {
         BannerBlock::new(BannerVariant::Warning, dbflux_i18n::t!(key))
             .id(id)
             .default_icon(AppIcon::Shield)
             .into_any_element()
     }
 
-    fn label(key: &str, adornment: Option<AnyElement>, cx: &App) -> Div {
+    pub(super) fn label(key: &str, adornment: Option<AnyElement>, cx: &App) -> Div {
         div()
             .flex()
             .items_center()
@@ -284,7 +445,7 @@ impl FlowDialog {
             .children(adornment)
     }
 
-    fn field(label: Div, control: impl IntoElement) -> AnyElement {
+    pub(super) fn field(label: Div, control: impl IntoElement) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -297,12 +458,14 @@ impl FlowDialog {
     fn create_fields(
         &self,
         form: &CreateForm,
-        invite_error: Option<String>,
+        [server_error, invite_error, name_error]: [Option<String>; 3],
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let server = form.server.as_ref().map(|server| {
             let input = Input::new(server)
                 .id("sync-server")
+                .error(server_error)
+                .caption_icon(AppIcon::CircleAlert)
                 .aria_label(dbflux_i18n::t!("sync.dialog.server"))
                 .disabled(form.fixed)
                 .prefix(Icon::new(AppIcon::Server).size(ui(14.0)));
@@ -326,6 +489,8 @@ impl FlowDialog {
         let name = form.name.as_ref().map(|name| {
             let input = Input::new(name)
                 .id("sync-name")
+                .error(name_error)
+                .caption_icon(AppIcon::CircleAlert)
                 .aria_label(dbflux_i18n::t!("sync.dialog.device_name"))
                 .disabled(form.fixed);
             Self::field(Self::label("sync.dialog.device_name", None, cx), input)
@@ -351,7 +516,7 @@ impl FlowDialog {
     fn recover_fields(
         &self,
         form: &RecoverForm,
-        words_error: Option<String>,
+        [server_error, words_error, name_error]: [Option<String>; 3],
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -359,13 +524,27 @@ impl FlowDialog {
         let mut fields = Vec::new();
 
         if let Some([server, email, name]) = &form.account {
-            for (input, id, key, icon) in [
-                (server, "sync-server", "sync.dialog.server", true),
-                (email, "sync-email", "sync.dialog.email", false),
-                (name, "sync-name", "sync.dialog.device_name", false),
+            for (input, id, key, icon, error) in [
+                (
+                    server,
+                    "sync-server",
+                    "sync.dialog.server",
+                    true,
+                    server_error,
+                ),
+                (email, "sync-email", "sync.dialog.email", false, None),
+                (
+                    name,
+                    "sync-name",
+                    "sync.dialog.device_name",
+                    false,
+                    name_error,
+                ),
             ] {
                 let input = Input::new(input)
                     .id(id)
+                    .error(error)
+                    .caption_icon(AppIcon::CircleAlert)
                     .aria_label(dbflux_i18n::t!(key))
                     .disabled(fixed)
                     .when(icon, |input| {
@@ -531,7 +710,7 @@ impl FlowDialog {
                 .secondary()
                 .icon(icon)
                 .icon_only()
-                .on_click(cx.listener(|this, _, _, cx| this.copy_words(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
         )
     }
 
@@ -596,7 +775,10 @@ impl Render for FlowDialog {
         if std::mem::take(&mut self.focus_next) {
             let target = match self.screen {
                 // What gives keys up is never where the keyboard starts.
-                Screen::LoseKeys => Some(self.cancel_focus.clone()),
+                Screen::LoseKeys
+                | Screen::Compare { .. }
+                | Screen::Revoke(_)
+                | Screen::TurnOff { .. } => Some(self.cancel_focus.clone()),
                 _ => self.screen.first_field(cx),
             };
             self.focus.focus(target.as_ref(), window, cx);
@@ -605,12 +787,21 @@ impl Render for FlowDialog {
         let (title, icon) = self.title();
         let danger = matches!(
             self.screen,
-            Screen::Unconfirmed | Screen::Outcome(Words::Neither)
+            Screen::Unconfirmed
+                | Screen::Outcome(Words::Neither)
+                | Screen::Ended { .. }
+                | Screen::Revoke(_)
+                | Screen::TurnOff { .. }
         );
         // Enter runs the main action, but never one that gives something up.
         let confirms = !matches!(
             self.screen,
-            Screen::LoseKeys | Screen::Outcome(Words::Neither)
+            Screen::LoseKeys
+                | Screen::Outcome(Words::Neither)
+                | Screen::JoinCode { .. }
+                | Screen::Compare { .. }
+                | Screen::Revoke(_)
+                | Screen::TurnOff { .. }
         );
         let close = cx.entity().downgrade();
         let confirm = cx.entity().downgrade();
@@ -630,12 +821,15 @@ impl Render for FlowDialog {
             .body(self.body(window, cx))
             .footer(self.footer(cx))
             .on_close(move |window, cx| {
-                if let Err(error) = close.update(cx, |this, cx| this.close(window, cx)) {
+                if let Err(error) = close.update(cx, |this, cx| this.dismiss(window, cx)) {
                     log::debug!("sync: the dialog was gone: {error}");
                 }
             });
         if let Some(extra) = self.title_extra() {
             modal = modal.header_extra(extra);
+        }
+        if !self.screen.is_first_form() {
+            modal = modal.keep_on_backdrop_click();
         }
         if confirms {
             modal = modal

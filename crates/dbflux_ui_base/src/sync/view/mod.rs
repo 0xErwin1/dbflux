@@ -427,6 +427,24 @@ fn notice_banners(input: &ViewInput<'_>, index: usize, told: &Waiting) -> Vec<Sy
         Waiting::Account(Notice::KeysNotOpened { .. }) => {
             vec![dbflux_i18n::t!("sync.told.keys_not_opened")]
         }
+        Waiting::Account(Notice::AddedMeanwhile { device_id, .. }) => {
+            let device = device_name(input, *device_id);
+            vec![dbflux_i18n::t!(
+                "sync.told.added_meanwhile",
+                device = device
+            )]
+        }
+        Waiting::Account(Notice::RevocationLeft { device_id, .. }) => {
+            let device = device_name(input, *device_id);
+            vec![dbflux_i18n::t!(
+                "sync.told.revocation_left",
+                device = device
+            )]
+        }
+        Waiting::Account(Notice::ApprovalLeft { device_id, .. }) => {
+            let device = device_name(input, *device_id);
+            vec![dbflux_i18n::t!("sync.told.approval_left", device = device)]
+        }
         // The state says it for as long as it holds.
         Waiting::Account(Notice::Revoked { .. }) => Vec::new(),
     };

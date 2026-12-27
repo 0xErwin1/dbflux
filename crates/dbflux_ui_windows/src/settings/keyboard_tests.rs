@@ -1044,6 +1044,50 @@ pub(super) const SYNC_DIALOG_SURFACE: dbflux_ui_base::keyboard_coverage::Surface
         contexts: &[ContextId::Modal],
         entries: &[
             (
+                "sync-different",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-match",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-copy-code",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-check-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-new-check-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-wipe",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-wipe-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-also-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-keys-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-delete-local",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-delete-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
                 "sync-primary",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),

@@ -37,6 +37,7 @@ gpui = { workspace = true, features = ["test-support"] }
 dbflux_components = { workspace = true, features = ["test-support"] }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }
 dbflux_sync_client = { workspace = true, features = ["test-support"] }
+dbflux_sync_protocol.workspace = true
 
 [features]
 telemetry = ["dbflux_app/telemetry"]

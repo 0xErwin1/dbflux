@@ -40,7 +40,7 @@ pub use dbflux_sync::KindState;
 pub use dbflux_sync_client::{
     KeyringError, Notice as AccountNotice, flow::change::Words, flow::leave::RevokedBy,
 };
-pub use dbflux_sync_protocol::{DeviceId, Signer};
+pub use dbflux_sync_protocol::{DeviceId, DeviceSystem, Signer};
 pub use view::{
     SectionView, StatusItem, SyncAction, SyncBanner, SyncTone, ViewInput, added_label, kind_label,
     last_seen_label, section_view, short_id, status_item,

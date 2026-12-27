@@ -233,6 +233,7 @@ pub struct Modal {
     key_context: Option<SharedString>,
     defer_keys: bool,
     block_scroll: bool,
+    keep_on_backdrop: bool,
     cut: Pixels,
     fill: Option<Hsla>,
     border: Option<Hsla>,
@@ -262,6 +263,7 @@ impl Modal {
             key_context: None,
             defer_keys: false,
             block_scroll: false,
+            keep_on_backdrop: false,
             cut: ChamferCut::MODAL,
             fill: None,
             border: None,
@@ -354,6 +356,13 @@ impl Modal {
     /// click and Escape. Without it the modal draws no close button.
     pub fn on_close(mut self, f: impl Fn(&mut Window, &mut App) + Send + Sync + 'static) -> Self {
         self.on_close = Some(Arc::new(f));
+        self
+    }
+
+    /// A click on the backdrop does nothing, for a dialog whose content would
+    /// be lost with it. Escape and the close button still cancel.
+    pub fn keep_on_backdrop_click(mut self) -> Self {
+        self.keep_on_backdrop = true;
         self
     }
 
@@ -693,7 +702,7 @@ impl RenderOnce for Modal {
             );
         }
 
-        let close_for_backdrop = close_handler.clone();
+        let close_for_backdrop = close_handler.clone().filter(|_| !self.keep_on_backdrop);
         let close_for_keys = close_handler;
         let confirm_for_keys: Option<Rc<ConfirmHandler>> = self.on_confirm.map(Rc::new);
         let confirm_enabled = self.confirm_enabled;
@@ -1232,6 +1241,52 @@ mod tests {
         setup.click(backdrop.origin + point(px(2.0), px(2.0)));
 
         assert_eq!(setup.events(), ["cancel"]);
+    }
+
+    struct Kept {
+        focus: FocusHandle,
+        cancels: Arc<Mutex<usize>>,
+    }
+
+    impl Render for Kept {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let cancels = self.cancels.clone();
+            div().size_full().child(
+                Modal::new("Kept")
+                    .focus_handle(&self.focus)
+                    .keep_on_backdrop_click()
+                    .on_close(move |_, _| *cancels.lock().expect("cancels") += 1),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_modal_that_keeps_on_a_backdrop_click_still_closes_with_its_button(
+        cx: &mut TestAppContext,
+    ) {
+        let _ = setup(cx, true);
+        let cancels = Arc::new(Mutex::new(0));
+        let (_view, window) = cx.add_window_view({
+            let cancels = cancels.clone();
+            move |_, cx| Kept {
+                focus: cx.focus_handle(),
+                cancels,
+            }
+        });
+        let capture = Arc::new(FrameCapture::default());
+        window.update(|window, _| window.observe_frames(&capture));
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let bounds = |id: &str| capture.bounds_of(id).expect("drawn");
+
+        let outside = bounds(MODAL_BACKDROP_ID).origin + point(px(2.0), px(2.0));
+        window.simulate_click(outside, Modifiers::default());
+        window.run_until_parked();
+        assert_eq!(*cancels.lock().expect("cancels"), 0);
+
+        window.simulate_click(bounds(MODAL_CLOSE_ID).center(), Modifiers::default());
+        window.run_until_parked();
+        assert_eq!(*cancels.lock().expect("cancels"), 1);
     }
 
     #[gpui::test]

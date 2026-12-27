@@ -612,3 +612,36 @@ fn devices_show_a_short_id_and_how_long_ago_they_were_seen() {
     assert_eq!(seen(60, false), "1 h ago");
     assert_eq!(seen(34 * 24 * 60, false), "34 d ago");
 }
+
+#[test]
+fn the_three_newer_notices_name_their_device() {
+    use dbflux_sync_client::Notice;
+
+    let account_id = AccountId::new(uuid::Uuid::from_bytes([9; 16]));
+    let got = told(&[
+        Waiting::Account(Notice::AddedMeanwhile {
+            account_id,
+            device_id: device(2),
+        }),
+        Waiting::Account(Notice::RevocationLeft {
+            account_id,
+            device_id: device(3),
+        }),
+        Waiting::Account(Notice::ApprovalLeft {
+            account_id,
+            device_id: device(4),
+        }),
+    ]);
+    let titles: Vec<&str> = got.iter().map(|(title, _)| title.as_str()).collect();
+
+    assert_eq!(
+        titles,
+        [
+            "0202-0202 was added by the device you revoked. Revoke it if you do not recognize it.",
+            "0303-0303 may still be in the account: revoke it from another device.",
+            "0404-0404 may be in your account. Revoke it from another device if you do not \
+             recognize it.",
+        ]
+    );
+    assert_eq!(got[1].1, [SyncAction::Dismiss(1)]);
+}

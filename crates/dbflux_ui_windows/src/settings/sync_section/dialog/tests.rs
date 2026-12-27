@@ -25,24 +25,24 @@ fn phrase() -> String {
 }
 
 impl Rig<'_> {
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         self.window.run_until_parked();
         self.window.update(|window, _| window.refresh());
         self.window.run_until_parked();
     }
 
-    fn press(&mut self, keys: &str) {
+    pub(super) fn press(&mut self, keys: &str) {
         self.window.simulate_keystrokes(keys);
         self.settle();
     }
 
-    fn type_into(&mut self, id: &str, text: &str) {
+    pub(super) fn type_into(&mut self, id: &str, text: &str) {
         self.click(id);
         self.window.simulate_input(text);
         self.settle();
     }
 
-    fn paste_into(&mut self, id: &str, text: &str) {
+    pub(super) fn paste_into(&mut self, id: &str, text: &str) {
         self.window
             .update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned())));
         self.click(id);
@@ -50,7 +50,7 @@ impl Rig<'_> {
     }
 
     /// The text drawn inside the element `id`.
-    fn text_of(&mut self, capture: &Arc<FrameCapture>, id: &str) -> String {
+    pub(super) fn text_of(&mut self, capture: &Arc<FrameCapture>, id: &str) -> String {
         self.settle();
         let frame = capture.frame(self.window);
         frame
@@ -61,7 +61,7 @@ impl Rig<'_> {
     }
 
     /// Everything a tool that reads the window gets.
-    fn exposed(&mut self, capture: &Arc<FrameCapture>) -> String {
+    pub(super) fn exposed(&mut self, capture: &Arc<FrameCapture>) -> String {
         self.settle();
         let frame = capture.frame(self.window);
         frame
@@ -78,34 +78,34 @@ impl Rig<'_> {
             .collect()
     }
 
-    fn open_from(&mut self, button: &str) {
+    pub(super) fn open_from(&mut self, button: &str) {
         self.click(button);
         self.settle();
     }
 
-    fn last_id(&mut self) -> RequestId {
+    pub(super) fn last_id(&mut self) -> RequestId {
         self.window
             .update(|_, cx| self.sync.read(cx).sent().last().expect("a request").0)
     }
 
-    fn flow(&mut self, flow: RequestId, step: FlowStep) {
+    pub(super) fn flow(&mut self, flow: RequestId, step: FlowStep) {
         self.tell(SyncEvent::Flow(flow, step));
         self.settle();
     }
 
-    fn answer(&mut self, request: RequestId, answer: Answer) {
+    pub(super) fn answer(&mut self, request: RequestId, answer: Answer) {
         self.tell(SyncEvent::Answer(request, answer));
         self.settle();
     }
 
     /// The flow and the answer of a request that failed and can be run again.
-    fn working(&mut self, flow: RequestId, request: RequestId, reason: Reason) {
+    pub(super) fn working(&mut self, flow: RequestId, request: RequestId, reason: Reason) {
         self.flow(flow, FlowStep::Working);
         self.answer(request, Answer::Failed(reason));
     }
 
     /// Every field is gone or holds nothing.
-    fn all_empty(
+    pub(super) fn all_empty(
         &mut self,
         fields: &[gpui::WeakEntity<gpui_component::input::InputState>],
     ) -> bool {
@@ -119,7 +119,7 @@ impl Rig<'_> {
     }
 
     /// Enter on whatever has the focus: a button clicks on the key up.
-    fn enter_on_focused(&mut self) {
+    pub(super) fn enter_on_focused(&mut self) {
         let keystroke = gpui::Keystroke::parse("enter").expect("keystroke");
         self.window.simulate_event(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
@@ -130,7 +130,7 @@ impl Rig<'_> {
         self.settle();
     }
 
-    fn open_now(&mut self) -> bool {
+    pub(super) fn open_now(&mut self) -> bool {
         self.settle();
         self.drawn("sync-dialog")
     }
@@ -325,7 +325,7 @@ fn the_words_are_shown_copied_and_asked_back(cx: &mut TestAppContext) {
     assert!(!rig.open_now(), "success closes without a message");
 }
 
-fn answer_again(rig: &mut Rig<'_>) -> RequestId {
+pub(super) fn answer_again(rig: &mut Rig<'_>) -> RequestId {
     rig.click("sync-primary");
     rig.settle();
     rig.last_id()
@@ -388,7 +388,7 @@ fn a_server_that_is_not_reached_and_other_failures_are_one_banner(cx: &mut TestA
     rig.answer(again, Answer::Failed(Reason::Server(Some(503))));
     assert_eq!(
         rig.text_of(&capture, "sync-dialog-banner"),
-        "Could not sync"
+        "The server answered 503."
     );
     assert!(rig.open_now());
 }
@@ -790,8 +790,8 @@ fn how_a_change_ends_stays_on_the_screen_unless_it_was_made(cx: &mut TestAppCont
     );
     rig.click("sync-turn-off-here");
     rig.settle();
-    assert!(!rig.open_now());
     assert_eq!(rig.requested(), Some(SyncDialog::TurnOff));
+    rig.assert_drawn(&["sync-delete-local"], &["sync-turn-off-here"]);
 }
 
 #[gpui::test]
@@ -871,7 +871,7 @@ impl dbflux_sync_client::Keyring for MemoryRing {
 }
 
 /// The section over the real worker, whose server is a double.
-fn open_live(cx: &mut TestAppContext) -> Rig<'_> {
+pub(super) fn open_live(cx: &mut TestAppContext) -> Rig<'_> {
     open_with(cx, |app_state, cx| {
         dbflux_ui_base::sync::test_support::start_live(
             app_state,
@@ -883,7 +883,7 @@ fn open_live(cx: &mut TestAppContext) -> Rig<'_> {
 
 impl Rig<'_> {
     /// Waits for what the worker does on its own thread.
-    fn until(&mut self, what: &str, holds: impl Fn(&mut Self) -> bool) {
+    pub(super) fn until(&mut self, what: &str, holds: impl Fn(&mut Self) -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             self.settle();
@@ -895,7 +895,15 @@ impl Rig<'_> {
         }
     }
 
-    fn has_account(&mut self) -> bool {
+    /// Nothing of the worker moves the section under a click any more.
+    pub(super) fn wait_until_synced(&mut self) {
+        self.until("up to date", |rig| {
+            rig.window
+                .update(|_, cx| rig.sync.read(cx).state().status == Status::UpToDate)
+        });
+    }
+
+    pub(super) fn has_account(&mut self) -> bool {
         self.window
             .update(|_, cx| self.sync.read(cx).state().account.is_some())
     }
@@ -1013,4 +1021,109 @@ fn the_endings_no_request_asks_for_are_told(cx: &mut TestAppContext) {
         rig.text_of(&capture, "sync-dialog-banner"),
         "The connection was lost. Keep your 24 words."
     );
+}
+
+/// W2: the server and the name of the device are refused under their fields.
+#[gpui::test]
+fn a_bad_address_or_name_is_said_under_its_field(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let first = create_sent(&mut rig);
+
+    rig.answer(first, Answer::Failed(Reason::ServerAddress));
+    assert_eq!(
+        rig.text_of(&capture, "sync-server-error"),
+        "This is not a server address"
+    );
+    assert!(!rig.drawn("sync-dialog-banner"));
+
+    let second = answer_again(&mut rig);
+    rig.answer(second, Answer::Failed(Reason::DeviceName));
+    assert_eq!(
+        rig.text_of(&capture, "sync-name-error"),
+        "This name is too long"
+    );
+}
+
+/// W3: the server's answer, or the verb of the dialog.
+#[gpui::test]
+fn any_other_failure_says_the_answer_of_the_server_or_what_was_not_done(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = create_sent(&mut rig);
+    rig.answer(flow, Answer::Failed(Reason::Server(Some(503))));
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "The server answered 503."
+    );
+    let again = answer_again(&mut rig);
+    rig.answer(again, Answer::Failed(Reason::TryAgain));
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "Could not create the account"
+    );
+    rig.press("escape");
+
+    let flow = recover_form(&mut rig, &phrase());
+    rig.answer(flow, Answer::Failed(Reason::TryAgain));
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "Could not recover the account"
+    );
+    rig.press("escape");
+
+    let flow = change_sent(&mut rig);
+    rig.answer(flow, Answer::Failed(Reason::Server(None)));
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "Could not change the words"
+    );
+}
+
+/// W4: any text can be sent, and a wrong number of words is said.
+#[gpui::test]
+fn a_wrong_number_of_words_is_said_under_the_field(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let short = WORDS[..23].join(" ");
+    rig.state(off());
+    rig.open_from("sync-recover");
+    rig.type_into("sync-server", "https://sync.example.com");
+    rig.type_into("sync-email", "ana@example.com");
+    rig.paste_into("sync-words-input", &short);
+    rig.click("sync-primary");
+    rig.settle();
+
+    assert!(rig.sent().is_empty());
+    assert_eq!(rig.text_of(&capture, "sync-words-error"), "23 of 24 words");
+
+    rig.paste_into("sync-words-input", " walnut");
+    assert!(!rig.drawn("sync-words-error"), "it goes as they are edited");
+    rig.click("sync-primary");
+    assert!(matches!(rig.sent().as_slice(), [Request::Recover { .. }]));
+}
+
+/// W1: a click outside closes only a first form.
+#[gpui::test]
+fn a_click_outside_does_not_close_a_dialog_past_its_first_form(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let outside = gpui::point(gpui::px(4.0), gpui::px(4.0)); // guardrail-allow: a click
+    let click_outside = |rig: &mut Rig<'_>| {
+        rig.window
+            .simulate_click(outside, gpui::Modifiers::default());
+        rig.settle();
+    };
+
+    rig.state(off());
+    rig.open_from("sync-create");
+    click_outside(&mut rig);
+    assert!(!rig.open_now(), "a first form closes");
+
+    let flow = create_sent(&mut rig);
+    rig.flow(flow, FlowStep::Words(Secret::new(phrase())));
+    rig.answer(flow, Answer::Done);
+    click_outside(&mut rig);
+    assert!(rig.open_now(), "the words are shown once");
+    rig.press("escape");
+    assert!(!rig.open_now());
 }

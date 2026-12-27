@@ -413,7 +413,12 @@ fn each_control_asks_for_its_dialog(cx: &mut TestAppContext) {
         unfinished: vec![FlowKind::ChangingWords],
         ..member(Status::UpToDate)
     });
-    assert!(rig.sent().is_empty(), "no form asks the worker anything");
+    assert!(
+        rig.sent()
+            .iter()
+            .all(|request| matches!(request, Request::Revoke { .. } | Request::Cancel(_))),
+        "only revoking asks the worker before the person acts"
+    );
 
     rig.click("sync-continue-changing-words");
     assert_eq!(
@@ -421,8 +426,8 @@ fn each_control_asks_for_its_dialog(cx: &mut TestAppContext) {
         Some(SyncDialog::Continue(FlowKind::ChangingWords))
     );
     assert!(matches!(
-        rig.sent().as_slice(),
-        [Request::Continue(FlowKind::ChangingWords)]
+        rig.sent().last(),
+        Some(Request::Continue(FlowKind::ChangingWords))
     ));
 }
 

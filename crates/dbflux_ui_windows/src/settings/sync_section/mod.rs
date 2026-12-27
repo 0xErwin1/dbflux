@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use dbflux_app::keymap::Modifiers;
-use dbflux_app::sync::worker::{FlowKind, Request, RequestId, Status, SyncState};
+use dbflux_app::sync::worker::{Answer, FlowKind, Reason, Request, RequestId, Status, SyncState};
 use dbflux_components::composites::PopoverState;
 use dbflux_core::chrono::Local;
 use dbflux_storage::SyncCollection;
@@ -38,13 +38,11 @@ enum SyncItem {
 
 /// The one line of a request that failed.
 fn report_failure(cx: &mut App) {
-    report_error(
-        UserFacingError::new(
-            ErrorKind::Network,
-            dbflux_i18n::t!("sync.state.server_error"),
-        ),
-        cx,
-    );
+    report_line(dbflux_i18n::t!("sync.state.server_error"), cx);
+}
+
+fn report_line(line: String, cx: &mut App) {
+    report_error(UserFacingError::new(ErrorKind::Network, line), cx);
 }
 
 pub(super) struct SyncSection {
@@ -123,9 +121,16 @@ impl SyncSection {
             return;
         };
 
-        if self.asked.remove(id) && *answer != dbflux_app::sync::worker::Answer::Done {
-            log::warn!("sync: a request of the settings ended with {answer:?}");
-            report_failure(cx);
+        if !self.asked.remove(id) || *answer == Answer::Done {
+            return;
+        }
+        log::warn!("sync: a request of the settings ended with {answer:?}");
+        match answer {
+            // Discarding a revocation that the server may have already.
+            Answer::Failed(Reason::StillRevoking) => {
+                report_line(dbflux_i18n::t!("sync.dialog.revoke_still"), cx);
+            }
+            _ => report_failure(cx),
         }
     }
 
@@ -248,6 +253,15 @@ impl SyncSection {
             SyncDialog::Continue(FlowKind::Creating) => (DialogKind::Create, true),
             SyncDialog::Continue(FlowKind::Recovering) => (DialogKind::Recover, true),
             SyncDialog::Continue(FlowKind::ChangingWords) => (DialogKind::Change, true),
+            SyncDialog::AddThisDevice => (DialogKind::Join, false),
+            SyncDialog::Revoke(device) => (DialogKind::Revoke(Some(device)), false),
+            SyncDialog::Continue(FlowKind::Revocation) => (DialogKind::Revoke(None), true),
+            SyncDialog::TurnOff => (DialogKind::TurnOff, false),
+            SyncDialog::Continue(FlowKind::Joining) => (DialogKind::Join, true),
+            // An approval goes on only with its code, typed again.
+            SyncDialog::AddDevice | SyncDialog::Continue(FlowKind::Approval) => {
+                (DialogKind::Approve, false)
+            }
             _ => return,
         };
         let Some(sync) = self.sync.clone() else {
