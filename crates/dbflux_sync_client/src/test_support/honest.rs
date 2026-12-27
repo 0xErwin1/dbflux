@@ -840,7 +840,7 @@ impl World {
     }
 
     /// A server with no account yet: the flows create it.
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         let mut state = State::new(1);
         state.enrolling.unborn = true;
 
