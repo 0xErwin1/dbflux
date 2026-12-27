@@ -1,9 +1,11 @@
 //! Two queries with one name in a first sync, over a feed that comes in pieces.
 
-use dbflux_sync_protocol::Hash;
+use std::sync::{Arc, Mutex};
+
+use dbflux_sync_client::flow::rotate;
+use dbflux_sync_protocol::RecordId;
 
 use super::*;
-use crate::plan::Notice;
 use crate::round::tests::limits::one_record_an_answer;
 
 /// The name and text of each query of `peer`, sorted.
@@ -134,7 +136,7 @@ fn a_query_equal_to_one_of_a_later_piece_is_not_renamed_for_an_earlier_one() {
 }
 
 /// The equal query takes the id of the account, which waits for the open
-/// commit of a snippet: nothing of the queries goes up before it is answered.
+/// commit of a snippet.
 #[test]
 fn a_first_sync_held_by_an_open_commit_still_renames() {
     let (world, mut laptop, mut phone) = account_and_phone(
@@ -149,14 +151,8 @@ fn a_first_sync_held_by_an_open_commit_still_renames() {
     let (preview, round) = first_sync(&world, &mut phone);
 
     assert_eq!(query_counts(&preview), (1, 1));
-    assert!(
-        round
-            .notices
-            .iter()
-            .any(|notice| matches!(notice, Notice::Conflict { .. })),
-        "{:?}",
-        round.notices
-    );
+    // The review showed it, so the round does not tell it again.
+    assert!(round.notices.is_empty(), "{:?}", round.notices);
     assert!(!round.left, "{round:?}");
     assert_eq!((phone.pending(), phone.open_commits()), (0, 0));
     assert_eq!(phone.enabled(), [(QUERY, true), (SNIPPET, true)]);
@@ -167,73 +163,6 @@ fn a_first_sync_held_by_an_open_commit_still_renames() {
         ("same", "same"),
     ]);
     assert_eq!(named(&laptop), all);
-}
-
-#[test]
-fn a_first_sync_held_with_nothing_else_to_send_ends_once_the_feed_moves() {
-    let (world, mut laptop, mut phone) = account_and_phone(
-        &[("a1", "report", "theirs"), ("a2", "same", "same")],
-        &[("p2", "same", "draft")],
-    );
-    phone.enable_kind(&world, QUERY, 0);
-    // A commit without an answer, for the next place of the feed.
-    let pending = serde_json::json!({
-        "space_id": world.space_of(),
-        "seq": head(&world, &phone) + 1,
-        "hash": Hash::ZERO,
-        "records": [],
-    });
-    let commit = format!(r#"{{"pending":{pending},"preferences":null}}"#);
-    phone.device.tracking.save_sent(&commit, &[]).expect("save");
-    phone.device.query("p1", "report", "mine");
-    phone.device.set_sql("p2", "same");
-
-    let round = phone.sync(&world);
-
-    assert!(round.left, "{round:?}");
-    assert_eq!(version(&world, &laptop, "saved_sql_query", "p1"), None);
-    assert_eq!(phone.enabled(), [(QUERY, false)]);
-
-    laptop.device.query("a3", "other", "else");
-    laptop.sync(&world);
-    settle(&world, &mut [&mut phone, &mut laptop]);
-    assert_eq!(phone.enabled(), [(QUERY, true)]);
-    assert_eq!(
-        named(&laptop),
-        pairs(&[
-            ("other", "else"),
-            ("report", "theirs"),
-            ("report (phone)", "mine"),
-            ("same", "same"),
-        ])
-    );
-}
-
-#[test]
-fn nothing_is_renamed_or_sent_while_a_record_of_the_account_is_not_read() {
-    let (world, mut laptop, mut phone) =
-        account_and_phone(&[("a1", "report", "theirs")], &[("p1", "report", "mine")]);
-    phone.enable_kind(&world, QUERY, 0);
-    world.tamper_replies(|request, reply| {
-        if !request.path.ends_with("/envelopes/read") {
-            return reply;
-        }
-        Reply::json(serde_json::json!({ "records": [] }))
-    });
-
-    let round = phone.sync(&world);
-
-    assert_eq!(named(&phone), pairs(&[("report", "mine")]));
-    assert_eq!(version(&world, &laptop, "saved_sql_query", "p1"), None);
-    assert_eq!(phone.enabled(), [(QUERY, false)]);
-    assert!(!round.left, "{round:?}");
-
-    world.honest_again();
-    settle(&world, &mut [&mut phone, &mut laptop]);
-    assert_eq!(
-        named(&laptop),
-        pairs(&[("report", "theirs"), ("report (phone)", "mine")])
-    );
 }
 
 /// What stays here is not renamed, and the preview goes on saying so.
@@ -269,4 +198,237 @@ fn a_query_that_cannot_go_up_is_told_as_staying_and_keeps_its_name() {
             "{why:?}"
         );
     }
+}
+
+/// The server gives nothing of `record_id` until it is honest again.
+fn record_of_account(world: &World, peer: &Peer, collection: &str, id: &str) -> RecordId {
+    let records = Records::of(peer.machine.host(world), world.space_of()).expect("records");
+    let mut replica = peer.machine.replica(world);
+    let mut session = peer.machine.session(world);
+
+    records
+        .record_id(&mut replica, &mut session, &header(collection, id, FORMAT))
+        .expect("record id")
+}
+
+#[test]
+fn two_new_queries_of_one_name_cut_between_their_commits_keep_it() {
+    let (world, mut laptop, mut phone) = account_and_phone(&[], &[]);
+    for at in 0..=300 {
+        let name = if at % 300 == 0 {
+            "draft".to_string()
+        } else {
+            format!("n{at}")
+        };
+        phone
+            .device
+            .query(&format!("q{at:03}"), &name, &format!("text {at}"));
+    }
+    let preview = phone.preview(&world).expect("preview");
+    let backup = phone.backup("backup.db");
+    phone.accept(&world, &preview, &backup).expect("accept");
+    let mut commits = 0;
+    world.answer_instead(move |request| {
+        if request.method != "POST" || !request.path.ends_with("/commits") {
+            return None;
+        }
+        commits += 1;
+        (commits == 2).then(Reply::dropped)
+    });
+    phone.run(&world).expect_err("cut");
+    world.honest_again();
+
+    settle(&world, &mut [&mut phone, &mut laptop]);
+
+    for peer in [&phone, &laptop] {
+        let drafts = named(peer)
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("draft"))
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert_eq!(drafts, ["draft", "draft"]);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Unusable {
+    Withheld,
+    Refused,
+    NoKey,
+}
+
+#[test]
+fn a_record_of_the_account_that_cannot_be_read_keeps_no_new_query_here() {
+    for how in [Unusable::Withheld, Unusable::Refused, Unusable::NoKey] {
+        let (world, mut laptop, mut phone) = account_and_phone(&[], &[]);
+        laptop.device.snippet("s1", "n", "p", "body");
+        laptop.sync(&world);
+        let record = record_of_account(&world, &laptop, "snippet", "s1").to_string();
+        make_unusable(&world, &laptop, record, how);
+        phone.device.query("p1", "report", "mine");
+
+        let preview = phone.preview(&world).expect("preview");
+        let backup = phone.backup("backup.db");
+        phone.accept(&world, &preview, &backup).expect("accept");
+        for _ in 0..3 {
+            phone.sync(&world);
+        }
+
+        assert_eq!(
+            version(&world, &laptop, "saved_sql_query", "p1"),
+            Some(1),
+            "{how:?}"
+        );
+    }
+}
+
+fn make_unusable(world: &World, peer: &Peer, record: String, how: Unusable) {
+    match how {
+        Unusable::Withheld => blocked::withhold(world, vec![record]),
+        Unusable::Refused => world.tamper_replies(move |request, reply| {
+            if !request.path.ends_with("/envelopes/read") {
+                return reply;
+            }
+            let mut body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+            for one in body["records"].as_array_mut().into_iter().flatten() {
+                if one["record_id"] == record.as_str() {
+                    let text = one["ciphertext"].as_str().expect("ciphertext");
+                    let first = if text.starts_with('A') { 'B' } else { 'A' };
+                    one["ciphertext"] = format!("{first}{}", &text[1..]).into();
+                }
+            }
+            Reply::json(body)
+        }),
+        Unusable::NoKey => {
+            let old = Arc::new(Mutex::new(serde_json::Value::Null));
+            let seen = Arc::clone(&old);
+            world.tamper_replies(move |request, reply| {
+                if request.path.ends_with("/envelopes/read") {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(reply.body()).expect("json");
+                    if let Some(one) = body["records"]
+                        .as_array()
+                        .and_then(|all| all.iter().find(|one| one["record_id"] == record.as_str()))
+                    {
+                        *seen.lock().expect("lock") = one["key_id"].clone();
+                    }
+                }
+                reply
+            });
+            let mut reader = peer.machine.replica(world);
+            let mut session = peer.machine.session(world);
+            Records::of(peer.machine.host(world), world.space_of())
+                .expect("records")
+                .read(&mut reader, &mut session, 0)
+                .expect("read");
+            // A new key, and the record stays under the old one.
+            never_arrives(world);
+            let mut session = peer.machine.session(world);
+            let mut rotating = rotate::start(
+                peer.machine.host(world),
+                rotate::Scope::Account,
+                &mut reader,
+                &mut session,
+            )
+            .expect("start");
+            rotating
+                .run(&mut reader, &mut session, |_| {})
+                .expect_err("cut");
+            world.honest_again();
+            let old = old.lock().expect("lock").clone();
+            assert!(!old.is_null());
+            world.tamper_replies(move |request, reply| {
+                if request.method != "GET" || !request.path.ends_with("/key-wraps") {
+                    return reply;
+                }
+                let mut body: serde_json::Value =
+                    serde_json::from_slice(reply.body()).expect("json");
+                if let Some(wraps) = body["key_wraps"].as_array_mut() {
+                    wraps.retain(|wrap| wrap["key_id"] != old);
+                }
+                Reply::json(body)
+            });
+        }
+    }
+}
+
+#[test]
+fn an_unanswered_choice_does_not_keep_a_first_sync_back() {
+    let (world, mut laptop, mut phone) = account_and_phone(&[("a1", "report", "theirs")], &[]);
+    phone.enable_kind(&world, SNIPPET, 0);
+    phone.sync(&world);
+    never_arrives(&world);
+    phone
+        .set(&world, SNIPPET, Choice::Off)
+        .expect_err("no answer");
+    world.honest_again();
+    phone.device.query("p1", "report", "theirs");
+    phone.device.query("p2", "other", "mine");
+
+    first_sync(&world, &mut phone);
+    phone.sync(&world);
+    phone.sync(&world);
+
+    assert_eq!(version(&world, &laptop, "saved_sql_query", "p2"), Some(1));
+    laptop.sync(&world);
+    assert_eq!(
+        named(&laptop),
+        pairs(&[("other", "mine"), ("report", "theirs")])
+    );
+}
+
+#[test]
+fn an_own_record_that_does_not_open_keeps_its_name() {
+    let (world, laptop, mut phone) = account_and_phone(
+        &[("a1", "report", "theirs"), ("p1", "old", "old")],
+        &[("p1", "report", "mine")],
+    );
+    let record = record_of_account(&world, &laptop, "saved_sql_query", "p1");
+    world.write_unopenable(&laptop.machine, record);
+
+    let (preview, _round) = first_sync(&world, &mut phone);
+    phone.sync(&world);
+
+    assert_eq!(query_counts(&preview), (0, 0));
+    let told: Vec<(&str, HeldWhy)> = preview
+        .stays_here
+        .iter()
+        .map(|held| (held.id.as_str(), held.why))
+        .collect();
+    assert_eq!(told, [("p1", HeldWhy::Unread)]);
+    assert!(
+        named(&phone).contains(&("report".into(), "mine".into())),
+        "{:?}",
+        named(&phone)
+    );
+}
+
+#[test]
+fn only_what_still_has_the_name_of_the_review_is_renamed() {
+    let (world, mut laptop, mut phone) = account_and_phone(
+        &[("a1", "report", "theirs")],
+        &[("p1", "report", "mine"), ("p2", "report", "also mine")],
+    );
+    let preview = phone.preview(&world).expect("preview");
+    assert_eq!(query_counts(&preview), (0, 2));
+    phone.device.sql(
+        "UPDATE st_saved_queries SET name = 'summary' WHERE id = 'p2'",
+        &[],
+    );
+    phone.device.query("p3", "report", "written since");
+
+    let backup = phone.backup("backup.db");
+    phone.accept(&world, &preview, &backup).expect("accept");
+    phone.sync(&world);
+    laptop.sync(&world);
+
+    assert_eq!(
+        named(&laptop),
+        pairs(&[
+            ("report", "theirs"),
+            ("report", "written since"),
+            ("report (phone)", "mine"),
+            ("summary", "also mine"),
+        ])
+    );
 }

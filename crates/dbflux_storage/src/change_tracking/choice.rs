@@ -26,6 +26,14 @@ pub enum KindChoice {
     },
 }
 
+/// A saved query that is to take another name, if it still has `from`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryRename {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+}
+
 /// The record that holds the choice of kinds, as last synced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreferencesState {
@@ -74,6 +82,20 @@ impl ChangeTracking {
         choices: &[KindChoice],
         preferences: Option<PreferencesState>,
     ) -> Result<(), StorageError> {
+        self.choose_renaming(space_id, choices, preferences, &[])
+    }
+
+    /// [`Self::choose`], which in the same transaction renames saved queries
+    /// once the choices are made, so that a kind they turn on records each
+    /// rename as a local change. One that is gone or has another name than
+    /// `from` is left as it is.
+    pub fn choose_renaming(
+        &self,
+        space_id: &str,
+        choices: &[KindChoice],
+        preferences: Option<PreferencesState>,
+        renames: &[QueryRename],
+    ) -> Result<(), StorageError> {
         self.change_kinds(|conn| {
             if is_on(conn)? {
                 require_space(conn, space_id)?;
@@ -102,6 +124,13 @@ impl ChangeTracking {
                     }
                     KindChoice::Disable { collection } => disable(conn, collection)?,
                 }
+            }
+
+            for rename in renames {
+                conn.execute(
+                    "UPDATE st_saved_queries SET name = ?3 WHERE id = ?1 AND name = ?2",
+                    params![rename.id, rename.from, rename.to],
+                )?;
             }
 
             match &preferences {

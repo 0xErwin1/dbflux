@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dbflux_storage::{ChangeTracking, SyncCollection, error::StorageError};
+use dbflux_storage::{
+    ChangeTracking, SyncCollection, change_tracking::QueryRename, error::StorageError,
+};
 use dbflux_sync_client::{CopyStore, Replica, Session};
 use dbflux_sync_protocol::SpaceId;
 
@@ -53,7 +55,8 @@ pub enum KindState {
 }
 
 /// What a first sync of the kinds that wait would do. A promise of kind and not
-/// of number: accepting plans everything again.
+/// of number: accepting plans everything again, but for the renames of queries,
+/// which are those listed here.
 #[derive(Debug, Default)]
 pub struct Preview {
     /// One entry for each kind that waits. Accepting takes these, so a caller
@@ -68,6 +71,9 @@ pub struct Preview {
     pub unreadable: Vec<Notice>,
     /// Of the account it was made for, which [`Engine::accept`] requires.
     space_id: Option<SpaceId>,
+    /// The queries of this device that accepting renames, each a row of
+    /// [`Preview::differences`] too.
+    renames: Vec<QueryRename>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

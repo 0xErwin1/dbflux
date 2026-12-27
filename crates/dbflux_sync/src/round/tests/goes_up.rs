@@ -146,9 +146,9 @@ fn a_held_rename_keeps_back_only_what_it_renames() {
 #[test]
 fn a_rename_with_nothing_else_to_send_waits_until_the_feed_moves() {
     let (world, mut laptop, mut phone) = two();
-    phone.device.snippet("theirs", "n", "p", "same");
+    phone.device.query("theirs", "n", "same");
     phone.sync(&world);
-    laptop.device.snippet("mine", "n", "p", "draft");
+    laptop.device.query("mine", "n", "draft");
     // The server keeps the other item back while the commit is built.
     world.tamper_replies(|request, reply| {
         if !request.path.ends_with("/envelopes/read") {
@@ -158,10 +158,7 @@ fn a_rename_with_nothing_else_to_send_waits_until_the_feed_moves() {
     });
     lose_commit(&world, &mut laptop);
     world.honest_again();
-    laptop.device.sql(
-        "UPDATE snp_snippets SET body = 'same' WHERE id = 'mine'",
-        &[],
-    );
+    laptop.device.set_sql("mine", "same");
 
     for _ in 0..2 {
         let round = laptop.sync(&world);
@@ -170,7 +167,7 @@ fn a_rename_with_nothing_else_to_send_waits_until_the_feed_moves() {
         assert_eq!((laptop.pending(), laptop.open_commits()), (1, 1));
         assert_eq!(laptop.enabled(), [(QUERY, false), (SNIPPET, false)]);
     }
-    assert_eq!(version(&world, &laptop, "snippet", "mine"), None);
+    assert_eq!(version(&world, &laptop, "saved_sql_query", "mine"), None);
 
     phone.device.query("other", "n", "else");
     phone.sync(&world);

@@ -405,6 +405,12 @@ fn equal_names() -> (World, Peer, Peer) {
     (world, laptop, phone)
 }
 
+fn accept_review(world: &World, peer: &mut Peer) {
+    let preview = peer.preview(world).expect("preview");
+    let backup = peer.backup("review.db");
+    peer.accept(world, &preview, &backup).expect("accept");
+}
+
 fn named(peer: &Peer) -> Vec<(String, String)> {
     let mut queries: Vec<(String, String)> = peer.device.queries().into_values().collect();
     queries.sort();
@@ -462,8 +468,8 @@ fn a_device_that_joins_after_the_rename_sees_no_second_conflict() {
     laptop.enable(&world);
     laptop.device.query("q1", "report", "theirs");
     laptop.sync(&world);
-    phone.enable(&world);
     phone.device.query("p1", "report", "mine");
+    accept_review(&world, &mut phone);
     phone.sync(&world);
     // The same text as the one that kept the name: they are one.
     desk.device.query("d1", "report", "theirs");
@@ -483,7 +489,7 @@ fn a_cut_at_any_request_of_the_first_sync_renames_once() {
     let mut left = 0;
     loop {
         let (world, mut laptop, mut phone) = equal_names();
-        phone.enable(&world);
+        accept_review(&world, &mut phone);
         world.cut_after(left, true);
 
         let ran = phone.run(&world);

@@ -16,7 +16,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-pub use self::choice::{KindChoice, PreferencesState};
+pub use self::choice::{KindChoice, PreferencesState, QueryRename};
 pub use self::collections::SyncCollection;
 use self::collections::Trigger;
 pub use self::records::{

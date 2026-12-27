@@ -84,7 +84,6 @@ use crate::plan::Notice;
 mod choice;
 mod decide;
 mod delete;
-mod equal_names;
 mod finish;
 mod names;
 mod pull;
@@ -96,7 +95,7 @@ pub use decide::{
 };
 use names::{SeenName, find_records};
 use pull::{Pulled, Renames};
-use push::{FirstSyncQueries, Pushed};
+use push::Pushed;
 
 /// How often a round goes back to the feed because it moved.
 const PASSES: usize = 3;
@@ -278,7 +277,6 @@ impl Engine {
             deletions_refused: false,
             held_deletions: Vec::new(),
             held_changes: Vec::new(),
-            not_understood: BTreeSet::new(),
             new_id,
             choice_id: None,
             name_records: BTreeSet::new(),
@@ -334,9 +332,6 @@ struct Run<'a, S> {
     unread: BTreeMap<String, Notice>,
     /// The change each entry of `round.held` was decided on, in their order.
     held_changes: Vec<PendingChange>,
-    /// The local ids, by collection, of the records of the account that were
-    /// read and not understood.
-    not_understood: BTreeSet<(String, String)>,
     /// Records of a kind being deleted that could not be deleted.
     held_deletions: Vec<Held>,
     round: Round,
@@ -436,19 +431,8 @@ impl<S: CopyStore> Run<'_, S> {
                 Pulled::Short => break,
                 Pulled::Held(renamed) => (renamed, false),
             };
-            // Only a feed that is applied to its end says which names are
-            // taken: until then no query of a first sync goes up.
-            let first_sync = if !head_read {
-                FirstSyncQueries::WaitForCommit
-            } else if self.records_to_come() {
-                FirstSyncQueries::WaitForRecords
-            } else if self.rename_equal_names()? {
-                FirstSyncQueries::GoUp
-            } else {
-                break;
-            };
             let stored = self.feed_read.own.len();
-            let pushed = self.push(&renamed, first_sync)?;
+            let pushed = self.push(&renamed)?;
             if pushed != Pushed::Done {
                 continue;
             }

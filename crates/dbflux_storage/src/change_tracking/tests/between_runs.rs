@@ -962,3 +962,87 @@ fn only_what_others_write_changes_the_number_of_the_database() {
     assert_ne!(after, start);
     assert_eq!(number(), after);
 }
+
+fn renaming(id: &str, from: &str, to: &str) -> QueryRename {
+    QueryRename {
+        id: id.into(),
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+fn query_names(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .tracking
+        .rows(QUERY)
+        .expect("rows")
+        .into_iter()
+        .filter_map(|record| match record.content {
+            RecordContent::SavedSqlQuery(query) => Some(query.name),
+            RecordContent::Snippet(_) => None,
+        })
+        .collect()
+}
+
+/// While the gate of the interface is closed too, as the engine writes.
+#[test]
+fn a_choice_renames_what_still_has_the_name_and_records_it() {
+    let fixture = Fixture::new();
+    let kept = fixture.query();
+    let renamed = fixture.query();
+    fixture.runtime.sync_gate().set(GateState::Closed {
+        reason: crate::sync_gate::GateReason::Offline,
+        open_kinds: Vec::new(),
+    });
+
+    fixture
+        .tracking
+        .choose_renaming(
+            "space-a",
+            &[KindChoice::Enable {
+                collection: QUERY,
+                generation: 0,
+            }],
+            None,
+            &[
+                renaming(&renamed.id, "name", "name (desk)"),
+                renaming(&kept.id, "another", "another (desk)"),
+                renaming("gone", "name", "name (desk)"),
+            ],
+        )
+        .expect("choose");
+
+    let mut names = query_names(&fixture);
+    names.sort();
+    assert_eq!(names, ["name", "name (desk)"]);
+    let pending: Vec<String> = fixture
+        .pending()
+        .into_iter()
+        .map(|change| change.record_id)
+        .collect();
+    assert!(pending.contains(&renamed.id), "{pending:?}");
+}
+
+#[test]
+fn a_rename_that_fails_leaves_the_names_and_the_kinds_as_they_were() {
+    let fixture = Fixture::new();
+    let query = fixture.query();
+    fixture.sql(
+        "CREATE TRIGGER refuses BEFORE UPDATE OF name ON st_saved_queries
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+
+    let written = fixture.tracking.choose_renaming(
+        "space-a",
+        &[KindChoice::Enable {
+            collection: QUERY,
+            generation: 0,
+        }],
+        None,
+        &[renaming(&query.id, "name", "name (desk)")],
+    );
+
+    assert!(written.is_err());
+    assert_eq!(query_names(&fixture), ["name"]);
+    assert_eq!(generations(&fixture), []);
+}

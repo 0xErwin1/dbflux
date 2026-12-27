@@ -75,10 +75,7 @@ pub enum Notice {
         record_id: String,
         why: NotUnderstood,
     },
-    /// Changed on both sides, or two queries with one name in a first sync: the
-    /// local content is now `copy_id`, under the name `copy_name`. `copy_id` is
-    /// a new item, or in the second case the local one that was renamed. A plan
-    /// only gives the first: the second is decided once the feed is whole.
+    /// Changed on both sides: the local content is now `copy_id`.
     Conflict {
         collection: SyncCollection,
         id: String,
