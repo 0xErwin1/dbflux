@@ -2,8 +2,10 @@
 //! something due, and does it.
 
 mod account;
+mod flow;
 mod leave;
 mod report;
+mod view;
 
 #[cfg(test)]
 use std::{sync::mpsc::Sender, time::Duration};
@@ -21,14 +23,15 @@ use dbflux_sync_client::Client;
 
 use self::account::Account;
 use super::{
-    Request, WorkerConfig,
+    WorkerConfig,
     failure::{Failure, Fault},
+    request::{Request, RequestId},
     schedule::{Schedule, Wake},
     state::{Revocation, Status, StoppedReason, SyncState},
 };
 
 pub(super) enum Message {
-    Request(Request),
+    Request(RequestId, Request),
     Stop,
     /// The clock was moved.
     #[cfg(test)]
@@ -87,6 +90,9 @@ pub(super) struct Runner {
     /// The failure the last audit row is of, until a round ends well.
     audited: Option<Status>,
     told: report::Told,
+    /// The open flow of the person.
+    flow: Option<flow::OpenFlow>,
+    view: view::View,
     #[cfg(test)]
     settling: Vec<Sender<()>>,
 }
@@ -113,6 +119,8 @@ impl Runner {
             revoked: None,
             audited: None,
             told: report::Told::default(),
+            flow: None,
+            view: view::View::default(),
             #[cfg(test)]
             settling: Vec::new(),
         }
@@ -126,10 +134,7 @@ impl Runner {
             };
 
             match message {
-                Message::Request(Request::SyncNow) => {
-                    self.flows_due = true;
-                    self.schedule.asked(self.clock.now());
-                }
+                Message::Request(id, request) => self.handle(id, request),
                 Message::Stop => return,
                 #[cfg(test)]
                 Message::Wake => {}
@@ -150,6 +155,10 @@ impl Runner {
             }
 
             let now = self.clock.now();
+            if self.schedule.join_is_due(now) {
+                self.perform(Wake::Join);
+                continue;
+            }
             let wait = match self.schedule.next() {
                 Some((at, wake)) if at <= now => {
                     self.perform(wake);
@@ -176,6 +185,10 @@ impl Runner {
             Wake::Run => self.attempt(),
             Wake::Poll => self.poll(),
             Wake::Look => self.look(),
+            Wake::Join => {
+                self.poll_join();
+                Ok(())
+            }
         };
 
         if let Err(fault) = done {

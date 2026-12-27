@@ -192,7 +192,7 @@ fn a_push_that_waits_for_a_rotation_rotates_and_goes_up() {
     assert_eq!(queries(&peer.runtime), ["select 1"]);
 }
 
-fn revoke_the_rig(rig: &Rig, laptop: &Peer, device: DeviceId, wipe: bool) {
+pub(super) fn revoke_the_rig(rig: &Rig, laptop: &Peer, device: DeviceId, wipe: bool) {
     let world = &rig.world;
     revoke::start(
         laptop.machine.host(world),

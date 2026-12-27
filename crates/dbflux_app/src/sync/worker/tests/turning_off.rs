@@ -1,0 +1,234 @@
+use dbflux_storage::GateState;
+use dbflux_sync_client::{
+    KeyringError,
+    test_support::{Reply, account},
+};
+
+use super::*;
+use crate::sync::worker::{FlowKind, Reason, Refused, StoppedReason};
+
+fn turn_off(rig: &Rig, delete_local: bool) -> Told {
+    rig.ask(Request::TurnOff { delete_local })
+}
+
+fn items_changed(events: &[SyncEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, SyncEvent::ItemsChanged(kinds) if kinds.contains(&QUERY)))
+}
+
+/// Up to date, with one query in the account and one that never went up.
+fn with_both() -> (Rig, Peer) {
+    let (mut rig, peer, _) = member();
+    rig.start();
+    assert_eq!(rig.status(), Status::UpToDate);
+    rig.save_query("synced", "SELECT 1");
+    rig.sync_now();
+    // No round sees this one: nothing has looked at the database since.
+    rig.save_query("local", "SELECT 2");
+
+    (rig, peer)
+}
+
+fn assert_off(rig: &Rig) {
+    assert_eq!(rig.status(), Status::Off);
+    assert!(rig.state().account.is_none());
+    assert!(rig.state().devices.is_empty());
+    assert_eq!(rig.gate(), GateState::Open);
+    assert!(rig.keyring.is_empty());
+    assert!(rig.lock_is_free());
+    let before = rig.world.requests();
+    rig.advance(secs(3600));
+    assert_eq!(rig.world.requests(), before);
+}
+
+#[test]
+fn sync_is_turned_off_and_the_data_stays() {
+    let (rig, _peer) = with_both();
+
+    let told = turn_off(&rig, false);
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert_eq!(rig.queries(), ["SELECT 1", "SELECT 2"]);
+    assert_off(&rig);
+}
+
+#[test]
+fn turning_off_with_deletion_keeps_what_was_never_synced() {
+    let (rig, _peer) = with_both();
+
+    let told = turn_off(&rig, true);
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert_eq!(rig.queries(), ["SELECT 2"]);
+    assert!(items_changed(&told.events));
+    assert_off(&rig);
+}
+
+#[test]
+fn turning_off_that_does_not_reach_the_server_changes_nothing() {
+    let (rig, _peer) = with_both();
+    rig.world.answer_instead(|_| Some(Reply::dropped()));
+
+    let told = turn_off(&rig, true);
+
+    assert_eq!(told.answer(), Answer::Failed(Reason::Offline));
+    assert_eq!(rig.queries(), ["SELECT 1", "SELECT 2"]);
+    assert!(!rig.keyring.is_empty());
+}
+
+#[test]
+fn with_the_keys_gone_it_is_turned_off_without_the_server() {
+    let (mut rig, _peer) = with_both();
+    rig.stop();
+    rig.keyring.lose_everything();
+    rig.start();
+    assert_eq!(rig.status(), Status::Stopped(StoppedReason::KeysGone));
+    let before = rig.world.requests();
+
+    let told = turn_off(&rig, true);
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert_eq!(rig.world.requests(), before);
+    assert_eq!(rig.status(), Status::Off);
+    assert_eq!(rig.queries(), ["SELECT 2"]);
+}
+
+#[test]
+fn turning_off_that_is_cut_is_finished_after_a_restart() {
+    let (mut rig, _peer) = with_both();
+    rig.keyring.fail_deletes(true);
+    let told = turn_off(&rig, false);
+    assert_eq!(
+        told.answer(),
+        Answer::Failed(Reason::Stopped(StoppedReason::Keyring(
+            KeyringError::Failed
+        )))
+    );
+
+    rig.keyring.fail_deletes(false);
+    rig.restart();
+
+    assert_off(&rig);
+}
+
+#[test]
+fn turning_off_is_refused_while_it_makes_no_sense() {
+    let (world, _laptop, _) = account();
+    let mut rig = Rig::new(world);
+    rig.start();
+    let told = turn_off(&rig, false);
+    assert_eq!(told.answer(), Answer::Refused(Refused::NoAccount));
+    assert!(rig.tables_of_sync().is_empty());
+}
+
+#[test]
+fn turning_off_waits_for_an_unfinished_approval() {
+    let (rig, _peer) = with_both();
+    let machine = dbflux_sync_client::test_support::Machine::default();
+    let now = std::time::Instant::now();
+    let mut request = dbflux_sync_client::flow::join::start(
+        machine.host(&rig.world),
+        dbflux_sync_protocol::DeviceName::new("thinkpad").expect("name"),
+        dbflux_sync_protocol::DeviceSystem::Linux,
+        now,
+        &dbflux_sync_client::test_support::MemoryStore::default(),
+    )
+    .expect("join");
+    request.send(now).expect("send");
+    let code = Secret::new(request.codes().expect("codes").0.to_string());
+    let told = rig.ask(Request::Approve { code });
+    let flow = told.id;
+    rig.world.answer_instead(|request| {
+        (request.method == "PUT" && request.path.ends_with("/reply")).then(Reply::dropped)
+    });
+    rig.say(flow, Step::CodesMatch);
+    rig.world.honest_again();
+    rig.ask(Request::Cancel(flow));
+
+    let told = turn_off(&rig, true);
+
+    assert_eq!(
+        told.answer(),
+        Answer::Refused(Refused::Unfinished(FlowKind::Approval))
+    );
+    assert_eq!(rig.queries(), ["SELECT 1", "SELECT 2"]);
+}
+
+#[test]
+fn a_revocation_ends_the_open_flow_and_its_notice_is_forgotten_when_acted_on() {
+    let (mut rig, peer, device) = up_to_date();
+    // A dialog is open when the revocation is seen.
+    let told = rig.ask(Request::Revoke {
+        device: peer.machine.member(&rig.world).device_id,
+    });
+    let flow = told.id;
+    super::flows::revoke_the_rig(&rig, &peer, device, false);
+
+    rig.advance(secs(30));
+
+    let told = Told {
+        id: flow,
+        events: rig.events(),
+    };
+    assert!(
+        matches!(
+            told.steps(flow).as_slice(),
+            [FlowStep::Ended(Reason::Revoked), FlowStep::Closed]
+        ),
+        "{:?}",
+        told.events
+    );
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    rig.restart();
+    let notice = rig
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            SyncEvent::AccountNotices(notices) => notices.into_iter().next(),
+            _ => None,
+        })
+        .expect("the notice");
+
+    let told = rig.ask(Request::NoticeShown(notice));
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert_eq!(rig.status(), Status::Off);
+    assert!(rig.lock_is_free());
+    rig.restart();
+    assert_eq!(rig.status(), Status::Off);
+    let told_again = rig.events();
+    assert!(
+        told_again
+            .iter()
+            .all(|event| !matches!(event, SyncEvent::AccountNotices(_))),
+        "{told_again:?}"
+    );
+}
+
+#[test]
+fn another_process_has_the_lock() {
+    let (mut rig, _peer, _) = member();
+    let lock = rig.ui.try_sync_lock().expect("lock").expect("free");
+    rig.start();
+    assert_eq!(rig.status(), Status::OtherProcess);
+    let requests = [
+        Request::Join {
+            server: rig.server(),
+            name: "desk".to_owned(),
+        },
+        Request::Preview,
+        Request::TurnOff {
+            delete_local: false,
+        },
+        Request::Discard(FlowKind::Creating),
+    ];
+
+    for request in requests {
+        let told = rig.ask(request);
+        assert_eq!(told.answer(), Answer::Refused(Refused::OtherProcess));
+    }
+    let told = rig.ask(Request::SyncNow);
+    assert_eq!(told.answer(), Answer::Done);
+    drop(lock);
+}

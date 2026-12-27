@@ -2,13 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dbflux_storage::{GateReason, PendingChange, RemoteBatch, RemoteOp, SyncCollection};
+use dbflux_storage::{
+    GateReason, PendingChange, RemoteBatch, RemoteOp, SyncCollection, error::StorageError,
+};
 use dbflux_sync::{KindState, kind_states};
 use dbflux_sync_client::{FlowError, FlowStore, flow::leave};
-use dbflux_sync_protocol::CollectionName;
+use dbflux_sync_protocol::{CollectionName, SpaceId};
 
 use super::Runner;
 use crate::sync::worker::{
+    answer::Reason,
     failure::Fault,
     state::{StoppedReason, SyncEvent},
 };
@@ -17,6 +20,7 @@ impl Runner {
     pub(super) fn leave_revoked(&mut self) -> Result<(), Fault> {
         self.schedule.halt();
         self.close_gate(GateReason::Stopped);
+        self.end_flow(Reason::Revoked);
         let (Some(account), Some(store)) = (self.account.take(), self.store.clone()) else {
             return Err(Fault::stop(
                 StoppedReason::Refused,
@@ -40,24 +44,8 @@ impl Runner {
             self.audit("Sync turned off: this device was revoked", "revoked");
         }
 
-        let kinds: BTreeSet<SyncCollection> = doomed.counts.keys().copied().collect();
-        if let Some(tracking) = &self.tracking {
-            if !doomed.operations.is_empty() {
-                tracking.apply(&RemoteBatch {
-                    space_id: account.space_id.to_string(),
-                    operations: doomed.operations,
-                    resolved: doomed.resolved,
-                    ..RemoteBatch::default()
-                })?;
-                // At once: a later try finds nothing left to tell of.
-                (self.config.events)(SyncEvent::ItemsChanged(kinds));
-            }
-            // Before the account goes: a cut leaves a member that is revoked
-            // again, not tracking without an account.
-            for kind in tracking.enabled()? {
-                tracking.disable(kind.collection)?;
-            }
-        }
+        self.stop_tracking(&account.space_id, doomed)?;
+
         leaving.finish(&store)?;
         self.tell_account_notices(FlowStore::load(&store)?.notices());
         self.off(Vec::new());
@@ -65,10 +53,37 @@ impl Runner {
         Ok(())
     }
 
+    /// Deletes what is doomed and stops tracking every kind: what a wipe and
+    /// turning off with deletion both do, before the account goes. A cut here
+    /// leaves a member without tracking, not tracking without an account.
+    pub(super) fn stop_tracking(
+        &self,
+        space_id: &SpaceId,
+        doomed: Doomed,
+    ) -> Result<(), StorageError> {
+        let kinds: BTreeSet<SyncCollection> = doomed.counts.keys().copied().collect();
+        if let Some(tracking) = &self.tracking {
+            if !doomed.operations.is_empty() {
+                tracking.apply(&RemoteBatch {
+                    space_id: space_id.to_string(),
+                    operations: doomed.operations,
+                    resolved: doomed.resolved,
+                    ..RemoteBatch::default()
+                })?;
+                // At once: a later try finds nothing left to tell of.
+                (self.config.events)(SyncEvent::ItemsChanged(kinds));
+            }
+            for kind in tracking.enabled()? {
+                tracking.disable(kind.collection)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every item of the tracked kinds that the account has a version of. What
     /// was never synced stays, and so does a kind that is being deleted from
     /// the server: the person chose to keep those copies.
-    fn doomed(&self) -> Result<Doomed, Fault> {
+    pub(super) fn doomed(&self) -> Result<Doomed, Fault> {
         let mut doomed = Doomed::default();
         let Some(tracking) = &self.tracking else {
             return Ok(doomed);
@@ -100,7 +115,7 @@ impl Runner {
 
 /// What a wipe deletes.
 #[derive(Default)]
-struct Doomed {
+pub(super) struct Doomed {
     operations: Vec<RemoteOp>,
     resolved: Vec<PendingChange>,
     counts: BTreeMap<SyncCollection, u64>,
