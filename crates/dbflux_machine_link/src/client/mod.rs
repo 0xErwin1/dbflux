@@ -257,6 +257,12 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
+/// A request that was written and whose reply nobody has read yet.
+pub(crate) struct Sent {
+    id: u64,
+    receiver: oneshot::Receiver<Noticed>,
+}
+
 /// Closes the connection when a frame write is cancelled before it finished.
 struct CloseOnDrop<'a> {
     shared: &'a Shared,
@@ -371,6 +377,14 @@ impl OperatorClient {
     /// notice when the reply carried one: the action ran and its audit row
     /// could not be written, so the caller must tell the operator.
     pub async fn request_noticed(&self, op: OperatorOp) -> Result<Noticed, ClientError> {
+        let sent = self.send_request(op).await?;
+        self.reply_to(sent).await
+    }
+
+    /// Writes one request. A [`ClientError::Closed`] from here means nothing
+    /// was written; the same error from [`Self::reply_to`] means the request
+    /// left and no reply came back.
+    pub(crate) async fn send_request(&self, op: OperatorOp) -> Result<Sent, ClientError> {
         if let Some(reason) = self.shared.closed_reason() {
             return Err(ClientError::Closed(reason));
         }
@@ -382,6 +396,11 @@ impl OperatorClient {
 
         let (sender, receiver) = oneshot::channel();
         let id = self.send(op, sender).await?;
+        Ok(Sent { id, receiver })
+    }
+
+    pub(crate) async fn reply_to(&self, sent: Sent) -> Result<Noticed, ClientError> {
+        let Sent { id, receiver } = sent;
         let mut abandoned = AbandonOnDrop {
             shared: &self.shared,
             id: Some(id),

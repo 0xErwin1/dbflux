@@ -7709,6 +7709,7 @@ machines:
       audit_body: "%{machine} 无法写入该复制的审计记录，因此撤销了复制。没有复制任何内容。请重试；如果持续失败，请检查机器的审计数据库。"
       auth_profile_renamed: "机器上的认证配置：%{name}。"
       not_sent: "副本未发送"
+      no_reply: "%{machine} 未回复，但可能已复制该连接：可在其列表中查看。"
   unlock:
     title: "解锁 %{machine}"
     lead: "用口令解锁 %{machine} 的机密存储。"

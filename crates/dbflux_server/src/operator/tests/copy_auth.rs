@@ -1156,3 +1156,162 @@ async fn an_access_key_without_its_secret_refuses_the_copy() {
     assert!(!config_path(&home).exists());
     assert_eq!(copied_rows(&harness).await, 0);
 }
+
+const REQUEST_ACTION: &str = "operator_copy_profile_requested";
+
+/// The copy's rows, oldest first, as `action:outcome`.
+async fn copy_trail(harness: &Harness) -> Vec<String> {
+    let rows = harness.audit_rows().await;
+    rows.iter()
+        .filter_map(|row| {
+            let action = row.action.as_deref()?;
+            action
+                .starts_with("operator_copy_profile")
+                .then(|| format!("{action}:{}", row.outcome.as_deref().unwrap_or_default()))
+        })
+        .collect()
+}
+
+async fn request_row(harness: &Harness) -> String {
+    harness
+        .audit_rows()
+        .await
+        .iter()
+        .find(|row| row.action.as_deref() == Some(REQUEST_ACTION))
+        .map(|row| format!("{row:?}"))
+        .expect("a request row")
+}
+
+fn plain_copy() -> Value {
+    let mut op = dev_copy();
+    op.as_object_mut().expect("an op").remove("auth_profile");
+    op["profile"]
+        .as_object_mut()
+        .expect("a profile")
+        .remove("auth_profile_id");
+    op
+}
+
+fn block_rows_of(harness: &Harness, action: &str) {
+    dbflux_storage::test_support::execute_batch_at(
+        &harness.audit_path(),
+        &format!(
+            "CREATE TRIGGER block_{action} BEFORE INSERT ON aud_audit_events \
+             WHEN NEW.action = '{action}' \
+             BEGIN SELECT RAISE(ABORT, 'the audit table refuses this row'); END;"
+        ),
+    )
+    .expect("block the audit rows");
+}
+
+/// Any attempt to save a connection fails from now on.
+fn block_profile_rows(harness: &Harness) {
+    dbflux_storage::test_support::execute_batch_at(
+        &harness.audit_path().with_file_name("dbflux.db"),
+        "CREATE TRIGGER block_profile BEFORE INSERT ON cfg_connection_profiles \
+         BEGIN SELECT RAISE(ABORT, 'the profile table refuses this row'); END;",
+    )
+    .expect("block the profile rows");
+}
+
+#[tokio::test]
+async fn a_copy_is_requested_in_the_audit_log_and_then_reported() {
+    let Some(_home) = isolated_home("a_copy_is_requested_in_the_audit_log_and_then_reported")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    let op = dev_copy();
+    let source_id = op["profile"]["id"]
+        .as_str()
+        .expect("a source id")
+        .to_string();
+
+    let reply = copy(&mut peer, op).await;
+
+    assert_copied(&reply, "dev", true);
+    assert_eq!(
+        copy_trail(&harness).await,
+        [
+            format!("{REQUEST_ACTION}:success"),
+            "operator_copy_profile:success".to_string()
+        ]
+    );
+    let row = request_row(&harness).await;
+    let new_id = reply["profile_id"].as_str().expect("a new id");
+    for named in ["operator-uid-", &source_id, new_id, "auth profile 'dev'"] {
+        assert!(row.contains(named), "{named}: {row}");
+    }
+    for private in ["111122223333", "awsapps", "ReadOnly", "eu-west-1"] {
+        assert!(!row.contains(private), "{private}: {row}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_whose_request_row_cannot_be_written_writes_nothing() {
+    let Some(home) = isolated_home("a_copy_whose_request_row_cannot_be_written_writes_nothing")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    block_rows_of(&harness, REQUEST_ACTION);
+    block_profile_rows(&harness);
+    let existing = "[default]\nregion = eu-west-1\n";
+    seed_config(&home, existing);
+    // A copy that tried to write either would answer `internal`.
+    std::fs::set_permissions(config_path(&home), std::fs::Permissions::from_mode(0o444))
+        .expect("chmod");
+    let mut peer = harness.full_peer().await;
+
+    for op in [dev_copy(), plain_copy()] {
+        let reply = copy(&mut peer, op).await;
+
+        assert_eq!(reply["code"], "audit_unavailable", "{reply}");
+    }
+
+    assert_eq!(config(&home), existing);
+    assert_eq!(copied_rows(&harness).await, 0);
+    assert!(copy_trail(&harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_that_fails_while_writing_reports_its_failure() {
+    let Some(home) = isolated_home("a_copy_that_fails_while_writing_reports_its_failure") else {
+        return;
+    };
+    let harness = daemon().await;
+    block_profile_rows(&harness);
+    let mut peer = harness.full_peer().await;
+
+    for op in [dev_copy(), plain_copy()] {
+        let reply = copy(&mut peer, op).await;
+
+        assert_eq!(reply["code"], "internal", "{reply}");
+    }
+
+    assert!(!config_path(&home).exists());
+    assert_eq!(copied_rows(&harness).await, 0);
+    let pair = [
+        format!("{REQUEST_ACTION}:success"),
+        "operator_copy_profile:failure".to_string(),
+    ];
+    assert_eq!(copy_trail(&harness).await, [pair.clone(), pair].concat());
+}
+
+#[tokio::test]
+async fn a_copy_refused_by_validation_writes_no_request_row() {
+    let Some(_home) = isolated_home("a_copy_refused_by_validation_writes_no_request_row") else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+
+    let reply = copy(&mut peer, copy_op(sso_fields(), "aws-shared-credentials")).await;
+
+    assert_eq!(reply["code"], "forbidden_reference", "{reply}");
+    assert_eq!(
+        copy_trail(&harness).await,
+        ["operator_copy_profile:failure"]
+    );
+}

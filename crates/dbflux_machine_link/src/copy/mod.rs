@@ -674,6 +674,8 @@ pub enum CopyOutcome {
     DriverUnavailable { message: String },
     /// The machine could not write the audit row, so it undid the copy.
     AuditUnavailable { message: String },
+    /// The copy was sent and no reply came back: the machine may have it.
+    Unanswered { message: String },
     /// Any other refusal, with the machine's own code and words.
     Refused {
         code: String,
@@ -697,6 +699,12 @@ pub fn interpret_copy_failure(error: &LinkError) -> CopyOutcome {
         LinkError::Client(ClientError::CapabilityUnavailable {
             capability: OperatorCapability::ProxyCa,
         }) => CopyOutcome::ProxyCaUnsupported,
+        // A failed write may still have delivered the whole request.
+        LinkError::Client(
+            ClientError::Closed(_) | ClientError::RequestTimeout { .. } | ClientError::Io(_),
+        ) => CopyOutcome::Unanswered {
+            message: error.to_string(),
+        },
         _ => CopyOutcome::Refused {
             code: "link".to_string(),
             message: error.to_string(),

@@ -23,7 +23,7 @@ use dbflux_components::controls::{InputEvent, InputState};
 use dbflux_components::modals::ModalFocus;
 use dbflux_ipc::daemon_socket::{CarriedAuthProfile, error_code};
 use dbflux_machine_link::{
-    CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, build_copy_op,
+    CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, LinkState, build_copy_op,
     build_copy_op_with_auth_profile, interpret_copy_failure, interpret_copy_reply,
 };
 use dbflux_ui_base::app_state_entity::AppStateEntity;
@@ -457,6 +457,9 @@ impl CopyConnectionDialog {
                     cx,
                 );
             }
+            CopyOutcome::Unanswered { message } => {
+                self.report_no_reply(destination, message, cx);
+            }
             CopyOutcome::Refused {
                 code,
                 message,
@@ -486,6 +489,38 @@ impl CopyConnectionDialog {
             }
         }
         cx.notify();
+    }
+
+    /// The machine may have the copy, so its list is read again. A link that
+    /// is down reads it when it connects.
+    fn report_no_reply(
+        &mut self,
+        destination: &Destination,
+        cause: String,
+        cx: &mut Context<Self>,
+    ) {
+        report_error(
+            UserFacingError::new(
+                ErrorKind::Network,
+                dbflux_i18n::t!(
+                    "machines.copy.result.no_reply",
+                    machine = destination.name.clone()
+                ),
+            )
+            .with_cause(cause),
+            cx,
+        );
+        self.panel.update(cx, |panel, cx| {
+            let connected = panel.host().is_some_and(|host| {
+                matches!(
+                    host.link_state(&destination.id),
+                    Some(LinkState::Connected { .. })
+                )
+            });
+            if connected {
+                panel.reload_listing(&destination.id, cx);
+            }
+        });
     }
 
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {

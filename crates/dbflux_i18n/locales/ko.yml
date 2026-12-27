@@ -7710,6 +7710,7 @@ machines:
       audit_body: "%{machine}이(가) 복사의 감사 행을 쓰지 못해 복사를 취소했습니다. 아무것도 복사되지 않았습니다. 다시 시도하고, 계속 실패하면 머신의 감사 데이터베이스를 확인하세요."
       auth_profile_renamed: "머신의 인증 프로필: %{name}."
       not_sent: "복사본이 전송되지 않았습니다"
+      no_reply: "%{machine}에서 응답이 없지만 연결이 복사되었을 수 있습니다. 해당 머신의 목록에서 확인할 수 있습니다."
   unlock:
     title: "%{machine} 잠금 해제"
     lead: "%{machine}의 시크릿 저장소를 암호문으로 잠금 해제합니다."

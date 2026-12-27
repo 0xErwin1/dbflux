@@ -1260,3 +1260,36 @@ mod files {
         assert!(!format!("{secrets:?}").contains("PLANTED-KEY-BODY"));
     }
 }
+
+#[test]
+fn only_a_copy_that_may_have_reached_the_machine_is_unanswered() {
+    use crate::{ClientError, LinkError};
+
+    let sent = [
+        ClientError::Closed("eof".to_string()),
+        ClientError::RequestTimeout {
+            after: std::time::Duration::from_secs(300),
+        },
+        ClientError::Io("writing a request failed".to_string()),
+    ];
+    for error in sent {
+        let error = LinkError::Client(error);
+        assert_eq!(
+            interpret_copy_failure(&error),
+            CopyOutcome::Unanswered {
+                message: error.to_string()
+            }
+        );
+    }
+
+    let unsent = [
+        LinkError::NotConnected,
+        LinkError::Client(ClientError::Protocol("too large".to_string())),
+    ];
+    for error in unsent {
+        assert!(matches!(
+            interpret_copy_failure(&error),
+            CopyOutcome::Refused { .. }
+        ));
+    }
+}

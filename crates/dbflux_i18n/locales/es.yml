@@ -7711,6 +7711,7 @@ machines:
       audit_body: "%{machine} no pudo escribir la fila de auditoría de la copia, así que la deshizo. No se copió nada. Inténtalo de nuevo; si sigue fallando, revisa la base de datos de auditoría de la máquina."
       auth_profile_renamed: "Perfil de autenticación allí: %{name}."
       not_sent: "La copia no se envió"
+      no_reply: "%{machine} no respondió y puede que haya copiado la conexión: su lista muestra si lo hizo."
   unlock:
     title: "Desbloquear %{machine}"
     lead: "Desbloquea el almacén de secretos de %{machine} con su frase de paso."

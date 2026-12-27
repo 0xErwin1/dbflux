@@ -7711,6 +7711,7 @@ machines:
       audit_body: "%{machine} could not write the audit row for the copy, so it undid the copy. Nothing was copied. Try again; if it keeps failing, check the machine's audit database."
       auth_profile_renamed: "Auth profile there: %{name}."
       not_sent: "The copy was not sent"
+      no_reply: "%{machine} may have copied the connection without replying: its list shows whether it did."
   unlock:
     title: "Unlock %{machine}"
     lead: "Unlock the secret store of %{machine} with its passphrase."

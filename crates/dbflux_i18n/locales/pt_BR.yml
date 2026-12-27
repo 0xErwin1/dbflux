@@ -4728,6 +4728,7 @@ machines:
     auth_unsupported_body: "Atualize o servidor DBFlux dela."
     result:
       auth_profile_renamed: "Perfil de autenticação lá: %{name}."
+      no_reply: "%{machine} não respondeu e pode ter copiado a conexão: a lista dessa máquina mostra se copiou."
 modals:
   close: Fechar
   active_query:

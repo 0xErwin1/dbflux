@@ -174,12 +174,14 @@ impl OperatorServer {
         .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
     }
 
-    /// Publishes the copy, writes its required audit row and registers it.
+    /// Records the request, publishes the copy, writes its required result row
+    /// and registers it.
     ///
-    /// The copy is audit-first in effect (C11): a copy whose row cannot be
-    /// written is undone, so the daemon never serves a profile and holds its
-    /// values with no trace of who put them there. The live registry takes
-    /// the profile only after the row is written.
+    /// Nothing is written before the request row is (C11), so a daemon that
+    /// stops in the middle leaves a record of who asked. A copy whose result
+    /// row cannot be written is undone, so the daemon never serves a profile
+    /// and holds its values with no trace of who put them there. The live
+    /// registry takes the profile only after that row is written.
     async fn finish_copy(
         &self,
         uid: u32,
@@ -187,6 +189,16 @@ impl OperatorServer {
         mut normalized: NormalizedCopy,
         auth: Option<AuthPlacement>,
     ) -> Result<CopiedProfile, ChannelError> {
+        let request = audit::copy_requested_event(
+            uid,
+            source_id,
+            &normalized.profile.id.to_string(),
+            auth.as_ref().map(AuthPlacement::desktop_name),
+        );
+        audit::write_required(&self.state, request, "the operator copy")
+            .await
+            .map_err(|failure| ChannelError::new(error_code::AUDIT_UNAVAILABLE, failure))?;
+
         // The AWS config is written first, because the profile saved below
         // names what ended up there; every failure after it takes it back.
         let placed = match auth {
@@ -210,6 +222,12 @@ impl OperatorServer {
                         .await;
                     failure.message = copy_failure_message(&failure.message, &cleanup, &profile_id);
                 }
+                audit::write(
+                    &self.state,
+                    audit::copy_refused_event(uid, source_id, failure.code, &failure.message),
+                    "unable to record the failed copy",
+                )
+                .await;
                 return Err(failure);
             }
         };
@@ -251,24 +269,29 @@ impl OperatorServer {
         if placed.is_some() {
             self.state.refresh_reflected_auth_profiles().await;
         }
-        let mut manager = self.state.profile_manager.write().await;
-        match crate::daemon::egress::check_hop_egress_in(
-            &self.state.driver_registry,
-            &normalized.profile,
-            self.egress_mode,
-        ) {
-            // The agent socket connects through the same manager and reads
-            // the load error, so a profile whose hop the daemon cannot give a
-            // stream is refused there as well.
-            Err(refusal) => manager.add_with_load_error(normalized.profile, refusal.to_string()),
-            Ok(()) => manager.add(normalized.profile),
-        }
+        self.register_copy(normalized.profile).await;
 
         Ok(CopiedProfile {
             profile_id: new_id.to_string(),
             warning,
             auth: placed,
         })
+    }
+
+    /// Puts the copied profile in the live registry.
+    async fn register_copy(&self, profile: dbflux_core::ConnectionProfile) {
+        let mut manager = self.state.profile_manager.write().await;
+        match crate::daemon::egress::check_hop_egress_in(
+            &self.state.driver_registry,
+            &profile,
+            self.egress_mode,
+        ) {
+            // The agent socket connects through the same manager and reads
+            // the load error, so a profile whose hop the daemon cannot give a
+            // stream is refused there as well.
+            Err(refusal) => manager.add_with_load_error(profile, refusal.to_string()),
+            Ok(()) => manager.add(profile),
+        }
     }
 
     /// Records what a failed copy could not take back, if anything.

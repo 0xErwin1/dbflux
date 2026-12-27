@@ -1536,15 +1536,23 @@ up to a whole millisecond, so a retry after it finds a token.
 Copy and unlock are audited first or they do not stand, each in its own
 order. An unlock verifies the passphrase, writes its audit row, and only then
 installs the store's keys, so a row that cannot be written leaves the store as it
-was. A copy publishes its store entries and profile row first, then writes its audit
-row within the bound, and is undone (entries and row removed, nothing registered)
-when the row cannot be written. A rollback that itself fails says so in the reply,
+was. A copy that passed validation writes a request row,
+`operator_copy_profile_requested`, before it writes anything: the operator, the source
+and new profile ids and, when one is carried, the auth profile's name. When that row
+cannot be written, nothing is written and the reply is `audit_unavailable`. A refused
+copy has only its `operator_copy_profile` row. The copy then publishes its store entries
+and profile row, writes its `operator_copy_profile` result row within the bound, and is
+undone (entries and row removed, nothing registered) when the row cannot be written. A rollback that itself fails says so in the reply,
 names the copied profile's id and what remained, because that copy can come back
 at the next start. The same holds when the profile save itself fails and the removal of the
 store entries then fails: the reply says the copy failed and that its secret entries may
 remain under the profile id (remove them from the secret store; `dbflux-server store` has no remove command yet), and an error audit row
 records the failed rollback. The whole copy, its audit row and its rollback run to their end
 even if the connection that asked for it goes away meanwhile.
+
+A request row with no `operator_copy_profile` row after it for that copy means the
+daemon stopped in the middle, or could not write the result row. The connection, its
+store entries or the AWS config section may exist: check for the new profile id.
 
 A copy whose store write was applied but could not be made durable — the store file
 was replaced and syncing its directory then failed — is kept, not undone: the new

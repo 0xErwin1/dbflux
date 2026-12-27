@@ -979,3 +979,92 @@ fn files_are_named_in_the_case_a_sentence_needs() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A copy with no reply
+// ---------------------------------------------------------------------------
+
+fn show_toasts(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let host = cx.new(|_| dbflux_ui_base::toast::ToastHost::new());
+        cx.set_global(dbflux_ui_base::toast::ToastGlobal { host });
+    });
+}
+
+fn toast_title(window: &mut VisualTestContext) -> Option<String> {
+    window.update(|_, cx| {
+        cx.global::<dbflux_ui_base::toast::ToastGlobal>()
+            .host
+            .read(cx)
+            .last_toast_title()
+    })
+}
+
+#[gpui::test]
+fn a_sent_copy_with_no_reply_says_the_machine_may_have_it(cx: &mut TestAppContext) {
+    show_toasts(cx);
+    let answered = answers(StoreState::Unlocked, copied());
+    let machine = ScriptedMachine::new(move |op| match op {
+        // Ends the connection with the request received and unanswered.
+        OperatorOp::CopyProfile { .. } => panic!("the link drops before the reply"),
+        other => answered(other),
+    });
+    let (opened, window) = open_dialog_on(cx, postgres("db.example.com"), None, machine);
+    let machine_name = opened.dialog.read_with(window, |dialog, cx| {
+        dialog.selected_destination(cx).expect("a destination").name
+    });
+
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |window| toast_title(window).is_some());
+
+    assert_eq!(
+        toast_title(window),
+        Some(dbflux_i18n::t!(
+            "machines.copy.result.no_reply",
+            machine = machine_name
+        ))
+    );
+    wait_until(window, |_| {
+        opened
+            .machine
+            .requests()
+            .iter()
+            .skip_while(|op| !matches!(op, OperatorOp::CopyProfile { .. }))
+            .any(|op| matches!(op, OperatorOp::ListProfiles))
+    });
+    opened.dialog.read_with(window, |dialog, _| {
+        assert!(dialog.is_visible());
+        assert!(!dialog.sending);
+    });
+}
+
+#[gpui::test]
+fn a_copy_that_never_left_says_it_was_not_sent(cx: &mut TestAppContext) {
+    show_toasts(cx);
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.update(window, |dialog, cx| {
+        let destination = dialog.selected_destination(cx).expect("a destination");
+        let travelled = Travelled {
+            password: true,
+            tunnel: false,
+            proxy: false,
+            files: false,
+            auth_profile: None,
+        };
+        let outcome = dbflux_machine_link::interpret_copy_failure(
+            &dbflux_machine_link::LinkError::NotConnected,
+        );
+        dialog.finish_copy(&destination, "shop-pg", "shop-pg", travelled, outcome, cx);
+    });
+
+    assert_eq!(
+        toast_title(window),
+        Some(dbflux_i18n::t!("machines.copy.result.not_sent"))
+    );
+}
