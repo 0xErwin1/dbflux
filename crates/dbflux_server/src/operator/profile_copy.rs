@@ -145,7 +145,7 @@ impl OperatorServer {
         }
 
         if let Some(auth) = &auth
-            && let Err(reason) = auth.check_settings(&self.state, &normalized.profile)
+            && let Err(reason) = auth.check_settings(&self.state, &normalized)
         {
             return Err(self
                 .refuse_copy(uid, &source_id, error_code::INVALID_PROFILE, reason)
@@ -191,7 +191,7 @@ impl OperatorServer {
         // names what ended up there; every failure after it takes it back.
         let placed = match auth {
             None => None,
-            Some(auth) => match auth.place(&self.state, &mut normalized.profile).await {
+            Some(auth) => match auth.place(&self.state, &mut normalized).await {
                 Ok(placed) => Some(placed),
                 Err(reason) => {
                     return Err(self

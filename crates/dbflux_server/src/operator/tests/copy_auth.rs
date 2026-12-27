@@ -1098,6 +1098,32 @@ async fn an_access_key_setting_the_driver_does_not_read_keeps_no_exception() {
 }
 
 #[tokio::test]
+async fn a_blank_access_key_is_no_key_of_its_own() {
+    let Some(_home) = isolated_home("a_blank_access_key_is_no_key_of_its_own") else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+
+    for config in static_key_configs(None) {
+        let mut op = copy_of(config);
+        op["secrets"] = json!([
+            {"field": "access_key_id", "value": "  "},
+            {"field": "password", "value": "fake-key"}
+        ]);
+
+        let reply = copy(&mut peer, op).await;
+
+        let stored = stored_config(&harness, &reply).await;
+        let settings = stored
+            .as_object()
+            .and_then(|object| object.values().next())
+            .expect("the variant");
+        assert_eq!(settings["profile"], "dev", "{stored}");
+    }
+}
+
+#[tokio::test]
 async fn an_access_key_without_its_secret_refuses_the_copy() {
     let Some(home) = isolated_home("an_access_key_without_its_secret_refuses_the_copy") else {
         return;
@@ -1111,6 +1137,11 @@ async fn an_access_key_without_its_secret_refuses_the_copy() {
     for config in static_key_configs(None) {
         let mut by_secret = copy_of(config);
         by_secret["secrets"] = json!([{"field": "access_key_id", "value": "FAKEACCESSKEY"}]);
+        copies.push(by_secret.clone());
+        by_secret["secrets"] = json!([
+            {"field": "access_key_id", "value": "FAKEACCESSKEY"},
+            {"field": "password", "value": "  "}
+        ]);
         copies.push(by_secret);
     }
 

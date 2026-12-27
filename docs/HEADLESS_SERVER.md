@@ -794,7 +794,8 @@ puts it. `copy_profile` takes one more optional field, from a client that declar
 - **Audit and undo.** The copy's row names the auth profile and says whether it was
   added or reused. A copy that fails, or whose row cannot be written, takes back
   what it appended. When another program has edited the file so that this cannot be
-  done safely, the reply and an audit row say that the sections remain. A section
+  done safely, the reply says that the sections remain, and the daemon tries to audit
+  it too; that row can be missing when the audit log itself is what failed. A section
   another program has renamed is not recognised. A program that does not wait for
   the daemon can still lose an edit, or the added sections, if it writes in the
   instant between the daemon's last read and its removal of them, or rewrites the

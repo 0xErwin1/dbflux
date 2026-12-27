@@ -236,6 +236,7 @@ fn an_undo_reports_an_added_section_whose_header_was_only_respelled() {
     }
 }
 
+#[cfg(unix)]
 const PARTIAL_WRITE_DIRECTORY: &str = "DBFLUX_TEST_PARTIAL_WRITE";
 
 /// The child runs under a file size limit, so its one write stops part way.

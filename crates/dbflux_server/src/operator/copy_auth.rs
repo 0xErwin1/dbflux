@@ -2,10 +2,11 @@
 //! into the AWS config of the daemon's user ([`dbflux_aws::place_sso_profile`]),
 //! and bound to the copied connection under the daemon's own id and name.
 
-use dbflux_core::ConnectionProfile;
 use dbflux_ipc::daemon_socket::{CarriedAuthProfile, error_code};
 use dbflux_mcp_server::state::ServerState;
 use uuid::Uuid;
+
+use super::copy::NormalizedCopy;
 
 /// The copy frame's auth profile, and whether the connection may send one.
 #[derive(Debug, Default)]
@@ -40,7 +41,7 @@ impl PlacedAuth {
 #[cfg(feature = "aws")]
 mod placing {
     use super::*;
-    use dbflux_core::{FormFieldKind, ValueRef};
+    use dbflux_core::{ConnectionProfile, FormFieldKind, ValueRef};
 
     static CONFIG_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -95,27 +96,34 @@ mod placing {
         pub(in super::super) fn check_settings(
             &self,
             state: &ServerState,
-            connection: &ConnectionProfile,
+            copy: &NormalizedCopy,
         ) -> Result<(), String> {
-            self.carried()
-                .bind(state, &mut connection.clone(), self.spec.name())
+            self.carried(copy)
+                .bind(state, &mut copy.profile.clone(), self.spec.name())
         }
 
-        fn carried(&self) -> Carried {
+        fn carried(&self, copy: &NormalizedCopy) -> Carried {
             Carried {
                 name: self.desktop_name.clone(),
                 id: self.desktop_id.to_string(),
+                blank_entries: copy
+                    .store_entries
+                    .iter()
+                    .filter(|entry| entry.value.expose().trim().is_empty())
+                    .map(|entry| entry.name.clone())
+                    .collect(),
             }
         }
 
-        /// Puts the profile in the AWS config and points `connection` at it.
+        /// Puts the profile in the AWS config and points the connection at it.
         pub(in super::super) async fn place(
             self,
             state: &ServerState,
-            connection: &mut ConnectionProfile,
+            copy: &mut NormalizedCopy,
         ) -> Result<PlacedAuth, String> {
             let gate = CONFIG_GATE.lock().await;
-            let carried = self.carried();
+            let carried = self.carried(copy);
+            let connection = &mut copy.profile;
             let spec = self.spec;
             let placed = tokio::task::spawn_blocking(move || dbflux_aws::place_sso_profile(&spec))
                 .await
@@ -146,9 +154,22 @@ mod placing {
     struct Carried {
         name: String,
         id: String,
+        /// The copied store entries that hold nothing but spaces, which a
+        /// driver reads as absent.
+        blank_entries: Vec<String>,
     }
 
     impl Carried {
+        /// What a value reference gives its field: its value when it is a
+        /// literal or blank, and otherwise a stand-in for a value.
+        fn referenced(&self, field: &str, value_ref: &ValueRef) -> String {
+            match value_ref {
+                ValueRef::Literal { value } => value.clone(),
+                _ if self.blank_entries.iter().any(|entry| entry == field) => String::new(),
+                _ => field.to_string(),
+            }
+        }
+
         /// Exact case: the AWS SDK tells `dev` and `DEV` apart.
         fn is_named_by(&self, value: &str) -> bool {
             let value = value.trim();
@@ -180,13 +201,16 @@ mod placing {
             // it declares. Any other stored setting signs nothing in.
             let mut values = driver.extract_profile_values(connection);
             // What the connect path will patch over the config.
-            values.extend(connection.value_refs.iter().map(|(field, value_ref)| {
-                let value = match value_ref {
-                    ValueRef::Literal { value } => value.clone(),
-                    _ => field.clone(),
-                };
-                (field.clone(), value)
-            }));
+            values.extend(
+                connection
+                    .value_refs
+                    .iter()
+                    .map(|(field, value_ref)| (field.clone(), self.referenced(field, value_ref))),
+            );
+            let has_secret = connection
+                .value_refs
+                .get("password")
+                .is_some_and(|value_ref| !self.referenced("password", value_ref).trim().is_empty());
 
             let mut config = serde_json::to_value(&connection.config).map_err(unwritable)?;
             let Some((variant, body)) = config
@@ -232,7 +256,7 @@ mod placing {
                     {
                         // Without its secret the driver would sign in with
                         // the daemon's default credentials.
-                        if !connection.value_refs.contains_key("password") {
+                        if !has_secret {
                             return Err(
                                 "the connection has its own access key and no secret for it, so \
                                  it would not sign in with its auth profile; save the secret on \
@@ -375,7 +399,7 @@ mod unsupported {
         pub(in super::super) fn check_settings(
             &self,
             _state: &ServerState,
-            _connection: &ConnectionProfile,
+            _copy: &NormalizedCopy,
         ) -> Result<(), String> {
             match *self {}
         }
@@ -383,7 +407,7 @@ mod unsupported {
         pub(in super::super) async fn place(
             self,
             _state: &ServerState,
-            _connection: &mut ConnectionProfile,
+            _copy: &mut NormalizedCopy,
         ) -> Result<PlacedAuth, String> {
             match self {}
         }
