@@ -66,10 +66,13 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
-use dbflux_sync_crypto::DeviceKeys;
-use dbflux_sync_protocol::{KeyPurpose, RecordHeader, RecordId, SpaceId};
+use dbflux_sync_crypto::{DeviceKeys, RecordIdsKey};
+use dbflux_sync_protocol::{DeviceId, IdentityOp, KeyPurpose, RecordHeader, RecordId, SpaceId};
 use zeroize::Zeroizing;
 
 pub use push::{Carried, Landed, NotSent, Outgoing, Pending, Prepared};
@@ -112,6 +115,9 @@ pub struct Records {
     member: Member,
     space_id: SpaceId,
     size: PushSize,
+    /// Of the identity chain, which only grows: the last entry read and the
+    /// devices added up to it.
+    added: (u64, BTreeSet<DeviceId>),
 }
 
 impl Records {
@@ -123,7 +129,12 @@ impl Records {
             member,
             space_id,
             size: PushSize::default(),
+            added: (0, BTreeSet::new()),
         })
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.member.device_id
     }
 
     /// The id that the record of `header` has in this space, also before
@@ -138,6 +149,65 @@ impl Records {
     ) -> Result<RecordId, FlowError> {
         let keys = self.host.member_keys(self.member)?;
         let held = self.pulled(&keys, replica, session)?;
+        let ids = self.ids_key(&held, replica)?;
+
+        Ok(ids.record_id(&self.space_id, header)?)
+    }
+
+    /// The id of `header` as [`Records::record_id`] gives it, and that of the
+    /// header `per_device` gives for each device the account has had, revoked
+    /// ones too. One pull for all.
+    pub fn record_ids_with_devices<S: CopyStore>(
+        &mut self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+        header: &RecordHeader,
+        per_device: impl Fn(DeviceId) -> Result<RecordHeader, FlowError>,
+    ) -> Result<(RecordId, BTreeMap<DeviceId, RecordId>), FlowError> {
+        let keys = self.host.member_keys(self.member)?;
+        let held = self.pulled(&keys, replica, session)?;
+        self.note_devices(replica)?;
+        let ids = self.ids_key(&held, replica)?;
+        let of_devices = self
+            .added
+            .1
+            .iter()
+            .map(|&device_id| {
+                let header = per_device(device_id)?;
+                Ok((device_id, ids.record_id(&self.space_id, &header)?))
+            })
+            .collect::<Result<_, FlowError>>()?;
+
+        Ok((ids.record_id(&self.space_id, header)?, of_devices))
+    }
+
+    /// Reads the entries of the identity chain that were not read yet.
+    fn note_devices<S: CopyStore>(&mut self, replica: &Replica<S>) -> Result<(), FlowError> {
+        let identity = replica.identity().ok_or(FlowError::NotMember)?;
+        if identity.head().seq <= self.added.0 {
+            return Ok(());
+        }
+        for entry in replica.identity_entries_after(self.added.0)? {
+            match entry.op {
+                IdentityOp::Genesis { first_device, .. } => {
+                    self.added.1.insert(first_device.device_id);
+                }
+                IdentityOp::AddDevice { device } => {
+                    self.added.1.insert(device.device_id);
+                }
+                IdentityOp::RevokeDevice { .. } | IdentityOp::SetRecovery { .. } => {}
+            }
+            self.added.0 = entry.seq;
+        }
+
+        Ok(())
+    }
+
+    fn ids_key<'a, S: CopyStore>(
+        &self,
+        held: &'a Held,
+        replica: &Replica<S>,
+    ) -> Result<&'a RecordIdsKey, FlowError> {
         let (chain, _) = replica.space(&self.space_id).ok_or(FlowError::NotMember)?;
         let Some(ids) = held.record_ids(&self.space_id) else {
             let unretired = chain.unretired_keys();
@@ -149,7 +219,7 @@ impl Records {
             return Err(FlowError::KeysNotHeld(lost));
         };
 
-        Ok(ids.record_id(&self.space_id, header)?)
+        Ok(ids)
     }
 
     /// The copy at the heads the server has now, and the keys this device holds.

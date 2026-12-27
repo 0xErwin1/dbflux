@@ -172,6 +172,11 @@ impl<S: CopyStore> Run<'_, S> {
             self.ask_choice()?;
         }
 
+        let (names, unread): (Vec<Unread>, Vec<Unread>) = unread
+            .iter()
+            .cloned()
+            .partition(|one| self.name_records.contains(&one.record_id));
+
         let mut refused = 0;
         loop {
             self.settle()?;
@@ -189,7 +194,7 @@ impl<S: CopyStore> Run<'_, S> {
                 &Incoming {
                     space_id: &space_id,
                     records,
-                    unread,
+                    unread: &unread,
                     position,
                     choice_understood: self.choice_understood,
                 },
@@ -229,6 +234,9 @@ impl<S: CopyStore> Run<'_, S> {
             if let Some(choice_id) = self.choice_id.map(|id| id.to_string()) {
                 planned.batch.unread.retain(|id| *id != choice_id);
             }
+            // One may be listed from before its device was known here.
+            let settled = names.iter().map(|one| one.record_id.to_string());
+            planned.batch.settled.extend(settled);
             self.keep_unread_of_deletions(records, &mut planned.batch)?;
             match self.tracking.apply(&planned.batch) {
                 Ok(()) => {
