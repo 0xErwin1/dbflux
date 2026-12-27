@@ -108,6 +108,12 @@ impl Creating {
         }
     }
 
+    /// Whether the account was asked for, so that it may exist although this
+    /// flow did not end: only its words open it then.
+    pub fn may_exist(&self) -> bool {
+        self.record.as_ref().is_some_and(|record| record.sent)
+    }
+
     #[cfg(test)]
     pub(crate) fn holds_phrase(&self) -> bool {
         self.phrase.is_some()

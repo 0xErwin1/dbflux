@@ -109,7 +109,7 @@ impl<S: CopyStore> Replica<S> {
     }
 
     /// An identity entry as the store holds it now, which is not verified again.
-    pub(crate) fn identity_entry(&self, seq: u64) -> Result<Option<IdentityEntry>, StoreError> {
+    pub fn identity_entry(&self, seq: u64) -> Result<Option<IdentityEntry>, StoreError> {
         let mut entries = self.store.load()?.identity;
         entries.retain(|entry| entry.seq == seq);
 
