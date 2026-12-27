@@ -293,3 +293,24 @@ fn a_wipe_deletes_an_edit_that_waits() {
     assert!(matches!(rig.status(), Status::Revoked(_)));
     assert_eq!(rig.queries(), Vec::<String>::new());
 }
+
+#[test]
+fn turning_off_with_the_server_says_that_the_device_stays_listed() {
+    let (rig, _peer) = with_both();
+    let device = rig.state().account.expect("account").device;
+
+    let told = turn_off(&rig, false);
+
+    assert_eq!(told.answer(), Answer::Done);
+    let events = [told.events, rig.events()].concat();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SyncEvent::AccountNotices(notices) if notices.iter().any(|notice| matches!(
+                notice,
+                dbflux_sync_client::Notice::LeftListed { device_id, .. } if *device_id == device
+            ))
+        )),
+        "{events:?}"
+    );
+}

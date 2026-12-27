@@ -7,6 +7,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use dbflux_sync_protocol::{AccountId, CollectionName, DeviceId, DeviceName};
+use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
 use super::{FlowError, FlowStore, Host, LostKey, Saved, leave::RevokedBy};
@@ -101,6 +102,13 @@ pub enum Notice {
         account_id: AccountId,
         device_id: DeviceId,
     },
+    /// The words in force were set by `device_id`, which was revoked, or by a
+    /// device that descends from it: who did not make that change has to change
+    /// them.
+    WordsSetByRevoked {
+        account_id: AccountId,
+        device_id: DeviceId,
+    },
     /// Keys a recovery or a revocation left this device unable to open: what is
     /// under them stays closed to it until a device that holds them wraps them,
     /// if one is left.
@@ -111,24 +119,67 @@ pub enum Notice {
 }
 
 impl Notice {
-    /// The devices it names as possibly added to the account. Empty for the
-    /// notices that are about something else.
-    fn possibly_added(&self) -> Vec<DeviceId> {
+    /// The devices it is about. Empty for the revocation of this device and for
+    /// what is about keys.
+    fn devices(&self) -> Vec<DeviceId> {
         match self {
             Self::JoinDropped { device_id, .. }
             | Self::RecoveryAbandoned { device_id, .. }
             | Self::ApprovalExpired { device_id, .. }
             | Self::AddedMeanwhile { device_id, .. }
-            | Self::ApprovalLeft { device_id, .. } => vec![*device_id],
+            | Self::ApprovalLeft { device_id, .. }
+            | Self::LeftListed { device_id, .. }
+            | Self::RevocationLeft { device_id, .. }
+            | Self::WordsSetByRevoked { device_id, .. } => vec![*device_id],
             Self::AnsweredByOther {
                 device_id, also, ..
             } => std::iter::once(*device_id).chain(*also).collect(),
-            Self::Revoked { .. }
-            | Self::LeftListed { .. }
-            | Self::RevocationLeft { .. }
-            | Self::KeysNotOpened { .. } => Vec::new(),
+            Self::Revoked { .. } | Self::KeysNotOpened { .. } => Vec::new(),
         }
     }
+
+    /// Whether it names nothing but `device`.
+    pub(crate) fn is_only_about(&self, device: DeviceId) -> bool {
+        let devices = self.devices();
+
+        !devices.is_empty() && devices.iter().all(|named| *named == device)
+    }
+
+    /// Whether the verified chain leaves nothing to do about it, for a member.
+    fn is_settled_by(&self, identity: &IdentityChain) -> bool {
+        match self {
+            // What is added later shows in the list of devices of the member.
+            Self::JoinDropped {
+                account_id: None,
+                device_id,
+            } => !is_active(identity, *device_id),
+            Self::JoinDropped {
+                account_id: Some(account_id),
+                device_id,
+            }
+            | Self::RecoveryAbandoned {
+                account_id,
+                device_id,
+            } if *account_id == identity.account_id() => !is_active(identity, *device_id),
+            Self::LeftListed { .. }
+            | Self::RevocationLeft { .. }
+            | Self::WordsSetByRevoked { .. } => false,
+            // One that the chain only does not have may still be added.
+            _ => {
+                let devices = self.devices();
+                !devices.is_empty()
+                    && devices
+                        .iter()
+                        .all(|device| identity.revocation(device).is_some())
+            }
+        }
+    }
+}
+
+fn is_active(identity: &IdentityChain, device: DeviceId) -> bool {
+    identity
+        .active_devices()
+        .any(|active| active.device_id == device)
 }
 
 impl Saved {
@@ -156,10 +207,10 @@ pub fn notice_shown(store: &dyn FlowStore, notice: &Notice) -> Result<(), FlowEr
 }
 
 impl Host {
-    /// Forgets the notices about devices that the verified chain of `replica`
-    /// revokes, and gives them: there is nothing left to do about those. A
-    /// device that the chain only does not have keeps its notice, as it may
-    /// still be added. It writes nothing if there is none.
+    /// Forgets the notices that the verified chain of `replica`, that of a
+    /// member, settles, and gives them: those about devices it revokes, and
+    /// those of a join or a recovery of this account whose device it does not
+    /// list as active. It writes nothing if there is none.
     pub fn drop_settled_notices<S: CopyStore>(
         &self,
         replica: &Replica<S>,
@@ -167,18 +218,11 @@ impl Host {
         let Some(identity) = replica.identity() else {
             return Ok(Vec::new());
         };
-        let settled = |notice: &Notice| {
-            let devices = notice.possibly_added();
-            !devices.is_empty()
-                && devices
-                    .iter()
-                    .all(|device| identity.revocation(device).is_some())
-        };
         let dropped: Vec<Notice> = self
             .saved()?
             .notices
             .into_iter()
-            .filter(|notice| settled(notice))
+            .filter(|notice| notice.is_settled_by(identity))
             .collect();
         if !dropped.is_empty() {
             self.update(|saved| {

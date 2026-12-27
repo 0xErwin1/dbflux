@@ -432,3 +432,57 @@ fn only_what_still_has_the_name_of_the_review_is_renamed() {
         ])
     );
 }
+
+#[test]
+fn a_preview_with_a_rename_prints_no_name() {
+    let (world, _laptop, mut phone) = account_and_phone(
+        &[("a1", "salaries", "theirs")],
+        &[("p1", "salaries", "mine")],
+    );
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert_eq!(query_counts(&preview), (0, 1));
+    let printed = format!("{preview:?}");
+    assert!(!printed.contains("salaries"), "{printed}");
+}
+
+/// What sync changed by itself is not an edit of the person.
+#[test]
+fn a_prefix_that_sync_changed_makes_no_copy_after_the_kind_was_off() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop
+        .device
+        .snippet("s1", "Late payments", "late", "theirs");
+    laptop.sync(&world);
+    phone.device.snippet("m1", "Mine", "late", "mine");
+    let preview = phone.preview(&world).expect("preview");
+    let backup = phone.backup("backup.db");
+    phone.accept(&world, &preview, &backup).expect("accept");
+    // The renamed prefix does not go up before the kind is turned off.
+    lose_commit(&world, &mut phone);
+    laptop.set(&world, SNIPPET, Choice::Off).expect("off");
+    phone.sync(&world);
+    laptop.set(&world, SNIPPET, Choice::On).expect("on");
+
+    let preview = phone.preview(&world).expect("preview");
+    let backup = phone.backup("again.db");
+    phone.accept(&world, &preview, &backup).expect("accept");
+    phone.sync(&world);
+    first_sync(&world, &mut laptop);
+    settle(&world, &mut [&mut phone, &mut laptop]);
+
+    let mut names: Vec<String> = laptop
+        .items()
+        .values()
+        .filter_map(|content| match content {
+            RecordContent::Snippet(snippet) => Some(snippet.name.clone()),
+            RecordContent::SavedSqlQuery(_) => None,
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Late payments", "Mine"]);
+}

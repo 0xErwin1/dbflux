@@ -567,7 +567,7 @@ fn a_request_is_not_sent_without_the_keys_it_names() {
 
 fn joining_device(machine: &Machine) -> DeviceId {
     match crate::FlowStore::load(&*machine.flows).unwrap().enrolling {
-        Some(crate::flow::Enrolling::Joining { device_id }) => device_id,
+        Some(crate::flow::Enrolling::Joining { device_id, .. }) => device_id,
         other => panic!("{other:?}"),
     }
 }
@@ -789,4 +789,27 @@ fn a_saved_join_keeps_the_typed_name_until_it_ends() {
     request.send(Instant::now()).unwrap();
     request.cancel(&new.copy).unwrap();
     assert_eq!(new.flows.load().unwrap().device_name(), None);
+}
+
+#[test]
+fn a_request_that_was_sent_and_is_cancelled_says_that_it_may_have_been_added() {
+    let (world, ..) = account();
+    for sent in [false, true] {
+        let new = Machine::default();
+        let mut request = new_request(&world, &new, Instant::now());
+        if sent {
+            request.send(Instant::now()).unwrap();
+        }
+
+        let device_id = request.cancel(&new.copy).unwrap();
+
+        let told: Vec<crate::Notice> = sent
+            .then_some(crate::Notice::JoinDropped {
+                account_id: None,
+                device_id,
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(new.flows.load().unwrap().notices(), told, "{sent}");
+    }
 }

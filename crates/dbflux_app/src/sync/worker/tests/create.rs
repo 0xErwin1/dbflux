@@ -1,8 +1,11 @@
 use dbflux_storage::GateState;
-use dbflux_sync_client::test_support::{Reply, World};
+use dbflux_sync_client::{
+    KeyringError,
+    test_support::{Reply, World},
+};
 
 use super::*;
-use crate::sync::worker::{FlowKind, Reason, Refused};
+use crate::sync::worker::{FlowKind, Reason, Refused, StoppedReason};
 
 fn rig() -> Rig {
     let mut rig = Rig::new(World::empty());
@@ -276,4 +279,41 @@ fn a_creation_that_fails_again_is_not_left_as_working() {
     rig.say(flow, Step::AskedWords(words_at(&words, positions)));
 
     assert_eq!(rig.status(), Status::Off);
+}
+
+#[test]
+fn a_keyring_that_cannot_be_used_is_told_before_any_words_or_code() {
+    for fault in [KeyringError::Unavailable, KeyringError::Locked] {
+        let rig = rig();
+        rig.keyring.fail(Some(fault));
+        let server = rig.server();
+        let requests = [
+            create(&rig, INVITE),
+            Request::Join {
+                server: server.clone(),
+                name: "mine".to_owned(),
+            },
+            Request::Recover {
+                server,
+                email: Secret::new(EMAIL),
+                words: Secret::new("one"),
+                name: "mine".to_owned(),
+            },
+        ];
+
+        for request in requests {
+            let before = rig.world.requests();
+
+            let told = rig.ask(request);
+
+            assert_eq!(
+                told.answer(),
+                Answer::Failed(Reason::Stopped(StoppedReason::Keyring(fault))),
+                "{:?}",
+                told.events
+            );
+            assert!(told.steps(told.id).is_empty(), "{:?}", told.events);
+            assert_eq!(rig.world.requests(), before);
+        }
+    }
 }

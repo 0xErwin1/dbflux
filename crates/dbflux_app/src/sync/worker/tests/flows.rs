@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fs};
 
 use dbflux_storage::{GateReason, GateState};
 use dbflux_sync::Choice;
@@ -777,4 +777,196 @@ fn who_revoked_this_device_keeps_its_name_after_a_restart() {
             "{restarted}"
         );
     }
+}
+
+/// The files of the directory of the backups.
+fn left_in_backups(rig: &Rig) -> Vec<String> {
+    let directory = rig.database.with_file_name("backups");
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("backups")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("name")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The files sync makes, and others that are only near them.
+const SYNC_BACKUPS: [&str; 3] = [
+    "before-sync-2026-01-02.db",
+    "before-sync-2026-01-02-3.db",
+    ".before-sync-2026-01-02.db.0b0e0d5e-7a0c-4a53-9a55-3a2a5f9b4c1e.partial",
+];
+const OTHER_FILES: [&str; 5] = [
+    "before-sync-2026-01-02.db.old",
+    "before-sync-mine.db",
+    "before-sync-2026-01-02-x.db",
+    "keep.db",
+    "notes-before-sync-2026-01-02.db",
+];
+
+fn fill_backups(rig: &Rig) {
+    let directory = rig.database.with_file_name("backups");
+    fs::create_dir_all(&directory).expect("directory");
+    for name in SYNC_BACKUPS.iter().chain(&OTHER_FILES) {
+        fs::write(directory.join(name), "data").expect("file");
+    }
+}
+
+fn others() -> Vec<String> {
+    let mut names: Vec<String> = OTHER_FILES.map(str::to_owned).to_vec();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_revocation_with_deletion_deletes_the_backups_that_sync_made() {
+    let (rig, laptop, device) = up_to_date();
+    fill_backups(&rig);
+    let directory = rig.database.with_file_name("backups");
+    let outside = rig.database.with_file_name("outside.db");
+    fs::write(&outside, "data").expect("file");
+    fs::create_dir(directory.join("before-sync-2026-01-03.db")).expect("directory");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, directory.join("before-sync-2026-01-04.db"))
+        .expect("link");
+    let mut stay = others();
+    stay.push("before-sync-2026-01-03.db".to_owned());
+    #[cfg(unix)]
+    stay.push("before-sync-2026-01-04.db".to_owned());
+    stay.sort();
+    revoke_the_rig(&rig, &laptop, device, true);
+
+    rig.sync_now();
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    assert_eq!(left_in_backups(&rig), stay);
+    assert!(outside.exists());
+}
+
+#[test]
+fn a_revocation_without_deletion_and_turning_off_keep_the_backups() {
+    for revoke in [false, true] {
+        let (rig, laptop, device) = up_to_date();
+        fill_backups(&rig);
+        let before = left_in_backups(&rig);
+
+        if revoke {
+            revoke_the_rig(&rig, &laptop, device, false);
+            rig.sync_now();
+        } else {
+            rig.ask(Request::TurnOff {
+                delete_local: true,
+                without_server: false,
+            });
+        }
+
+        assert!(matches!(rig.status(), Status::Off | Status::Revoked(_)));
+        assert_eq!(left_in_backups(&rig), before, "{revoke}");
+    }
+}
+
+#[test]
+fn backups_are_gone_when_a_cut_leave_is_finished() {
+    let (mut rig, laptop, device) = up_to_date();
+    fill_backups(&rig);
+    revoke_the_rig(&rig, &laptop, device, true);
+    rig.keyring.fail_deletes(true);
+    rig.sync_now();
+    rig.keyring.fail_deletes(false);
+
+    rig.restart();
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    assert_eq!(left_in_backups(&rig), others());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_that_cannot_be_deleted_is_told_and_does_not_stop_the_leave() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (rig, laptop, device) = up_to_date();
+    fill_backups(&rig);
+    let directory = rig.database.with_file_name("backups");
+    let mode = |mode| {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    revoke_the_rig(&rig, &laptop, device, true);
+    mode(0o500);
+
+    rig.sync_now();
+    mode(0o700);
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    assert!(rig.keyring.is_empty());
+    let kept = directory.join(SYNC_BACKUPS[0]).display().to_string();
+    let rows = rig.audit.rows();
+    assert!(
+        rows.iter().any(|row| row
+            .error_message
+            .as_deref()
+            .is_some_and(|text| text.contains(&kept))),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn what_a_wipe_deletes_is_not_left_in_the_database_files() {
+    let (rig, laptop, device) = up_to_date();
+    rig.save_query("mine", "zq-wiped-marker");
+    rig.sync_now();
+    let holds = || {
+        let mut log = rig.database.clone().into_os_string();
+        log.push("-wal");
+        let mut bytes = fs::read(&rig.database).expect("database");
+        bytes.extend(fs::read(log).unwrap_or_default());
+        bytes
+            .windows(b"zq-wiped-marker".len())
+            .any(|at| at == b"zq-wiped-marker")
+    };
+    assert!(holds());
+    revoke_the_rig(&rig, &laptop, device, true);
+
+    rig.sync_now();
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    assert!(!holds());
+}
+
+#[test]
+fn the_revocation_takes_back_what_was_told_about_this_device() {
+    let (mut rig, laptop, device) = up_to_date();
+    let account_id = laptop.machine.member(&rig.world).account_id;
+    let told = dbflux_sync_client::Notice::AddedMeanwhile {
+        account_id,
+        device_id: device,
+    };
+    rig.stop();
+    {
+        let store = rig.store();
+        let base = dbflux_sync_client::FlowStore::load(&store).expect("saved");
+        let mut json = serde_json::to_value(&base).expect("json");
+        json["notices"] = serde_json::to_value([&told]).expect("json");
+        let next = serde_json::from_value(json).expect("saved");
+        dbflux_sync_client::FlowStore::save(&store, &base, &next).expect("save");
+    }
+    rig.start();
+    revoke_the_rig(&rig, &laptop, device, false);
+
+    rig.sync_now();
+
+    let events = rig.events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SyncEvent::AccountNoticesDropped(dropped) if dropped.contains(&told)
+        )),
+        "{events:?}"
+    );
 }

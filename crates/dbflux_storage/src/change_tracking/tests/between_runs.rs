@@ -1046,3 +1046,54 @@ fn a_rename_that_fails_leaves_the_names_and_the_kinds_as_they_were() {
     assert_eq!(query_names(&fixture), ["name"]);
     assert_eq!(generations(&fixture), []);
 }
+
+#[test]
+fn a_rename_prints_no_name() {
+    let printed = format!("{:?}", renaming("q1", "salaries", "salaries (desk)"));
+
+    assert!(!printed.contains("salaries"), "{printed}");
+    assert!(printed.contains("q1"), "{printed}");
+}
+
+/// What the database and its log hold on disk.
+fn on_disk(path: &std::path::Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).expect("database");
+    let mut log = path.to_path_buf().into_os_string();
+    log.push("-wal");
+    bytes.extend(std::fs::read(log).unwrap_or_default());
+    bytes
+}
+
+#[test]
+fn what_is_erased_is_not_left_in_the_database_files() {
+    let fixture = Fixture::enabled();
+    insert(&fixture, "kept");
+    fixture.sql(
+        "INSERT INTO st_saved_queries (id, name, sql) VALUES ('gone', 'n', 'zq-erased-marker')",
+    );
+    fixture.settle();
+    let path = fixture.runtime.dbflux_db_path().to_path_buf();
+    let holds = |bytes: &[u8]| {
+        bytes
+            .windows(b"zq-erased-marker".len())
+            .any(|at| at == b"zq-erased-marker")
+    };
+    assert!(holds(&on_disk(&path)));
+    let resolved = fixture.pending();
+
+    fixture
+        .tracking
+        .apply_erasing(&RemoteBatch {
+            space_id: "space-a".into(),
+            operations: vec![RemoteOp::Delete {
+                collection: QUERY,
+                id: "gone".into(),
+                version: 2,
+            }],
+            resolved,
+            ..RemoteBatch::default()
+        })
+        .expect("erased");
+
+    assert!(!holds(&on_disk(&path)));
+}

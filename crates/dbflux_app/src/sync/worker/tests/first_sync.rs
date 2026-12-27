@@ -211,3 +211,47 @@ fn a_backup_whose_name_was_taken_gets_another_that_is_shown() {
     assert_eq!(told.answer(), Answer::Done, "{:?}", told.events);
     assert!(view.backup.exists());
 }
+
+#[test]
+fn accepting_tells_what_changed_also_when_the_first_round_fails() {
+    let (rig, _peer) = rig();
+    let (flow, _) = previewed(&rig);
+    // The server is gone once the kinds are on here.
+    let database = rig.database.clone();
+    rig.world.answer_instead(move |_| {
+        let runtime = StorageRuntime::for_path(database.clone()).expect("runtime");
+        let tracking = runtime.change_tracking().expect("tracking");
+        let on = !tracking.enabled().expect("enabled").is_empty();
+        on.then(Reply::dropped)
+    });
+    rig.events();
+
+    let told = rig.say(flow, Step::Accept);
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert_eq!(rig.status(), Status::Offline);
+    assert!(
+        told.events.iter().any(|event| matches!(
+            event,
+            SyncEvent::ItemsChanged(kinds) if kinds.contains(&QUERY) && kinds.contains(&SNIPPET)
+        )),
+        "{:?}",
+        told.events
+    );
+}
+
+#[test]
+fn a_backup_that_cannot_be_made_says_where() {
+    let (rig, _peer) = rig();
+    let (flow, _) = previewed(&rig);
+    // A file where the directory of the backups goes.
+    fs::write(backups(&rig), "in the way").expect("file");
+
+    let told = rig.say(flow, Step::Accept);
+
+    let Answer::Failed(Reason::Backup(message)) = told.answer() else {
+        panic!("expected a failed backup: {:?}", told.events);
+    };
+    let directory = backups(&rig).display().to_string();
+    assert!(message.contains(&directory), "{message}");
+}

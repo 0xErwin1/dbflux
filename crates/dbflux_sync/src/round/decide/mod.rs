@@ -93,6 +93,8 @@ pub enum Difference {
         collection: SyncCollection,
         here: String,
         account: String,
+        /// What the one of this device will be called.
+        here_becomes: String,
     },
     /// Two snippets with one prefix: `renamed` gets `to`, and `kept` is the one
     /// that has `from` afterwards.

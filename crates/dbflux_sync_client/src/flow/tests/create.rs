@@ -846,6 +846,7 @@ fn a_step_computed_from_a_state_that_changed_is_not_saved() {
         );
         host.begin(crate::flow::Enrolling::Joining {
             device_id: DeviceId::new(uuid::Uuid::new_v4()),
+            shown: false,
         })
         .unwrap();
     });

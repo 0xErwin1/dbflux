@@ -161,9 +161,14 @@ fn a_name_that_is_no_good_opens_nothing() {
     ];
 
     for request in requests {
+        let before = rig.world.requests();
         let told = rig.ask(request);
         assert_eq!(told.answer(), Answer::Failed(Reason::DeviceName));
         assert!(told.steps(told.id).is_empty());
+        assert_eq!(rig.world.requests(), before);
+        assert!(rig.keyring.is_empty());
+        let saved = rig.host(&rig.store()).saved().expect("saved");
+        assert_eq!(saved, dbflux_sync_client::Saved::default());
     }
 }
 
@@ -463,4 +468,46 @@ fn a_name_that_is_not_known_now_is_not_written_over() {
             );
         }
     }
+}
+
+#[test]
+fn continue_uses_the_typed_name_also_when_the_start_could_not_read_it() {
+    let mut rig = Rig::new(World::empty());
+    rig.start();
+    let told = rig.ask(Request::Create {
+        server: rig.server(),
+        email: Secret::new(EMAIL),
+        invite: Secret::new(INVITE),
+        name: "typed".to_owned(),
+    });
+    let flow = told.id;
+    let FlowStep::Words(words) = told.step(flow) else {
+        panic!("expected the words");
+    };
+    let FlowStep::AskWords(positions) = rig.say(flow, Step::WordsWritten).step(flow) else {
+        panic!("expected positions");
+    };
+    rig.world
+        .answer_instead(|request| (request.path == "/v1/accounts").then(Reply::dropped));
+    rig.say(flow, Step::AskedWords(words_at(&words, positions)));
+    rig.world.honest_again();
+    rig.stop();
+    // Another process holds the lock while the worker starts.
+    let lock = rig.ui.try_sync_lock().expect("lock").expect("free");
+    rig.start();
+    assert_eq!(rig.status(), Status::OtherProcess);
+    drop(lock);
+
+    let told = rig.ask(Request::Continue(FlowKind::Creating));
+    let told = rig.say(
+        told.id,
+        Step::Details {
+            email: Secret::new(EMAIL),
+            invite: Secret::new(INVITE),
+        },
+    );
+
+    assert_eq!(told.answer(), Answer::Done);
+    let device = this_device(&rig);
+    assert_eq!(name_of(&rig, device).as_deref(), Some("typed"));
 }

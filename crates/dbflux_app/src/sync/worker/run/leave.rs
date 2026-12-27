@@ -1,6 +1,10 @@
 //! This device was revoked: what the revocation ordered, and leaving.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 
 use dbflux_storage::{
     GateReason, PendingChange, RemoteBatch, RemoteOp, SyncCollection, error::StorageError,
@@ -9,7 +13,10 @@ use dbflux_sync::{KindState, kind_states};
 use dbflux_sync_client::{FlowError, FlowStore, flow::leave};
 use dbflux_sync_protocol::{CollectionName, DeviceName, Signer, SpaceId};
 
-use super::Runner;
+use super::{
+    Runner,
+    flow::{backup_directory, is_sync_backup},
+};
 use crate::sync::worker::{
     answer::Reason,
     failure::Fault,
@@ -53,13 +60,67 @@ impl Runner {
             self.audit("Sync turned off: this device was revoked", "revoked");
         }
 
+        let wipe = leaving.wipe;
         self.stop_tracking(&account.space_id, doomed)?;
+        if wipe {
+            self.delete_backups();
+        }
 
         leaving.finish(&store)?;
-        self.tell_account_notices(FlowStore::load(&store)?.notices());
+        let saved = FlowStore::load(&store)?;
+        self.tell_dropped_notices(saved.notices());
+        self.tell_account_notices(saved.notices());
         self.off(Vec::new());
 
         Ok(())
+    }
+
+    /// Deletes the backups that sync made before first syncs, which hold what
+    /// the items held. Only regular files with a name of sync's own go, in its
+    /// own directory. One that cannot be deleted is audited, with where it is,
+    /// and stays: the leave goes on. It is tried again only if this leave runs
+    /// again before it ended.
+    fn delete_backups(&self) {
+        let directory = backup_directory(&self.config.database);
+        let stayed = |path: &Path, error: io::Error| {
+            let detail = format!("{}: {error}", path.display());
+            log::warn!("sync: a backup stayed: {detail}");
+            self.audit("A backup that sync made stayed on this device", &detail);
+        };
+        // A link is not a directory of sync's own.
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => return stayed(&directory, error),
+        }
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => return stayed(&directory, error),
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    stayed(&directory, error);
+                    continue;
+                }
+            };
+            if !entry.file_name().to_str().is_some_and(is_sync_backup) {
+                continue;
+            }
+            // The type of the entry itself: a link is not followed.
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => {
+                    if let Err(error) = fs::remove_file(entry.path()) {
+                        stayed(&entry.path(), error);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => stayed(&entry.path(), error),
+            }
+        }
     }
 
     /// Deletes what is doomed and stops tracking every kind: what a wipe and
@@ -73,7 +134,7 @@ impl Runner {
         let kinds: BTreeSet<SyncCollection> = doomed.counts.keys().copied().collect();
         if let Some(tracking) = &self.tracking {
             if !doomed.operations.is_empty() {
-                tracking.apply(&RemoteBatch {
+                tracking.apply_erasing(&RemoteBatch {
                     space_id: space_id.to_string(),
                     operations: doomed.operations,
                     resolved: doomed.resolved,

@@ -7,7 +7,7 @@ use crate::sync::worker::{
     answer::{Reason, Refused},
     request::{RequestId, Secret},
     run::Runner,
-    state::{FlowStep, SyncEvent},
+    state::{FlowKind, FlowStep, SyncEvent},
 };
 
 impl Runner {
@@ -80,6 +80,11 @@ impl Runner {
                     self.view.names.insert(added.device_id, name);
                 }
                 self.tell_view(true);
+                // One that was cut and went on waits no longer.
+                self.publish(|state| {
+                    state.unfinished.retain(|kind| *kind != FlowKind::Approval);
+                    state.unfinished_approval = None;
+                });
                 self.show(
                     id,
                     FlowStep::Added {

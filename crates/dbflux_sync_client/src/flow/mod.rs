@@ -209,6 +209,7 @@ use dbflux_sync_protocol::{
     SpaceId,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     client::Client,
@@ -498,6 +499,9 @@ pub(crate) enum Enrolling {
     /// Waiting for the reply or for the person to confirm its code.
     Joining {
         device_id: DeviceId,
+        /// Its codes were given to the person, so another device may approve it.
+        #[serde(default)]
+        shown: bool,
     },
     /// The account codes were confirmed: the reply is the anchor of the first
     /// pull.
@@ -512,7 +516,7 @@ impl Enrolling {
     pub(crate) fn device_id(&self) -> DeviceId {
         match self {
             Self::Creating(record) => record.member().device_id,
-            Self::Joining { device_id } => *device_id,
+            Self::Joining { device_id, .. } => *device_id,
             Self::Joined { member, .. } => member.device_id,
             Self::Recovering(record) => record.member().device_id,
         }
@@ -605,6 +609,16 @@ impl Host {
         }
 
         Ok(saved)
+    }
+
+    /// Whether the keyring keeps what it is given, asked with an entry of its
+    /// own that is taken away again: nothing is shown to a person whose keys
+    /// could not be kept.
+    pub fn check_keyring(&self) -> Result<(), FlowError> {
+        let probe = self.joining_key(DeviceId::new(Uuid::new_v4()));
+        self.keep_keys(&probe, &DeviceKeys::generate()?)?;
+
+        self.drop_keys(&probe)
     }
 
     /// A session of this device, with its keys from the keyring.

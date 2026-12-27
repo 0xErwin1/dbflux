@@ -1,6 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use dbflux_sync_client::test_support::{Reply, join as join_machine};
+use dbflux_sync_client::{
+    Notice,
+    flow::{change, rotate},
+    test_support::{Reply, account, join as join_machine},
+};
 use dbflux_sync_protocol::DeviceId;
 
 use super::*;
@@ -331,4 +335,165 @@ fn a_revocation_that_is_finished_after_a_restart_tells_the_list_of_devices() {
     rig.start();
 
     assert_eq!(listed(&rig), [device], "{:?}", rig.state());
+}
+
+/// The server shows less than before, which closes the account of the worker
+/// until something is asked of it again.
+fn close_the_account(rig: &Rig) {
+    rig.world.tamper_replies(|request, reply| {
+        if request.path != "/v1/heads" {
+            return reply;
+        }
+        let mut heads: serde_json::Value = serde_json::from_slice(reply.body()).expect("heads");
+        heads["identity_head"]["seq"] = 0.into();
+        Reply::json(heads)
+    });
+    rig.sync_now();
+    rig.world.honest_again();
+}
+
+#[test]
+fn a_flow_in_hand_while_the_device_is_found_revoked_is_not_kept() {
+    let (rig, peer, device) = up_to_date();
+    let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
+    });
+    rig.say(flow, revoke(Vec::new()));
+    rig.world.honest_again();
+    close_the_account(&rig);
+    super::flows::revoke_the_rig(&rig, &peer, device, false);
+    rig.events();
+
+    let told = rig.say(flow, Step::TryAgain);
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    let steps = told.steps(flow);
+    assert!(
+        matches!(
+            steps[..],
+            [.., FlowStep::Ended(Reason::Revoked), FlowStep::Closed]
+        ),
+        "{steps:?}"
+    );
+    let told = rig.ask(Request::Cancel(flow));
+    assert_eq!(told.answer(), Answer::Refused(Refused::NotNow));
+    let told = rig.ask(Request::Join {
+        server: rig.server(),
+        name: "desk".to_owned(),
+    });
+    assert_eq!(told.answer(), Answer::Done, "{:?}", told.events);
+}
+
+/// The devices whose words the person is told to change.
+fn words_to_change(rig: &mut Rig) -> Vec<DeviceId> {
+    rig.stop();
+    let devices = {
+        let store = rig.store();
+        let saved = rig.host(&store).saved().expect("saved");
+        saved
+            .notices()
+            .iter()
+            .filter_map(|notice| match notice {
+                Notice::WordsSetByRevoked { device_id, .. } => Some(*device_id),
+                _ => None,
+            })
+            .collect()
+    };
+    rig.start();
+
+    devices
+}
+
+/// [`up_to_date`] after the laptop replaced the words of the account.
+fn with_words_of_the_laptop() -> (Rig, Peer) {
+    let (world, laptop, words) = account();
+    let mut rig = Rig::new(world);
+    join(&rig, &laptop);
+    let peer = Peer::of(&rig.world, laptop);
+    enable(&rig.ui, &rig.world, &[QUERY, SNIPPET]);
+    peer.enable(&rig.world);
+    replace_words(&rig, &peer, &words);
+    rig.start();
+    assert_eq!(rig.status(), Status::UpToDate);
+
+    (rig, peer)
+}
+
+fn replace_words(rig: &Rig, peer: &Peer, words: &str) {
+    let world = &rig.world;
+    let mut replica = peer.machine.replica(world);
+    let mut session = peer.machine.session(world);
+    let change::Start::Ready(shown) = change::start(
+        peer.machine.host(world),
+        words,
+        false,
+        &mut replica,
+        &mut session,
+    )
+    .expect("start") else {
+        panic!("expected the new words");
+    };
+    let new = Secret::new(shown.words().expect("words").to_string());
+    let check = shown.written();
+    let asked = words_at(&new, check.positions());
+    let mut changing = check
+        .answer([asked[0].expose(), asked[1].expose(), asked[2].expose()])
+        .expect("answer");
+    changing.run(&mut replica, &mut session).expect("changed");
+    changing.close().expect("closed");
+}
+
+#[test]
+fn words_that_the_revoked_device_set_are_told_to_be_changed() {
+    for restarted in [false, true] {
+        let (mut rig, peer) = with_words_of_the_laptop();
+        let laptop = laptop_of(&rig, &peer);
+        let (flow, _) = asking(&rig, laptop);
+        rig.events();
+
+        if restarted {
+            rig.world.answer_instead(|request| {
+                (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
+            });
+            rig.say(flow, revoke(Vec::new()));
+            rig.world.honest_again();
+            rig.restart();
+        } else {
+            assert_eq!(rig.say(flow, revoke(Vec::new())).answer(), Answer::Done);
+        }
+
+        assert_eq!(words_to_change(&mut rig), [laptop], "{restarted}");
+    }
+}
+
+#[test]
+fn a_rotation_that_is_owed_is_not_held_by_the_next_device_of_the_decision() {
+    let (mut rig, peer, _) = up_to_date();
+    let third = join_machine(&rig.world, &peer.machine)
+        .member(&rig.world)
+        .device_id;
+    rig.sync_now();
+    let laptop = laptop_of(&rig, &peer);
+    let (flow, _) = asking(&rig, third);
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
+    });
+    rig.say(flow, revoke(vec![laptop]));
+    rig.stop();
+    // The first entry arrives, and the server fails for the second.
+    let entries = AtomicUsize::new(0);
+    rig.world.answer_instead(move |request| {
+        if request.method != "POST" || request.path != "/v1/identity" {
+            return None;
+        }
+        (entries.fetch_add(1, Ordering::SeqCst) > 0).then(|| Reply::new(500, "failed"))
+    });
+
+    rig.start();
+    rig.stop();
+
+    let store = rig.store();
+    let owed = rotate::resumed(rig.host(&store)).expect("saved");
+    assert!(owed.is_none(), "the rotation was not run");
 }

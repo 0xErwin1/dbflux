@@ -146,6 +146,7 @@ fn a_code_that_nobody_approves_expires_and_is_not_polled_again() {
         ]
     ));
     assert!(rig.keyring.is_empty());
+    assert!(!dropped_notice(&[told.events, rig.events()].concat()));
     let after = polled.load(Ordering::SeqCst);
     rig.advance(secs(60));
     assert_eq!(polled.load(Ordering::SeqCst), after);
@@ -349,4 +350,16 @@ fn a_dropped_join_is_told_until_the_account_says_that_device_is_revoked() {
     });
     assert!(told);
     assert!(left_behind(&mut rig).is_empty());
+}
+
+#[test]
+fn cancel_of_a_code_that_may_be_approved_says_that_this_device_may_be_added() {
+    let (rig, laptop) = rig();
+    let (flow, code) = showing_a_code(&rig);
+    approve_on(&rig.world, &laptop, &code);
+
+    let told = rig.ask(Request::Cancel(flow));
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert!(dropped_notice(&[told.events, rig.events()].concat()));
 }

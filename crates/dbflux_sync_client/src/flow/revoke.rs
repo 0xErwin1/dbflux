@@ -548,6 +548,14 @@ impl Revoking {
                     device_id: *device_id,
                 });
             }
+            // Also when the question did not say so: the words may have been
+            // set since, and a cut leaves no question to look back at.
+            if left.set_words {
+                saved.tell(Notice::WordsSetByRevoked {
+                    account_id: self.member.account_id,
+                    device_id: target,
+                });
+            }
             if !unopened.is_empty() {
                 saved.tell(Notice::KeysNotOpened {
                     account_id: self.member.account_id,

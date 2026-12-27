@@ -202,7 +202,10 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
 
         if here_digest == digest {
             self.count(collection, |counts| counts.equal += 1);
-        } else if !clean && !is_unedited(here, synced)? {
+        } else if !clean
+            && !is_unedited(here, synced)?
+            && !only_sync_tells_apart(here, content, synced)?
+        {
             self.conflict(id, here);
         }
         put.held_by = Some(put.id.clone());
@@ -456,6 +459,22 @@ fn is_unedited(here: &RecordContent, synced: Option<Digest>) -> Result<bool, ser
         Some(content) => Body::Item(content).digest()? == synced,
         None => false,
     })
+}
+
+/// With no version last synced to compare with, as after a kind was off:
+/// whether one of the two is the other with the `-N` that sync gives a prefix.
+/// Neither is then an edit of the person.
+fn only_sync_tells_apart(
+    here: &RecordContent,
+    incoming: &RecordContent,
+    synced: Option<Digest>,
+) -> Result<bool, serde_json::Error> {
+    if synced.is_some() {
+        return Ok(false);
+    }
+    let digest = |content: &RecordContent| Body::Item(content.clone()).digest();
+
+    Ok(is_unedited(here, Some(digest(incoming)?))? || is_unedited(incoming, Some(digest(here)?))?)
 }
 
 /// The snippet with the `-N` taken off its prefix, for an `N` that sync gives.

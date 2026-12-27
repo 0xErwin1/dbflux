@@ -114,6 +114,13 @@ pub fn turn_off<S: CopyStore>(
     let unopened = wrap_missing(&host, replica, session)?;
     let identity = replica.identity().ok_or(FlowError::NotMember)?;
     let only_words_left = identity.active_devices().count() == 1;
+    // It passes keys on and revokes nothing, so the account still lists this
+    // device.
+    let listed = identity.revocation(&member.device_id).is_none();
+    let left_behind = listed.then_some(Notice::LeftListed {
+        account_id: member.account_id,
+        device_id: member.device_id,
+    });
 
     Ok(Leaving {
         host,
@@ -123,7 +130,7 @@ pub fn turn_off<S: CopyStore>(
         only_words_left,
         unopened,
         unfinished,
-        left_behind: Vec::new(),
+        left_behind: left_behind.into_iter().collect(),
         revoked_by: None,
         revoked_by_name: None,
     })
@@ -258,24 +265,12 @@ pub fn cancel(host: &Host) -> Result<bool, FlowError> {
             return Err(FlowError::NotMember);
         }
         saved.leaving = false;
-        saved
-            .notices
-            .retain(|notice| !is_left_behind(notice, member));
+        let added = std::mem::take(&mut saved.told_leaving);
+        saved.notices.retain(|notice| !added.contains(notice));
         Ok(())
     })?;
 
     Ok(true)
-}
-
-/// Whether `notice` is one that forgetting the account of `member` saves.
-fn is_left_behind(notice: &Notice, member: Member) -> bool {
-    match notice {
-        Notice::LeftListed { device_id, .. } => *device_id == member.device_id,
-        Notice::RevocationLeft { account_id, .. } | Notice::ApprovalLeft { account_id, .. } => {
-            *account_id == member.account_id
-        }
-        _ => false,
-    }
 }
 
 impl Unfinished {
@@ -312,6 +307,10 @@ impl Leaving {
                     *told = deleted;
                 }
             } else {
+                // Nothing else is left to say about this device.
+                saved
+                    .notices
+                    .retain(|notice| !notice.is_only_about(member.device_id));
                 saved.tell(Notice::Revoked {
                     account_id: member.account_id,
                     device_id: member.device_id,
@@ -343,6 +342,9 @@ impl Leaving {
             saved.leaving = true;
             // With the first save of the leaving, so that no cut loses it.
             for notice in &self.left_behind {
+                if !saved.notices.contains(notice) {
+                    saved.told_leaving.push(notice.clone());
+                }
                 saved.tell(notice.clone());
             }
             Ok(())

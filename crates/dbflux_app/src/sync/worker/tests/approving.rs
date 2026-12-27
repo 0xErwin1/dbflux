@@ -238,3 +238,20 @@ fn the_list_of_devices_is_told_as_soon_as_an_approval_ends() {
         .last();
     assert_eq!(listed, Some(3), "{:?}", told.events);
 }
+
+#[test]
+fn an_approval_that_went_on_is_not_told_as_unfinished() {
+    let (mut rig, _peer, _) = up_to_date();
+    let (_request, code, _, _) = newcomer(&rig);
+    let flow = cut_while_adding(&rig, &code);
+    rig.ask(Request::Cancel(flow));
+    rig.restart();
+    assert_eq!(rig.state().unfinished, [FlowKind::Approval]);
+
+    let told = rig.ask(Request::Approve { code });
+
+    assert!(matches!(told.step(told.id), FlowStep::Added { .. }));
+    let state = rig.state();
+    assert_eq!(state.unfinished, Vec::new());
+    assert_eq!(state.unfinished_approval, None);
+}

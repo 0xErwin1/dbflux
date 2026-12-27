@@ -79,6 +79,7 @@ fn it_counts_and_names_what_would_happen_and_changes_nothing() {
                 collection: QUERY,
                 here: "churn".into(),
                 account: "churn".into(),
+                here_becomes: "churn (phone)".into(),
             },
             Difference::Prefix {
                 kept: Some("active users".into()),
@@ -445,6 +446,7 @@ fn a_query_with_the_name_of_one_of_the_account_is_renamed_and_told() {
             collection: QUERY,
             here: "report".into(),
             account: "report".into(),
+            here_becomes: "report (phone)".into(),
         }]
     );
 

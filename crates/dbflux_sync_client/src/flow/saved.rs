@@ -60,6 +60,10 @@ pub struct Saved {
     pub(crate) leaving: bool,
     /// What the person was not yet shown: see [`Saved::notices`].
     pub(crate) notices: Vec<Notice>,
+    /// Those of [`Saved::notices`] that the leaving under way added, which
+    /// cancelling it takes back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) told_leaving: Vec<Notice>,
     /// The name the person typed for this device, while the flow that makes it
     /// part of an account is unfinished.
     #[serde(default)]

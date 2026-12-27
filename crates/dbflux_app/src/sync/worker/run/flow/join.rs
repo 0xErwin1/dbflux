@@ -100,7 +100,7 @@ impl Runner {
             }
             Err(error) => {
                 log::warn!("sync: {error}");
-                if let Err(answer) = self.drop_request(*request) {
+                if let Err(answer) = self.discard_request(*request) {
                     log::warn!("sync: the join could not be dropped: {answer:?}");
                 }
                 self.show(id, FlowStep::Ended(Reason::from(&error)));
@@ -115,6 +115,16 @@ impl Runner {
 
         request
             .cancel(&store)
+            .map(drop)
+            .map_err(|error| self.flow_failed(&error))
+    }
+
+    /// Drops a join that ended by itself: nothing is left to be approved.
+    fn discard_request(&mut self, request: JoinRequest) -> Outcome {
+        let store = self.stores()?;
+
+        request
+            .discard(&store)
             .map(drop)
             .map_err(|error| self.flow_failed(&error))
     }

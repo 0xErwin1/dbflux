@@ -347,6 +347,7 @@ impl Runner {
 
         // Before the rotation, which a revocation leaves due. One decision can
         // name several devices: the end of each saves the next.
+        let mut failed = None;
         while let revoke::Pending::Revocation(mut revoking) = revoke::resumed(host.clone())? {
             let Some(account) = &mut self.account else {
                 break;
@@ -365,11 +366,18 @@ impl Runner {
                     waiting.push(FlowKind::Revocation);
                     break;
                 }
-                Err(error) => return Err(error.into()),
+                // The rotation that a device before it left due goes first.
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
             }
         }
         if let Some(rotating) = rotate::resumed(host.clone())? {
             waiting.extend(self.run_rotation(rotating)?);
+        }
+        if let Some(error) = failed {
+            return Err(error.into());
         }
         // What waits here is run again later.
         self.schedule

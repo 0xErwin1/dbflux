@@ -96,6 +96,8 @@ impl Runner {
             match revoking.run(&mut account.replica, &mut account.session) {
                 // What the save that ended it left to be told.
                 Ok(_) => {
+                    // What was given up was for that device alone.
+                    consented = None;
                     self.tell_saved_notices();
                     self.tell_view(false);
                 }

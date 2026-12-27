@@ -63,7 +63,7 @@ fn a_join_that_another_one_drops_is_told() {
     let (world, _, _) = account();
     let new = Machine::default();
     drop(requesting(&world, &new));
-    let Some(crate::flow::Enrolling::Joining { device_id }) =
+    let Some(crate::flow::Enrolling::Joining { device_id, .. }) =
         new.host(&world).saved().unwrap().enrolling
     else {
         panic!("expected a join");
@@ -322,18 +322,24 @@ fn a_confirmed_join_cancelled_after_a_failed_run_names_this_device() {
     assert_eq!(notices(&world, &new), [told]);
 }
 
-/// The caller of these gets the device back, or no reply had arrived.
+/// A request that was sent may have been approved. The caller of the others
+/// gets the device back.
 #[test]
-fn the_other_manual_endings_leave_no_notice() {
+fn of_the_other_manual_endings_only_a_sent_request_leaves_a_notice() {
     let (world, laptop, _) = account();
     let new = Machine::default();
     let (request, code) = requesting(&world, &new);
-    let Some(crate::flow::Enrolling::Joining { device_id }) = new.flows.load().unwrap().enrolling
+    let Some(crate::flow::Enrolling::Joining { device_id, .. }) =
+        new.flows.load().unwrap().enrolling
     else {
         panic!("no join is saved");
     };
     assert_eq!(request.cancel(&new.copy), Ok(device_id));
-    assert_eq!(notices(&world, &new), []);
+    let told = Notice::JoinDropped {
+        account_id: None,
+        device_id,
+    };
+    assert_eq!(notices(&world, &new), [told]);
 
     let compare = comparing(&world, &laptop, &code);
     assert_eq!(compare.codes_differ(), Ok(None));
@@ -484,4 +490,81 @@ fn a_notice_is_forgotten_without_a_host_and_nothing_else_is() {
     crate::flow::notice_shown(&*machine.flows, &notice(1)).unwrap();
 
     assert_eq!(host.saved(), Ok(expected));
+}
+
+#[test]
+fn a_member_keeps_no_notice_of_a_join_or_a_recovery_that_the_account_does_not_list() {
+    let (world, laptop, _) = account();
+    let account_id = laptop.member(&world).account_id;
+    let active = laptop.member(&world).device_id;
+    let never = |number: u128| DeviceId::new(uuid::Uuid::from_u128(number));
+    let other = dbflux_sync_protocol::AccountId::new(uuid::Uuid::from_u128(7));
+    let gone = [
+        Notice::JoinDropped {
+            account_id: None,
+            device_id: never(1),
+        },
+        Notice::JoinDropped {
+            account_id: Some(account_id),
+            device_id: never(2),
+        },
+        Notice::RecoveryAbandoned {
+            account_id,
+            device_id: never(3),
+        },
+    ];
+    let stay = [
+        Notice::JoinDropped {
+            account_id: Some(account_id),
+            device_id: active,
+        },
+        Notice::RecoveryAbandoned {
+            account_id: other,
+            device_id: never(4),
+        },
+        Notice::ApprovalExpired {
+            account_id,
+            device_id: never(5),
+        },
+    ];
+    let base = laptop.flows.load().unwrap();
+    let mut saved = base.clone();
+    for notice in gone.iter().chain(&stay) {
+        saved.tell(notice.clone());
+    }
+    laptop.flows.save(&base, &saved).unwrap();
+    let mut replica = laptop.replica(&world);
+    replica.pull(&mut laptop.session(&world)).unwrap();
+
+    let dropped = laptop.host(&world).drop_settled_notices(&replica).unwrap();
+
+    assert_eq!(dropped, gone);
+    assert_eq!(notices(&world, &laptop), stay);
+}
+
+/// A code that was never shown cannot have been approved.
+#[test]
+fn a_join_cut_before_its_code_was_shown_leaves_no_notice() {
+    let (world, ..) = account();
+    for again in [false, true] {
+        let new = Machine::default();
+        drop(
+            crate::flow::join::start(
+                new.host(&world),
+                name(),
+                DeviceSystem::Linux,
+                Instant::now(),
+                &new.copy,
+            )
+            .unwrap(),
+        );
+
+        if again {
+            drop(requesting(&world, &new));
+        } else {
+            resume(new.host(&world), &new.copy).unwrap();
+        }
+
+        assert_eq!(notices(&world, &new), [], "{again}");
+    }
 }

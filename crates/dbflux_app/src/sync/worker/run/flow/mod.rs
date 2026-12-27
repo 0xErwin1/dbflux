@@ -10,6 +10,8 @@ mod revoke;
 mod turn_off;
 mod words;
 
+pub(super) use decide::{backup_directory, is_sync_backup};
+
 use std::{path::PathBuf, time::Instant};
 
 use dbflux_sync::{Preview, SyncStore};
@@ -273,6 +275,16 @@ impl Runner {
     /// Keeps the flow where it now is, or ends it and looks at what it left.
     fn keep(&mut self, id: RequestId, at: Option<At>) {
         match at {
+            // This device was found revoked while the flow was in hand, where
+            // ending the open flow does not reach it.
+            Some(at)
+                if !at.enrols()
+                    && self.account.is_none()
+                    && matches!(self.status(), Status::Revoked(_)) =>
+            {
+                self.show(id, FlowStep::Ended(Reason::Revoked));
+                self.show(id, FlowStep::Closed);
+            }
             Some(at) => self.flow = Some(OpenFlow { id, at }),
             None => {
                 self.schedule.poll_join(None);

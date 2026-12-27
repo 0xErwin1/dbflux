@@ -142,6 +142,7 @@ impl<S: CopyStore> Run<'_, S> {
                 collection,
                 here: renamed.from.clone(),
                 account: renamed.from.clone(),
+                here_becomes: renamed.to.clone(),
             });
             preview.renames.push(renamed);
         }
@@ -434,7 +435,12 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
         .notices
         .iter()
         .filter_map(|notice| match notice {
-            Notice::Conflict { collection, id, .. } => {
+            Notice::Conflict {
+                collection,
+                id,
+                copy_name,
+                ..
+            } => {
                 let mine = here.get(&(*collection, id.as_str()))?;
                 let record = account.get(&(collection.name(), id.as_str()))?;
                 let body = record.body.as_ref()?;
@@ -447,6 +453,7 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
                     collection: *collection,
                     here: name(mine),
                     account: name(&theirs),
+                    here_becomes: copy_name.clone(),
                 })
             }
             Notice::PrefixRenamed { id, from, to } => {

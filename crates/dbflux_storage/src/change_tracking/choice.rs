@@ -1,6 +1,8 @@
 //! The choice of which kinds are synced, and the record that holds it for the
 //! account.
 
+use std::fmt;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
@@ -27,11 +29,21 @@ pub enum KindChoice {
 }
 
 /// A saved query that is to take another name, if it still has `from`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct QueryRename {
     pub id: String,
     pub from: String,
     pub to: String,
+}
+
+/// The names are text of the person, so they are not printed.
+impl fmt::Debug for QueryRename {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("QueryRename")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The record that holds the choice of kinds, as last synced.

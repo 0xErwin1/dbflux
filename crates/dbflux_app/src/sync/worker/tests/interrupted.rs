@@ -702,3 +702,53 @@ fn the_words_and_the_other_devices_work_after_leaving_without_the_server() {
     // Until another device revokes it.
     assert!(listed(&rig).contains(&device));
 }
+
+#[test]
+fn keys_given_up_for_one_device_are_asked_again_for_the_next() {
+    let (rig, peer, laptop, third) = with_a_third();
+    let (flow, _) = asking(&rig, third);
+    // The first entry of each device is told that recovery would lose a key,
+    // the same one for both. That of the first device is then refused, as when
+    // the key got a wrap meanwhile: it goes without giving the key up.
+    let space_id = rig.world.space_of();
+    let mut replica = peer.machine.replica(&rig.world);
+    replica
+        .pull(&mut peer.machine.session(&rig.world))
+        .expect("pull");
+    let (key_id, _) = replica.space(&space_id).expect("space").0.unretired_keys()[0];
+    let refusal = serde_json::json!({
+        "error": "recovery_keys_missing",
+        "missing_keys": [{ "space_id": space_id, "key_ids": [key_id] }],
+    });
+    let entries = AtomicUsize::new(0);
+    rig.world.answer_instead(move |request| {
+        if request.method == "GET" && request.path.contains("/key-wraps") {
+            return Some(Reply::json(serde_json::json!({ "key_wraps": [] })));
+        }
+        if request.method != "POST" || request.path != "/v1/identity" {
+            return None;
+        }
+        match entries.fetch_add(1, Ordering::SeqCst) {
+            0 | 3 => Some(Reply::new(422, refusal.to_string())),
+            1 => Some(Reply::new(
+                422,
+                serde_json::json!({ "error": "rejected" }).to_string(),
+            )),
+            _ => None,
+        }
+    });
+    let told = rig.say(flow, revoke_step(&[laptop]));
+    assert_eq!(told.answer(), Answer::Failed(Reason::KeysNotHeld(1)));
+
+    let told = rig.say(flow, Step::GiveUpKeys);
+
+    assert_eq!(
+        told.answer(),
+        Answer::Failed(Reason::KeysNotHeld(1)),
+        "{:?}",
+        told.events
+    );
+    assert!(matches!(told.step(flow), FlowStep::LoseKeys(1)));
+    assert!(listed(&rig).contains(&laptop));
+    assert!(!listed(&rig).contains(&third));
+}

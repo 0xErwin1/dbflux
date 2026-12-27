@@ -174,6 +174,21 @@ impl Runner {
         }
     }
 
+    /// Takes back what was told and is not among `saved` any more.
+    pub(super) fn tell_dropped_notices(&mut self, saved: &[dbflux_sync_client::Notice]) {
+        let dropped: Vec<_> = self
+            .told
+            .account
+            .iter()
+            .filter(|held| !saved.contains(held))
+            .cloned()
+            .collect();
+        if !dropped.is_empty() {
+            self.told.account.retain(|held| saved.contains(held));
+            (self.config.events)(SyncEvent::AccountNoticesDropped(dropped));
+        }
+    }
+
     /// Takes back the notices that the chain of the last pull settles.
     pub(super) fn drop_settled_notices(&mut self) {
         let Some(account) = &self.account else {

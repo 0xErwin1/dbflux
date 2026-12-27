@@ -24,8 +24,13 @@ impl Runner {
         let store = self.vacant_store()?;
         let origin = Origin::new(server.to_owned()).map_err(|_| failed(Reason::ServerAddress))?;
 
-        self.host(&store, &origin)
-            .map_err(|fault| self.answer_fault(fault))
+        let host = self
+            .host(&store, &origin)
+            .map_err(|fault| self.answer_fault(fault))?;
+        host.check_keyring()
+            .map_err(|error| self.flow_failed(&error))?;
+
+        Ok(host)
     }
 
     pub(super) fn create(
@@ -135,8 +140,13 @@ impl Runner {
     /// What was saved of a flow that makes this device part of an account.
     pub(super) fn resumed(&mut self) -> Result<Resumed, super::Answer> {
         let store = self.stores()?;
-        let origin = dbflux_sync_client::FlowStore::load(&store)
-            .map_err(|error| self.store_failed(error))?
+        let saved = dbflux_sync_client::FlowStore::load(&store)
+            .map_err(|error| self.store_failed(error))?;
+        // The start may not have read it, and the flow forgets it as it ends.
+        if let Some(name) = saved.device_name() {
+            self.naming.typed(name.clone());
+        }
+        let origin = saved
             .origin()
             .cloned()
             .ok_or_else(|| refused(Refused::NotNow))?;

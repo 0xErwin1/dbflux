@@ -272,6 +272,24 @@ impl ChangeTracking {
         self.apply_remote(|conn| apply::batch(conn, batch))
     }
 
+    /// [`Self::apply`], and what it deletes is not left readable in the database
+    /// files: the pages it frees are overwritten, and the write-ahead log, which
+    /// holds the pages as they were, is written back and emptied. While another
+    /// connection is reading, the log is left for a later checkpoint.
+    pub fn apply_erasing(&self, batch: &RemoteBatch) -> Result<(), StorageError> {
+        let before: i64 = self
+            .conn
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))?;
+        self.conn.pragma_update(None, "secure_delete", 1)?;
+        let applied = self.apply(batch);
+        self.conn.pragma_update(None, "secure_delete", before)?;
+        applied?;
+
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     /// Stores `version` for a pushed change, with the digest of the content
     /// that was pushed, `None` for a deletion. The record stays pending if it
     /// changed again after `change` was read, and an older version replaces
