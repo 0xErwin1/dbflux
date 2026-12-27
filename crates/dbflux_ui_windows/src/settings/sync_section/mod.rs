@@ -159,15 +159,8 @@ impl SyncSection {
     }
 
     fn view(&self, state: &SyncState, cx: &App) -> SectionView {
-        let former_devices = self
-            .sync
-            .as_ref()
-            .map(|sync| sync.read(cx).former_devices())
-            .unwrap_or_default();
-
         sync::section_view(&ViewInput {
             state,
-            former_devices,
             notices: &self.told(cx),
             now: Local::now(),
             joined: self.joined,

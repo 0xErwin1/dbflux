@@ -7887,6 +7887,7 @@ sync:
     snippet_prefix: "你的代码片段，前缀"
     builtin_prefix: "内置代码片段，前缀"
     renamed_to: "传入项改名为 %{prefix}"
+    renamed_here_to: "改名为 %{prefix}"
     builtin_renamed: "改名为 %{prefix}"
     both_kept: "两者保留"
     stays: "仅保留在本设备"

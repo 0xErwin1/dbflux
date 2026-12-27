@@ -13,9 +13,10 @@ use dbflux_app::sync::worker::{
 use dbflux_storage::SyncCollection;
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_sync_client::{KeyRef, Keyring, KeyringError};
+use dbflux_sync_protocol::AccountId;
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::init_keymap;
-use dbflux_ui_base::sync::{DeviceId, KindState, SyncDialog, SyncHandle};
+use dbflux_ui_base::sync::{AccountNotice, DeviceId, KindState, SyncDialog, SyncHandle};
 use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
 use dbflux_ui_base::user_error::capture::capture_user_error_events;
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -289,6 +290,7 @@ fn every_state_draws_its_controls(cx: &mut TestAppContext) {
         (
             Status::Revoked(Revocation {
                 by: None,
+                by_name: None,
                 deleted: BTreeMap::new(),
             }),
             &["sync-create"],
@@ -547,6 +549,7 @@ fn every_control_of_the_section_is_covered(cx: &mut TestAppContext) {
         member(Status::ServerError(None)),
         member(Status::Revoked(Revocation {
             by: None,
+            by_name: None,
             deleted: BTreeMap::new(),
         })),
         SyncState {
@@ -656,4 +659,20 @@ fn closing_a_dialog_gives_the_cursor_back_to_what_opened_it(cx: &mut TestAppCont
 
         assert_eq!(at(&mut rig), Some(super::SyncItem::Open(dialog)));
     }
+}
+
+#[gpui::test]
+fn a_notice_that_no_longer_holds_leaves_the_section(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    let added = |n| AccountNotice::AddedMeanwhile {
+        account_id: AccountId::new(uuid::Uuid::from_bytes([9; 16])),
+        device_id: device(n),
+    };
+    rig.tell(SyncEvent::AccountNotices(vec![added(4), added(5)]));
+    rig.assert_drawn(&["sync-told-0", "sync-told-1"], &[]);
+
+    rig.tell(SyncEvent::AccountNoticesDropped(vec![added(4)]));
+
+    rig.assert_drawn(&["sync-told-0"], &["sync-told-1"]);
 }

@@ -52,8 +52,6 @@ pub struct SyncBanner {
 
 pub struct ViewInput<'a> {
     pub state: &'a SyncState,
-    /// The devices the account had before this one was revoked.
-    pub former_devices: &'a [DeviceInfo],
     pub notices: &'a [Waiting],
     pub now: DateTime<Local>,
     /// This device became a member and the state does not say it yet.
@@ -158,7 +156,7 @@ fn status_banner(input: &ViewInput<'_>) -> Option<SyncBanner> {
         Status::Offline => offline_banner(input),
         Status::ServerError(status) => server_error_banner(*status),
         Status::Stopped(reason) => stopped_banner(*reason),
-        Status::Revoked(revocation) => revoked_banner(revocation, input.former_devices),
+        Status::Revoked(revocation) => revoked_banner(revocation),
     };
 
     Some(banner)
@@ -315,7 +313,7 @@ fn stopped_banner(reason: StoppedReason) -> SyncBanner {
     }
 }
 
-fn revoked_banner(revocation: &Revocation, former: &[DeviceInfo]) -> SyncBanner {
+fn revoked_banner(revocation: &Revocation) -> SyncBanner {
     let by = revocation.by.as_ref().map(|by| {
         let date = DateTime::from_timestamp_millis(by.at_ms)
             .map(|at| at.with_timezone(&Local).format("%Y-%m-%d").to_string())
@@ -325,10 +323,9 @@ fn revoked_banner(revocation: &Revocation, former: &[DeviceInfo]) -> SyncBanner 
 
     let (title, advice) = match by {
         Some((Signer::Device { device_id }, date)) => {
-            let device = former
-                .iter()
-                .find(|device| device.id == *device_id)
-                .and_then(|device| device.name.clone())
+            let device = revocation
+                .by_name
+                .clone()
                 .unwrap_or_else(|| short_id(*device_id));
             (
                 dbflux_i18n::t!("sync.revoked.by", device = device, date = date),
@@ -496,7 +493,6 @@ fn device_name(input: &ViewInput<'_>, device: DeviceId) -> String {
         .state
         .devices
         .iter()
-        .chain(input.former_devices)
         .find(|known| known.id == device)
         .and_then(|known| known.name.clone())
         .unwrap_or_else(|| short_id(device))

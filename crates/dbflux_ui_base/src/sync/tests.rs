@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use dbflux_app::sync::worker::{
-    Answer, FlowStep, Request, RequestId, Secret, Status, Step, SyncEvent, WorkerGone,
+    AccountInfo, Answer, DeviceInfo, FlowStep, Request, RequestId, Secret, Status, Step, SyncEvent,
+    SyncState, WorkerGone,
 };
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::state::saved_queries::SavedQueryDto;
@@ -728,4 +729,56 @@ fn what_is_told_stays_until_it_is_closed_and_is_marked_as_shown(cx: &mut TestApp
             [(_, Request::NoticeShown(shown))] if *shown == notice
         ));
     });
+}
+
+#[gpui::test]
+fn a_device_that_may_be_in_the_account_stops_waiting_once_it_leaves_the_list(
+    cx: &mut TestAppContext,
+) {
+    let rig = rig(cx);
+    let (sync, _events) = listening(cx, &rig);
+    let device = |number: u128| DeviceId::new(uuid::Uuid::from_u128(number));
+    let listing = |numbers: &[u128]| {
+        SyncEvent::State(SyncState {
+            status: Status::UpToDate,
+            account: (!numbers.is_empty()).then(|| AccountInfo {
+                server: "https://sync.example.com".to_owned(),
+                device: device(1),
+            }),
+            devices: numbers
+                .iter()
+                .map(|number| DeviceInfo {
+                    id: device(*number),
+                    name: None,
+                    added_ms: None,
+                    last_seen_ms: None,
+                    this_device: *number == 1,
+                })
+                .collect(),
+            ..SyncState::default()
+        })
+    };
+    let say = |cx: &mut TestAppContext, event| {
+        sync.update(cx, |sync, cx| sync.tell(event, cx));
+    };
+    let waiting = |cx: &mut TestAppContext| sync.read_with(cx, |sync, _| sync.waiting());
+    let both = [
+        Waiting::MayBeInAccount(device(2)),
+        Waiting::MayBeInAccount(device(3)),
+    ];
+
+    say(cx, listing(&[1]));
+    say(cx, SyncEvent::MayBeInAccount(device(2)));
+    say(cx, SyncEvent::MayBeInAccount(device(3)));
+    // Not listed yet: it may still be added.
+    say(cx, listing(&[1, 4]));
+    assert_eq!(waiting(cx), both);
+    say(cx, listing(&[1, 2]));
+    // Without an account the list says nothing of who left it.
+    say(cx, listing(&[]));
+    assert_eq!(waiting(cx), both);
+
+    say(cx, listing(&[1, 2]));
+    say(cx, listing(&[1]));
+    assert_eq!(waiting(cx), [Waiting::MayBeInAccount(device(3))]);
 }

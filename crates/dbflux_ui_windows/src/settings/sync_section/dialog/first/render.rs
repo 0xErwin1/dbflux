@@ -71,18 +71,29 @@ fn difference_cells(difference: &Difference, cx: &App) -> Vec<AnyElement> {
         Difference::Prefix {
             kept,
             renamed,
+            renamed_here,
             from,
             to,
-        } => (
-            subject(
-                dbflux_i18n::t!("sync.dialog.snippet_prefix"),
-                from.clone(),
-                true,
-            ),
-            name(kept.as_deref().unwrap_or_default()),
-            name(renamed),
-            dbflux_i18n::t!("sync.dialog.renamed_to", prefix = to),
-        ),
+        } => {
+            let kept = kept.as_deref().unwrap_or_default();
+            let (here, account, happens) = if *renamed_here {
+                let happens = dbflux_i18n::t!("sync.dialog.renamed_here_to", prefix = to);
+                (renamed.as_str(), kept, happens)
+            } else {
+                let happens = dbflux_i18n::t!("sync.dialog.renamed_to", prefix = to);
+                (kept, renamed.as_str(), happens)
+            };
+            (
+                subject(
+                    dbflux_i18n::t!("sync.dialog.snippet_prefix"),
+                    from.clone(),
+                    true,
+                ),
+                name(here),
+                name(account),
+                happens,
+            )
+        }
         Difference::BuiltIn { from, to } => (
             subject(
                 dbflux_i18n::t!("sync.dialog.builtin_prefix"),

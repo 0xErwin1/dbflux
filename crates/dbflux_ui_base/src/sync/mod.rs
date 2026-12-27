@@ -15,8 +15,8 @@ use std::{
 };
 
 use dbflux_app::sync::worker::{
-    Answer, DeviceInfo, FlowKind, FlowStep, Request, RequestId, Status, SyncEvent, SyncState,
-    Worker, WorkerConfig, WorkerGone,
+    Answer, DeviceInfo, FlowKind, FlowStep, Request, RequestId, SyncEvent, SyncState, Worker,
+    WorkerConfig, WorkerGone,
 };
 use dbflux_storage::SyncCollection;
 use dbflux_sync_client::Keyring;
@@ -101,8 +101,6 @@ pub struct SyncHandle {
     open: BTreeSet<RequestId>,
     held: Vec<dbflux_sync::Held>,
     waiting: VecDeque<Waiting>,
-    /// The devices of the account before this one was revoked.
-    former_devices: Vec<DeviceInfo>,
     #[cfg(any(test, feature = "test-support"))]
     sent: Vec<(RequestId, Request)>,
 }
@@ -129,12 +127,6 @@ impl SyncHandle {
     /// The request was sent and is not answered.
     pub fn is_open(&self, id: RequestId) -> bool {
         self.open.contains(&id)
-    }
-
-    /// Who was in the account before this device was revoked, which the state
-    /// no longer says. Empty after a restart.
-    pub fn former_devices(&self) -> &[DeviceInfo] {
-        &self.former_devices
     }
 
     /// What waits for the person, which stays until it is closed.
@@ -202,8 +194,18 @@ impl SyncHandle {
     }
 
     fn take_state(&mut self, state: SyncState) {
-        if matches!(state.status, Status::Revoked(_)) && !self.state.devices.is_empty() {
-            self.former_devices = std::mem::take(&mut self.state.devices);
+        // A device leaves the list of an account only by being revoked. An empty
+        // list is of no account, and says nothing.
+        if !state.devices.is_empty() {
+            let before = &self.state.devices;
+            self.waiting.retain(|waiting| {
+                let Waiting::MayBeInAccount(device) = waiting else {
+                    return true;
+                };
+                let listed =
+                    |devices: &[DeviceInfo]| devices.iter().any(|known| known.id == *device);
+                !listed(before) || listed(&state.devices)
+            });
         }
         self.state = state;
     }
@@ -269,7 +271,6 @@ fn listen(app_state: Entity<AppStateEntity>, cx: &mut App) -> (Entity<SyncHandle
         open: BTreeSet::new(),
         held: Vec::new(),
         waiting: VecDeque::new(),
-        former_devices: Vec::new(),
         #[cfg(any(test, feature = "test-support"))]
         sent: Vec::new(),
     });

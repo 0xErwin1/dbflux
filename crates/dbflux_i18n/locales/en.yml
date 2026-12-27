@@ -7889,6 +7889,7 @@ sync:
     snippet_prefix: "Your snippet, prefix"
     builtin_prefix: "Built-in snippet, prefix"
     renamed_to: "incoming renamed to %{prefix}"
+    renamed_here_to: "renamed to %{prefix}"
     builtin_renamed: "renamed to %{prefix}"
     both_kept: "both kept"
     stays: "Stays on this device"

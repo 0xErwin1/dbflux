@@ -7889,6 +7889,7 @@ sync:
     snippet_prefix: "Tu fragmento, prefijo"
     builtin_prefix: "Fragmento integrado, prefijo"
     renamed_to: "el que llega pasa a %{prefix}"
+    renamed_here_to: "pasa a %{prefix}"
     builtin_renamed: "pasa a %{prefix}"
     both_kept: "se conservan ambos"
     stays: "Se queda en este dispositivo"

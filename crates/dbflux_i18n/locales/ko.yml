@@ -7888,6 +7888,7 @@ sync:
     snippet_prefix: "내 스니펫, 접두사"
     builtin_prefix: "기본 제공 스니펫, 접두사"
     renamed_to: "들어오는 항목을 %{prefix}(으)로 변경"
+    renamed_here_to: "%{prefix}(으)로 변경"
     builtin_renamed: "%{prefix}(으)로 변경"
     both_kept: "둘 다 유지"
     stays: "이 기기에만 남음"

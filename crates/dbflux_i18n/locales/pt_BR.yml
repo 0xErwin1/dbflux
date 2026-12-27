@@ -7282,6 +7282,7 @@ sync:
     snippet_prefix: "Seu snippet, prefixo"
     builtin_prefix: "Snippet integrado, prefixo"
     renamed_to: "o que chega passa a %{prefix}"
+    renamed_here_to: "passa a %{prefix}"
     builtin_renamed: "passa a %{prefix}"
     both_kept: "os dois ficam"
     stays: "Fica neste dispositivo"

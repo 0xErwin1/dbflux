@@ -60,6 +60,7 @@ fn differences() -> Vec<Difference> {
         Difference::Prefix {
             kept: Some("Select active users".to_owned()),
             renamed: "Select latest orders".to_owned(),
+            renamed_here: false,
             from: "sel".to_owned(),
             to: "sel-2".to_owned(),
         },
@@ -612,4 +613,41 @@ fn leaving_and_recovering_in_the_same_window_syncs_again(cx: &mut TestAppContext
     rig.until("synced again", |rig| {
         !rig.drawn("sync-dialog") && snippets_on(rig)
     });
+}
+
+#[gpui::test]
+fn each_name_of_a_prefix_row_is_in_the_column_of_its_device(cx: &mut TestAppContext) {
+    for (renamed_here, renamed, row) in [
+        (
+            false,
+            "Theirs renamed",
+            "Mine kept Theirs renamed incoming renamed to sel-2",
+        ),
+        (
+            true,
+            "Mine renamed",
+            "Mine renamed Theirs kept renamed to sel-2",
+        ),
+    ] {
+        let kept = if renamed_here {
+            "Theirs kept"
+        } else {
+            "Mine kept"
+        };
+        let mut rig = open(cx);
+        let capture = FrameCapture::observe(rig.window);
+        let flow = turned_on(&mut rig);
+        let difference = Difference::Prefix {
+            kept: Some(kept.to_owned()),
+            renamed: renamed.to_owned(),
+            renamed_here,
+            from: "sel".to_owned(),
+            to: "sel-2".to_owned(),
+        };
+        rig.flow(flow, view(1, 1, vec![difference]));
+        rig.answer(flow, Answer::Done);
+
+        let shown = rig.text_of(&capture, "sync-conflict-table");
+        assert!(shown.contains(row), "{renamed_here}: {shown}");
+    }
 }

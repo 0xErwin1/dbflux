@@ -51,7 +51,6 @@ fn vacant(status: Status, unfinished: Vec<FlowKind>) -> SyncState {
 fn view(state: &SyncState) -> SectionView {
     section_view(&ViewInput {
         state,
-        former_devices: &[],
         notices: &[],
         now: now(),
         joined: false,
@@ -415,7 +414,6 @@ fn told(notices: &[Waiting]) -> Vec<(String, Vec<SyncAction>)> {
     let state = member(Status::UpToDate);
     let view = section_view(&ViewInput {
         state: &state,
-        former_devices: &[],
         notices,
         now: now(),
         joined: false,
@@ -500,6 +498,7 @@ fn revoked(by: Option<Signer>, deleted: &[(SyncCollection, usize)]) -> SyncState
     vacant(
         Status::Revoked(Revocation {
             by: by.map(|signer| RevokedBy { signer, at_ms }),
+            by_name: None,
             deleted: BTreeMap::from_iter(deleted.iter().copied()),
         }),
         Vec::new(),
@@ -511,27 +510,17 @@ fn a_revoked_device_says_by_whom_and_what_was_deleted() {
     let by = Signer::Device {
         device_id: device(0xa4),
     };
-    let former = [DeviceInfo {
-        id: device(0xa4),
-        name: Some("desk-pc".to_owned()),
-        added_ms: None,
-        last_seen_ms: None,
-        this_device: false,
-    }];
-    let state = revoked(
+    let mut state = revoked(
         Some(by.clone()),
         &[
             (SyncCollection::SavedSqlQuery, 34),
             (SyncCollection::Snippet, 11),
         ],
     );
-    let named = section_view(&ViewInput {
-        state: &state,
-        former_devices: &former,
-        notices: &[],
-        now: now(),
-        joined: false,
-    });
+    if let Status::Revoked(revocation) = &mut state.status {
+        revocation.by_name = Some("desk-pc".to_owned());
+    }
+    let named = view(&state);
 
     assert!(named.turn_on && !named.account);
     let banner = &named.banners[0];
@@ -545,7 +534,7 @@ fn a_revoked_device_says_by_whom_and_what_was_deleted() {
         "the three rows are right below it"
     );
 
-    // After a restart there is no name.
+    // A device that left without knowing the name.
     let banner = status_banner(&revoked(Some(by), &[(SyncCollection::Snippet, 1)]));
     assert_eq!(banner.title, "Revoked by a4a4-a4a4 on 2026-12-24");
     assert_eq!(banner.detail.as_deref(), Some("1 snippet was deleted."));
@@ -721,6 +710,7 @@ fn what_does_not_wait_is_up_to_date_and_a_full_space_comes_first() {
 fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
     let revoked = Status::Revoked(Revocation {
         by: None,
+        by_name: None,
         deleted: BTreeMap::new(),
     });
     let off = vacant(Status::Off, vec![]);
@@ -729,7 +719,6 @@ fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
     for state in [off, stale, vacant(revoked, vec![])] {
         let view = section_view(&ViewInput {
             state: &state,
-            former_devices: &[],
             notices: &[],
             now: now(),
             joined: true,
