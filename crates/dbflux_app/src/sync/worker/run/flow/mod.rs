@@ -20,10 +20,10 @@ use dbflux_sync_client::flow::join as client_join;
 use dbflux_sync_client::flow::recover as client_recover;
 use dbflux_sync_client::flow::revoke as client_revoke;
 use dbflux_sync_client::{
-    FlowError, FlowStore, Notice, Remedy, StoreError,
+    FlowError, FlowStore, Notice, OpenError, PullError, Remedy, StoreError,
     flow::{self, create as client_create},
 };
-use dbflux_sync_protocol::DeviceId;
+use dbflux_sync_protocol::{DeviceId, DeviceName};
 
 use super::Runner;
 use crate::sync::worker::{
@@ -69,6 +69,11 @@ pub(super) enum At {
         revoking: Box<client_revoke::Revoking>,
         /// Devices to revoke after this one.
         rest: Vec<DeviceId>,
+        /// How many keys the person was last asked about.
+        shown: Option<usize>,
+        /// The value was read again from what is saved, which does not say
+        /// which keys those were.
+        reloaded: bool,
     },
     /// Before any new word: this device does not hold every key.
     ChangeKeys(Box<client_change::LoseKeys>),
@@ -130,6 +135,8 @@ impl Runner {
         }
         let outcome = match request {
             Request::SyncNow => {
+                self.naming.try_again();
+                self.view.seen_at = None;
                 self.flows_due = true;
                 self.schedule.asked(self.clock.now());
                 Ok(())
@@ -138,14 +145,16 @@ impl Runner {
                 server,
                 email,
                 invite,
-            } => self.create(id, &server, &email, &invite),
+                name,
+            } => self.create(id, &server, &email, &invite, &name),
             Request::Join { server, name } => self.join(id, &server, &name),
             Request::Approve { code } => self.approve(id, &code),
             Request::Recover {
                 server,
                 email,
                 words,
-            } => self.recover(id, &server, &email, &words),
+                name,
+            } => self.recover(id, &server, &email, &words, &name),
             Request::Revoke { device } => self.revoke(id, device),
             Request::TurnOff { delete_local } => self.turn_off(delete_local),
             Request::ChangeWords {
@@ -248,6 +257,7 @@ impl Runner {
 
     /// Everything is asked again at once, as after a request for a sync.
     pub(super) fn look_again(&mut self) {
+        self.view.seen_at = None;
         self.flows_due = true;
         self.schedule.asked(self.clock.now());
     }
@@ -271,6 +281,15 @@ impl Runner {
                 Err(answer)
             }
         }
+    }
+
+    /// The name the person typed for this device, which is written once the
+    /// account is there.
+    pub(super) fn typed_name(&mut self, name: &str) -> Result<DeviceName, Answer> {
+        let name = DeviceName::new(name).map_err(|_| failed(Reason::DeviceName))?;
+        self.naming.typed(name.clone());
+
+        Ok(name)
     }
 
     /// The stores for a flow that makes this device part of an account.
@@ -321,7 +340,9 @@ impl Runner {
         log::warn!("sync: {error}");
         match error {
             // The replica is behind its store.
-            FlowError::Store(StoreError::Changed) => self.account = None,
+            FlowError::Store(StoreError::Changed)
+            | FlowError::Pull(PullError::Store(StoreError::Changed))
+            | FlowError::Open(OpenError::Store(StoreError::Changed)) => self.account = None,
             FlowError::Revoked => {
                 self.fail(Fault::from(FlowError::Revoked));
             }
@@ -366,17 +387,21 @@ impl Runner {
             (At::Asking(asking), Step::Revoke { wipe, also }) => {
                 self.decide_revocation(id, *asking, wipe, also)
             }
-            (At::Revoking { revoking, rest }, Step::TryAgain) => {
-                self.run_revocation(id, revoking, rest)
+            (At::Revoking { revoking, rest, .. }, Step::TryAgain) => {
+                self.run_revocation(id, revoking, rest, None)
             }
             (
                 At::Revoking {
-                    mut revoking, rest, ..
+                    mut revoking,
+                    rest,
+                    shown,
+                    reloaded,
                 },
                 Step::GiveUpKeys,
             ) => {
                 revoking.give_up();
-                self.run_revocation(id, revoking, rest)
+                // What was read again gives them up once it has found them.
+                self.run_revocation(id, revoking, rest, shown.filter(|_| reloaded))
             }
             (At::ChangeKeys(lose), Step::GiveUpKeys) => self.give_up_before_the_words(id, *lose),
             (At::ChangeShown(shown), Step::WordsWritten) => self.new_words_written(id, shown),
@@ -402,6 +427,16 @@ impl Runner {
             return Err(refused(Refused::NotNow));
         };
         let outcome = match open.at {
+            At::Revoking {
+                revoking,
+                rest,
+                shown,
+                ..
+            } => {
+                let (at, outcome) = self.cancel_revocation(revoking, rest, shown);
+                self.keep(id, at);
+                return outcome;
+            }
             At::CreateShown(_) | At::CreateAsked(_) => Ok(()),
             At::Creating(creating) => self.drop_creation(*creating),
             At::JoinSending(request) | At::JoinWaiting(request) => self.drop_request(*request),
@@ -413,7 +448,6 @@ impl Runner {
             At::Asking(_) | At::Preview { .. } => Ok(()),
             // A change that was signed stays saved, and is listed.
             At::ChangeKeys(_) | At::ChangeShown(_) | At::ChangeAsked(_) | At::Changing(_) => Ok(()),
-            At::Revoking { revoking, .. } => self.close_revocation(*revoking).map(drop),
         };
         self.keep(id, None);
 

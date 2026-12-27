@@ -6,13 +6,12 @@ use dbflux_sync_client::flow::{
     Resumed,
     join::{self, CODE_LIFETIME, CompareReply, Finishing, JoinRequest, POLL_EVERY, Poll},
 };
-use dbflux_sync_protocol::{DeviceName, DeviceSystem};
 
-use super::{Advanced, At, Outcome, failed, is_over, refused};
+use super::{Advanced, At, Outcome, is_over, refused};
 use crate::sync::worker::{
     answer::{Reason, Refused},
     request::{RequestId, Secret},
-    run::Runner,
+    run::{Runner, names::this_system},
     state::FlowStep,
 };
 
@@ -20,7 +19,7 @@ impl Runner {
     pub(super) fn join(&mut self, id: RequestId, server: &str, name: &str) -> Outcome {
         self.open_enrolment(id, |runner| {
             let host = runner.new_host(server)?;
-            let name = DeviceName::new(name).map_err(|_| failed(Reason::DeviceName))?;
+            let name = runner.typed_name(name)?;
             let store = runner.stores()?;
             let now = runner.clock.now();
             let request = join::start(host, name, this_system(), now, &store)
@@ -162,18 +161,5 @@ impl Runner {
         finishing
             .cancel(&store)
             .map_err(|error| self.flow_failed(&error))
-    }
-}
-
-/// What the other device is told this one runs on.
-fn this_system() -> DeviceSystem {
-    if cfg!(target_os = "linux") {
-        DeviceSystem::Linux
-    } else if cfg!(target_os = "macos") {
-        DeviceSystem::Macos
-    } else if cfg!(target_os = "windows") {
-        DeviceSystem::Windows
-    } else {
-        DeviceSystem::Other
     }
 }

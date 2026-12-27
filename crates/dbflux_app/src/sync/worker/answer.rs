@@ -74,6 +74,9 @@ pub enum Reason {
     ApprovalEnded,
     UnknownDevice,
     AlreadyRevoked,
+    /// The revocation was sent and may still be stored: it cannot be taken
+    /// back, and the worker goes on with it.
+    StillRevoking,
     /// How many keys this device does not hold.
     KeysNotHeld(usize),
     SpaceFull,

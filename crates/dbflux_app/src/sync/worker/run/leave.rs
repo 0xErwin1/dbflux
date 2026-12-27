@@ -30,7 +30,7 @@ impl Runner {
         let leaving = leave::revoked(account.host.clone(), &account.replica)?;
 
         let doomed = match leaving.wipe {
-            true => self.doomed()?,
+            true => self.doomed(false)?,
             false => Doomed::default(),
         };
         // Saved before anything is deleted, so that a cut tells no less.
@@ -82,8 +82,10 @@ impl Runner {
 
     /// Every item of the tracked kinds that the account has a version of. What
     /// was never synced stays, and so does a kind that is being deleted from
-    /// the server: the person chose to keep those copies.
-    pub(super) fn doomed(&self) -> Result<Doomed, Fault> {
+    /// the server: the person chose to keep those copies. With `keep_waiting`
+    /// an item with a change that did not go up, or whose upload has no answer,
+    /// stays too, as nobody else has it.
+    pub(super) fn doomed(&self, keep_waiting: bool) -> Result<Doomed, Fault> {
         let mut doomed = Doomed::default();
         let Some(tracking) = &self.tracking else {
             return Ok(doomed);
@@ -97,7 +99,11 @@ impl Runner {
 
         for item in snapshot.items {
             let collection = item.record.content.collection();
-            if item.version == 0 || kept.contains(&collection) {
+            let waits = keep_waiting
+                && snapshot.pending.iter().any(|change| {
+                    change.collection == collection && change.record_id == item.record.id
+                });
+            if item.version == 0 || waits || kept.contains(&collection) {
                 continue;
             }
             *doomed.counts.entry(collection).or_default() += 1;

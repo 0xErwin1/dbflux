@@ -20,9 +20,11 @@ impl Runner {
         server: &str,
         email: &Secret,
         words: &Secret,
+        name: &str,
     ) -> Outcome {
         self.open_enrolment(id, |runner| {
             let host = runner.new_host(server)?;
+            runner.typed_name(name)?;
             let recovering = recover::start(host, email.expose(), words.expose())
                 .map_err(|error| runner.flow_failed(&error))?;
 

@@ -236,6 +236,12 @@ impl ChangeTracking {
         records::read(&self.conn, collection)
     }
 
+    /// How many items [`Self::rows`] would give, without reading what they
+    /// hold.
+    pub fn count(&self, collection: SyncCollection) -> Result<usize, StorageError> {
+        records::count(&self.conn, collection)
+    }
+
     /// How far into the feed the applied changes go, 0 while tracking is off.
     /// One position for every kind: forgetting or enabling a kind leaves it
     /// where it is, so the first sync of that kind has to read from 0 itself.

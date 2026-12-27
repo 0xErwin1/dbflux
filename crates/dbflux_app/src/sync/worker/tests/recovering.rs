@@ -24,6 +24,7 @@ fn recover(rig: &Rig, words: &Secret) -> Request {
         server: rig.server(),
         email: Secret::new(OWNER),
         words: words.clone(),
+        name: "mine".to_owned(),
     }
 }
 

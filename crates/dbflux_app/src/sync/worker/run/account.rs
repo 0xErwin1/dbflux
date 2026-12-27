@@ -207,7 +207,9 @@ impl Runner {
             .space_ids()
             .next()
             .ok_or_else(|| Fault::stop(StoppedReason::BadData, "the account has no space"))?;
-        let engine = Engine::of(host.clone(), space_id, self.config.device_name.clone())?;
+        let name = self.view.names.get(&member.device_id).cloned();
+        let name = name.unwrap_or_else(|| self.own_name());
+        let engine = Engine::of(host.clone(), space_id, name)?;
         self.account = Some(Account {
             server: origin.as_str().to_owned(),
             host,
@@ -337,6 +339,7 @@ impl Runner {
     }
 
     fn round(&mut self) -> Result<(), Fault> {
+        self.read_names_first();
         let Some(tracking) = &self.tracking else {
             return Ok(());
         };
@@ -395,6 +398,10 @@ impl Runner {
             });
         }
 
+        // The head was reached.
+        if !left {
+            self.write_name();
+        }
         self.schedule.ran(self.clock.now(), left, progressed);
         self.audited = None;
         self.open_gate();

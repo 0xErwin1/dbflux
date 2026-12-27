@@ -208,6 +208,22 @@ pub(super) fn read(
     select(conn, collection, "", "", |_, record| Ok(record))
 }
 
+/// How many rows [`read`] gives.
+pub(super) fn count(conn: &Connection, collection: SyncCollection) -> Result<usize, StorageError> {
+    let definition = collection.definition();
+    let count: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM {table} WHERE {filter}",
+            table = definition.table,
+            filter = definition.filter(definition.table),
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+
+    Ok(usize::try_from(count).unwrap_or_default())
+}
+
 /// [`read`] with the digest of each state, for a tracked collection.
 pub(super) fn read_tracked(
     conn: &Connection,

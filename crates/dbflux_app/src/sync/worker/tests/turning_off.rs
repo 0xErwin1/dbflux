@@ -232,3 +232,60 @@ fn another_process_has_the_lock() {
     assert_eq!(told.answer(), Answer::Done);
     drop(lock);
 }
+
+/// One synced query that was then edited, and one that stays as it was synced.
+fn with_two_synced() -> (Rig, Peer, String) {
+    let (rig, peer, _) = up_to_date();
+    let edited = rig.save_query("edited", "SELECT 1");
+    rig.save_query("kept in step", "SELECT 2");
+    rig.sync_now();
+
+    (rig, peer, edited)
+}
+
+fn edit(rig: &Rig, id: &str) {
+    let queries = rig.ui.saved_queries();
+    queries.set_sql(id, "SELECT 10").expect("edit");
+}
+
+#[test]
+fn turning_off_with_deletion_keeps_an_edit_that_waits() {
+    let (rig, _peer, edited) = with_two_synced();
+    // No round sees it: nothing has looked at the database since.
+    edit(&rig, &edited);
+
+    let told = turn_off(&rig, true);
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert_eq!(rig.queries(), ["SELECT 10"]);
+}
+
+#[test]
+fn turning_off_with_deletion_keeps_an_edit_whose_upload_has_no_answer() {
+    let (rig, _peer, edited) = with_two_synced();
+    edit(&rig, &edited);
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path.ends_with("/commits")).then(Reply::dropped)
+    });
+    rig.sync_now();
+    assert_eq!(rig.status(), Status::Offline);
+    rig.world.honest_again();
+
+    let told = turn_off(&rig, true);
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert_eq!(rig.queries(), ["SELECT 10"]);
+}
+
+#[test]
+fn a_wipe_deletes_an_edit_that_waits() {
+    let (rig, peer, edited) = with_two_synced();
+    let device = rig.state().account.expect("account").device;
+    super::flows::revoke_the_rig(&rig, &peer, device, true);
+    edit(&rig, &edited);
+
+    rig.sync_now();
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    assert_eq!(rig.queries(), Vec::<String>::new());
+}

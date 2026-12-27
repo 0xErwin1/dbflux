@@ -17,7 +17,9 @@ impl Runner {
         let store = self.stores()?;
 
         let doomed = match delete_local {
-            true => self.doomed().map_err(|fault| self.answer_fault(fault))?,
+            true => self
+                .doomed(true)
+                .map_err(|fault| self.answer_fault(fault))?,
             false => Doomed::default(),
         };
         self.stop_tracking(&space_id, doomed)

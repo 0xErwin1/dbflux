@@ -88,6 +88,7 @@ fn no_word_code_or_invite_is_in_anything_told_kept_or_logged() {
             server: rig.server(),
             email: Secret::new(EMAIL),
             invite: Secret::new(INVITE),
+            name: "mine".to_owned(),
         },
     );
     let flow = told.id;
@@ -165,6 +166,7 @@ fn no_word_code_or_invite_is_in_anything_told_kept_or_logged() {
             server: rig.server(),
             email: Secret::new(EMAIL),
             words: new.clone(),
+            name: "mine".to_owned(),
         },
     );
     assert_eq!(rig.status(), Status::UpToDate);

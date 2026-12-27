@@ -1,0 +1,242 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use dbflux_storage::GateState;
+use dbflux_sync::Engine;
+use dbflux_sync_client::test_support::{Reply, World, account};
+use dbflux_sync_protocol::{DeviceId, DeviceName, DeviceSystem};
+
+use super::*;
+use crate::sync::worker::Reason;
+
+/// What another device of the account reads of the names.
+fn named(rig: &Rig, peer: &mut Peer, device: DeviceId) -> Option<String> {
+    let mut replica = peer.machine.replica(&rig.world);
+    let mut session = peer.machine.session(&rig.world);
+    let names = peer
+        .engine
+        .device_names(&mut replica, &mut session)
+        .expect("names");
+
+    names.get(&device).map(|info| info.name.as_str().to_owned())
+}
+
+fn give_name(rig: &Rig, peer: &mut Peer, name: &str) {
+    let mut replica = peer.machine.replica(&rig.world);
+    let mut session = peer.machine.session(&rig.world);
+    let name = DeviceName::new(name).expect("name");
+    peer.engine
+        .name_device(&mut replica, &mut session, &name, DeviceSystem::Linux)
+        .expect("named");
+}
+
+fn name_of(rig: &Rig, device: DeviceId) -> Option<String> {
+    let devices = rig.state().devices;
+
+    devices
+        .into_iter()
+        .find(|held| held.id == device)
+        .expect("listed")
+        .name
+}
+
+fn this_device(rig: &Rig) -> DeviceId {
+    rig.state().account.expect("account").device
+}
+
+fn commits(rig: &Rig) -> Arc<AtomicUsize> {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&sent);
+    rig.world.before_each_request(move |request| {
+        if request.method == "POST" && request.path.ends_with("/commits") {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    sent
+}
+
+#[test]
+fn the_name_of_the_configuration_is_written_once() {
+    let (mut rig, mut peer, device) = member();
+    let sent = commits(&rig);
+
+    rig.start();
+
+    assert_eq!(named(&rig, &mut peer, device).as_deref(), Some("desk"));
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    for _ in 0..3 {
+        rig.sync_now();
+    }
+    rig.restart();
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(name_of(&rig, device).as_deref(), Some("desk"));
+}
+
+#[test]
+fn the_typed_name_is_written_by_create_join_and_recover() {
+    let mut rig = Rig::new(World::empty());
+    rig.start();
+    let told = rig.ask(Request::Create {
+        server: rig.server(),
+        email: Secret::new(EMAIL),
+        invite: Secret::new(INVITE),
+        name: "typed at create".to_owned(),
+    });
+    let flow = told.id;
+    let FlowStep::Words(words) = told.step(flow) else {
+        panic!("expected the words");
+    };
+    let FlowStep::AskWords(positions) = rig.say(flow, Step::WordsWritten).step(flow) else {
+        panic!("expected positions");
+    };
+    rig.say(flow, Step::AskedWords(words_at(&words, positions)));
+    let first = this_device(&rig);
+    assert_eq!(name_of(&rig, first).as_deref(), Some("typed at create"));
+    rig.ask(Request::TurnOff {
+        delete_local: false,
+    });
+
+    let told = rig.ask(Request::Recover {
+        server: rig.server(),
+        email: Secret::new(EMAIL),
+        words,
+        name: "typed at recover".to_owned(),
+    });
+    assert_eq!(told.answer(), Answer::Done);
+    let second = this_device(&rig);
+    assert_eq!(name_of(&rig, second).as_deref(), Some("typed at recover"));
+    // The other device of the account, by the name it wrote.
+    assert_eq!(name_of(&rig, first).as_deref(), Some("typed at create"));
+}
+
+#[test]
+fn a_name_that_is_typed_at_join_is_written() {
+    let (world, laptop, _) = account();
+    let mut rig = Rig::new(world);
+    rig.start();
+    let told = rig.ask(Request::Join {
+        server: rig.server(),
+        name: "typed at join".to_owned(),
+    });
+    let flow = told.id;
+    let FlowStep::JoinCode { code, .. } = told.step(flow) else {
+        panic!("expected a code");
+    };
+    super::joining::approve_on(&rig.world, &laptop, &code);
+    rig.advance(secs(2));
+    rig.say(flow, Step::CodesMatch);
+    let device = this_device(&rig);
+    let mut peer = Peer::of(&rig.world, laptop);
+
+    assert_eq!(
+        named(&rig, &mut peer, device).as_deref(),
+        Some("typed at join")
+    );
+}
+
+#[test]
+fn a_name_that_is_no_good_opens_nothing() {
+    let mut rig = Rig::new(World::empty());
+    rig.start();
+    let requests = [
+        Request::Create {
+            server: rig.server(),
+            email: Secret::new(EMAIL),
+            invite: Secret::new(INVITE),
+            name: String::new(),
+        },
+        Request::Recover {
+            server: rig.server(),
+            email: Secret::new(EMAIL),
+            words: Secret::new("one"),
+            name: "a".repeat(65),
+        },
+    ];
+
+    for request in requests {
+        let told = rig.ask(request);
+        assert_eq!(told.answer(), Answer::Failed(Reason::DeviceName));
+        assert!(told.steps(told.id).is_empty());
+    }
+}
+
+#[test]
+fn a_name_the_account_has_is_kept_and_names_the_conflict_copies() {
+    let (mut rig, mut peer, device) = member();
+    {
+        let store = rig.store();
+        let host = rig.host(&store);
+        let member = host.saved().expect("saved").member().expect("member");
+        let mut replica = host.replica(member, store.clone()).expect("replica");
+        let mut session = host.session(member).expect("session");
+        let mut engine = Engine::of(host, rig.world.space_of(), "desk").expect("engine");
+        let name = DeviceName::new("Ana's laptop").expect("name");
+        engine
+            .name_device(&mut replica, &mut session, &name, DeviceSystem::Linux)
+            .expect("named");
+    }
+
+    rig.start();
+
+    assert_eq!(name_of(&rig, device).as_deref(), Some("Ana's laptop"));
+    assert_eq!(
+        named(&rig, &mut peer, device).as_deref(),
+        Some("Ana's laptop")
+    );
+    let id = rig.save_query("shared", "SELECT 1");
+    rig.sync_now();
+    peer.sync(&rig.world);
+    peer.runtime
+        .saved_queries()
+        .set_sql(&id, "SELECT 2")
+        .expect("edit");
+    peer.sync(&rig.world);
+    rig.ui
+        .saved_queries()
+        .set_sql(&id, "SELECT 3")
+        .expect("edit");
+    rig.sync_now();
+    let names: Vec<String> = rig
+        .ui
+        .saved_queries()
+        .all()
+        .expect("queries")
+        .into_iter()
+        .map(|query| query.name)
+        .collect();
+    assert!(
+        names.iter().any(|name| name.ends_with("(Ana's laptop)")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn the_state_has_the_names_the_other_devices_wrote() {
+    let (rig, mut peer, _) = up_to_date();
+    let laptop = peer.machine.member(&rig.world).device_id;
+    assert_eq!(name_of(&rig, laptop), None);
+    give_name(&rig, &mut peer, "laptop at home");
+
+    rig.sync_now();
+
+    assert_eq!(name_of(&rig, laptop).as_deref(), Some("laptop at home"));
+}
+
+#[test]
+fn a_name_that_cannot_be_written_is_no_failure_of_sync() {
+    let (mut rig, mut peer, device) = member();
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path.ends_with("/commits"))
+            .then(|| Reply::error(500, "server_error"))
+    });
+
+    rig.start();
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.gate(), GateState::Open);
+    assert!(rig.audit.rows().is_empty());
+    // The person asks, and the server takes it now.
+    rig.world.honest_again();
+    rig.sync_now();
+    assert_eq!(named(&rig, &mut peer, device).as_deref(), Some("desk"));
+}

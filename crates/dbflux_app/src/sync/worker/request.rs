@@ -50,6 +50,8 @@ pub enum Request {
         server: String,
         email: Secret,
         invite: Secret,
+        /// Of this device.
+        name: String,
     },
     /// Opens a flow. `name` is what the other device shows of this one.
     Join {
@@ -65,6 +67,8 @@ pub enum Request {
         server: String,
         email: Secret,
         words: Secret,
+        /// Of this device.
+        name: String,
     },
     /// Opens a flow.
     ChangeWords {

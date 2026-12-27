@@ -201,7 +201,7 @@ fn a_revocation_that_waits_is_taken_up_or_dropped_after_a_restart() {
 }
 
 #[test]
-fn cancel_after_an_entry_without_an_answer_leaves_it_to_be_finished() {
+fn cancel_after_an_entry_without_an_answer_closes_and_says_it_still_revokes() {
     let (rig, peer, device) = up_to_date();
     let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
     rig.world.answer_instead(|request| {
@@ -213,8 +213,68 @@ fn cancel_after_an_entry_without_an_answer_leaves_it_to_be_finished() {
     let told = rig.ask(Request::Cancel(flow));
 
     // What was sent may still be stored, so the worker goes on with it.
+    assert_eq!(told.answer(), Answer::Failed(Reason::StillRevoking));
     assert!(told.closed(flow));
     rig.advance(secs(60));
     assert_eq!(listed(&rig), [device]);
     assert_eq!(rig.state().unfinished, Vec::new());
+}
+
+#[test]
+fn cancel_that_does_not_reach_the_server_keeps_the_dialog_and_can_be_sent_again() {
+    let (rig, peer, _) = up_to_date();
+    let flow = losing_keys(&rig, laptop_of(&rig, &peer));
+    rig.world.answer_instead(|_| Some(Reply::dropped()));
+
+    for _ in 0..2 {
+        let told = rig.ask(Request::Cancel(flow));
+        assert_eq!(told.answer(), Answer::Failed(Reason::Offline));
+        assert!(!told.closed(flow), "{:?}", told.events);
+    }
+    rig.world.honest_again();
+    let told = rig.ask(Request::Cancel(flow));
+
+    assert_eq!(told.answer(), Answer::Done);
+    assert!(told.closed(flow));
+    rig.advance(secs(600));
+    assert_eq!(listed(&rig).len(), 2);
+    assert_eq!(rig.state().unfinished, Vec::new());
+}
+
+#[test]
+fn keys_are_given_up_at_once_after_a_cancel_that_failed() {
+    let (rig, peer, device) = up_to_date();
+    let flow = losing_keys(&rig, laptop_of(&rig, &peer));
+    rig.world.answer_instead(|_| Some(Reply::dropped()));
+    rig.ask(Request::Cancel(flow));
+    holds_no_key(&rig);
+
+    let told = rig.say(flow, Step::GiveUpKeys);
+
+    assert_eq!(told.answer(), Answer::Done, "{:?}", told.events);
+    rig.world.honest_again();
+    rig.sync_now();
+    assert_eq!(listed(&rig), [device]);
+}
+
+#[test]
+fn discarding_what_may_still_be_stored_says_it_still_revokes() {
+    let (mut rig, peer, _) = up_to_date();
+    let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
+    });
+    rig.say(flow, revoke(Vec::new()));
+    // A later entry that is refused leaves the first one still out there.
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path == "/v1/identity")
+            .then(|| Reply::error(422, "rejected"))
+    });
+    rig.restart();
+    assert_eq!(rig.state().unfinished, [FlowKind::Revocation]);
+
+    let told = rig.ask(Request::Discard(FlowKind::Revocation));
+
+    assert_eq!(told.answer(), Answer::Failed(Reason::StillRevoking));
+    assert_eq!(rig.state().unfinished, [FlowKind::Revocation]);
 }

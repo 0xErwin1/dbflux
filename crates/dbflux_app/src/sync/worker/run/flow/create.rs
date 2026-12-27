@@ -34,9 +34,11 @@ impl Runner {
         server: &str,
         email: &Secret,
         invite: &Secret,
+        name: &str,
     ) -> Outcome {
         self.open_enrolment(id, |runner| {
             let host = runner.new_host(server)?;
+            runner.typed_name(name)?;
             let shown = create::start(host, email.expose(), invite.expose())
                 .map_err(|error| runner.flow_failed(&error))?;
 

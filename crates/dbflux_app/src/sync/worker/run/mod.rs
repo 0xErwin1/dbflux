@@ -4,6 +4,7 @@
 mod account;
 mod flow;
 mod leave;
+mod names;
 mod report;
 mod view;
 
@@ -93,6 +94,7 @@ pub(super) struct Runner {
     /// The open flow of the person.
     flow: Option<flow::OpenFlow>,
     view: view::View,
+    naming: names::Naming,
     #[cfg(test)]
     settling: Vec<Sender<()>>,
 }
@@ -121,6 +123,7 @@ impl Runner {
             told: report::Told::default(),
             flow: None,
             view: view::View::default(),
+            naming: names::Naming::default(),
             #[cfg(test)]
             settling: Vec::new(),
         }

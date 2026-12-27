@@ -1,7 +1,10 @@
 //! What the state shows of the account, its devices and its kinds, read from
 //! the replica and the change tracking.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use dbflux_storage::SyncCollection;
 use dbflux_sync::kind_states;
@@ -11,36 +14,38 @@ use dbflux_sync_protocol::{DeviceId, IdentityOp};
 use super::Runner;
 use crate::sync::worker::state::{AccountInfo, DeviceInfo, KindInfo};
 
+/// How often at most the server is asked when the devices were last seen.
+const SEEN_EVERY: Duration = Duration::from_secs(300);
+
 #[derive(Default)]
 pub(super) struct View {
     /// When each device was added, read once.
     added: BTreeMap<DeviceId, i64>,
     last_seen: BTreeMap<DeviceId, i64>,
-    /// Of devices other than this one, as far as the worker learned them.
+    /// When the server was last asked for `last_seen`. `None` asks at once.
+    pub(super) seen_at: Option<Instant>,
+    /// What the records say, and what an approval just added.
     pub(super) names: BTreeMap<DeviceId, String>,
+    /// Whether the account has a name for this device, once it was read.
+    pub(super) own_named: Option<bool>,
     pub(super) waiting: Vec<SyncCollection>,
 }
 
 impl Runner {
     /// The one place where the names of the devices come from.
     fn device_name(&self, device: DeviceId, this_device: bool) -> Option<String> {
-        match this_device {
-            true => Some(self.config.device_name.clone()),
-            false => self.view.names.get(&device).cloned(),
-        }
+        let named = self.view.names.get(&device).cloned();
+
+        named.or_else(|| this_device.then(|| self.own_name()))
     }
 
-    /// Reads it all again. `ask` also asks the server when each device was last
-    /// seen, which is kept as it was if it does not say.
+    /// Reads it all again. `ask` also reads the names, and asks the server when
+    /// each device was last seen if that is due; it is kept as it was if the
+    /// server does not say.
     pub(super) fn tell_view(&mut self, ask: bool) {
-        if ask
-            && let Some(account) = &mut self.account
-            && let Ok(seen) = account.session.devices()
-        {
-            self.view.last_seen = seen
-                .into_iter()
-                .filter_map(|device| Some((device.device_id, device.last_seen_at?)))
-                .collect();
+        if ask {
+            self.read_names();
+            self.ask_last_seen();
         }
         if let Err(error) = self.read_added() {
             log::warn!("sync: when the devices were added could not be read: {error}");
@@ -80,6 +85,27 @@ impl Runner {
         });
     }
 
+    fn ask_last_seen(&mut self) {
+        let now = self.clock.now();
+        let due = self
+            .view
+            .seen_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= SEEN_EVERY);
+        let Some(account) = &mut self.account else {
+            return;
+        };
+        if !due {
+            return;
+        }
+        self.view.seen_at = Some(now);
+        if let Ok(seen) = account.session.devices() {
+            self.view.last_seen = seen
+                .into_iter()
+                .filter_map(|device| Some((device.device_id, device.last_seen_at?)))
+                .collect();
+        }
+    }
+
     fn read_added(&mut self) -> Result<(), StoreError> {
         let (Some(account), Some(store)) = (&self.account, &self.store) else {
             return Ok(());
@@ -114,7 +140,7 @@ impl Runner {
                 .map(|(kind, state)| {
                     Ok(KindInfo {
                         kind,
-                        items: tracking.rows(kind)?.len(),
+                        items: tracking.count(kind)?,
                         state,
                         waiting: self.view.waiting.contains(&kind),
                     })

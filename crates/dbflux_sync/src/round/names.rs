@@ -65,7 +65,24 @@ impl Engine {
         session: &mut Session,
     ) -> Result<BTreeMap<DeviceId, DeviceInfo>, RoundError> {
         let (_, ids) = find_records(&mut self.records, replica, session)?;
-        let wanted: Vec<(DeviceId, RecordId)> = ids.into_iter().collect();
+        self.name_ids = ids;
+
+        self.names_of_round(replica, session)
+    }
+
+    /// As [`Engine::device_names`], for the devices that the last round or call
+    /// found, from what `replica` pulled since: it asks the server nothing
+    /// while no name record changed.
+    pub fn names_of_round<S: CopyStore>(
+        &mut self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+    ) -> Result<BTreeMap<DeviceId, DeviceInfo>, RoundError> {
+        let wanted: Vec<(DeviceId, RecordId)> = self
+            .name_ids
+            .iter()
+            .map(|(device_id, record_id)| (*device_id, *record_id))
+            .collect();
         self.read_names(replica, session, &wanted)?;
 
         Ok(wanted
@@ -87,6 +104,7 @@ impl Engine {
         let own = self.records.device_id();
         let (_, ids) = find_records(&mut self.records, replica, session)?;
         let record_id = *ids.get(&own).ok_or(FlowError::NotMember)?;
+        self.name_ids = ids;
         self.read_names(replica, session, &[(own, record_id)])?;
         let wanted = DeviceInfo {
             name: name.clone(),

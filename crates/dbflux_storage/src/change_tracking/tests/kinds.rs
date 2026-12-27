@@ -443,3 +443,22 @@ fn a_snapshot_gives_the_built_in_prefixes_while_snippets_are_tracked() {
     assert!(!expected.is_empty());
     assert_eq!(built_ins, expected);
 }
+
+#[test]
+fn the_count_of_a_kind_is_that_of_its_rows_without_the_built_ins() {
+    let fixture = Fixture::new();
+    fixture.query();
+    fixture.query();
+    fixture.snippet();
+
+    for enabled in [false, true] {
+        if enabled {
+            fixture.enable("space-a").expect("enable");
+        }
+        for collection in SyncCollection::ALL {
+            let rows = fixture.tracking.rows(collection).expect("rows").len();
+            assert_eq!(fixture.tracking.count(collection).expect("count"), rows);
+        }
+        assert_eq!(fixture.tracking.count(QUERY).expect("count"), 2);
+    }
+}

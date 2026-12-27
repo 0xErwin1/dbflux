@@ -26,7 +26,7 @@ fn join(rig: &Rig) -> Request {
 }
 
 /// The other device approves `code`, and gives what it saw of this one.
-fn approve_on(world: &World, laptop: &Machine, code: &Secret) -> (String, DeviceSystem) {
+pub(super) fn approve_on(world: &World, laptop: &Machine, code: &Secret) -> (String, DeviceSystem) {
     let mut session = laptop.session(world);
     let Approve::Compare(compare) =
         approve::start(laptop.host(world), &mut session, code.expose()).expect("approve")

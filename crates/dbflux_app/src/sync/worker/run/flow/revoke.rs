@@ -65,7 +65,7 @@ impl Runner {
         also: Vec<DeviceId>,
     ) -> Advanced {
         match asking.revoke(wipe) {
-            Ok(revoking) => self.run_revocation(id, Box::new(revoking), also),
+            Ok(revoking) => self.run_revocation(id, Box::new(revoking), also, None),
             Err(error) => (None, Err(self.flow_failed(&error))),
         }
     }
@@ -76,27 +76,40 @@ impl Runner {
         id: RequestId,
         mut revoking: Box<Revoking>,
         mut rest: Vec<DeviceId>,
+        mut consented: Option<usize>,
     ) -> Advanced {
+        let kept = |revoking, rest, shown| {
+            Some(At::Revoking {
+                revoking,
+                rest,
+                shown,
+                reloaded: false,
+            })
+        };
         loop {
             if let Err(answer) = self.account_again() {
-                return (Some(At::Revoking { revoking, rest }), Err(answer));
+                return (kept(revoking, rest, consented), Err(answer));
             }
             let Some(account) = &mut self.account else {
                 let answer = failed(Reason::TryAgain);
-                return (Some(At::Revoking { revoking, rest }), Err(answer));
+                return (kept(revoking, rest, consented), Err(answer));
             };
 
             if let Err(error) = revoking.run(&mut account.replica, &mut account.session) {
-                let step = match &error {
-                    FlowError::KeysNotHeld(keys) => FlowStep::LoseKeys(keys.len()),
-                    _ => FlowStep::Working,
+                let shown = match &error {
+                    FlowError::KeysNotHeld(keys) => Some(keys.len()),
+                    _ => None,
                 };
+                if shown.is_some() && shown == consented.take() {
+                    revoking.give_up();
+                    continue;
+                }
                 let answer = self.flow_failed(&error);
                 if is_over(&error) {
                     return (None, Err(answer));
                 }
-                self.show(id, step);
-                return (Some(At::Revoking { revoking, rest }), Err(answer));
+                self.show(id, shown.map_or(FlowStep::Working, FlowStep::LoseKeys));
+                return (kept(revoking, rest, shown), Err(answer));
             }
 
             if rest.is_empty() {
@@ -128,6 +141,41 @@ impl Runner {
             .map_err(|error| self.flow_failed(&error))
     }
 
+    /// The dialog was closed. It stays open if the decision could not be taken
+    /// back, as it would be carried out behind it.
+    pub(super) fn cancel_revocation(
+        &mut self,
+        revoking: Box<Revoking>,
+        rest: Vec<DeviceId>,
+        shown: Option<usize>,
+    ) -> Advanced {
+        let kept = |revoking, rest, reloaded| {
+            Some(At::Revoking {
+                revoking,
+                rest,
+                shown,
+                reloaded,
+            })
+        };
+        if let Err(answer) = self.account_again() {
+            return (kept(revoking, rest, false), Err(answer));
+        }
+        let Some(account) = &self.account else {
+            return (kept(revoking, rest, false), Err(failed(Reason::TryAgain)));
+        };
+        let host = account.host.clone();
+
+        match self.close_revocation(*revoking) {
+            Ok(true) => (None, Ok(())),
+            Ok(false) => (None, Err(failed(Reason::StillRevoking))),
+            // It used the value up; what is saved gives it again.
+            Err(answer) => match revoke::resumed(host) {
+                Ok(Pending::Revocation(revoking)) => (kept(revoking, rest, true), Err(answer)),
+                _ => (None, Err(answer)),
+            },
+        }
+    }
+
     fn resumed_revocation(&mut self) -> Result<Box<Revoking>, Answer> {
         let Some(account) = &self.account else {
             return Err(failed(Reason::TryAgain));
@@ -143,7 +191,7 @@ impl Runner {
     pub(super) fn continue_revocation(&mut self, id: RequestId) -> Outcome {
         self.account_again()?;
         let revoking = self.resumed_revocation()?;
-        let (at, outcome) = self.run_revocation(id, revoking, Vec::new());
+        let (at, outcome) = self.run_revocation(id, revoking, Vec::new(), None);
         self.keep(id, at);
 
         outcome
@@ -155,7 +203,7 @@ impl Runner {
 
         match self.close_revocation(*revoking)? {
             true => Ok(()),
-            false => Err(failed(Reason::TryAgain)),
+            false => Err(failed(Reason::StillRevoking)),
         }
     }
 }

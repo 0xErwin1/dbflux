@@ -517,3 +517,41 @@ fn a_deletion_of_a_kind_counts_no_names() {
     quiet(&round, &laptop, "deleting");
     assert_eq!(laptop.enabled(), [(SNIPPET, true)]);
 }
+
+fn of_round(world: &World, peer: &mut Peer) -> BTreeMap<DeviceId, DeviceInfo> {
+    let mut replica = peer.machine.replica(world);
+    let mut session = peer.machine.session(world);
+    replica.pull(&mut session).expect("pull");
+    peer.engine
+        .names_of_round(&mut replica, &mut session)
+        .expect("names")
+}
+
+#[test]
+fn after_a_round_the_names_cost_nothing_while_none_changed() {
+    let (world, mut laptop, mut phone) = two();
+    let other = id(&world, &phone);
+    named(&world, &mut phone, "Pocket");
+    laptop.sync(&world);
+    let mut replica = laptop.machine.replica(&world);
+    let mut session = laptop.machine.session(&world);
+    replica.pull(&mut session).expect("pull");
+    let mut seen = BTreeMap::new();
+
+    let first = asked(&world, || {
+        seen = laptop
+            .engine
+            .names_of_round(&mut replica, &mut session)
+            .expect("names");
+    });
+    let second = asked(&world, || {
+        let again = laptop.engine.names_of_round(&mut replica, &mut session);
+        assert_eq!(again.expect("names"), seen);
+    });
+
+    assert_eq!(seen[&other], info("Pocket", LINUX));
+    assert_eq!(first.1, [1]);
+    assert_eq!(second, (0, Vec::new()));
+    named(&world, &mut phone, "Bag");
+    assert_eq!(of_round(&world, &mut laptop)[&other], info("Bag", LINUX));
+}

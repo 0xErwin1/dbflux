@@ -16,6 +16,7 @@ fn create(rig: &Rig, invite: &str) -> Request {
         server: rig.server(),
         email: Secret::new(EMAIL),
         invite: Secret::new(invite),
+        name: "mine".to_owned(),
     }
 }
 
@@ -64,7 +65,7 @@ fn a_creation_goes_to_the_end_and_syncs() {
     assert_eq!(state.devices.len(), 1);
     assert!(state.devices[0].this_device);
     assert_eq!(state.devices[0].id, account.device);
-    assert_eq!(state.devices[0].name.as_deref(), Some("desk"));
+    assert_eq!(state.devices[0].name.as_deref(), Some("mine"));
     assert!(state.devices[0].added_ms.is_some());
     assert!(state.kinds.iter().all(|kind| kind.waiting));
 }
@@ -101,6 +102,7 @@ fn an_invite_or_server_that_is_no_good_opens_nothing() {
         server: "not a server".to_owned(),
         email: Secret::new(EMAIL),
         invite: Secret::new(INVITE),
+        name: "mine".to_owned(),
     });
     assert_eq!(told.answer(), Answer::Failed(Reason::ServerAddress));
 
