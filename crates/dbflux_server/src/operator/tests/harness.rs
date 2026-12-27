@@ -252,6 +252,10 @@ impl DbDriver for FakeDriver {
         self.real.extract_values(config)
     }
 
+    fn uri_only_options(&self, values: &FormValues) -> Vec<&'static str> {
+        self.real.uri_only_options(values)
+    }
+
     fn connect_with_secrets(
         &self,
         profile: &ConnectionProfile,
@@ -696,6 +700,9 @@ pub(super) struct ProfileSetup {
     /// Whether the profile is a MongoDB one, served by the fake with the
     /// MongoDB driver's own declarations.
     pub(super) mongodb: bool,
+    /// Whether the daemon has its AWS auth providers, which read the config of
+    /// the process's `HOME`, and the DynamoDB driver.
+    pub(super) aws: bool,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -756,6 +763,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "push_events",
     "approval_detail",
     "profile_admin",
+    "copy_auth_profile",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -922,6 +930,50 @@ impl Harness {
             }),
         );
 
+        #[cfg_attr(not(all(feature = "aws", feature = "dynamodb")), allow(unused_mut))]
+        let mut auth_providers: HashMap<
+            String,
+            Arc<dyn dbflux_core::auth::DynAuthProvider>,
+        > = HashMap::new();
+        #[cfg(all(
+            feature = "aws",
+            feature = "dynamodb",
+            feature = "cloudwatch",
+            feature = "s3",
+            feature = "aws_secrets"
+        ))]
+        if setup.aws {
+            let services: [(DbConfig, Arc<dyn DbDriver>); 4] = [
+                (
+                    DbConfig::default_dynamodb(),
+                    Arc::new(dbflux_driver_dynamodb::DynamoDriver::new()),
+                ),
+                (
+                    DbConfig::default_cloudwatch_logs(),
+                    Arc::new(dbflux_driver_cloudwatch::CloudWatchDriver::new()),
+                ),
+                (
+                    DbConfig::default_s3(),
+                    Arc::new(dbflux_driver_s3::S3Driver::new()),
+                ),
+                (
+                    DbConfig::default_aws_secrets(),
+                    Arc::new(dbflux_driver_aws_secrets::AwsSecretsDriver::new()),
+                ),
+            ];
+            for (config, driver) in services {
+                drivers.insert(ConnectionProfile::new("", config).driver_id(), driver);
+            }
+            for provider in [
+                Arc::new(dbflux_aws::AwsSsoAuthProvider::new())
+                    as Arc<dyn dbflux_core::auth::DynAuthProvider>,
+                Arc::new(dbflux_aws::AwsSsoSessionAuthProvider::new()),
+                Arc::new(dbflux_aws::AwsSharedCredentialsAuthProvider::new()),
+            ] {
+                auth_providers.insert(provider.provider_id().to_string(), provider);
+            }
+        }
+
         let mut state = ServerState {
             client_id: "operator-test".to_string(),
             runtime: Arc::new(RwLock::new(runtime)),
@@ -933,7 +985,7 @@ impl Harness {
             )),
             auth_profile_manager: Arc::new(RwLock::new(dbflux_core::AuthProfileManager::default())),
             driver_registry: Arc::new(drivers),
-            auth_provider_registry: Arc::new(HashMap::new()),
+            auth_provider_registry: Arc::new(auth_providers),
             secret_provider_registry: Arc::new(HashMap::new()),
             driver_settings: Arc::new(HashMap::new()),
             connection_cache: Arc::new(RwLock::new(ConnectionCache::new())),

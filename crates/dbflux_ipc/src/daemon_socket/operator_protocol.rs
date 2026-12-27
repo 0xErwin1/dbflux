@@ -121,6 +121,11 @@ pub enum OperatorCapability {
     /// `proxy_ca` secret, or the server path on the inline proxy. A daemon
     /// without it would drop the certificate, so none is sent to it.
     ProxyCa,
+    /// An AWS SSO auth profile travels with `copy_profile`, without
+    /// credentials: the daemon reuses or adds it in the AWS config of its user
+    /// and answers with `profile_copied_with_auth`. A daemon without it would
+    /// drop the profile, so none is sent to it.
+    CopyAuthProfile,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -130,7 +135,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 15] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 16] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -146,6 +151,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 15] = [
     OperatorCapability::ApprovalDetail,
     OperatorCapability::ProfileAdmin,
     OperatorCapability::ProxyCa,
+    OperatorCapability::CopyAuthProfile,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -231,6 +237,28 @@ impl<'de> Deserialize<'de> for SecretValue {
 pub struct OperatorSecret {
     pub field: String,
     pub value: SecretValue,
+}
+
+/// The auth profile a copied connection references, as the desktop has it.
+/// It names where to sign in and as what, never a credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedAuthProfile {
+    /// The desktop's id, the one the copied profile references.
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub provider_id: String,
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
+/// Field names only: no profile value reaches a log.
+impl std::fmt::Debug for CarriedAuthProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CarriedAuthProfile")
+            .field("provider_id", &self.provider_id)
+            .field("fields", &self.fields.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 /// One remote profile, as `list_profiles` reports it: enough for the desktop
@@ -732,6 +760,10 @@ pub enum OperatorOp {
         /// [`OperatorCapability::CopyInlineAccess`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proxy_profile: Option<serde_json::Value>,
+        /// The auth profile the copied profile references. Needs
+        /// [`OperatorCapability::CopyAuthProfile`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_profile: Option<Box<CarriedAuthProfile>>,
     },
     ListPendingApprovals,
     ApproveExecution {
@@ -817,6 +849,11 @@ impl OperatorOp {
             | Self::RemoveProfile { .. }
             | Self::ReplaceSecret { .. } => Some(OperatorCapability::ProfileAdmin),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
+            // Named first: every daemon with it has the two below.
+            Self::CopyProfile {
+                auth_profile: Some(_),
+                ..
+            } => Some(OperatorCapability::CopyAuthProfile),
             // Named before the inline access every daemon with it also has.
             Self::CopyProfile {
                 secrets,
@@ -962,6 +999,18 @@ pub enum OperatorReply {
         /// that predates the field ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+    },
+    /// The answer to a `copy_profile` that carried an auth profile.
+    ProfileCopiedWithAuth {
+        profile_id: String,
+        /// As in [`OperatorReply::ProfileCopied`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+        /// The auth profile's name on the machine, which differs from the
+        /// desktop's when that name was taken by other values.
+        auth_profile_name: String,
+        /// `false` when an identical profile was reused.
+        auth_profile_added: bool,
     },
     PendingApprovals {
         pending: Vec<PendingApprovalSummary>,
@@ -1392,6 +1441,33 @@ impl Handshake {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_copy_with_an_auth_profile_needs_its_capability_before_any_other() {
+        let op = OperatorOp::CopyProfile {
+            profile: serde_json::json!({}),
+            secrets: Vec::new(),
+            bastion_host_key: None,
+            ssh_tunnel_profile: Some(serde_json::json!({})),
+            proxy_profile: None,
+            auth_profile: Some(Box::new(CarriedAuthProfile {
+                id: uuid::Uuid::nil(),
+                name: "dev".to_string(),
+                provider_id: "aws-sso".to_string(),
+                fields: Default::default(),
+            })),
+        };
+
+        assert_eq!(
+            op.required_capability(),
+            Some(OperatorCapability::CopyAuthProfile)
+        );
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::CopyAuthProfile));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::CopyAuthProfile).expect("name"),
+            "\"copy_auth_profile\""
+        );
+    }
+
     use super::*;
 
     fn request(id: u64, sequence: Option<u64>, op: OperatorOp) -> OperatorRequest {
@@ -1694,6 +1770,7 @@ mod tests {
             bastion_host_key: None,
             ssh_tunnel_profile: ssh_tunnel_profile.then(|| serde_json::json!({"name": "t"})),
             proxy_profile: proxy_profile.then(|| serde_json::json!({"name": "p"})),
+            auth_profile: None,
         }
     }
 
@@ -1733,6 +1810,7 @@ mod tests {
             bastion_host_key: None,
             ssh_tunnel_profile: None,
             proxy_profile: Some(proxy),
+            auth_profile: None,
         };
 
         for op in [

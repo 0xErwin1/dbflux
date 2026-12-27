@@ -340,6 +340,16 @@ impl ServerState {
         state
     }
 
+    /// Reads the AWS config again, so a profile written after startup is
+    /// listed for every client of this state.
+    pub async fn refresh_reflected_auth_profiles(&self) {
+        let mut manager = self.auth_profile_manager.write().await;
+        *manager = build_auth_profile_manager(
+            std::mem::take(&mut manager.items),
+            &self.auth_provider_registry,
+        );
+    }
+
     /// Marks this client as closing, under its cache lock.
     ///
     /// Taking the cache lock is what closes the race with an opener: an opener

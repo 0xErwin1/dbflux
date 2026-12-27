@@ -7,6 +7,7 @@ use dbflux_ipc::daemon_socket::error_code;
 use secrecy::SecretString;
 
 use super::copy::{NormalizedCopy, normalize_copy_in};
+use super::copy_auth::{AuthFrame, AuthPlacement, PlacedAuth};
 use super::inline_access::InlineAccess;
 use super::tasks::run_to_completion;
 use super::{ChannelError, OperatorServer, audit};
@@ -16,6 +17,8 @@ use crate::store::{SecretStoreHandle, StoreError, StoreStatus};
 pub(super) struct CopiedProfile {
     pub(super) profile_id: String,
     pub(super) warning: Option<String>,
+    /// What happened to the auth profile the copy carried.
+    pub(super) auth: Option<PlacedAuth>,
 }
 
 #[derive(Debug)]
@@ -62,6 +65,7 @@ impl OperatorServer {
         secrets: Vec<OperatorSecret>,
         bastion_host_key: Option<String>,
         inline: InlineFrames,
+        auth: AuthFrame,
     ) -> Result<CopiedProfile, ChannelError> {
         let profile: dbflux_core::ConnectionProfile = serde_json::from_value(profile_json)
             .map_err(|error| {
@@ -85,7 +89,7 @@ impl OperatorServer {
                 )
                 .await);
         }
-        let access = match parse_access(inline) {
+        let mut access = match parse_access(inline) {
             Ok(access) => access,
             Err(reason) => {
                 return Err(self
@@ -93,6 +97,13 @@ impl OperatorServer {
                     .await);
             }
         };
+        let auth = match auth.read() {
+            Ok(auth) => auth,
+            Err((code, reason)) => {
+                return Err(self.refuse_copy(uid, &source_id, code, reason).await);
+            }
+        };
+        access.auth_profile = auth.as_ref().map(AuthPlacement::desktop_id);
 
         let mut normalized = match normalize_copy_in(
             self.egress_mode,
@@ -133,6 +144,14 @@ impl OperatorServer {
                 .await);
         }
 
+        if let Some(auth) = &auth
+            && let Err(reason) = auth.check_settings(&self.state, &normalized)
+        {
+            return Err(self
+                .refuse_copy(uid, &source_id, error_code::INVALID_PROFILE, reason)
+                .await);
+        }
+
         // The store must be unlocked before anything is written, so a locked
         // daemon refuses the copy without touching the profile database.
         if let Err(refusal) = self.require_unlocked_store() {
@@ -146,9 +165,13 @@ impl OperatorServer {
         // and then abandoned before its row exists would survive a restart
         // with no trace of who put it there.
         let finishing = self.clone_shallow();
-        run_to_completion(async move { finishing.finish_copy(uid, &source_id, normalized).await })
-            .await
-            .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
+        run_to_completion(async move {
+            finishing
+                .finish_copy(uid, &source_id, normalized, auth)
+                .await
+        })
+        .await
+        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
     }
 
     /// Publishes the copy, writes its required audit row and registers it.
@@ -161,9 +184,35 @@ impl OperatorServer {
         &self,
         uid: u32,
         source_id: &str,
-        normalized: NormalizedCopy,
+        mut normalized: NormalizedCopy,
+        auth: Option<AuthPlacement>,
     ) -> Result<CopiedProfile, ChannelError> {
-        let publication = self.publish_copy(uid, source_id, &normalized).await?;
+        // The AWS config is written first, because the profile saved below
+        // names what ended up there; every failure after it takes it back.
+        let placed = match auth {
+            None => None,
+            Some(auth) => match auth.place(&self.state, &mut normalized).await {
+                Ok(placed) => Some(placed),
+                Err(reason) => {
+                    return Err(self
+                        .refuse_copy(uid, source_id, error_code::INTERNAL, reason)
+                        .await);
+                }
+            },
+        };
+        let publication = match self.publish_copy(uid, source_id, &normalized).await {
+            Ok(publication) => publication,
+            Err(mut failure) => {
+                if let Some(placed) = placed {
+                    let cleanup = placed.undo().await;
+                    let profile_id = normalized.profile.id.to_string();
+                    self.audit_residue(uid, source_id, &profile_id, &failure.message, &cleanup)
+                        .await;
+                    failure.message = copy_failure_message(&failure.message, &cleanup, &profile_id);
+                }
+                return Err(failure);
+            }
+        };
         let warning = match publication {
             Publication::Durable => None,
             Publication::NotDurable(explanation) => {
@@ -185,13 +234,22 @@ impl OperatorServer {
             &name,
             entry_count,
             warning.as_deref(),
+            placed.as_ref().map(PlacedAuth::audited),
         );
         if let Err(failure) = audit::write_required(&self.state, event, "the operator copy").await {
-            let cleanup = self.undo_copy(&normalized).await;
+            let mut cleanup = self.undo_copy(&normalized).await;
+            if let Some(placed) = placed {
+                cleanup.extend(placed.undo().await);
+            }
+            self.audit_residue(uid, source_id, &new_id.to_string(), &failure, &cleanup)
+                .await;
             return Err(ChannelError::new(
                 error_code::AUDIT_UNAVAILABLE,
                 copy_failure_message(&failure, &cleanup, &new_id.to_string()),
             ));
+        }
+        if placed.is_some() {
+            self.state.refresh_reflected_auth_profiles().await;
         }
         let mut manager = self.state.profile_manager.write().await;
         match crate::daemon::egress::check_hop_egress_in(
@@ -209,7 +267,28 @@ impl OperatorServer {
         Ok(CopiedProfile {
             profile_id: new_id.to_string(),
             warning,
+            auth: placed,
         })
+    }
+
+    /// Records what a failed copy could not take back, if anything.
+    pub(super) async fn audit_residue(
+        &self,
+        uid: u32,
+        source_id: &str,
+        profile_id: &str,
+        failure: &str,
+        cleanup: &[String],
+    ) {
+        if cleanup.is_empty() {
+            return;
+        }
+        audit::write(
+            &self.state,
+            audit::copy_rollback_failed_event(uid, source_id, profile_id, failure, cleanup),
+            "unable to record the failed rollback of a copy",
+        )
+        .await;
     }
 
     /// Audits a refused copy and builds the refusal that answers it.
@@ -526,6 +605,7 @@ fn parse_access(inline: InlineFrames) -> Result<InlineAccess, String> {
         ssh_tunnel: parse_carried(inline.ssh_tunnel_profile, "ssh_tunnel_profile")?,
         proxy: parse_carried(inline.proxy_profile, "proxy_profile")?,
         declared: inline.declared,
+        auth_profile: None,
     })
 }
 

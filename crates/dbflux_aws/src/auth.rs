@@ -492,6 +492,9 @@ impl AwsSsoAuthProvider {
                         if let Some(ref sso_region) = session.sso_region {
                             fields.insert("sso_region".to_string(), sso_region.clone());
                         }
+                        if let Some(ref scopes) = session.sso_registration_scopes {
+                            fields.insert("sso_registration_scopes".to_string(), scopes.clone());
+                        }
                     }
                 } else {
                     if let Some(ref url) = p.sso_start_url {

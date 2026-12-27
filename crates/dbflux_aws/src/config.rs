@@ -33,6 +33,7 @@ pub struct AwsProfileInfo {
     /// the profile uses the indirection form (`sso_session = <name>`) instead
     /// of inline `sso_start_url` keys. Empty for sso-session sections.
     pub sso_session: Option<String>,
+    pub sso_registration_scopes: Option<String>,
     /// `true` when this entry represents an `[sso-session <name>]` section
     /// rather than a `[profile <name>]` section. SSO session entries are
     /// emitted by the parser so that `sso_session = <name>` references can be
@@ -67,7 +68,8 @@ pub struct CachedAwsConfig {
     credentials_path: PathBuf,
 
     profiles: Vec<AwsProfileInfo>,
-    last_modified: Option<SystemTime>,
+    /// Modification time and length: two writes can share a time.
+    last_modified: Option<(SystemTime, u64)>,
 
     /// Section names extracted from `~/.aws/credentials`.
     ///
@@ -125,7 +127,9 @@ impl CachedAwsConfig {
     /// call.
     pub fn profiles(&mut self) -> &[AwsProfileInfo] {
         let path = self.config_path.clone();
-        let current_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let current_mtime = std::fs::metadata(&path)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok();
 
         let needs_refresh = match (&self.last_modified, &current_mtime) {
             (Some(cached), Some(current)) => cached != current,
@@ -476,6 +480,7 @@ fn flush_section(
         services,
         value_source_endpoint_url: None,
         sso_session,
+        sso_registration_scopes: keys.get("sso_registration_scopes").cloned(),
         is_sso_session,
     });
 }
@@ -498,7 +503,7 @@ pub fn restore_aws_config_backup() -> Result<(), io::Error> {
 /// an atomic temp-file rename, so the file is never read or written partially.
 static AWS_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn aws_config_lock() -> &'static Mutex<()> {
+pub(crate) fn aws_config_lock() -> &'static Mutex<()> {
     AWS_CONFIG_LOCK.get_or_init(|| Mutex::new(()))
 }
 
@@ -958,27 +963,15 @@ fn write_atomic_with_backup_perms(path: &Path, content: &str) -> Result<(), io::
     let backup_path = create_backup_for_path(path)?;
     let temp_path = path.with_extension("tmp");
 
-    // Write the temp file first, then restrict its permissions to match the
-    // original (or enforce 0600 for credentials on first create).
-    fs::write(&temp_path, content)?;
+    // Restrict to at most the original mode (0600 for a new file) — never widen.
+    let effective_mode = mode_of(path).unwrap_or(0o600) & 0o600;
+    write_temp(&temp_path, content, effective_mode)?;
 
+    // Also restrict the backup file to the same mode.
     #[cfg(unix)]
-    {
+    if backup_path.exists() {
         use std::os::unix::fs::PermissionsExt;
-
-        // Try to read the original file's permissions; fall back to 0600.
-        let mode = fs::metadata(path)
-            .map(|m| m.permissions().mode())
-            .unwrap_or(0o600);
-
-        // Restrict to at most the original mode — never widen.
-        let effective_mode = mode & 0o600;
-        fs::set_permissions(&temp_path, fs::Permissions::from_mode(effective_mode))?;
-
-        // Also restrict the backup file to the same mode.
-        if backup_path.exists() {
-            fs::set_permissions(&backup_path, fs::Permissions::from_mode(effective_mode))?;
-        }
+        fs::set_permissions(&backup_path, fs::Permissions::from_mode(effective_mode))?;
     }
 
     if let Err(error) = fs::rename(&temp_path, path) {
@@ -996,6 +989,146 @@ fn write_atomic_with_backup_perms(path: &Path, content: &str) -> Result<(), io::
     }
 
     Ok(())
+}
+
+/// The file's permission bits, or `None` when it cannot be read or the
+/// platform has none.
+fn mode_of(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _path = path;
+        None
+    }
+}
+
+/// Writes `content` to a temporary file that is never readable by others, then
+/// gives it `mode`.
+fn write_temp(temp_path: &Path, content: &str, mode: u32) -> Result<(), io::Error> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    io::Write::write_all(&mut options.open(temp_path)?, content.as_bytes())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp_path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _mode = mode;
+
+    Ok(())
+}
+
+/// Atomically replaces `path` keeping its mode, with no backup: for a caller
+/// that takes its own addition back. Nothing is replaced unless the file still
+/// holds `read`. The caller holds [`aws_config_lock`].
+pub(crate) fn replace_without_backup(
+    path: &Path,
+    content: &str,
+    read: &[u8],
+) -> Result<(), io::Error> {
+    replace_owned_by(path, content, owner_of(path), Some(read))
+}
+
+/// Fails unless the file still holds `read`.
+pub(crate) fn unchanged(path: &Path, read: &[u8]) -> Result<(), io::Error> {
+    if fs::read(path)? == read {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "another program changed the AWS config while it was being restored, so the added \
+         sections remain in it",
+    ))
+}
+
+/// The user and group of the file, or `None` when it cannot be read or the
+/// platform has none.
+pub(crate) fn owner_of(path: &Path) -> Option<(u32, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.uid(), metadata.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _path = path;
+        None
+    }
+}
+
+/// [`replace_without_backup`] for a file that belongs to `owner`.
+pub(crate) fn replace_owned_by(
+    path: &Path,
+    content: &str,
+    owner: Option<(u32, u32)>,
+    read: Option<&[u8]>,
+) -> Result<(), io::Error> {
+    let temp_path = temporary_beside(path, content, owner)?;
+    let written = read
+        .map_or(Ok(()), |read| unchanged(path, read))
+        .and_then(|()| fs::rename(&temp_path, path));
+    if written.is_err() {
+        remove_temporary(&temp_path);
+    }
+    written
+}
+
+/// Fails unless a new file beside `path` can be made and gets `owner`, which
+/// is what rewriting `path` by rename needs.
+pub(crate) fn check_replaceable(path: &Path, owner: Option<(u32, u32)>) -> Result<(), io::Error> {
+    remove_temporary(&temporary_beside(path, "", owner)?);
+    Ok(())
+}
+
+/// A rename gives the file the owner of the new one, so the temporary file has
+/// to get the same.
+fn temporary_beside(
+    path: &Path,
+    content: &str,
+    owner: Option<(u32, u32)>,
+) -> Result<PathBuf, io::Error> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    let temp_path = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let written = write_temp(&temp_path, content, mode_of(path).unwrap_or(0o600)).and_then(|()| {
+        if owner.is_some() && owner != owner_of(&temp_path) {
+            return Err(io::Error::other(
+                "it belongs to another user or group, which replacing it would change",
+            ));
+        }
+        Ok(())
+    });
+    match written {
+        Ok(()) => Ok(temp_path),
+        Err(error) => {
+            remove_temporary(&temp_path);
+            Err(error)
+        }
+    }
+}
+
+fn remove_temporary(temp_path: &Path) {
+    if let Err(error) = fs::remove_file(temp_path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("a temporary AWS config file could not be removed: {error}");
+    }
 }
 
 /// Replaces or appends a `[NAME]` section block in a credentials-file string.

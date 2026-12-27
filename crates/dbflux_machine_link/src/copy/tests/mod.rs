@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::*;
 
+mod auth_profile;
 mod proxy_ca;
 
 const PIN: &str = "SHA256:q3n7Wc2vJm8pLxT4bR6sYd1kHf5aEgUoZ9rPiNv0XwQ";
@@ -562,6 +563,7 @@ fn copy_parts(op: OperatorOp) -> serde_json::Value {
         bastion_host_key,
         ssh_tunnel_profile,
         proxy_profile,
+        auth_profile: None,
     } = op
     else {
         panic!("not a copy_profile op");
@@ -708,14 +710,16 @@ fn a_copied_reply_reports_the_new_id_and_a_durability_warning() {
         plain,
         CopyOutcome::Copied {
             profile_id: "id-1".to_string(),
-            warning: None
+            warning: None,
+            auth_profile: None
         }
     );
     assert_eq!(
         warned,
         CopyOutcome::Copied {
             profile_id: "id-1".to_string(),
-            warning: Some("could not sync".to_string())
+            warning: Some("could not sync".to_string()),
+            auth_profile: None
         }
     );
 }

@@ -13,11 +13,12 @@
 //! stated over generic profile data. Nothing here knows a driver by name.
 
 use dbflux_core::{
-    AccessKind, CarriedFileKind, ConnectionProfile, HookKind, ProxyAuth, ProxyProfile,
+    AccessKind, AuthProfile, CarriedFileKind, ConnectionProfile, HookKind, ProxyAuth, ProxyProfile,
     SshTunnelProfile, ValueRef, ssl_mode_id_verifies_server_identity,
 };
 use dbflux_ipc::daemon_socket::{
-    OperatorCapability, OperatorOp, OperatorReply, OperatorSecret, SecretValue, error_code,
+    CarriedAuthProfile, OperatorCapability, OperatorOp, OperatorReply, OperatorSecret, SecretValue,
+    error_code,
 };
 
 use crate::client::ClientError;
@@ -235,11 +236,52 @@ impl CopyPreview {
     }
 }
 
+/// The part of an auth profile a copy can carry: an AWS SSO profile's
+/// settings, never a credential. `None` for any other provider, which the
+/// preview refuses.
+pub fn carried_auth_profile(profile: &AuthProfile) -> Option<CarriedAuthProfile> {
+    /// What names the profile on this computer only.
+    const LOCAL_FIELDS: [&str; 3] = ["profile_name", "sso_session_ref", "sso_session_ref_name"];
+
+    if profile.provider_id != "aws-sso" {
+        return None;
+    }
+    let name = profile.fields.get("profile_name").unwrap_or(&profile.name);
+    Some(CarriedAuthProfile {
+        id: profile.id,
+        name: name.clone(),
+        provider_id: profile.provider_id.clone(),
+        // Anything else goes as it is, for the machine to refuse by name
+        // instead of writing a profile that means something else.
+        fields: profile
+            .fields
+            .iter()
+            .filter(|(field, value)| {
+                !LOCAL_FIELDS.contains(&field.as_str()) && !value.trim().is_empty()
+            })
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect(),
+    })
+}
+
 fn is_loopback(host: &str) -> bool {
     host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
 impl CopySource {
+    /// [`Self::preview`] when the connection's auth profile travels with it.
+    pub fn preview_with_auth_profile(&self, auth: &CarriedAuthProfile) -> CopyPreview {
+        let mut preview = self.preview();
+        if self.profile.auth_profile_id == Some(auth.id) {
+            // The refusal of the profile reference itself; a value ref into
+            // an auth profile names its own field and stays.
+            preview.refusals.retain(|refusal| {
+                refusal.kind != ReferenceKind::AuthProfile || refusal.field != "auth"
+            });
+        }
+        preview
+    }
+
     pub fn preview(&self) -> CopyPreview {
         let profile = &self.profile;
         let tunnel = self.ssh_tunnel.as_ref().map(|saved| TunnelLine {
@@ -483,11 +525,35 @@ pub fn build_copy_op(
     name: &str,
     secrets: CopySecrets,
 ) -> Result<OperatorOp, CopyBuildError> {
+    build_op(source, name, secrets, None)
+}
+
+/// [`build_copy_op`] for a connection whose auth profile travels with it. A
+/// machine without `copy_auth_profile` is never sent it.
+pub fn build_copy_op_with_auth_profile(
+    source: &CopySource,
+    name: &str,
+    secrets: CopySecrets,
+    auth: CarriedAuthProfile,
+) -> Result<OperatorOp, CopyBuildError> {
+    build_op(source, name, secrets, Some(auth))
+}
+
+fn build_op(
+    source: &CopySource,
+    name: &str,
+    secrets: CopySecrets,
+    auth_profile: Option<CarriedAuthProfile>,
+) -> Result<OperatorOp, CopyBuildError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(CopyBuildError::EmptyName);
     }
-    if !source.preview().can_copy() {
+    let preview = match &auth_profile {
+        Some(auth) => source.preview_with_auth_profile(auth),
+        None => source.preview(),
+    };
+    if !preview.can_copy() {
         return Err(CopyBuildError::Blocked);
     }
 
@@ -582,6 +648,7 @@ pub fn build_copy_op(
             .flatten(),
         ssh_tunnel_profile,
         proxy_profile,
+        auth_profile: auth_profile.map(Box::new),
     })
 }
 
@@ -610,6 +677,8 @@ pub enum CopyOutcome {
     Copied {
         profile_id: String,
         warning: Option<String>,
+        /// What happened to the auth profile, when one was carried.
+        auth_profile: Option<CopiedAuthProfile>,
     },
     /// The store is locked; nothing was sent.
     SecretsLocked,
@@ -629,6 +698,14 @@ pub enum CopyOutcome {
         /// The file the machine refused, when it named one.
         file_kind: Option<CarriedFileKind>,
     },
+}
+
+/// The auth profile the copied connection is bound to on the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopiedAuthProfile {
+    pub name: String,
+    /// `false` when the machine already had an identical one.
+    pub added: bool,
 }
 
 /// What a copy that got no reply says.
@@ -653,6 +730,20 @@ pub fn interpret_copy_reply(reply: &OperatorReply) -> CopyOutcome {
         } => CopyOutcome::Copied {
             profile_id: profile_id.clone(),
             warning: warning.clone(),
+            auth_profile: None,
+        },
+        OperatorReply::ProfileCopiedWithAuth {
+            profile_id,
+            warning,
+            auth_profile_name,
+            auth_profile_added,
+        } => CopyOutcome::Copied {
+            profile_id: profile_id.clone(),
+            warning: warning.clone(),
+            auth_profile: Some(CopiedAuthProfile {
+                name: auth_profile_name.clone(),
+                added: *auth_profile_added,
+            }),
         },
         OperatorReply::Error {
             code,

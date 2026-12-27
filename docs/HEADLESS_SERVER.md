@@ -705,7 +705,8 @@ Each must be the profile the copied connection references (by its access kind, i
 config or its proxy id); a carried profile nothing references, or one with another
 id, is refused, and so is a reference to a saved profile that was not carried
 (`forbidden_reference`, naming the id and the field to send it in). Everything else
-a profile can reference stays refused with its own reason: an auth profile, managed
+a profile can reference stays refused with its own reason: an auth profile that is not
+[AWS SSO](#copying-a-profile-that-uses-an-aws-sso-auth-profile), managed
 access, and every environment, dotenv, file, secret-provider and parameter ref,
 each naming its field.
 
@@ -735,6 +736,73 @@ A client that did not declare the capability and sends either field gets
 `not_supported`; its copy of a profile that references a saved profile gets the
 refusal it always got. The copy is audited, undone when its audit row cannot be
 written (the proxy row included), and its values are zeroized like any other.
+
+### Copying a profile that uses an AWS SSO auth profile
+
+A connection bound to an AWS SSO auth profile can take that profile with it. No
+credential travels and no token: only where to sign in and as what. The daemon
+lists AWS auth profiles from the AWS config of its user, so that is where the copy
+puts it. `copy_profile` takes one more optional field, from a client that declared
+`copy_auth_profile`:
+
+```json
+{"op": "copy_profile", "profile": {…},
+ "auth_profile": {"id": "…", "name": "dev", "provider_id": "aws-sso",
+                  "fields": {"sso_session": "corp", "sso_start_url": "https://…",
+                             "sso_region": "us-east-1", "sso_account_id": "…",
+                             "sso_role_name": "…", "region": "eu-west-1",
+                             "sso_registration_scopes": "sso:account:access"}}}
+```
+
+`id` is the one the copied profile references. The reply is
+`profile_copied_with_auth`: `profile_id`, `warning` as in `profile_copied`,
+`auth_profile_name` (the name on the machine) and `auth_profile_added`.
+
+- **Reused.** When `~/.aws` already has a profile of that name that means the same
+  (the fields above, with the `[sso-session]` compared by its contents), nothing is
+  written. It has to read that way both to the AWS SDK and in the daemon's own
+  profile list. A profile with a key that changes where credentials come from or
+  where calls go (`credential_process`, `source_profile`, `role_arn`, static keys,
+  `endpoint_url`, `services`, `use_fips_endpoint`, `use_dualstack_endpoint`, a
+  nested block that sets an endpoint, and the like) never means the same.
+- **Added.** Otherwise the daemon appends `[profile <name>]`, and its
+  `[sso-session <name>]` when it has one, to `~/.aws/config`. It only appends, in
+  one write: no byte already in the file changes, so it makes no backup. Then it
+  reads the file back, and refuses the copy when an added section is missing, is
+  there twice or does not read as copied. A name any header of either AWS file
+  uses, whatever its case or spacing, is taken, and the copy gets the first free
+  `<name>-2`, `<name>-3`. A symlinked config stays a link and its target is
+  written. A config that cannot be written, one that belongs to another user or
+  group, or one in a directory the daemon cannot write refuses the copy. A new
+  directory and file are private to the daemon's user.
+- **Bound.** The copied connection references the daemon's own id for that profile.
+  Every driver setting that names an AWS profile (the profile field of the AWS
+  drivers, `awsProfile` in a PostgreSQL RDS IAM URI) gets its name. A connection
+  that signs with its own access key keeps it, and its profile field stays empty;
+  without the secret for that key the copy is refused, because it would sign in
+  with the daemon's default credentials. A setting the driver does not read when it
+  connects does not count as a key. The copy is refused when a setting names a
+  different profile, matched with exact case, or when a value reference or a sent
+  value is named like the driver's profile field. A session still needs a signed-in
+  SSO token (see [AWS drivers](#aws-drivers)).
+- **Refused.** The name `default` (rename the profile on the desktop), a field other
+  than the ones above, an over-long value, or one that would not read back exactly
+  (a line break, whitespace, a leading `#` or `;`) refuses the copy with
+  `invalid_profile`, naming the field. Another provider keeps
+  `forbidden_reference`. A config that cannot be read or written, or an
+  `AWS_CONFIG_FILE` that points elsewhere, refuses the copy with `internal`.
+- **Audit and undo.** The copy's row names the auth profile and says whether it was
+  added or reused. A copy that fails, or whose row cannot be written, takes back
+  what it appended. When another program has edited the file so that this cannot be
+  done safely, the reply says that the sections remain, and the daemon tries to audit
+  it too; that row can be missing when the audit log itself is what failed. A section
+  another program has renamed is not recognised. A program that does not wait for
+  the daemon can still lose an edit, or the added sections, if it writes in the
+  instant between the daemon's last read and its removal of them, or rewrites the
+  file from a copy it read earlier.
+
+A client that did not declare the capability and sends the field gets
+`not_supported`, and a daemon without the capability is never sent it.
 
 ### Copying the files a connection names by path
 
@@ -1182,6 +1250,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 | `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
+| `copy_auth_profile` | `copy_profile` takes `auth_profile`, an AWS SSO profile without credentials, and answers `profile_copied_with_auth`. |
 | `proxy_ca` | `copy_profile` takes the CA certificate of the HTTPS proxy, as the `proxy_ca` secret or as `ca_certificate_path` in `proxy_profile`. |
 
 ### Administering a connection

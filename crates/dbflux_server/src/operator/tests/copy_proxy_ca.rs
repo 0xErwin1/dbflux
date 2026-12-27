@@ -54,6 +54,7 @@ fn copy(
         ssh_tunnel: None,
         proxy: saved,
         declared: true,
+        auth_profile: None,
     };
     normalize_with_inline_access(profile, entries, None, access, directories)
 }

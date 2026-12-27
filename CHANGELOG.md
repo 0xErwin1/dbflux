@@ -6,6 +6,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
+* **AWS SSO profiles on a linked machine** — The headless server now accepts a copied connection's AWS SSO auth profile, without credentials: it reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. See `docs/HEADLESS_SERVER.md`. The desktop's copy dialog does not send it yet.
 * **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
 
 ### Changed
