@@ -246,3 +246,22 @@ fn the_backup_is_of_the_database_that_is_turned_on() {
         .collect();
     assert_eq!(held, items);
 }
+
+/// Its public parts can be filled in by hand, and no account was read for it.
+#[test]
+fn a_preview_that_no_account_gave_is_refused() {
+    let (world, _laptop, mut phone) = waiting();
+    let given = phone.preview(&world).expect("preview");
+    let mut made = Preview::default();
+    made.kinds.clone_from(&given.kinds);
+    let backup = phone.backup("made.db");
+
+    let error = phone.accept(&world, &made, &backup).expect_err("refused");
+
+    assert!(
+        matches!(error, ChoiceError::PreviewOfAnotherSpace),
+        "{error:?}"
+    );
+    assert!(!backup.exists());
+    assert_eq!(phone.enabled(), []);
+}

@@ -15,7 +15,7 @@ impl<S: CopyStore> Run<'_, S> {
         preview: &Preview,
         backup: &Path,
     ) -> Result<Vec<SyncCollection>, ChoiceError> {
-        if preview.space_id.is_some_and(|id| id != self.space_id) {
+        if preview.space_id != Some(self.space_id) {
             return Err(ChoiceError::PreviewOfAnotherSpace);
         }
         if preview.kinds.is_empty() {
