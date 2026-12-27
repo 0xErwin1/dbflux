@@ -453,3 +453,26 @@ fn a_foreign_reply_is_told_with_the_device_that_was_added() {
     };
     assert_eq!(notices(&world, &laptop), [told]);
 }
+
+#[test]
+fn a_notice_is_forgotten_without_a_host_and_nothing_else_is() {
+    let (world, machine, _words) = account();
+    let host = machine.host(&world);
+    let member = machine.member(&world);
+    let notice = |number| Notice::ApprovalExpired {
+        account_id: member.account_id,
+        device_id: DeviceId::new(uuid::Uuid::from_u128(number)),
+    };
+    host.update(|saved| {
+        saved.tell(notice(1));
+        saved.tell(notice(2));
+        Ok(())
+    })
+    .unwrap();
+    let mut expected = host.saved().unwrap();
+    expected.notices.remove(0);
+
+    crate::flow::notice_shown(&*machine.flows, &notice(1)).unwrap();
+
+    assert_eq!(host.saved(), Ok(expected));
+}

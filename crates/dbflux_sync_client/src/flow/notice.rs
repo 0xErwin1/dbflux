@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use dbflux_sync_protocol::{AccountId, CollectionName, DeviceId};
 use serde::{Deserialize, Serialize};
 
-use super::{FlowError, Host, LostKey, Saved, leave::RevokedBy};
+use super::{FlowError, FlowStore, Host, LostKey, Saved, leave::RevokedBy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Notice {
@@ -70,6 +70,16 @@ impl Saved {
             self.notices.push(notice);
         }
     }
+}
+
+/// As [`Host::notice_shown`], for a device that is in no account: there is no
+/// server to make a host for.
+pub fn notice_shown(store: &dyn FlowStore, notice: &Notice) -> Result<(), FlowError> {
+    let base = store.load()?;
+    let mut saved = base.clone();
+    saved.notices.retain(|held| held != notice);
+
+    Ok(store.save(&base, &saved)?)
 }
 
 impl Host {

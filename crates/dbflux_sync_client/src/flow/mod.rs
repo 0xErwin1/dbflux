@@ -217,7 +217,7 @@ use crate::{
 };
 
 pub use keys::{KeyFault, LostKey};
-pub use notice::Notice;
+pub use notice::{Notice, notice_shown};
 pub use resume::{Resumed, resume};
 pub(crate) use running::Running;
 
