@@ -718,6 +718,8 @@ pub(super) struct ProfileSetup {
     /// Whether the daemon has its AWS auth providers, which read the config of
     /// the process's `HOME`, and the DynamoDB driver.
     pub(super) aws: bool,
+    /// Whether the real PostgreSQL and MongoDB drivers replace the fake.
+    pub(super) real_drivers: bool,
     /// How long an AWS SSO login waits for its code, when not the daemon's own.
     pub(super) sso_login_lifetime: Option<Duration>,
     /// An auth provider that replaces the daemon's one with the same id.
@@ -950,6 +952,22 @@ impl Harness {
                 },
             }),
         );
+
+        if setup.real_drivers {
+            let real: [(DbConfig, Arc<dyn DbDriver>); 2] = [
+                (
+                    DbConfig::default_postgres(),
+                    Arc::new(dbflux_driver_postgres::PostgresDriver::new()),
+                ),
+                (
+                    DbConfig::default_mongodb(),
+                    Arc::new(dbflux_driver_mongodb::MongoDriver::new()),
+                ),
+            ];
+            for (config, driver) in real {
+                drivers.insert(ConnectionProfile::new("", config).driver_id(), driver);
+            }
+        }
 
         #[cfg_attr(not(all(feature = "aws", feature = "dynamodb")), allow(unused_mut))]
         let mut auth_providers: HashMap<

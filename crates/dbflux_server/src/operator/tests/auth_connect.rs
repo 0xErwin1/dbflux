@@ -11,7 +11,7 @@ use dbflux_core::auth::{
     AuthFormDef, AuthProfile, AuthSession, AuthSessionState, DynAuthProvider, ResolvedCredentials,
     UrlCallback, aws_profile_uuid,
 };
-use dbflux_core::{AccessKind, DbError, ValueRef};
+use dbflux_core::{AccessKind, ConnectionProfile, DbConfig, DbError, ValueRef};
 use dbflux_ipc::driver_protocol::DriverRequestBody;
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -373,6 +373,7 @@ async fn managed_access_stays_refused() {
 /// What the fake provider's session check does.
 #[derive(Clone, Copy)]
 enum Aws {
+    SignedIn,
     Unreachable,
     /// Answers only once the test releases it, on a thread of its own that
     /// dropping the check does not stop, as a real request to AWS goes on.
@@ -421,10 +422,15 @@ impl DynAuthProvider for FakeProvider {
         REAL.form_def()
     }
 
+    fn reflect_profiles(&self) -> Vec<AuthProfile> {
+        dbflux_aws::AwsSsoAuthProvider::new().reflect_profiles()
+    }
+
     async fn validate_session(&self, _: &AuthProfile) -> Result<AuthSessionState, DbError> {
         let _over = Over(Arc::clone(&self.test.over));
         self.test.started.add_permits(1);
         match self.aws {
+            Aws::SignedIn => Ok(AuthSessionState::Valid { expires_at: None }),
             Aws::Unreachable => Err(DbError::connection_failed(
                 "Could not reach AWS to renew the SSO session of auth profile 'team'; try again",
             )),
@@ -456,8 +462,7 @@ impl DynAuthProvider for FakeProvider {
     }
 }
 
-/// A daemon whose AWS SSO provider behaves as `aws`.
-async fn fake_daemon(aws: Aws) -> (Harness, FakeAuth) {
+fn fake_provider(aws: Aws) -> (Arc<dyn DynAuthProvider>, FakeAuth) {
     let test = FakeAuth {
         started: Arc::new(Semaphore::new(0)),
         over: Arc::new(Semaphore::new(0)),
@@ -468,6 +473,12 @@ async fn fake_daemon(aws: Aws) -> (Harness, FakeAuth) {
         aws,
         test: test.clone(),
     });
+    (provider, test)
+}
+
+/// A daemon whose AWS SSO provider behaves as `aws`.
+async fn fake_daemon(aws: Aws) -> (Harness, FakeAuth) {
+    let (provider, test) = fake_provider(aws);
     let setup = ProfileSetup {
         auth_provider: Some(provider),
         ..ProfileSetup::default()
@@ -668,4 +679,148 @@ async fn a_profile_without_an_auth_profile_is_not_checked() {
 
     assert_connected(&connect(&harness, &mut peer).await);
     assert_eq!(fake.started.available_permits(), 0);
+}
+
+/// Copies `config` with a desktop AWS SSO auth profile named `team`, then opens
+/// the copy as an operator. The daemon's own `team` differs, so the copy is
+/// bound to `team-2`. The session check is faked and no SSO token exists, so
+/// the real drivers stop before anything leaves this machine.
+async fn connect_copy(
+    config: DbConfig,
+    settings: &[(&str, &str)],
+    egress_mode: dbflux_core::DaemonEgressMode,
+) -> Value {
+    let (provider, _) = fake_provider(Aws::SignedIn);
+    let setup = ProfileSetup {
+        aws: true,
+        real_drivers: true,
+        unlocked_store: true,
+        with_profile_store: true,
+        auth_provider: Some(provider),
+        egress_mode,
+        ..ProfileSetup::default()
+    };
+    let harness = Harness::start_with(FakeDatabase::new(), setup).await;
+    let mut peer = harness.full_peer().await;
+
+    let auth_id = uuid::Uuid::new_v4();
+    let mut profile = ConnectionProfile::new("orders", config);
+    profile.auth_profile_id = Some(auth_id);
+    if !settings.is_empty() {
+        let settings = settings
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()));
+        profile.connection_settings = Some(settings.collect());
+    }
+    let copied = peer
+        .call(json!({
+            "op": "copy_profile",
+            "profile": profile,
+            "auth_profile": {
+                "id": auth_id,
+                "name": "team",
+                "provider_id": "aws-sso",
+                "fields": {
+                    "region": "eu-west-1",
+                    "sso_session": "corp",
+                    "sso_start_url": "https://fake-org.awsapps.com/start",
+                    "sso_region": "us-east-1",
+                    "sso_account_id": "111122223333",
+                    "sso_role_name": "Writer",
+                },
+            },
+        }))
+        .await;
+    let id = copied["profile_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the copy failed: {copied}"));
+
+    let session_id = peer.open_session(id).await;
+    peer.call(browse(&session_id)).await
+}
+
+/// The RDS IAM signer failed for want of the SSO token, which it only reaches
+/// once the driver holds the copy's own AWS profile name.
+fn assert_signed_with_the_copied_profile(reply: &Value) {
+    assert_eq!(reply["code"], "connect_failed", "{reply}");
+    let message = reply["message"].as_str().expect("a message");
+    assert!(
+        message.contains("Could not sign the RDS IAM token (team-2)"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_copied_rds_iam_form_connects_with_the_bound_profile() {
+    let Some(_home) = isolated("a_copied_rds_iam_form_connects_with_the_bound_profile") else {
+        return;
+    };
+    let mut config = DbConfig::default_postgres();
+    if let DbConfig::Postgres {
+        host,
+        port,
+        user,
+        database,
+        ssl_mode,
+        ..
+    } = &mut config
+    {
+        *host = "127.0.0.1".to_string();
+        *port = 1;
+        *user = "reader".to_string();
+        *database = "app".to_string();
+        *ssl_mode = Some("verify-full".to_string());
+    }
+
+    let reply = connect_copy(config, &[("rds_iam", "true")], Default::default()).await;
+
+    assert_signed_with_the_copied_profile(&reply);
+}
+
+#[tokio::test]
+async fn a_copied_rds_iam_uri_connects_with_the_bound_profile() {
+    let Some(_home) = isolated("a_copied_rds_iam_uri_connects_with_the_bound_profile") else {
+        return;
+    };
+    for option in ["", "&awsProfile=team"] {
+        let mut config = DbConfig::default_postgres();
+        if let DbConfig::Postgres { use_uri, uri, .. } = &mut config {
+            *use_uri = true;
+            *uri = Some(format!(
+                "postgresql://reader@127.0.0.1:1/app?dbfluxAuth=rds-iam&sslmode=verify-full{option}"
+            ));
+        }
+
+        let reply = connect_copy(config, &[], Default::default()).await;
+
+        assert_signed_with_the_copied_profile(&reply);
+    }
+}
+
+/// MongoDB is served only with relaxed egress. It asks AWS for credentials
+/// only after a server answers, and none listens here, so the error is the
+/// driver's own connect failing.
+#[tokio::test]
+async fn a_copied_mongodb_iam_connection_gets_past_the_auth_binding() {
+    let Some(_home) = isolated("a_copied_mongodb_iam_connection_gets_past_the_auth_binding") else {
+        return;
+    };
+    let mut config = DbConfig::default_mongodb();
+    if let DbConfig::MongoDB { use_uri, uri, .. } = &mut config {
+        *use_uri = true;
+        *uri = Some(
+            "mongodb://127.0.0.1:1/app?authMechanism=MONGODB-AWS&authSource=%24external\
+             &tls=true&directConnection=true&serverSelectionTimeoutMS=500"
+                .to_string(),
+        );
+    }
+
+    let reply = connect_copy(config, &[], dbflux_core::DaemonEgressMode::Relaxed).await;
+
+    assert_eq!(reply["code"], "connect_failed", "{reply}");
+    let message = reply["message"].as_str().expect("a message");
+    assert!(
+        !message.contains("Resolve the selected AWS auth profile"),
+        "{message}"
+    );
 }
