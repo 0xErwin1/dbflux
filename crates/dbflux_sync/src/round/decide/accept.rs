@@ -3,11 +3,12 @@
 use std::path::Path;
 
 use dbflux_storage::{KindChoice, PreferencesState, SyncCollection};
-use dbflux_sync_client::CopyStore;
+use dbflux_sync_client::{ApiError, CopyStore, FlowError, Refusal};
 
 use super::{ChoiceError, Preview};
 use crate::body::Body;
-use crate::round::Run;
+use crate::choice::Preferences;
+use crate::round::{PASSES, RoundError, Run};
 
 impl<S: CopyStore> Run<'_, S> {
     pub(super) fn accept(
@@ -47,6 +48,16 @@ impl<S: CopyStore> Run<'_, S> {
         if choices.is_empty() {
             return Ok(turned_on);
         }
+        self.tracking
+            .backup_to(backup)
+            .map_err(ChoiceError::Backup)?;
+        if let Err(error) = self.settle_choice(account) {
+            // Made just now, for what will not happen.
+            if let Err(left) = std::fs::remove_file(backup) {
+                log::warn!("an unused backup could not be removed: {left}");
+            }
+            return Err(error);
+        }
         let record = match self.account {
             Some(preferences) => {
                 let body = Body::Preferences(preferences);
@@ -60,9 +71,6 @@ impl<S: CopyStore> Run<'_, S> {
         };
 
         self.tracking
-            .backup_to(backup)
-            .map_err(ChoiceError::Backup)?;
-        self.tracking
             .choose(&self.space_id.to_string(), &choices, record)
             .map_err(|source| ChoiceError::NotTurnedOn {
                 backup: backup.to_path_buf(),
@@ -70,5 +78,31 @@ impl<S: CopyStore> Run<'_, S> {
             })?;
 
         Ok(turned_on)
+    }
+
+    /// Makes sure that no choice of this device from before still changes
+    /// `account`. With every kind off none was saved, so one whose answer was
+    /// lost is not known here: writing what the account says already takes its
+    /// place in the feed. A full space takes neither.
+    fn settle_choice(&mut self, account: Preferences) -> Result<(), ChoiceError> {
+        if !self.tracking.enabled()?.is_empty() {
+            return Ok(());
+        }
+        for _ in 0..PASSES {
+            let sent = match self.send_choice(account, self.choice_version, false) {
+                Err(ChoiceError::Round(RoundError::Flow(FlowError::Api(ApiError::Refused(
+                    Refusal::SpaceFull,
+                ))))) => return Ok(()),
+                sent => sent?,
+            };
+            if self.current_choice()? != account {
+                return Err(ChoiceError::ChangedElsewhere);
+            }
+            if sent {
+                return Ok(());
+            }
+        }
+
+        Err(ChoiceError::ChangedElsewhere)
     }
 }

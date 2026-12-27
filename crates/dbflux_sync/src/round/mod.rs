@@ -59,6 +59,7 @@
 //! | the last one, not yet turned off | deleting; the next round turns it off     | take none of them     |
 //! | `Off` ends a deletion here       | off; what is left stays on the server     | nothing               |
 //! | the backup of a first sync       | nothing turned on; the file is left       | nothing               |
+//! | the choice is written again      | the same                                  | nothing               |
 //! | the kinds are enabled            | on, waiting for their first sync          | nothing until a round |
 //! | a preview                        | nothing                                   | nothing               |
 //!

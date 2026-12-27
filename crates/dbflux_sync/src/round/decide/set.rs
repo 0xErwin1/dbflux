@@ -133,7 +133,7 @@ impl<S: CopyStore> Run<'_, S> {
     /// Sends the choice as a commit of its own, saved before it is sent, over
     /// the version it was built on. `false` if the account moved and it has to
     /// be built again.
-    fn send_choice(
+    pub(super) fn send_choice(
         &mut self,
         chosen: Preferences,
         built_on: u64,

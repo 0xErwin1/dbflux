@@ -349,3 +349,43 @@ fn a_lost_choice_does_not_win_on_a_device_that_syncs_nothing_yet() {
     assert!(snippet.0);
     assert_eq!(phone.enabled(), []);
 }
+
+/// Accepting is the first thing saved here, and says nothing of what was sent
+/// before it.
+#[test]
+fn a_choice_lost_before_an_acceptance_does_not_win_over_the_ones_after_it() {
+    let (world, mut laptop, mut phone) = waiting();
+    never_arrives(&world);
+    phone
+        .set(&world, SNIPPET, Choice::Off)
+        .expect_err("the answer is lost");
+    world.honest_again();
+    let lost = world.commit_bodies().pop().expect("commit");
+    phone.restart(&world);
+
+    let preview = phone.preview(&world).expect("preview");
+    let backup = phone.backup("lost.db");
+    phone.accept(&world, &preview, &backup).expect("accept");
+    phone.set(&world, SNIPPET, Choice::On).expect("on");
+
+    assert!(!world.store_late(&lost));
+    phone.sync(&world);
+    laptop.sync(&world);
+    assert_eq!(phone.enabled(), [(QUERY, true), (SNIPPET, true)]);
+    assert_eq!(laptop.enabled(), phone.enabled());
+}
+
+/// A device that syncs one kind already keeps what it sends.
+#[test]
+fn an_acceptance_sends_nothing_where_choices_are_kept() {
+    let (world, mut laptop, _phone) = synced();
+    laptop.set(&world, SNIPPET, Choice::Off).expect("off");
+    laptop.set(&world, SNIPPET, Choice::On).expect("on");
+    let preview = laptop.preview(&world).expect("preview");
+    let before = world.commit_bodies().len();
+
+    let backup = laptop.backup("kept.db");
+    laptop.accept(&world, &preview, &backup).expect("accept");
+
+    assert_eq!(world.commit_bodies().len(), before);
+}
