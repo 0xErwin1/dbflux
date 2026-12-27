@@ -3,7 +3,7 @@ use gpui::{
     Styled as _, TestAppContext, VisualTestContext, Window, div, font,
 };
 
-use super::{BannerBlock, BannerVariant, BodySegment, segment_runs};
+use super::{BannerBlock, BannerVariant, BodySegment, TitleLook, segment_runs, title_style};
 
 fn plain_font() -> Font {
     font("Inter")
@@ -149,4 +149,16 @@ fn only_a_banner_with_an_accent_leaves_its_variant_color(cx: &mut TestAppContext
         let toned = BannerBlock::new(BannerVariant::Info, "a").with_accent(gpui::red());
         assert_eq!(toned.accent_color(cx), gpui::red());
     });
+}
+
+#[test]
+fn a_title_is_emphasised_only_where_it_is_asked() {
+    let [text, strong, accent] = [gpui::red(), gpui::green(), gpui::blue()];
+    let style = |look, multiline| title_style(look, multiline, [text, strong, accent]);
+
+    assert_eq!(style(TitleLook::Plain, false), (false, text));
+    assert_eq!(style(TitleLook::Plain, true), (true, strong));
+    assert_eq!(style(TitleLook::Strong, false), (true, strong));
+    assert_eq!(style(TitleLook::Accent, false), (true, accent));
+    assert_eq!(style(TitleLook::Accent, true), (true, accent));
 }

@@ -557,3 +557,59 @@ fn the_real_worker_closes_and_opens_the_gate_under_an_open_form(cx: &mut TestApp
     rig.click("sync-retry");
     rig.until("editable", |rig| reasons(rig) == (None, None));
 }
+
+#[gpui::test]
+fn conflicts_counts_the_rows_of_the_table_under_it(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = turned_on(&mut rig);
+    // A renamed prefix is a row, and no item differs.
+    let counts = FirstSyncCounts {
+        added_here: 4,
+        added_to_account: 3,
+        equal: 1,
+        conflicts: 0,
+    };
+    rig.flow(
+        flow,
+        FlowStep::Preview(Box::new(PreviewView {
+            kinds: vec![(SyncCollection::Snippet, counts)],
+            differences: differences(),
+            stays_here: Vec::new(),
+            unreadable: 0,
+            backup: PathBuf::from("/tmp/before-sync.db"),
+        })),
+    );
+    rig.answer(flow, Answer::Done);
+
+    let shown = rig.text_of(&capture, "sync-result-table");
+    assert!(shown.contains("Conflicts 2"), "{shown}");
+}
+
+#[gpui::test]
+fn leaving_and_recovering_in_the_same_window_syncs_again(cx: &mut TestAppContext) {
+    let world = World::empty();
+    let words = an_account_with_a_snippet(cx, &world);
+    let mut rig = open_live(cx);
+    add_snippet(&mut rig, "Select latest orders", "lo");
+    recover_with(&mut rig, &world, &words);
+    rig.until("the review", |rig| rig.drawn("sync-result-table"));
+    rig.click("sync-primary");
+    rig.until("synced", |rig| {
+        !rig.drawn("sync-dialog") && snippets_on(rig)
+    });
+    rig.wait_until_synced();
+
+    rig.click("sync-turn-off");
+    rig.settle();
+    rig.click("sync-primary");
+    rig.until("off", |rig| {
+        !rig.drawn("sync-dialog") && rig.drawn("sync-recover")
+    });
+
+    // What is here is in the account, so it is accepted without a word.
+    recover_with(&mut rig, &world, &words);
+    rig.until("synced again", |rig| {
+        !rig.drawn("sync-dialog") && snippets_on(rig)
+    });
+}

@@ -54,6 +54,7 @@ fn view(state: &SyncState) -> SectionView {
         former_devices: &[],
         notices: &[],
         now: now(),
+        joined: false,
     })
 }
 
@@ -417,6 +418,7 @@ fn told(notices: &[Waiting]) -> Vec<(String, Vec<SyncAction>)> {
         former_devices: &[],
         notices,
         now: now(),
+        joined: false,
     });
 
     view.notices
@@ -528,6 +530,7 @@ fn a_revoked_device_says_by_whom_and_what_was_deleted() {
         former_devices: &former,
         notices: &[],
         now: now(),
+        joined: false,
     });
 
     assert!(named.turn_on && !named.account);
@@ -644,4 +647,96 @@ fn the_three_newer_notices_name_their_device() {
         ]
     );
     assert_eq!(got[1].1, [SyncAction::Dismiss(1)]);
+}
+
+fn kind_info(kind: SyncCollection, state: KindState, waiting: bool) -> KindInfo {
+    KindInfo {
+        kind,
+        items: 0,
+        state,
+        waiting,
+    }
+}
+
+/// An account whose kinds are these, with nothing under way.
+fn with_kinds(kinds: Vec<KindInfo>) -> SyncState {
+    SyncState {
+        kinds,
+        ..member(Status::UpToDate)
+    }
+}
+
+const QUERIES: SyncCollection = SyncCollection::SavedSqlQuery;
+const SNIPPETS: SyncCollection = SyncCollection::Snippet;
+
+#[test]
+fn a_kind_that_waits_is_not_up_to_date_and_is_named() {
+    let one = with_kinds(vec![
+        kind_info(QUERIES, KindState::On, false),
+        kind_info(SNIPPETS, KindState::Off, true),
+    ]);
+    assert_eq!(
+        shown(&one),
+        (
+            SyncTone::Warning,
+            text("Not synced on this device yet"),
+            Some(text("Your snippets")),
+            vec![SyncAction::Review],
+        )
+    );
+    assert_eq!(status_item(&one), Some(StatusItem::Review));
+
+    let both = with_kinds(vec![
+        kind_info(QUERIES, KindState::Off, true),
+        kind_info(SNIPPETS, KindState::Off, true),
+    ]);
+    assert_eq!(
+        shown(&both).2,
+        Some(text("Saved SQL queries, Your snippets"))
+    );
+}
+
+#[test]
+fn what_does_not_wait_is_up_to_date_and_a_full_space_comes_first() {
+    for state in [KindState::Off, KindState::On] {
+        let state = with_kinds(vec![kind_info(SNIPPETS, state, false)]);
+        assert_eq!(shown(&state).1, "Up to date");
+        assert_eq!(status_item(&state), Some(StatusItem::Synced));
+    }
+    // Accepted, and the round that says it waits no more has not ended.
+    let accepted = with_kinds(vec![kind_info(SNIPPETS, KindState::FirstSync, true)]);
+    assert_eq!(shown(&accepted).1, "Up to date");
+    assert_eq!(status_item(&accepted), Some(StatusItem::Synced));
+
+    let mut full = with_kinds(vec![kind_info(SNIPPETS, KindState::Off, true)]);
+    full.space_full = true;
+    assert_eq!(
+        shown(&full).1,
+        "The space is full: delete some items first."
+    );
+    assert_eq!(status_item(&full), Some(StatusItem::Error));
+}
+
+#[test]
+fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
+    let revoked = Status::Revoked(Revocation {
+        by: None,
+        deleted: BTreeMap::new(),
+    });
+    let off = vacant(Status::Off, vec![]);
+    let stale = vacant(Status::Off, vec![FlowKind::Creating]);
+
+    for state in [off, stale, vacant(revoked, vec![])] {
+        let view = section_view(&ViewInput {
+            state: &state,
+            former_devices: &[],
+            notices: &[],
+            now: now(),
+            joined: true,
+        });
+
+        assert!(!view.turn_on, "{state:?}");
+        let titles: Vec<&str> = view.banners.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(titles, ["Syncing"], "{state:?}");
+    }
 }

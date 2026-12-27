@@ -1860,7 +1860,8 @@ fn a_built_in_snippet_stays_editable_under_a_closed_gate(cx: &mut TestAppContext
     select(&gated.harness, gated.window, &builtin.id);
     gated.gate(Some(GateReason::Stopped));
 
-    assert!(!gated.banner());
+    // The line is why no new snippet can be made; the form itself stays open.
+    assert!(gated.banner());
     gated.type_into_name("!");
     assert_ne!(gated.name(), builtin.name);
 }

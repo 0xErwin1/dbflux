@@ -1,8 +1,8 @@
 use dbflux_app::sync::worker::Reason;
 use dbflux_components::composites::help;
 use dbflux_components::controls::Checkbox;
-use dbflux_components::primitives::{BannerBlock, BannerVariant, Text};
-use dbflux_components::tokens::Spacing;
+use dbflux_components::primitives::{BannerBlock, BannerVariant, Text, TitleLook};
+use dbflux_components::tokens::{Fields, Spacing};
 use dbflux_storage::SyncCollection;
 use gpui::prelude::*;
 use gpui::*;
@@ -85,6 +85,7 @@ impl FlowDialog {
         };
 
         BannerBlock::new(BannerVariant::Danger, text)
+            .title_look(TitleLook::Accent)
             .id("sync-dialog-banner")
             .with_title_adornment(help(
                 "sync-keys-help",
@@ -107,6 +108,7 @@ impl FlowDialog {
     pub(in super::super) fn kind_off_body(
         &self,
         delete: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let DialogKind::KindOff(kind) = self.kind else {
@@ -152,7 +154,9 @@ impl FlowDialog {
 
         vec![
             Self::box_with_help(checkbox, keep_help),
+            // Under the label of the box, not under the box.
             div()
+                .pl(Fields::CHECKBOX_SIZE.to_pixels(window.rem_size()) + Fields::CHECKBOX_GAP)
                 .child(Text::caption(dbflux_i18n::t!("sync.dialog.undone")).muted_foreground())
                 .into_any_element(),
         ]
@@ -192,6 +196,7 @@ impl FlowDialog {
                     BannerVariant::Danger,
                     dbflux_i18n::t!("sync.dialog.only_device"),
                 )
+                .title_look(TitleLook::Accent)
                 .id(id)
                 .into_any_element(),
             );

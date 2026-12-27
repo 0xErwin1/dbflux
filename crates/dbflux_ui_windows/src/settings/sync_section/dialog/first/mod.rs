@@ -27,18 +27,17 @@ fn needs_review(view: &PreviewView) -> bool {
             .any(|(_, counts)| counts.added_to_account > 0 || counts.conflicts > 0)
 }
 
-/// The counts of every kind of `view`: added here, added to the account and
-/// conflicts.
+/// The counts of every kind of `view`, added here and added to the account,
+/// and the conflicts: what is listed one by one.
 fn totals(view: &PreviewView) -> [usize; 3] {
-    view.kinds
+    let [here, account] = view
+        .kinds
         .iter()
-        .fold([0; 3], |[here, account, both], (_, counts)| {
-            [
-                here + counts.added_here,
-                account + counts.added_to_account,
-                both + counts.conflicts,
-            ]
-        })
+        .fold([0; 2], |[here, account], (_, counts)| {
+            [here + counts.added_here, account + counts.added_to_account]
+        });
+
+    [here, account, view.differences.len()]
 }
 
 /// What a first sync did, as far as its preview promised.

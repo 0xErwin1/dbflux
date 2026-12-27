@@ -3,7 +3,7 @@ use dbflux_components::composites::{help, page_header_with_adornment, section_he
 use dbflux_components::controls::{Button, Checkbox};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Text,
+    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Text, TitleLook,
 };
 use dbflux_components::tokens::{ChamferCut, ChromeColors, Spacing, ui};
 use dbflux_ui_base::sync::{
@@ -62,6 +62,7 @@ impl SyncSection {
                 "sync.action.sync_now",
                 Some(AppIcon::RefreshCcw),
             ),
+            SyncAction::Review => ("sync-review".into(), "sync.action.review", None),
             SyncAction::Retry => (
                 "sync-retry".into(),
                 "sync.action.retry",
@@ -101,7 +102,7 @@ impl SyncSection {
 
         match action {
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => button.icon_only(),
-            SyncAction::Continue(_) => button.primary(),
+            SyncAction::Continue(_) | SyncAction::Review => button.primary(),
             _ => button,
         }
     }
@@ -119,6 +120,7 @@ impl SyncSection {
             SyncTone::Danger => BannerVariant::Danger,
         };
         let mut block = BannerBlock::new(variant, banner.title.clone())
+            .title_look(TitleLook::Strong)
             .id(id.clone())
             .default_icon(banner.icon);
 

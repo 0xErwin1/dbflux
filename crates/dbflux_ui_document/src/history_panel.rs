@@ -915,6 +915,10 @@ impl HistoryPanel {
 
                     let favorite = div()
                         .id(SharedString::from(format!("history-favorite-{id}")))
+                        .role(Role::Button)
+                        .aria_label(dbflux_i18n::t!(
+                            "settings.keybindings.command.toggle_favorite"
+                        ))
                         .flex()
                         .flex_none()
                         .items_center()
@@ -1923,6 +1927,24 @@ mod panel_tests {
         fn writes(&self) -> Vec<String> {
             self.rig.store.borrow().writes.clone()
         }
+    }
+
+    #[gpui::test]
+    fn the_favourite_button_is_a_button_with_a_name(cx: &mut TestAppContext) {
+        let gated = gated(cx, false);
+        let capture = dbflux_ui_base::keyboard_coverage::FrameCapture::observe(gated.rig.window);
+        gated.rig.window.update(|window, _| window.refresh());
+        gated.rig.window.run_until_parked();
+
+        let frame = capture.frame(gated.rig.window);
+        let star = frame
+            .nodes()
+            .find(|(_, node)| node.id().starts_with("history-favorite-"))
+            .map(|(_, node)| format!("{:?}", frame.accessibility_node(node)))
+            .expect("the star");
+
+        assert!(star.contains("Button"), "{star}");
+        assert!(star.contains("Toggle favorite"), "{star}");
     }
 
     #[gpui::test]

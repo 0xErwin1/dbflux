@@ -7777,6 +7777,7 @@ sync:
     recover: "24개 단어로 복구"
     recover_button: "복구"
   action:
+    review: "검토"
     sync_now: "지금 동기화"
     retry: "다시 시도"
     check_again: "다시 확인"
@@ -7785,6 +7786,7 @@ sync:
     continue: "계속"
     close: "닫기"
   state:
+    not_synced: "이 기기에서는 아직 동기화되지 않음"
     restart: "DBFlux를 다시 시작하세요."
     up_to_date: "최신 상태"
     syncing: "동기화 중"
@@ -7852,6 +7854,7 @@ sync:
     turn_off: "이 기기에서 동기화 끄기"
     turn_off_button: "끄기…"
   status_bar:
+    review: "동기화 검토"
     synced: "동기화됨"
     syncing: "동기화 중…"
     offline: "동기화 오프라인"

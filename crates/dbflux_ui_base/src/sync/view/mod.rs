@@ -24,6 +24,8 @@ pub enum SyncTone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncAction {
     SyncNow,
+    /// Opens the review of the first sync of the kinds that wait.
+    Review,
     Retry,
     CheckAgain,
     ViewInAudit,
@@ -54,6 +56,8 @@ pub struct ViewInput<'a> {
     pub former_devices: &'a [DeviceInfo],
     pub notices: &'a [Waiting],
     pub now: DateTime<Local>,
+    /// This device became a member and the state does not say it yet.
+    pub joined: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -109,6 +113,13 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
             .iter()
             .filter_map(|kind| unfinished_banner(*kind, state.unfinished_may_exist)),
     );
+    // What the state says of being off or revoked is from before the join.
+    let joining = input.joined
+        && state.account.is_none()
+        && matches!(state.status, Status::Off | Status::Revoked(_));
+    if joining {
+        banners = vec![syncing_banner()];
+    }
 
     let approval = state
         .unfinished_approval
@@ -123,7 +134,8 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
 
     SectionView {
         // An unfinished flow comes first: the worker refuses another one.
-        turn_on: revoked || (state.status == Status::Off && state.unfinished.is_empty()),
+        turn_on: !joining
+            && (revoked || (state.status == Status::Off && state.unfinished.is_empty())),
         account: state.account.is_some() && !revoked && !keys_are_out_of_reach,
         banners,
         approval,
@@ -192,6 +204,17 @@ fn up_to_date_banner(input: &ViewInput<'_>) -> SyncBanner {
         .actions([SyncAction::SyncNow]);
     }
 
+    let waiting: Vec<String> = not_synced_here(state).map(kind_label).collect();
+    if !waiting.is_empty() {
+        return SyncBanner::new(
+            SyncTone::Warning,
+            AppIcon::TriangleAlert,
+            dbflux_i18n::t!("sync.state.not_synced"),
+        )
+        .detail(waiting.join(", "))
+        .actions([SyncAction::Review]);
+    }
+
     let last_sync = state.last_sync.map(|at| {
         dbflux_i18n::t!(
             "sync.state.last_sync",
@@ -210,6 +233,16 @@ fn up_to_date_banner(input: &ViewInput<'_>) -> SyncBanner {
     banner.detail = (!line.is_empty()).then(|| line.join(" \u{b7} "));
 
     banner
+}
+
+/// The kinds the account has on that wait for their first sync here.
+fn not_synced_here(state: &SyncState) -> impl Iterator<Item = SyncCollection> {
+    // One whose first sync was just accepted is said to wait for a round more.
+    state
+        .kinds
+        .iter()
+        .filter(|kind| kind.waiting && kind.state == KindState::Off)
+        .map(|kind| kind.kind)
 }
 
 fn offline_banner(input: &ViewInput<'_>) -> SyncBanner {
@@ -246,7 +279,7 @@ fn server_error_banner(status: Option<u16>) -> SyncBanner {
 fn stopped_banner(reason: StoppedReason) -> SyncBanner {
     use SyncAction::{CheckAgain, ViewInAudit};
 
-    let stopped = |title: String| SyncBanner::new(SyncTone::Danger, AppIcon::Shield, title);
+    let stopped = |title: String| SyncBanner::new(SyncTone::Danger, AppIcon::ShieldAlert, title);
     let general = || stopped(dbflux_i18n::t!("sync.state.stopped"));
     let keys_gone = || {
         stopped(dbflux_i18n::t!("sync.state.keys_gone"))
@@ -484,6 +517,8 @@ fn approval_banner(device: DeviceId) -> SyncBanner {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusItem {
     Synced,
+    /// A kind of the account waits for its first sync here.
+    Review,
     Syncing,
     Offline,
     Error,
@@ -500,6 +535,7 @@ pub fn status_item(state: &SyncState) -> Option<StatusItem> {
         Status::ServerError(_) | Status::Stopped(_) => Some(StatusItem::Error),
         _ if !member => None,
         Status::UpToDate if state.space_full => Some(StatusItem::Error),
+        Status::UpToDate if not_synced_here(state).next().is_some() => Some(StatusItem::Review),
         Status::UpToDate => Some(StatusItem::Synced),
         Status::Starting | Status::Syncing | Status::OtherProcess => Some(StatusItem::Syncing),
     }

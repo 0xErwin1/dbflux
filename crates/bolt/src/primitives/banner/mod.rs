@@ -88,6 +88,32 @@ impl BodySegment {
     }
 }
 
+/// How the title is set.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum TitleLook {
+    /// Semibold and strong over a body, plain on a single line.
+    #[default]
+    Plain,
+    /// Semibold and strong on any number of lines.
+    Strong,
+    /// Semibold in the variant color.
+    Accent,
+}
+
+/// Whether the title is semibold, and its color.
+fn title_style(
+    look: TitleLook,
+    multiline: bool,
+    [text, strong, accent]: [Hsla; 3],
+) -> (bool, Hsla) {
+    match look {
+        TitleLook::Plain if multiline => (true, strong),
+        TitleLook::Plain => (false, text),
+        TitleLook::Strong => (true, strong),
+        TitleLook::Accent => (true, accent),
+    }
+}
+
 enum Body {
     Plain(SharedString),
     Segments(Vec<BodySegment>),
@@ -144,6 +170,7 @@ pub struct BannerBlock {
     id: Option<ElementId>,
     accent: Option<Hsla>,
     title_adornment: Option<AnyElement>,
+    title_look: TitleLook,
 }
 
 impl BannerBlock {
@@ -159,6 +186,7 @@ impl BannerBlock {
             id: None,
             accent: None,
             title_adornment: None,
+            title_look: TitleLook::Plain,
         }
     }
 
@@ -173,6 +201,12 @@ impl BannerBlock {
     /// variant's color.
     pub fn with_accent(mut self, accent: Hsla) -> Self {
         self.accent = Some(accent);
+        self
+    }
+
+    /// Replaces how the title is set.
+    pub fn title_look(mut self, look: TitleLook) -> Self {
+        self.title_look = look;
         self
     }
 
@@ -236,6 +270,11 @@ impl RenderOnce for BannerBlock {
         let pre_field = theme.background;
 
         let is_multiline = self.body.is_some() || self.pre_block.is_some();
+        let (semibold, title_color) = title_style(
+            self.title_look,
+            is_multiline,
+            [text_color, title_color, accent],
+        );
 
         let leading_icon = match (self.icon, self.fallback_icon) {
             (Some(icon), _) => Some(icon),
@@ -260,12 +299,8 @@ impl RenderOnce for BannerBlock {
             .child(
                 div()
                     .text_size(FontSizes::BASE)
-                    .text_color(if is_multiline {
-                        title_color
-                    } else {
-                        text_color
-                    })
-                    .when(is_multiline, |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .text_color(title_color)
+                    .when(semibold, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .map(|el| match self.title_adornment {
                         // Out of the row's height, so the banner does not grow.
                         Some(adornment) => el

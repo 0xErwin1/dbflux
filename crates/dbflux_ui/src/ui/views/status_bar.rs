@@ -309,6 +309,11 @@ impl StatusBar {
                 theme.muted_foreground,
                 "sync.status_bar.syncing",
             ),
+            StatusItem::Review => (
+                AppIcon::TriangleAlert,
+                theme.warning,
+                "sync.status_bar.review",
+            ),
             StatusItem::Offline => (
                 AppIcon::CircleSlash,
                 theme.warning,
@@ -1261,10 +1266,11 @@ pub(in crate::ui::views) mod tests {
         use std::rc::Rc;
         use std::sync::Arc;
 
-        use dbflux_app::sync::worker::{AccountInfo, Status, SyncEvent, SyncState};
+        use dbflux_app::sync::worker::{AccountInfo, KindInfo, Status, SyncEvent, SyncState};
+        use dbflux_storage::SyncCollection;
         use dbflux_storage::bootstrap::StorageRuntime;
         use dbflux_sync_client::{KeyRef, Keyring, KeyringError};
-        use dbflux_ui_base::sync::{DeviceId, SyncHandle};
+        use dbflux_ui_base::sync::{DeviceId, KindState, SyncHandle};
         use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
         use zeroize::Zeroizing;
 
@@ -1359,6 +1365,43 @@ pub(in crate::ui::views) mod tests {
 
             tell(&sync, window, off);
             assert!(window.debug_bounds("status-bar-sync").is_none());
+        }
+
+        #[gpui::test]
+        fn a_kind_that_waits_shows_the_item_that_asks_for_the_review(cx: &mut TestAppContext) {
+            let (sync, opened, window) = open(cx);
+            tell(
+                &sync,
+                window,
+                SyncState {
+                    status: Status::UpToDate,
+                    account: Some(AccountInfo {
+                        server: "https://sync.example.com".to_owned(),
+                        device: DeviceId::new(uuid::Uuid::from_bytes([1; 16])),
+                    }),
+                    kinds: vec![KindInfo {
+                        kind: SyncCollection::Snippet,
+                        items: 0,
+                        state: KindState::Off,
+                        waiting: true,
+                    }],
+                    ..SyncState::default()
+                },
+            );
+            let capture = dbflux_ui_base::keyboard_coverage::FrameCapture::observe(window);
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+            let frame = capture.frame(window);
+            let shown = frame
+                .nodes()
+                .find(|(_, node)| node.id() == "status-bar-sync")
+                .map(|(_, node)| node.content_text().to_owned());
+            assert_eq!(shown.as_deref(), Some("Review sync"));
+
+            let item = window.debug_bounds("status-bar-sync").expect("the item");
+            window.simulate_click(item.center(), Modifiers::default());
+            window.run_until_parked();
+            assert_eq!(opened.get(), 1);
         }
     }
 }

@@ -970,6 +970,10 @@ pub(super) const SYNC_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistr
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),
             (
+                "sync-review",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
                 "sync-retry",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),

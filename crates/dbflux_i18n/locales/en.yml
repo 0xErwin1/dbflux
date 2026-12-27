@@ -7778,6 +7778,7 @@ sync:
     recover: "Recover with the 24 words"
     recover_button: "Recover"
   action:
+    review: "Review"
     sync_now: "Sync now"
     retry: "Retry"
     check_again: "Check again"
@@ -7786,6 +7787,7 @@ sync:
     continue: "Continue"
     close: "Close"
   state:
+    not_synced: "Not synced on this device yet"
     restart: "Restart DBFlux."
     up_to_date: "Up to date"
     syncing: "Syncing"
@@ -7853,6 +7855,7 @@ sync:
     turn_off: "Turn off sync on this device"
     turn_off_button: "Turn off…"
   status_bar:
+    review: "Review sync"
     synced: "Synced"
     syncing: "Syncing…"
     offline: "Sync offline"

@@ -4,7 +4,9 @@ use dbflux_components::composites::help;
 use dbflux_components::controls::{Button, Checkbox, Input, InputIndentInline, InputOutdentInline};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant};
-use dbflux_components::primitives::{BannerBlock, BannerVariant, Chamfer, ChamferRing, Icon, Text};
+use dbflux_components::primitives::{
+    BannerBlock, BannerVariant, Chamfer, ChamferRing, Icon, Text, TitleLook,
+};
 use dbflux_components::tokens::{ChamferCut, ChromeColors, ModalMetrics, Spacing, ui};
 use dbflux_storage::SyncCollection;
 use dbflux_ui_base::keymap::shortcut_label;
@@ -178,7 +180,7 @@ impl FlowDialog {
             Screen::TurnOff { .. } | Screen::KindOff { .. } => AppIcon::CircleSlash,
             Screen::Review(_) => AppIcon::RefreshCcw,
             Screen::Ended { .. } => AppIcon::TriangleAlert,
-            Screen::Compare { .. } => AppIcon::Shield,
+            Screen::Compare { .. } => AppIcon::ShieldAlert,
             Screen::Added { .. } => AppIcon::CircleCheck,
             Screen::JoinCode { .. } => AppIcon::KeyRound,
             _ if self.kind == DialogKind::Join => AppIcon::RefreshCcw,
@@ -398,6 +400,8 @@ impl FlowDialog {
 
     fn body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let problem = self.problem();
+        // The server that was not reached keeps its field marked.
+        let unreached = self.reason == Some(Reason::Offline);
         let (server, name) = match &problem {
             Some(Problem::Server(text)) => (Some(text.clone()), None),
             Some(Problem::Name(text)) => (None, Some(text.clone())),
@@ -428,11 +432,11 @@ impl FlowDialog {
             Screen::Added { check } => body.children(self.added(check, cx)),
             Screen::Revoke(form) => body.children(self.revoke_body(form, cx)),
             Screen::TurnOff { delete, .. } => body.children(self.turn_off_body(*delete, cx)),
-            Screen::KindOff { delete } => body.children(self.kind_off_body(*delete, cx)),
+            Screen::KindOff { delete } => body.children(self.kind_off_body(*delete, window, cx)),
             Screen::Review(form) => body.children(self.review_body(form, cx)),
             Screen::Ended { message, .. } => body.child(Self::danger(message.clone())),
             Screen::Create(form) => {
-                body.children(self.create_fields(form, [server, invite, name], cx))
+                body.children(self.create_fields(form, [server, invite, name], unreached, cx))
             }
             Screen::Recover(form) => {
                 body.children(self.recover_fields(form, [server, words, name], window, cx))
@@ -446,6 +450,14 @@ impl FlowDialog {
                     "sync.dialog.shown_once",
                 )),
             Screen::Ask(form) => body.children(Self::ask_fields(form, cx)),
+            // What goes on has not said a step yet.
+            Screen::Waiting if self.reason.is_none() => body.child(
+                BannerBlock::new(BannerVariant::Info, dbflux_i18n::t!("sync.state.syncing"))
+                    .title_look(TitleLook::Strong)
+                    .id("sync-dialog-working")
+                    .default_icon(AppIcon::Loader)
+                    .with_accent(ChromeColors::tint(cx.theme())),
+            ),
             Screen::Waiting => body,
             Screen::Unconfirmed => {
                 body.child(Self::warning("sync-dialog-banner", "sync.dialog.keep_both"))
@@ -472,15 +484,24 @@ impl FlowDialog {
 
     pub(super) fn danger(text: String) -> AnyElement {
         BannerBlock::new(BannerVariant::Danger, text)
+            .title_look(TitleLook::Accent)
             .id("sync-dialog-banner")
             .into_any_element()
     }
 
     pub(super) fn warning(id: &'static str, key: &str) -> AnyElement {
         BannerBlock::new(BannerVariant::Warning, dbflux_i18n::t!(key))
+            .title_look(TitleLook::Accent)
             .id(id)
-            .default_icon(AppIcon::Shield)
+            .default_icon(AppIcon::ShieldAlert)
             .into_any_element()
+    }
+
+    /// A field whose value is read character by character.
+    pub(super) fn mono(input: Input, cx: &App) -> Div {
+        div()
+            .font_family(dbflux_components::fonts::editor_family(cx))
+            .child(input)
     }
 
     pub(super) fn label(key: &str, adornment: Option<AnyElement>, cx: &App) -> Div {
@@ -508,12 +529,14 @@ impl FlowDialog {
         &self,
         form: &CreateForm,
         [server_error, invite_error, name_error]: [Option<String>; 3],
+        unreached: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let server = form.server.as_ref().map(|server| {
             let input = Input::new(server)
                 .id("sync-server")
                 .error(server_error)
+                .refused(unreached && !form.fixed)
                 .caption_icon(AppIcon::CircleAlert)
                 .aria_label(dbflux_i18n::t!("sync.dialog.server"))
                 .disabled(form.fixed)
@@ -555,7 +578,7 @@ impl FlowDialog {
                         Some(invite_help.into_any_element()),
                         cx,
                     ),
-                    invite,
+                    Self::mono(invite, cx),
                 ),
             ])
             .chain(name)
@@ -741,7 +764,7 @@ impl FlowDialog {
                             .text_color(cx.theme().muted_foreground)
                             .child(label),
                     )
-                    .child(input)
+                    .child(Self::mono(input, cx))
                     .into_any_element()
             })
             .collect()
@@ -876,6 +899,7 @@ impl Render for FlowDialog {
                 600.0
             }))
             .block_scroll()
+            .fit_body()
             .focus_handle(self.focus.handle())
             .body(self.body(window, cx))
             .footer(self.footer(cx))

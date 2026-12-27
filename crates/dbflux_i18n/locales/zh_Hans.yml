@@ -7776,6 +7776,7 @@ sync:
     recover: "使用 24 个单词恢复"
     recover_button: "恢复"
   action:
+    review: "检查"
     sync_now: "立即同步"
     retry: "重试"
     check_again: "重新检查"
@@ -7784,6 +7785,7 @@ sync:
     continue: "继续"
     close: "关闭"
   state:
+    not_synced: "尚未在此设备上同步"
     restart: "请重启 DBFlux。"
     up_to_date: "已是最新"
     syncing: "正在同步"
@@ -7851,6 +7853,7 @@ sync:
     turn_off: "在本设备上关闭同步"
     turn_off_button: "关闭…"
   status_bar:
+    review: "检查同步"
     synced: "已同步"
     syncing: "正在同步…"
     offline: "同步离线"

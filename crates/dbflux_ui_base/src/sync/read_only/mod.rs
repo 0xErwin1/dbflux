@@ -1,7 +1,8 @@
 //! Which synced items cannot be changed now, for the screens that show them.
 
 use dbflux_components::composites::{PopoverState, help};
-use dbflux_components::primitives::{BannerBlock, BannerVariant};
+// Bolt's own: the artboards draw no icon here, and the product's adds one.
+use bolt::primitives::{BannerBlock, BannerVariant, TitleLook};
 use dbflux_storage::{GateReason, SyncCollection, SyncGate};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -122,6 +123,7 @@ pub fn read_only_banner(
 
     Some(
         BannerBlock::new(BannerVariant::Warning, line)
+            .title_look(TitleLook::Accent)
             .id(id)
             .with_title_adornment(help(
                 help_id,

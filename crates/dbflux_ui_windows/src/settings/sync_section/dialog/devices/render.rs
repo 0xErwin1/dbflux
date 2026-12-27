@@ -45,7 +45,12 @@ fn code_box(
             .flex()
             .justify_center()
             .gap(Spacing::MD)
-            .children(line.iter().map(|group| Text::code(group.clone())))
+            .children(line.iter().map(|group| {
+                // The code role sets its own size and weight.
+                Text::code(group.clone())
+                    .font_size(ui(if per_line == 3 { 26.0 } else { 19.0 }))
+                    .font_weight(FontWeight::BOLD)
+            }))
     });
 
     div()
@@ -57,8 +62,6 @@ fn code_box(
         .flex_col()
         .gap(Spacing::XS)
         .py(Spacing::MD)
-        .text_size(ui(if per_line == 3 { 26.0 } else { 19.0 }))
-        .font_weight(FontWeight::BOLD)
         .child(
             Chamfer::new(ChamferCut::CONTROL)
                 .fill(theme.background)
@@ -180,7 +183,10 @@ impl FlowDialog {
             .error(error)
             .caption_icon(AppIcon::CircleAlert);
 
-        Self::field(Self::label("sync.dialog.code_label", None, cx), input)
+        Self::field(
+            Self::label("sync.dialog.code_label", None, cx),
+            Self::mono(input, cx),
+        )
     }
 
     pub(in super::super) fn join_code(

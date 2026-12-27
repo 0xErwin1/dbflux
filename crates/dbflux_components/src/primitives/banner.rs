@@ -11,7 +11,7 @@ use crate::icons::AppIcon;
 
 // The generic banner moved to `bolt`; re-exported at this path so call sites
 // keep compiling.
-pub use bolt::primitives::{BannerVariant, BodySegment};
+pub use bolt::primitives::{BannerVariant, BodySegment, TitleLook};
 
 /// Icon shown when the caller does not supply one.
 fn default_icon(variant: BannerVariant) -> AppIcon {
@@ -48,6 +48,12 @@ impl BannerBlock {
     /// Draws the banner in `accent` instead of the variant's color.
     pub fn with_accent(mut self, accent: gpui::Hsla) -> Self {
         self.0 = self.0.with_accent(accent);
+        self
+    }
+
+    /// Replaces how the title is set.
+    pub fn title_look(mut self, look: TitleLook) -> Self {
+        self.0 = self.0.title_look(look);
         self
     }
 

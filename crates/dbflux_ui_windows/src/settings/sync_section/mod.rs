@@ -59,6 +59,10 @@ pub(super) struct SyncSection {
     /// This device became a member: the first sync is reviewed as the next
     /// step, once the worker says that kinds wait.
     review_due: bool,
+    /// This device became a member and the state does not say it yet.
+    joined: bool,
+    /// What the last dialog was opened from, where the cursor goes back to.
+    opener: Option<SyncItem>,
     /// Requests of this section with no answer yet.
     asked: BTreeSet<RequestId>,
     content_focused: bool,
@@ -82,6 +86,7 @@ impl SyncSection {
             .flat_map(|sync| {
                 [
                     cx.observe_in(sync, window, |this, _, window, cx| {
+                        this.joined &= this.state(cx).account.is_none();
                         this.review_if_due(window, cx);
                         cx.notify();
                     }),
@@ -100,6 +105,8 @@ impl SyncSection {
             dialog: None,
             _dialog_events: Vec::new(),
             review_due: false,
+            joined: false,
+            opener: None,
             asked: BTreeSet::new(),
             content_focused: false,
             cursor: 0,
@@ -163,6 +170,7 @@ impl SyncSection {
             former_devices,
             notices: &self.told(cx),
             now: Local::now(),
+            joined: self.joined,
         })
     }
 
@@ -322,10 +330,20 @@ impl SyncSection {
     ) {
         if matches!(event, DialogEvent::Member) {
             self.review_due = true;
+            self.joined = self.state(cx).account.is_none();
+            cx.notify();
             return;
         }
         self.dialog = None;
         cx.notify();
+        // The stops may have moved while the dialog was open.
+        if let Some(at) = self
+            .stops
+            .iter()
+            .position(|stop| Some(*stop) == self.opener)
+        {
+            self.cursor = at;
+        }
 
         if matches!(event, DialogEvent::TurnOff) {
             self.open_dialog(SyncDialog::TurnOff, window, cx);
@@ -371,6 +389,10 @@ impl SyncSection {
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => {
                 self.send(Request::SyncNow, cx);
             }
+            SyncAction::Review => {
+                self.review_due = false;
+                self.show_dialog(DialogKind::FirstSync(None), false, window, cx);
+            }
             SyncAction::Dismiss(index) => {
                 let told = self.told(cx);
                 if let (Some(sync), Some(told)) = (&self.sync, told.get(index)) {
@@ -390,6 +412,11 @@ impl SyncSection {
     }
 
     fn activate(&mut self, item: SyncItem, window: &mut Window, cx: &mut Context<Self>) {
+        // A click moves the cursor too.
+        if let Some(at) = self.stops.iter().position(|stop| *stop == item) {
+            self.cursor = at;
+        }
+        self.opener = Some(item);
         let help = match item {
             SyncItem::TitleHelp => &self.title_help,
             SyncItem::OfflineHelp => &self.offline_help,

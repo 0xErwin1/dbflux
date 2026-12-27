@@ -233,6 +233,7 @@ pub struct Modal {
     key_context: Option<SharedString>,
     defer_keys: bool,
     block_scroll: bool,
+    fit_body: bool,
     keep_on_backdrop: bool,
     cut: Pixels,
     fill: Option<Hsla>,
@@ -263,6 +264,7 @@ impl Modal {
             key_context: None,
             defer_keys: false,
             block_scroll: false,
+            fit_body: false,
             keep_on_backdrop: false,
             cut: ChamferCut::MODAL,
             fill: None,
@@ -400,6 +402,12 @@ impl Modal {
     /// can first leave a field or a nested state before closing.
     pub fn defer_keys_to_owner(mut self) -> Self {
         self.defer_keys = true;
+        self
+    }
+
+    /// Lets the body be as short as its content, without the smallest height.
+    pub fn fit_body(mut self) -> Self {
+        self.fit_body = true;
         self
     }
 
@@ -679,7 +687,11 @@ impl RenderOnce for Modal {
                     .overflow_y_scrollbar()
                     .child(
                         div()
-                            .min_h(ModalMetrics::BODY_MIN_HEIGHT - ModalMetrics::PADDING * 2.0)
+                            .when(!self.fit_body, |body| {
+                                body.min_h(
+                                    ModalMetrics::BODY_MIN_HEIGHT - ModalMetrics::PADDING * 2.0,
+                                )
+                            })
                             .child(body),
                     ),
             );
@@ -1118,6 +1130,41 @@ mod tests {
         window
             .debug_bounds(MODAL_BODY_SELECTOR)
             .expect("the modal draws its body")
+    }
+
+    struct ShortBody {
+        fit: bool,
+    }
+
+    impl Render for ShortBody {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let mut modal = Modal::new("Short").body(div().h(px(20.0)));
+            if self.fit {
+                modal = modal.fit_body();
+            }
+            modal
+        }
+    }
+
+    /// Only a modal that asks for it is as short as its content.
+    #[gpui::test]
+    fn only_a_fitted_body_goes_under_the_smallest_height(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let height = |cx: &mut TestAppContext, fit| {
+            let (_, window) = cx.add_window_view(|_, _| ShortBody { fit });
+            window.run_until_parked();
+            body_bounds(window).size.height
+        };
+
+        assert_eq!(
+            height(cx, false),
+            crate::tokens::ModalMetrics::BODY_MIN_HEIGHT
+        );
+        assert_eq!(
+            height(cx, true),
+            px(20.0) + crate::tokens::ModalMetrics::PADDING * 2.0
+        );
     }
 
     /// Under reduced motion the card is in its final place on the first

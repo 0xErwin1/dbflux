@@ -67,6 +67,7 @@ pub struct Input {
     font_weight: Option<FontWeight>,
     notice: Option<(Notice, SharedString)>,
     notice_icon: Option<IconSource>,
+    refused: bool,
 }
 
 impl Input {
@@ -90,6 +91,7 @@ impl Input {
             font_weight: None,
             notice: None,
             notice_icon: None,
+            refused: false,
         }
     }
 
@@ -216,6 +218,13 @@ impl Input {
         self
     }
 
+    /// Draws the field frame in the danger color with no caption, for a value
+    /// that something said elsewhere refused.
+    pub fn refused(mut self, refused: bool) -> Self {
+        self.refused = refused;
+        self
+    }
+
     /// Marks the input as holding a secret.
     ///
     /// The input gets the password content type, so its value never reaches
@@ -334,7 +343,7 @@ impl RenderOnce for Input {
                 .w_full()
                 .child(field_shape(
                     cx.theme().background,
-                    frame_border(notice_tone, cx),
+                    frame_border(frame_tone(notice_tone, self.refused), cx),
                     focused && !self.disabled,
                     self.disabled,
                     cx,
@@ -425,6 +434,15 @@ impl Notice {
             Notice::Danger => "error",
             Notice::Warning => "warning",
         }
+    }
+}
+
+/// The tone of the frame: that of the caption, or danger for a refused value.
+fn frame_tone(notice: Option<Notice>, refused: bool) -> Option<Notice> {
+    if refused {
+        Some(Notice::Danger)
+    } else {
+        notice
     }
 }
 
@@ -585,6 +603,17 @@ impl Element for ReadOnlyAccessibility {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_value_has_the_danger_frame_and_the_rest_keep_their_tone() {
+        use super::{Notice, frame_tone};
+
+        assert!(frame_tone(None, false).is_none());
+        assert!(frame_tone(None, true) == Some(Notice::Danger));
+        assert!(frame_tone(Some(Notice::Warning), false) == Some(Notice::Warning));
+        assert!(frame_tone(Some(Notice::Warning), true) == Some(Notice::Danger));
+        assert!(frame_tone(Some(Notice::Danger), false) == Some(Notice::Danger));
+    }
+
     use std::sync::{Arc, Mutex};
 
     use gpui::{

@@ -558,6 +558,7 @@ fn every_control_of_the_section_is_covered(cx: &mut TestAppContext) {
             unfinished_approval: Some(device(3)),
             ..member(Status::Stopped(StoppedReason::Storage))
         },
+        not_synced_here(),
     ];
 
     for state in states {
@@ -579,4 +580,80 @@ fn every_control_of_the_section_is_covered(cx: &mut TestAppContext) {
         covered.iter().any(|id| id == "sync-title-help-help-away"),
         "{covered:?}"
     );
+}
+
+/// An account that has snippets on and this device not yet.
+fn not_synced_here() -> SyncState {
+    let mut state = member(Status::UpToDate);
+    for kind in &mut state.kinds {
+        if kind.kind == SyncCollection::Snippet {
+            kind.state = KindState::Off;
+            kind.waiting = true;
+        }
+    }
+
+    state
+}
+
+#[gpui::test]
+fn what_waits_is_reviewed_from_a_section_opened_later(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    // The section that opens now did not see the device join.
+    rig.state(not_synced_here());
+    rig.assert_drawn(&["sync-status", "sync-review"], &["sync-now"]);
+    assert!(rig.sent().is_empty());
+
+    rig.click("sync-review");
+
+    assert!(matches!(rig.sent().as_slice(), [Request::Preview]));
+}
+
+#[gpui::test]
+fn a_member_that_the_state_does_not_show_yet_is_not_offered_the_three_ways(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = open(cx);
+    rig.state(off());
+    rig.click("sync-recover");
+    rig.settle();
+    let section = rig.section();
+    let dialog = rig
+        .window
+        .update(|_, cx| section.read(cx).dialog.clone())
+        .expect("a dialog");
+    rig.window
+        .update(|_, cx| dialog.update(cx, |_, cx| cx.emit(super::dialog::DialogEvent::Member)));
+    rig.close_dialog();
+
+    rig.assert_drawn(&["sync-status"], &ROWS_OFF);
+
+    rig.state(member(Status::UpToDate));
+    rig.assert_drawn(&["sync-devices"], &ROWS_OFF);
+    // Turned off later, the three ways are back.
+    rig.state(off());
+    rig.assert_drawn(&ROWS_OFF, &["sync-status"]);
+}
+
+#[gpui::test]
+fn closing_a_dialog_gives_the_cursor_back_to_what_opened_it(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(off());
+    let section = rig.section();
+    let at = |rig: &mut Rig<'_>| {
+        rig.window.update(|_, cx| {
+            let section = section.read(cx);
+            section.stops.get(section.cursor).copied()
+        })
+    };
+
+    for (button, dialog) in [
+        ("sync-recover", SyncDialog::Recover),
+        ("sync-join", SyncDialog::AddThisDevice),
+    ] {
+        rig.click(button);
+        rig.settle();
+        rig.close_dialog();
+
+        assert_eq!(at(&mut rig), Some(super::SyncItem::Open(dialog)));
+    }
 }

@@ -7778,6 +7778,7 @@ sync:
     recover: "Recuperar con las 24 palabras"
     recover_button: "Recuperar"
   action:
+    review: "Revisar"
     sync_now: "Sincronizar ahora"
     retry: "Reintentar"
     check_again: "Volver a comprobar"
@@ -7786,6 +7787,7 @@ sync:
     continue: "Continuar"
     close: "Cerrar"
   state:
+    not_synced: "Aún sin sincronizar en este dispositivo"
     restart: "Reinicia DBFlux."
     up_to_date: "Al día"
     syncing: "Sincronizando"
@@ -7853,6 +7855,7 @@ sync:
     turn_off: "Desactivar la sincronización en este dispositivo"
     turn_off_button: "Desactivar…"
   status_bar:
+    review: "Revisar sincronización"
     synced: "Sincronizado"
     syncing: "Sincronizando…"
     offline: "Sin conexión para sincronizar"

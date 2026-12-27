@@ -25,7 +25,7 @@ fn phrase() -> String {
 }
 
 impl Rig<'_> {
-    pub(super) fn settle(&mut self) {
+    pub(in crate::settings) fn settle(&mut self) {
         self.window.run_until_parked();
         self.window.update(|window, _| window.refresh());
         self.window.run_until_parked();
@@ -1140,4 +1140,35 @@ fn a_click_outside_does_not_close_a_dialog_past_its_first_form(cx: &mut TestAppC
     assert!(rig.open_now(), "the words are shown once");
     rig.press("escape");
     assert!(!rig.open_now());
+}
+
+#[gpui::test]
+fn what_goes_on_with_nothing_to_show_yet_is_not_an_empty_dialog(cx: &mut TestAppContext) {
+    for (button, kind) in [
+        ("sync-continue-joining", FlowKind::Joining),
+        ("sync-continue-creating", FlowKind::Creating),
+    ] {
+        let mut rig = open(cx);
+        let mut state = off();
+        state.unfinished = vec![kind];
+        rig.state(state);
+
+        rig.click(button);
+        rig.settle();
+
+        rig.assert_drawn(&["sync-dialog", "sync-dialog-working"], &[]);
+    }
+}
+
+#[gpui::test]
+fn a_wrong_word_is_not_said_any_more_once_its_field_changes(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    create_asked(&mut rig);
+    let step = answer_words(&mut rig);
+    rig.answer(step, Answer::Failed(Reason::WrongWords(vec![3, 11])));
+    rig.assert_drawn(&["sync-word-0-error", "sync-word-1-error"], &[]);
+
+    rig.type_into("sync-word-0", "x");
+
+    rig.assert_drawn(&["sync-word-1-error"], &["sync-word-0-error"]);
 }

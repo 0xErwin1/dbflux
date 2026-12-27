@@ -380,7 +380,8 @@ impl SnippetsSection {
 
         let body_block = self.render_body_block(&theme, cx);
 
-        let notice = self.form_read_only(cx).and_then(|reason| {
+        // Said for a built-in too: it is why no new snippet can be made.
+        let notice = self.read_only_reason(cx).and_then(|reason| {
             read_only_banner(
                 "snippet-read-only",
                 "snippet-read-only-help",

@@ -287,6 +287,15 @@ impl FlowDialog {
         {
             self.reason = None;
         }
+        if let Screen::Ask(form) = &mut self.screen
+            && let Some((position, _)) = form
+                .positions
+                .iter()
+                .zip(&form.inputs)
+                .find(|(_, field)| *field == input)
+        {
+            form.wrong.retain(|wrong| wrong != position);
+        }
         cx.notify();
     }
 
