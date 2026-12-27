@@ -74,8 +74,8 @@ impl<S: CopyStore> Run<'_, S> {
                 .iter()
                 .filter_map(|id| Uuid::parse_str(id).ok())
                 .map(RecordId::new)
-                // The choice is not a record of a kind.
-                .filter(|id| Some(*id) != self.choice_id)
+                // The choice and the names are not records of a kind.
+                .filter(|id| Some(*id) != self.choice_id && !self.name_records.contains(id))
                 .collect();
             let (records, unread) =
                 again_for_keys(|| self.records.again(self.replica, self.session, &ids))?;

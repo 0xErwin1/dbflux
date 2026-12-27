@@ -340,6 +340,12 @@ tombstone and finds a body that is not empty rejects it.
 `dashboard`, `governance`, `preferences`, `keybindings`, `secret`,
 `device_info`.
 
+**Device names.** A `device_info` record has a device id as its local id and,
+in format 1, a JSON object with the `name` that device goes by and its
+`system`, each as in the request of an [enrollment](#enrollment). Any device
+of the account can write any of them, so a name is only a help next to the
+device id, which the identity chain proves.
+
 **References to another space.** A value may refer to a record in another
 space by `space_id`, `collection` and `local_id`, for example a connection whose password is
 in a space with a smaller audience. A client without that space treats the
