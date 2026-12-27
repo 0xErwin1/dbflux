@@ -730,6 +730,7 @@ fn a_deletion_is_told_although_the_leave_fails_after_it() {
         .into_iter()
         .any(|event| matches!(event, SyncEvent::ItemsChanged(kinds) if kinds.contains(&QUERY)));
     assert!(told);
+    assert_eq!(rig.queries(), Vec::<String>::new());
 }
 
 #[test]
