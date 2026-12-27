@@ -54,6 +54,8 @@ fn view(state: &SyncState) -> SectionView {
         notices: &[],
         now: now(),
         joined: false,
+        departed: &[],
+        needs_keyring: false,
         starting: None,
     })
 }
@@ -418,6 +420,8 @@ fn told(notices: &[Waiting]) -> Vec<(String, Vec<SyncAction>)> {
         notices,
         now: now(),
         joined: false,
+        departed: &[],
+        needs_keyring: false,
         starting: None,
     });
 
@@ -724,6 +728,8 @@ fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
             notices: &[],
             now: now(),
             joined: true,
+            departed: &[],
+            needs_keyring: false,
             starting: None,
         });
 

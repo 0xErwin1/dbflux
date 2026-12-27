@@ -85,9 +85,7 @@ use gpui_component::ActiveTheme;
 
 use crate::icon::IconSource;
 use crate::keymap::{Command, CommandSet, KeyCommandHandler};
-use crate::primitives::{
-    Chamfer, ChamferRing, Icon, SurfaceRole, Text, inspect_surface_role, surface,
-};
+use crate::primitives::{Icon, SurfaceRole, Text, floating_frame, inspect_surface_role};
 use crate::selector::id_selector;
 use crate::tokens::{ChamferCut, ChromeColors, PopoverMetrics, Spacing};
 
@@ -654,7 +652,6 @@ pub struct Popover {
     body: Option<AnyElement>,
     footer: Vec<AnyElement>,
     width: AbsoluteLength,
-    outlined: bool,
 }
 
 impl Popover {
@@ -667,7 +664,6 @@ impl Popover {
             aria_label: None,
             body: None,
             footer: Vec::new(),
-            outlined: false,
             width: PopoverMetrics::WIDTH.into(),
         }
     }
@@ -689,12 +685,6 @@ impl Popover {
     /// not what the surface is about.
     pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.aria_label = Some(label.into());
-        self
-    }
-
-    /// Borders the whole outline of the surface, its cut corners included.
-    pub fn outlined(mut self) -> Self {
-        self.outlined = true;
         self
     }
 
@@ -744,7 +734,12 @@ impl Popover {
 
         let icon_color = ChromeColors::strong(cx.theme());
 
-        let mut frame = surface(SurfaceRole::Overlay, cx)
+        let surface = inspect_surface_role(SurfaceRole::Overlay);
+        let theme = cx.theme();
+        let fill = surface.fill.resolve(theme);
+        let edge = surface.border.resolve(theme);
+
+        let mut frame = floating_frame(div(), ChamferCut::OVERLAY, fill, edge)
             .id(self.id.clone())
             .debug_selector(id_selector(&self.id))
             .role(Role::Dialog)
@@ -821,18 +816,6 @@ impl Popover {
                     .gap(PopoverMetrics::FOOTER_GAP)
                     .children(self.footer),
             );
-        }
-
-        if self.outlined {
-            // The surface borders its straight sides only.
-            let border = inspect_surface_role(SurfaceRole::Overlay)
-                .border
-                .resolve(cx.theme());
-            frame = frame.child(Chamfer::new(ChamferCut::OVERLAY).ring(ChamferRing {
-                thickness: px(1.0),
-                offset: px(-1.0),
-                ..ChamferRing::outline(border)
-            }));
         }
 
         answer_escape(frame, self.state.downgrade(), cx)

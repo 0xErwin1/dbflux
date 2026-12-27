@@ -50,7 +50,7 @@ impl Rig<'_> {
     }
 
     /// The text drawn inside the element `id`.
-    pub(super) fn text_of(&mut self, capture: &Arc<FrameCapture>, id: &str) -> String {
+    pub(in crate::settings) fn text_of(&mut self, capture: &Arc<FrameCapture>, id: &str) -> String {
         self.settle();
         let frame = capture.frame(self.window);
         frame
@@ -1348,4 +1348,85 @@ fn what_was_copied_after_the_words_stays(cx: &mut TestAppContext) {
     rig.press("escape");
 
     assert_eq!(clipboard(&mut rig), "mine");
+}
+
+/// A keyring that cannot be used, as `KeyringError` says it.
+struct Unusable(dbflux_sync_client::KeyringError);
+
+impl dbflux_sync_client::Keyring for Unusable {
+    fn store(
+        &self,
+        _key: &dbflux_sync_client::KeyRef,
+        _secret: &str,
+    ) -> Result<(), dbflux_sync_client::KeyringError> {
+        Err(self.0)
+    }
+
+    fn load(
+        &self,
+        _key: &dbflux_sync_client::KeyRef,
+    ) -> Result<zeroize::Zeroizing<String>, dbflux_sync_client::KeyringError> {
+        Err(self.0)
+    }
+
+    fn delete(
+        &self,
+        _key: &dbflux_sync_client::KeyRef,
+    ) -> Result<(), dbflux_sync_client::KeyringError> {
+        Err(self.0)
+    }
+}
+
+fn without_a_keyring(cx: &mut TestAppContext, fault: dbflux_sync_client::KeyringError) {
+    for button in ["sync-create", "sync-join", "sync-recover"] {
+        let world = dbflux_sync_client::test_support::World::empty();
+        let mut rig = open_with(cx, |app_state, cx| {
+            dbflux_ui_base::sync::test_support::start_live(app_state, Arc::new(Unusable(fault)), cx)
+        });
+        let capture = FrameCapture::observe(rig.window);
+        rig.until("off", |rig| rig.drawn(button));
+
+        rig.open_from(button);
+        rig.window.simulate_input(world.origin().as_str());
+        match button {
+            "sync-create" => {
+                rig.type_into("sync-email", "bo@example.com");
+                rig.type_into("sync-invite", "DBF-7Q2M-XKLD");
+            }
+            "sync-recover" => {
+                rig.type_into("sync-email", "bo@example.com");
+                rig.paste_into("sync-words-input", &phrase());
+            }
+            _ => rig.settle(),
+        }
+        rig.click("sync-primary");
+        rig.until("the answer", |rig| !rig.drawn("sync-dialog"));
+
+        assert_eq!(
+            rig.text_of(&capture, "sync-status"),
+            "Sync needs a system keyring",
+            "{button}"
+        );
+        rig.assert_drawn(
+            &["sync-check-again"],
+            &["sync-create", "sync-join", "sync-recover"],
+        );
+
+        rig.click("sync-check-again");
+        rig.settle();
+        rig.assert_drawn(
+            &["sync-create", "sync-join", "sync-recover"],
+            &["sync-status"],
+        );
+    }
+}
+
+#[gpui::test]
+fn without_a_keyring_nothing_starts_and_the_section_says_it(cx: &mut TestAppContext) {
+    without_a_keyring(cx, dbflux_sync_client::KeyringError::Unavailable);
+}
+
+#[gpui::test]
+fn with_a_locked_keyring_nothing_starts_and_the_section_says_it(cx: &mut TestAppContext) {
+    without_a_keyring(cx, dbflux_sync_client::KeyringError::Locked);
 }

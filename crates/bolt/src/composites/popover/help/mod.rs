@@ -116,7 +116,6 @@ impl RenderOnce for Help {
         )
         .child(
             Popover::new(popover_id, self.state)
-                .outlined()
                 .aria_label(self.label)
                 .body(Text::body(self.text)),
         )

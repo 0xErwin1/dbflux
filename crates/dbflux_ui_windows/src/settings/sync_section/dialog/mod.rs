@@ -13,7 +13,7 @@ use dbflux_components::composites::PopoverState;
 use dbflux_components::controls::InputState;
 use dbflux_components::modals::ModalFocus;
 use dbflux_storage::SyncCollection;
-use dbflux_ui_base::sync::{self, DeviceId, SyncHandle, SyncNews, Words};
+use dbflux_ui_base::sync::{self, DeviceId, KeyringError, SyncHandle, SyncNews, Words};
 use gpui::prelude::*;
 use gpui::{App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Subscription, Window};
 use zeroize::Zeroizing;
@@ -74,6 +74,8 @@ pub(super) enum DialogEvent {
     Member,
     /// A first sync was accepted and is done.
     Synced,
+    /// Turning sync on found no keyring, or a locked one.
+    NoKeyring,
     /// The person asked to turn sync off here.
     TurnOff,
 }
@@ -779,6 +781,23 @@ impl FlowDialog {
             }
             Answer::Failed(reason) => reason.clone(),
         };
+
+        // The section says it, and nothing was started.
+        let no_keyring = matches!(
+            reason,
+            Reason::Stopped(StoppedReason::Keyring(
+                KeyringError::Unavailable | KeyringError::Locked
+            ))
+        );
+        let turns_on = matches!(
+            self.kind,
+            DialogKind::Create | DialogKind::Recover | DialogKind::Join
+        );
+        if no_keyring && turns_on && self.screen.is_first_form() {
+            cx.emit(DialogEvent::NoKeyring);
+            self.close(window, cx);
+            return;
+        }
 
         if self.adds_a_device() {
             self.failed_to_add(reason, window, cx);

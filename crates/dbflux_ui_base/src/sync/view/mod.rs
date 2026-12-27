@@ -31,6 +31,9 @@ pub enum SyncAction {
     ViewInAudit,
     /// Closes the banner at this place of [`SectionView::notices`].
     Dismiss(usize),
+    /// Changes the words a revoked device set, from the banner at this place of
+    /// [`SectionView::notices`].
+    ChangeWords(usize),
     Discard(FlowKind),
     Continue(FlowKind),
     CloseApproval,
@@ -56,6 +59,10 @@ pub struct ViewInput<'a> {
     pub now: DateTime<Local>,
     /// This device became a member and the state does not say it yet.
     pub joined: bool,
+    /// Devices that have left the list, which a notice may still name.
+    pub departed: &'a [DeviceInfo],
+    /// Turning sync on found no system keyring, or a locked one.
+    pub needs_keyring: bool,
     /// A first sync the person asked for that the state does not show yet.
     pub starting: Option<Starting>,
 }
@@ -137,6 +144,10 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
     if joining {
         banners = vec![syncing_banner()];
     }
+    let needs_keyring = input.needs_keyring && state.account.is_none();
+    if needs_keyring {
+        banners = vec![keyring_banner()];
+    }
 
     let approval = state
         .unfinished_approval
@@ -147,6 +158,7 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
     SectionView {
         // An unfinished flow comes first: the worker refuses another one.
         turn_on: !joining
+            && !needs_keyring
             && (revoked || (state.status == Status::Off && state.unfinished.is_empty())),
         account: state.account.is_some() && !revoked && !keys_are_out_of_reach,
         banners,
@@ -176,6 +188,15 @@ fn status_banner(input: &ViewInput<'_>) -> Option<SyncBanner> {
     };
 
     Some(banner)
+}
+
+fn keyring_banner() -> SyncBanner {
+    SyncBanner::new(
+        SyncTone::Warning,
+        AppIcon::CircleSlash,
+        dbflux_i18n::t!("sync.state.keyring_needed"),
+    )
+    .actions([SyncAction::CheckAgain])
 }
 
 fn syncing_banner() -> SyncBanner {
@@ -465,12 +486,20 @@ fn unfinished_banner(kind: FlowKind, may_exist: bool) -> Option<SyncBanner> {
 
 /// What a notice says: a line for each device it names, or one for the notice.
 /// The kind of round that changed items is told as a toast instead.
-fn notice_lines(input: &ViewInput<'_>, told: &Waiting) -> Vec<String> {
+fn notice_lines(input: &ViewInput<'_>, told: &Waiting) -> Vec<NoticeLine> {
     let named = |device: DeviceId| {
         let device = device_name(input, device);
         dbflux_i18n::t!("sync.told.may_be_in_account", device = device)
     };
-    match told {
+    if let Waiting::Account(Notice::WordsSetByRevoked { device_id, .. }) = told {
+        let device = device_name(input, *device_id);
+        return vec![NoticeLine {
+            title: dbflux_i18n::t!("sync.dialog.change_title"),
+            detail: Some(dbflux_i18n::t!("sync.told.words_set_by", device = device)),
+        }];
+    }
+
+    let titles = match told {
         Waiting::MayBeInAccount(device) => vec![named(*device)],
         Waiting::Account(Notice::ApprovalExpired { device_id, .. }) => vec![named(*device_id)],
         Waiting::Account(Notice::AnsweredByOther {
@@ -508,8 +537,24 @@ fn notice_lines(input: &ViewInput<'_>, told: &Waiting) -> Vec<String> {
             vec![dbflux_i18n::t!("sync.told.approval_left", device = device)]
         }
         // The state says it for as long as it holds.
-        Waiting::Account(Notice::Revoked { .. }) => Vec::new(),
-    }
+        // The words have their own banner above, and the state says a
+        // revocation for as long as it holds.
+        Waiting::Account(Notice::Revoked { .. } | Notice::WordsSetByRevoked { .. }) => Vec::new(),
+    };
+
+    titles
+        .into_iter()
+        .map(|title| NoticeLine {
+            title,
+            detail: None,
+        })
+        .collect()
+}
+
+#[derive(PartialEq, Eq)]
+struct NoticeLine {
+    title: String,
+    detail: Option<String>,
 }
 
 /// The banners of what is to be told, one for each line that differs, and what
@@ -522,14 +567,20 @@ fn notice_banners(input: &ViewInput<'_>) -> (Vec<SyncBanner>, Vec<Vec<usize>>) {
         for line in notice_lines(input, waiting) {
             let held = banners
                 .iter()
-                .position(|banner| banner.title == line)
+                .position(|banner| banner.title == line.title && banner.detail == line.detail)
                 .and_then(|at| told.get_mut(at));
             match held {
                 Some(held) => held.push(index),
                 None => {
-                    let close = SyncAction::Dismiss(banners.len());
-                    let banner = SyncBanner::new(SyncTone::Warning, AppIcon::TriangleAlert, line);
-                    banners.push(banner.actions([close]));
+                    let at = banners.len();
+                    let mut banner =
+                        SyncBanner::new(SyncTone::Warning, AppIcon::TriangleAlert, line.title);
+                    // Only a member has words to change.
+                    let change = (line.detail.is_some() && input.state.account.is_some())
+                        .then_some(SyncAction::ChangeWords(at));
+                    banner.detail = line.detail;
+                    banners
+                        .push(banner.actions([SyncAction::Dismiss(at)].into_iter().chain(change)));
                     told.push(vec![index]);
                 }
             }
@@ -544,6 +595,7 @@ fn device_name(input: &ViewInput<'_>, device: DeviceId) -> String {
         .state
         .devices
         .iter()
+        .chain(input.departed)
         .find(|known| known.id == device)
         .and_then(|known| known.name.clone())
         .unwrap_or_else(|| short_id(device))

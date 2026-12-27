@@ -7787,6 +7787,7 @@ sync:
     continue: "Continue"
     close: "Close"
   state:
+    keyring_needed: "Sync needs a system keyring"
     not_synced: "Not synced on this device yet"
     restart: "Restart DBFlux."
     up_to_date: "Up to date"
@@ -7861,6 +7862,7 @@ sync:
     offline: "Sync offline"
     error: "Sync error"
   told:
+    words_set_by: "%{device} set them before it was revoked."
     added_meanwhile: "%{device} was added by the device you revoked. Revoke it if you do not recognize it."
     revocation_left: "%{device} may still be in the account: revoke it from another device."
     approval_left: "%{device} may be in your account. Revoke it from another device if you do not recognize it."
@@ -7880,7 +7882,7 @@ sync:
     same: "The same on both"
     conflicts: "Conflicts"
     conflicts_help_label: "Help: Conflicts"
-    conflicts_help: "Different on each side. Both copies stay: the query of this device gets another name, and the incoming snippet another prefix."
+    conflicts_help: "Different on each side. Both copies stay, and the one that is renamed keeps its content."
     conflict_column: "Conflict"
     account_column: "From your account"
     happens: "What happens"

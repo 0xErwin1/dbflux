@@ -68,6 +68,7 @@ fn differences() -> Vec<Difference> {
             collection: SyncCollection::SavedSqlQuery,
             here: "Monthly churn".to_owned(),
             account: "Monthly churn (desk-pc)".to_owned(),
+            here_becomes: "Monthly churn (thinkpad)".to_owned(),
         },
     ]
 }
@@ -780,8 +781,7 @@ fn the_help_of_the_conflicts_says_which_one_is_renamed(cx: &mut TestAppContext) 
     let shown = rig.text_of(&capture, "sync-conflicts-help-help-body");
     assert_eq!(
         shown,
-        "Different on each side. Both copies stay: the query of this device gets another name, \
-         and the incoming snippet another prefix."
+        "Different on each side. Both copies stay, and the one that is renamed keeps its content."
     );
 }
 
@@ -801,5 +801,27 @@ fn after_back_up_and_sync_the_section_says_that_it_works(cx: &mut TestAppContext
     assert!(
         rig.text_of(&capture, "sync-status")
             .starts_with("Up to date")
+    );
+}
+
+#[gpui::test]
+fn the_row_of_a_query_says_what_the_one_of_this_device_becomes(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = turned_on(&mut rig);
+    let both = Difference::Both {
+        collection: SyncCollection::SavedSqlQuery,
+        here: "Monthly churn".to_owned(),
+        account: "Monthly churn".to_owned(),
+        here_becomes: "Monthly churn (thinkpad)".to_owned(),
+    };
+    rig.flow(flow, view(1, 1, vec![both]));
+    rig.answer(flow, Answer::Done);
+
+    let shown = rig.text_of(&capture, "sync-conflict-table");
+    assert!(
+        shown
+            .contains("Saved query Monthly churn Monthly churn (thinkpad) Monthly churn both kept"),
+        "{shown}"
     );
 }

@@ -103,6 +103,11 @@ impl SyncSection {
                 None,
             ),
             SyncAction::CloseApproval => ("sync-close-approval".into(), "sync.action.close", None),
+            SyncAction::ChangeWords(index) => (
+                format!("sync-told-change-words-{index}").into(),
+                "sync.dialog.change_words",
+                None,
+            ),
         };
         let button = self
             .item_button(id, dbflux_i18n::t!(key), SyncItem::Act(action), cx)
@@ -111,7 +116,9 @@ impl SyncSection {
 
         match action {
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => button.icon_only(),
-            SyncAction::Continue(_) | SyncAction::Review => button.primary(),
+            SyncAction::Continue(_) | SyncAction::Review | SyncAction::ChangeWords(_) => {
+                button.primary()
+            }
             _ => button,
         }
     }

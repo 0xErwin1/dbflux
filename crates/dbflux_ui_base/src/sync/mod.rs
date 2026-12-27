@@ -101,6 +101,8 @@ pub struct SyncHandle {
     open: BTreeSet<RequestId>,
     held: Vec<dbflux_sync::Held>,
     waiting: VecDeque<Waiting>,
+    /// Devices that have left the list, to name them in what is still told.
+    departed: Vec<DeviceInfo>,
     #[cfg(any(test, feature = "test-support"))]
     sent: Vec<(RequestId, Request)>,
 }
@@ -127,6 +129,11 @@ impl SyncHandle {
     /// The request was sent and is not answered.
     pub fn is_open(&self, id: RequestId) -> bool {
         self.open.contains(&id)
+    }
+
+    /// Devices that left the list of the account in this run.
+    pub fn departed(&self) -> &[DeviceInfo] {
+        &self.departed
     }
 
     /// What waits for the person, which stays until it is closed.
@@ -206,6 +213,13 @@ impl SyncHandle {
                     |devices: &[DeviceInfo]| devices.iter().any(|known| known.id == *device);
                 !listed(before) || listed(&state.devices)
             });
+            let gone = self
+                .state
+                .devices
+                .iter()
+                .filter(|known| state.devices.iter().all(|held| held.id != known.id))
+                .cloned();
+            self.departed.extend(gone);
         }
         self.state = state;
     }
@@ -271,6 +285,7 @@ fn listen(app_state: Entity<AppStateEntity>, cx: &mut App) -> (Entity<SyncHandle
         open: BTreeSet::new(),
         held: Vec::new(),
         waiting: VecDeque::new(),
+        departed: Vec::new(),
         #[cfg(any(test, feature = "test-support"))]
         sent: Vec::new(),
     });

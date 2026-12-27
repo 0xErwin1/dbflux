@@ -986,6 +986,10 @@ pub(super) const SYNC_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistr
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),
             (
+                "sync-told-change-words-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
                 "sync-dismiss-*",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),

@@ -7183,6 +7183,7 @@ sync:
     continue: "Continuar"
     close: "Fechar"
   state:
+    keyring_needed: "A sincronização precisa de um chaveiro do sistema"
     not_synced: "Ainda não sincronizado neste dispositivo"
     restart: "Reinicie o DBFlux."
     up_to_date: "Atualizado"
@@ -7257,6 +7258,7 @@ sync:
     offline: "Sincronização offline"
     error: "Erro de sincronização"
   told:
+    words_set_by: "%{device} as definiu antes de ser revogado."
     added_meanwhile: "%{device} foi adicionado pelo dispositivo que você revogou. Revogue-o se não o reconhecer."
     revocation_left: "%{device} pode ainda estar na conta: revogue-o a partir de outro dispositivo."
     approval_left: "%{device} pode estar na sua conta. Revogue-o a partir de outro dispositivo se não o reconhecer."
@@ -7276,7 +7278,7 @@ sync:
     same: "Iguais nos dois"
     conflicts: "Conflitos"
     conflicts_help_label: "Ajuda: Conflitos"
-    conflicts_help: "Diferentes em cada lado. As duas cópias ficam: a consulta deste dispositivo recebe outro nome, e o snippet que chega, outro prefixo."
+    conflicts_help: "Diferentes em cada lado. As duas cópias ficam, e a que é renomeada mantém o conteúdo."
     conflict_column: "Conflito"
     account_column: "Da sua conta"
     happens: "O que acontece"

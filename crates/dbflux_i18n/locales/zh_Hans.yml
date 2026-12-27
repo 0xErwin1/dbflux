@@ -7785,6 +7785,7 @@ sync:
     continue: "继续"
     close: "关闭"
   state:
+    keyring_needed: "同步需要系统密钥环"
     not_synced: "尚未在此设备上同步"
     restart: "请重启 DBFlux。"
     up_to_date: "已是最新"
@@ -7859,6 +7860,7 @@ sync:
     offline: "同步离线"
     error: "同步错误"
   told:
+    words_set_by: "这些单词是 %{device} 在被撤销前设置的。"
     added_meanwhile: "%{device} 是被你撤销的设备添加的。如果你不认识它，请撤销。"
     revocation_left: "%{device} 可能仍在账户中：请从另一台设备撤销它。"
     approval_left: "%{device} 可能在你的账户中。如果你不认识它，请从另一台设备撤销。"
@@ -7878,7 +7880,7 @@ sync:
     same: "两边相同"
     conflicts: "冲突"
     conflicts_help_label: "帮助：冲突"
-    conflicts_help: "两边内容不同。两个副本都会保留：本设备的查询会改名，传入的代码片段会改用另一个前缀。"
+    conflicts_help: "两边内容不同。两个副本都会保留，改名的那个内容不变。"
     conflict_column: "冲突项"
     account_column: "来自你的账户"
     happens: "处理方式"

@@ -56,6 +56,7 @@ fn difference_cells(difference: &Difference, cx: &App) -> Vec<AnyElement> {
             collection,
             here,
             account,
+            here_becomes,
         } => {
             let kind = match collection {
                 SyncCollection::SavedSqlQuery => dbflux_i18n::t!("sync.dialog.saved_query"),
@@ -63,7 +64,7 @@ fn difference_cells(difference: &Difference, cx: &App) -> Vec<AnyElement> {
             };
             (
                 subject(kind, here.clone(), false),
-                name(here),
+                name(here_becomes),
                 name(account),
                 dbflux_i18n::t!("sync.dialog.both_kept"),
             )

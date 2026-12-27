@@ -15,6 +15,7 @@ use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_sync_client::{KeyRef, Keyring, KeyringError};
 use dbflux_sync_protocol::AccountId;
 use dbflux_ui_base::AppStateEntity;
+use dbflux_ui_base::keyboard_coverage::FrameCapture;
 use dbflux_ui_base::keymap::init_keymap;
 use dbflux_ui_base::sync::{AccountNotice, DeviceId, KindState, SyncDialog, SyncHandle};
 use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
@@ -539,7 +540,7 @@ fn the_keyboard_reaches_every_control(cx: &mut TestAppContext) {
 fn every_control_of_the_section_is_covered(cx: &mut TestAppContext) {
     use crate::keyboard_coverage::SETTINGS;
     use crate::settings::keyboard_tests::SYNC_SURFACE;
-    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+    use dbflux_ui_base::keyboard_coverage::Coverage;
 
     let mut rig = open(cx);
     let capture = FrameCapture::observe(rig.window);
@@ -792,5 +793,69 @@ fn the_portuguese_dialogs_cancel_in_portuguese(_cx: &mut TestAppContext) {
     assert_eq!(
         dbflux_i18n::t!("modals.confirm.cancel", locale = "pt_BR"),
         "Cancelar"
+    );
+}
+
+/// The words were set by the second device, which then left the account.
+fn words_of_a_revoked_device(rig: &mut Rig<'_>) {
+    rig.state(member(Status::UpToDate));
+    let mut without = member(Status::UpToDate);
+    without.devices.truncate(1);
+    rig.state(without);
+    rig.tell(SyncEvent::AccountNotices(vec![
+        AccountNotice::WordsSetByRevoked {
+            account_id: AccountId::new(uuid::Uuid::from_bytes([9; 16])),
+            device_id: device(2),
+        },
+    ]));
+}
+
+#[gpui::test]
+fn words_set_by_a_revoked_device_are_offered_to_be_changed(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    words_of_a_revoked_device(&mut rig);
+
+    let shown = rig.text_of(&capture, "sync-told-0");
+    assert!(shown.starts_with("Change the 24 words"), "{shown}");
+    assert!(
+        shown.contains("device-2 set them before it was revoked."),
+        "{shown}"
+    );
+
+    rig.click("sync-told-change-words-0");
+    rig.settle();
+    rig.assert_drawn(&["sync-dialog", "sync-words-input"], &[]);
+    rig.close_dialog();
+
+    // Closed, it is not told again.
+    rig.click("sync-dismiss-0");
+    rig.settle();
+    rig.assert_drawn(&[], &["sync-told-0"]);
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::NoticeShown(
+            AccountNotice::WordsSetByRevoked { .. }
+        ))
+    ));
+}
+
+#[gpui::test]
+fn the_banner_of_the_words_is_covered_by_the_keyboard(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use crate::settings::keyboard_tests::SYNC_SURFACE;
+    use dbflux_ui_base::keyboard_coverage::Coverage;
+
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    words_of_a_revoked_device(&mut rig);
+
+    let covered = Coverage::new(SETTINGS)
+        .with_surface(SYNC_SURFACE)
+        .assert_covered(&capture.frame(rig.window));
+
+    assert!(
+        covered.iter().any(|id| id == "sync-told-change-words-0"),
+        "{covered:?}"
     );
 }

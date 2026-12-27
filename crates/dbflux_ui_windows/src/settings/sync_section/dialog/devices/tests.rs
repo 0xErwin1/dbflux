@@ -611,21 +611,22 @@ fn join_that_fails<'a>(
     rig
 }
 
+/// Whether the worker has answered everything that was asked of it.
+fn all_answered(rig: &mut Rig<'_>) -> bool {
+    rig.window.update(|_, cx| {
+        let sync = rig.sync.read(cx);
+        sync.sent().iter().all(|(id, _)| !sync.is_open(*id))
+    })
+}
+
 fn join_after_trying_again(cx: &mut TestAppContext, failing: fn() -> Reply) {
     let (world, laptop, _words) = account();
     let mut rig = join_that_fails(cx, &world, failing);
-    let capture = FrameCapture::observe(rig.window);
 
     world.answer_instead(|_| None);
     rig.click("sync-primary");
-    rig.until("the code", |rig| {
-        assert!(
-            !rig.drawn("sync-dialog-banner")
-                || rig.text_of(&capture, "sync-primary") != "Try again",
-            "trying again failed"
-        );
-        rig.drawn("sync-join-code")
-    });
+    rig.until("an answer", all_answered);
+    rig.assert_drawn(&["sync-join-code"], &["sync-dialog-banner"]);
     rig.click("sync-copy-code");
     let code = rig
         .window
@@ -656,12 +657,7 @@ fn cancelling_after_a_second_failure_leaves_room_for_another_join(cx: &mut TestA
     let mut rig = join_that_fails(cx, &world, Reply::dropped);
 
     rig.click("sync-primary");
-    rig.until("the second failure", |rig| {
-        rig.window.update(|_, cx| {
-            let sync = rig.sync.read(cx);
-            sync.sent().iter().all(|(id, _)| !sync.is_open(*id))
-        })
-    });
+    rig.until("the second failure", all_answered);
     rig.click("sync-cancel");
     rig.settle();
 

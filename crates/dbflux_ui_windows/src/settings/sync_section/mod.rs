@@ -71,6 +71,8 @@ pub(super) struct SyncSection {
     /// This device became a member and the state does not say it yet.
     joined: bool,
     starting: Option<FirstSync>,
+    /// Turning sync on found no keyring to use.
+    needs_keyring: bool,
     /// What the last dialog was opened from, where the cursor goes back to.
     opener: Option<SyncItem>,
     /// Requests of this section with no answer yet.
@@ -97,6 +99,7 @@ impl SyncSection {
                 [
                     cx.observe_in(sync, window, |this, _, window, cx| {
                         this.joined &= this.state(cx).account.is_none();
+                        this.needs_keyring &= this.state(cx).account.is_none();
                         this.forget_shown_start(cx);
                         this.review_if_due(window, cx);
                         cx.notify();
@@ -119,6 +122,7 @@ impl SyncSection {
             joined: false,
             opener: None,
             starting: None,
+            needs_keyring: false,
             asked: BTreeSet::new(),
             content_focused: false,
             cursor: 0,
@@ -171,8 +175,16 @@ impl SyncSection {
     }
 
     fn view(&self, state: &SyncState, cx: &App) -> SectionView {
+        let departed = self
+            .sync
+            .as_ref()
+            .map(|sync| sync.read(cx).departed())
+            .unwrap_or_default();
+
         sync::section_view(&ViewInput {
             state,
+            departed,
+            needs_keyring: self.needs_keyring,
             notices: &self.told(cx),
             now: Local::now(),
             joined: self.joined,
@@ -360,6 +372,10 @@ impl SyncSection {
             cx.notify();
             return;
         }
+        if matches!(event, DialogEvent::NoKeyring) {
+            self.needs_keyring = true;
+            return;
+        }
         if matches!(event, DialogEvent::Synced) {
             if let Some(first) = &mut self.starting {
                 first.accepted = true;
@@ -436,6 +452,13 @@ impl SyncSection {
 
     fn run(&mut self, action: SyncAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
+            // With no account there is nothing to sync: the next try asks the
+            // keyring again.
+            SyncAction::CheckAgain if self.needs_keyring => {
+                self.needs_keyring = false;
+                cx.notify();
+            }
+            SyncAction::ChangeWords(_) => self.open_dialog(SyncDialog::ChangeWords, window, cx),
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => {
                 self.send(Request::SyncNow, cx);
             }
