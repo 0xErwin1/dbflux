@@ -55,6 +55,7 @@ fn copy(
         proxy: saved,
         declared: true,
         auth_profile: None,
+        managed_access: false,
     };
     normalize_with_inline_access(profile, entries, None, access, directories)
 }

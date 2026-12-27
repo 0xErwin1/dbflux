@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use dbflux_core::daemon_egress::listener_target;
 use dbflux_core::{
-    ConnectionProfile, DaemonEgressMode, DbError, EgressFailure, EgressPlan, EgressTransport,
-    ProvidedStream, StreamDialer, TransportKind, TransportRoute,
+    CancelToken, ConnectionProfile, DaemonEgressMode, DbError, EgressFailure, EgressPlan,
+    EgressTransport, ProvidedStream, StreamDialer, TransportKind, TransportRoute,
 };
 use dbflux_tunnel_core::{
     ForwardingConnection, Tunnel, TunnelConnector, adaptive_sleep, blocking_write_all,
@@ -81,9 +81,18 @@ impl EgressTransport for RelaxedTransports {
         profile: &ConnectionProfile,
         requester: &str,
     ) -> Result<EgressPlan, EgressFailure> {
+        self.plan_cancellable(profile, requester, &CancelToken::new())
+    }
+
+    fn plan_cancellable(
+        &self,
+        profile: &ConnectionProfile,
+        requester: &str,
+        cancel: &CancelToken,
+    ) -> Result<EgressPlan, EgressFailure> {
         let plan = self
             .0
-            .plan_in(DaemonEgressMode::Relaxed, profile, requester)?;
+            .plan_in(DaemonEgressMode::Relaxed, profile, requester, cancel)?;
         self.hand_over(plan)
     }
 }
@@ -114,6 +123,14 @@ impl StreamDialer for RelaxedDialer {
     fn requires_verified_tls(&self) -> bool {
         false
     }
+
+    fn failure(&self) -> Option<String> {
+        self.0.failure()
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
 }
 
 /// What a connection keeps alive when its driver opens its own sockets: the
@@ -139,6 +156,14 @@ impl StreamDialer for OwnSockets {
 
     fn driver_uses_own_sockets(&self) -> bool {
         true
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.hop.failure()
+    }
+
+    fn close(&self) {
+        self.hop.close();
     }
 }
 

@@ -233,4 +233,12 @@ impl StreamDialer for LeasedDialer {
     fn route(&self) -> TransportRoute {
         self.inner.route()
     }
+
+    fn failure(&self) -> Option<String> {
+        self.inner.failure()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
 }

@@ -70,6 +70,8 @@ pub(super) struct FakeDatabase {
     pub(super) own_connects: AtomicUsize,
     /// Set to make a connection the driver opens on its own fail.
     pub(super) refuse_own_connects: bool,
+    /// Set to make a connect over a stream wait for the far end to speak.
+    pub(super) stall_connect: bool,
     /// The port of each profile the driver was asked to connect on its own.
     pub(super) own_ports: Mutex<Vec<u16>>,
     /// Set to make the driver's cancel block until this is sent to or closed,
@@ -112,6 +114,7 @@ impl FakeDatabase {
             transported: Mutex::new(Vec::new()),
             own_connects: AtomicUsize::new(0),
             refuse_own_connects: false,
+            stall_connect: false,
             own_ports: Mutex::new(Vec::new()),
             cancel_gate: None,
         }
@@ -307,10 +310,8 @@ impl DbDriver for FakeDriver {
         // Dials the target the way a real driver would, so the hop is really
         // exercised: the bytes of the handshake travel the stream.
         let host = profile.config.single_dial_host().unwrap_or("db.internal");
-        let dialled = transport
-            .dial(host, 5432)
-            .map(drop)
-            .map_err(|error| error.to_string());
+        let stream = transport.dial(host, 5432);
+        let dialled = stream.as_ref().map(drop).map_err(|error| error.to_string());
         let failed = dialled.clone().err();
         self.database
             .transported
@@ -325,6 +326,17 @@ impl DbDriver for FakeDriver {
             });
         if let Some(reason) = failed {
             return Err(DbError::connection_failed(reason));
+        }
+        if self.database.stall_connect
+            && let Ok(mut stream) = stream
+        {
+            // Bounded, so a hop that is never ended fails the test instead of
+            // leaking the thread.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .expect("a read timeout");
+            let _ended = std::io::Read::read(&mut stream, &mut [0_u8; 1]);
+            return Err(DbError::connection_failed("the stream ended".to_string()));
         }
         Ok(Box::new(FakeConnection {
             database: Arc::clone(&self.database),
@@ -731,6 +743,12 @@ pub(super) struct ProfileSetup {
     pub(super) real_drivers: bool,
     /// How long an AWS SSO login waits for its code, when not the daemon's own.
     pub(super) sso_login_lifetime: Option<Duration>,
+    /// How long a driver has to connect over a hop, when not the daemon's own.
+    pub(super) driver_connect_limit: Option<Duration>,
+    /// The kernel's socket table the SSM hop reads, when not the real one.
+    pub(super) ssm_socket_table: Option<&'static str>,
+    /// How long an SSM tunnel has to come up, when not the daemon's own.
+    pub(super) ssm_ready_limit: Option<Duration>,
     /// An auth provider that replaces the daemon's one with the same id.
     pub(super) auth_provider: Option<Arc<dyn dbflux_core::auth::DynAuthProvider>>,
 }
@@ -796,6 +814,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "copy_auth_profile",
     "sso_login",
     "login_required",
+    "copy_managed_access",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -803,6 +822,9 @@ pub(super) struct Harness {
     pub(super) server: Arc<OperatorServer>,
     pub(super) database: Arc<FakeDatabase>,
     pub(super) profile_id: String,
+    /// What the daemon's shutdown ends its SSM tunnels with.
+    #[cfg(feature = "aws")]
+    pub(super) ssm_tunnels: Arc<crate::daemon::transport::ssm::SsmTunnels>,
     _scratch: tempfile::TempDir,
 }
 
@@ -1093,6 +1115,18 @@ impl Harness {
                 .and_then(|row| row.ca_pem.clone())
                 .map(String::into_bytes),
         );
+        #[cfg(feature = "aws")]
+        let transports = match setup.ssm_ready_limit {
+            Some(limit) => transports.with_ssm_ready_limit(limit),
+            None => transports,
+        };
+        #[cfg(feature = "aws")]
+        let transports = match setup.ssm_socket_table {
+            Some(table) => transports.with_ssm_socket_table(table),
+            None => transports,
+        };
+        #[cfg(feature = "aws")]
+        let ssm_tunnels = transports.ssm_tunnels();
         let transports: Arc<dyn dbflux_core::EgressTransport> = match setup.egress_mode {
             dbflux_core::DaemonEgressMode::Strict => Arc::new(transports),
             dbflux_core::DaemonEgressMode::Relaxed => {
@@ -1105,6 +1139,9 @@ impl Harness {
         let mut server =
             OperatorServer::new(state, store, DaemonLimits::new(8, Duration::from_secs(120)))
                 .with_egress_mode(setup.egress_mode);
+        if let Some(limit) = setup.driver_connect_limit {
+            server = server.with_driver_connect_limit(limit);
+        }
         if let Some(ttl) = setup.cursor_ttl {
             server = server.with_cursor_ttl(ttl);
         }
@@ -1125,6 +1162,8 @@ impl Harness {
             server,
             database,
             profile_id,
+            #[cfg(feature = "aws")]
+            ssm_tunnels,
             _scratch: scratch,
         }
     }

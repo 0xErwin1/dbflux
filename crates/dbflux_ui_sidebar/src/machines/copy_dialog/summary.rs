@@ -11,6 +11,9 @@ pub(super) fn travels_line(preview: &CopyPreview, auth_profile: Option<&str>) ->
     if preview.tunnel.is_some() {
         parts.push(dbflux_i18n::t!("machines.copy.travel.tunnel"));
     }
+    if preview.ssm {
+        parts.push(dbflux_i18n::t!("machines.copy.travel.ssm"));
+    }
     if preview.proxy.is_some() {
         parts.push(dbflux_i18n::t!("machines.copy.travel.proxy"));
     }

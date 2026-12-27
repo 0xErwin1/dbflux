@@ -64,6 +64,8 @@ pub struct OperatorServer {
     /// One token bucket per operator uid, shared by all of its connections:
     /// the request rate is the uid's, not a connection's (C11).
     pub(super) request_rates: Arc<StdMutex<UidRates>>,
+    /// How long a driver has to connect over a proxy or a tunnel.
+    pub(super) driver_connect_limit: Duration,
     /// How long a result cursor stays good after it is issued.
     pub(super) cursor_ttl: Duration,
     /// The bytes every session's retained results may take together.
@@ -111,6 +113,7 @@ impl OperatorServer {
             unlock_throttle: Arc::new(StdMutex::new(UnlockThrottle::default())),
             unlock_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_rates: Arc::new(StdMutex::new(UidRates::production())),
+            driver_connect_limit: dbflux_mcp_server::server::DRIVER_CONNECT_BUDGET,
             cursor_ttl: DEFAULT_CURSOR_TTL,
             retained_budget: RetainedBudget::new(RETAINED_BYTES_BUDGET, max_connections),
             confirmation_ttl: DEFAULT_CONFIRMATION_TTL,
@@ -166,6 +169,14 @@ impl OperatorServer {
         self
     }
 
+    /// The same server with another driver limit, for the test that waits it
+    /// out.
+    #[cfg(test)]
+    pub(super) fn with_driver_connect_limit(mut self, limit: Duration) -> Self {
+        self.driver_connect_limit = limit;
+        self
+    }
+
     /// The same server with another cursor lifetime, for the tests that wait
     /// one out.
     #[cfg(test)]
@@ -189,6 +200,7 @@ impl OperatorServer {
             unlock_throttle: Arc::clone(&self.unlock_throttle),
             unlock_gate: Arc::clone(&self.unlock_gate),
             request_rates: Arc::clone(&self.request_rates),
+            driver_connect_limit: self.driver_connect_limit,
             cursor_ttl: self.cursor_ttl,
             retained_budget: Arc::clone(&self.retained_budget),
             confirmation_ttl: self.confirmation_ttl,

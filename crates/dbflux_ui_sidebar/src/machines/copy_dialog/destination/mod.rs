@@ -70,6 +70,7 @@ pub(crate) struct Destination {
     pub(crate) ready: bool,
     /// Whether the machine takes an auth profile with a copy.
     pub(crate) takes_auth_profile: bool,
+    pub(crate) takes_managed_access: bool,
     pub(crate) action: Option<DestinationAction>,
 }
 
@@ -93,6 +94,7 @@ impl Destination {
             selectable: false,
             ready: false,
             takes_auth_profile: row.takes_auth_profile,
+            takes_managed_access: row.takes_managed_access,
             action: None,
         };
 

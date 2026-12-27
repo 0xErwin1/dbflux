@@ -850,6 +850,7 @@ fn declared(
         proxy,
         declared: true,
         auth_profile: None,
+        managed_access: false,
     }
 }
 

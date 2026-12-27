@@ -356,15 +356,15 @@ async fn a_disabled_auth_profile_is_refused() {
 }
 
 #[tokio::test]
-async fn managed_access_stays_refused() {
-    let Some(home) = isolated("managed_access_stays_refused") else {
+async fn managed_access_the_daemon_does_not_serve_stays_refused() {
+    let Some(home) = isolated("managed_access_the_daemon_does_not_serve_stays_refused") else {
         return;
     };
     sign_in(&home, VALID);
     let harness = sso_daemon().await;
     harness.server.state.profile_manager.write().await.profiles[0].access_kind =
         Some(AccessKind::Managed {
-            provider: "aws-ssm".to_string(),
+            provider: "other-tunnel".to_string(),
             params: Default::default(),
         });
     let mut peer = harness.full_peer().await;

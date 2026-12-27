@@ -13,11 +13,16 @@
 //!   password in the store. Whether the daemon can dial through it is the
 //!   connect path's decision (`egress`), never the copy's.
 //!
-//! Everything else a profile can reference — an auth profile, managed access —
-//! stays refused, and a carried profile the copied profile does not reference
+//! AWS SSM managed access travels with the auth profile its tunnel signs in
+//! with. Everything else a profile can reference stays refused, and a carried profile the copied profile does not reference
 //! is refused too, so nothing is stored that nothing uses.
 
-use dbflux_core::{AccessKind, ConnectionProfile, ProxyAuth, ProxyProfile, SshTunnelProfile};
+use std::collections::HashMap;
+
+use dbflux_core::{
+    AccessKind, ConnectionProfile, ProxyAuth, ProxyProfile, SSM_PROVIDER, SshTunnelProfile,
+    ValueRef, check_untrusted_ssm_access,
+};
 use dbflux_ipc::daemon_socket::error_code;
 use uuid::Uuid;
 
@@ -41,6 +46,9 @@ pub(crate) struct InlineAccess {
     /// The desktop id of the auth profile the copy carries, already checked to
     /// be one the daemon can write.
     pub auth_profile: Option<Uuid>,
+    /// Whether the client declared `copy_managed_access` and this build opens
+    /// SSM tunnels.
+    pub managed_access: bool,
 }
 
 /// Why a copy is refused: the code its reply carries and the reason it names.
@@ -69,6 +77,7 @@ pub(crate) struct CarriedAccess {
     ssh_tunnel: Option<SshTunnelProfile>,
     proxy: Option<ProxyProfile>,
     auth_profile: Option<Uuid>,
+    managed_access: bool,
 }
 
 /// The ids of the saved SSH tunnel profile the profile references, from its
@@ -151,7 +160,7 @@ pub(crate) fn match_carried_access(
             .into());
         }
     }
-    if access.auth_profile.is_some() && access.auth_profile != profile.auth_profile_id {
+    if access.auth_profile.is_some() && access.auth_profile != profile.selected_auth_profile_id() {
         return Err(
             "the copy carries an auth profile the profile does not reference; send the one the \
              profile uses, and only with it"
@@ -163,6 +172,7 @@ pub(crate) fn match_carried_access(
         ssh_tunnel: access.ssh_tunnel,
         proxy: access.proxy,
         auth_profile: access.auth_profile,
+        managed_access: access.managed_access,
     })
 }
 
@@ -173,7 +183,7 @@ pub(crate) fn refuse_cross_profile_references(
     carried: &CarriedAccess,
     declared: bool,
 ) -> Result<(), CopyRefusal> {
-    if let Some(auth) = profile.auth_profile_id
+    if let Some(auth) = profile.selected_auth_profile_id()
         && carried.auth_profile.is_none()
     {
         return Err(format!(
@@ -208,14 +218,87 @@ pub(crate) fn refuse_cross_profile_references(
     {
         return Err(not_carried("SSH tunnel", *tunnel, "ssh_tunnel_profile"));
     }
-    if let Some(AccessKind::Managed { .. }) = profile.access_kind {
+    check_managed_access(profile, carried)?;
+    Ok(())
+}
+
+/// Managed access is taken only as SSM, from a client that says it sends it,
+/// with the auth profile the tunnel signs in with and no other hop.
+fn check_managed_access(
+    profile: &ConnectionProfile,
+    carried: &CarriedAccess,
+) -> Result<(), CopyRefusal> {
+    let Some(AccessKind::Managed { provider, params }) = &profile.access_kind else {
+        return Ok(());
+    };
+    if !carried.managed_access || provider != SSM_PROVIDER {
         return Err(
             "the profile uses managed access, which the daemon does not serve"
                 .to_string()
                 .into(),
         );
     }
-    Ok(())
+    let own_auth = params
+        .get("auth_profile_id")
+        .and_then(|value| value.parse::<Uuid>().ok());
+    if carried.auth_profile.is_none()
+        || profile.auth_profile_id != carried.auth_profile
+        || own_auth != carried.auth_profile
+    {
+        return Err(
+            "the SSM tunnel and the connection must use the one auth profile the copy carries"
+                .to_string()
+                .into(),
+        );
+    }
+    if profile.proxy_profile_id.is_some()
+        || profile.config.ssh_tunnel().is_some()
+        || profile.config.ssh_tunnel_profile_id().is_some()
+    {
+        return Err(
+            "the profile names an SSM tunnel and another hop, and the daemon does not chain \
+             them; keep one of them"
+                .to_string()
+                .into(),
+        );
+    }
+    check_ssm_values(profile, params)
+}
+
+/// The values the tunnel will be started with: a literal value ref replaces
+/// the field it names when the connection resolves.
+fn check_ssm_values(
+    profile: &ConnectionProfile,
+    params: &HashMap<String, String>,
+) -> Result<(), CopyRefusal> {
+    let literal = |field: &str| match profile.value_refs.get(field) {
+        Some(ValueRef::Literal { value }) => Some(value.clone()),
+        _ => None,
+    };
+    let mut params = params.clone();
+    for (field, param) in [
+        ("ssm_instance_id", "instance_id"),
+        ("ssm_region", "region"),
+        ("ssm_remote_port", "remote_port"),
+    ] {
+        if let Some(value) = literal(field) {
+            params.insert(param.to_string(), value);
+        }
+    }
+    let invalid = |reason: String| CopyRefusal {
+        code: error_code::INVALID_PROFILE,
+        reason,
+        file_kind: None,
+    };
+    let configured = profile
+        .config
+        .single_dial_host()
+        .filter(|_| profile.config.host_port().is_some())
+        .ok_or_else(|| {
+            invalid("an SSM tunnel leads to one host, so use host and port fields".to_string())
+        })?;
+    let host = literal("host").unwrap_or_else(|| configured.to_string());
+    check_untrusted_ssm_access(&params, &host).map_err(|error| invalid(error.to_string()))
 }
 
 /// Replaces the reference to the saved SSH tunnel profile with the tunnel

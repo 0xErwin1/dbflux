@@ -10,7 +10,7 @@ mod process;
 
 use dbflux_core::DbError;
 
-pub use process::SsmTunnel;
+pub use process::{SsmTunnel, free_loopback_port, start_session_command};
 
 /// Factory that creates SSM tunnels with an optional AWS profile override.
 ///

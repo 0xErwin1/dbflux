@@ -130,7 +130,11 @@ impl OperatorServer {
         let schema = tokio::task::spawn_blocking(move || connection.schema().map_err(Box::new))
             .await
             .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
-            .map_err(|error| ChannelError::new(error_code::EXECUTION_FAILED, error.to_string()))?;
+            .map_err(|error| {
+                end_failed_hop(&session).unwrap_or_else(|| {
+                    ChannelError::new(error_code::EXECUTION_FAILED, error.to_string())
+                })
+            })?;
         Ok(schema)
     }
 
@@ -172,8 +176,10 @@ impl OperatorServer {
         }
     }
 
-    /// Whether an operation on the session may have to wait on AWS before it
-    /// can run: its connection is not open and its profile has an auth profile.
+    /// Whether an operation on the session may have to wait on AWS or on a hop
+    /// before it can run: its connection is not open and its profile has an
+    /// auth profile, a proxy or a tunnel. Such an operation runs beside the
+    /// connection's loop, so a cancel of it is read.
     pub(super) async fn may_wait_on_auth(&self, connection_id: u64, session_id: &str) -> bool {
         let Ok(session) = self.session_of(connection_id, session_id) else {
             return false;
@@ -183,7 +189,12 @@ impl OperatorServer {
         }
         self.profile_of_session(&session)
             .await
-            .is_ok_and(|profile| profile.auth_profile_id.is_some())
+            .is_ok_and(|profile| {
+                profile.selected_auth_profile_id().is_some()
+                    || profile.names_managed_access()
+                    || profile.names_a_proxy()
+                    || profile.names_an_ssh_tunnel()
+            })
     }
 
     pub(super) async fn close_session(
@@ -300,6 +311,12 @@ impl OperatorServer {
     ) -> Result<Arc<dyn Connection>, ChannelError> {
         let mut slot = session.connection.lock().await;
         if let Some(connection) = slot.as_ref() {
+            // The next use opens the tunnel again.
+            if let Some(reason) = hop_failure(session) {
+                slot.take();
+                drop_lease(session);
+                return Err(ChannelError::new(error_code::CONNECT_FAILED, reason));
+            }
             return Ok(Arc::clone(connection));
         }
         refuse_unavailable_egress(&self.state, profile, self.egress_mode)?;
@@ -311,6 +328,7 @@ impl OperatorServer {
             profile,
             &requester,
             &session.auth_wait,
+            self.driver_connect_limit,
         )
         .await?;
         *session
@@ -320,6 +338,35 @@ impl OperatorServer {
         *slot = Some(Arc::clone(&connection));
         Ok(connection)
     }
+}
+
+/// Why the hop of the session's connection ended, when it did.
+fn hop_failure(session: &OperatorSession) -> Option<String> {
+    session
+        .lease
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|hop| hop.failure())
+}
+
+fn drop_lease(session: &OperatorSession) {
+    session
+        .lease
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
+/// What a request that failed because its tunnel died answers, dropping the
+/// connection so the next request opens another one.
+pub(super) fn end_failed_hop(session: &OperatorSession) -> Option<ChannelError> {
+    let reason = hop_failure(session)?;
+    if let Ok(mut slot) = session.connection.try_lock() {
+        slot.take();
+        drop_lease(session);
+    }
+    Some(ChannelError::new(error_code::CONNECT_FAILED, reason))
 }
 
 /// Refuses a new session when its connection or its uid already holds the
@@ -400,6 +447,9 @@ pub(super) async fn close_session_connection(session: Arc<OperatorSession>) {
             if let Err(error) = connection.close() {
                 log::warn!("an operator session's connection did not close: {error}");
             }
+            // The hop ends with the connection, not with the session's last
+            // reference.
+            drop_lease(&session);
         } else {
             // A statement still holds a clone; its drop is what closes the
             // connection when the statement ends, and the daemon's own

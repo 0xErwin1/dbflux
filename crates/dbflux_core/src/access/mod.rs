@@ -131,6 +131,96 @@ impl SsmAccessParams {
             remote_port,
         })
     }
+
+    /// Refuses a value `aws ssm start-session` must not be given: a target that
+    /// is not an instance, a managed node or an ECS container, one that would read as an option,
+    /// and one the CLI would replace with the content of a local file.
+    pub fn check_cli_arguments(
+        instance_id: &str,
+        region: &str,
+        remote_host: &str,
+    ) -> Result<(), DbError> {
+        if !is_session_target(instance_id) {
+            return Err(DbError::InvalidProfile(
+                "AWS SSM access has an invalid instance ID: use an instance (i-…) or managed \
+                 node (mi-…) identifier"
+                    .to_string(),
+            ));
+        }
+        for (what, value) in [("region", region), ("remote host", remote_host)] {
+            let reads_a_file = ["file://", "fileb://"]
+                .iter()
+                .any(|prefix| value.starts_with(prefix));
+            if value.is_empty() || value.starts_with('-') || reads_a_file {
+                return Err(DbError::InvalidProfile(format!(
+                    "AWS SSM access has an invalid {what}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The identifiers AWS gives an EC2 instance and a managed node, the targets the
+/// connection form takes, and the `ecs:<cluster>_<task>_<runtime>` of a
+/// container, which a value source can give.
+fn is_session_target(value: &str) -> bool {
+    if let Some(container) = value.strip_prefix("ecs:") {
+        let parts: Vec<&str> = container.rsplitn(3, '_').collect();
+        return parts.len() == 3
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+            });
+    }
+
+    let is_id = |prefix: &str, lengths: &[usize]| {
+        value.strip_prefix(prefix).is_some_and(|id| {
+            lengths.contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+    };
+    is_id("i-", &[8, 17]) || is_id("mi-", &[17])
+}
+
+/// The provider id of AWS SSM managed access.
+pub const SSM_PROVIDER: &str = "aws-ssm";
+
+/// Checks the managed access of a connection that came from another computer:
+/// only the SSM fields, each holding only what its kind of value can, so none
+/// can read as an option or as more than one value.
+pub fn check_untrusted_ssm_access(
+    params: &HashMap<String, String>,
+    remote_host: &str,
+) -> Result<(), DbError> {
+    const FIELDS: [&str; 4] = ["instance_id", "region", "remote_port", "auth_profile_id"];
+
+    let refused = |what: &str| {
+        Err(DbError::InvalidProfile(format!(
+            "AWS SSM access has an invalid {what}"
+        )))
+    };
+    if params.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+        return refused("field");
+    }
+    let parsed = SsmAccessParams::from_params(params)?;
+    SsmAccessParams::check_cli_arguments(&parsed.instance_id, &parsed.region, remote_host)?;
+    let holds_only = |value: &str, allowed: &str| {
+        !value.is_empty()
+            && value.len() <= 256
+            && !value.starts_with('-')
+            && value
+                .chars()
+                .all(|next| next.is_ascii_alphanumeric() || allowed.contains(next))
+    };
+    if !holds_only(&parsed.region, "-") {
+        return refused("region");
+    }
+    if !holds_only(remote_host, "-_.:") {
+        return refused("remote host");
+    }
+    Ok(())
 }
 
 fn required_param<'a>(

@@ -225,6 +225,8 @@ struct Running {
     agent_policy: PeerPolicy,
     operator_policy: PeerPolicy,
     database: Option<PathBuf>,
+    #[cfg(feature = "aws")]
+    ssm_tunnels: std::sync::Arc<transport::ssm::SsmTunnels>,
 }
 
 /// Verifies the socket directory, binds or adopts both sockets, then opens
@@ -312,6 +314,8 @@ async fn start_serving(
     )
     .with_proxy_ca_pem(proxy_ca)
     .with_daemon_directories(directories.clone());
+    #[cfg(feature = "aws")]
+    let ssm_tunnels = transports.ssm_tunnels();
     // Files an earlier run materialized for its connections are gone with
     // those connections; whatever is left is stale and holds key material. A
     // directory the daemon cannot trust does not stop it: a connection that
@@ -349,6 +353,8 @@ async fn start_serving(
         agent_policy,
         operator_policy: settings.operator_policy(),
         database,
+        #[cfg(feature = "aws")]
+        ssm_tunnels,
     })
 }
 
@@ -411,10 +417,19 @@ impl Running {
                 eprintln!(
                     "dbflux-server: {signal} during the shutdown; stopping now without finishing it"
                 );
+                self.end_tunnels();
                 std::process::exit(EXIT_FORCED_STOP);
             }
             () = teardown => {}
         }
+        // A tunnel still starting, or held by work that did not stop, must not
+        // outlive the daemon.
+        self.end_tunnels();
+    }
+
+    fn end_tunnels(&self) {
+        #[cfg(feature = "aws")]
+        self.ssm_tunnels.close();
     }
 }
 

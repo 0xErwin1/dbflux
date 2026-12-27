@@ -13,6 +13,7 @@ use std::sync::Arc;
 use dbflux_core::{Connection, DatabaseInfo, DbError, DbSchemaInfo, TableInfo};
 use dbflux_ipc::daemon_socket::error_code;
 
+use super::sessions::end_failed_hop;
 use super::{ChannelError, OperatorServer};
 
 /// The longest database, schema or table name the daemon looks up. Real
@@ -84,7 +85,7 @@ impl OperatorServer {
         tokio::task::spawn_blocking(move || call(connection.as_ref()))
             .await
             .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
-            .map_err(schema_error)
+            .map_err(|error| end_failed_hop(&session).unwrap_or_else(|| schema_error(error)))
     }
 }
 

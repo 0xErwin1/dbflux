@@ -596,6 +596,7 @@ impl MachinesPanel {
                 };
                 let receives_copies = advertises(OperatorCapability::CopyProfile);
                 let takes_auth_profile = advertises(OperatorCapability::CopyAuthProfile);
+                let takes_managed_access = advertises(OperatorCapability::CopyManagedAccess);
                 let store = host
                     .as_ref()
                     .and_then(|host| host.store_view(record.id()))
@@ -603,6 +604,7 @@ impl MachinesPanel {
                 let row = MachineRow::new(record, link)
                     .with_copy_support(receives_copies)
                     .with_auth_profile_support(takes_auth_profile)
+                    .with_managed_access_support(takes_managed_access)
                     .with_store(store)
                     .with_profiles(profiles)
                     .with_listing_failure(self.listing_failures.get(record.id()).cloned());

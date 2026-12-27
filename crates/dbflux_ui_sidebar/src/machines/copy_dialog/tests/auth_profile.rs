@@ -14,6 +14,7 @@ use super::super::summary::travels_line;
 use super::*;
 
 const UNSUPPORTED: &str = "copy-machine-auth-profile-unsupported";
+const UNSUPPORTED_SSM: &str = "copy-machine-managed-access-unsupported";
 
 /// Reflects one auth profile, as a file-backed provider does.
 struct Reflecting {
@@ -179,7 +180,7 @@ fn another_auth_provider_is_still_refused(cx: &mut TestAppContext) {
 fn managed_access_is_still_refused_with_an_sso_auth_profile(cx: &mut TestAppContext) {
     let mut profile = postgres("db.example.com");
     profile.access_kind = Some(AccessKind::Managed {
-        provider: "aws-ssm".to_string(),
+        provider: "other-tunnel".to_string(),
         params: HashMap::new(),
     });
     let (opened, window) = open_bound(cx, profile, "aws-sso", ALL_CAPABILITIES.to_vec());
@@ -191,6 +192,58 @@ fn managed_access_is_still_refused_with_an_sso_auth_profile(cx: &mut TestAppCont
         let kinds: Vec<_> = loaded.preview.refusals.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, [dbflux_machine_link::ReferenceKind::ManagedAccess]);
     });
+    assert_nothing_is_sent(window, &opened);
+}
+
+fn through_ssm() -> ConnectionProfile {
+    let mut profile = postgres("db.internal");
+    profile.access_kind = Some(AccessKind::Managed {
+        provider: "aws-ssm".to_string(),
+        params: [
+            ("instance_id", "i-0123456789abcdef0"),
+            ("region", "us-east-1"),
+            ("remote_port", "5432"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect(),
+    });
+    profile
+}
+
+#[gpui::test]
+fn an_ssm_connection_travels_to_a_machine_that_opens_the_tunnel(cx: &mut TestAppContext) {
+    let (opened, window) = open_bound(cx, through_ssm(), "aws-sso", ALL_CAPABILITIES.to_vec());
+    let capture = FrameCapture::observe(window);
+
+    let ids = frame_ids(window, &capture);
+    assert!(!has(&ids, "copy-machine-blocked"), "{ids:?}");
+    assert!(!has(&ids, UNSUPPORTED_SSM), "{ids:?}");
+    opened.dialog.read_with(window, |dialog, _| {
+        let Load::Ready(loaded) = &dialog.load else {
+            panic!("not loaded");
+        };
+        assert_eq!(
+            travels_line(&loaded.preview, Some("corp-sso-dev")),
+            "Connection, password, SSM tunnel, auth profile corp-sso-dev"
+        );
+    });
+    opened.dialog.update(window, |dialog, cx| dialog.copy(cx));
+    wait_until(window, |_| sent_copy(&opened.machine).is_some());
+}
+
+#[gpui::test]
+fn an_ssm_connection_is_not_sent_to_a_server_that_cannot_open_the_tunnel(cx: &mut TestAppContext) {
+    let older = ALL_CAPABILITIES
+        .into_iter()
+        .filter(|capability| *capability != OperatorCapability::CopyManagedAccess)
+        .collect();
+    let (opened, window) = open_bound(cx, through_ssm(), "aws-sso", older);
+    let capture = FrameCapture::observe(window);
+
+    let ids = frame_ids(window, &capture);
+
+    assert!(has(&ids, UNSUPPORTED_SSM), "{ids:?}");
     assert_nothing_is_sent(window, &opened);
 }
 

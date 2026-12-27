@@ -140,10 +140,12 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # uids SO_PEERCRED reports, which would break the uid-to-client-id mapping the
 # whole agent identity rests on.
 
-# C11: no process can reach outside the daemon's own view of /proc, or see
-# other users' processes.
+# C11: the daemon sees no other user's processes in /proc. The rest of /proc
+# stays visible (ProcSubset=all): for an SSM tunnel the daemon reads the
+# kernel's table of listening sockets, under /proc/net, to check that the
+# tunnel's local port belongs to the programs it started.
 ProtectProc=invisible
-ProcSubset=pid
+ProcSubset=all
 
 # C11: a daemon bug cannot tune the kernel, load modules, read the kernel log,
 # change the clock or the host name, or write the control groups.

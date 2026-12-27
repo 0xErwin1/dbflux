@@ -128,6 +128,7 @@ struct ClientFeatures {
     copy_auth_profile: bool,
     sso_login: bool,
     login_required: bool,
+    copy_managed_access: bool,
 }
 
 impl ClientFeatures {
@@ -145,6 +146,7 @@ impl ClientFeatures {
             copy_auth_profile: capabilities.contains(&OperatorCapability::CopyAuthProfile),
             sso_login: capabilities.contains(&OperatorCapability::SsoLogin),
             login_required: capabilities.contains(&OperatorCapability::LoginRequired),
+            copy_managed_access: capabilities.contains(&OperatorCapability::CopyManagedAccess),
         }
     }
 }

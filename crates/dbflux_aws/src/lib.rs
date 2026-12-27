@@ -1,5 +1,6 @@
 mod accounts;
 mod auth;
+pub mod child_process;
 mod config;
 mod edit;
 pub mod egress;

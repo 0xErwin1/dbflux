@@ -53,7 +53,7 @@ use classify::{Rated, Refusal, ResultShape, Verdict, classify};
 
 use super::confirmation::{ConfirmationGate, ConfirmationOutcome, statement_digest};
 use super::policy::classification_rank;
-use super::sessions::{OperatorSession, SessionInFlight};
+use super::sessions::{OperatorSession, SessionInFlight, end_failed_hop};
 use super::statement::{GateSubject, Rating, page_size_of, run_query_with_handle};
 use super::tasks::run_after_cancellable_stage;
 use super::{
@@ -513,6 +513,16 @@ impl OperatorServer {
         let outcome = match ready {
             Ok(ready) => self.run_ready(&session, features, ready).await,
             Err(failure) => Err(failure),
+        };
+
+        // A request that failed because its tunnel died says so.
+        let failed = !matches!(
+            &outcome,
+            Ok(Answer { body, .. }) if !matches!(body, DriverResponseBody::Error(_))
+        );
+        let outcome = match failed.then(|| end_failed_hop(&session)).flatten() {
+            Some(failure) => Err(failure),
+            None => outcome,
         };
 
         let (failure_code, failure_message) = match &outcome {

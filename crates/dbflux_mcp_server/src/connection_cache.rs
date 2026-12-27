@@ -16,6 +16,9 @@ use dbflux_core::{
 pub struct CachedConnection {
     connection: Arc<dyn Connection>,
     _access_handle: Option<Box<dyn Any + Send + Sync>>,
+    /// The daemon's hop, which lasts as long as the connection whether or not
+    /// its driver keeps it.
+    hop: Option<Arc<dyn dbflux_core::StreamDialer>>,
 }
 
 impl CachedConnection {
@@ -26,7 +29,18 @@ impl CachedConnection {
         Self {
             connection,
             _access_handle: access_handle,
+            hop: None,
         }
+    }
+
+    pub fn with_hop(mut self, hop: Option<Arc<dyn dbflux_core::StreamDialer>>) -> Self {
+        self.hop = hop;
+        self
+    }
+
+    /// Why the connection's hop ended on its own, when it did.
+    pub fn hop_failure(&self) -> Option<String> {
+        self.hop.as_ref().and_then(|hop| hop.failure())
     }
 
     pub fn connection(&self) -> Arc<dyn Connection> {
@@ -387,6 +401,11 @@ impl ConnectionCache {
         self.inner
             .remove(&self.storage_key(connection_id))
             .is_some()
+    }
+
+    /// Removes one entry and hands it to the caller, to drop outside the lock.
+    pub fn take(&mut self, connection_id: &str) -> Option<Arc<CachedConnection>> {
+        self.inner.remove(&self.storage_key(connection_id))
     }
 
     /// Drains the base connection entry and all per-database variants.

@@ -109,6 +109,9 @@ pub enum TransportKind {
     /// An SSH tunnel to a pinned bastion. The bastion's own loopback is the
     /// one target C1' lets a driver reach without TLS.
     SshTunnel,
+    /// An AWS SSM port-forwarding session. TLS to the real target is always
+    /// verified, as behind a proxy.
+    SsmTunnel,
     /// An HTTP CONNECT or SOCKS5 proxy: the network hop after it is not
     /// ours, so TLS to the real target is always verified.
     Proxy,
@@ -153,6 +156,16 @@ pub trait StreamDialer: Send + Sync {
     fn driver_uses_own_sockets(&self) -> bool {
         false
     }
+
+    /// Why the hop ended on its own and carries no more streams, when it did.
+    fn failure(&self) -> Option<String> {
+        None
+    }
+
+    /// Ends the hop now, even while something still holds the dialer: for a
+    /// connect that failed or was given up. A hop that is only its streams has
+    /// nothing to end.
+    fn close(&self) {}
 }
 
 impl fmt::Debug for dyn StreamDialer {
@@ -217,6 +230,18 @@ pub trait EgressTransport: Send + Sync {
         profile: &crate::ConnectionProfile,
         requester: &str,
     ) -> Result<EgressPlan, EgressFailure>;
+
+    /// [`Self::plan`] for a caller that can give up: a hop that takes time to
+    /// open stops opening once `cancel` is cancelled.
+    fn plan_cancellable(
+        &self,
+        profile: &crate::ConnectionProfile,
+        requester: &str,
+        cancel: &crate::CancelToken,
+    ) -> Result<EgressPlan, EgressFailure> {
+        let _unused = cancel;
+        self.plan(profile, requester)
+    }
 }
 
 /// Where a process stands on hops: whether it opens them itself or hands
@@ -252,10 +277,14 @@ impl EgressMode {
         match self {
             Self::Local => Ok(None),
             Self::Daemon(Some(transport)) => Ok(Some(std::sync::Arc::clone(transport))),
-            Self::Daemon(None) if profile.names_a_proxy() || profile.names_an_ssh_tunnel() => {
+            Self::Daemon(None)
+                if profile.names_a_proxy()
+                    || profile.names_an_ssh_tunnel()
+                    || profile.names_managed_access() =>
+            {
                 Err(EgressFailure::Unverifiable(
-                    "this daemon has no egress transport, so a profile that goes through a proxy \
-                     or an SSH tunnel cannot be connected without a local listener"
+                    "this daemon has no egress transport, so a profile that goes through a proxy, \
+                     an SSH tunnel or an SSM tunnel cannot be connected"
                         .to_string(),
                 ))
             }

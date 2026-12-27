@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use dbflux_core::pipeline::{PipelineError, resolve_pipeline_secrets};
 use dbflux_core::{
-    AccessKind, CancelToken, CompositeValueResolver, Connection, ConnectionProfile, DbDriver,
-    DbError, EgressFailure, EgressPlan, ResolveContext, StreamDialer, ValueCache,
+    CancelToken, CompositeValueResolver, Connection, ConnectionProfile, DbDriver, DbError,
+    EgressFailure, EgressPlan, EgressTransport, ResolveContext, StreamDialer, ValueCache,
     resolve_profile_values,
 };
 use dbflux_ipc::daemon_socket::error_code;
+use dbflux_mcp_server::server::{CancelOnDrop, PendingHop, connect_with_deadline};
 use dbflux_mcp_server::state::ServerState;
 use secrecy::SecretString;
 
@@ -26,7 +27,7 @@ mod tests;
 /// An open connection and what it needs alive besides itself.
 pub(super) type OpenedConnection = (Arc<dyn Connection>, Option<Arc<dyn StreamDialer>>);
 
-/// What ends a connect's wait on AWS.
+/// What ends a connect's wait on AWS or on its hop.
 #[derive(Default)]
 pub(super) struct AuthWait {
     /// The attempt waiting now, for a cancel.
@@ -36,7 +37,7 @@ pub(super) struct AuthWait {
 }
 
 impl AuthWait {
-    /// Cancels the attempt waiting on AWS; `false` when none is.
+    /// Cancels the attempt that waits now; `false` when none is.
     pub(super) fn cancel(&self) -> bool {
         // Cancelled under the lock, so `run` cannot miss it once it has it.
         let mut attempt = lock_or_recover(&self.attempt);
@@ -45,6 +46,7 @@ impl AuthWait {
 
     pub(super) fn close(&self) {
         self.closing.cancel();
+        self.cancel();
     }
 
     /// Runs `check`, dropping it as soon as the wait is cancelled or closed.
@@ -63,21 +65,16 @@ impl AuthWait {
     }
 }
 
-/// Why a connection did not open: the hop could not be given a stream, or the
-/// driver failed once it had one.
-enum ConnectFailure {
-    Egress(EgressFailure),
-    Driver(Box<DbError>),
-}
-
 /// Connects one remote profile for an operator session. `requester` names the
-/// operator for the audit row of the profile's proxy or tunnel hop.
+/// operator for the audit row of the profile's proxy or tunnel hop, and
+/// `driver_limit` is how long the driver has to connect over one.
 pub(super) async fn connect_profile(
     state: &ServerState,
     store: &SecretStoreHandle,
     profile: &ConnectionProfile,
     requester: &str,
     auth_wait: &AuthWait,
+    driver_limit: Duration,
 ) -> Result<OpenedConnection, ChannelError> {
     let driver = state.driver_registry.get(&profile.driver_id()).cloned();
     let Some(driver) = driver else {
@@ -92,35 +89,27 @@ pub(super) async fn connect_profile(
         ));
     };
 
-    // One cancellation scope for the check of the auth profile and the
-    // authentication: both may wait.
-    let auth_stage = async {
-        state
-            .refuse_unusable_auth_profile(profile)
-            .await
-            .map_err(|error| ChannelError::new(error_code::INVALID_PROFILE, error))?;
-        refuse_managed_access(profile)?;
-        match profile.auth_profile_id {
-            Some(_) => authenticate(state, store, profile, driver.as_ref())
-                .await
-                .map(Some),
-            None => Ok(None),
-        }
-    };
-    let authenticated = if profile.auth_profile_id.is_some() {
-        auth_wait.run(auth_stage).await.ok_or_else(|| {
-            ChannelError::new(
-                error_code::CONNECT_FAILED,
-                "the connect was cancelled while it waited for AWS",
-            )
-        })??
-    } else {
-        auth_stage.await?
-    };
-    let (resolved, password) = match authenticated {
-        Some(values) => values,
-        None => resolve_values(state, store, profile).await?,
-    };
+    // The session is checked here, before any tunnel starts. One cancellation
+    // scope covers the check of the auth profile and the authentication: both
+    // may wait.
+    let (resolved, password) =
+        if profile.selected_auth_profile_id().is_some() || profile.names_managed_access() {
+            let auth_stage = async {
+                state
+                    .refuse_unusable_auth_profile(profile)
+                    .await
+                    .map_err(|error| ChannelError::new(error_code::INVALID_PROFILE, error))?;
+                authenticate(state, store, profile, driver.as_ref()).await
+            };
+            auth_wait.run(auth_stage).await.ok_or_else(|| {
+                ChannelError::new(
+                    error_code::CONNECT_FAILED,
+                    "the connect was cancelled while it waited for AWS",
+                )
+            })??
+        } else {
+            resolve_values(state, store, profile).await?
+        };
     let ssh_secret = tunnel_secret(store, profile)?;
     // A daemon that cannot plan a hop must not connect a profile that names
     // one: the driver would open the hop itself, as a listener (C6), or skip
@@ -130,27 +119,101 @@ pub(super) async fn connect_profile(
     })?;
     let requester = requester.to_string();
 
-    // The hop (an SSH session, a proxy's login) is opened here, off the async
-    // task, and the driver connects over the stream it provides: the daemon
-    // opens no listener for it (C6).
-    let connect = tokio::task::spawn_blocking(move || {
-        let plan = match &transport {
-            Some(transport) => transport
-                .plan(&resolved, &requester)
-                .map_err(ConnectFailure::Egress)?,
-            None => EgressPlan {
-                profile: resolved,
-                dialer: None,
-            },
-        };
-        // A relaxed hop may hand the driver a local port instead of a stream;
-        // the dialer is then what keeps that port open.
-        let lease = plan
+    let names_a_hop = resolved.names_a_proxy()
+        || resolved.names_an_ssh_tunnel()
+        || resolved.names_managed_access();
+    let request = Opening {
+        driver,
+        resolved,
+        password,
+        ssh_secret,
+        transport,
+        requester,
+    };
+    if !names_a_hop {
+        return open(request, None).await;
+    }
+    // A hop ends with whoever stops waiting for it: a cancel, a closed session
+    // or connection, a removed profile.
+    auth_wait
+        .run(open(request, Some(driver_limit)))
+        .await
+        .ok_or_else(|| {
+            ChannelError::new(
+                error_code::CONNECT_FAILED,
+                "the connect was cancelled while it was reaching the database",
+            )
+        })?
+}
+
+/// What a connect needs once its values are known.
+struct Opening {
+    driver: Arc<dyn DbDriver>,
+    resolved: ConnectionProfile,
+    password: Option<SecretString>,
+    ssh_secret: Option<SecretString>,
+    transport: Option<Arc<dyn EgressTransport>>,
+    requester: String,
+}
+
+/// Plans the hop and connects the driver over it. Dropping this ends the hop,
+/// by the same rule an agent's connect follows.
+async fn open(
+    request: Opening,
+    hop_limit: Option<Duration>,
+) -> Result<OpenedConnection, ChannelError> {
+    let Opening {
+        driver,
+        resolved,
+        password,
+        ssh_secret,
+        transport,
+        requester,
+    } = request;
+
+    // The hop (an SSH session, a proxy's login, an SSM session) is opened here,
+    // off the async task, and the driver connects over the stream it provides:
+    // the daemon opens no listener of its own for it (C6).
+    let cancel = CancelOnDrop(CancelToken::new());
+    let token = cancel.0.clone();
+    let planning = tokio::task::spawn_blocking(move || match &transport {
+        Some(transport) => transport.plan_cancellable(&resolved, &requester, &token),
+        None => Ok(EgressPlan {
+            profile: resolved,
+            dialer: None,
+        }),
+    });
+    let planned = match hop_limit {
+        Some(limit) => tokio::time::timeout(limit, planning).await.map_err(|_| {
+            ChannelError::new(
+                error_code::CONNECT_FAILED,
+                "opening the connection's tunnel or proxy timed out",
+            )
+        })?,
+        None => planning.await,
+    };
+    let plan = planned
+        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
+        .map_err(|failure| match failure {
+            EgressFailure::SecretsLocked(reason) => {
+                ChannelError::new(error_code::SECRETS_LOCKED, reason)
+            }
+            EgressFailure::Unverifiable(reason) => {
+                ChannelError::new(error_code::EGRESS_UNVERIFIABLE, reason)
+            }
+            EgressFailure::Failed(reason) => ChannelError::new(error_code::CONNECT_FAILED, reason),
+        })?;
+
+    // The session holds the hop for as long as its connection, whether or not
+    // the driver keeps it. A relaxed hop may hand the driver a local port
+    // instead of a stream; the dialer then keeps that port open.
+    let hop = PendingHop(plan.dialer.clone());
+    let driver_name = plan.profile.driver_id();
+    let connect = move || {
+        match plan
             .dialer
-            .as_ref()
-            .filter(|dialer| dialer.driver_uses_own_sockets())
-            .cloned();
-        match plan.dialer.filter(|_| lease.is_none()) {
+            .filter(|dialer| !dialer.driver_uses_own_sockets())
+        {
             Some(dialer) => {
                 driver.connect_with_transport(&plan.profile, password.as_ref(), None, dialer)
             }
@@ -158,41 +221,17 @@ pub(super) async fn connect_profile(
                 driver.connect_with_secrets(&plan.profile, password.as_ref(), ssh_secret.as_ref())
             }
         }
-        .map(|connection| (connection, lease))
-        .map_err(|error| ConnectFailure::Driver(Box::new(error)))
-    })
-    .await
-    .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
-    .map_err(|failure| match failure {
-        ConnectFailure::Egress(EgressFailure::SecretsLocked(reason)) => {
-            ChannelError::new(error_code::SECRETS_LOCKED, reason)
-        }
-        ConnectFailure::Egress(EgressFailure::Unverifiable(reason)) => {
-            ChannelError::new(error_code::EGRESS_UNVERIFIABLE, reason)
-        }
-        ConnectFailure::Egress(EgressFailure::Failed(reason)) => {
-            ChannelError::new(error_code::CONNECT_FAILED, reason)
-        }
-        ConnectFailure::Driver(error) => {
-            ChannelError::new(error_code::CONNECT_FAILED, error.to_string())
-        }
-    })?;
-
-    let (connection, lease) = connect;
-    Ok((Arc::from(connection), lease))
-}
-
-/// The driver would dial the database itself, around the tunnel the profile
-/// asks for.
-fn refuse_managed_access(profile: &ConnectionProfile) -> Result<(), ChannelError> {
-    if matches!(profile.access_kind, Some(AccessKind::Managed { .. })) {
-        return Err(ChannelError::new(
-            error_code::EGRESS_UNVERIFIABLE,
-            "this daemon does not open managed access (SSM) tunnels, so it does not connect \
-             this profile",
-        ));
+        .map_err(|error| error.to_string())
+    };
+    let connection = match hop_limit {
+        Some(limit) => connect_with_deadline(connect, limit, &driver_name).await,
+        None => tokio::task::spawn_blocking(connect)
+            .await
+            .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?,
     }
-    Ok(())
+    .map_err(|reason| ChannelError::new(error_code::CONNECT_FAILED, reason))?;
+
+    Ok((Arc::from(connection), hop.keep()))
 }
 
 /// The auth stage and the values of a profile that uses an auth profile,

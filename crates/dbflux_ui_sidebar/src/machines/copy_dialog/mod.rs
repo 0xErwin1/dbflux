@@ -315,6 +315,7 @@ impl CopyConnectionDialog {
             && !self.name_on_machine(cx).is_empty()
             && self.selected_destination(cx).is_some_and(|destination| {
                 destination.ready
+                    && !self.managed_access_unsupported(&destination)
                     && !self.auth_profile_unsupported(&destination)
                     && self.egress_refusal(&destination, cx).is_none()
             })
@@ -324,6 +325,12 @@ impl CopyConnectionDialog {
     fn auth_profile_unsupported(&self, destination: &Destination) -> bool {
         matches!(&self.load, Load::Ready(loaded) if loaded.auth.is_some())
             && !destination.takes_auth_profile
+    }
+
+    /// Whether an SSM connection would travel to a server that refuses it.
+    fn managed_access_unsupported(&self, destination: &Destination) -> bool {
+        matches!(&self.load, Load::Ready(loaded) if loaded.preview.ssm)
+            && !destination.takes_managed_access
     }
 
     /// Sends the copy. The machine's answer decides what the dialog shows.

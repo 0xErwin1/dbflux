@@ -132,6 +132,12 @@ pub(in crate::daemon::transport) fn fixture() -> Fixture {
             carried_root: CarriedRoot::at(scratch.path().join("carried")),
             directories: Default::default(),
             audit_sink: Some(sink),
+            #[cfg(feature = "aws")]
+            auth_profiles: Default::default(),
+            #[cfg(feature = "aws")]
+            ssm_tunnels: Default::default(),
+            #[cfg(feature = "aws")]
+            ssm_ready_limit: std::time::Duration::from_secs(30),
         },
         rows,
         proxy_id: proxy.id,
