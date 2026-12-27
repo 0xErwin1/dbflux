@@ -88,8 +88,12 @@ impl Engine {
         Ok(wanted
             .iter()
             .filter_map(|(device_id, record_id)| {
-                let info = self.names.get(record_id)?.info.clone()?;
-                Some((*device_id, info))
+                let seen = self.names.get(record_id)?;
+                // A request for another name may have pulled a newer version.
+                if seen.version != self.version_of(replica, *record_id) {
+                    return None;
+                }
+                Some((*device_id, seen.info.clone()?))
             })
             .collect())
     }
@@ -110,15 +114,20 @@ impl Engine {
             name: name.clone(),
             system,
         };
-        let seen = self.names.get(&record_id);
-        if seen.is_some_and(|seen| seen.info.as_ref() == Some(&wanted)) {
+        let base = self.version_of(replica, record_id);
+        let answered = self
+            .names
+            .get(&record_id)
+            .filter(|seen| seen.version == base);
+        // A record that the server did not answer is not known to differ.
+        if base > 0 && answered.is_none_or(|seen| seen.info.as_ref() == Some(&wanted)) {
             return Ok(());
         }
 
         let changes = [Change {
             header: header(DEVICE_INFO, &own.to_string())?,
             body: Some(wanted.encode()?),
-            base: self.version_of(replica, record_id),
+            base,
         }];
         let prepared = again_for_keys(|| self.records.prepare(replica, session, &changes))?;
         // What it refuses is for a later call, or is not to be written over.

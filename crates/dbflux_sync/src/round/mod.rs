@@ -373,10 +373,29 @@ impl<S: CopyStore> Run<'_, S> {
         self.tracking
             .choose(&self.space_id.to_string(), &[], None)?;
 
+        self.find_record_ids()
+    }
+
+    fn find_record_ids(&mut self) -> Result<(), RoundError> {
         let (choice_id, names) = find_records(self.records, self.replica, self.session)?;
         self.choice_id = Some(choice_id);
         self.name_records = names.values().copied().collect();
         *self.name_ids = names;
+
+        Ok(())
+    }
+
+    /// Finds the names again once a pull has brought a device that they were
+    /// not found for. Without one it asks the server nothing.
+    fn find_new_names(&mut self) -> Result<(), RoundError> {
+        let brought = self.replica.identity().is_some_and(|identity| {
+            identity
+                .active_devices()
+                .any(|device| !self.name_ids.contains_key(&device.device_id))
+        });
+        if brought {
+            self.find_record_ids()?;
+        }
 
         Ok(())
     }

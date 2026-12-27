@@ -102,11 +102,22 @@ fn record_of(world: &World, peer: &Peer, of: DeviceId) -> RecordId {
 
 /// The server no longer gives this record.
 fn keep_back(world: &World, record_id: RecordId) {
+    keep_back_for(world, record_id, usize::MAX);
+}
+
+/// The next `answers` requests for envelopes do not give this record.
+fn keep_back_for(world: &World, record_id: RecordId, answers: usize) {
     let kept = serde_json::json!(record_id);
+    let left = Mutex::new(answers);
     world.tamper_replies(move |request, reply| {
         if !request.path.ends_with("/envelopes/read") {
             return reply;
         }
+        let mut left = left.lock().expect("lock");
+        if *left == 0 {
+            return reply;
+        }
+        *left -= 1;
         let body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
         let given: Vec<_> = body["records"]
             .as_array()
@@ -554,4 +565,141 @@ fn after_a_round_the_names_cost_nothing_while_none_changed() {
     assert_eq!(second, (0, Vec::new()));
     named(&world, &mut phone, "Bag");
     assert_eq!(of_round(&world, &mut laptop)[&other], info("Bag", LINUX));
+}
+
+#[test]
+fn a_name_the_server_did_not_answer_is_not_written_over() {
+    let (world, mut laptop, mut phone) = two();
+    let own = id(&world, &phone);
+    named(&world, &mut phone, "Pocket");
+    restart(&world, &mut phone);
+    let commits = world.commit_bodies().len();
+    keep_back_for(&world, record_of(&world, &laptop, own), 1);
+
+    named(&world, &mut phone, "Pocket");
+
+    assert_eq!(world.commit_bodies().len(), commits);
+    assert_eq!(name_version(&world, &laptop, own), Some(1));
+    world.honest_again();
+    assert_eq!(names(&world, &mut laptop)[&own], info("Pocket", LINUX));
+}
+
+#[test]
+fn a_cached_name_the_feed_has_moved_past_is_left_out() {
+    let (world, mut laptop, mut phone) = two();
+    let (own, theirs) = (id(&world, &laptop), id(&world, &phone));
+    named(&world, &mut laptop, "Desk");
+    named(&world, &mut phone, "Pocket");
+    names(&world, &mut laptop);
+    named(&world, &mut laptop, "Study");
+    let mut replica = laptop.machine.replica(&world);
+    let mut session = laptop.machine.session(&world);
+    replica.pull(&mut session).expect("pull");
+    named(&world, &mut phone, "Bag");
+
+    // Asking for the changed name pulls, which brings the other change.
+    let seen = laptop
+        .engine
+        .names_of_round(&mut replica, &mut session)
+        .expect("names");
+
+    assert_eq!(seen.get(&own), Some(&info("Study", LINUX)));
+    assert_eq!(seen.get(&theirs), None);
+    let next = laptop.engine.names_of_round(&mut replica, &mut session);
+    assert_eq!(next.expect("names")[&theirs], info("Bag", LINUX));
+}
+
+#[test]
+fn a_deletion_that_a_full_space_keeps_open_counts_no_listed_name() {
+    let (world, mut laptop, phone) = with_a_name(FORMAT, Some(b"x".to_vec()));
+    let record_id = record_of(&world, &laptop, id(&world, &phone));
+    let mut replica = laptop.machine.replica(&world);
+    let mut session = laptop.machine.session(&world);
+    for (kind, choice) in [(SNIPPET, Choice::Off), (QUERY, Choice::OffAndDelete)] {
+        let tracking = &laptop.device.tracking;
+        laptop
+            .engine
+            .set_kind(&mut replica, &mut session, tracking, kind, choice)
+            .expect("set");
+    }
+    laptop
+        .device
+        .tracking
+        .apply(&RemoteBatch {
+            space_id: world.space_of().to_string(),
+            unread: vec![record_id.to_string()],
+            ..RemoteBatch::default()
+        })
+        .expect("apply");
+    world.limit_commits(Some(0));
+
+    let round = laptop.sync(&world);
+
+    assert!(round.space_full);
+    assert_eq!(laptop.unread(), Vec::<String>::new());
+    let kinds = laptop.engine.kinds(&laptop.device.tracking).expect("kinds");
+    assert_eq!(kinds[0].1, KindState::Deleting { left: 1 });
+}
+
+/// A device that joins the account and writes its name, which the server then
+/// keeps back.
+fn joins_unseen(world: &World, by: &Peer) -> (Peer, DeviceId) {
+    let mut tablet = Peer::of(world, join(world, &by.machine), "tablet");
+    named(world, &mut tablet, "Slate");
+    let theirs = id(world, &tablet);
+    keep_back(world, record_of(world, &tablet, theirs));
+
+    (tablet, theirs)
+}
+
+#[test]
+fn a_round_finds_the_name_of_a_device_that_joined_during_it() {
+    let (world, mut laptop, phone) = two();
+    let mut joined = None;
+
+    let round = run_meanwhile(&world, &mut laptop, nth(2, is_heads), || {
+        joined = Some(joins_unseen(&world, &phone));
+    })
+    .expect("round");
+
+    let (_tablet, theirs) = joined.expect("joined");
+    quiet(&round, &laptop, "joined");
+    world.honest_again();
+    assert_eq!(of_round(&world, &mut laptop)[&theirs], info("Slate", LINUX));
+}
+
+#[test]
+fn a_preview_finds_the_name_of_a_device_that_joined_during_it() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    phone.enable(&world);
+    phone.device.query("q1", "n", "one");
+    phone.sync(&world);
+    write_choice(&world, &phone, choice((true, 0), (true, 0)));
+    let Peer {
+        device,
+        machine,
+        engine,
+        ..
+    } = &mut laptop;
+    let tracking = &mut device.tracking;
+    let world_ref = &world;
+    let mut joined = None;
+
+    let preview = paused_while(
+        world_ref,
+        nth(2, is_heads),
+        || joined = Some(joins_unseen(&world, &phone)),
+        // Moved, as the database is only `Send`.
+        move |_| {
+            let mut replica = machine.replica(world_ref);
+            let mut session = machine.session(world_ref);
+            engine.preview(&mut replica, &mut session, tracking)
+        },
+    )
+    .expect("preview");
+
+    assert!(joined.is_some());
+    assert!(preview.unreadable.is_empty(), "{:?}", preview.unreadable);
 }

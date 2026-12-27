@@ -260,6 +260,7 @@ impl<S: CopyStore> Run<'_, S> {
 
         for _ in 0..pieces {
             let read = again_for_keys(|| self.records.read(self.replica, self.session, after))?;
+            self.find_new_names()?;
             for record in read.records {
                 feed.unread.remove(&record.record_id);
                 let wanted = off

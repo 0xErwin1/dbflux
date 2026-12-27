@@ -172,6 +172,7 @@ impl<S: CopyStore> Run<'_, S> {
             self.ask_choice()?;
         }
 
+        self.find_new_names()?;
         let (names, unread): (Vec<Unread>, Vec<Unread>) = unread
             .iter()
             .cloned()
