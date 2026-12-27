@@ -258,18 +258,21 @@ impl Runner {
         };
         let mut waiting = Vec::new();
 
-        // Before the rotation, which a revocation leaves due.
-        if let revoke::Pending::Revocation(mut revoking) = revoke::resumed(host.clone())?
-            && let Some(account) = &mut self.account
-        {
+        // Before the rotation, which a revocation leaves due. One decision can
+        // name several devices: the end of each saves the next.
+        while let revoke::Pending::Revocation(mut revoking) = revoke::resumed(host.clone())? {
+            let Some(account) = &mut self.account else {
+                break;
+            };
             match revoking.run(&mut account.replica, &mut account.session) {
-                Ok(_) => {}
+                Ok(done) => self.tell_added_since(&done),
                 // One the server refuses keeps no round back.
                 Err(error)
                     if waits_for_the_person(&error)
                         || matches!(error, FlowError::Api(ApiError::Refused(_))) =>
                 {
                     waiting.push(FlowKind::Revocation);
+                    break;
                 }
                 Err(error) => return Err(error.into()),
             }

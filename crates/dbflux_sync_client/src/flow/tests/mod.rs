@@ -380,6 +380,16 @@ pub(crate) fn stale_host(
     )
 }
 
+/// What is saved, without the notice that forgetting leaves.
+pub(crate) fn forgotten(host: &Host) -> Saved {
+    let mut saved = host.saved().unwrap();
+    saved
+        .notices
+        .retain(|notice| !matches!(notice, crate::Notice::LeftListed { .. }));
+
+    saved
+}
+
 /// A flow store whose save number `at` fails, before or after it wrote.
 pub(crate) struct Flaky {
     pub(crate) inner: Arc<MemoryFlows>,

@@ -28,7 +28,7 @@ fn turning_off(world: &World, machine: &Machine) -> Result<Leaving, FlowError> {
 fn assert_nothing_left(world: &World, machine: &Machine) {
     assert_eq!(machine.keyring.names(), Vec::<String>::new());
     assert_eq!(machine.copy.messages(), Messages::default());
-    assert_eq!(machine.host(world).saved().unwrap(), Saved::default());
+    assert_eq!(forgotten(&machine.host(world)), Saved::default());
 }
 
 /// Keys that of the devices only `machine` holds.
@@ -647,4 +647,99 @@ fn a_revocation_is_saved_once_and_kept_until_the_device_is_in_an_account_again()
     recovering.run(&revoked.copy).unwrap();
 
     assert_eq!(revoked.host(&world).saved().unwrap().notices(), []);
+}
+
+fn listed_notice(world: &World, machine: &Machine) -> Vec<Notice> {
+    let saved = machine.host(world).saved().unwrap();
+    let mut notices = saved.notices().to_vec();
+    notices.retain(|notice| matches!(notice, Notice::LeftListed { .. }));
+
+    notices
+}
+
+#[test]
+fn forgetting_says_that_the_device_stays_listed_until_another_revokes_it() {
+    let (world, laptop, phone, words) = with_phone();
+    let member = phone.member(&world);
+    let leaving = forget(phone.host(&world), &phone.copy).unwrap();
+    assert!(
+        listed_notice(&world, &phone).is_empty(),
+        "nothing was left yet"
+    );
+
+    leaving.finish(&phone.copy).unwrap();
+
+    assert_eq!(
+        listed_notice(&world, &phone),
+        [Notice::LeftListed {
+            account_id: member.account_id,
+            device_id: member.device_id,
+        }]
+    );
+    // The other device and the words go on as before.
+    laptop.pulled(&world);
+    assert_recovery_opens_all(&world, &words);
+}
+
+#[test]
+fn a_cut_while_forgetting_keeps_the_notice_and_a_cancel_takes_it_back() {
+    let (world, laptop, _) = account();
+    let leaving = forget(laptop.host(&world), &laptop.copy).unwrap();
+    laptop.keyring.fail_after(0, Fault::Locked);
+    leaving.finish(&laptop.copy).unwrap_err();
+    assert_eq!(listed_notice(&world, &laptop).len(), 1);
+    laptop.keyring.heal();
+
+    assert!(cancel(&laptop.host(&world)).unwrap());
+
+    assert!(listed_notice(&world, &laptop).is_empty());
+    let leaving = forget(laptop.host(&world), &laptop.copy).unwrap();
+    laptop.keyring.fail_after(0, Fault::Locked);
+    leaving.finish(&laptop.copy).unwrap_err();
+    laptop.keyring.heal();
+    resume(laptop.host(&world), &laptop.copy).unwrap();
+    assert_eq!(listed_notice(&world, &laptop).len(), 1);
+}
+
+#[test]
+fn leaving_in_order_or_after_a_revocation_leaves_no_such_notice() {
+    let (world, laptop, phone, _) = with_phone();
+    turning_off(&world, &laptop)
+        .unwrap()
+        .finish(&laptop.copy)
+        .unwrap();
+    assert!(listed_notice(&world, &laptop).is_empty());
+    drop(phone);
+
+    let (world, laptop, phone, _) = with_phone();
+    let target = id_of(&world, &phone);
+    run(&world, &laptop, &mut deciding(&world, &laptop, target)).unwrap();
+    phone.pulled(&world);
+    forget(phone.host(&world), &phone.copy)
+        .unwrap()
+        .finish(&phone.copy)
+        .unwrap();
+    assert!(listed_notice(&world, &phone).is_empty());
+}
+
+#[test]
+fn the_store_says_which_flow_that_joins_an_account_is_unfinished() {
+    let (world, laptop, _) = account();
+    assert_eq!(laptop.host(&world).saved().unwrap().enrolment(), None);
+    let new = Machine::default();
+    assert_eq!(new.host(&world).saved().unwrap().enrolment(), None);
+    let mut request = crate::flow::join::start(
+        new.host(&world),
+        DeviceName::new("tablet").unwrap(),
+        DeviceSystem::Linux,
+        Instant::now(),
+        &new.copy,
+    )
+    .unwrap();
+    request.send(Instant::now()).unwrap();
+
+    assert_eq!(
+        new.host(&world).saved().unwrap().enrolment(),
+        Some(crate::flow::Enrolment::Joining)
+    );
 }

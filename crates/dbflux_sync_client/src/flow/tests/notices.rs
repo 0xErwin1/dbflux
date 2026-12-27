@@ -231,13 +231,18 @@ fn leaving_the_account_keeps_what_was_not_shown() {
     approve::start(laptop.host(&world), &mut laptop.session(&world), &code)
         .map(|_| ())
         .unwrap_err();
-    let told = notices(&world, &laptop);
+    let mut told = notices(&world, &laptop);
+    let member = laptop.member(&world);
 
     leave::forget(laptop.host(&world), &laptop.copy)
         .unwrap()
         .finish(&laptop.copy)
         .unwrap();
 
+    told.push(Notice::LeftListed {
+        account_id: member.account_id,
+        device_id: member.device_id,
+    });
     assert_eq!(notices(&world, &laptop), told);
     // What was not shown belongs to no release channel and keeps none out.
     let nightly = Host::new(
@@ -377,7 +382,11 @@ fn leaving_drops_what_only_mattered_to_a_member() {
         .finish(&new.copy)
         .unwrap();
 
-    assert_eq!(notices(&world, &new), [dropped]);
+    let listed = Notice::LeftListed {
+        account_id,
+        device_id: done.member.device_id,
+    };
+    assert_eq!(notices(&world, &new), [dropped, listed]);
 }
 
 /// The record is replaced while this window adds its device.

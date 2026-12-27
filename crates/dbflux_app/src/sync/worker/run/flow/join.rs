@@ -1,6 +1,6 @@
 //! This device joins an account that another one approves.
 
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use dbflux_sync_client::flow::{
     Resumed,
@@ -25,11 +25,17 @@ impl Runner {
             let request = join::start(host, name, this_system(), now, &store)
                 .map_err(|error| runner.flow_failed(&error))?;
 
-            Ok(runner.send_join(id, Box::new(request)))
+            Ok(runner.send_join(id, Box::new(request), now))
         })
     }
 
-    pub(super) fn send_join(&mut self, id: RequestId, mut request: Box<JoinRequest>) -> Advanced {
+    /// `made` is when the request was made, from when its code lives.
+    pub(super) fn send_join(
+        &mut self,
+        id: RequestId,
+        mut request: Box<JoinRequest>,
+        made: Instant,
+    ) -> Advanced {
         let now = self.clock.now();
         if let Err(error) = request.send(now) {
             let answer = self.flow_failed(&error);
@@ -37,11 +43,11 @@ impl Runner {
                 return (None, self.drop_request(*request).and(Err(answer)));
             }
             self.show(id, FlowStep::Working);
-            return (Some(At::JoinSending(request)), Err(answer));
+            return (Some(At::JoinSending { request, made }), Err(answer));
         }
         let Some((code, check)) = request.codes() else {
             return (
-                Some(At::JoinSending(request)),
+                Some(At::JoinSending { request, made }),
                 Err(refused(Refused::NotNow)),
             );
         };
@@ -50,7 +56,8 @@ impl Runner {
             FlowStep::JoinCode {
                 code: code.into(),
                 check: Secret::new(check.to_string()),
-                until: SystemTime::now() + CODE_LIFETIME,
+                until: SystemTime::now()
+                    + CODE_LIFETIME.saturating_sub(now.saturating_duration_since(made)),
             },
         );
         self.schedule.poll_join(Some(now + POLL_EVERY));

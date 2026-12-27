@@ -17,7 +17,12 @@ impl Runner {
             return Err(refused(Refused::NoAccount));
         };
         let started = approve::start(account.host.clone(), &mut account.session, code.expose())
-            .map_err(|error| self.flow_failed(&error))?;
+            .map_err(|error| {
+                let answer = self.flow_failed(&error);
+                // It may have ended the approval that was saved.
+                self.look_again();
+                answer
+            })?;
 
         let (at, outcome) = match started {
             Approve::Compare(compare) => {
@@ -120,7 +125,10 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) fn may_be_in_account(&self, device: Option<dbflux_sync_protocol::DeviceId>) {
+    pub(in crate::sync::worker::run) fn may_be_in_account(
+        &self,
+        device: Option<dbflux_sync_protocol::DeviceId>,
+    ) {
         if let Some(device) = device {
             (self.config.events)(SyncEvent::MayBeInAccount(device));
         }

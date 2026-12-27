@@ -11,6 +11,7 @@ mod create;
 mod failures;
 mod first_sync;
 mod flows;
+mod interrupted;
 mod joining;
 mod kinds;
 mod naming;

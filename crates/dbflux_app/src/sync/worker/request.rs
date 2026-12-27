@@ -81,6 +81,8 @@ pub enum Request {
     },
     TurnOff {
         delete_local: bool,
+        /// Leaves without passing keys on, when the server cannot take them.
+        without_server: bool,
     },
     /// Opens a flow: what a first sync of the kinds that wait would do.
     Preview,

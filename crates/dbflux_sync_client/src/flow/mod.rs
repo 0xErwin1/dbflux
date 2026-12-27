@@ -148,6 +148,7 @@
 //! | Saved, at the entry | the decision, the entry's seq | maybe the revocation | Pulls: done if the chain has it, else signs again with new cutoffs |
 //! | The entry was refused | the decision, and the seq of an earlier unanswered one | nothing of this one | Signs again |
 //! | After the chain has it | the decision, or the rotation | revoked | One save forgets the decision and makes the rotation due. [`revoke::left_by`] says again what the device left |
+//! | Between two devices of one decision | the decision of the next one, and the rotation | the first revoked | That save put the next in its place: [`revoke::resumed`] gives it |
 //! | [`revoke::Revoking::close`], cut | the decision | maybe some wraps to the target | [`revoke::resumed`] gives it: cancel or run it again |
 //! | [`revoke::Revoking::close`], overtaken by a revocation of the target | the decision | revoked | [`revoke::resumed`] gives it: run it to its end |
 //! | [`revoke::Revoking::close`] | nothing, or the decision while an unanswered entry may still be stored | the wraps the target missed | The same |
@@ -565,6 +566,16 @@ impl Saved {
         self.holds() && self.origin.is_none()
     }
 
+    /// The unfinished flow that makes this device part of an account, if one is
+    /// saved.
+    pub fn enrolment(&self) -> Option<Enrolment> {
+        self.enrolling.as_ref().map(|flow| match flow {
+            Enrolling::Creating(_) => Enrolment::Creating,
+            Enrolling::Joining { .. } | Enrolling::Joined { .. } => Enrolment::Joining,
+            Enrolling::Recovering(_) => Enrolment::Recovering,
+        })
+    }
+
     /// The server the saved account or flow is on.
     pub fn origin(&self) -> Option<&Origin> {
         self.origin.as_ref()
@@ -607,6 +618,14 @@ impl Saved {
             .as_ref()
             .map(|approval| (approval.request_id, approval.device.device_id))
     }
+}
+
+/// What kind of flow that makes this device part of an account is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enrolment {
+    Creating,
+    Joining,
+    Recovering,
 }
 
 /// A flow that makes this device part of an account and did not end.

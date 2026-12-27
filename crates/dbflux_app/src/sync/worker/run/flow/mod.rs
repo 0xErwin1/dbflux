@@ -10,7 +10,7 @@ mod revoke;
 mod turn_off;
 mod words;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use dbflux_sync::{Preview, SyncStore};
 use dbflux_sync_client::flow::approve as client_approve;
@@ -20,10 +20,10 @@ use dbflux_sync_client::flow::join as client_join;
 use dbflux_sync_client::flow::recover as client_recover;
 use dbflux_sync_client::flow::revoke as client_revoke;
 use dbflux_sync_client::{
-    FlowError, FlowStore, Notice, OpenError, PullError, Remedy, StoreError,
-    flow::{self, create as client_create},
+    ApiError, FlowError, FlowStore, Notice, OpenError, PullError, Remedy, StoreError,
+    flow::{self, Enrolment, LostKey, create as client_create},
 };
-use dbflux_sync_protocol::{DeviceId, DeviceName};
+use dbflux_sync_protocol::DeviceName;
 
 use super::Runner;
 use crate::sync::worker::{
@@ -52,7 +52,10 @@ pub(super) enum At {
     CreateAsked(CheckWords<client_create::Creating>),
     Creating(Box<client_create::Creating>),
     /// The request did not reach the server.
-    JoinSending(Box<client_join::JoinRequest>),
+    JoinSending {
+        request: Box<client_join::JoinRequest>,
+        made: Instant,
+    },
     JoinWaiting(Box<client_join::JoinRequest>),
     JoinComparing(Box<client_join::CompareReply>),
     Joining(Box<client_join::Finishing>),
@@ -67,13 +70,8 @@ pub(super) enum At {
     Asking(Box<client_revoke::Asking>),
     Revoking {
         revoking: Box<client_revoke::Revoking>,
-        /// Devices to revoke after this one.
-        rest: Vec<DeviceId>,
-        /// How many keys the person was last asked about.
-        shown: Option<usize>,
-        /// The value was read again from what is saved, which does not say
-        /// which keys those were.
-        reloaded: bool,
+        /// The keys the person was last asked about.
+        shown: Option<Vec<LostKey>>,
     },
     /// Before any new word: this device does not hold every key.
     ChangeKeys(Box<client_change::LoseKeys>),
@@ -96,7 +94,7 @@ impl At {
             Self::CreateShown(_)
                 | Self::CreateAsked(_)
                 | Self::Creating(_)
-                | Self::JoinSending(_)
+                | Self::JoinSending { .. }
                 | Self::JoinWaiting(_)
                 | Self::JoinComparing(_)
                 | Self::Joining(_)
@@ -115,6 +113,15 @@ pub(super) fn failed(reason: Reason) -> Answer {
 
 /// Whether nothing is left to do with the value of a flow that gave `error`.
 pub(super) fn is_over(error: &FlowError) -> bool {
+    // An error of the server says nothing about the flow: a proxy gives them.
+    let of_the_server = matches!(
+        error,
+        FlowError::Api(ApiError::Server(_)) | FlowError::Pull(PullError::Api(ApiError::Server(_)))
+    );
+    if of_the_server {
+        return false;
+    }
+
     !matches!(
         error.remedy(),
         Remedy::TryAgain
@@ -156,7 +163,10 @@ impl Runner {
                 name,
             } => self.recover(id, &server, &email, &words, &name),
             Request::Revoke { device } => self.revoke(id, device),
-            Request::TurnOff { delete_local } => self.turn_off(delete_local),
+            Request::TurnOff {
+                delete_local,
+                without_server,
+            } => self.turn_off(delete_local, without_server),
             Request::ChangeWords {
                 words,
                 seen_by_others,
@@ -301,8 +311,14 @@ impl Runner {
             self.look_again();
             return Err(refused(Refused::AccountExists));
         }
-        if let Some(kind) = self.unfinished().first() {
-            return Err(refused(Refused::Unfinished(*kind)));
+        // Asked of the store: the state may not know of the last request yet.
+        if let Some(enrolment) = saved.enrolment() {
+            let kind = match enrolment {
+                Enrolment::Creating => FlowKind::Creating,
+                Enrolment::Joining => FlowKind::Joining,
+                Enrolment::Recovering => FlowKind::Recovering,
+            };
+            return Err(refused(Refused::Unfinished(kind)));
         }
 
         Ok(store)
@@ -316,12 +332,6 @@ impl Runner {
             Ok(None) => Err(refused(Refused::OtherProcess)),
             Err(fault) => Err(self.answer_fault(fault)),
         }
-    }
-
-    fn unfinished(&self) -> Vec<FlowKind> {
-        let shared = self.shared.lock().unwrap_or_else(|held| held.into_inner());
-
-        shared.unfinished.clone()
     }
 
     pub(super) fn answer_fault(&self, fault: Fault) -> Answer {
@@ -371,7 +381,9 @@ impl Runner {
                 self.create_with(id, creating, Some((email, invite)))
             }
             (At::Creating(creating), Step::TryAgain) => self.create_with(id, creating, None),
-            (At::JoinSending(request), Step::TryAgain) => self.send_join(id, request),
+            (At::JoinSending { request, made }, Step::TryAgain) => {
+                self.send_join(id, request, made)
+            }
             (At::JoinComparing(reply), Step::CodesMatch) => {
                 self.finish_join(id, Box::new(reply.codes_match()))
             }
@@ -387,21 +399,20 @@ impl Runner {
             (At::Asking(asking), Step::Revoke { wipe, also }) => {
                 self.decide_revocation(id, *asking, wipe, also)
             }
-            (At::Revoking { revoking, rest, .. }, Step::TryAgain) => {
-                self.run_revocation(id, revoking, rest, None)
+            (At::Revoking { revoking, .. }, Step::TryAgain) => {
+                self.run_revocation(id, revoking, None)
             }
             (
                 At::Revoking {
                     mut revoking,
-                    rest,
                     shown,
-                    reloaded,
                 },
                 Step::GiveUpKeys,
             ) => {
                 revoking.give_up();
-                // What was read again gives them up once it has found them.
-                self.run_revocation(id, revoking, rest, shown.filter(|_| reloaded))
+                // A value that was read again from what is saved does not know
+                // them until it has found them.
+                self.run_revocation(id, revoking, shown)
             }
             (At::ChangeKeys(lose), Step::GiveUpKeys) => self.give_up_before_the_words(id, *lose),
             (At::ChangeShown(shown), Step::WordsWritten) => self.new_words_written(id, shown),
@@ -427,19 +438,16 @@ impl Runner {
             return Err(refused(Refused::NotNow));
         };
         let outcome = match open.at {
-            At::Revoking {
-                revoking,
-                rest,
-                shown,
-                ..
-            } => {
-                let (at, outcome) = self.cancel_revocation(revoking, rest, shown);
+            At::Revoking { revoking, shown } => {
+                let (at, outcome) = self.cancel_revocation(revoking, shown);
                 self.keep(id, at);
                 return outcome;
             }
             At::CreateShown(_) | At::CreateAsked(_) => Ok(()),
             At::Creating(creating) => self.drop_creation(*creating),
-            At::JoinSending(request) | At::JoinWaiting(request) => self.drop_request(*request),
+            At::JoinSending { request, .. } | At::JoinWaiting(request) => {
+                self.drop_request(*request)
+            }
             At::JoinComparing(reply) => self.drop_reply(*reply),
             // Kept, if anything was saved: it can still go on.
             At::Joining(_) | At::Comparing(_) | At::Adding { .. } => Ok(()),

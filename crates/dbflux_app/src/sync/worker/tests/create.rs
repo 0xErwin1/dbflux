@@ -129,6 +129,7 @@ fn a_second_flow_and_a_step_out_of_place_are_refused() {
     assert_eq!(told.answer(), Answer::Refused(Refused::NotNow));
     let told = rig.ask(Request::TurnOff {
         delete_local: false,
+        without_server: false,
     });
     assert_eq!(told.answer(), Answer::Refused(Refused::FlowOpen));
 

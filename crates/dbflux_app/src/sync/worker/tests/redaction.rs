@@ -73,6 +73,36 @@ fn positions_of(step: &FlowStep) -> [usize; 3] {
     }
 }
 
+/// An approval, with a failure in the middle.
+fn approve_a_device(rig: &Rig, heard: &mut Heard, hidden: &mut Vec<String>) {
+    let newcomer = Machine::default();
+    let now = Instant::now();
+    let mut request = join::start(
+        newcomer.host(&rig.world),
+        DeviceName::new("thinkpad").expect("name"),
+        DeviceSystem::Linux,
+        now,
+        &MemoryStore::default(),
+    )
+    .expect("join");
+    request.send(now).expect("send");
+    let (code, check) = request.codes().expect("codes");
+    hidden.extend([code.to_string(), check.to_string()]);
+    let code = Secret::new(code.to_string());
+    let flow = heard.ask(rig, Request::Approve { code }).id;
+    rig.world.answer_instead(|request| {
+        (request.method == "PUT" && request.path.ends_with("/reply")).then(Reply::dropped)
+    });
+    heard.say(rig, flow, Step::CodesMatch);
+    rig.world.honest_again();
+    let told = heard.say(rig, flow, Step::TryAgain);
+    let FlowStep::Added { check, .. } = told.step(flow) else {
+        panic!("expected the new code");
+    };
+    hidden.push(check.expose().to_owned());
+    heard.ask(rig, Request::Cancel(flow));
+}
+
 #[test]
 fn no_word_code_or_invite_is_in_anything_told_kept_or_logged() {
     capture_the_log();
@@ -102,33 +132,7 @@ fn no_word_code_or_invite_is_in_anything_told_kept_or_logged() {
     heard.say(&rig, flow, Step::TryAgain);
     assert_eq!(rig.status(), Status::UpToDate);
 
-    // An approval, with a failure in the middle.
-    let newcomer = Machine::default();
-    let now = Instant::now();
-    let mut request = join::start(
-        newcomer.host(&rig.world),
-        DeviceName::new("thinkpad").expect("name"),
-        DeviceSystem::Linux,
-        now,
-        &MemoryStore::default(),
-    )
-    .expect("join");
-    request.send(now).expect("send");
-    let (code, check) = request.codes().expect("codes");
-    hidden.extend([code.to_string(), check.to_string()]);
-    let code = Secret::new(code.to_string());
-    let flow = heard.ask(&rig, Request::Approve { code }).id;
-    rig.world.answer_instead(|request| {
-        (request.method == "PUT" && request.path.ends_with("/reply")).then(Reply::dropped)
-    });
-    heard.say(&rig, flow, Step::CodesMatch);
-    rig.world.honest_again();
-    let told = heard.say(&rig, flow, Step::TryAgain);
-    let FlowStep::Added { check, .. } = told.step(flow) else {
-        panic!("expected the new code");
-    };
-    hidden.push(check.expose().to_owned());
-    heard.ask(&rig, Request::Cancel(flow));
+    approve_a_device(&rig, &mut heard, &mut hidden);
 
     // A change of the words.
     let told = heard.ask(
@@ -143,7 +147,13 @@ fn no_word_code_or_invite_is_in_anything_told_kept_or_logged() {
     let told = heard.say(&rig, flow, Step::WordsWritten);
     let answer = words_at(&new, positions_of(&told.step(flow)));
     heard.say(&rig, flow, Step::AskedWords(answer));
-    heard.ask(&rig, Request::TurnOff { delete_local: true });
+    heard.ask(
+        &rig,
+        Request::TurnOff {
+            delete_local: true,
+            without_server: false,
+        },
+    );
     assert_eq!(rig.status(), Status::Off);
 
     // A join and a recovery, from the same database.

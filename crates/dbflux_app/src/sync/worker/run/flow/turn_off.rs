@@ -7,13 +7,16 @@ use super::{Outcome, failed, refused};
 use crate::sync::worker::{
     answer::{Reason, Refused},
     run::{Runner, leave::Doomed},
-    state::StoppedReason,
+    state::{Status, StoppedReason},
 };
 
 impl Runner {
-    pub(super) fn turn_off(&mut self, delete_local: bool) -> Outcome {
+    pub(super) fn turn_off(&mut self, delete_local: bool, without_server: bool) -> Outcome {
         self.no_flow_is_open()?;
-        let (leaving, space_id) = self.pass_keys_on()?;
+        let (leaving, space_id) = match without_server {
+            true => self.forget()?,
+            false => self.pass_keys_on()?,
+        };
         let store = self.stores()?;
 
         let doomed = match delete_local {
@@ -35,7 +38,7 @@ impl Runner {
     }
 
     /// The orderly way, or without the server when the keys are gone, as
-    /// nothing else can be done then.
+    /// nothing else can be done then. The person can also choose the latter.
     fn pass_keys_on(&mut self) -> Result<(leave::Leaving, SpaceId), super::Answer> {
         match self.account_again() {
             Ok(()) => {
@@ -61,21 +64,29 @@ impl Runner {
     }
 
     fn forget(&mut self) -> Result<(leave::Leaving, SpaceId), super::Answer> {
+        // Nothing of sync is made for whoever has none.
+        if matches!(self.status(), Status::Off | Status::Revoked(_)) {
+            return Err(refused(Refused::NoAccount));
+        }
         let store = self.stores()?;
-        let origin = FlowStore::load(&store)
-            .map_err(|error| self.store_failed(error))?
+        let saved = FlowStore::load(&store).map_err(|error| self.store_failed(error))?;
+        let origin = saved
             .origin()
+            .filter(|_| saved.member().is_some())
             .cloned()
             .ok_or_else(|| refused(Refused::NoAccount))?;
         let host = self
             .host(&store, &origin)
             .map_err(|fault| self.answer_fault(fault))?;
-        let space_id = CopyStore::load(&store)
-            .map_err(|error| self.store_failed(error))?
-            .spaces
-            .into_keys()
-            .next()
-            .ok_or_else(|| failed(Reason::Stopped(StoppedReason::BadData)))?;
+        let space_id = match &self.account {
+            Some(account) => account.space_id,
+            None => CopyStore::load(&store)
+                .map_err(|error| self.store_failed(error))?
+                .spaces
+                .into_keys()
+                .next()
+                .ok_or_else(|| failed(Reason::Stopped(StoppedReason::BadData)))?,
+        };
 
         leave::forget(host, &store)
             .map(|leaving| (leaving, space_id))

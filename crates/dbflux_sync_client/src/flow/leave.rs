@@ -72,6 +72,8 @@ pub struct Leaving {
     /// Keys this device cannot open, and so did not pass on.
     pub unopened: Vec<LostKey>,
     pub unfinished: Unfinished,
+    /// Whether the person is to be told that this device stays listed.
+    tell_listed: bool,
     /// Who revoked this device and when, by the entry of the verified chain.
     /// The time is what its signer wrote. Only [`revoked`] gives it.
     pub revoked_by: Option<RevokedBy>,
@@ -113,6 +115,7 @@ pub fn turn_off<S: CopyStore>(
         only_words_left,
         unopened,
         unfinished,
+        tell_listed: false,
         revoked_by: None,
     })
 }
@@ -124,14 +127,18 @@ pub fn forget(host: Host, copy: &impl CopyStore) -> Result<Leaving, FlowError> {
     let member = saved.member.ok_or(FlowError::NotMember)?;
     let unfinished = Unfinished::of(&saved);
 
+    let revoked = revoked_in(copy, member.device_id);
+
     Ok(Leaving {
         host,
         member,
         wipe: false,
-        listed: listed(copy, member.device_id),
+        listed: (revoked == Some(false)).then_some(true),
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
+        // Also when the copy cannot be read: it is listed as far as anyone knows.
+        tell_listed: revoked != Some(true),
         revoked_by: None,
     })
 }
@@ -166,21 +173,20 @@ pub fn revoked<S: CopyStore>(host: Host, replica: &Replica<S>) -> Result<Leaving
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
+        tell_listed: false,
         revoked_by,
     })
 }
 
-/// Whether the copy still has this device in the list. What is read here is not
-/// verified, so it takes back a "listed" and never claims the opposite.
-fn listed(copy: &impl CopyStore, own: DeviceId) -> Option<bool> {
-    let Ok(messages) = copy.load() else {
-        return None;
-    };
-    let revoked = messages.identity.iter().any(|entry| {
-        matches!(&entry.op, IdentityOp::RevokeDevice { device_id, .. } if *device_id == own)
-    });
+/// Whether the copy says that this device was revoked, `None` if it cannot be
+/// read. What is read here is not verified, so it takes back a "listed" and
+/// never claims the opposite.
+fn revoked_in(copy: &impl CopyStore, own: DeviceId) -> Option<bool> {
+    let messages = copy.load().ok()?;
 
-    (!revoked).then_some(true)
+    Some(messages.identity.iter().any(|entry| {
+        matches!(&entry.op, IdentityOp::RevokeDevice { device_id, .. } if *device_id == own)
+    }))
 }
 
 /// Takes back a [`Leaving::finish`] that did not end. `false` if the keys are
@@ -207,6 +213,9 @@ pub fn cancel(host: &Host) -> Result<bool, FlowError> {
             return Err(FlowError::NotMember);
         }
         saved.leaving = false;
+        saved.notices.retain(|notice| {
+            !matches!(notice, Notice::LeftListed { device_id, .. } if *device_id == member.device_id)
+        });
         Ok(())
     })?;
 
@@ -275,6 +284,13 @@ impl Leaving {
                 return Err(FlowError::LeavingChanged);
             }
             saved.leaving = true;
+            // With the first save of the leaving, so that no cut loses it.
+            if self.tell_listed {
+                saved.tell(Notice::LeftListed {
+                    account_id: self.member.account_id,
+                    device_id: self.member.device_id,
+                });
+            }
             Ok(())
         })?;
 

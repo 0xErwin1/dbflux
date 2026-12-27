@@ -2,7 +2,10 @@
 
 use dbflux_sync_client::{
     FlowError,
-    flow::revoke::{self, Asking, Pending, Revoking},
+    flow::{
+        LostKey,
+        revoke::{self, Asking, Pending, Revoked, Revoking},
+    },
 };
 use dbflux_sync_protocol::DeviceId;
 
@@ -64,67 +67,70 @@ impl Runner {
         wipe: bool,
         also: Vec<DeviceId>,
     ) -> Advanced {
-        match asking.revoke(wipe) {
-            Ok(revoking) => self.run_revocation(id, Box::new(revoking), also, None),
+        match asking.revoke_then(wipe, also) {
+            Ok(revoking) => self.run_revocation(id, Box::new(revoking), None),
             Err(error) => (None, Err(self.flow_failed(&error))),
         }
     }
 
-    /// Runs `revoking` and then revokes `rest`, one at a time.
+    /// Runs `revoking` and then the devices that the decision has after it,
+    /// each saved by the end of the one before. `consented` are the keys the
+    /// person gave up, if this value may still have to find them.
     pub(super) fn run_revocation(
         &mut self,
         id: RequestId,
         mut revoking: Box<Revoking>,
-        mut rest: Vec<DeviceId>,
-        mut consented: Option<usize>,
+        mut consented: Option<Vec<LostKey>>,
     ) -> Advanced {
-        let kept = |revoking, rest, shown| {
-            Some(At::Revoking {
-                revoking,
-                rest,
-                shown,
-                reloaded: false,
-            })
-        };
+        let kept = |revoking, shown| Some(At::Revoking { revoking, shown });
         loop {
             if let Err(answer) = self.account_again() {
-                return (kept(revoking, rest, consented), Err(answer));
+                return (kept(revoking, consented), Err(answer));
             }
             let Some(account) = &mut self.account else {
                 let answer = failed(Reason::TryAgain);
-                return (kept(revoking, rest, consented), Err(answer));
+                return (kept(revoking, consented), Err(answer));
             };
+            let host = account.host.clone();
 
-            if let Err(error) = revoking.run(&mut account.replica, &mut account.session) {
-                let shown = match &error {
-                    FlowError::KeysNotHeld(keys) => Some(keys.len()),
-                    _ => None,
-                };
-                if shown.is_some() && shown == consented.take() {
-                    revoking.give_up();
-                    continue;
+            match revoking.run(&mut account.replica, &mut account.session) {
+                Ok(done) => self.tell_added_since(&done),
+                Err(error) => {
+                    let shown = match &error {
+                        FlowError::KeysNotHeld(keys) => Some(keys.clone()),
+                        _ => None,
+                    };
+                    let given_up = consented
+                        .take()
+                        .zip(shown.as_ref())
+                        .is_some_and(|(before, now)| same_keys(&before, now));
+                    if given_up {
+                        revoking.give_up();
+                        continue;
+                    }
+                    let answer = self.flow_failed(&error);
+                    if is_over(&error) {
+                        return (None, Err(answer));
+                    }
+                    let step = shown
+                        .as_ref()
+                        .map_or(FlowStep::Working, |keys| FlowStep::LoseKeys(keys.len()));
+                    self.show(id, step);
+                    return (kept(revoking, shown), Err(answer));
                 }
-                let answer = self.flow_failed(&error);
-                if is_over(&error) {
-                    return (None, Err(answer));
-                }
-                self.show(id, shown.map_or(FlowStep::Working, FlowStep::LoseKeys));
-                return (kept(revoking, rest, shown), Err(answer));
             }
 
-            if rest.is_empty() {
-                return (None, Ok(()));
+            match revoke::resumed(host) {
+                Ok(Pending::Revocation(next)) => revoking = next,
+                Ok(Pending::Nothing | Pending::Running) => return (None, Ok(())),
+                Err(error) => return (None, Err(self.flow_failed(&error))),
             }
-            let target = rest.remove(0);
-            let next = self.start_revocation(target).and_then(|asking| {
-                asking
-                    .revoke(revoking.wipe())
-                    .map_err(|error| self.flow_failed(&error))
-            });
-            match next {
-                Ok(next) => *revoking = next,
-                Err(answer) => return (None, Err(answer)),
-            }
+        }
+    }
+
+    pub(in crate::sync::worker::run) fn tell_added_since(&self, done: &Revoked) {
+        for device in &done.added_since {
+            self.may_be_in_account(Some(*device));
         }
     }
 
@@ -146,22 +152,14 @@ impl Runner {
     pub(super) fn cancel_revocation(
         &mut self,
         revoking: Box<Revoking>,
-        rest: Vec<DeviceId>,
-        shown: Option<usize>,
+        shown: Option<Vec<LostKey>>,
     ) -> Advanced {
-        let kept = |revoking, rest, reloaded| {
-            Some(At::Revoking {
-                revoking,
-                rest,
-                shown,
-                reloaded,
-            })
-        };
+        let kept = |revoking, shown| Some(At::Revoking { revoking, shown });
         if let Err(answer) = self.account_again() {
-            return (kept(revoking, rest, false), Err(answer));
+            return (kept(revoking, shown), Err(answer));
         }
         let Some(account) = &self.account else {
-            return (kept(revoking, rest, false), Err(failed(Reason::TryAgain)));
+            return (kept(revoking, shown), Err(failed(Reason::TryAgain)));
         };
         let host = account.host.clone();
 
@@ -170,7 +168,7 @@ impl Runner {
             Ok(false) => (None, Err(failed(Reason::StillRevoking))),
             // It used the value up; what is saved gives it again.
             Err(answer) => match revoke::resumed(host) {
-                Ok(Pending::Revocation(revoking)) => (kept(revoking, rest, true), Err(answer)),
+                Ok(Pending::Revocation(revoking)) => (kept(revoking, shown), Err(answer)),
                 _ => (None, Err(answer)),
             },
         }
@@ -191,7 +189,7 @@ impl Runner {
     pub(super) fn continue_revocation(&mut self, id: RequestId) -> Outcome {
         self.account_again()?;
         let revoking = self.resumed_revocation()?;
-        let (at, outcome) = self.run_revocation(id, revoking, Vec::new(), None);
+        let (at, outcome) = self.run_revocation(id, revoking, None);
         self.keep(id, at);
 
         outcome
@@ -206,4 +204,8 @@ impl Runner {
             false => Err(failed(Reason::StillRevoking)),
         }
     }
+}
+
+fn same_keys(one: &[LostKey], other: &[LostKey]) -> bool {
+    one.len() == other.len() && one.iter().all(|key| other.contains(key))
 }

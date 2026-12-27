@@ -8,7 +8,10 @@ use super::*;
 use crate::sync::worker::{FlowKind, Reason, Refused, StoppedReason};
 
 fn turn_off(rig: &Rig, delete_local: bool) -> Told {
-    rig.ask(Request::TurnOff { delete_local })
+    rig.ask(Request::TurnOff {
+        delete_local,
+        without_server: false,
+    })
 }
 
 fn items_changed(events: &[SyncEvent]) -> bool {
@@ -220,6 +223,7 @@ fn another_process_has_the_lock() {
         Request::Preview,
         Request::TurnOff {
             delete_local: false,
+            without_server: false,
         },
         Request::Discard(FlowKind::Creating),
     ];

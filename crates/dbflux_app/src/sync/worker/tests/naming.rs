@@ -94,6 +94,7 @@ fn the_typed_name_is_written_by_create_join_and_recover() {
     assert_eq!(name_of(&rig, first).as_deref(), Some("typed at create"));
     rig.ask(Request::TurnOff {
         delete_local: false,
+        without_server: false,
     });
 
     let told = rig.ask(Request::Recover {
@@ -239,4 +240,26 @@ fn a_name_that_cannot_be_written_is_no_failure_of_sync() {
     rig.world.honest_again();
     rig.sync_now();
     assert_eq!(named(&rig, &mut peer, device).as_deref(), Some("desk"));
+}
+
+#[test]
+fn a_name_that_cannot_be_written_is_not_tried_again_every_round() {
+    let (mut rig, _peer, _) = member();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&sent);
+    rig.world.answer_instead(move |request| {
+        (request.method == "POST" && request.path.ends_with("/commits")).then(|| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Reply::error(500, "server_error")
+        })
+    });
+    rig.start();
+    let first = sent.load(Ordering::SeqCst);
+    assert!(first > 0);
+
+    for _ in 0..5 {
+        rig.advance(secs(30));
+    }
+
+    assert_eq!(sent.load(Ordering::SeqCst), first);
 }

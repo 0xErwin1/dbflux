@@ -49,6 +49,12 @@ pub enum Notice {
         /// How many items the revocation ordered to delete here, by kind.
         deleted: BTreeMap<CollectionName, u64>,
     },
+    /// Sync was turned off without the server: `device_id`, which was this one,
+    /// stays in the list of the account until another device revokes it.
+    LeftListed {
+        account_id: AccountId,
+        device_id: DeviceId,
+    },
     /// Keys a recovery or a revocation left this device unable to open: what is
     /// under them stays closed to it until a device that holds them wraps them,
     /// if one is left.

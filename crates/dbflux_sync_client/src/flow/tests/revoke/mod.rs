@@ -3,6 +3,7 @@ mod cuts;
 mod hostile;
 mod late;
 mod left;
+mod several;
 mod windows;
 
 use std::sync::{Arc, Mutex};
@@ -148,6 +149,7 @@ fn a_revocation_is_in_the_chain_and_makes_a_rotation_due() {
             device_id: target,
             wipe: true,
             left: Left::default(),
+            added_since: Vec::new(),
             unopened: Vec::new(),
         }
     );
