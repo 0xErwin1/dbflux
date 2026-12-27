@@ -586,6 +586,46 @@ async fn requests_fail_while_the_machine_is_not_connected() {
     fixture.link.shutdown().await;
 }
 
+#[test]
+fn a_request_a_closed_connection_did_not_take_was_never_sent() {
+    assert_eq!(
+        never_sent(ClientError::Closed("gone".to_string())),
+        LinkError::NotConnected
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_machine_received_and_never_answered_is_not_reported_as_unsent() {
+    let fixture = start(vec![Step::Serve(Script::DeafAfterHello)]);
+    reaches(&fixture.link, LinkState::is_connected).await;
+    let (log, server) = fixture.connector.server(0);
+    let received = || {
+        log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ListProfiles))
+    };
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture.link.request_noticed(OperatorOp::ListProfiles),
+            async {
+                while !received() {
+                    tokio::task::yield_now().await;
+                }
+                server.abort();
+            }
+        )
+    })
+    .await
+    .expect("the request ends with the connection");
+
+    assert!(
+        matches!(result, Err(LinkError::Client(ClientError::Closed(_)))),
+        "{result:?}"
+    );
+    fixture.link.shutdown().await;
+}
+
 #[tokio::test]
 async fn shutting_down_during_the_backoff_ends_in_stopped() {
     let fixture = start(vec![Step::CannotStart("down")]);

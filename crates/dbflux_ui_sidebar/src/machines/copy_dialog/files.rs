@@ -9,7 +9,7 @@ use dbflux_machine_link::{CarriedFileRef, is_machine_path};
 use gpui::prelude::*;
 use gpui::{Context, Entity, FocusHandle, ScrollAnchor, ScrollHandle, Subscription, Window};
 
-use super::{CopyConnectionDialog, Load, Refusal};
+use super::{CopyConnectionDialog, Load, Refusal, preview_of};
 
 pub(super) struct FileControls {
     pub(super) kind: CarriedFileKind,
@@ -195,7 +195,7 @@ impl CopyConnectionDialog {
             return;
         }
         loaded.source.server_local_files = declared;
-        loaded.preview = loaded.source.preview();
+        loaded.preview = preview_of(&loaded.source, loaded.auth.as_ref());
         if matches!(self.refusal, Some((_, Refusal::File { .. }))) {
             self.refusal = None;
         }

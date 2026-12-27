@@ -72,11 +72,10 @@ fn gathered(profile: ConnectionProfile, keyring: Keyring, saved: bool) -> Gather
         tunnel_ref: None,
         proxy_ref: None,
         tunnel_host: None,
-        connection: None,
+        auth: None,
         source: CopySource {
             profile,
             driver_label: "PostgreSQL".to_string(),
-            server_version: None,
             auth_profile_name: None,
             ssh_tunnel: None,
             proxy: None,
@@ -119,7 +118,7 @@ fn a_password_saved_in_the_keyring_is_read_listed_and_sent_as_the_password_entry
     profile.save_password = true;
     let keyring = keyring_with(&[(profile.secret_ref(), "hunter2")]);
 
-    let (source, secrets, _) = gathered(profile, keyring, true).resolve();
+    let (source, _, secrets) = gathered(profile, keyring, true).resolve();
 
     assert!(source.has_password);
     assert!(source.preview().password, "the Password row is listed");
@@ -135,7 +134,7 @@ fn a_profile_that_saves_no_password_sends_none_and_lists_no_password_row() {
     profile.save_password = false;
     let keyring = keyring_with(&[(profile.secret_ref(), "left-over")]);
 
-    let (source, secrets, _) = gathered(profile, keyring, false).resolve();
+    let (source, _, secrets) = gathered(profile, keyring, false).resolve();
 
     assert!(!source.has_password);
     assert!(!source.preview().password);
@@ -147,7 +146,7 @@ fn a_password_typed_for_this_session_travels_when_nothing_is_saved() {
     let mut pending = gathered(postgres(), keyring_with(&[]), false);
     pending.remembered_password = Some(SecretString::from("session-value".to_string()));
 
-    let (source, secrets, _) = pending.resolve();
+    let (source, _, secrets) = pending.resolve();
 
     assert!(source.has_password);
     assert_eq!(
@@ -166,34 +165,13 @@ fn a_literal_password_value_travels_without_the_keyring() {
         },
     )]);
 
-    let (source, secrets, _) = gathered(profile, keyring_with(&[]), false).resolve();
+    let (source, _, secrets) = gathered(profile, keyring_with(&[]), false).resolve();
 
     assert!(source.has_password);
     assert_eq!(
         sent_fields(&source, secrets),
         [("password".to_string(), "literal-value".to_string())]
     );
-}
-
-#[test]
-fn the_version_is_the_first_number_of_whatever_the_server_answers() {
-    for (answer, version) in [
-        (
-            "PostgreSQL 16.2 (Debian 16.2-1) on x86_64-pc-linux-gnu",
-            "16.2",
-        ),
-        ("8.0.36", "8.0.36"),
-        ("redis_version:7.2.4", "7.2.4"),
-        ("Microsoft SQL Server 2022 (RTM) - 16.0.1000.6", "2022"),
-    ] {
-        assert_eq!(
-            extract_version(answer).as_deref(),
-            Some(version),
-            "{answer}"
-        );
-    }
-    assert_eq!(extract_version("unknown"), None);
-    assert_eq!(extract_version(""), None);
 }
 
 fn with_files(profile: &mut ConnectionProfile, files: &[(dbflux_core::CarriedFileKind, &str)]) {
@@ -229,7 +207,7 @@ fn the_files_a_connection_names_are_read_listed_and_sent_by_kind() {
         ],
     );
 
-    let (source, secrets, _) = gathered(profile, keyring_with(&[]), false).resolve();
+    let (source, _, secrets) = gathered(profile, keyring_with(&[]), false).resolve();
 
     assert!(source.file_problems.is_empty());
     let preview = source.preview();
@@ -264,7 +242,7 @@ fn a_file_that_cannot_be_read_blocks_the_copy_and_no_other_file_is_kept() {
         ],
     );
 
-    let (source, secrets, _) = gathered(profile, keyring_with(&[]), false).resolve();
+    let (source, _, secrets) = gathered(profile, keyring_with(&[]), false).resolve();
 
     assert_eq!(source.file_problems.len(), 1);
     assert!(!source.preview().can_copy());
@@ -274,111 +252,4 @@ fn a_file_that_cannot_be_read_blocks_the_copy_and_no_other_file_is_kept() {
         [CarriedFileKind::TlsRootCa],
         "kept for a switch to the machine's own file"
     );
-}
-
-struct VersionConnection {
-    metadata: dbflux_core::DriverMetadata,
-    unaudited_on: Option<&'static str>,
-}
-
-impl dbflux_core::Connection for VersionConnection {
-    fn metadata(&self) -> &dbflux_core::DriverMetadata {
-        &self.metadata
-    }
-
-    fn ping(&self) -> Result<(), dbflux_core::DbError> {
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<(), dbflux_core::DbError> {
-        Ok(())
-    }
-
-    fn execute(
-        &self,
-        _request: &dbflux_core::QueryRequest,
-    ) -> Result<dbflux_core::QueryResult, dbflux_core::DbError> {
-        let mut result = dbflux_core::QueryResult::empty();
-        result.rows = vec![vec![dbflux_core::Value::Text(
-            "PostgreSQL 16.2 (Debian)".to_string(),
-        )]];
-        if let Some(machine) = self.unaudited_on {
-            result.set_audit_gap(Some(dbflux_core::AuditGap {
-                machine: machine.to_string(),
-                detail: "not written".to_string(),
-            }));
-        }
-        Ok(result)
-    }
-
-    fn cancel(&self, _handle: &dbflux_core::QueryHandle) -> Result<(), dbflux_core::DbError> {
-        Ok(())
-    }
-
-    fn schema(&self) -> Result<dbflux_core::SchemaSnapshot, dbflux_core::DbError> {
-        Ok(dbflux_core::SchemaSnapshot::default())
-    }
-
-    fn kind(&self) -> dbflux_core::DbKind {
-        dbflux_core::DbKind::Postgres
-    }
-
-    fn schema_loading_strategy(&self) -> dbflux_core::SchemaLoadingStrategy {
-        dbflux_core::SchemaLoadingStrategy::SingleDatabase
-    }
-
-    fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
-        &dbflux_core::DefaultSqlDialect
-    }
-
-    fn version_query(&self) -> Result<&'static str, dbflux_core::DbError> {
-        Ok("SELECT version()")
-    }
-}
-
-fn version_connection(unaudited_on: Option<&'static str>) -> VersionConnection {
-    VersionConnection {
-        metadata: dbflux_core::DriverMetadataBuilder::new(
-            "postgres",
-            "PostgreSQL",
-            dbflux_core::DatabaseCategory::Relational,
-            dbflux_core::QueryLanguage::Sql,
-        )
-        .build(),
-        unaudited_on,
-    }
-}
-
-#[test]
-fn a_version_read_a_machine_could_not_audit_hands_the_gap_back_with_the_version() {
-    let (version, gap) = read_server_version(&version_connection(Some("vps-agents")));
-
-    assert_eq!(version.as_deref(), Some("16.2"));
-    assert_eq!(
-        gap,
-        Some(dbflux_core::AuditGap {
-            machine: "vps-agents".to_string(),
-            detail: "not written".to_string(),
-        })
-    );
-}
-
-#[test]
-fn an_audited_version_read_hands_back_no_gap() {
-    let (version, gap) = read_server_version(&version_connection(None));
-
-    assert_eq!(version.as_deref(), Some("16.2"));
-    assert_eq!(gap, None);
-}
-
-#[test]
-fn the_gap_of_the_version_read_travels_with_what_the_copy_gathered() {
-    let mut pending = gathered(postgres(), keyring_with(&[]), false);
-    pending.connection = Some(Arc::new(version_connection(Some("vps-agents"))));
-
-    let (source, _carried, gaps) = pending.resolve();
-
-    assert_eq!(source.server_version.as_deref(), Some("16.2"));
-    assert_eq!(gaps.len(), 1);
-    assert_eq!(gaps[0].machine, "vps-agents");
 }

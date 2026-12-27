@@ -221,6 +221,9 @@ pub(crate) struct MachineRow {
     /// Whether the machine takes copies of connections: false for a connected
     /// server that does not advertise `copy_profile`.
     pub(crate) receives_copies: bool,
+    /// Whether a copy can take an auth profile with it: false for a connected
+    /// server that does not advertise `copy_auth_profile`.
+    pub(crate) takes_auth_profile: bool,
 }
 
 impl MachineRow {
@@ -247,6 +250,7 @@ impl MachineRow {
             listing_failure: None,
             store: None,
             receives_copies: true,
+            takes_auth_profile: true,
         }
     }
 
@@ -257,6 +261,11 @@ impl MachineRow {
 
     pub(crate) fn with_copy_support(mut self, receives_copies: bool) -> Self {
         self.receives_copies = receives_copies;
+        self
+    }
+
+    pub(crate) fn with_auth_profile_support(mut self, takes_auth_profile: bool) -> Self {
+        self.takes_auth_profile = takes_auth_profile;
         self
     }
 

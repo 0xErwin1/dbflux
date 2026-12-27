@@ -921,3 +921,14 @@ fn a_hello_reply_names_the_egress_mode_and_an_unknown_one_reads_as_none() {
     );
     assert_eq!(parsed(r#","egress_mode":"open""#), None);
 }
+
+#[tokio::test]
+async fn a_request_on_a_closed_connection_is_never_written() {
+    let (result, _log) = connect(Script::DropAfterHello).await;
+    let (client, _) = connected(result);
+    let reason = client.closed().await;
+
+    let error = client.send_request(OperatorOp::ListProfiles).await.err();
+
+    assert_eq!(error, Some(ClientError::Closed(reason)));
+}

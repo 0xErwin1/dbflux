@@ -91,6 +91,10 @@ mod placing {
             self.desktop_id
         }
 
+        pub(in super::super) fn desktop_name(&self) -> &str {
+            &self.desktop_name
+        }
+
         /// Refuses, before anything is written, a connection one of whose
         /// settings names another AWS profile than the one it carries.
         pub(in super::super) fn check_settings(
@@ -393,6 +397,10 @@ mod unsupported {
 
     impl AuthPlacement {
         pub(in super::super) fn desktop_id(&self) -> Uuid {
+            match *self {}
+        }
+
+        pub(in super::super) fn desktop_name(&self) -> &str {
             match *self {}
         }
 

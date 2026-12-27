@@ -230,6 +230,41 @@ pub(crate) fn statement_event(
     event
 }
 
+/// One operator asking to copy a profile, written before anything of the copy
+/// is. It names ids and the auth profile only: no address, account or
+/// credential.
+pub(crate) fn copy_requested_event(
+    uid: u32,
+    source_profile_id: &str,
+    new_profile_id: &str,
+    auth_profile: Option<&str>,
+) -> EventRecord {
+    let auth_note = auth_profile
+        .map(|name| format!(" with AWS auth profile '{name}'"))
+        .unwrap_or_default();
+    EventRecord::config(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Info,
+        EventOutcome::Success,
+        format!(
+            "Operator uid {uid} asked to copy profile {source_profile_id} from the desktop as \
+             {new_profile_id}{auth_note}"
+        ),
+        "connection_profile",
+        new_profile_id,
+    )
+    .with_action("operator_copy_profile_requested")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_details_json(
+        serde_json::json!({
+            "source_profile_id": source_profile_id,
+            "new_profile_id": new_profile_id,
+        })
+        .to_string(),
+    )
+}
+
 /// One profile copied from the desktop by an operator.
 pub(crate) fn copy_event(
     uid: u32,
@@ -283,9 +318,13 @@ pub(crate) fn copy_event(
 
 /// One refused copy: the normalization or the batch validation refused the
 /// profile as it stood, with the channel code the refusal answers with.
+///
+/// `new_profile_id` is the id its request row names, for a copy that failed
+/// after that row was written.
 pub(crate) fn copy_refused_event(
     uid: u32,
     source_profile_id: &str,
+    new_profile_id: Option<&str>,
     code: &str,
     reason: &str,
 ) -> EventRecord {
@@ -298,11 +337,18 @@ pub(crate) fn copy_refused_event(
              it: {reason}"
         ),
         "connection_profile",
-        source_profile_id,
+        new_profile_id.unwrap_or(source_profile_id),
     )
     .with_action("operator_copy_profile")
     .with_origin(EventOrigin::local())
     .with_actor_id(operator_actor(uid))
+    .with_details_json(
+        serde_json::json!({
+            "source_profile_id": source_profile_id,
+            "new_profile_id": new_profile_id,
+        })
+        .to_string(),
+    )
     .with_error(code, "the copied profile was refused")
 }
 

@@ -1536,15 +1536,23 @@ up to a whole millisecond, so a retry after it finds a token.
 Copy and unlock are audited first or they do not stand, each in its own
 order. An unlock verifies the passphrase, writes its audit row, and only then
 installs the store's keys, so a row that cannot be written leaves the store as it
-was. A copy publishes its store entries and profile row first, then writes its audit
-row within the bound, and is undone (entries and row removed, nothing registered)
-when the row cannot be written. A rollback that itself fails says so in the reply,
+was. A copy that passed validation writes a request row,
+`operator_copy_profile_requested`, before it writes anything: the operator, the source
+and new profile ids and, when one is carried, the auth profile's name. When that row
+cannot be written, nothing is written and the reply is `audit_unavailable`. A refused
+copy has only its `operator_copy_profile` row. The copy then publishes its store entries
+and profile row, writes its `operator_copy_profile` result row within the bound, and is
+undone (entries and row removed, nothing registered) when the row cannot be written. A rollback that itself fails says so in the reply,
 names the copied profile's id and what remained, because that copy can come back
 at the next start. The same holds when the profile save itself fails and the removal of the
 store entries then fails: the reply says the copy failed and that its secret entries may
 remain under the profile id (remove them from the secret store; `dbflux-server store` has no remove command yet), and an error audit row
 records the failed rollback. The whole copy, its audit row and its rollback run to their end
 even if the connection that asked for it goes away meanwhile.
+
+A request row with no `operator_copy_profile` row after it for that copy means the
+daemon stopped in the middle, or could not write the result row. The connection, its
+store entries or the AWS config section may exist: check for the new profile id.
 
 A copy whose store write was applied but could not be made durable — the store file
 was replaced and syncing its directory then failed — is kept, not undone: the new
@@ -2112,17 +2120,25 @@ store is unlocked and offers **Unlock**. A server that does not advertise
 `copy_profile`, or has no store, cannot be picked.
 
 The preview is computed on this computer from the connection and what it references.
-**What travels** lists the connection, its TLS mode (a mode that does not verify the
-server warns, because a [strict](#egress-mode) machine refuses it; a relaxed one uses
-it as named), the password, a saved
-SSH tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords
-as the `ssh_secret` and `proxy_secret` entries of the store), one row per SSH key or
-TLS file the connection names by path (its content goes into the store; see
+**What travels** is one line that lists the connection, the password, a saved SSH
+tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords as
+the `ssh_secret` and `proxy_secret` entries of the store) and the
+[AWS SSO auth profile](#copying-a-profile-that-uses-an-aws-sso-auth-profile). Under it
+are a warning when the TLS mode does not verify the server (a [strict](#egress-mode)
+machine refuses it; a relaxed one uses it as named), one row per SSH key or TLS file
+the connection names by path (its content goes into the store; see
 [Copying the files a connection names by path](#copying-the-files-a-connection-names-by-path))
-and the bastion's host key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
-never carries them. A connection that reads an environment variable, a dotenv file,
-a file, a secret or parameter provider, an auth profile, managed access or an SSH
-config alias is blocked, and each refusal names the field and where it reads from;
+and the bastion's host key as this computer recorded it. **What stays on this
+computer** appears when the connection has hooks or Lua scripts: a copy never carries
+them and the machine never runs them.
+
+An AWS SSO auth profile needs a server that advertises `copy_auth_profile`; on an
+older one the dialog says to update the server and sends nothing. When the machine
+binds the copy to another profile name than the desktop's, the success toast names it.
+
+A connection that reads an environment variable, a dotenv file, a file, a secret or
+parameter provider, another kind of auth profile, managed access or an SSH config
+alias is blocked, and each refusal names the field and where it reads from;
 **Open connection settings** fixes it. A loopback host without a tunnel is not blocked:
 the dialog warns that it means the machine itself (see
 [A database on the server itself](#a-database-on-the-server-itself)). The name on the machine can differ from the local one; the local connection

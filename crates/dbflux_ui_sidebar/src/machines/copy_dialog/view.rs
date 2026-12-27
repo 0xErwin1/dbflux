@@ -1,5 +1,5 @@
 //! Drawing of the copy dialog (03): the destination list, the name, what
-//! travels and what stays, and the box that says whether the copy can go.
+//! travels and what stays, and the box that says why the copy cannot go.
 
 use dbflux_components::controls::{Button, Input};
 use dbflux_components::icons::AppIcon;
@@ -7,7 +7,7 @@ use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_hint};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Spinner, Text};
 use dbflux_components::tokens::{ChromeColors, Heights, ModalMetrics, ShellMetrics, Spacing, ui};
 use dbflux_core::DaemonEgressMode;
-use dbflux_machine_link::{BastionLine, CopyPreview, ProfileLine, TlsLine};
+use dbflux_machine_link::{BastionLine, CopyPreview, TlsLine};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent,
@@ -17,35 +17,15 @@ use gpui_component::ActiveTheme;
 use gpui_component::scroll::ScrollableElement as _;
 
 use super::destination::Destination;
-use super::egress::{footer_note, machine_mode, tls_text};
+use super::egress::{machine_mode, tls_warning};
 use super::refusal_text::refusal_text;
+use super::summary::travels_line;
 use super::{CopyConnectionDialog, Load, Loaded, Refusal};
 use crate::machines::egress_mode::egress_mode_mark;
 use crate::machines::model::RowTone;
 use crate::machines::{escape_hint, execute_hint};
 
 const DIALOG_WIDTH: f32 = 800.0;
-
-/// `name · driver version · environment`; the version and the environment
-/// are left out when unknown.
-pub(super) fn profile_text(profile: &ProfileLine) -> String {
-    let mut text = format!("{} · {}", profile.name, profile.driver_label);
-    if let Some(version) = &profile.server_version {
-        text.push(' ');
-        text.push_str(version);
-    }
-    if let Some(environment) = profile
-        .environment
-        .as_deref()
-        .and_then(dbflux_core::ConnectionEnvironment::from_id)
-    {
-        text.push_str(" · ");
-        text.push_str(&dbflux_components::primitives::environment_label(
-            environment,
-        ));
-    }
-    text
-}
 
 fn tone_color(tone: RowTone, cx: &gpui::App) -> Hsla {
     let theme = cx.theme();
@@ -133,21 +113,6 @@ fn section(key: &str, cx: &gpui::App) -> Div {
             .font_size(ShellMetrics::SECTION_LABEL_FONT)
             .color(cx.theme().muted_foreground),
     )
-}
-
-/// What the ready box promises: the machine checks the paths it was given
-/// only when the copy arrives.
-fn ready_body(preview: &CopyPreview, machine: &str) -> String {
-    let own_files = preview
-        .files
-        .iter()
-        .filter(|file| file.server_path.is_some())
-        .count();
-    match own_files {
-        0 => dbflux_i18n::t!("machines.copy.ready_body"),
-        1 => dbflux_i18n::t!("machines.copy.ready_body_path", machine = machine),
-        _ => dbflux_i18n::t!("machines.copy.ready_body_paths", machine = machine),
-    }
 }
 
 impl CopyConnectionDialog {
@@ -335,129 +300,42 @@ impl CopyConnectionDialog {
     }
 
     fn name_field(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(Spacing::XS)
-            .child(modal_field(
-                dbflux_i18n::t!("machines.copy.name_label"),
-                Input::new(&self.name)
-                    .id("copy-machine-name")
-                    .aria_label(dbflux_i18n::t!("machines.copy.name_label"))
-                    .w_full(),
-                cx,
-            ))
-            .child(modal_hint(dbflux_i18n::t!("machines.copy.name_hint"), cx))
+        div().flex().flex_col().gap(Spacing::XS).child(modal_field(
+            dbflux_i18n::t!("machines.copy.name_label"),
+            Input::new(&self.name)
+                .id("copy-machine-name")
+                .aria_label(dbflux_i18n::t!("machines.copy.name_label"))
+                .w_full(),
+            cx,
+        ))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
     fn travels(
         &self,
-        preview: &CopyPreview,
+        loaded: &Loaded,
         would: bool,
         machine: &str,
         mode: DaemonEgressMode,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let theme = cx.theme();
-        let (success, warning) = (theme.success, theme.warning);
-        let mut lines: Vec<AnyElement> = Vec::new();
+        let preview = &loaded.preview;
+        let auth_profile = loaded.auth.as_ref().map(|auth| auth.name.as_str());
+        let mut lines = vec![Self::summary_line(travels_line(preview, auth_profile), cx)];
 
-        lines.push(info_line(
-            AppIcon::Check,
-            success,
-            dbflux_i18n::t!("machines.copy.profile_title"),
-            profile_text(&preview.profile),
-            cx,
-        ));
-
-        if !would && let Some(tls) = &preview.tls {
-            let driver = &preview.profile.driver_label;
-            lines.push(Self::tls_line(tls, driver, mode, cx));
-        }
-        if !would && let Some(host) = &preview.loopback_host {
-            lines.push(Self::loopback_line(host, machine, cx));
-        }
-        if preview.password {
-            lines.push(info_line(
-                AppIcon::Check,
-                success,
-                dbflux_i18n::t!("machines.copy.password_title"),
-                dbflux_i18n::t!("machines.copy.password_line"),
-                cx,
-            ));
-        }
         if !would {
+            if let Some(tls) = &preview.tls {
+                lines.extend(Self::tls_line(tls, mode, cx));
+            }
+            if let Some(host) = &preview.loopback_host {
+                lines.push(Self::loopback_line(host, machine, cx));
+            }
             for file in &preview.files {
                 lines.push(self.file_row(file, machine, window, cx));
             }
-        }
-        if !would && let Some(tunnel) = &preview.tunnel {
-            let text = if tunnel.has_secret {
-                dbflux_i18n::t!(
-                    "machines.copy.tunnel_line_secret",
-                    name = tunnel.name.clone(),
-                    endpoint = tunnel.endpoint.clone()
-                )
-            } else {
-                dbflux_i18n::t!(
-                    "machines.copy.tunnel_line",
-                    name = tunnel.name.clone(),
-                    endpoint = tunnel.endpoint.clone()
-                )
-            };
-            lines.push(info_line(
-                AppIcon::Check,
-                success,
-                dbflux_i18n::t!("machines.copy.tunnel_title"),
-                text,
-                cx,
-            ));
-        }
-        if !would && let Some(proxy) = &preview.proxy {
-            let text = if proxy.has_credentials {
-                dbflux_i18n::t!(
-                    "machines.copy.proxy_line_credentials",
-                    name = proxy.name.clone()
-                )
-            } else {
-                dbflux_i18n::t!("machines.copy.proxy_line", name = proxy.name.clone())
-            };
-            lines.push(info_line(
-                AppIcon::Check,
-                success,
-                dbflux_i18n::t!("machines.copy.proxy_title"),
-                text,
-                cx,
-            ));
-        }
-        if !would && let Some(bastion) = &preview.bastion {
-            let (text, icon, color) = match bastion {
-                BastionLine::Pinned { fingerprint } => (
-                    dbflux_i18n::t!(
-                        "machines.copy.bastion_pinned",
-                        fingerprint = fingerprint.clone()
-                    ),
-                    AppIcon::Check,
-                    success,
-                ),
-                BastionLine::NotRecorded => (
-                    dbflux_i18n::t!("machines.copy.bastion_missing"),
-                    AppIcon::TriangleAlert,
-                    warning,
-                ),
-            };
-            lines.push(info_line(
-                icon,
-                color,
-                dbflux_i18n::t!("machines.copy.bastion_title"),
-                text,
-                cx,
-            ));
+            if let Some(bastion) = &preview.bastion {
+                lines.push(Self::bastion_line(bastion, cx));
+            }
         }
 
         div()
@@ -475,16 +353,50 @@ impl CopyConnectionDialog {
             .children(lines)
     }
 
-    fn tls_line(tls: &TlsLine, driver: &str, mode: DaemonEgressMode, cx: &gpui::App) -> AnyElement {
+    fn summary_line(text: String, cx: &gpui::App) -> AnyElement {
         let theme = cx.theme();
-        let (verified, text) = tls_text(tls, driver, Some(mode));
-        let (icon, color) = if verified {
-            (AppIcon::Check, theme.success)
-        } else {
-            (AppIcon::TriangleAlert, theme.warning)
+        div()
+            .id("copy-machine-travels")
+            .flex()
+            .items_start()
+            .gap(Spacing::SM)
+            .child(
+                div().flex_none().mt(px(1.0)).child(
+                    Icon::new(AppIcon::Check)
+                        .size(Heights::ICON_SM)
+                        .color(theme.success),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Text::body(text).color(theme.foreground)),
+            )
+            .into_any_element()
+    }
+
+    fn bastion_line(bastion: &BastionLine, cx: &gpui::App) -> AnyElement {
+        let theme = cx.theme();
+        let (text, icon, color) = match bastion {
+            BastionLine::Pinned { fingerprint } => {
+                (fingerprint.clone(), AppIcon::Check, theme.success)
+            }
+            BastionLine::NotRecorded => (
+                dbflux_i18n::t!("machines.copy.bastion_missing"),
+                AppIcon::TriangleAlert,
+                theme.warning,
+            ),
         };
-        let title = dbflux_i18n::t!("machines.copy.tls_title");
+        let title = dbflux_i18n::t!("machines.copy.bastion_title");
         info_line(icon, color, title, text, cx)
+    }
+
+    fn tls_line(tls: &TlsLine, mode: DaemonEgressMode, cx: &gpui::App) -> Option<AnyElement> {
+        let text = tls_warning(tls, mode)?;
+        let title = dbflux_i18n::t!("machines.copy.tls_title");
+        let color = cx.theme().warning;
+        Some(info_line(AppIcon::TriangleAlert, color, title, text, cx))
     }
 
     fn loopback_line(host: &str, machine: &str, cx: &gpui::App) -> AnyElement {
@@ -541,12 +453,15 @@ impl CopyConnectionDialog {
             ));
         }
         Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(Spacing::SM)
-                .child(section("machines.copy.stays", cx))
-                .children(lines),
+            div().child(
+                div()
+                    .id("copy-machine-stays")
+                    .flex()
+                    .flex_col()
+                    .gap(Spacing::SM)
+                    .child(section("machines.copy.stays", cx))
+                    .children(lines),
+            ),
         )
     }
 
@@ -642,6 +557,10 @@ impl CopyConnectionDialog {
         let Some(destination) = destination else {
             return boxes;
         };
+        if self.auth_profile_unsupported(destination) {
+            boxes.push(self.auth_profile_unsupported_box(destination, cx));
+            return boxes;
+        }
         if let Some(body) = self.egress_refusal(destination, cx) {
             boxes.push(self.egress_refusal_box(destination, body, cx));
             return boxes;
@@ -652,8 +571,7 @@ impl CopyConnectionDialog {
         } else {
             "machines.copy.driver_body"
         };
-        let theme = cx.theme();
-        let (danger, success) = (theme.danger, theme.success);
+        let danger = cx.theme().danger;
         match self.refusal_for_selection() {
             Some(Refusal::DriverUnavailable { message }) => {
                 boxes.push(
@@ -704,29 +622,6 @@ impl CopyConnectionDialog {
             boxes.push(self.locked_box(destination, cx));
             return boxes;
         }
-        // A copy whose TLS mode the machine refuses at connect is not a copy
-        // that is ready: the row above carries the warning, and no green
-        // banner contradicts it.
-        // The same goes for a file on the machine whose path is missing or not
-        // absolute: its row says what to fix.
-        let refused_at_connect = !relaxed && loaded.preview.refused_at_connect();
-        if !destination.ready || !loaded.preview.can_copy() || refused_at_connect {
-            return boxes;
-        }
-        boxes.push(
-            BannerBlock::new(
-                BannerVariant::Success,
-                dbflux_i18n::t!("machines.copy.ready_title"),
-            )
-            .id("copy-machine-ready")
-            .with_icon(
-                Icon::new(AppIcon::CircleCheck)
-                    .size(Heights::ICON_SM)
-                    .color(success),
-            )
-            .with_body(ready_body(&loaded.preview, &destination.name))
-            .into_any_element(),
-        );
         boxes
     }
 
@@ -802,7 +697,7 @@ impl CopyConnectionDialog {
                 );
                 self.files.name_machine(&machine, window, cx);
                 let mode = machine_mode(destination.as_ref());
-                let travels = self.travels(&loaded.preview, would, &machine, mode, window, cx);
+                let travels = self.travels(loaded, would, &machine, mode, window, cx);
                 let stays = Self::stays(&loaded.preview, cx);
                 let verdict = self.verdict(loaded, destination.as_ref(), window, cx);
                 body.child(travels)
@@ -871,33 +766,9 @@ impl Render for CopyConnectionDialog {
             Load::Ready(loaded) => loaded.preview.profile.name.clone(),
             _ => String::new(),
         };
-        let body = self.body(window, cx);
-        let mode = machine_mode(self.selected_destination(cx).as_ref());
-        let note = div()
-            .flex()
-            .items_start()
-            .gap(Spacing::SM)
-            .child(
-                div().mt(px(1.0)).child(
-                    Icon::new(AppIcon::Info)
-                        .size(Heights::ICON_SM)
-                        .color(cx.theme().muted_foreground),
-                ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(modal_hint(footer_note(Some(mode)), cx)),
-            );
+        let content = self.body(window, cx);
         let footer = self.footer(cx);
 
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap(ModalMetrics::BODY_GAP)
-            .child(body)
-            .child(note);
         let modal = Modal::new(dbflux_i18n::t!("machines.copy.title", name = name))
             .id("copy-machine-dialog");
         // The file rows make the body tall enough to need scrolling by keys

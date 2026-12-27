@@ -6,7 +6,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
-* **AWS SSO profiles on a linked machine** — The headless server now accepts a copied connection's AWS SSO auth profile, without credentials: it reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. See `docs/HEADLESS_SERVER.md`. The desktop's copy dialog does not send it yet.
+* **AWS SSO profiles on a linked machine** — **Copy to machine…** now takes a connection's AWS SSO auth profile with it, without credentials: the headless server reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. A server that needs updating first says so. The dialog is shorter: what travels is one line, and the footer note, the name hint and the ready banner are gone. See `docs/HEADLESS_SERVER.md`.
 * **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
 
 ### Changed
@@ -15,6 +15,8 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked
+- **Copy to machine…** no longer says a copy was not sent when it was sent and no reply came back. It says the machine may have copied the connection
 - In the headless server, a connection whose AWS SSO session is missing or cannot be renewed now fails at once, saying which auth profile needs the operator to sign in. An `sso_session` profile whose access token expired is renewed when its cache allows it, instead of being refused
 - Importing connections now applies the auth profile you pick for a required reference. A disabled or missing profile is reported and nothing is bound
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form

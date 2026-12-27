@@ -110,6 +110,14 @@ impl std::fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
+/// Why a request that was not written failed.
+fn never_sent(error: ClientError) -> LinkError {
+    match error {
+        ClientError::Closed(_) => LinkError::NotConnected,
+        other => LinkError::Client(other),
+    }
+}
+
 type ClientSlot = Arc<Mutex<Option<Arc<OperatorClient>>>>;
 
 /// How many link events a follower may be behind before it is told to read
@@ -200,7 +208,9 @@ impl MachineLink {
     }
 
     /// Like [`Self::request`], with the machine's `audit_unavailable` notice
-    /// when the reply carried one.
+    /// when the reply carried one. A connection that closed before the request
+    /// was written is [`LinkError::NotConnected`], so a
+    /// [`ClientError::Closed`] always means the machine may have received it.
     pub async fn request_noticed(&self, op: OperatorOp) -> Result<Noticed, LinkError> {
         let client = self
             .client
@@ -208,7 +218,8 @@ impl MachineLink {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or(LinkError::NotConnected)?;
-        client.request_noticed(op).await.map_err(LinkError::Client)
+        let sent = client.send_request(op).await.map_err(never_sent)?;
+        client.reply_to(sent).await.map_err(LinkError::Client)
     }
 
     /// Stops the link and waits for it to finish.
