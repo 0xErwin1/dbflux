@@ -622,9 +622,10 @@ impl Host {
     pub fn check_keyring(&self) -> Result<(), FlowError> {
         // One name, so that an entry that stays is one. No device has this id.
         let probe = self.joining_key(DeviceId::new(Uuid::nil()));
-        self.keep_keys(&probe, &DeviceKeys::generate()?)?;
+        let kept = self.keep_keys(&probe, &DeviceKeys::generate()?);
+        let dropped = self.drop_keys(&probe);
 
-        self.drop_keys(&probe)
+        kept.and(dropped)
     }
 
     /// A session of this device, with its keys from the keyring.

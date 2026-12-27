@@ -852,3 +852,15 @@ fn the_keyring_is_asked_under_one_name() {
 
     assert_eq!(new.keyring.names().len(), 1, "{:?}", new.keyring.names());
 }
+
+#[test]
+fn a_keyring_that_gives_back_another_text_keeps_nothing_of_the_question() {
+    let (world, ..) = account();
+    let new = Machine::default();
+    new.keyring.fail_after(0, Fault::Garbles);
+
+    let refused = new.host(&world).check_keyring().unwrap_err();
+
+    assert!(matches!(refused, FlowError::KeyringNotKept), "{refused:?}");
+    assert_eq!(new.keyring.names(), Vec::<String>::new());
+}

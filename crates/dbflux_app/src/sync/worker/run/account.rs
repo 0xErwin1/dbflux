@@ -169,6 +169,8 @@ impl Runner {
         notices.retain(|notice| {
             !matches!(notice, Notice::Revoked { device_id, .. } if Some(*device_id) == member)
         });
+        // A leave that was cut may have taken back some that were told.
+        self.tell_dropped_notices(&notices);
         self.tell_account_notices(&notices);
 
         Ok(())

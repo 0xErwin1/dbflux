@@ -946,6 +946,15 @@ fn what_a_wipe_deletes_is_not_left_in_the_database_files() {
 
 #[test]
 fn the_revocation_takes_back_what_was_told_about_this_device() {
+    takes_back_what_was_told(false);
+}
+
+#[test]
+fn a_leave_that_fails_and_is_tried_again_takes_back_what_was_told() {
+    takes_back_what_was_told(true);
+}
+
+fn takes_back_what_was_told(cut: bool) {
     let (mut rig, laptop, device) = up_to_date();
     let account_id = laptop.machine.member(&rig.world).account_id;
     let told = dbflux_sync_client::Notice::AddedMeanwhile {
@@ -964,7 +973,16 @@ fn the_revocation_takes_back_what_was_told_about_this_device() {
     rig.start();
     revoke_the_rig(&rig, &laptop, device, false);
 
+    if cut {
+        let sql =
+            "CREATE TRIGGER cut BEFORE DELETE ON syn_kinds BEGIN SELECT RAISE(ABORT, 'cut'); END";
+        test_support::execute_batch_at(&rig.database, sql).expect("trigger");
+        rig.sync_now();
+        assert!(!matches!(rig.status(), Status::Revoked(_)), "not cut");
+        test_support::execute_batch_at(&rig.database, "DROP TRIGGER cut").expect("drop");
+    }
     rig.sync_now();
+    assert!(matches!(rig.status(), Status::Revoked(_)));
 
     let events = rig.events();
     assert!(
