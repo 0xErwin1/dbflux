@@ -12,6 +12,8 @@ mod records;
 mod sent;
 mod unread;
 
+use std::path::Path;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 pub use self::choice::{KindChoice, PreferencesState};
@@ -142,6 +144,14 @@ pub struct ChangeTracking {
 impl ChangeTracking {
     pub(crate) fn new(conn: Connection) -> Self {
         Self { conn }
+    }
+
+    /// The database file the connection is on.
+    pub(crate) fn database(&self) -> Option<&Path> {
+        self.conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
     }
 
     /// The tracked collections with their choice counters.

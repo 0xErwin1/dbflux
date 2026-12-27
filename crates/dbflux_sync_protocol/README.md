@@ -316,9 +316,10 @@ changes it.
 `format`. A client that reads a record whose `format` is newer than it
 supports treats the record as read-only and never changes it.
 
-A rotation is the one exception to both rules: a client may seal the same
-header and body again under a new key, byte for byte, without understanding
-them.
+There are two exceptions. A rotation may seal the same header and body again
+under a new key, byte for byte, without understanding them. A deletion of a
+newer `format` may be written over with a version of an older one, since it
+holds no body that could be lost.
 
 **Records that do not open.** A record that passes every check of the feed but
 cannot be opened, has bad padding, or breaks a rule of this section is not

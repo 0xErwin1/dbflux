@@ -5,6 +5,10 @@
 //! with `dbflux_sync_client` and the local items with
 //! `dbflux_storage::change_tracking`, one round at a time. [`SyncStore`] keeps
 //! what the client needs between runs in the database of DBFlux.
+//!
+//! What the person decides is on [`Engine`] too, and is called between rounds:
+//! [`Engine::preview`] and [`Engine::accept`] for a first sync,
+//! [`Engine::set_kind`] to turn a kind on or off, and [`Engine::kinds`].
 
 mod body;
 mod choice;
@@ -17,5 +21,8 @@ pub use body::{Body, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
 pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
 pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};
-pub use round::{Engine, Held, HeldWhy, Round, RoundError, Stopped};
+pub use round::{
+    Choice, ChoiceError, Difference, Engine, Held, HeldWhy, KindPreview, KindState, NotSet,
+    Preview, Round, RoundError, Stopped,
+};
 pub use stores::SyncStore;

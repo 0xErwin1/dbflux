@@ -77,7 +77,7 @@ fn what_is_not_understood_is_told_and_kept_unread_and_does_not_stop_the_rest() {
     let good_bytes = good.encode().expect("encode");
     let unknown_field = br#"{"name":"n","sql":"s","is_favorite":false,"created_at":"c","x":1}"#;
     let records = [
-        raw_record("saved_sql_query", "newer", 2, 2, None),
+        raw_record("saved_sql_query", "newer", 2, 2, Some(b"{}")),
         raw_record("saved_sql_query", "extra", FORMAT, 1, Some(unknown_field)),
         raw_record("saved_chart", "chart", FORMAT, 1, Some(b"{}")),
         raw_record("snippet", "builtin", FORMAT, 1, Some(&snippet_bytes("p"))),

@@ -105,5 +105,27 @@ pub fn kind_steps(
         .collect()
 }
 
+/// The kinds this device is deleting from the server: on here with an older
+/// counter than the saved choice, which has them off. A device that follows a
+/// choice turns a kind off in the write that saves it, so no other is in this
+/// state.
+pub(crate) fn being_deleted(
+    enabled: &[EnabledCollection],
+    saved: Option<&Preferences>,
+) -> Vec<SyncCollection> {
+    let Some(saved) = saved else {
+        return Vec::new();
+    };
+
+    enabled
+        .iter()
+        .filter(|here| {
+            let chosen = saved.of(here.collection);
+            !chosen.on && chosen.generation > here.generation
+        })
+        .map(|here| here.collection)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

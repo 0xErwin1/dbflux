@@ -14,17 +14,17 @@ use crate::plan::tests::{Book, Dice};
 type Key = (SyncCollection, String);
 
 /// What the people of the devices write, also while a round runs.
-struct People {
-    book: Book,
-    dice: Dice,
+pub(super) struct People {
+    pub(super) book: Book,
+    pub(super) dice: Dice,
     /// Each device through a connection of its own.
-    devices: Vec<Device>,
+    pub(super) devices: Vec<Device>,
     /// The pending items that a person changed, by device.
-    by_person: Vec<BTreeSet<Key>>,
+    pub(super) by_person: Vec<BTreeSet<Key>>,
 }
 
 impl People {
-    fn act(&mut self, device: usize) {
+    pub(super) fn act(&mut self, device: usize) {
         self.book.act(
             &self.devices[device],
             &mut self.by_person[device],

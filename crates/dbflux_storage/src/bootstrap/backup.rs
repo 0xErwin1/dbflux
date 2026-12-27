@@ -7,9 +7,21 @@ use std::path::Path;
 use rusqlite::OpenFlags;
 
 use super::StorageRuntime;
+use crate::change_tracking::ChangeTracking;
 use crate::error::StorageError;
 use crate::paths;
 use crate::sqlite::open_existing;
+
+impl ChangeTracking {
+    /// [`StorageRuntime::backup_to`] of the database this tracking is of.
+    pub fn backup_to(&self, destination: &Path) -> Result<(), StorageError> {
+        let database = self.database().ok_or_else(|| {
+            StorageError::Data("the path of the database is not known".to_string())
+        })?;
+
+        backup(database, destination)
+    }
+}
 
 impl StorageRuntime {
     /// Writes a consistent copy of the database to `destination`, which must
@@ -23,52 +35,56 @@ impl StorageRuntime {
     /// fails instead of replacing an existing file. See [`publish`] for a file
     /// system without them.
     pub fn backup_to(&self, destination: &Path) -> Result<(), StorageError> {
-        let io_error = |source| StorageError::Io {
-            path: destination.to_path_buf(),
+        backup(&self.dbflux_db_path, destination)
+    }
+}
+
+fn backup(database: &Path, destination: &Path) -> Result<(), StorageError> {
+    let io_error = |source| StorageError::Io {
+        path: destination.to_path_buf(),
+        source,
+    };
+
+    let name = destination
+        .file_name()
+        .ok_or_else(|| io_error(io::ErrorKind::InvalidInput.into()))?;
+    let partial = destination.with_file_name(format!(
+        ".{}.{}.partial",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .map_err(io_error)?;
+
+    let published = fill_backup(database, &partial).and_then(|()| {
+        publish(&partial, destination, |from, to| fs::hard_link(from, to)).map_err(io_error)
+    });
+
+    discard_partial(&partial);
+    published
+}
+
+fn fill_backup(database: &Path, partial: &Path) -> Result<(), StorageError> {
+    paths::secure_file_permissions(partial)?;
+
+    let target = partial.to_str().ok_or_else(|| {
+        StorageError::Data(format!("backup path {} is not UTF-8", partial.display()))
+    })?;
+    open_existing(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+        .execute("VACUUM INTO ?1", [target])?;
+    require_database(partial, database)?;
+
+    OpenOptions::new()
+        .write(true)
+        .open(partial)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| StorageError::Io {
+            path: partial.to_path_buf(),
             source,
-        };
-
-        let name = destination
-            .file_name()
-            .ok_or_else(|| io_error(io::ErrorKind::InvalidInput.into()))?;
-        let partial = destination.with_file_name(format!(
-            ".{}.{}.partial",
-            name.to_string_lossy(),
-            uuid::Uuid::new_v4()
-        ));
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial)
-            .map_err(io_error)?;
-
-        let published = self.fill_backup(&partial).and_then(|()| {
-            publish(&partial, destination, |from, to| fs::hard_link(from, to)).map_err(io_error)
-        });
-
-        discard_partial(&partial);
-        published
-    }
-
-    fn fill_backup(&self, partial: &Path) -> Result<(), StorageError> {
-        paths::secure_file_permissions(partial)?;
-
-        let target = partial.to_str().ok_or_else(|| {
-            StorageError::Data(format!("backup path {} is not UTF-8", partial.display()))
-        })?;
-        open_existing(&self.dbflux_db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
-            .execute("VACUUM INTO ?1", [target])?;
-        require_database(partial, &self.dbflux_db_path)?;
-
-        OpenOptions::new()
-            .write(true)
-            .open(partial)
-            .and_then(|file| file.sync_all())
-            .map_err(|source| StorageError::Io {
-                path: partial.to_path_buf(),
-                source,
-            })
-    }
+        })
 }
 
 fn require_database(copy: &Path, source: &Path) -> Result<(), StorageError> {

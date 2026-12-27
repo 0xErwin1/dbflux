@@ -1,6 +1,6 @@
 //! H4: what arrives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dbflux_storage::{RemoteBatch, RemoteOp, Snapshot, SyncCollection, error::StorageError};
 use dbflux_sync_client::{
@@ -10,7 +10,7 @@ use dbflux_sync_client::{
 use dbflux_sync_protocol::RecordId;
 use uuid::Uuid;
 
-use super::{RoundError, Run};
+use super::{RoundError, Run, again_for_keys, delete::known};
 use crate::body::PREFERENCES;
 use crate::plan::{Incoming, Local, Notice, plan};
 
@@ -47,7 +47,7 @@ enum Piece {
 
 impl<S: CopyStore> Run<'_, S> {
     pub(super) fn pull(&mut self) -> Result<Pulled, RoundError> {
-        let enabled = self.tracking.enabled()?;
+        let enabled = self.syncing()?;
         self.feed_read.from_start = enabled
             .iter()
             .filter(|kind| !kind.first_sync_done)
@@ -80,7 +80,7 @@ impl<S: CopyStore> Run<'_, S> {
         let mut apply = true;
 
         for _ in 0..pieces {
-            let read = self.records.read(self.replica, self.session, after)?;
+            let read = again_for_keys(|| self.records.read(self.replica, self.session, after))?;
             self.feed_read.head = self.head();
             match self.piece(
                 &read.records,
@@ -137,7 +137,8 @@ impl<S: CopyStore> Run<'_, S> {
     }
 
     fn ask_for(&mut self, ids: &[RecordId], renamed: &mut Renames) -> Result<bool, RoundError> {
-        let (records, unread) = self.records.again(self.replica, self.session, ids)?;
+        let (records, unread) =
+            again_for_keys(|| self.records.again(self.replica, self.session, ids))?;
         let position = self.position()?;
         let piece = self.piece(&records, &unread, position, true, renamed)?;
 
@@ -174,7 +175,7 @@ impl<S: CopyStore> Run<'_, S> {
         let mut refused = 0;
         loop {
             self.settle()?;
-            let enabled = self.tracking.enabled()?;
+            let enabled = self.syncing()?;
             if enabled.is_empty() {
                 return Ok(Piece::Applied);
             }
@@ -184,7 +185,7 @@ impl<S: CopyStore> Run<'_, S> {
             }
             let preferences = self.tracking.preferences()?;
             let space_id = self.space_id.to_string();
-            let planned = plan(
+            let mut planned = plan(
                 &Incoming {
                     space_id: &space_id,
                     records,
@@ -223,6 +224,12 @@ impl<S: CopyStore> Run<'_, S> {
                 continue;
             }
 
+            // The choice is asked by its id, so it is not listed as unread,
+            // where it would pass for a record of a kind.
+            if let Some(choice_id) = self.choice_id.map(|id| id.to_string()) {
+                planned.batch.unread.retain(|id| *id != choice_id);
+            }
+            self.keep_unread_of_deletions(records, &mut planned.batch)?;
             match self.tracking.apply(&planned.batch) {
                 Ok(()) => {
                     self.applied(&planned.batch, planned.notices);
@@ -237,6 +244,41 @@ impl<S: CopyStore> Run<'_, S> {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// A record of a kind being deleted that was unread, and that this device
+    /// keeps no state of, stays unread once it is read: only that says that
+    /// the account still holds it.
+    fn keep_unread_of_deletions(
+        &self,
+        records: &[Record],
+        batch: &mut RemoteBatch,
+    ) -> Result<(), RoundError> {
+        let deleting = self.deleting()?;
+        if deleting.is_empty() {
+            return Ok(());
+        }
+        let mut known_ids = HashSet::new();
+        for kind in &deleting {
+            let ids = known(self.tracking, *kind)?.into_keys();
+            known_ids.extend(ids.map(|id| (kind.name(), id)));
+        }
+        let held: HashSet<String> = records
+            .iter()
+            .filter(|record| record.body.is_some())
+            .filter(|record| {
+                let collection = record.header.collection.as_str();
+                let local_id = record.header.local_id.as_str().to_string();
+                deleting.iter().any(|kind| {
+                    kind.name() == collection
+                        && !known_ids.contains(&(kind.name(), local_id.clone()))
+                })
+            })
+            .map(|record| record.record_id.to_string())
+            .collect();
+        batch.settled.retain(|record_id| !held.contains(record_id));
+
+        Ok(())
     }
 
     fn applied(&mut self, batch: &RemoteBatch, notices: Vec<Notice>) {
