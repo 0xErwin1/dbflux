@@ -29,7 +29,7 @@ pub enum SyncAction {
     Retry,
     CheckAgain,
     ViewInAudit,
-    /// Closes the thing told at this place of [`ViewInput::notices`].
+    /// Closes the banner at this place of [`SectionView::notices`].
     Dismiss(usize),
     Discard(FlowKind),
     Continue(FlowKind),
@@ -56,6 +56,16 @@ pub struct ViewInput<'a> {
     pub now: DateTime<Local>,
     /// This device became a member and the state does not say it yet.
     pub joined: bool,
+    /// A first sync the person asked for that the state does not show yet.
+    pub starting: Option<Starting>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Starting {
+    /// The preview of "Review" is being made.
+    Reviewing,
+    /// A kind was ticked, or the first sync was accepted.
+    GoingOn,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,10 +75,15 @@ pub struct SectionView {
     pub turn_on: bool,
     /// Devices, what is synced, the 24 words and this device.
     pub account: bool,
+    /// This device alone, which can still be turned off without its keys.
+    pub this_device_only: bool,
     /// An approval that was not finished.
     pub approval: Option<SyncBanner>,
     /// What the person is told once, each with its Close.
     pub notices: Vec<SyncBanner>,
+    /// For each of [`Self::notices`], the places of [`ViewInput::notices`] it
+    /// tells: things said in the same words are one banner.
+    pub told: Vec<Vec<usize>>,
 }
 
 impl SyncBanner {
@@ -103,6 +118,10 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
         state.status,
         Status::Stopped(StoppedReason::Keyring(_) | StoppedReason::KeysGone)
     );
+    let keys_are_gone = matches!(
+        state.status,
+        Status::Stopped(StoppedReason::Keyring(KeyringError::NotFound) | StoppedReason::KeysGone)
+    );
 
     let mut banners: Vec<SyncBanner> = status_banner(input).into_iter().collect();
     banners.extend(
@@ -123,12 +142,7 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
         .unfinished_approval
         .filter(|_| approval_waits)
         .map(approval_banner);
-    let notices = input
-        .notices
-        .iter()
-        .enumerate()
-        .flat_map(|(index, told)| notice_banners(input, index, told))
-        .collect();
+    let (notices, told) = notice_banners(input);
 
     SectionView {
         // An unfinished flow comes first: the worker refuses another one.
@@ -138,6 +152,8 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
         banners,
         approval,
         notices,
+        told,
+        this_device_only: keys_are_gone,
     }
 }
 
@@ -202,15 +218,22 @@ fn up_to_date_banner(input: &ViewInput<'_>) -> SyncBanner {
         .actions([SyncAction::SyncNow]);
     }
 
+    if input.starting == Some(Starting::GoingOn) || first_sync_runs(state) {
+        return syncing_banner();
+    }
+
     let waiting: Vec<String> = not_synced_here(state).map(kind_label).collect();
     if !waiting.is_empty() {
-        return SyncBanner::new(
+        let mut banner = SyncBanner::new(
             SyncTone::Warning,
             AppIcon::TriangleAlert,
             dbflux_i18n::t!("sync.state.not_synced"),
         )
-        .detail(waiting.join(", "))
-        .actions([SyncAction::Review]);
+        .detail(waiting.join(", "));
+        let reviewing = input.starting == Some(Starting::Reviewing);
+        banner.actions = vec![(SyncAction::Review, !reviewing)];
+
+        return banner;
     }
 
     let last_sync = state.last_sync.map(|at| {
@@ -233,9 +256,18 @@ fn up_to_date_banner(input: &ViewInput<'_>) -> SyncBanner {
     banner
 }
 
+/// Whether a kind was accepted and its first round has not ended.
+fn first_sync_runs(state: &SyncState) -> bool {
+    state
+        .kinds
+        .iter()
+        .any(|kind| kind.state == KindState::FirstSync)
+}
+
 /// The kinds the account has on that wait for their first sync here.
 fn not_synced_here(state: &SyncState) -> impl Iterator<Item = SyncCollection> {
-    // One whose first sync was just accepted is said to wait for a round more.
+    // One whose first sync was just accepted is said to wait for a round more,
+    // and is not off any more.
     state
         .kinds
         .iter()
@@ -431,14 +463,14 @@ fn unfinished_banner(kind: FlowKind, may_exist: bool) -> Option<SyncBanner> {
     })
 }
 
-/// One banner for each device a notice names, or one for the notice. The kind
-/// of round that changed items is told as a toast instead.
-fn notice_banners(input: &ViewInput<'_>, index: usize, told: &Waiting) -> Vec<SyncBanner> {
+/// What a notice says: a line for each device it names, or one for the notice.
+/// The kind of round that changed items is told as a toast instead.
+fn notice_lines(input: &ViewInput<'_>, told: &Waiting) -> Vec<String> {
     let named = |device: DeviceId| {
         let device = device_name(input, device);
         dbflux_i18n::t!("sync.told.may_be_in_account", device = device)
     };
-    let titles = match told {
+    match told {
         Waiting::MayBeInAccount(device) => vec![named(*device)],
         Waiting::Account(Notice::ApprovalExpired { device_id, .. }) => vec![named(*device_id)],
         Waiting::Account(Notice::AnsweredByOther {
@@ -477,15 +509,34 @@ fn notice_banners(input: &ViewInput<'_>, index: usize, told: &Waiting) -> Vec<Sy
         }
         // The state says it for as long as it holds.
         Waiting::Account(Notice::Revoked { .. }) => Vec::new(),
-    };
+    }
+}
 
-    titles
-        .into_iter()
-        .map(|title| {
-            SyncBanner::new(SyncTone::Warning, AppIcon::TriangleAlert, title)
-                .actions([SyncAction::Dismiss(index)])
-        })
-        .collect()
+/// The banners of what is to be told, one for each line that differs, and what
+/// each of them closes.
+fn notice_banners(input: &ViewInput<'_>) -> (Vec<SyncBanner>, Vec<Vec<usize>>) {
+    let mut banners: Vec<SyncBanner> = Vec::new();
+    let mut told: Vec<Vec<usize>> = Vec::new();
+
+    for (index, waiting) in input.notices.iter().enumerate() {
+        for line in notice_lines(input, waiting) {
+            let held = banners
+                .iter()
+                .position(|banner| banner.title == line)
+                .and_then(|at| told.get_mut(at));
+            match held {
+                Some(held) => held.push(index),
+                None => {
+                    let close = SyncAction::Dismiss(banners.len());
+                    let banner = SyncBanner::new(SyncTone::Warning, AppIcon::TriangleAlert, line);
+                    banners.push(banner.actions([close]));
+                    told.push(vec![index]);
+                }
+            }
+        }
+    }
+
+    (banners, told)
 }
 
 fn device_name(input: &ViewInput<'_>, device: DeviceId) -> String {
@@ -531,6 +582,7 @@ pub fn status_item(state: &SyncState) -> Option<StatusItem> {
         Status::ServerError(_) | Status::Stopped(_) => Some(StatusItem::Error),
         _ if !member => None,
         Status::UpToDate if state.space_full => Some(StatusItem::Error),
+        Status::UpToDate if first_sync_runs(state) => Some(StatusItem::Syncing),
         Status::UpToDate if not_synced_here(state).next().is_some() => Some(StatusItem::Review),
         Status::UpToDate => Some(StatusItem::Synced),
         Status::Starting | Status::Syncing | Status::OtherProcess => Some(StatusItem::Syncing),

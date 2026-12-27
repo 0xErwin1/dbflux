@@ -84,7 +84,11 @@ impl FlowDialog {
         let (state, label, text) = if different {
             (
                 &self.differ_help,
-                "sync.dialog.new_check_help_label",
+                if key == "sync.dialog.request_check" {
+                    "sync.dialog.request_check_help_label"
+                } else {
+                    "sync.dialog.new_check_help_label"
+                },
                 "sync.dialog.differ_help",
             )
         } else {
@@ -157,11 +161,13 @@ impl FlowDialog {
             .aria_label(dbflux_i18n::t!("sync.dialog.server"))
             .prefix(Icon::new(AppIcon::Server).size(ui(14.0)))
             .error(server_error)
+            .ringed_errors()
             .caption_icon(AppIcon::CircleAlert);
         let name = Input::new(name)
             .id("sync-name")
             .aria_label(dbflux_i18n::t!("sync.dialog.device_name"))
             .error(name_error)
+            .ringed_errors()
             .caption_icon(AppIcon::CircleAlert);
 
         vec![
@@ -181,6 +187,7 @@ impl FlowDialog {
             .aria_label(dbflux_i18n::t!("sync.dialog.code_label"))
             .secret(true)
             .error(error)
+            .ringed_errors()
             .caption_icon(AppIcon::CircleAlert);
 
         Self::field(

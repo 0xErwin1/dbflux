@@ -4,6 +4,8 @@
 //! whose request it sent and the answer of the request under way, and nothing
 //! else.
 
+use std::hash::{BuildHasher as _, RandomState};
+
 use dbflux_app::sync::worker::{
     Answer, FlowKind, FlowStep, Reason, Request, RequestId, Secret, Status, Step, StoppedReason,
 };
@@ -13,7 +15,8 @@ use dbflux_components::modals::ModalFocus;
 use dbflux_storage::SyncCollection;
 use dbflux_ui_base::sync::{self, DeviceId, SyncHandle, SyncNews, Words};
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Subscription, Window};
+use gpui::{App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Subscription, Window};
+use zeroize::Zeroizing;
 
 use super::{report_failure, report_line};
 use screen::{
@@ -69,6 +72,8 @@ pub(super) enum DialogEvent {
     Closed,
     /// This device became part of the account.
     Member,
+    /// A first sync was accepted and is done.
+    Synced,
     /// The person asked to turn sync off here.
     TurnOff,
 }
@@ -82,6 +87,10 @@ pub(in crate::settings) struct FlowDialog {
     /// The worker has told a step of it and has not closed it.
     alive: bool,
     closed_by_worker: bool,
+    /// What is left of the words that were copied, to know them on the
+    /// clipboard without holding them.
+    copied_words: Option<u64>,
+    hasher: RandomState,
     /// The request under way.
     pending: Option<RequestId>,
     /// Something was made and is not finished.
@@ -143,7 +152,14 @@ impl FlowDialog {
                     this.close(window, cx);
                 }
             }),
-            cx.on_release(|this, cx| this.abandon(cx)),
+            cx.on_release(|this, cx| {
+                this.forget_copied(cx);
+                this.abandon(cx);
+            }),
+            cx.on_app_quit(|this, cx| {
+                this.forget_copied(cx);
+                async {}
+            }),
         ];
 
         let mut dialog = Self {
@@ -154,6 +170,8 @@ impl FlowDialog {
             alive: false,
             closed_by_worker: false,
             pending: None,
+            copied_words: None,
+            hasher: RandomState::new(),
             working: false,
             reason: None,
             ended: None,
@@ -278,12 +296,13 @@ impl FlowDialog {
         }
     }
 
-    /// What was typed in a field changed.
+    /// What was typed in a field changed: what was refused of it is not said
+    /// any more.
     fn edited(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
-        // A refused invite holds the button until it is another one.
-        if let Screen::Create(form) = &self.screen
-            && form.invite == *input
-            && self.reason == Some(Reason::InviteInvalid)
+        if self
+            .reason
+            .as_ref()
+            .is_some_and(|reason| self.is_about(reason, input))
         {
             self.reason = None;
         }
@@ -299,9 +318,42 @@ impl FlowDialog {
         cx.notify();
     }
 
-    /// A wrong number of words is not said any more once they are edited.
+    /// Whether `reason` is said of what `input` holds.
+    fn is_about(&self, reason: &Reason, input: &Entity<InputState>) -> bool {
+        let (server, name) = match &self.screen {
+            Screen::Create(form) => (form.server.as_ref(), form.name.as_ref()),
+            Screen::Recover(RecoverForm {
+                account: Some([server, _, name]),
+                ..
+            }) => (Some(server), Some(name)),
+            Screen::Join { server, name } => (Some(server), Some(name)),
+            _ => (None, None),
+        };
+
+        match (reason, &self.screen) {
+            (Reason::ServerAddress | Reason::Offline, _) => server == Some(input),
+            (Reason::DeviceName, _) => name == Some(input),
+            // A refused invite holds the button until it is another one.
+            (Reason::InviteInvalid, Screen::Create(form)) => form.invite == *input,
+            (
+                Reason::BadCode | Reason::NoRequest | Reason::NotThisCode | Reason::Expired { .. },
+                Screen::Code(code),
+            ) => code == input,
+            _ => false,
+        }
+    }
+
+    /// What was refused of the words is not said any more once they are edited.
     fn words_edited(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.reason, Some(Reason::WordCount(_))) {
+        let of_the_words = match self.reason {
+            Some(Reason::WordCount(_) | Reason::UnknownWords(_)) => true,
+            // A recovery says these in a banner, with its way to start over.
+            Some(Reason::WordsRefused | Reason::OtherWords) => {
+                matches!(self.screen, Screen::Change(_))
+            }
+            _ => false,
+        };
+        if of_the_words {
             self.reason = None;
         }
         cx.notify();
@@ -342,6 +394,8 @@ impl FlowDialog {
     }
 
     fn open_flow(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        // The worker takes one flow: the one that is open ends first.
+        self.abandon(cx);
         self.reason = None;
         self.ended = None;
         self.differed = false;
@@ -499,6 +553,7 @@ impl FlowDialog {
     /// Cancel, Escape, the cross, and every end of the dialog. What was typed
     /// or shown goes with its step.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_copied(cx);
         self.abandon(cx);
         self.screen.wipe(window, cx);
         self.fields.clear();
@@ -523,6 +578,9 @@ impl FlowDialog {
         // gpui cannot mark what it puts on the clipboard as sensitive.
         cx.write_to_clipboard(ClipboardItem::new_string(text.expose().to_owned()));
         *copied = true;
+        if let Screen::Words { words, .. } = &self.screen {
+            self.copied_words = Some(self.hasher.hash_one(words.expose()));
+        }
 
         let timer = cx.background_executor().timer(COPIED_FOR);
         cx.spawn(async move |this, cx| {
@@ -541,6 +599,18 @@ impl FlowDialog {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Empties the clipboard if it still holds the words copied from here.
+    fn forget_copied(&mut self, cx: &mut App) {
+        let Some(copied) = self.copied_words.take() else {
+            return;
+        };
+        let held = cx.read_from_clipboard().and_then(|item| item.text());
+        let held = held.map(Zeroizing::new);
+        if held.is_some_and(|text| self.hasher.hash_one(text.as_str()) == copied) {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        }
     }
 
     fn hear(&mut self, news: &SyncNews, window: &mut Window, cx: &mut Context<Self>) {

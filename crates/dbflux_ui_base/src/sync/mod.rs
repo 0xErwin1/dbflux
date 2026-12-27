@@ -44,8 +44,8 @@ pub use dbflux_sync_client::{
 pub use dbflux_sync_protocol::{DeviceId, DeviceSystem, Signer};
 pub use read_only::{SyncReadOnly, read_only, read_only_banner, read_only_line};
 pub use view::{
-    SectionView, StatusItem, SyncAction, SyncBanner, SyncTone, ViewInput, added_label, kind_label,
-    last_seen_label, section_view, short_id, status_item,
+    SectionView, Starting, StatusItem, SyncAction, SyncBanner, SyncTone, ViewInput, added_label,
+    kind_label, last_seen_label, section_view, short_id, status_item,
 };
 
 /// How much is kept for the screens; the last ones win.

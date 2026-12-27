@@ -85,9 +85,11 @@ use gpui_component::ActiveTheme;
 
 use crate::icon::IconSource;
 use crate::keymap::{Command, CommandSet, KeyCommandHandler};
-use crate::primitives::{Icon, SurfaceRole, Text, surface};
+use crate::primitives::{
+    Chamfer, ChamferRing, Icon, SurfaceRole, Text, inspect_surface_role, surface,
+};
 use crate::selector::id_selector;
-use crate::tokens::{ChromeColors, PopoverMetrics, Spacing};
+use crate::tokens::{ChamferCut, ChromeColors, PopoverMetrics, Spacing};
 
 /// How long the pointer rests on an anchor before a hover-intent popover
 /// opens.
@@ -293,6 +295,8 @@ impl PopoverState {
     pub fn help(cx: &mut Context<Self>) -> Self {
         let mut state = Self::new(cx).hover_intent(true).hover_without_focus();
         state.initial_focus = Some(cx.focus_handle());
+        // Over its button, so that it does not cover what is read after it.
+        state.side = PopoverSide::Above;
         state
     }
 
@@ -650,6 +654,7 @@ pub struct Popover {
     body: Option<AnyElement>,
     footer: Vec<AnyElement>,
     width: AbsoluteLength,
+    outlined: bool,
 }
 
 impl Popover {
@@ -662,6 +667,7 @@ impl Popover {
             aria_label: None,
             body: None,
             footer: Vec::new(),
+            outlined: false,
             width: PopoverMetrics::WIDTH.into(),
         }
     }
@@ -683,6 +689,12 @@ impl Popover {
     /// not what the surface is about.
     pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Borders the whole outline of the surface, its cut corners included.
+    pub fn outlined(mut self) -> Self {
+        self.outlined = true;
         self
     }
 
@@ -809,6 +821,18 @@ impl Popover {
                     .gap(PopoverMetrics::FOOTER_GAP)
                     .children(self.footer),
             );
+        }
+
+        if self.outlined {
+            // The surface borders its straight sides only.
+            let border = inspect_surface_role(SurfaceRole::Overlay)
+                .border
+                .resolve(cx.theme());
+            frame = frame.child(Chamfer::new(ChamferCut::OVERLAY).ring(ChamferRing {
+                thickness: px(1.0),
+                offset: px(-1.0),
+                ..ChamferRing::outline(border)
+            }));
         }
 
         answer_escape(frame, self.state.downgrade(), cx)

@@ -51,6 +51,13 @@ impl BannerBlock {
         self
     }
 
+    /// Makes a banner of two lines compact, with its icon and actions in the
+    /// middle of its height.
+    pub fn centred(mut self) -> Self {
+        self.0 = self.0.centred();
+        self
+    }
+
     /// Replaces how the title is set.
     pub fn title_look(mut self, look: TitleLook) -> Self {
         self.0 = self.0.title_look(look);

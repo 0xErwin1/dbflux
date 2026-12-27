@@ -208,7 +208,7 @@ impl FlowDialog {
                 self.reason = Some(reason);
                 return;
             }
-            Screen::Code(code) if reason == Reason::Offline => Retry::Approve(secret_of(code, cx)),
+            Screen::Code(code) if lost => Retry::Approve(secret_of(code, cx)),
             Screen::Code(_) => Retry::None,
             // A retry of an approval that was not reached keeps its code.
             Screen::Ended {

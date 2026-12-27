@@ -233,3 +233,110 @@ fn a_popover_that_hovers_still_takes_the_focus(cx: &mut TestAppContext) {
 
     assert!(window.update(|window, _| harness.field.is_focused(window)));
 }
+
+/// A "?" with room over it, over a field.
+struct Lower {
+    help: Entity<PopoverState>,
+    field: FocusHandle,
+    escapes: Rc<Cell<usize>>,
+}
+
+impl Render for Lower {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .pt(px(300.0))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
+                if event.keystroke.key == "escape" {
+                    this.escapes.set(this.escapes.get() + 1);
+                }
+            }))
+            .child(div().flex().child(Help::new(
+                "help",
+                self.help.clone(),
+                gpui_component::IconName::Info,
+                "Help: this row",
+                "One short sentence.",
+            )))
+            .child(
+                div()
+                    .id("field")
+                    .track_focus(&self.field)
+                    .w(px(100.0))
+                    .h(px(20.0)),
+            )
+    }
+}
+
+fn lower(cx: &mut TestAppContext) -> (Rig, Rc<Cell<usize>>, &mut VisualTestContext) {
+    install_test_theme(cx);
+
+    let (view, window) = cx.add_window_view(|_window, cx| Lower {
+        help: cx.new(PopoverState::help),
+        field: cx.focus_handle(),
+        escapes: Rc::default(),
+    });
+    let (rig, escapes) = window.update(|window, cx| {
+        let screen = view.read(cx);
+        let rig = Rig {
+            help: screen.help.clone(),
+            field: screen.field.clone(),
+            toggles: Rc::default(),
+        };
+        let escapes = screen.escapes.clone();
+        rig.field.focus(window, cx);
+        (rig, escapes)
+    });
+    window.run_until_parked();
+
+    (rig, escapes, window)
+}
+
+#[gpui::test]
+fn it_opens_over_its_button_when_there_is_room(cx: &mut TestAppContext) {
+    let (_rig, _escapes, window) = lower(cx);
+
+    hover(window);
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let trigger = window.debug_bounds("help").expect("trigger");
+    let surface = window.debug_bounds("help-help").expect("surface");
+    assert!(surface.bottom() <= trigger.top(), "{surface:?} {trigger:?}");
+}
+
+#[gpui::test]
+fn escape_closes_one_opened_by_hover_and_goes_no_further(cx: &mut TestAppContext) {
+    let (rig, escapes, window) = lower(cx);
+
+    hover(window);
+    window.simulate_keystrokes("escape");
+    window.run_until_parked();
+
+    assert_eq!(state(&rig, window), (false, false));
+    assert_eq!(escapes.get(), 0, "the key is taken");
+    assert!(field_focused(&rig, window));
+
+    window.simulate_keystrokes("escape");
+    window.run_until_parked();
+    assert_eq!(escapes.get(), 1, "with nothing open the key is the host's");
+}
+
+#[gpui::test]
+fn only_a_help_prefers_the_room_above(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let form = cx.new(PopoverState::new);
+        let help = cx.new(PopoverState::help);
+
+        assert_eq!(
+            form.read(cx).side(),
+            crate::composites::popover::PopoverSide::Below
+        );
+        assert_eq!(
+            help.read(cx).side(),
+            crate::composites::popover::PopoverSide::Above
+        );
+    });
+}

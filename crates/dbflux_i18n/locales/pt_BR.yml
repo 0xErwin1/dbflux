@@ -4731,6 +4731,9 @@ machines:
       no_reply: "%{machine} não respondeu e pode ter copiado a conexão: a lista dessa máquina mostra se copiou."
 modals:
   close: Fechar
+  confirm:
+    cancel: Cancelar
+    confirm: Confirmar
   active_query:
     title: Consulta ativa em execução
     prompt: Ainda há uma consulta em execução nesta conexão. O que você gostaria de fazer?
@@ -7273,7 +7276,7 @@ sync:
     same: "Iguais nos dois"
     conflicts: "Conflitos"
     conflicts_help_label: "Ajuda: Conflitos"
-    conflicts_help: "Diferentes em cada lado. As duas cópias ficam, e a que chega recebe outro nome."
+    conflicts_help: "Diferentes em cada lado. As duas cópias ficam: a consulta deste dispositivo recebe outro nome, e o snippet que chega, outro prefixo."
     conflict_column: "Conflito"
     account_column: "Da sua conta"
     happens: "O que acontece"
@@ -7350,6 +7353,7 @@ sync:
     copy_code: "Copiar código"
     check_code: "Código de verificação"
     check_help_label: "Ajuda: Código de verificação"
+    request_check_help_label: "Ajuda: código de verificação desta solicitação"
     check_help: "Seu outro dispositivo mostra o mesmo código se recebeu esta solicitação e não outra."
     waiting: "Aguardando o outro dispositivo"
     time_left: "Restam %{time}"

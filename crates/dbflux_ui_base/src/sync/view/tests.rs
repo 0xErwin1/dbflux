@@ -54,6 +54,7 @@ fn view(state: &SyncState) -> SectionView {
         notices: &[],
         now: now(),
         joined: false,
+        starting: None,
     })
 }
 
@@ -417,6 +418,7 @@ fn told(notices: &[Waiting]) -> Vec<(String, Vec<SyncAction>)> {
         notices,
         now: now(),
         joined: false,
+        starting: None,
     });
 
     view.notices
@@ -474,8 +476,8 @@ fn each_thing_to_be_told_names_its_device_and_can_be_closed() {
             (may("0202-0202"), close(0)),
             (may("0303-0303"), close(1)),
             (may("0404-0404"), close(2)),
-            (may("0505-0505"), close(2)),
-            (added.to_owned(), close(3)),
+            (may("0505-0505"), close(3)),
+            // The two that are said in the same words are one.
             (added.to_owned(), close(4)),
             (
                 "This device stays in the account until you revoke it from another one".to_owned(),
@@ -692,10 +694,10 @@ fn what_does_not_wait_is_up_to_date_and_a_full_space_comes_first() {
         assert_eq!(shown(&state).1, "Up to date");
         assert_eq!(status_item(&state), Some(StatusItem::Synced));
     }
-    // Accepted, and the round that says it waits no more has not ended.
+    // Accepted, and the first round has not ended.
     let accepted = with_kinds(vec![kind_info(SNIPPETS, KindState::FirstSync, true)]);
-    assert_eq!(shown(&accepted).1, "Up to date");
-    assert_eq!(status_item(&accepted), Some(StatusItem::Synced));
+    assert_eq!(shown(&accepted).1, "Syncing");
+    assert_eq!(status_item(&accepted), Some(StatusItem::Syncing));
 
     let mut full = with_kinds(vec![kind_info(SNIPPETS, KindState::Off, true)]);
     full.space_full = true;
@@ -722,6 +724,7 @@ fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
             notices: &[],
             now: now(),
             joined: true,
+            starting: None,
         });
 
         assert!(!view.turn_on, "{state:?}");

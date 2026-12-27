@@ -35,6 +35,9 @@ fn slug(kind: FlowKind) -> &'static str {
 /// The columns after the first one of a table, with their widths.
 const DEVICE_COLUMNS: [f32; 4] = [112.0, 92.0, 122.0, 96.0];
 const KIND_COLUMNS: [f32; 1] = [96.0];
+/// Under this width of the window, at the default font size, the table of
+/// devices has no room for the day each was added.
+const NARROW_WINDOW: f32 = 940.0;
 
 impl SyncSection {
     fn is_at(&self, item: SyncItem) -> bool {
@@ -61,6 +64,12 @@ impl SyncSection {
                 "sync-now".into(),
                 "sync.action.sync_now",
                 Some(AppIcon::RefreshCcw),
+            ),
+            // The one button that shows its own work.
+            SyncAction::Review if !enabled => (
+                "sync-review".into(),
+                "sync.status_bar.syncing",
+                Some(AppIcon::Loader),
             ),
             SyncAction::Review => ("sync-review".into(), "sync.action.review", None),
             SyncAction::Retry => (
@@ -121,6 +130,7 @@ impl SyncSection {
         };
         let mut block = BannerBlock::new(variant, banner.title.clone())
             .title_look(TitleLook::Strong)
+            .centred()
             .id(id.clone())
             .default_icon(banner.icon);
 
@@ -295,21 +305,38 @@ impl SyncSection {
         )
     }
 
-    fn device_row(&self, device: &DeviceInfo, cx: &mut Context<Self>) -> Div {
+    fn device_row(&self, device: &DeviceInfo, narrow: bool, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let name = device.name.clone().unwrap_or_else(|| short_id(device.id));
-        let name = div()
+        let id = device.id;
+        let part = move |part: &str| {
+            let selector = format!("sync-device-{part}-{id}");
+            div().debug_selector(move || selector)
+        };
+        // In a narrow cell the badge wraps and a long name is cut.
+        let titled = div()
             .flex()
             .items_center()
             .gap(Spacing::SM)
-            .child(Icon::new(AppIcon::Server).size(ui(14.0)).color(muted))
-            .child(Text::body(name))
+            .min_w_0()
+            .child(
+                part("icon")
+                    .flex_shrink_0()
+                    .child(Icon::new(AppIcon::Server).size(ui(14.0)).color(muted)),
+            )
+            .child(part("name").min_w_0().truncate().child(Text::body(name)));
+        let name = part("cell")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(Spacing::SM)
+            .child(titled)
             .when(device.this_device, |row| {
-                row.child(Badge::new(
+                row.child(div().flex_shrink_0().child(Badge::new(
                     dbflux_i18n::t!("sync.devices.this_device"),
                     BadgeTone::Accent,
-                ))
+                )))
             });
         let revoke = (!device.this_device).then(|| {
             self.item_button(
@@ -322,18 +349,28 @@ impl SyncSection {
             .inline()
         });
 
-        Self::table_row(
-            vec![
-                name.into_any_element(),
-                Text::code(short_id(device.id))
-                    .muted_foreground()
-                    .into_any_element(),
-                Text::body(added_label(device)).into_any_element(),
-                Text::body(last_seen_label(device, Local::now())).into_any_element(),
-                div().children(revoke).into_any_element(),
-            ],
-            &DEVICE_COLUMNS,
-        )
+        let mut cells = vec![
+            name.into_any_element(),
+            part("next")
+                .child(Text::code(short_id(device.id)).muted_foreground())
+                .into_any_element(),
+        ];
+        if !narrow {
+            cells.push(Text::body(added_label(device)).into_any_element());
+        }
+        cells.push(Text::body(last_seen_label(device, Local::now())).into_any_element());
+        cells.push(div().children(revoke).into_any_element());
+
+        Self::table_row(cells, &Self::device_widths(narrow))
+    }
+
+    fn device_widths(narrow: bool) -> Vec<f32> {
+        let [id, added, seen, revoke] = DEVICE_COLUMNS;
+
+        match narrow {
+            true => vec![id, seen, revoke],
+            false => vec![id, added, seen, revoke],
+        }
     }
 
     fn render_told(&self, view: &SectionView, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -346,7 +383,13 @@ impl SyncSection {
             .collect()
     }
 
-    fn render_devices(&self, view: &SectionView, state: &SyncState, cx: &mut Context<Self>) -> Div {
+    fn render_devices(
+        &self,
+        view: &SectionView,
+        state: &SyncState,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let group = section_header(
             dbflux_i18n::t!("sync.devices.group"),
             Some(AppIcon::Server.into()),
@@ -360,7 +403,7 @@ impl SyncSection {
         let rows = state
             .devices
             .iter()
-            .map(|device| self.device_row(device, cx))
+            .map(|device| self.device_row(device, narrow, cx))
             .collect();
         let columns = [
             "sync.devices.device",
@@ -368,8 +411,9 @@ impl SyncSection {
             "sync.devices.added",
             "sync.devices.last_seen",
         ]
-        .map(|key| dbflux_i18n::t!(key))
         .into_iter()
+        .filter(|key| !narrow || *key != "sync.devices.added")
+        .map(|key| dbflux_i18n::t!(key))
         .chain([String::new()])
         .collect();
         let add = self
@@ -391,7 +435,7 @@ impl SyncSection {
             .child(Self::table(
                 "sync-devices",
                 columns,
-                &DEVICE_COLUMNS,
+                &Self::device_widths(narrow),
                 rows,
                 cx,
             ))
@@ -400,12 +444,16 @@ impl SyncSection {
 
     fn kind_row(&self, kind: &KindInfo, cx: &mut Context<Self>) -> Div {
         let on = Self::is_on(kind.state);
+        // The box says what the person chose while that is under way.
+        let chosen = self
+            .starting
+            .is_some_and(|first| first.kind == Some(kind.kind));
         let item = SyncItem::Open(Self::kind_dialog(kind.kind, !on));
         let checkbox = Checkbox::new(SharedString::from(format!(
             "sync-kind-{}",
             kind.kind.name()
         )))
-        .checked(on)
+        .checked(on || chosen)
         .label(kind_label(kind.kind))
         .on_click(cx.listener(move |this, _, window, cx| this.activate(item, window, cx)));
 
@@ -454,18 +502,12 @@ impl SyncSection {
         ))
     }
 
-    /// The groups of the 24 words and of this device.
-    fn render_last_groups(&self, cx: &mut Context<Self>) -> Div {
+    /// The group of the 24 words.
+    fn render_words(&self, cx: &mut Context<Self>) -> Div {
         let change = self.item_button(
             "sync-change-words",
             dbflux_i18n::t!("sync.recovery.change"),
             SyncItem::Open(SyncDialog::ChangeWords),
-            cx,
-        );
-        let turn_off = self.item_button(
-            "sync-turn-off",
-            dbflux_i18n::t!("sync.this_device.turn_off_button"),
-            SyncItem::Open(SyncDialog::TurnOff),
             cx,
         );
 
@@ -483,6 +525,19 @@ impl SyncSection {
                 change,
                 cx,
             ))
+    }
+
+    fn render_this_device(&self, cx: &mut Context<Self>) -> Div {
+        let turn_off = self.item_button(
+            "sync-turn-off",
+            dbflux_i18n::t!("sync.this_device.turn_off_button"),
+            SyncItem::Open(SyncDialog::TurnOff),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
             .child(section_header(
                 dbflux_i18n::t!("sync.this_device.group"),
                 Some(AppIcon::Server.into()),
@@ -519,7 +574,8 @@ impl SyncSection {
 }
 
 impl Render for SyncSection {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = window.viewport_size().width < ui(NARROW_WINDOW).to_pixels(window.rem_size());
         let state = self.state(cx);
         let view = self.view(&state, cx);
         self.stops = Self::items(&view, &state);
@@ -548,9 +604,12 @@ impl Render for SyncSection {
         }
         if view.account {
             body = body
-                .child(self.render_devices(&view, &state, cx))
+                .child(self.render_devices(&view, &state, narrow, cx))
                 .child(self.render_kinds(&state, cx))
-                .child(self.render_last_groups(cx));
+                .child(self.render_words(cx));
+        }
+        if view.account || view.this_device_only {
+            body = body.child(self.render_this_device(cx));
         }
 
         layout::single_form_section_shell(self.render_header(cx), body)

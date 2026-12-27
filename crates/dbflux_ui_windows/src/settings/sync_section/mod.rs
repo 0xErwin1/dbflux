@@ -11,7 +11,8 @@ use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
 use dbflux_ui_base::sync::AccountNotice;
 use dbflux_ui_base::sync::{
-    self, KindState, SectionView, SyncAction, SyncDialog, SyncHandle, SyncNews, ViewInput, Waiting,
+    self, KindState, SectionView, Starting, SyncAction, SyncDialog, SyncHandle, SyncNews,
+    ViewInput, Waiting,
 };
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
@@ -34,6 +35,14 @@ enum SyncItem {
     KindsHelp,
     Act(SyncAction),
     Open(SyncDialog),
+}
+
+/// A first sync asked for, from the request until the state shows it.
+#[derive(Debug, Clone, Copy)]
+struct FirstSync {
+    /// The box that was ticked, `None` for every kind that waits.
+    kind: Option<SyncCollection>,
+    accepted: bool,
 }
 
 /// The one line of a request that failed.
@@ -61,6 +70,7 @@ pub(super) struct SyncSection {
     review_due: bool,
     /// This device became a member and the state does not say it yet.
     joined: bool,
+    starting: Option<FirstSync>,
     /// What the last dialog was opened from, where the cursor goes back to.
     opener: Option<SyncItem>,
     /// Requests of this section with no answer yet.
@@ -87,6 +97,7 @@ impl SyncSection {
                 [
                     cx.observe_in(sync, window, |this, _, window, cx| {
                         this.joined &= this.state(cx).account.is_none();
+                        this.forget_shown_start(cx);
                         this.review_if_due(window, cx);
                         cx.notify();
                     }),
@@ -107,6 +118,7 @@ impl SyncSection {
             review_due: false,
             joined: false,
             opener: None,
+            starting: None,
             asked: BTreeSet::new(),
             content_focused: false,
             cursor: 0,
@@ -164,6 +176,13 @@ impl SyncSection {
             notices: &self.told(cx),
             now: Local::now(),
             joined: self.joined,
+            starting: self.starting.map(|first| {
+                if first.accepted || first.kind.is_some() {
+                    Starting::GoingOn
+                } else {
+                    Starting::Reviewing
+                }
+            }),
         })
     }
 
@@ -201,6 +220,11 @@ impl SyncSection {
             .map(|(action, _)| SyncItem::Act(*action));
 
         if !view.account {
+            if view.this_device_only {
+                items.extend(told);
+                items.push(SyncItem::Open(SyncDialog::TurnOff));
+                return items;
+            }
             let at = if view.turn_on {
                 items.len() - 3
             } else {
@@ -306,6 +330,15 @@ impl SyncSection {
             return;
         };
 
+        // One that was accepted is still to be shown by the state.
+        self.starting = match kind {
+            DialogKind::FirstSync(kind) => Some(FirstSync {
+                kind,
+                accepted: false,
+            }),
+            _ => self.starting.filter(|first| first.accepted),
+        };
+
         let dialog = cx.new(|cx| FlowDialog::new(sync, kind, continuing, window, cx));
         self._dialog_events = vec![
             cx.subscribe_in(&dialog, window, Self::dialog_event),
@@ -327,7 +360,15 @@ impl SyncSection {
             cx.notify();
             return;
         }
+        if matches!(event, DialogEvent::Synced) {
+            if let Some(first) = &mut self.starting {
+                first.accepted = true;
+            }
+            self.forget_shown_start(cx);
+            return;
+        }
         self.dialog = None;
+        self.starting = self.starting.filter(|first| first.accepted);
         cx.notify();
         // The stops may have moved while the dialog was open.
         if let Some(at) = self
@@ -342,6 +383,22 @@ impl SyncSection {
             self.open_dialog(SyncDialog::TurnOff, window, cx);
         }
         self.review_if_due(window, cx);
+    }
+
+    /// Drops what was asked for once the state shows it.
+    fn forget_shown_start(&mut self, cx: &mut Context<Self>) {
+        let Some(first) = self.starting.filter(|first| first.accepted) else {
+            return;
+        };
+        let state = self.state(cx);
+        let still_off = state.account.is_some()
+            && state.kinds.iter().any(|held| {
+                first.kind.map_or(held.waiting, |kind| held.kind == kind)
+                    && held.state == KindState::Off
+            });
+        if !still_off {
+            self.starting = None;
+        }
     }
 
     /// The dialog that covers the settings window, if one is open.
@@ -386,11 +443,15 @@ impl SyncSection {
                 self.review_due = false;
                 self.show_dialog(DialogKind::FirstSync(None), false, window, cx);
             }
-            SyncAction::Dismiss(index) => {
+            SyncAction::Dismiss(banner) => {
                 let told = self.told(cx);
-                if let (Some(sync), Some(told)) = (&self.sync, told.get(index)) {
+                let closed = self.view(&self.state(cx), cx).told;
+                let closed = closed.get(banner).map(Vec::as_slice).unwrap_or_default();
+                if let Some(sync) = &self.sync {
                     sync.update(cx, |sync, cx| {
-                        sync.dismiss(told);
+                        for told in closed.iter().filter_map(|at| told.get(*at)) {
+                            sync.dismiss(told);
+                        }
                         cx.notify();
                     });
                 }

@@ -651,3 +651,155 @@ fn each_name_of_a_prefix_row_is_in_the_column_of_its_device(cx: &mut TestAppCont
         assert!(shown.contains(row), "{renamed_here}: {shown}");
     }
 }
+
+/// Whether the box of the snippets is checked.
+fn ticked(rig: &mut Rig<'_>, capture: &std::sync::Arc<FrameCapture>) -> bool {
+    rig.settle();
+    let frame = capture.frame(rig.window);
+    let node = frame
+        .nodes()
+        .find(|(_, node)| node.id() == BOX)
+        .map(|(_, node)| format!("{:?}", frame.accessibility_node(node)))
+        .expect("the box");
+
+    node.contains("toggled: True")
+}
+
+/// The account has snippets off.
+fn snippets_off() -> SyncState {
+    let mut state = waiting();
+    for kind in &mut state.kinds {
+        kind.waiting = false;
+    }
+
+    state
+}
+
+fn synced_snippets(state: KindState) -> SyncState {
+    let mut synced = waiting();
+    for kind in &mut synced.kinds {
+        kind.waiting = false;
+        kind.state = state;
+    }
+
+    synced
+}
+
+#[gpui::test]
+fn a_ticked_kind_is_shown_as_going_on_until_it_is_syncing(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    rig.state(snippets_off());
+    assert!(!ticked(&mut rig, &capture));
+
+    rig.click(BOX);
+    let set = rig.last_id();
+    assert!(ticked(&mut rig, &capture));
+    assert!(rig.text_of(&capture, "sync-status").starts_with("Syncing"));
+
+    rig.state(waiting());
+    rig.answer(set, Answer::Done);
+    let flow = rig.last_id();
+    rig.flow(flow, view(12, 0, Vec::new()));
+    let accept = accepted(&mut rig);
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept[0], Answer::Done);
+    // The state has not said it yet.
+    assert!(ticked(&mut rig, &capture));
+    assert!(rig.text_of(&capture, "sync-status").starts_with("Syncing"));
+
+    rig.state(synced_snippets(KindState::On));
+    assert!(ticked(&mut rig, &capture));
+    assert!(
+        rig.text_of(&capture, "sync-status")
+            .starts_with("Up to date")
+    );
+}
+
+#[gpui::test]
+fn a_ticked_kind_that_is_not_accepted_is_unticked_again(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    rig.state(snippets_off());
+    rig.click(BOX);
+    let set = rig.last_id();
+    rig.answer(set, Answer::Done);
+    let flow = rig.last_id();
+    rig.flow(flow, view(1, 1, differences()));
+    rig.answer(flow, Answer::Done);
+    rig.assert_drawn(&["sync-dialog"], &[]);
+
+    rig.press("escape");
+
+    assert!(!ticked(&mut rig, &capture));
+    assert!(
+        rig.text_of(&capture, "sync-status")
+            .starts_with("Up to date")
+    );
+}
+
+#[gpui::test]
+fn review_shows_that_it_works_until_the_kinds_are_synced(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    rig.state(waiting());
+    assert_eq!(rig.text_of(&capture, "sync-review"), "Review");
+
+    rig.click("sync-review");
+    let flow = rig.last_id();
+    assert_eq!(rig.text_of(&capture, "sync-review"), "Syncing…");
+    rig.click("sync-review");
+    assert_eq!(rig.sent().len(), 1, "it cannot be pressed again");
+
+    rig.flow(flow, view(12, 0, Vec::new()));
+    let accept = accepted(&mut rig);
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept[0], Answer::Done);
+    // Accepted: the banner says it until the first round ends.
+    assert!(rig.text_of(&capture, "sync-status").starts_with("Syncing"));
+    rig.assert_drawn(&[], &["sync-review"]);
+
+    rig.state(synced_snippets(KindState::FirstSync));
+    assert!(rig.text_of(&capture, "sync-status").starts_with("Syncing"));
+    rig.state(synced_snippets(KindState::On));
+    assert!(
+        rig.text_of(&capture, "sync-status")
+            .starts_with("Up to date")
+    );
+}
+
+#[gpui::test]
+fn the_help_of_the_conflicts_says_which_one_is_renamed(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    reviewing(&mut rig);
+
+    rig.click("sync-conflicts-help");
+    rig.settle();
+
+    let shown = rig.text_of(&capture, "sync-conflicts-help-help-body");
+    assert_eq!(
+        shown,
+        "Different on each side. Both copies stay: the query of this device gets another name, \
+         and the incoming snippet another prefix."
+    );
+}
+
+#[gpui::test]
+fn after_back_up_and_sync_the_section_says_that_it_works(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = reviewing(&mut rig);
+    let accept = answer_again(&mut rig);
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept, Answer::Done);
+
+    assert!(rig.text_of(&capture, "sync-status").starts_with("Syncing"));
+    rig.state(synced_snippets(KindState::FirstSync));
+    assert!(rig.text_of(&capture, "sync-status").starts_with("Syncing"));
+    rig.state(synced_snippets(KindState::On));
+    assert!(
+        rig.text_of(&capture, "sync-status")
+            .starts_with("Up to date")
+    );
+}

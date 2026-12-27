@@ -8,7 +8,7 @@ use dbflux_ui_base::toast::{Toast, now_hms};
 use gpui::{App, Context, Window};
 
 use super::screen::{ReviewForm, Screen};
-use super::{DialogKind, FlowDialog};
+use super::{DialogEvent, DialogKind, FlowDialog};
 
 mod render;
 #[cfg(test)]
@@ -168,6 +168,7 @@ impl FlowDialog {
                     if let Some(view) = &form.view {
                         tell_done(view, cx);
                     }
+                    cx.emit(DialogEvent::Synced);
                     self.close(window, cx);
                 } else if form.turning_on.take().is_some() {
                     self.open_flow(Request::Preview, window, cx);

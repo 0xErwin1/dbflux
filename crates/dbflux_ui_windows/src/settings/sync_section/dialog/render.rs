@@ -537,6 +537,7 @@ impl FlowDialog {
                 .id("sync-server")
                 .error(server_error)
                 .refused(unreached && !form.fixed)
+                .ringed_errors()
                 .caption_icon(AppIcon::CircleAlert)
                 .aria_label(dbflux_i18n::t!("sync.dialog.server"))
                 .disabled(form.fixed)
@@ -557,11 +558,13 @@ impl FlowDialog {
             .aria_label(dbflux_i18n::t!("sync.dialog.invite"))
             .secret(true)
             .error(invite_error)
+            .ringed_errors()
             .caption_icon(AppIcon::CircleAlert);
         let name = form.name.as_ref().map(|name| {
             let input = Input::new(name)
                 .id("sync-name")
                 .error(name_error)
+                .ringed_errors()
                 .caption_icon(AppIcon::CircleAlert)
                 .aria_label(dbflux_i18n::t!("sync.dialog.device_name"))
                 .disabled(form.fixed);
@@ -616,6 +619,7 @@ impl FlowDialog {
                 let input = Input::new(input)
                     .id(id)
                     .error(error)
+                    .ringed_errors()
                     .caption_icon(AppIcon::CircleAlert)
                     .aria_label(dbflux_i18n::t!(key))
                     .disabled(fixed)
@@ -692,7 +696,9 @@ impl FlowDialog {
         let mut frame = Chamfer::new(ChamferCut::CONTROL)
             .fill(background)
             .border(border);
-        if focused {
+        if error.is_some() {
+            frame = frame.ring(ChamferRing::outline(danger));
+        } else if focused {
             frame = frame.ring(ChamferRing::focus(tint));
         }
         let area = div()
@@ -752,6 +758,7 @@ impl FlowDialog {
                     .aria_label(label.clone())
                     .secret(true)
                     .error(error)
+                    .ringed_errors()
                     .caption_icon(AppIcon::CircleAlert);
 
                 div()

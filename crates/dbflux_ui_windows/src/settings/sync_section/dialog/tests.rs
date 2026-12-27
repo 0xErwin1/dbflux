@@ -1172,3 +1172,180 @@ fn a_wrong_word_is_not_said_any_more_once_its_field_changes(cx: &mut TestAppCont
 
     rig.assert_drawn(&["sync-word-1-error"], &["sync-word-0-error"]);
 }
+
+/// Rests the pointer on `id` until its "?" opens.
+fn rest_on(rig: &mut Rig<'_>, id: &'static str) {
+    // One that was closed under the pointer waits for it to leave.
+    rig.window.simulate_mouse_move(
+        gpui::point(gpui::px(1.0), gpui::px(1.0)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    // A dialog is still coming in just after it opens.
+    rig.window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    rig.settle();
+    let position = rig
+        .window
+        .debug_bounds(id)
+        .expect("the trigger is drawn")
+        .center();
+    rig.window
+        .simulate_mouse_move(position, None, gpui::Modifiers::default());
+    rig.window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    rig.settle();
+}
+
+#[gpui::test]
+fn escape_on_an_open_help_closes_only_it_in_a_dialog(cx: &mut TestAppContext) {
+    let body = "sync-invite-help-help-body";
+    let mut rig = open(cx);
+    rig.state(off());
+    rig.open_from("sync-create");
+
+    rig.click("sync-invite-help");
+    rig.settle();
+    assert!(rig.drawn(body), "open after the click");
+    rig.press("escape");
+    rig.assert_drawn(&["sync-dialog"], &[body]);
+
+    rest_on(&mut rig, "sync-invite-help");
+    assert!(rig.drawn(body), "open by hover");
+    rig.press("escape");
+    rig.assert_drawn(&["sync-dialog"], &[body]);
+
+    rig.press("escape");
+    rig.assert_drawn(&[], &["sync-dialog"]);
+}
+
+#[gpui::test]
+fn escape_on_an_open_help_closes_only_it_in_the_section(cx: &mut TestAppContext) {
+    let body = "sync-title-help-help-body";
+    let mut rig = open(cx);
+    rig.state(off());
+
+    rig.click("sync-title-help");
+    rig.settle();
+    rig.assert_drawn(&[body], &[]);
+    rig.press("escape");
+    rig.assert_drawn(&["sync-create"], &[body]);
+
+    rest_on(&mut rig, "sync-title-help");
+    rig.assert_drawn(&[body], &[]);
+    rig.press("escape");
+    rig.assert_drawn(&["sync-create"], &[body]);
+}
+
+#[gpui::test]
+fn what_is_refused_goes_when_its_field_changes(cx: &mut TestAppContext) {
+    for (reason, error, field) in [
+        (Reason::ServerAddress, "sync-server-error", "sync-server"),
+        (Reason::DeviceName, "sync-name-error", "sync-name"),
+        (Reason::Offline, "sync-dialog-banner", "sync-server"),
+    ] {
+        let mut rig = open(cx);
+        let create = create_sent(&mut rig);
+        rig.answer(create, Answer::Failed(reason));
+        rig.assert_drawn(&[error], &[]);
+
+        rig.type_into("sync-email", "x");
+        rig.assert_drawn(&[error], &[]);
+        rig.type_into(field, "x");
+        rig.assert_drawn(&[], &[error]);
+    }
+
+    let mut rig = open(cx);
+    let change = change_sent(&mut rig);
+    rig.answer(change, Answer::Failed(Reason::WordsRefused));
+    rig.assert_drawn(&["sync-words-error"], &[]);
+    rig.type_into("sync-words-input", " x");
+    rig.assert_drawn(&[], &["sync-words-error"]);
+}
+
+fn clipboard(rig: &mut Rig<'_>) -> String {
+    rig.window
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default()
+}
+
+/// The new words of a creation or of a change, copied.
+fn copied_words(rig: &mut Rig<'_>, change: bool) -> RequestId {
+    let flow = if change {
+        change_sent(rig)
+    } else {
+        create_sent(rig)
+    };
+    rig.flow(flow, FlowStep::Words(Secret::new(phrase())));
+    rig.answer(flow, Answer::Done);
+    rig.click("sync-copy-words");
+    rig.settle();
+    assert_eq!(clipboard(rig), phrase());
+
+    flow
+}
+
+#[gpui::test]
+fn the_copied_words_leave_the_clipboard_with_the_dialog(cx: &mut TestAppContext) {
+    for change in [false, true] {
+        for way in ["escape", "modal-close", "sync-cancel", "the end"] {
+            let mut rig = open(cx);
+            let flow = copied_words(&mut rig, change);
+
+            // Past the words, the dialog still holds them on the clipboard.
+            rig.click("sync-primary");
+            let written = rig.last_id();
+            rig.flow(flow, FlowStep::AskWords([3, 11, 19]));
+            rig.answer(written, Answer::Done);
+            assert_eq!(clipboard(&mut rig), phrase(), "{way}");
+
+            match way {
+                "escape" => rig.press("escape"),
+                "the end" => {
+                    let step = answer_words(&mut rig);
+                    rig.flow(flow, FlowStep::Closed);
+                    rig.answer(step, Answer::Done);
+                }
+                button => rig.click(button),
+            }
+            rig.settle();
+
+            rig.assert_drawn(&[], &["sync-dialog"]);
+            assert_eq!(clipboard(&mut rig), "", "{way}, change: {change}");
+        }
+    }
+}
+
+#[gpui::test]
+fn closing_the_window_empties_the_copied_words(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    copied_words(&mut rig, false);
+
+    rig.window.update(|window, _| window.remove_window());
+    let Rig {
+        window, settings, ..
+    } = rig;
+    drop(settings);
+    let cx: &mut TestAppContext = window;
+    cx.run_until_parked();
+    // Releases are flushed with the next update.
+    cx.update(|_| {});
+    cx.run_until_parked();
+
+    let left = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(left.unwrap_or_default(), "");
+}
+
+#[gpui::test]
+fn what_was_copied_after_the_words_stays(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    copied_words(&mut rig, false);
+    rig.window
+        .update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("mine".to_owned())));
+
+    rig.press("escape");
+
+    assert_eq!(clipboard(&mut rig), "mine");
+}

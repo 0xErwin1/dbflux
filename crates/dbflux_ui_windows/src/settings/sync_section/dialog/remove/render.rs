@@ -123,6 +123,10 @@ impl FlowDialog {
             .find(|held| held.kind == kind)
             .map(|held| held.items)
             .unwrap_or_default();
+        // Nothing of the kind to delete, so there is nothing to ask.
+        if count == 0 {
+            return Vec::new();
+        }
         let label = match (kind, count) {
             (SyncCollection::SavedSqlQuery, 1) => {
                 dbflux_i18n::t!("sync.dialog.delete_queries_one")

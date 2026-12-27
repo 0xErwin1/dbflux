@@ -50,7 +50,7 @@ impl Help {
 }
 
 impl RenderOnce for Help {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let popover_id = SharedString::from(format!("{}-help", self.id));
         let hover_id = SharedString::from(format!("{}-hover", self.id));
         let state = self.state.clone();
@@ -81,6 +81,12 @@ impl RenderOnce for Help {
             .flex_shrink_0();
         if open {
             row = answer_escape(row, state.downgrade(), cx);
+            take_escape(
+                SharedString::from(format!("{}-intercept", self.id)),
+                &state,
+                window,
+                cx,
+            );
         }
 
         row.child(
@@ -110,10 +116,40 @@ impl RenderOnce for Help {
         )
         .child(
             Popover::new(popover_id, self.state)
+                .outlined()
                 .aria_label(self.label)
                 .body(Text::body(self.text)),
         )
     }
+}
+
+/// Takes Escape for the open "?" wherever the focus is, before the key reaches
+/// the bindings of whatever holds it: a "?" opened by hover holds no focus, and
+/// its Escape is not the dialog's. The subscription lives while the "?" is drawn
+/// open.
+fn take_escape(id: SharedString, state: &Entity<PopoverState>, window: &mut Window, cx: &mut App) {
+    let state = state.downgrade();
+
+    window.use_keyed_state(id, cx, move |window, cx| {
+        let window = window.window_handle();
+
+        cx.intercept_keystrokes(move |event, current, cx| {
+            let keystroke = &event.keystroke;
+            if keystroke.key != "escape"
+                || keystroke.modifiers.modified()
+                || current.window_handle() != window
+            {
+                return;
+            }
+
+            if let Some(state) = state.upgrade()
+                && state.read(cx).is_open()
+            {
+                state.update(cx, |state, cx| state.close(current, cx));
+                cx.stop_propagation();
+            }
+        })
+    });
 }
 
 #[cfg(test)]

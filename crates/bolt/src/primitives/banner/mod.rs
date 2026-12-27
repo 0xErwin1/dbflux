@@ -6,7 +6,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ElementId, Font, FontWeight, Hsla, SharedString, StyledText, TextRun, Window,
-    div,
+    div, relative,
 };
 use gpui_component::ActiveTheme;
 
@@ -105,11 +105,13 @@ fn title_style(
     look: TitleLook,
     multiline: bool,
     [text, strong, accent]: [Hsla; 3],
+    accent_reads_badly: bool,
 ) -> (bool, Hsla) {
     match look {
         TitleLook::Plain if multiline => (true, strong),
         TitleLook::Plain => (false, text),
         TitleLook::Strong => (true, strong),
+        TitleLook::Accent if accent_reads_badly => (true, strong),
         TitleLook::Accent => (true, accent),
     }
 }
@@ -171,6 +173,7 @@ pub struct BannerBlock {
     accent: Option<Hsla>,
     title_adornment: Option<AnyElement>,
     title_look: TitleLook,
+    centred: bool,
 }
 
 impl BannerBlock {
@@ -187,6 +190,7 @@ impl BannerBlock {
             accent: None,
             title_adornment: None,
             title_look: TitleLook::Plain,
+            centred: false,
         }
     }
 
@@ -201,6 +205,13 @@ impl BannerBlock {
     /// variant's color.
     pub fn with_accent(mut self, accent: Hsla) -> Self {
         self.accent = Some(accent);
+        self
+    }
+
+    /// Makes a banner of two lines compact, with its icon and actions in the
+    /// middle of its height.
+    pub fn centred(mut self) -> Self {
+        self.centred = true;
         self
     }
 
@@ -274,6 +285,8 @@ impl RenderOnce for BannerBlock {
             self.title_look,
             is_multiline,
             [text_color, title_color, accent],
+            // Amber words on the light field do not read.
+            self.variant == BannerVariant::Warning && !theme.mode.is_dark(),
         );
 
         let leading_icon = match (self.icon, self.fallback_icon) {
@@ -290,6 +303,7 @@ impl RenderOnce for BannerBlock {
         // `flex_1 + min_w_0` on every flex item in the chain lets the title
         // and body wrap to the banner's width instead of overflowing on long
         // error messages.
+        let centred = self.centred;
         let content = div()
             .flex_1()
             .min_w_0()
@@ -299,6 +313,7 @@ impl RenderOnce for BannerBlock {
             .child(
                 div()
                     .text_size(FontSizes::BASE)
+                    .when(centred, |el| el.line_height(relative(1.15)))
                     .text_color(title_color)
                     .when(semibold, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .map(|el| match self.title_adornment {
@@ -325,7 +340,11 @@ impl RenderOnce for BannerBlock {
                         div().child(StyledText::new(text).with_runs(runs))
                     }
                 };
-                el.child(body.text_size(FontSizes::BASE).text_color(text_color))
+                el.child(
+                    body.text_size(FontSizes::BASE)
+                        .when(centred, |el| el.line_height(relative(1.45)))
+                        .text_color(text_color),
+                )
             })
             .when_some(self.pre_block, |el, pre| {
                 el.child(
@@ -345,8 +364,8 @@ impl RenderOnce for BannerBlock {
             .flex()
             .w_full()
             .min_w_0()
-            .when(is_multiline, |el| el.items_start())
-            .when(!is_multiline, |el| el.items_center())
+            .when(is_multiline && !centred, |el| el.items_start())
+            .when(!is_multiline || centred, |el| el.items_center())
             .gap(Feedback::BANNER_GAP)
             .py(Feedback::BANNER_PADDING_Y)
             .px(Feedback::BANNER_PADDING_X)

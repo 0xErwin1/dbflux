@@ -154,11 +154,69 @@ fn only_a_banner_with_an_accent_leaves_its_variant_color(cx: &mut TestAppContext
 #[test]
 fn a_title_is_emphasised_only_where_it_is_asked() {
     let [text, strong, accent] = [gpui::red(), gpui::green(), gpui::blue()];
-    let style = |look, multiline| title_style(look, multiline, [text, strong, accent]);
+    let style = |look, multiline| title_style(look, multiline, [text, strong, accent], false);
 
     assert_eq!(style(TitleLook::Plain, false), (false, text));
     assert_eq!(style(TitleLook::Plain, true), (true, strong));
     assert_eq!(style(TitleLook::Strong, false), (true, strong));
     assert_eq!(style(TitleLook::Accent, false), (true, accent));
     assert_eq!(style(TitleLook::Accent, true), (true, accent));
+}
+
+#[test]
+fn a_coloured_title_that_would_not_read_is_set_strong() {
+    let [text, strong, accent] = [gpui::red(), gpui::green(), gpui::blue()];
+    let style = |look| title_style(look, false, [text, strong, accent], true);
+
+    assert_eq!(style(TitleLook::Accent), (true, strong));
+    assert_eq!(style(TitleLook::Strong), (true, strong));
+    assert_eq!(style(TitleLook::Plain), (false, text));
+}
+
+struct TwoLines;
+
+impl Render for TwoLines {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let banner = |id: &'static str, icon: &'static str| {
+            BannerBlock::new(BannerVariant::Info, "Up to date")
+                .id(id)
+                .with_body("Last sync just now")
+                .with_icon(
+                    div()
+                        .debug_selector(move || icon.to_owned())
+                        .w(gpui::px(15.0))
+                        .h(gpui::px(15.0)),
+                )
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(banner("loose", "loose-icon"))
+            .child(banner("centred", "centred-icon").centred())
+    }
+}
+
+#[gpui::test]
+fn only_a_centred_banner_is_compact_with_its_icon_in_the_middle(cx: &mut TestAppContext) {
+    open(cx);
+    let (_view, window) = cx.add_window_view(|_, _| TwoLines);
+    window.run_until_parked();
+    let mut bounds = |id| window.debug_bounds(id).expect("drawn");
+    let (loose, centred) = (bounds("loose"), bounds("centred"));
+    let (loose_icon, centred_icon) = (bounds("loose-icon"), bounds("centred-icon"));
+
+    assert!(
+        centred.size.height < loose.size.height,
+        "{centred:?} {loose:?}"
+    );
+    let off = |icon: gpui::Bounds<gpui::Pixels>, banner: gpui::Bounds<gpui::Pixels>| {
+        (icon.center().y - banner.center().y).abs()
+    };
+    assert!(off(centred_icon, centred) <= gpui::px(1.0));
+    assert!(
+        off(loose_icon, loose) > gpui::px(5.0),
+        "the others keep theirs"
+    );
 }

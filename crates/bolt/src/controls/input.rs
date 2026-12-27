@@ -68,6 +68,7 @@ pub struct Input {
     notice: Option<(Notice, SharedString)>,
     notice_icon: Option<IconSource>,
     refused: bool,
+    ringed_errors: bool,
 }
 
 impl Input {
@@ -92,6 +93,7 @@ impl Input {
             notice: None,
             notice_icon: None,
             refused: false,
+            ringed_errors: false,
         }
     }
 
@@ -225,6 +227,13 @@ impl Input {
         self
     }
 
+    /// Draws the frame of an error as the focus ring is drawn, along the
+    /// whole outline and over the focus.
+    pub fn ringed_errors(mut self) -> Self {
+        self.ringed_errors = true;
+        self
+    }
+
     /// Marks the input as holding a secret.
     ///
     /// The input gets the password content type, so its value never reaches
@@ -335,19 +344,26 @@ impl RenderOnce for Input {
             // The frame records the selector: the inner gpui_component input
             // has no hook for one, and a bare input (`appearance(false)`) gets
             // no wrapper so its layout stays the host's.
+            let tone = frame_tone(notice_tone, self.refused);
+            let ring = ring_of(focused, self.disabled, self.ringed_errors, tone);
+            let mut shape = field_shape(
+                cx.theme().background,
+                frame_border(tone, cx),
+                ring == Some(Ring::Focus),
+                self.disabled,
+                cx,
+            );
+            if ring == Some(Ring::Danger) {
+                shape = shape.ring(ChamferRing::outline(cx.theme().danger));
+            }
+
             div()
                 .when_some(selector_id, |frame, id| {
                     frame.debug_selector(id_selector(&id))
                 })
                 .relative()
                 .w_full()
-                .child(field_shape(
-                    cx.theme().background,
-                    frame_border(frame_tone(notice_tone, self.refused), cx),
-                    focused && !self.disabled,
-                    self.disabled,
-                    cx,
-                ))
+                .child(shape)
                 .child(input)
                 .into_any_element()
         } else {
@@ -444,6 +460,21 @@ fn frame_tone(notice: Option<Notice>, refused: bool) -> Option<Notice> {
     } else {
         notice
     }
+}
+
+/// The ring drawn along the whole outline of a field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ring {
+    Focus,
+    Danger,
+}
+
+fn ring_of(focused: bool, disabled: bool, ringed: bool, tone: Option<Notice>) -> Option<Ring> {
+    if ringed && tone == Some(Notice::Danger) {
+        return Some(Ring::Danger);
+    }
+
+    (focused && !disabled).then_some(Ring::Focus)
 }
 
 fn frame_border(notice: Option<Notice>, cx: &App) -> Hsla {
@@ -603,6 +634,21 @@ impl Element for ReadOnlyAccessibility {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_field_that_asks_for_it_rings_its_error_over_the_focus() {
+        use super::{Notice, Ring, ring_of};
+
+        let error = Some(Notice::Danger);
+        assert!(ring_of(true, false, false, error) == Some(Ring::Focus));
+        assert!(ring_of(false, false, false, error).is_none());
+        assert!(ring_of(true, false, true, error) == Some(Ring::Danger));
+        assert!(ring_of(false, false, true, error) == Some(Ring::Danger));
+        assert!(ring_of(false, true, true, error) == Some(Ring::Danger));
+        assert!(ring_of(true, false, true, None) == Some(Ring::Focus));
+        assert!(ring_of(true, false, true, Some(Notice::Warning)) == Some(Ring::Focus));
+        assert!(ring_of(true, true, false, None).is_none());
+    }
+
     #[test]
     fn a_refused_value_has_the_danger_frame_and_the_rest_keep_their_tone() {
         use super::{Notice, frame_tone};

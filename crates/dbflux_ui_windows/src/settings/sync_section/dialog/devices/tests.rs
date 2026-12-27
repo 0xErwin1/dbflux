@@ -9,7 +9,7 @@ use dbflux_sync_client::flow::{
     approve::{self, Approve},
     join::{self, Poll},
 };
-use dbflux_sync_client::test_support::{Machine, MemoryStore, World, account};
+use dbflux_sync_client::test_support::{Machine, MemoryStore, Reply, World, account};
 use dbflux_sync_protocol::{DeviceName, DeviceSystem};
 use dbflux_ui_base::keyboard_coverage::FrameCapture;
 use dbflux_ui_base::sync::DeviceId;
@@ -591,4 +591,126 @@ fn codes_that_differ_keep_their_instruction_when_dropping_fails(cx: &mut TestApp
         rig.text_of(&capture, "sync-dialog-banner"),
         "The check codes differ. On your other device, revoke thinkpad."
     );
+}
+
+/// The join dialog over the real worker, sent while the server does `failing`.
+fn join_that_fails<'a>(
+    cx: &'a mut TestAppContext,
+    world: &World,
+    failing: fn() -> Reply,
+) -> Rig<'a> {
+    world.answer_instead(move |_| Some(failing()));
+    let mut rig = open_live(cx);
+    rig.until("off", |rig| rig.drawn("sync-join"));
+    rig.open_from("sync-join");
+    rig.window.simulate_input(world.origin().as_str());
+    rig.settle();
+    rig.click("sync-primary");
+    rig.until("the failure", |rig| rig.drawn("sync-dialog-banner"));
+
+    rig
+}
+
+fn join_after_trying_again(cx: &mut TestAppContext, failing: fn() -> Reply) {
+    let (world, laptop, _words) = account();
+    let mut rig = join_that_fails(cx, &world, failing);
+    let capture = FrameCapture::observe(rig.window);
+
+    world.answer_instead(|_| None);
+    rig.click("sync-primary");
+    rig.until("the code", |rig| {
+        assert!(
+            !rig.drawn("sync-dialog-banner")
+                || rig.text_of(&capture, "sync-primary") != "Try again",
+            "trying again failed"
+        );
+        rig.drawn("sync-join-code")
+    });
+    rig.click("sync-copy-code");
+    let code = rig
+        .window
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .expect("the copied code");
+
+    approve_on(&world, &laptop, &code);
+    rig.until("the question", |rig| rig.drawn("sync-match"));
+    rig.click("sync-match");
+    rig.until("an account", |rig| {
+        !rig.drawn("sync-dialog") && rig.has_account()
+    });
+}
+
+#[gpui::test]
+fn trying_again_after_a_join_that_did_not_reach_the_server_joins(cx: &mut TestAppContext) {
+    join_after_trying_again(cx, Reply::dropped);
+}
+
+#[gpui::test]
+fn trying_again_after_a_join_the_server_failed_joins(cx: &mut TestAppContext) {
+    join_after_trying_again(cx, || Reply::error(503, "unavailable"));
+}
+
+#[gpui::test]
+fn cancelling_after_a_second_failure_leaves_room_for_another_join(cx: &mut TestAppContext) {
+    let (world, _laptop, _words) = account();
+    let mut rig = join_that_fails(cx, &world, Reply::dropped);
+
+    rig.click("sync-primary");
+    rig.until("the second failure", |rig| {
+        rig.window.update(|_, cx| {
+            let sync = rig.sync.read(cx);
+            sync.sent().iter().all(|(id, _)| !sync.is_open(*id))
+        })
+    });
+    rig.click("sync-cancel");
+    rig.settle();
+
+    world.answer_instead(|_| None);
+    rig.open_from("sync-join");
+    rig.window.simulate_input(world.origin().as_str());
+    rig.settle();
+    rig.click("sync-primary");
+    rig.until("the code", |rig| rig.drawn("sync-join-code"));
+}
+
+#[gpui::test]
+fn the_help_of_the_request_has_its_own_name(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    approve_comparing(&mut rig);
+
+    let name = rig.exposed(&capture);
+
+    assert!(name.contains("Help: Check code of this request"), "{name}");
+}
+
+#[gpui::test]
+fn what_a_join_or_an_approval_refuses_goes_when_its_field_changes(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let join = join_sent(&mut rig);
+    rig.answer(join, Answer::Failed(Reason::ServerAddress));
+    rig.assert_drawn(&["sync-server-error"], &[]);
+    rig.type_into("sync-server", "x");
+    rig.assert_drawn(&[], &["sync-server-error"]);
+    rig.press("escape");
+
+    let approval = approve_sent(&mut rig);
+    rig.answer(approval, Answer::Failed(Reason::BadCode));
+    rig.assert_drawn(&["sync-code-input-error"], &[]);
+    rig.type_into("sync-code-input", "7");
+    rig.assert_drawn(&[], &["sync-code-input-error"]);
+}
+
+#[gpui::test]
+fn an_approval_the_server_failed_is_tried_again(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = approve_sent(&mut rig);
+
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(flow, Answer::Failed(Reason::Server(Some(503))));
+
+    assert_eq!(rig.text_of(&capture, "sync-primary"), "Try again");
+    rig.click("sync-primary");
+    assert!(matches!(rig.sent().last(), Some(Request::Approve { .. })));
 }

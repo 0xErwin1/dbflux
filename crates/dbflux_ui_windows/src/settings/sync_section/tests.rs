@@ -676,3 +676,121 @@ fn a_notice_that_no_longer_holds_leaves_the_section(cx: &mut TestAppContext) {
 
     rig.assert_drawn(&["sync-told-0"], &["sync-told-1"]);
 }
+
+#[gpui::test]
+fn what_is_told_twice_is_one_banner_closed_at_once(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(off());
+    let dropped = |n| AccountNotice::JoinDropped {
+        account_id: None,
+        device_id: device(n),
+    };
+    rig.tell(SyncEvent::AccountNotices(vec![dropped(4), dropped(5)]));
+    rig.assert_drawn(&["sync-told-0"], &["sync-told-1"]);
+
+    rig.click("sync-dismiss-0");
+    rig.settle();
+
+    rig.assert_drawn(&[], &["sync-told-0"]);
+    let shown: Vec<Request> = rig.sent();
+    assert!(
+        matches!(
+            shown.as_slice(),
+            [Request::NoticeShown(_), Request::NoticeShown(_)]
+        ),
+        "{shown:?}"
+    );
+}
+
+#[gpui::test]
+fn a_large_font_keeps_the_table_of_devices_readable(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let mut state = member(Status::UpToDate);
+    for known in &mut state.devices {
+        known.name = Some("phone-of-the-living-room-upstairs".to_owned());
+    }
+    state.devices[0].added_ms = Some(1_798_000_000_000);
+    rig.state(state);
+    let part = |rig: &mut Rig<'_>, part: &str, n: u8| {
+        let id: &'static str =
+            Box::leak(format!("sync-device-{part}-{}", device(n)).into_boxed_str());
+        rig.window.debug_bounds(id)
+    };
+    let revoke: &'static str = Box::leak(format!("sync-revoke-{}", device(2)).into_boxed_str());
+
+    for (font, width, height) in [
+        (13.0, 1100.0, 700.0),
+        (20.0, 1100.0, 700.0),
+        (20.0, 1320.0, 900.0),
+    ] {
+        rig.window
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        rig.window.update(|window, cx| {
+            gpui_component::Theme::global_mut(cx).font_size = gpui::px(16.0 * font / 13.0);
+            window.refresh();
+        });
+        rig.settle();
+        let context = format!("font {font} at {width}");
+        let table = rig.window.debug_bounds("sync-devices").expect("the table");
+
+        for n in [1, 2] {
+            let cell = part(&mut rig, "cell", n).expect("the name cell");
+            let icon = part(&mut rig, "icon", n).expect("the icon");
+            let name = part(&mut rig, "name", n).expect("the name");
+            assert!(icon.size.width > gpui::px(10.0), "{context}: {icon:?}");
+            assert!(name.size.width > gpui::px(60.0), "{context}: {name:?}");
+            assert!(name.right() <= cell.right(), "{context}: {name:?} {cell:?}");
+            assert!(cell.right() <= table.right(), "{context}");
+            if let Some(next) = part(&mut rig, "next", n) {
+                assert!(cell.right() <= next.left(), "{context}: {cell:?} {next:?}");
+            }
+        }
+        let button = rig.window.debug_bounds(revoke).expect("revoke");
+        assert!(
+            button.right() <= table.right(),
+            "{context}: {button:?} {table:?}"
+        );
+        assert!(
+            button.size.width > gpui::px(60.0 * font / 13.0),
+            "{context}: {button:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn without_its_keys_sync_can_still_be_turned_off(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::Stopped(StoppedReason::KeysGone)));
+    rig.assert_drawn(
+        &["sync-status", "sync-turn-off"],
+        &["sync-devices", "sync-kinds", "sync-change-words"],
+    );
+
+    rig.click("sync-turn-off");
+    rig.settle();
+
+    rig.assert_drawn(&["sync-delete-local"], &[]);
+}
+
+#[gpui::test]
+fn a_kind_with_no_items_has_nothing_to_delete_from_the_server(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let mut state = member(Status::UpToDate);
+    for kind in &mut state.kinds {
+        kind.items = 0;
+    }
+    rig.state(state);
+
+    rig.click("sync-kind-snippet");
+    rig.settle();
+
+    rig.assert_drawn(&["sync-dialog", "sync-primary"], &["sync-delete-kind"]);
+}
+
+#[gpui::test]
+fn the_portuguese_dialogs_cancel_in_portuguese(_cx: &mut TestAppContext) {
+    assert_eq!(
+        dbflux_i18n::t!("modals.confirm.cancel", locale = "pt_BR"),
+        "Cancelar"
+    );
+}
