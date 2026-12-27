@@ -6,6 +6,7 @@
 //! settling through `fail_connect`, `cancel_connect` and `register_connection`.
 
 use super::connect_prepare_error_toast;
+use super::machine_sign_in::LoginRefused;
 use crate::operations::connect_stages::{ConnectAttempt, ConnectOutcome, ConnectStage};
 use crate::operations::pipeline::{
     ConnectFailure, ConnectRun, HookStage, PrepareStop, RegisteredConnection,
@@ -37,12 +38,15 @@ struct DirectConnect {
     hook_context: dbflux_core::HookContext,
     attempt: ConnectAttempt,
     cancel_token: dbflux_core::CancelToken,
+    login_refused: LoginRefused,
 }
 
 /// What the user typed for this connect, kept for a retry.
 struct DirectRetry {
     session_password: Option<SecretString>,
     last_attempt_failed: bool,
+    /// Set by a machine's driver; never by a local one.
+    login_refused: LoginRefused,
 }
 
 /// The SSH tunnel a failed passphrase belongs to, for the passphrase modal.
@@ -67,8 +71,9 @@ fn admit_direct_connect(
         )));
     }
 
+    let login_refused = LoginRefused::default();
     let result = if state.is_remote_profile(profile_id) {
-        state.prepare_connect_remote_profile(profile_id)
+        state.prepare_connect_remote_profile(profile_id, login_refused.clone())
     } else {
         state.prepare_connect_profile_with_secrets(profile_id, passphrase, password)
     };
@@ -100,6 +105,7 @@ fn admit_direct_connect(
         hook_context: hook_execution.context,
         attempt,
         cancel_token: handle.token().clone(),
+        login_refused,
     })
 }
 
@@ -132,6 +138,7 @@ impl Sidebar {
             hook_context,
             attempt,
             cancel_token,
+            login_refused,
         } = match admitted {
             Ok(connect) => connect,
             Err(DirectStop::Refused(stop)) => {
@@ -162,7 +169,7 @@ impl Sidebar {
         // dropped and publishing the state is a no-op.
         let (state_tx, _watcher) = dbflux_core::pipeline_state_channel();
 
-        let run = ConnectRun {
+        let mut run = ConnectRun {
             app_state: self.app_state.clone(),
             sidebar: cx.entity().clone(),
             attempt,
@@ -175,6 +182,7 @@ impl Sidebar {
         let retry = DirectRetry {
             session_password: retry_password,
             last_attempt_failed,
+            login_refused,
         };
 
         cx.spawn(async move |_this, cx| {
@@ -187,7 +195,7 @@ impl Sidebar {
 
 impl ConnectRun {
     async fn execute_direct(
-        self,
+        &mut self,
         params: ConnectProfileParams,
         pre_connect_hooks: Vec<dbflux_core::ConnectionHook>,
         post_connect_hooks: Vec<dbflux_core::ConnectionHook>,
@@ -291,10 +299,11 @@ impl ConnectRun {
     /// Opens the connection and fetches its schema, one blocking call with no
     /// way to interrupt it. A cancel that arrives meanwhile leaves the stage
     /// `Cancelling`; the result is dropped and the stage reads `Cancelled`
-    /// only then. `None` when the attempt stopped here, which is settled by
-    /// then.
+    /// only then. A machine that refuses for want of a login is signed in and
+    /// asked once more. `None` when the attempt stopped here, which is settled
+    /// by then.
     async fn connect_direct(
-        &self,
+        &mut self,
         params: ConnectProfileParams,
         retry: DirectRetry,
         cx: &mut gpui::AsyncApp,
@@ -307,6 +316,39 @@ impl ConnectRun {
             ConnectStage::ConnectingDriver,
             cx,
         );
+        let mut result = self.open_direct(params, cx).await?;
+
+        if result.is_err()
+            && let Some(auth_profile) = retry.login_refused.get()
+            && let Some(machine) = self.signing_machine(cx)
+        {
+            self.sign_machine_in(machine, auth_profile, cx).await?;
+            let prepared = cx.update(|cx| {
+                self.app_state
+                    .read(cx)
+                    .prepare_connect_remote_profile(self.profile_id, LoginRefused::default())
+            });
+            result = match prepared {
+                Ok(params) => self.open_direct(params, cx).await?,
+                Err(error) => Err(error.to_string()),
+            };
+        }
+
+        match result {
+            Ok(connected) => Some(connected),
+            Err(error) => {
+                self.fail_driver_connect(error, driver_id, retry, cx);
+                None
+            }
+        }
+    }
+
+    /// One blocking connect. `None` when the attempt was cancelled meanwhile.
+    async fn open_direct(
+        &self,
+        params: ConnectProfileParams,
+        cx: &mut gpui::AsyncApp,
+    ) -> Option<Result<ConnectProfileResult, String>> {
         let result = cx
             .background_executor()
             .spawn(async move { params.execute(Some(dbflux_app::proxy::create_proxy_tunnel)) })
@@ -325,13 +367,7 @@ impl ConnectRun {
             return None;
         }
 
-        match result {
-            Ok(connected) => Some(connected),
-            Err(error) => {
-                self.fail_driver_connect(error, driver_id, retry, cx);
-                None
-            }
-        }
+        Some(result)
     }
 
     /// Settles a failed driver connect. A passphrase failure asks for the

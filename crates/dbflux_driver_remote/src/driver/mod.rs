@@ -1,6 +1,6 @@
 //! The driver that opens sessions on a linked machine.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
@@ -55,6 +55,7 @@ pub struct RemoteDriver {
     form: DriverFormDef,
     prompter: Option<Arc<dyn ConfirmationPrompter>>,
     audit_notices: Option<Arc<dyn AuditNoticeSink>>,
+    login_refused: Option<Arc<OnceLock<String>>>,
 }
 
 impl RemoteDriver {
@@ -74,7 +75,15 @@ impl RemoteDriver {
             form: DriverFormDef { tabs: Vec::new() },
             prompter,
             audit_notices,
+            login_refused: None,
         }
+    }
+
+    /// Writes to `login_refused` the auth profile a refused connect needs a
+    /// login for.
+    pub fn noting_refused_logins(mut self, login_refused: Arc<OnceLock<String>>) -> Self {
+        self.login_refused = Some(login_refused);
+        self
     }
 
     /// Sends one operation the driver itself owns (opening and closing the
@@ -130,6 +139,12 @@ impl RemoteDriver {
             Ok(connection) => Ok((session_id, connection)),
             Err(error) => {
                 self.close_session(session_id, &profile.name);
+                if let DbError::LoginRequired { profile_name } = &error
+                    && let Some(login_refused) = &self.login_refused
+                {
+                    // One connect per driver, so it is written once.
+                    login_refused.get_or_init(|| profile_name.clone());
+                }
                 Err(error)
             }
         }

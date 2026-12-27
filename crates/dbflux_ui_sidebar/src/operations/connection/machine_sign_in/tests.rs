@@ -1,0 +1,633 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use dbflux_core::PipelineState;
+use dbflux_ipc::daemon_socket::{
+    ALL_CAPABILITIES, OperatorCapability, OperatorEvent, OperatorOp, OperatorReply, ProfileSummary,
+    SecretValue, SsoLoginOutcome, error_code,
+};
+use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
+use dbflux_machine_link::scripted::{ScriptedMachine, unscripted};
+use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_ui_base::app_state_entity::AppStateEntity;
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use uuid::Uuid;
+
+use crate::Sidebar;
+use crate::machines::test_support::{enrolled_machine, test_host_with_connector, wait_until};
+
+const URL: &str = "https://device.sso.us-east-1.amazonaws.com/?user_code=ABCD-EFGH";
+const LOGIN_REQUIRED_TEXT: &str = "Login required for auth profile 'dev'";
+
+fn metadata() -> dbflux_core::DriverMetadata {
+    dbflux_core::DriverMetadataBuilder::new(
+        "postgres",
+        "PostgreSQL",
+        dbflux_core::DatabaseCategory::Relational,
+        dbflux_core::QueryLanguage::Sql,
+    )
+    .build()
+}
+
+fn tunnelled(body: DriverResponseBody) -> OperatorReply {
+    OperatorReply::DriverResponse {
+        body: Box::new(body),
+        classification: "Metadata".to_string(),
+        environment: "allow".to_string(),
+        page: None,
+    }
+}
+
+fn error(code: &str, message: &str) -> OperatorReply {
+    OperatorReply::Error {
+        code: code.to_string(),
+        message: message.to_string(),
+        confirmation: None,
+        file_kind: None,
+    }
+}
+
+fn started(url: &str) -> OperatorReply {
+    OperatorReply::SsoLoginStarted {
+        login_id: "login-1".to_string(),
+        verification_url: SecretValue::new(url),
+        user_code: SecretValue::new("ABCD-EFGH"),
+        expires_in_seconds: 600,
+    }
+}
+
+fn answer_driver(body: &DriverRequestBody, signed_in: bool, auth_profile: &str) -> OperatorReply {
+    match body {
+        DriverRequestBody::Hello(_) => tunnelled(DriverResponseBody::Hello(DriverHelloResponse {
+            server_name: "dbflux-server".to_string(),
+            server_version: "9.9.9".to_string(),
+            selected_version: dbflux_ipc::DRIVER_RPC_VERSION,
+            capabilities: Vec::new(),
+            driver_kind: dbflux_core::DbKind::Postgres,
+            driver_metadata: metadata(),
+            form_definition: dbflux_core::DriverFormDef { tabs: Vec::new() },
+            settings_schema: None,
+        })),
+        DriverRequestBody::OpenSession { .. } if !signed_in => OperatorReply::LoginRequired {
+            code: error_code::LOGIN_REQUIRED.to_string(),
+            message: "sign in".to_string(),
+            auth_profile: auth_profile.to_string(),
+        },
+        DriverRequestBody::OpenSession { .. } => tunnelled(DriverResponseBody::SessionOpened {
+            session_id: Uuid::from_u128(7),
+            kind: dbflux_core::DbKind::Postgres,
+            metadata: metadata(),
+            schema_loading_strategy: dbflux_core::SchemaLoadingStrategy::SingleDatabase,
+            schema_features: dbflux_core::SchemaFeatures::empty(),
+            code_gen_capabilities: dbflux_core::CodeGenCapabilities::empty(),
+        }),
+        _ => tunnelled(DriverResponseBody::Pong),
+    }
+}
+
+fn responder(
+    signed_in: Arc<AtomicBool>,
+    start: OperatorReply,
+) -> impl Fn(&OperatorOp) -> OperatorReply + Send + Sync + 'static {
+    move |op| match op {
+        OperatorOp::OpenSession { profile_id } => OperatorReply::SessionOpened {
+            session_id: profile_id.clone(),
+        },
+        OperatorOp::CloseSession { session_id } => OperatorReply::SessionClosed {
+            session_id: session_id.clone(),
+        },
+        OperatorOp::DriverRequest {
+            session_id, body, ..
+        } => {
+            // `dev-` profiles have an auth profile of their own.
+            let auth_profile = if session_id.starts_with("dev-") {
+                session_id
+            } else {
+                "dev"
+            };
+            answer_driver(body, signed_in.load(Ordering::SeqCst), auth_profile)
+        }
+        OperatorOp::StartSsoLogin { .. } => start.clone(),
+        OperatorOp::CancelSsoLogin { auth_profile } => OperatorReply::SsoLoginCancelled {
+            auth_profile: auth_profile.clone(),
+        },
+        other => unscripted(other),
+    }
+}
+
+struct Started {
+    profile_id: Uuid,
+    profile_name: String,
+    watcher: dbflux_core::StateWatcher,
+}
+
+struct Fixture {
+    machine: ScriptedMachine,
+    signed_in: Arc<AtomicBool>,
+    state: Entity<AppStateEntity>,
+    sidebar: Entity<Sidebar>,
+    profiles: Vec<Uuid>,
+    started: Arc<Mutex<Vec<Started>>>,
+    _directory: tempfile::TempDir,
+}
+
+fn summary(id: &str, name: &str) -> ProfileSummary {
+    ProfileSummary {
+        id: id.to_string(),
+        name: name.to_string(),
+        driver: "postgres".to_string(),
+        environment: None,
+        read_only: false,
+        secret_source: "store".to_string(),
+        driver_metadata: Some(metadata()),
+    }
+}
+
+fn fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
+    fixture_with(ALL_CAPABILITIES.to_vec(), cx)
+}
+
+fn fixture_with(
+    capabilities: Vec<OperatorCapability>,
+    cx: &mut TestAppContext,
+) -> (Fixture, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let host = cx.new(|_| dbflux_ui_base::toast::ToastHost::new());
+        cx.set_global(dbflux_ui_base::toast::ToastGlobal { host });
+    });
+    let signed_in = Arc::new(AtomicBool::new(false));
+    let machine = ScriptedMachine::with_capabilities(
+        capabilities,
+        responder(signed_in.clone(), started(URL)),
+    );
+    let (host, directory, _keyring) = test_host_with_connector(machine.connector());
+    let state = cx.update(|cx| {
+        cx.new(|_| {
+            let runtime = StorageRuntime::in_memory().expect("storage");
+            let mut state = AppStateEntity::new_with_storage_runtime(runtime).expect("app state");
+            state.use_machines_host(host.clone());
+            state
+        })
+    });
+    let (sidebar, window) =
+        cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx));
+    let record = enrolled_machine(&host, window);
+    host.connect(record.id()).expect("the link starts");
+    wait_until(window, |_| {
+        host.link_state(record.id())
+            .is_some_and(|link| link.is_connected())
+    });
+    let profiles = state.update(window, |state, _| {
+        state.replace_remote_profiles(
+            record.id(),
+            "vps-agents",
+            vec![
+                summary("remote-1", "shop-eu"),
+                summary("remote-2", "shop-us"),
+                summary("dev-admin", "shop-admin"),
+            ],
+        );
+        state
+            .remote_profiles()
+            .for_machine(record.id())
+            .iter()
+            .map(|entry| entry.local_id)
+            .collect::<Vec<_>>()
+    });
+    let started = Arc::new(Mutex::new(Vec::new()));
+    window.update(|_, cx| {
+        let started = started.clone();
+        cx.subscribe(&sidebar, move |_, event: &crate::SidebarEvent, _| {
+            if let crate::SidebarEvent::PipelineStarted {
+                profile_id,
+                profile_name,
+                watcher,
+            } = event
+            {
+                started.lock().expect("started").push(Started {
+                    profile_id: *profile_id,
+                    profile_name: profile_name.clone(),
+                    watcher: watcher.clone(),
+                });
+            }
+        })
+        .detach();
+    });
+
+    (
+        Fixture {
+            machine,
+            signed_in,
+            state,
+            sidebar,
+            profiles,
+            started,
+            _directory: directory,
+        },
+        window,
+    )
+}
+
+impl Fixture {
+    fn connect(&self, index: usize, window: &mut VisualTestContext) {
+        let profile_id = self.profiles[index];
+        self.sidebar.update(window, |sidebar, cx| {
+            sidebar.connect_to_profile(profile_id, cx)
+        });
+    }
+
+    /// What the dialog of the `index`th announced sign-in was last told.
+    fn shown(&self, index: usize) -> Option<PipelineState> {
+        let started = self.started.lock().expect("started");
+        started
+            .get(index)
+            .map(|started| started.watcher.borrow().clone())
+    }
+
+    fn shown_text(&self, index: usize) -> Option<String> {
+        self.shown(index).map(|state| state.to_string())
+    }
+
+    fn shows_url(&self, index: usize) -> bool {
+        matches!(
+            self.shown(index),
+            Some(PipelineState::WaitingForLogin { verification_url: Some(url), .. }) if url == URL
+        )
+    }
+
+    fn connected(&self, index: usize, window: &mut VisualTestContext) -> bool {
+        let profile_id = self.profiles[index];
+        self.state.read_with(window, |state, _| {
+            state.connections().contains_key(&profile_id)
+        })
+    }
+
+    fn settled(&self, index: usize, window: &mut VisualTestContext) -> bool {
+        let profile_id = self.profiles[index];
+        self.state.read_with(window, |state, _| {
+            !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id))
+        })
+    }
+
+    fn failure(&self, index: usize, window: &mut VisualTestContext) -> Option<String> {
+        let profile_id = self.profiles[index];
+        self.state.read_with(window, |state, _| {
+            state.connect_failure(profile_id).map(str::to_string)
+        })
+    }
+
+    fn count(&self, matches: fn(&OperatorOp) -> bool) -> usize {
+        self.machine
+            .requests()
+            .iter()
+            .filter(|op| matches(op))
+            .count()
+    }
+
+    fn starts(&self) -> usize {
+        self.count(
+            |op| matches!(op, OperatorOp::StartSsoLogin { auth_profile } if auth_profile == "dev"),
+        )
+    }
+
+    fn cancels(&self) -> usize {
+        self.count(
+            |op| matches!(op, OperatorOp::CancelSsoLogin { auth_profile } if auth_profile == "dev"),
+        )
+    }
+
+    fn opens(&self) -> usize {
+        self.count(|op| matches!(op, OperatorOp::OpenSession { .. }))
+    }
+
+    fn finish_login(&self, outcome: SsoLoginOutcome) {
+        self.machine.push(OperatorEvent::SsoLoginFinished {
+            login_id: "login-1".to_string(),
+            outcome,
+        });
+    }
+
+    /// What closing the sign-in dialog of the `index`th profile does.
+    fn dismiss(&self, index: usize, window: &mut VisualTestContext) {
+        let profile_id = self.profiles[index];
+        self.state.update(window, |state, _| {
+            state.dismiss_machine_sign_in(profile_id);
+            state.cancel_running_connect_tasks_for_profile(profile_id);
+        });
+    }
+}
+
+#[gpui::test]
+fn a_machine_that_needs_a_login_is_signed_in_and_the_connect_retried_once(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    assert!(!fixture.connected(0, window));
+    assert!(
+        !fixture.settled(0, window),
+        "the connect waits for the login"
+    );
+    {
+        let started = fixture.started.lock().expect("started");
+        assert_eq!(started[0].profile_id, fixture.profiles[0]);
+        assert_eq!(started[0].profile_name, "shop-eu");
+    }
+
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| fixture.connected(0, window));
+    assert_eq!(fixture.shown_text(0).as_deref(), Some("Connected"));
+    assert_eq!((fixture.starts(), fixture.opens()), (1, 2));
+}
+
+#[gpui::test]
+fn a_retry_that_needs_a_login_again_shows_the_error_and_stops(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| fixture.settled(0, window));
+    let failure = fixture.failure(0, window).expect("a failure");
+    assert!(failure.contains(LOGIN_REQUIRED_TEXT), "{failure}");
+    assert!(matches!(
+        fixture.shown(0),
+        Some(PipelineState::Failed { error, .. }) if error.contains(LOGIN_REQUIRED_TEXT)
+    ));
+    assert_eq!((fixture.starts(), fixture.opens()), (1, 2));
+}
+
+#[gpui::test]
+fn closing_the_dialog_before_the_address_arrives_cancels_the_login(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture
+        .machine
+        .hold(|op| matches!(op, OperatorOp::StartSsoLogin { .. }));
+
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.starts() == 1);
+    assert!(matches!(
+        fixture.shown(0),
+        Some(PipelineState::WaitingForLogin {
+            verification_url: None,
+            ..
+        })
+    ));
+    fixture.dismiss(0, window);
+
+    wait_until(window, |_| fixture.cancels() == 1);
+    fixture
+        .machine
+        .release(error(error_code::SSO_LOGIN_FAILED, "cancelled"));
+    wait_until(window, |window| fixture.settled(0, window));
+    assert!(!fixture.connected(0, window));
+    assert_eq!(fixture.shown_text(0).as_deref(), Some("Cancelled"));
+    assert_eq!(fixture.failure(0, window), None);
+    assert_eq!(fixture.opens(), 1);
+}
+
+#[gpui::test]
+fn closing_the_dialog_after_the_address_cancels_the_login(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.dismiss(0, window);
+
+    wait_until(window, |window| {
+        fixture.settled(0, window) && fixture.cancels() == 1
+    });
+    assert!(!fixture.connected(0, window));
+    assert_eq!(fixture.shown_text(0).as_deref(), Some("Cancelled"));
+    assert_eq!(fixture.failure(0, window), None);
+}
+
+#[gpui::test]
+fn every_way_a_login_fails_shows_its_reason(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    let outcomes = [
+        (
+            SsoLoginOutcome::Denied,
+            "The sign-in was refused in the browser.",
+        ),
+        (
+            SsoLoginOutcome::Expired,
+            "The sign-in code expired before it was approved.",
+        ),
+        (
+            SsoLoginOutcome::Failed {
+                reason: "the server may not reach AWS".to_string(),
+            },
+            "the server may not reach AWS",
+        ),
+        (
+            SsoLoginOutcome::Cancelled,
+            "vps-agents ended the sign-in before it finished.",
+        ),
+    ];
+
+    for (attempt, (outcome, reason)) in outcomes.into_iter().enumerate() {
+        fixture.connect(0, window);
+        wait_until(window, |_| fixture.shows_url(attempt));
+        fixture.finish_login(outcome);
+        wait_until(window, |window| fixture.settled(0, window));
+
+        assert_eq!(fixture.failure(0, window).as_deref(), Some(reason));
+        assert_eq!(
+            fixture.shown_text(attempt),
+            Some(format!("Failed at authentication: {reason}"))
+        );
+    }
+
+    for (attempt, (reply, reason)) in [
+        (
+            error(error_code::AWS_CLI_MISSING, "no aws"),
+            "The AWS CLI is not installed on vps-agents.",
+        ),
+        (
+            error(error_code::SSO_LOGIN_FAILED, "the daemon's reason"),
+            "the daemon's reason",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture
+            .machine
+            .answer_with(responder(fixture.signed_in.clone(), reply));
+        fixture.connect(0, window);
+        wait_until(window, |window| {
+            fixture.shown(4 + attempt).is_some() && fixture.settled(0, window)
+        });
+
+        assert_eq!(fixture.failure(0, window).as_deref(), Some(reason));
+    }
+    assert_eq!(fixture.cancels(), 0);
+}
+
+#[gpui::test]
+fn an_address_that_is_not_aws_is_never_shown_and_ends_the_login(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.machine.answer_with(responder(
+        fixture.signed_in.clone(),
+        started("https://evil.example.com/?user_code=ABCD"),
+    ));
+
+    fixture.connect(0, window);
+    wait_until(window, |window| {
+        fixture.settled(0, window) && fixture.cancels() == 1
+    });
+
+    let reason = "vps-agents sent a sign-in address that is not an AWS one.";
+    assert_eq!(fixture.failure(0, window).as_deref(), Some(reason));
+    assert_eq!(
+        fixture.shown_text(0),
+        Some(format!("Failed at authentication: {reason}"))
+    );
+}
+
+#[gpui::test]
+fn a_server_without_sign_in_keeps_showing_its_error(cx: &mut TestAppContext) {
+    let capabilities = ALL_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|capability| *capability != OperatorCapability::SsoLogin)
+        .collect();
+    let (fixture, window) = fixture_with(capabilities, cx);
+
+    fixture.connect(0, window);
+    wait_until(window, |window| fixture.settled(0, window));
+
+    let failure = fixture.failure(0, window).expect("a failure");
+    assert!(failure.contains(LOGIN_REQUIRED_TEXT), "{failure}");
+    assert!(fixture.started.lock().expect("started").is_empty());
+    assert_eq!((fixture.starts(), fixture.opens()), (0, 1));
+}
+
+#[gpui::test]
+fn two_connects_that_need_the_same_login_share_it(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.connect(1, window);
+    wait_until(window, |_| fixture.shows_url(1));
+    assert_eq!(fixture.starts(), 1);
+
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| {
+        fixture.connected(0, window) && fixture.connected(1, window)
+    });
+}
+
+#[gpui::test]
+fn cancelling_one_connect_from_the_tasks_panel_keeps_the_login_for_the_other(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    fixture.connect(1, window);
+    wait_until(window, |_| fixture.shows_url(0) && fixture.shows_url(1));
+
+    fixture.state.update(window, |state, _| {
+        state.cancel_running_connect_tasks_for_profile(fixture.profiles[0])
+    });
+    wait_until(window, |window| fixture.settled(0, window));
+    assert_eq!(fixture.cancels(), 0);
+
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+    wait_until(window, |window| fixture.connected(1, window));
+    assert!(!fixture.connected(0, window));
+}
+
+#[gpui::test]
+fn closing_the_shared_dialog_cancels_every_connect_waiting_on_it(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    fixture.connect(1, window);
+    wait_until(window, |_| fixture.shows_url(0) && fixture.shows_url(1));
+
+    fixture.dismiss(1, window);
+
+    wait_until(window, |window| {
+        fixture.settled(0, window) && fixture.settled(1, window) && fixture.cancels() == 1
+    });
+    assert!(!fixture.connected(0, window) && !fixture.connected(1, window));
+}
+
+#[gpui::test]
+fn a_link_lost_while_waiting_says_so(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+
+    fixture.machine.drop_connections();
+
+    wait_until(window, |window| fixture.settled(0, window));
+    assert_eq!(
+        fixture.failure(0, window).as_deref(),
+        Some("The link to vps-agents was lost while signing in.")
+    );
+}
+
+#[gpui::test]
+fn cancelling_the_only_connect_from_the_tasks_panel_cancels_the_login(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+
+    fixture.state.update(window, |state, _| {
+        state.cancel_running_connect_tasks_for_profile(fixture.profiles[0])
+    });
+
+    wait_until(window, |window| {
+        fixture.settled(0, window) && fixture.cancels() == 1
+    });
+    assert_eq!(fixture.shown_text(0).as_deref(), Some("Cancelled"));
+}
+
+/// Two auth profiles of one SSO session get one login from the machine, and
+/// cancelling either name there would end it for both.
+#[gpui::test]
+fn cancelling_one_of_two_auth_profiles_of_a_login_keeps_it_for_the_other(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.connect(2, window);
+    wait_until(window, |_| fixture.shows_url(1));
+
+    fixture.state.update(window, |state, _| {
+        state.cancel_running_connect_tasks_for_profile(fixture.profiles[0])
+    });
+    wait_until(window, |window| fixture.settled(0, window));
+
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+    wait_until(window, |window| fixture.connected(2, window));
+    let cancels = fixture.count(|op| matches!(op, OperatorOp::CancelSsoLogin { .. }));
+    assert_eq!(cancels, 0);
+}
+
+#[gpui::test]
+fn closing_the_dialog_ends_every_auth_profile_waiting_on_the_login(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.connect(2, window);
+    wait_until(window, |_| fixture.shows_url(1));
+
+    fixture.dismiss(2, window);
+
+    wait_until(window, |window| {
+        fixture.settled(0, window) && fixture.settled(2, window)
+    });
+    assert_eq!(fixture.failure(0, window), None);
+    assert_eq!(fixture.failure(2, window), None);
+}

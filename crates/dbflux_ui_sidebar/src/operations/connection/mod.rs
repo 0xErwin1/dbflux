@@ -9,6 +9,7 @@ use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use std::sync::Arc;
 
 mod direct;
+mod machine_sign_in;
 
 pub(crate) struct HeldDatabaseConnection {
     pub(crate) database: String,

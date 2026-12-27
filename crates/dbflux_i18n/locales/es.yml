@@ -4772,6 +4772,7 @@ login:
     closing: Autenticación correcta. Cerrando este diálogo…
   body:
     sign_in_prompt: 'Inicia sesión con %{provider} para abrir %{profile}.'
+    sign_in_prompt_machine: 'Inicia sesión con %{provider} para abrir %{profile} en %{machine}.'
     waiting: Esperando al navegador
     code_hint: código que muestra el navegador
     browser_open_failed: "No se pudo abrir el navegador automáticamente. Abre la URL manualmente. (%{error}; fallo alternativo: %{fallback_error})"
@@ -4779,6 +4780,12 @@ login:
     timed_out: El inicio de sesión superó el tiempo de espera de 5 minutos
     no_url: No hay URL de inicio de sesión disponible para este proveedor.
     no_url_provided: El proveedor no facilitó la URL de inicio de sesión
+    aws_cli_missing: 'La CLI de AWS no está instalada en %{machine}.'
+    denied: 'El inicio de sesión se rechazó en el navegador.'
+    expired: 'El código de inicio de sesión caducó antes de aprobarse.'
+    ended: '%{machine} terminó el inicio de sesión antes de completarse.'
+    link_lost: 'Se perdió el enlace con %{machine} durante el inicio de sesión.'
+    untrusted_url: '%{machine} envió una dirección de inicio de sesión que no es de AWS.'
 modals:
   close: Cerrar
   active_query:

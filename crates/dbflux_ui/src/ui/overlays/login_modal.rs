@@ -1,6 +1,7 @@
 use crate::ui::icons::AppIcon;
 use crate::ui::labels::{
-    login_browser_open_failed_message, login_progress_label, login_sign_in_prompt, login_user_code,
+    login_browser_open_failed_message, login_machine_sign_in_prompt, login_progress_label,
+    login_sign_in_prompt, login_user_code,
 };
 use dbflux_components::controls::Button;
 use dbflux_components::modals::{Modal, modal_field, modal_lead, modal_value_field};
@@ -52,6 +53,8 @@ pub struct LoginModal {
     /// Whether the sign-in shown was requested by a connection pipeline,
     /// as opposed to a manual sign-in from settings.
     pipeline_bound: bool,
+    /// The linked machine the sign-in is for; `None` for a local one.
+    machine: Option<String>,
     timeout_generation: u64,
     success_generation: u64,
     /// Redraws the waiting state once a second so the elapsed caption and
@@ -71,6 +74,7 @@ impl LoginModal {
             focus_handle: cx.focus_handle(),
             last_provider_name: None,
             pipeline_bound: false,
+            machine: None,
             timeout_generation: 0,
             success_generation: 0,
             _elapsed_refresh: None,
@@ -121,7 +125,8 @@ impl LoginModal {
                 log::debug!(
                     "[login_modal] WaitingForLogin — provider='{}' url={:?}",
                     provider_name,
-                    verification_url
+                    // A machine's address goes to no log.
+                    verification_url.as_ref().filter(|_| self.machine.is_none())
                 );
                 self.visible = true;
                 self.pipeline_bound = true;
@@ -257,6 +262,7 @@ impl LoginModal {
         cx: &mut Context<Self>,
     ) {
         let provider_name = provider_name.into();
+        self.machine = None;
         self.visible = true;
         self.pipeline_bound = false;
         self.last_provider_name = Some(provider_name.clone());
@@ -315,6 +321,12 @@ impl LoginModal {
         }
     }
 
+    /// Says which linked machine the sign-in shown is for; `None` for a local
+    /// one.
+    pub fn set_machine(&mut self, machine: Option<String>) {
+        self.machine = machine;
+    }
+
     fn open_auth_profiles_settings(&mut self, cx: &mut Context<Self>) {
         cx.emit(LoginModalEvent::OpenAuthProfilesSettings);
     }
@@ -349,6 +361,21 @@ fn emphasized(text: String, names: &[&str], cx: &App) -> StyledText {
 }
 
 impl LoginModal {
+    fn sign_in_sentence(&self, provider_name: &str, profile_name: &str, cx: &App) -> StyledText {
+        match &self.machine {
+            Some(machine) => emphasized(
+                login_machine_sign_in_prompt(provider_name, profile_name, machine),
+                &[provider_name, profile_name, machine],
+                cx,
+            ),
+            None => emphasized(
+                login_sign_in_prompt(provider_name, profile_name),
+                &[provider_name, profile_name],
+                cx,
+            ),
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "legacy; split into helpers before extending"
@@ -430,11 +457,7 @@ impl LoginModal {
             .flex_col()
             .gap(ModalMetrics::BODY_GAP)
             .child(modal_lead(
-                emphasized(
-                    login_sign_in_prompt(provider_name, profile_name),
-                    &[provider_name, profile_name],
-                    cx,
-                ),
+                self.sign_in_sentence(provider_name, profile_name, cx),
                 cx,
             ))
             .child(modal_field(
@@ -550,8 +573,9 @@ impl Render for LoginModal {
                 error,
                 provider_name,
             } => {
-                let show_auth_profiles_button =
-                    failed_state_shows_open_auth_profiles_button(provider_name.as_deref());
+                // A machine's auth profile is not among the local ones.
+                let show_auth_profiles_button = self.machine.is_none()
+                    && failed_state_shows_open_auth_profiles_button(provider_name.as_deref());
 
                 let footer = div()
                     .flex()
@@ -885,6 +909,57 @@ mod tests {
         assert_eq!(*cancellations.lock().expect("count lock"), 0);
     }
 
+    /// The only additions for a linked machine are its name in the sentence
+    /// and no way to the local auth profiles, which do not hold the profile.
+    #[gpui::test]
+    fn a_machine_sign_in_names_the_machine_and_a_local_one_does_not(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let capture = Arc::new(FrameCapture::default());
+        let capture_for_window = capture.clone();
+        let (modal, visual) = cx.add_window_view(move |window, cx| {
+            window.observe_frames(&capture_for_window);
+            LoginModal::new(window, cx)
+        });
+
+        for (machine, sentence) in [
+            (
+                Some("vps-agents"),
+                "Sign in with AWS SSO to open dev on vps-agents.",
+            ),
+            (None, "Sign in with AWS SSO to open dev."),
+        ] {
+            visual.update(|window, cx| {
+                modal.update(cx, |modal, cx| {
+                    modal.set_machine(machine.map(str::to_string));
+                    modal.apply_pipeline_state("dev", &waiting_for_login(None), window, cx);
+                });
+                window.refresh();
+            });
+            visual.run_until_parked();
+            assert!(
+                frame_shows_text(&latest_frame(&capture), sentence),
+                "{sentence}"
+            );
+
+            visual.update(|window, cx| {
+                modal.update(cx, |modal, cx| {
+                    let failed = PipelineState::Failed {
+                        stage: "authentication".to_string(),
+                        error: "denied".to_string(),
+                    };
+                    modal.apply_pipeline_state("dev", &failed, window, cx);
+                });
+                window.refresh();
+            });
+            visual.run_until_parked();
+            assert_eq!(
+                has_node(&latest_frame(&capture), "login-open-auth-profiles"),
+                machine.is_none()
+            );
+        }
+    }
+
     #[test]
     fn progress_label_counts_minutes_and_seconds() {
         assert_eq!(login_progress_label(64, 300), "1:04 / 5:00");
@@ -932,11 +1007,18 @@ mod tests {
         "login.error.timed_out",
         "login.error.no_url",
         "login.error.no_url_provided",
+        "login.body.sign_in_prompt_machine",
+        "login.error.aws_cli_missing",
+        "login.error.denied",
+        "login.error.expired",
+        "login.error.ended",
+        "login.error.link_lost",
+        "login.error.untrusted_url",
     ];
 
     #[test]
     fn login_keys_resolve_in_every_locale() {
-        for locale in ["en", "es", "ko", "zh_Hans"] {
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
             for key in LOGIN_CATALOG_KEYS {
                 let value = dbflux_i18n::t!(key, locale = locale);
 

@@ -39,10 +39,29 @@ use crate::test_support::{FakeKeyring, MemoryStore, new_pin_store};
 /// What a machine answers to one request.
 pub type Responder = Arc<dyn Fn(&OperatorOp) -> OperatorReply + Send + Sync>;
 
+/// Whether a request's reply is held back.
+pub type Holds = fn(&OperatorOp) -> bool;
+
+/// What a connection writes besides the replies to the requests it reads.
+#[derive(Clone)]
+enum Push {
+    Event(OperatorEvent),
+    Reply(OperatorResponse),
+}
+
+/// A request whose reply a test is holding back. Weak, so a held request does
+/// not keep its connection open after [`ScriptedMachine::drop_connections`].
+struct HeldRequest {
+    id: u64,
+    connection: mpsc::WeakUnboundedSender<Push>,
+}
+
 struct Inner {
     responder: Mutex<Responder>,
     requests: Mutex<Vec<OperatorOp>>,
-    pushers: Mutex<Vec<mpsc::UnboundedSender<OperatorEvent>>>,
+    pushers: Mutex<Vec<mpsc::UnboundedSender<Push>>>,
+    holding: Mutex<Option<Holds>>,
+    held: Mutex<Vec<HeldRequest>>,
     capabilities: Vec<OperatorCapability>,
     egress_mode: Mutex<Option<dbflux_core::DaemonEgressMode>>,
 }
@@ -73,6 +92,8 @@ impl ScriptedMachine {
                 responder: Mutex::new(Arc::new(responder)),
                 requests: Mutex::new(Vec::new()),
                 pushers: Mutex::new(Vec::new()),
+                holding: Mutex::new(None),
+                held: Mutex::new(Vec::new()),
                 capabilities,
                 egress_mode: Mutex::new(None),
             }),
@@ -99,7 +120,29 @@ impl ScriptedMachine {
 
     /// Pushes an event on every open connection.
     pub fn push(&self, event: OperatorEvent) {
-        locked(&self.inner.pushers).retain(|pusher| pusher.send(event.clone()).is_ok());
+        locked(&self.inner.pushers)
+            .retain(|pusher| pusher.send(Push::Event(event.clone())).is_ok());
+    }
+
+    /// Leaves the requests `matches` accepts unanswered until
+    /// [`Self::release`], while the connection goes on serving the others.
+    pub fn hold(&self, matches: Holds) {
+        *locked(&self.inner.holding) = Some(matches);
+    }
+
+    /// Answers every held request with `reply`.
+    pub fn release(&self, reply: OperatorReply) {
+        for held in locked(&self.inner.held).drain(..) {
+            if let Some(connection) = held.connection.upgrade() {
+                let response = OperatorResponse {
+                    id: held.id,
+                    reply: reply.clone(),
+                };
+                if connection.send(Push::Reply(response)).is_err() {
+                    log::debug!("the held connection ended before its reply");
+                }
+            }
+        }
     }
 
     /// Ends every open connection, as a dropped link or a restarted daemon
@@ -117,8 +160,9 @@ impl ScriptedMachine {
     fn connect(&self) -> tokio::io::DuplexStream {
         let (client_end, server_end) = tokio::io::duplex(1024 * 1024);
         let (pusher, events) = mpsc::unbounded_channel();
+        let held_pusher = pusher.downgrade();
         locked(&self.inner.pushers).push(pusher);
-        tokio::spawn(serve(self.inner.clone(), server_end, events));
+        tokio::spawn(serve(self.inner.clone(), server_end, events, held_pusher));
         client_end
     }
 }
@@ -126,7 +170,8 @@ impl ScriptedMachine {
 async fn serve(
     inner: Arc<Inner>,
     stream: tokio::io::DuplexStream,
-    mut events: mpsc::UnboundedReceiver<OperatorEvent>,
+    mut events: mpsc::UnboundedReceiver<Push>,
+    this_connection: mpsc::WeakUnboundedSender<Push>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
@@ -153,6 +198,13 @@ async fn serve(
                     },
                     op => {
                         locked(&inner.requests).push(op.clone());
+                        if locked(&inner.holding).is_some_and(|holds| holds(op)) {
+                            locked(&inner.held).push(HeldRequest {
+                                id: request.id,
+                                connection: this_connection.clone(),
+                            });
+                            continue;
+                        }
                         let responder = locked(&inner.responder).clone();
                         responder(op)
                     }
@@ -163,10 +215,16 @@ async fn serve(
                 }
             }
             event = events.recv() => {
-                let Some(event) = event else { return };
-                sequence += 1;
-                let frame = OperatorEventFrame::new(sequence, 0, event);
-                if write_line(&mut writer, &frame).await.is_err() {
+                let written = match event {
+                    Some(Push::Event(event)) => {
+                        sequence += 1;
+                        let frame = OperatorEventFrame::new(sequence, 0, event);
+                        write_line(&mut writer, &frame).await
+                    }
+                    Some(Push::Reply(response)) => write_line(&mut writer, &response).await,
+                    None => return,
+                };
+                if written.is_err() {
                     return;
                 }
             }

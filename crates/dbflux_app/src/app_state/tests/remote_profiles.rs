@@ -43,7 +43,10 @@ fn a_profile_whose_driver_nobody_describes_says_which_and_who_did_not() {
     state.replace_remote_profiles("m1", "vps-agents", vec![summary("p1", "no-such-driver")]);
     let id = state.remote_profiles().for_machine("m1")[0].local_id;
 
-    let failure = state.prepare_connect_remote_profile(id).err().unwrap();
+    let failure = state
+        .prepare_connect_remote_profile(id, Default::default())
+        .err()
+        .unwrap();
 
     assert_eq!(
         failure,
@@ -135,7 +138,7 @@ fn an_unknown_profile_is_not_found() {
     let state = state();
 
     let failure = state
-        .prepare_connect_remote_profile(uuid::Uuid::new_v4())
+        .prepare_connect_remote_profile(uuid::Uuid::new_v4(), Default::default())
         .err()
         .unwrap();
 

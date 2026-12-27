@@ -1,7 +1,7 @@
 //! The profiles of linked machines inside the app state: what the connect
 //! pipeline needs to open one, and where a machine's questions go.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dbflux_core::{
     ConnectProfileParams, Connection, ConnectionProfile, DbKind, DriverMetadata,
@@ -28,6 +28,17 @@ impl AppState {
     /// Whether `profile_id` names a profile of a linked machine.
     pub fn is_remote_profile(&self, profile_id: Uuid) -> bool {
         self.remote_profiles.get(profile_id).is_some()
+    }
+
+    /// Ends the machine sign-in the connect of `profile_id` waits on.
+    pub fn dismiss_machine_sign_in(&self, profile_id: Uuid) {
+        // A local connect has no machine, and asking for the host would build
+        // one.
+        if self.is_remote_profile(profile_id)
+            && let Ok(host) = self.machines_host()
+        {
+            host.dismiss_sign_in(profile_id);
+        }
     }
 
     /// Stores what a machine reported when its link connected.
@@ -137,9 +148,14 @@ impl AppState {
     /// is what the machine reported for the profile's driver; a machine that
     /// reported none falls back to the driver this desktop has registered for
     /// the same id, and a profile with neither cannot be opened.
+    ///
+    /// The driver writes to `login_refused` the auth profile of a connect the
+    /// machine refused for want of a login, which the connect's error text
+    /// does not carry as a value.
     pub fn prepare_connect_remote_profile(
         &self,
         profile_id: Uuid,
+        login_refused: Arc<OnceLock<String>>,
     ) -> Result<ConnectProfileParams, PrepareConnectError> {
         let entry = self
             .remote_profiles
@@ -167,7 +183,8 @@ impl AppState {
             &metadata,
             Some(prompter),
             Some(audit_notices),
-        );
+        )
+        .noting_refused_logins(login_refused);
 
         Ok(ConnectProfileParams {
             profile: entry.profile(kind),

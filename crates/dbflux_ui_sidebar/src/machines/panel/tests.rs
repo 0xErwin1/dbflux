@@ -490,7 +490,7 @@ mod sessions {
         let params = linked
             .app_state
             .read_with(window, |state, _| {
-                state.prepare_connect_remote_profile(linked.profile_id)
+                state.prepare_connect_remote_profile(linked.profile_id, Default::default())
             })
             .expect("the profile can be opened");
         let connection: Arc<dyn Connection> = Arc::from(

@@ -179,6 +179,19 @@ pub(crate) fn login_sign_in_prompt(provider_name: &str, profile_name: &str) -> S
     )
 }
 
+pub(crate) fn login_machine_sign_in_prompt(
+    provider_name: &str,
+    profile_name: &str,
+    machine_name: &str,
+) -> String {
+    dbflux_i18n::t!(
+        "login.body.sign_in_prompt_machine",
+        provider = provider_name,
+        profile = profile_name,
+        machine = machine_name
+    )
+}
+
 /// Formats the "1:04 / 5:00" counter next to the sign-in progress bar.
 pub(crate) fn login_progress_label(elapsed_secs: u64, total_secs: u64) -> String {
     let clock = |seconds: u64| format!("{}:{:02}", seconds / 60, seconds % 60);

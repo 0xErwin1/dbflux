@@ -4772,6 +4772,7 @@ login:
     closing: Authentication succeeded. Closing this dialog…
   body:
     sign_in_prompt: 'Sign in with %{provider} to open %{profile}.'
+    sign_in_prompt_machine: 'Sign in with %{provider} to open %{profile} on %{machine}.'
     waiting: Waiting for the browser
     code_hint: code shown in the browser
     browser_open_failed: "Could not open browser automatically. Open the URL manually. (%{error}; fallback failed: %{fallback_error})"
@@ -4779,6 +4780,12 @@ login:
     timed_out: Login timed out after 5 minutes
     no_url: No login URL is available for this provider.
     no_url_provided: Login URL not provided by provider
+    aws_cli_missing: 'The AWS CLI is not installed on %{machine}.'
+    denied: 'The sign-in was refused in the browser.'
+    expired: 'The sign-in code expired before it was approved.'
+    ended: '%{machine} ended the sign-in before it finished.'
+    link_lost: 'The link to %{machine} was lost while signing in.'
+    untrusted_url: '%{machine} sent a sign-in address that is not an AWS one.'
 modals:
   close: Close
   active_query:
