@@ -22,6 +22,7 @@ impl Runner {
             let name = runner.typed_name(name)?;
             let store = runner.stores()?;
             let now = runner.clock.now();
+            let host = host.with_device_name(name.clone());
             let request = join::start(host, name, this_system(), now, &store)
                 .map_err(|error| runner.flow_failed(&error))?;
 

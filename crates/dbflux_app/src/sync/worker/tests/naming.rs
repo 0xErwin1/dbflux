@@ -6,7 +6,7 @@ use dbflux_sync_client::test_support::{Reply, World, account};
 use dbflux_sync_protocol::{DeviceId, DeviceName, DeviceSystem};
 
 use super::*;
-use crate::sync::worker::Reason;
+use crate::sync::worker::{FlowKind, Reason};
 
 /// What another device of the account reads of the names.
 fn named(rig: &Rig, peer: &mut Peer, device: DeviceId) -> Option<String> {
@@ -309,4 +309,55 @@ fn a_conflict_of_the_first_round_carries_the_name_the_account_has() {
         names.iter().any(|name| name.ends_with("(Ana's laptop)")),
         "{names:?}"
     );
+}
+
+/// The names of this device that are saved, and the one it has in the account.
+fn saved_name(rig: &mut Rig) -> Option<String> {
+    rig.stop();
+    let name = {
+        let store = rig.store();
+        let saved = rig.host(&store).saved().expect("saved");
+        saved.device_name().map(|name| name.as_str().to_owned())
+    };
+    rig.start();
+
+    name
+}
+
+#[test]
+fn the_typed_name_is_used_by_continue_after_a_restart_and_not_kept() {
+    let mut rig = Rig::new(World::empty());
+    rig.start();
+    let told = rig.ask(Request::Create {
+        server: rig.server(),
+        email: Secret::new(EMAIL),
+        invite: Secret::new(INVITE),
+        name: "typed".to_owned(),
+    });
+    let flow = told.id;
+    let FlowStep::Words(words) = told.step(flow) else {
+        panic!("expected the words");
+    };
+    let FlowStep::AskWords(positions) = rig.say(flow, Step::WordsWritten).step(flow) else {
+        panic!("expected positions");
+    };
+    rig.world
+        .answer_instead(|request| (request.path == "/v1/accounts").then(Reply::dropped));
+    rig.say(flow, Step::AskedWords(words_at(&words, positions)));
+    rig.world.honest_again();
+    assert_eq!(saved_name(&mut rig).as_deref(), Some("typed"));
+
+    let told = rig.ask(Request::Continue(FlowKind::Creating));
+    let told = rig.say(
+        told.id,
+        Step::Details {
+            email: Secret::new(EMAIL),
+            invite: Secret::new(INVITE),
+        },
+    );
+
+    assert_eq!(told.answer(), Answer::Done);
+    let device = this_device(&rig);
+    assert_eq!(name_of(&rig, device).as_deref(), Some("typed"));
+    assert_eq!(saved_name(&mut rig), None);
 }

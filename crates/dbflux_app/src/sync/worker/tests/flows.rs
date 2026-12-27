@@ -742,3 +742,39 @@ fn a_leave_cut_after_tracking_is_off_keeps_what_it_deleted() {
 fn a_leave_cut_inside_its_finish_keeps_what_it_deleted() {
     cut_at("BEFORE DELETE ON syn_store_messages");
 }
+
+#[test]
+fn who_revoked_this_device_keeps_its_name_after_a_restart() {
+    let (mut rig, laptop, device) = up_to_date();
+    {
+        let mut replica = laptop.machine.replica(&rig.world);
+        let mut session = laptop.machine.session(&rig.world);
+        let name = DeviceName::new("laptop of Ana").expect("name");
+        Engine::of(
+            laptop.machine.host(&rig.world),
+            rig.world.space_of(),
+            "laptop",
+        )
+        .expect("engine")
+        .name_device(&mut replica, &mut session, &name, DeviceSystem::Linux)
+        .expect("named");
+    }
+    rig.sync_now();
+    revoke_the_rig(&rig, &laptop, device, false);
+
+    rig.sync_now();
+
+    for restarted in [false, true] {
+        if restarted {
+            rig.restart();
+        }
+        let Status::Revoked(revocation) = rig.status() else {
+            panic!("expected to be revoked, not {:?}", rig.status());
+        };
+        assert_eq!(
+            revocation.by_name.as_deref(),
+            Some("laptop of Ana"),
+            "{restarted}"
+        );
+    }
+}

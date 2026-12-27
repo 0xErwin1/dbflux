@@ -95,7 +95,10 @@ impl Runner {
 
             match revoking.run(&mut account.replica, &mut account.session) {
                 // What the save that ended it left to be told.
-                Ok(_) => self.tell_saved_notices(),
+                Ok(_) => {
+                    self.tell_saved_notices();
+                    self.tell_view(false);
+                }
                 Err(error) => {
                     let shown = match &error {
                         FlowError::KeysNotHeld(keys) => Some(keys.clone()),

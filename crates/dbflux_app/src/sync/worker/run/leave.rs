@@ -7,7 +7,7 @@ use dbflux_storage::{
 };
 use dbflux_sync::{KindState, kind_states};
 use dbflux_sync_client::{FlowError, FlowStore, flow::leave};
-use dbflux_sync_protocol::{CollectionName, SpaceId};
+use dbflux_sync_protocol::{CollectionName, DeviceName, Signer, SpaceId};
 
 use super::Runner;
 use crate::sync::worker::{
@@ -27,7 +27,16 @@ impl Runner {
                 "this device is revoked",
             ));
         };
-        let leaving = leave::revoked(account.host.clone(), &account.replica)?;
+        let mut leaving = leave::revoked(account.host.clone(), &account.replica)?;
+        // Kept with the notice: the names go with the account.
+        leaving.revoked_by_name = leaving
+            .revoked_by
+            .as_ref()
+            .and_then(|by| match by.signer {
+                Signer::Device { device_id } => self.view.names.get(&device_id),
+                _ => None,
+            })
+            .and_then(|name| DeviceName::new(name.as_str()).ok());
 
         let doomed = match leaving.wipe {
             true => self.doomed(false)?,

@@ -5,7 +5,7 @@ use dbflux_sync_client::{
     flow::approve::{self, Approve},
     test_support::{Machine, Reply, World, account},
 };
-use dbflux_sync_protocol::DeviceSystem;
+use dbflux_sync_protocol::{DeviceId, DeviceSystem};
 
 use super::*;
 use crate::sync::worker::{FlowKind, Reason, Refused};
@@ -299,4 +299,54 @@ fn cancel_before_the_request_arrived_drops_it_and_after_the_confirmation_keeps_i
     let told = rig.ask(Request::Cancel(flow));
     assert!(told.closed(flow));
     assert_eq!(rig.state().unfinished, [FlowKind::Joining]);
+}
+
+/// The joins that this device is still told it may have left behind.
+fn left_behind(rig: &mut Rig) -> Vec<DeviceId> {
+    rig.stop();
+    let devices = {
+        let store = rig.store();
+        let saved = rig.host(&store).saved().expect("saved");
+        saved
+            .notices()
+            .iter()
+            .filter_map(|notice| match notice {
+                Notice::JoinDropped { device_id, .. } => Some(*device_id),
+                _ => None,
+            })
+            .collect()
+    };
+    rig.start();
+
+    devices
+}
+
+#[test]
+fn a_dropped_join_is_told_until_the_account_says_that_device_is_revoked() {
+    let (mut rig, laptop) = rig();
+    let flow = comparing(&rig, &laptop);
+    rig.say(flow, Step::CodesDiffer);
+    let flow = comparing(&rig, &laptop);
+    rig.say(flow, Step::CodesMatch);
+    assert_eq!(rig.status(), Status::UpToDate);
+    let dropped = left_behind(&mut rig);
+    let [dropped] = dropped[..] else {
+        panic!("one dropped join: {dropped:?}");
+    };
+
+    // Still a device of the account.
+    rig.sync_now();
+    assert_eq!(left_behind(&mut rig), [dropped]);
+
+    let peer = Peer::of(&rig.world, laptop);
+    super::flows::revoke_the_rig(&rig, &peer, dropped, false);
+    rig.events();
+    rig.sync_now();
+
+    let told = rig.events().into_iter().any(|event| {
+        matches!(event, SyncEvent::AccountNoticesDropped(notices)
+            if matches!(notices[..], [Notice::JoinDropped { device_id, .. }] if device_id == dropped))
+    });
+    assert!(told);
+    assert!(left_behind(&mut rig).is_empty());
 }

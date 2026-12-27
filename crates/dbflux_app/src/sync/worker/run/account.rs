@@ -74,6 +74,9 @@ impl Runner {
         // Without an account or a flow there is no server to build a client for
         // and nothing to ask the keyring.
         let saved = FlowStore::load(&store)?;
+        if let Some(name) = saved.device_name() {
+            self.naming.typed(name.clone());
+        }
         if saved.lacks_origin() {
             return Err(StoreError::Unreadable("an account on no server".to_owned()).into());
         }
@@ -485,6 +488,8 @@ impl Runner {
             });
         }
 
+        // The round pulled the chain and verified it.
+        self.drop_settled_notices();
         // The head was reached.
         if !left {
             self.write_name();

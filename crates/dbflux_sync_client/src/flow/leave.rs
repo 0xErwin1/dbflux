@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use dbflux_sync_protocol::{CollectionName, DeviceId, IdentityOp, Signer};
+use dbflux_sync_protocol::{CollectionName, DeviceId, DeviceName, IdentityOp, Signer};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -82,6 +82,9 @@ pub struct Leaving {
     /// Who revoked this device and when, by the entry of the verified chain.
     /// The time is what its signer wrote. Only [`revoked`] gives it.
     pub revoked_by: Option<RevokedBy>,
+    /// What the application knows the device of [`Leaving::revoked_by`] to be
+    /// called. It is saved with the notice of the revocation.
+    pub revoked_by_name: Option<DeviceName>,
 }
 
 /// Passes the keys on. It changes nothing else, and after an error it is run
@@ -122,6 +125,7 @@ pub fn turn_off<S: CopyStore>(
         unfinished,
         left_behind: Vec::new(),
         revoked_by: None,
+        revoked_by_name: None,
     })
 }
 
@@ -149,6 +153,7 @@ pub fn forget(host: Host, copy: &impl CopyStore) -> Result<Leaving, FlowError> {
         unfinished,
         left_behind: left_behind(&saved, member, revoked),
         revoked_by: None,
+        revoked_by_name: None,
     })
 }
 
@@ -218,6 +223,7 @@ pub fn revoked<S: CopyStore>(host: Host, replica: &Replica<S>) -> Result<Leaving
         unfinished,
         left_behind: Vec::new(),
         revoked_by,
+        revoked_by_name: None,
     })
 }
 
@@ -310,6 +316,7 @@ impl Leaving {
                     account_id: member.account_id,
                     device_id: member.device_id,
                     by: self.revoked_by.clone(),
+                    by_name: self.revoked_by_name.clone().map(Into::into),
                     deleted,
                 });
             }

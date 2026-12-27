@@ -635,6 +635,7 @@ fn a_revocation_is_saved_once_and_kept_until_the_device_is_in_an_account_again()
     // It was done, and only the rest is tried again.
     assert_eq!(leaving.tell_revoked(counts(0)), Ok(false));
     let told = Notice::Revoked {
+        by_name: None,
         account_id: member.account_id,
         device_id: member.device_id,
         by: leaving.revoked_by.clone(),

@@ -234,3 +234,46 @@ fn a_cut_creation_is_discarded_after_a_restart() {
     let told = rig.ask(Request::Discard(FlowKind::Creating));
     assert_eq!(told.answer(), Answer::Refused(Refused::NotNow));
 }
+
+#[test]
+fn continue_says_that_it_works_until_the_first_round_ends() {
+    let mut rig = rig();
+    let (flow, words, positions) = asked(&rig);
+    drop_accounts(&rig);
+    rig.say(flow, Step::AskedWords(words_at(&words, positions)));
+    rig.world.honest_again();
+    rig.restart();
+    let flow = rig.ask(Request::Continue(FlowKind::Creating)).id;
+    assert_eq!(rig.status(), Status::Off);
+
+    let told = rig.say(
+        flow,
+        Step::Details {
+            email: Secret::new(EMAIL),
+            invite: Secret::new(INVITE),
+        },
+    );
+
+    let statuses: Vec<Status> = told
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            SyncEvent::State(state) => Some(state.status.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.first(), Some(&Status::Syncing), "{statuses:?}");
+    assert_eq!(statuses.last(), Some(&Status::UpToDate), "{statuses:?}");
+    assert!(!statuses.contains(&Status::Off), "{statuses:?}");
+}
+
+#[test]
+fn a_creation_that_fails_again_is_not_left_as_working() {
+    let rig = rig();
+    let (flow, words, positions) = asked(&rig);
+    drop_accounts(&rig);
+
+    rig.say(flow, Step::AskedWords(words_at(&words, positions)));
+
+    assert_eq!(rig.status(), Status::Off);
+}

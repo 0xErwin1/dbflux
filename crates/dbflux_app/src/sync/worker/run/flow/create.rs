@@ -15,7 +15,7 @@ use crate::sync::worker::{
     answer::{Reason, Refused},
     request::{RequestId, Secret},
     run::Runner,
-    state::FlowStep,
+    state::{FlowStep, Status},
 };
 
 impl Runner {
@@ -38,7 +38,7 @@ impl Runner {
     ) -> Outcome {
         self.open_enrolment(id, |runner| {
             let host = runner.new_host(server)?;
-            runner.typed_name(name)?;
+            let host = host.with_device_name(runner.typed_name(name)?);
             let shown = create::start(host, email.expose(), invite.expose())
                 .map_err(|error| runner.flow_failed(&error))?;
 
@@ -95,9 +95,13 @@ impl Runner {
             Err(answer) => return (Some(At::Creating(creating)), Err(answer)),
         };
 
+        // Until the first round ends, which says how it went.
+        let before = self.status();
+        self.set_status(Status::Syncing);
         match creating.run(&store) {
             Ok(_) => (None, Ok(())),
             Err(error) => {
+                self.set_status(before);
                 let answer = self.flow_failed(&error);
                 if is_over(&error) {
                     return (None, Err(answer));

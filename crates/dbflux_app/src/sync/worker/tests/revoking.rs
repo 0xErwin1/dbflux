@@ -278,3 +278,30 @@ fn discarding_what_may_still_be_stored_says_it_still_revokes() {
     assert_eq!(told.answer(), Answer::Failed(Reason::StillRevoking));
     assert_eq!(rig.state().unfinished, [FlowKind::Revocation]);
 }
+
+/// The devices of each state told before the request was answered.
+fn listed_before_the_answer(told: &Told) -> Vec<Vec<DeviceId>> {
+    told.events
+        .iter()
+        .take_while(|event| !matches!(event, SyncEvent::Answer(..)))
+        .filter_map(|event| match event {
+            SyncEvent::State(state) => Some(state.devices.iter().map(|held| held.id).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_list_of_devices_is_told_as_soon_as_a_revocation_ends() {
+    let (rig, peer, device) = up_to_date();
+    let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
+
+    let told = rig.say(flow, revoke(Vec::new()));
+
+    assert_eq!(
+        listed_before_the_answer(&told).last(),
+        Some(&vec![device]),
+        "{:?}",
+        told.events
+    );
+}

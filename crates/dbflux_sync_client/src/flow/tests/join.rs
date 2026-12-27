@@ -760,3 +760,33 @@ fn a_first_pull_behind_the_reply_is_fetched_again() {
 
     assert_eq!(new.open_all(&world), (3, 0));
 }
+
+/// The name typed for the device is saved with the flow and not printed, and a
+/// state written before it was saved still opens.
+#[test]
+fn a_saved_join_keeps_the_typed_name_until_it_ends() {
+    let (world, ..) = account();
+    let new = Machine::default();
+    let name = || DeviceName::new("thinkpad").unwrap();
+    let mut request = start(
+        new.host(&world).with_device_name(name()),
+        name(),
+        DeviceSystem::Linux,
+        Instant::now(),
+        &new.copy,
+    )
+    .unwrap();
+    let saved = new.flows.load().unwrap();
+    assert_eq!(saved.device_name(), Some(&name()));
+    assert!(!format!("{saved:?}").contains("thinkpad"));
+
+    let mut before = serde_json::to_value(&saved).unwrap();
+    before.as_object_mut().unwrap().remove("device_name");
+    let before: Saved = serde_json::from_value(before).unwrap();
+    assert_eq!(before.device_name(), None);
+    assert_eq!(before.enrolment(), saved.enrolment());
+
+    request.send(Instant::now()).unwrap();
+    request.cancel(&new.copy).unwrap();
+    assert_eq!(new.flows.load().unwrap().device_name(), None);
+}

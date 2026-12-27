@@ -135,6 +135,8 @@ pub enum FlowKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revocation {
     pub by: Option<RevokedBy>,
+    /// What that device was called, if this one knew when it left.
+    pub by_name: Option<String>,
     /// What the revocation ordered to delete, and was. Empty if the copies
     /// stayed.
     pub deleted: BTreeMap<SyncCollection, usize>,
@@ -153,6 +155,9 @@ pub enum SyncEvent {
     /// What a flow saved for the person, see
     /// [`Saved::notices`](dbflux_sync_client::Saved::notices).
     AccountNotices(Vec<dbflux_sync_client::Notice>),
+    /// Notices told before that no longer hold, and are not saved any more:
+    /// the account says that the devices they name are revoked.
+    AccountNoticesDropped(Vec<dbflux_sync_client::Notice>),
     /// Each request is answered once.
     Answer(RequestId, Answer),
     /// The step the flow of this request is on.

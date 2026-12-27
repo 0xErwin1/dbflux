@@ -218,3 +218,23 @@ fn approving_needs_an_account() {
     assert_eq!(told.answer(), Answer::Refused(Refused::NoAccount));
     assert!(rig.tables_of_sync().is_empty());
 }
+
+#[test]
+fn the_list_of_devices_is_told_as_soon_as_an_approval_ends() {
+    let (rig, _peer, _) = up_to_date();
+    let (_request, code, _, _) = newcomer(&rig);
+    let flow = comparing(&rig, &code);
+
+    let told = rig.say(flow, Step::CodesMatch);
+
+    let listed = told
+        .events
+        .iter()
+        .take_while(|event| !matches!(event, SyncEvent::Answer(..)))
+        .filter_map(|event| match event {
+            SyncEvent::State(state) => Some(state.devices.len()),
+            _ => None,
+        })
+        .last();
+    assert_eq!(listed, Some(3), "{:?}", told.events);
+}
