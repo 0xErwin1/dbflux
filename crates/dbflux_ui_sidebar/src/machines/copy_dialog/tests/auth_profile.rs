@@ -308,6 +308,21 @@ fn the_toast_names_the_auth_profile_only_when_the_machine_used_another_name() {
         Some("Auth profile there: corp-sso-dev-2.")
     );
     assert_eq!(travelled.body("vps-eu", None), None);
+
+    let copied = CopiedAuthProfile {
+        name: "corp-sso-dev-2".to_string(),
+        added: true,
+    };
+    assert!(
+        travelled
+            .durability_body("vps-eu", Some(&copied))
+            .ends_with(" Auth profile there: corp-sso-dev-2.")
+    );
+    assert!(
+        !travelled
+            .durability_body("vps-eu", None)
+            .contains("Auth profile")
+    );
 }
 
 #[::core::prelude::v1::test]

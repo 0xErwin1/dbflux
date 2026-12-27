@@ -59,6 +59,19 @@ struct Loaded {
     auth: Option<CarriedAuthProfile>,
 }
 
+fn copied_toast(source_name: &str, machine: &str, name: &str, body: Option<String>) -> Toast {
+    let toast = Toast::success(dbflux_i18n::t!(
+        "machines.copy.result.copied_title",
+        profile = source_name,
+        machine = machine,
+        name = name
+    ));
+    match body {
+        Some(body) => toast.body(body),
+        None => toast,
+    }
+}
+
 fn preview_of(source: &CopySource, auth: Option<&CarriedAuthProfile>) -> CopyPreview {
     match auth {
         Some(auth) => source.preview_with_auth_profile(auth),
@@ -391,8 +404,14 @@ impl CopyConnectionDialog {
                 ..
             } => {
                 usage.record(dbflux_app::machine_links::MachineFeature::CopyToMachine);
-                let body = travelled.body(&destination.name, auth_profile.as_ref());
-                self.announce_copied(destination, source_name, name, body, warning, cx);
+                let toast = if warning.is_some() {
+                    Toast::warning(dbflux_i18n::t!("machines.copy.result.durability_title"))
+                        .body(travelled.durability_body(&destination.name, auth_profile.as_ref()))
+                } else {
+                    let body = travelled.body(&destination.name, auth_profile.as_ref());
+                    copied_toast(source_name, &destination.name, name, body)
+                };
+                toast.push(cx);
                 self.panel
                     .update(cx, |panel, cx| panel.reload_listing(&destination.id, cx));
                 self.close(cx);
@@ -467,38 +486,6 @@ impl CopyConnectionDialog {
             }
         }
         cx.notify();
-    }
-
-    fn announce_copied(
-        &self,
-        destination: &Destination,
-        source_name: &str,
-        name: &str,
-        body: Option<String>,
-        warning: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let machine = destination.name.clone();
-        match warning {
-            Some(_) => Toast::warning(dbflux_i18n::t!("machines.copy.result.durability_title"))
-                .body(dbflux_i18n::t!(
-                    "machines.copy.result.durability_body",
-                    machine = machine
-                ))
-                .push(cx),
-            None => {
-                let mut toast = Toast::success(dbflux_i18n::t!(
-                    "machines.copy.result.copied_title",
-                    profile = source_name,
-                    machine = machine,
-                    name = name
-                ));
-                if let Some(body) = body {
-                    toast = toast.body(body);
-                }
-                toast.push(cx);
-            }
-        }
     }
 
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {

@@ -35,16 +35,36 @@ impl Travelled {
     /// profile's name there when the machine used another one. `None` when
     /// there is neither.
     pub(super) fn body(&self, machine: &str, copied: Option<&CopiedAuthProfile>) -> Option<String> {
-        let renamed = copied
+        let lines: Vec<String> = self
+            .stored(machine)
+            .into_iter()
+            .chain(self.renamed(copied))
+            .collect();
+        (!lines.is_empty()).then(|| lines.join(" "))
+    }
+
+    /// The toast body for a copy the machine may lose in a crash.
+    pub(super) fn durability_body(
+        &self,
+        machine: &str,
+        copied: Option<&CopiedAuthProfile>,
+    ) -> String {
+        let warning = dbflux_i18n::t!("machines.copy.result.durability_body", machine = machine);
+        match self.renamed(copied) {
+            Some(renamed) => format!("{warning} {renamed}"),
+            None => warning,
+        }
+    }
+
+    fn renamed(&self, copied: Option<&CopiedAuthProfile>) -> Option<String> {
+        copied
             .filter(|copied| self.auth_profile.as_ref() != Some(&copied.name))
             .map(|copied| {
                 dbflux_i18n::t!(
                     "machines.copy.result.auth_profile_renamed",
                     name = copied.name.clone()
                 )
-            });
-        let lines: Vec<String> = self.stored(machine).into_iter().chain(renamed).collect();
-        (!lines.is_empty()).then(|| lines.join(" "))
+            })
     }
 
     fn stored(&self, machine: &str) -> Option<String> {
