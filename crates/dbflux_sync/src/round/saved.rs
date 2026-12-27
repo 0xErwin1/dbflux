@@ -66,8 +66,12 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(())
     }
 
-    /// Whether a choice of this device was sent and may still be stored.
-    pub(super) fn choice_is_open(&self) -> Result<bool, RoundError> {
+    /// Whether a choice of this device was sent and may still be stored. With
+    /// every kind off here none is saved, so there may always be one.
+    pub(super) fn choice_may_be_open(&self) -> Result<bool, RoundError> {
+        if self.tracking.enabled()?.is_empty() {
+            return Ok(true);
+        }
         let sent = self.tracking.sent()?;
 
         Ok(sent

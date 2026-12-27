@@ -52,7 +52,7 @@ impl<S: CopyStore> Run<'_, S> {
                 // An earlier choice of this device, whose answer was lost,
                 // could still be stored and undo this one. Writing what the
                 // account says already takes its place in the feed.
-                Next::Done if self.choice_is_open()? => account,
+                Next::Done if self.choice_may_be_open()? => account,
                 Next::Done => return Ok(()),
             };
             // A device deletes what it has read, so it reads all there is

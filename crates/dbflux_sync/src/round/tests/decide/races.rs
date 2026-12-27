@@ -3,6 +3,7 @@
 
 use dbflux_storage::bootstrap::StorageRuntime;
 
+use super::preview::waiting;
 use super::*;
 
 fn is_envelope_read(request: &Request) -> bool {
@@ -327,4 +328,24 @@ fn a_choice_the_account_has_already_sends_nothing() {
     laptop.set(&world, SNIPPET, Choice::On).expect("on");
 
     assert_eq!(world.commit_bodies().len(), before);
+}
+
+/// With every kind off here there is nowhere to save that a choice was sent, so
+/// one that was lost cannot be told from none.
+#[test]
+fn a_lost_choice_does_not_win_on_a_device_that_syncs_nothing_yet() {
+    let (world, _laptop, mut phone) = waiting();
+    never_arrives(&world);
+    phone
+        .set(&world, SNIPPET, Choice::Off)
+        .expect_err("the answer is lost");
+    world.honest_again();
+    let lost = world.commit_bodies().pop().expect("commit");
+
+    phone.set(&world, SNIPPET, Choice::On).expect("on");
+
+    assert!(!world.store_late(&lost));
+    let (_, snippet) = account_choice(&world, &phone).expect("choice");
+    assert!(snippet.0);
+    assert_eq!(phone.enabled(), []);
 }

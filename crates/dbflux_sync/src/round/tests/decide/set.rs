@@ -161,13 +161,19 @@ fn set_under_a_cut(left: usize, done: bool, choice: Choice, every_off: bool) -> 
         laptop.restart(&world);
         laptop.set(&world, SNIPPET, choice).expect("again");
     }
-    // Sent once, however it ended the first time.
-    assert_eq!(head(&world, &phone), before + 1, "{context}");
+    // Sent once, however it ended the first time. With every kind off nothing
+    // says that the first one was stored, so the same choice may go again.
+    let after = head(&world, &phone);
+    let again = u64::from(every_off);
+    assert!(
+        (before + 1..=before + 1 + again).contains(&after),
+        "{context}: {before} then {after}"
+    );
     let (_, snippet) = account_choice(&world, &phone).expect("choice");
     assert_eq!(snippet.0, kind_on, "{context}");
     laptop.sync(&world);
     phone.sync(&world);
-    assert_eq!(head(&world, &phone), before + 1, "{context}");
+    assert_eq!(head(&world, &phone), after, "{context}");
     assert_eq!(laptop.open_commits(), 0, "{context}");
     assert!(
         laptop.enabled().iter().all(|(kind, _)| *kind != SNIPPET),
