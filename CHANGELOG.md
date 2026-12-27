@@ -17,6 +17,7 @@ All notable changes to DBFlux will be documented in this file.
 - In the headless server, a connection whose AWS SSO session is missing or cannot be renewed now fails at once, saying which auth profile needs the operator to sign in. An `sso_session` profile whose access token expired is renewed when its cache allows it, instead of being refused
 - Importing connections now applies the auth profile you pick for a required reference. A disabled or missing profile is reported and nothing is bound
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
+- Menus and dropdown lists no longer show a square shadow behind their cut corners, and their border now follows the cuts
 - Pressing Enter to rename a saved query no longer also loads that query over the text in the editor
 - Renaming a saved query no longer removes it from its folder or writes back older text, and the history panel keeps the same query selected when the list changes
 - Saving a snippet that was changed or deleted since you opened it, for example by a second DBFlux window sharing the data, no longer overwrites it: the form keeps your text and says why it was not saved
