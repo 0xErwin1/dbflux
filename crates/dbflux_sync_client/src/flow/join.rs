@@ -248,7 +248,8 @@ impl JoinRequest {
     }
 
     /// As [`JoinRequest::cancel`], for a request that ended by itself, as with
-    /// a code that expired: no notice is left.
+    /// a code that expired: no notice is left, although another device may have
+    /// approved it while this one could not reach the server.
     pub fn discard(self, copy: &impl CopyStore) -> Result<DeviceId, FlowError> {
         let device_id = self.device.device_id;
         drop_unconfirmed(&self.host, device_id, copy, None)?;

@@ -529,6 +529,12 @@ impl Revoking {
             .copied()
             .filter(|device| !self.record.known.contains(device))
             .collect();
+        // Who set the words, not who was revoked: one change of them is told
+        // once, however many devices of a decision it descends from.
+        let setter = match identity.recovery_set_by() {
+            Some(Signer::Device { device_id }) if left.set_words => Some(device_id),
+            _ => None,
+        };
         self.host.update_member(self.member, |saved| {
             // The next device of the decision is saved with the end of this one.
             if let Some(held) = saved.revocation.take_if(|held| held.target == target)
@@ -550,10 +556,10 @@ impl Revoking {
             }
             // Also when the question did not say so: the words may have been
             // set since, and a cut leaves no question to look back at.
-            if left.set_words {
+            if let Some(device_id) = setter {
                 saved.tell(Notice::WordsSetByRevoked {
                     account_id: self.member.account_id,
-                    device_id: target,
+                    device_id,
                 });
             }
             if !unopened.is_empty() {

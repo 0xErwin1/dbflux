@@ -67,7 +67,7 @@ fn a_preview_changes_nothing_and_accepting_it_turns_the_kinds_on() {
         .to_string_lossy()
         .into_owned();
     assert!(
-        name.starts_with("before-sync-") && name.ends_with(".db"),
+        name.starts_with("before-sync-dbflux-") && name.ends_with(".db"),
         "{name}"
     );
     assert!(!view.backup.exists());

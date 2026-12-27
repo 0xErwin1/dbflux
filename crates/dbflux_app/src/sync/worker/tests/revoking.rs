@@ -497,3 +497,69 @@ fn a_rotation_that_is_owed_is_not_held_by_the_next_device_of_the_decision() {
     let owed = rotate::resumed(rig.host(&store)).expect("saved");
     assert!(owed.is_none(), "the rotation was not run");
 }
+
+/// The words the person is told to change, for one change of them.
+#[test]
+fn one_change_of_words_is_told_once_and_until_somebody_else_changes_them() {
+    let (world, laptop, words) = account();
+    let mut rig = Rig::new(world);
+    join(&rig, &laptop);
+    let peer = Peer::of(&rig.world, laptop);
+    enable(&rig.ui, &rig.world, &[QUERY, SNIPPET]);
+    peer.enable(&rig.world);
+    // The third device, which the laptop added, sets the words.
+    let third = join_machine(&rig.world, &peer.machine);
+    let third_id = third.member(&rig.world).device_id;
+    let new = {
+        let world = &rig.world;
+        let (mut replica, mut session) = (third.replica(world), third.session(world));
+        replica.pull(&mut session).expect("pull");
+        let change::Start::Ready(shown) =
+            change::start(third.host(world), &words, false, &mut replica, &mut session)
+                .expect("start")
+        else {
+            panic!("expected the new words");
+        };
+        let new = Secret::new(shown.words().expect("words").to_string());
+        let check = shown.written();
+        let asked = words_at(&new, check.positions());
+        let mut changing = check
+            .answer([asked[0].expose(), asked[1].expose(), asked[2].expose()])
+            .expect("answer");
+        changing.run(&mut replica, &mut session).expect("changed");
+        changing.close().expect("closed");
+        new
+    };
+    rig.start();
+    assert_eq!(rig.status(), Status::UpToDate);
+    let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
+    assert_eq!(rig.say(flow, revoke(vec![third_id])).answer(), Answer::Done);
+    assert_eq!(words_to_change(&mut rig), [third_id]);
+    rig.events();
+
+    let told = rig.ask(Request::ChangeWords {
+        words: new,
+        seen_by_others: false,
+    });
+    let flow = told.id;
+    let FlowStep::Words(next) = told.step(flow) else {
+        panic!("expected the words: {:?}", told.events);
+    };
+    let FlowStep::AskWords(at) = rig.say(flow, Step::WordsWritten).step(flow) else {
+        panic!("expected positions");
+    };
+    let done = rig.say(flow, Step::AskedWords(words_at(&next, at)));
+    assert_eq!(done.answer(), Answer::Done);
+    rig.sync_now();
+
+    let events = [done.events, rig.events()].concat();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SyncEvent::AccountNoticesDropped(dropped)
+                if matches!(dropped[..], [Notice::WordsSetByRevoked { .. }])
+        )),
+        "{events:?}"
+    );
+    assert!(words_to_change(&mut rig).is_empty());
+}

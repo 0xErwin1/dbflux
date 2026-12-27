@@ -34,6 +34,9 @@ impl Runner {
         };
         self.stop_tracking(&space_id, doomed)
             .map_err(|error| self.answer_fault(error.into()))?;
+        if delete_local {
+            self.erase_deleted();
+        }
         let finished = leaving
             .finish(&store)
             .map_err(|error| self.flow_failed(&error));

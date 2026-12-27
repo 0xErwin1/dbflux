@@ -91,6 +91,8 @@ pub(super) struct Planner<'a, F> {
     equal: HashMap<Sameness, VecDeque<&'a str>>,
     /// Local items that an incoming record has taken over.
     taken: HashSet<(SyncCollection, &'a str)>,
+    /// The snippets that have each language and prefix.
+    prefix_holders: HashMap<(String, String), HashSet<String>>,
     pub(super) puts: Vec<Put>,
     pub(super) adds: Vec<Add>,
     /// Every other operation.
@@ -132,6 +134,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             states: synced_states(local.snapshot),
             equal: HashMap::new(),
             taken: HashSet::new(),
+            prefix_holders: HashMap::new(),
             puts: Vec::new(),
             adds: Vec::new(),
             operations: Vec::new(),
@@ -146,6 +149,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         incoming: &BTreeMap<Key, Version>,
     ) -> Result<(), serde_json::Error> {
         self.index_equal_items(incoming);
+        self.index_prefixes(incoming);
 
         for (key, version) in incoming {
             if !self.kinds.iter().any(|kind| kind.collection == key.0) {
@@ -204,7 +208,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             self.count(collection, |counts| counts.equal += 1);
         } else if !clean
             && !is_unedited(here, synced)?
-            && !only_sync_tells_apart(here, content, synced)?
+            && !(synced.is_none() && self.sync_gave_the_number(id, here, content)?)
         {
             self.conflict(id, here);
         }
@@ -261,6 +265,27 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         self.equal = equal;
     }
 
+    /// Who holds each prefix of a language, here or in what arrives: what this
+    /// device has once the piece is applied.
+    fn index_prefixes(&mut self, incoming: &BTreeMap<Key, Version>) {
+        let here = self
+            .here
+            .iter()
+            .map(|((_, id), item)| (*id, &item.record.content));
+        let arriving = incoming
+            .iter()
+            .filter_map(|((_, id), version)| Some((id.as_str(), &version.content.as_ref()?.0)));
+        for (id, content) in here.chain(arriving) {
+            if let RecordContent::Snippet(snippet) = content {
+                let slot = (snippet.language.clone(), snippet.prefix.clone());
+                self.prefix_holders
+                    .entry(slot)
+                    .or_default()
+                    .insert(id.to_string());
+            }
+        }
+    }
+
     /// The first item by id that holds what `content` holds and is still free.
     fn equal_item(&mut self, content: &RecordContent) -> Option<&'a str> {
         self.equal.get_mut(&sameness(content))?.pop_front()
@@ -277,6 +302,39 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         self.here
             .get(&(collection, id))
             .map(|item| &item.record.content)
+    }
+
+    /// With no version last synced to compare with, as after a kind was off:
+    /// whether one of the two is the other with the `-N` that sync gives a
+    /// prefix, which it gave if another snippet or a built-in one holds the
+    /// shorter prefix. Without that the person wrote the number.
+    fn sync_gave_the_number(
+        &self,
+        id: &str,
+        here: &RecordContent,
+        incoming: &RecordContent,
+    ) -> Result<bool, serde_json::Error> {
+        let digest = |content: &RecordContent| Body::Item(content.clone()).digest();
+        let shorter = if is_unedited(here, Some(digest(incoming)?))? {
+            incoming
+        } else if is_unedited(incoming, Some(digest(here)?))? {
+            here
+        } else {
+            return Ok(false);
+        };
+        let RecordContent::Snippet(shorter) = shorter else {
+            return Ok(false);
+        };
+        let built_in = self.local.snapshot.built_ins.iter().any(|built_in| {
+            built_in.language == shorter.language && built_in.prefix == shorter.prefix
+        });
+        let slot = (shorter.language.clone(), shorter.prefix.clone());
+
+        Ok(built_in
+            || self
+                .prefix_holders
+                .get(&slot)
+                .is_some_and(|holders| holders.iter().any(|holder| holder != id)))
     }
 
     /// The record takes the feed, and what is here becomes a new record.
@@ -459,22 +517,6 @@ fn is_unedited(here: &RecordContent, synced: Option<Digest>) -> Result<bool, ser
         Some(content) => Body::Item(content).digest()? == synced,
         None => false,
     })
-}
-
-/// With no version last synced to compare with, as after a kind was off:
-/// whether one of the two is the other with the `-N` that sync gives a prefix.
-/// Neither is then an edit of the person.
-fn only_sync_tells_apart(
-    here: &RecordContent,
-    incoming: &RecordContent,
-    synced: Option<Digest>,
-) -> Result<bool, serde_json::Error> {
-    if synced.is_some() {
-        return Ok(false);
-    }
-    let digest = |content: &RecordContent| Body::Item(content.clone()).digest();
-
-    Ok(is_unedited(here, Some(digest(incoming)?))? || is_unedited(incoming, Some(digest(here)?))?)
 }
 
 /// The snippet with the `-N` taken off its prefix, for an `N` that sync gives.

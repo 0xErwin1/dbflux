@@ -12,7 +12,7 @@ mod records;
 mod sent;
 mod unread;
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -30,6 +30,9 @@ use crate::error::StorageError;
 /// The shape of the tables and triggers. Every build keeps `syn_meta.format`,
 /// so an older one can tell that tracking is not its own.
 const FORMAT: i64 = 2;
+
+/// How long [`ChangeTracking::erase_free_space`] waits for another connection.
+const ERASE_WAIT: Duration = Duration::from_millis(100);
 
 const SCHEMA: &str = "
 CREATE TABLE syn_meta (
@@ -272,21 +275,47 @@ impl ChangeTracking {
         self.apply_remote(|conn| apply::batch(conn, batch))
     }
 
-    /// [`Self::apply`], and what it deletes is not left readable in the database
-    /// files: the pages it frees are overwritten, and the write-ahead log, which
-    /// holds the pages as they were, is written back and emptied. While another
-    /// connection is reading, the log is left for a later checkpoint.
-    pub fn apply_erasing(&self, batch: &RemoteBatch) -> Result<(), StorageError> {
+    /// Rewrites the database without its free space, where what was deleted or
+    /// written over stays readable, and empties the write-ahead log, which
+    /// holds pages as they were.
+    ///
+    /// It takes the write lock while it rewrites. It waits only briefly for
+    /// another connection that holds it or reads the log, so that the writes
+    /// of the others do not wait for this one, and fails then: try it again.
+    pub fn erase_free_space(&self) -> Result<(), StorageError> {
         let before: i64 = self
             .conn
-            .query_row("PRAGMA secure_delete", [], |row| row.get(0))?;
-        self.conn.pragma_update(None, "secure_delete", 1)?;
-        let applied = self.apply(batch);
-        self.conn.pragma_update(None, "secure_delete", before)?;
-        applied?;
-
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        self.conn.busy_timeout(ERASE_WAIT)?;
+        let erased = self.rewrite_without_free_space();
         self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            .busy_timeout(Duration::from_millis(u64::try_from(before).unwrap_or(0)))?;
+
+        erased
+    }
+
+    fn rewrite_without_free_space(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("VACUUM")?;
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(StorageError::Data(
+                "the log could not be emptied while another connection used it".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Holds a read open on the connection until the tracking is dropped, so
+    /// that tests can keep the log from being emptied.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_read(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("BEGIN")?;
+        let _tables: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))?;
         Ok(())
     }
 

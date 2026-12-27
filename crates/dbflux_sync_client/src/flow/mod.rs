@@ -492,6 +492,10 @@ pub struct Member {
     pub device_id: DeviceId,
 }
 
+fn may_have_been() -> bool {
+    true
+}
+
 /// A flow that makes this device part of an account and did not end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Enrolling {
@@ -499,8 +503,9 @@ pub(crate) enum Enrolling {
     /// Waiting for the reply or for the person to confirm its code.
     Joining {
         device_id: DeviceId,
-        /// Its codes were given to the person, so another device may approve it.
-        #[serde(default)]
+        /// Its codes were given to the person, so another device may approve
+        /// it. A state saved without saying so may have shown them.
+        #[serde(default = "may_have_been")]
         shown: bool,
     },
     /// The account codes were confirmed: the reply is the anchor of the first
@@ -615,7 +620,8 @@ impl Host {
     /// own that is taken away again: nothing is shown to a person whose keys
     /// could not be kept.
     pub fn check_keyring(&self) -> Result<(), FlowError> {
-        let probe = self.joining_key(DeviceId::new(Uuid::new_v4()));
+        // One name, so that an entry that stays is one. No device has this id.
+        let probe = self.joining_key(DeviceId::new(Uuid::nil()));
         self.keep_keys(&probe, &DeviceKeys::generate()?)?;
 
         self.drop_keys(&probe)

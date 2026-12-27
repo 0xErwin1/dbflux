@@ -10,7 +10,7 @@ mod revoke;
 mod turn_off;
 mod words;
 
-pub(super) use decide::{backup_directory, is_sync_backup};
+pub(super) use decide::{Backup, backup_directory, backup_of};
 
 use std::{path::PathBuf, time::Instant};
 

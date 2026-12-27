@@ -752,3 +752,100 @@ fn keys_given_up_for_one_device_are_asked_again_for_the_next() {
     assert!(listed(&rig).contains(&laptop));
     assert!(!listed(&rig).contains(&third));
 }
+
+/// The dialog of the decision stays open at its second device.
+#[test]
+fn a_rotation_that_is_owed_runs_while_the_dialog_waits_on_the_next_device() {
+    let (mut rig, _peer, laptop, third) = with_a_third();
+    let (flow, _) = asking(&rig, third);
+    let entries = AtomicUsize::new(0);
+    rig.world.answer_instead(move |request| {
+        if request.method != "POST" || request.path != "/v1/identity" {
+            return None;
+        }
+        (entries.fetch_add(1, Ordering::SeqCst) > 0).then(|| Reply::new(500, "failed"))
+    });
+
+    let told = rig.say(flow, revoke_step(&[laptop]));
+
+    assert!(!told.closed(flow));
+    assert!(!listed(&rig).contains(&third));
+    rig.stop();
+    let store = rig.store();
+    let owed = dbflux_sync_client::flow::rotate::resumed(rig.host(&store)).expect("saved");
+    assert!(owed.is_none(), "the rotation was not run");
+}
+
+/// Approved while this device is offline, and then the code runs out: accepted
+/// that no notice is left, and the device is in the account.
+#[test]
+fn a_code_that_expires_offline_after_it_was_approved_leaves_no_notice() {
+    let (world, laptop, _) = account();
+    let mut rig = Rig::new(world);
+    rig.start();
+    let told = rig.ask(Request::Join {
+        server: rig.server(),
+        name: "desk".to_owned(),
+    });
+    let FlowStep::JoinCode { code, .. } = told.step(told.id) else {
+        panic!("expected a code: {:?}", told.events);
+    };
+    super::joining::approve_on(&rig.world, &laptop, &code);
+    rig.world.answer_instead(|_| Some(Reply::dropped()));
+    rig.advance(secs(600));
+    rig.advance(secs(2));
+    rig.world.honest_again();
+
+    rig.stop();
+    let store = rig.store();
+    assert!(
+        rig.host(&store)
+            .saved()
+            .expect("saved")
+            .notices()
+            .is_empty()
+    );
+    let mut replica = laptop.replica(&rig.world);
+    replica.pull(&mut laptop.session(&rig.world)).expect("pull");
+    let active = replica
+        .identity()
+        .expect("identity")
+        .active_devices()
+        .count();
+    assert_eq!(active, 2);
+}
+
+/// The keyring does not let the keys go while the leave runs with a flow in
+/// hand: the dialog is closed all the same and keeps nothing else out.
+#[test]
+fn a_leave_that_is_cut_with_a_flow_in_hand_closes_it() {
+    let (rig, peer, device) = up_to_date();
+    let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
+    drop_identity_posts(&rig);
+    rig.say(flow, revoke_step(&[]));
+    rig.world.honest_again();
+    super::flows::revoke_the_rig(&rig, &peer, device, false);
+    rig.world.tamper_replies(|request, reply| {
+        if request.path != "/v1/heads" {
+            return reply;
+        }
+        let mut heads: serde_json::Value = serde_json::from_slice(reply.body()).expect("heads");
+        heads["identity_head"]["seq"] = 0.into();
+        Reply::json(heads)
+    });
+    rig.sync_now();
+    rig.world.honest_again();
+    rig.keyring.fail_deletes(true);
+
+    let told = rig.say(flow, Step::TryAgain);
+
+    assert!(told.closed(flow), "{:?}", told.events);
+    rig.keyring.fail_deletes(false);
+    rig.sync_now();
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    let told = rig.ask(Request::Join {
+        server: rig.server(),
+        name: "desk".to_owned(),
+    });
+    assert_eq!(told.answer(), Answer::Done, "{:?}", told.events);
+}

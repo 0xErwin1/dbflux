@@ -4,6 +4,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::Path,
+    thread,
+    time::Duration,
 };
 
 use dbflux_storage::{
@@ -15,13 +17,18 @@ use dbflux_sync_protocol::{CollectionName, DeviceName, Signer, SpaceId};
 
 use super::{
     Runner,
-    flow::{backup_directory, is_sync_backup},
+    flow::{Backup, backup_directory, backup_of},
 };
 use crate::sync::worker::{
     answer::Reason,
     failure::Fault,
     state::{StoppedReason, SyncEvent},
 };
+
+/// How often the database is rewritten after a deletion, and the pause
+/// between: some seconds in all.
+const ERASE_ATTEMPTS: u32 = 5;
+const ERASE_PAUSE: Duration = Duration::from_millis(500);
 
 impl Runner {
     pub(super) fn leave_revoked(&mut self) -> Result<(), Fault> {
@@ -63,6 +70,8 @@ impl Runner {
         let wipe = leaving.wipe;
         self.stop_tracking(&account.space_id, doomed)?;
         if wipe {
+            // Also when nothing was left to delete: a cut may have come between.
+            self.erase_deleted();
             self.delete_backups();
         }
 
@@ -75,11 +84,34 @@ impl Runner {
         Ok(())
     }
 
-    /// Deletes the backups that sync made before first syncs, which hold what
-    /// the items held. Only regular files with a name of sync's own go, in its
-    /// own directory. One that cannot be deleted is audited, with where it is,
-    /// and stays: the leave goes on. It is tried again only if this leave runs
-    /// again before it ended.
+    /// Leaves nothing of what was deleted readable in the database. It is tried
+    /// for a few seconds while another connection is in the way, then audited,
+    /// and the leave goes on.
+    pub(super) fn erase_deleted(&self) {
+        let Some(tracking) = &self.tracking else {
+            return;
+        };
+        let mut attempt = 1;
+        while let Err(error) = tracking.erase_free_space() {
+            if attempt == ERASE_ATTEMPTS {
+                log::warn!("sync: what was deleted could not be erased: {error}");
+                self.audit(
+                    "What sync deleted here stays readable in the database file",
+                    &error.to_string(),
+                );
+                return;
+            }
+            attempt += 1;
+            thread::sleep(ERASE_PAUSE);
+        }
+    }
+
+    /// Deletes the backups that sync made of this database before first syncs,
+    /// which hold what the items held. Only regular files with a name of
+    /// sync's own go, in its own directory. One that cannot be deleted, or
+    /// that names no database, is audited, with where it is, and stays: the
+    /// leave goes on. It is tried again only if this leave runs again before it
+    /// ended.
     fn delete_backups(&self) {
         let directory = backup_directory(&self.config.database);
         let stayed = |path: &Path, error: io::Error| {
@@ -90,6 +122,10 @@ impl Runner {
         // A link is not a directory of sync's own.
         match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.is_dir() => {}
+            Ok(metadata) if metadata.is_symlink() => {
+                let link = io::Error::other("it is a link, which is not followed");
+                return stayed(&directory, link);
+            }
             Ok(_) => return,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
             Err(error) => return stayed(&directory, error),
@@ -107,16 +143,26 @@ impl Runner {
                     continue;
                 }
             };
-            if !entry.file_name().to_str().is_some_and(is_sync_backup) {
+            let name = entry.file_name();
+            let Some(backup) = name
+                .to_str()
+                .and_then(|name| backup_of(name, &self.config.database))
+            else {
                 continue;
-            }
+            };
             // The type of the entry itself: a link is not followed.
             match entry.file_type() {
-                Ok(kind) if kind.is_file() => {
-                    if let Err(error) = fs::remove_file(entry.path()) {
-                        stayed(&entry.path(), error);
+                Ok(kind) if kind.is_file() => match backup {
+                    Backup::Own => {
+                        if let Err(error) = fs::remove_file(entry.path()) {
+                            stayed(&entry.path(), error);
+                        }
                     }
-                }
+                    Backup::Unnamed => {
+                        let unknown = io::Error::other("it does not say of which database it is");
+                        stayed(&entry.path(), unknown);
+                    }
+                },
                 Ok(_) => {}
                 Err(error) => stayed(&entry.path(), error),
             }
@@ -134,7 +180,7 @@ impl Runner {
         let kinds: BTreeSet<SyncCollection> = doomed.counts.keys().copied().collect();
         if let Some(tracking) = &self.tracking {
             if !doomed.operations.is_empty() {
-                tracking.apply_erasing(&RemoteBatch {
+                tracking.apply(&RemoteBatch {
                     space_id: space_id.to_string(),
                     operations: doomed.operations,
                     resolved: doomed.resolved,

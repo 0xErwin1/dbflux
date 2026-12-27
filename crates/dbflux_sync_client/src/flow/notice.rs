@@ -6,7 +6,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use dbflux_sync_protocol::{AccountId, CollectionName, DeviceId, DeviceName};
+use dbflux_sync_protocol::{AccountId, CollectionName, DeviceId, DeviceName, Signer};
 use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
@@ -102,9 +102,9 @@ pub enum Notice {
         account_id: AccountId,
         device_id: DeviceId,
     },
-    /// The words in force were set by `device_id`, which was revoked, or by a
-    /// device that descends from it: who did not make that change has to change
-    /// them.
+    /// The words in force were set by `device_id`, which is a device that was
+    /// revoked or descends from one: who did not make that change has to
+    /// change them. It goes once somebody else set the words.
     WordsSetByRevoked {
         account_id: AccountId,
         device_id: DeviceId,
@@ -161,9 +161,16 @@ impl Notice {
                 account_id,
                 device_id,
             } if *account_id == identity.account_id() => !is_active(identity, *device_id),
-            Self::LeftListed { .. }
-            | Self::RevocationLeft { .. }
-            | Self::WordsSetByRevoked { .. } => false,
+            Self::WordsSetByRevoked {
+                account_id,
+                device_id,
+            } => {
+                let still = Some(Signer::Device {
+                    device_id: *device_id,
+                });
+                *account_id == identity.account_id() && identity.recovery_set_by() != still
+            }
+            Self::LeftListed { .. } | Self::RevocationLeft { .. } => false,
             // One that the chain only does not have may still be added.
             _ => {
                 let devices = self.devices();
@@ -208,7 +215,8 @@ pub fn notice_shown(store: &dyn FlowStore, notice: &Notice) -> Result<(), FlowEr
 
 impl Host {
     /// Forgets the notices that the verified chain of `replica`, that of a
-    /// member, settles, and gives them: those about devices it revokes, and
+    /// member, settles, and gives them: those about devices it revokes, that of
+    /// words that somebody else has since replaced, and
     /// those of a join or a recovery of this account whose device it does not
     /// list as active. It writes nothing if there is none.
     pub fn drop_settled_notices<S: CopyStore>(

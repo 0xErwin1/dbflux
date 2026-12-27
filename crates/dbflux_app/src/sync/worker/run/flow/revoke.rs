@@ -83,6 +83,7 @@ impl Runner {
         mut consented: Option<Vec<LostKey>>,
     ) -> Advanced {
         let kept = |revoking, shown| Some(At::Revoking { revoking, shown });
+        let mut revoked = false;
         loop {
             if let Err(answer) = self.account_again() {
                 return (kept(revoking, consented), Err(answer));
@@ -98,6 +99,7 @@ impl Runner {
                 Ok(_) => {
                     // What was given up was for that device alone.
                     consented = None;
+                    revoked = true;
                     self.tell_saved_notices();
                     self.tell_view(false);
                 }
@@ -122,6 +124,11 @@ impl Runner {
                         .as_ref()
                         .map_or(FlowStep::Working, |keys| FlowStep::LoseKeys(keys.len()));
                     self.show(id, step);
+                    // What the devices before this one left due does not wait
+                    // for the dialog.
+                    if revoked {
+                        self.look_again();
+                    }
                     return (kept(revoking, shown), Err(answer));
                 }
             }

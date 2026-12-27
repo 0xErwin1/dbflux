@@ -119,7 +119,8 @@ impl Runner {
             .map_err(|error| self.flow_failed(&error))
     }
 
-    /// Drops a join that ended by itself: nothing is left to be approved.
+    /// Drops a join that ended by itself, with no notice: it may have been
+    /// approved while this device was offline, and then the account lists it.
     fn discard_request(&mut self, request: JoinRequest) -> Outcome {
         let store = self.stores()?;
 

@@ -57,11 +57,16 @@ impl Runner {
         self.show(id, FlowStep::Preview(Box::new(view)));
     }
 
-    /// `backups/before-sync-<date>[-n].db` beside the database, the first one
-    /// that is free.
+    /// `backups/before-sync-<database>-<date>[-n].db` beside the database, the
+    /// first one that is free. Each release channel has a database of its own
+    /// there and shares the directory.
     fn backup_path(&self) -> PathBuf {
         let directory = backup_directory(&self.config.database);
-        let stem = format!("{BACKUP_PREFIX}{}", Local::now().format("%Y-%m-%d"));
+        let stem = format!(
+            "{BACKUP_PREFIX}{}-{}",
+            database_name(&self.config.database),
+            Local::now().format("%Y-%m-%d")
+        );
         let mut path = directory.join(format!("{stem}.db"));
         let mut number = 0_u32;
         while path.exists() {
@@ -172,9 +177,26 @@ pub(in crate::sync::worker::run) fn backup_directory(database: &Path) -> PathBuf
     database.with_file_name("backups")
 }
 
-/// Whether `name` is one that sync gives a file there: a backup, or one that was
-/// cut while it was written.
-pub(in crate::sync::worker::run) fn is_sync_backup(name: &str) -> bool {
+/// What the backups of a database are named after.
+fn database_name(database: &Path) -> String {
+    database
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whose a file that sync made in the directory of the backups is.
+pub(in crate::sync::worker::run) enum Backup {
+    /// Of this database.
+    Own,
+    /// It names no database, as those of builds that were never released.
+    Unnamed,
+}
+
+/// What the file `name` is for `database`: a backup of it, or one cut while it
+/// was written. `None` also for the backup of another database.
+pub(in crate::sync::worker::run) fn backup_of(name: &str, database: &Path) -> Option<Backup> {
     // `.<backup>.<uuid>.partial`, as the copy is written before it gets its name.
     let name = match name.strip_prefix('.') {
         Some(partial) => match partial
@@ -182,17 +204,24 @@ pub(in crate::sync::worker::run) fn is_sync_backup(name: &str) -> bool {
             .and_then(|rest| rest.rsplit_once('.'))
         {
             Some((backup, id)) if Uuid::parse_str(id).is_ok() => backup,
-            _ => return false,
+            _ => return None,
         },
         None => name,
     };
-    let Some(stem) = name
-        .strip_prefix(BACKUP_PREFIX)
-        .and_then(|rest| rest.strip_suffix(".db"))
-    else {
-        return false;
-    };
-    let Some((date, number)) = stem.split_at_checked("0000-00-00".len()) else {
+    let stem = name.strip_prefix(BACKUP_PREFIX)?.strip_suffix(".db")?;
+    if is_dated(stem) {
+        return Some(Backup::Unnamed);
+    }
+    let dated = stem
+        .strip_prefix(&database_name(database))?
+        .strip_prefix('-')?;
+
+    is_dated(dated).then_some(Backup::Own)
+}
+
+/// `<date>[-n]`.
+fn is_dated(text: &str) -> bool {
+    let Some((date, number)) = text.split_at_checked("0000-00-00".len()) else {
         return false;
     };
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());

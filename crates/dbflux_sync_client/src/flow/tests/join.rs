@@ -813,3 +813,42 @@ fn a_request_that_was_sent_and_is_cancelled_says_that_it_may_have_been_added() {
         assert_eq!(new.flows.load().unwrap().notices(), told, "{sent}");
     }
 }
+
+/// A state saved before it said whether the code was shown: it may have been.
+#[test]
+fn a_saved_join_that_does_not_say_whether_its_code_was_shown_is_told_as_shown() {
+    let (world, ..) = account();
+    let new = Machine::default();
+    drop(requesting(&world, &new));
+    let base = new.flows.load().unwrap();
+    let mut json = serde_json::to_value(&base).unwrap();
+    let joining = json["enrolling"]["Joining"].as_object_mut().unwrap();
+    assert!(joining.remove("shown").is_some());
+    let old: Saved = serde_json::from_value(json).unwrap();
+    new.flows.save(&base, &old).unwrap();
+
+    resume(new.host(&world), &new.copy).unwrap();
+
+    let notices = new.flows.load().unwrap().notices().to_vec();
+    assert!(
+        matches!(notices[..], [crate::Notice::JoinDropped { .. }]),
+        "{notices:?}"
+    );
+}
+
+/// The entry it writes to ask the keyring has one name, so that a keyring that
+/// does not take it away again holds one and not one for each time.
+#[test]
+fn the_keyring_is_asked_under_one_name() {
+    let (world, ..) = account();
+    let new = Machine::default();
+
+    for _ in 0..3 {
+        // Stored and read back, and then not deleted.
+        new.keyring.fail_after(2, Fault::Locked);
+        new.host(&world).check_keyring().unwrap_err();
+        new.keyring.heal();
+    }
+
+    assert_eq!(new.keyring.names().len(), 1, "{:?}", new.keyring.names());
+}

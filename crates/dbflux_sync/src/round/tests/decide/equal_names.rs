@@ -486,3 +486,94 @@ fn a_prefix_that_sync_changed_makes_no_copy_after_the_kind_was_off() {
     names.sort();
     assert_eq!(names, ["Late payments", "Mine"]);
 }
+
+/// The prefixes of the snippets `peer` holds, sorted.
+fn prefixes_of(peer: &Peer) -> Vec<String> {
+    let mut prefixes: Vec<String> = peer
+        .items()
+        .values()
+        .filter_map(|content| match content {
+            RecordContent::Snippet(snippet) => Some(snippet.prefix.clone()),
+            RecordContent::SavedSqlQuery(_) => None,
+        })
+        .collect();
+    prefixes.sort();
+    prefixes
+}
+
+/// One snippet on both devices, whose prefix each changes while the kind is
+/// off, with nothing that holds the shorter one: both are the person's.
+#[test]
+fn a_number_at_the_end_of_a_prefix_that_the_person_gave_is_an_edit() {
+    for (theirs, mine) in [
+        ("rep", "rep-2024"),
+        ("rep-2024", "rep"),
+        ("rep-2", "rep-3"),
+        ("rep", "rep2024"),
+    ] {
+        let (world, mut laptop, mut phone) = two();
+        laptop.device.snippet("s1", "Report", "rep", "body");
+        settle(&world, &mut [&mut laptop, &mut phone]);
+        laptop.set(&world, SNIPPET, Choice::Off).expect("off");
+        phone.sync(&world);
+        for (peer, prefix) in [(&laptop, theirs), (&phone, mine)] {
+            peer.device.sql(
+                "UPDATE snp_snippets SET prefix = ?1 WHERE id = 's1'",
+                &[prefix],
+            );
+        }
+        laptop.set(&world, SNIPPET, Choice::On).expect("on");
+
+        let (theirs_review, _round) = first_sync(&world, &mut laptop);
+        let (mine_review, _round) = first_sync(&world, &mut phone);
+        settle(&world, &mut [&mut phone, &mut laptop]);
+
+        // The account still has `rep`: each side that changed it is a conflict,
+        // in the review of its device.
+        let conflicts: usize = [theirs_review, mine_review]
+            .iter()
+            .flat_map(|preview| &preview.kinds)
+            .filter(|kind| kind.collection == SNIPPET)
+            .map(|kind| kind.counts.conflicts)
+            .sum();
+        let changed = [theirs, mine].iter().filter(|p| **p != "rep").count();
+        assert_eq!(conflicts, changed, "{theirs} {mine}");
+        let prefixes = prefixes_of(&phone);
+        assert!(
+            prefixes.contains(&theirs.to_string()),
+            "{theirs} {mine}: {prefixes:?}"
+        );
+        assert!(
+            prefixes.contains(&mine.to_string()),
+            "{theirs} {mine}: {prefixes:?}"
+        );
+    }
+}
+
+/// A built-in snippet holds the shorter prefix, so sync gave the number.
+#[test]
+fn a_number_given_beside_a_built_in_makes_no_copy() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.snippet("s1", "Report", "rep", "body");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    laptop.set(&world, SNIPPET, Choice::Off).expect("off");
+    phone.sync(&world);
+    phone.device.sql(
+        "UPDATE snp_snippets SET prefix = 'rep-2' WHERE id = 's1'",
+        &[],
+    );
+    phone.device.built_in("builtin", "rep");
+    laptop.set(&world, SNIPPET, Choice::On).expect("on");
+    first_sync(&world, &mut laptop);
+
+    let (preview, _round) = first_sync(&world, &mut phone);
+
+    assert!(
+        preview
+            .differences
+            .iter()
+            .all(|difference| !matches!(difference, Difference::Both { .. }))
+    );
+    // No copy: it takes the account's, and the built-in one gives way.
+    assert_eq!(prefixes_of(&phone), ["rep"]);
+}

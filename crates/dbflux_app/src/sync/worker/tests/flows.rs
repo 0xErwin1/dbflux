@@ -798,16 +798,21 @@ fn left_in_backups(rig: &Rig) -> Vec<String> {
 
 /// The files sync makes, and others that are only near them.
 const SYNC_BACKUPS: [&str; 3] = [
-    "before-sync-2026-01-02.db",
-    "before-sync-2026-01-02-3.db",
-    ".before-sync-2026-01-02.db.0b0e0d5e-7a0c-4a53-9a55-3a2a5f9b4c1e.partial",
+    "before-sync-dbflux-2026-01-02.db",
+    "before-sync-dbflux-2026-01-02-3.db",
+    ".before-sync-dbflux-2026-01-02.db.0b0e0d5e-7a0c-4a53-9a55-3a2a5f9b4c1e.partial",
 ];
-const OTHER_FILES: [&str; 5] = [
-    "before-sync-2026-01-02.db.old",
-    "before-sync-mine.db",
-    "before-sync-2026-01-02-x.db",
+const OTHER_FILES: [&str; 8] = [
+    "before-sync-dbflux-2026-01-02.db.old",
+    "before-sync-dbflux-mine.db",
+    "before-sync-dbflux-2026-01-02-x.db",
     "keep.db",
-    "notes-before-sync-2026-01-02.db",
+    "notes-before-sync-dbflux-2026-01-02.db",
+    // Of the database of another release channel, which shares the directory.
+    "before-sync-dbflux-nightly-2026-01-02.db",
+    ".before-sync-dbflux-nightly-2026-01-02.db.0b0e0d5e-7a0c-4a53-9a55-3a2a5f9b4c1e.partial",
+    // With no database in its name, so whose it is is not known.
+    "before-sync-2026-01-02.db",
 ];
 
 fn fill_backups(rig: &Rig) {
@@ -831,14 +836,14 @@ fn a_revocation_with_deletion_deletes_the_backups_that_sync_made() {
     let directory = rig.database.with_file_name("backups");
     let outside = rig.database.with_file_name("outside.db");
     fs::write(&outside, "data").expect("file");
-    fs::create_dir(directory.join("before-sync-2026-01-03.db")).expect("directory");
+    fs::create_dir(directory.join("before-sync-dbflux-2026-01-03.db")).expect("directory");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, directory.join("before-sync-2026-01-04.db"))
+    std::os::unix::fs::symlink(&outside, directory.join("before-sync-dbflux-2026-01-04.db"))
         .expect("link");
     let mut stay = others();
-    stay.push("before-sync-2026-01-03.db".to_owned());
+    stay.push("before-sync-dbflux-2026-01-03.db".to_owned());
     #[cfg(unix)]
-    stay.push("before-sync-2026-01-04.db".to_owned());
+    stay.push("before-sync-dbflux-2026-01-04.db".to_owned());
     stay.sort();
     revoke_the_rig(&rig, &laptop, device, true);
 
@@ -969,4 +974,117 @@ fn the_revocation_takes_back_what_was_told_about_this_device() {
         )),
         "{events:?}"
     );
+}
+
+/// Whose it is is not known, so it stays and the person is told where.
+#[test]
+fn a_backup_with_no_database_in_its_name_is_audited() {
+    let (rig, laptop, device) = up_to_date();
+    fill_backups(&rig);
+    revoke_the_rig(&rig, &laptop, device, true);
+
+    rig.sync_now();
+
+    let directory = rig.database.with_file_name("backups");
+    let unnamed = directory.join("before-sync-2026-01-02.db");
+    assert!(unnamed.exists());
+    assert!(audited(&rig, &unnamed), "{:?}", rig.audit.rows());
+}
+
+fn audited(rig: &Rig, path: &std::path::Path) -> bool {
+    let path = path.display().to_string();
+
+    rig.audit.rows().iter().any(|row| {
+        row.error_message
+            .as_deref()
+            .is_some_and(|text| text.contains(&path))
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_of_backups_that_is_a_link_is_audited() {
+    let (rig, laptop, device) = up_to_date();
+    let real = rig.database.with_file_name("big-disk");
+    fs::create_dir_all(&real).expect("directory");
+    let directory = rig.database.with_file_name("backups");
+    std::os::unix::fs::symlink(&real, &directory).expect("link");
+    let backup = directory.join("before-sync-dbflux-2026-01-02.db");
+    rig.ui.backup_to(&backup).expect("backup");
+    revoke_the_rig(&rig, &laptop, device, true);
+
+    rig.sync_now();
+
+    assert!(backup.exists());
+    assert!(audited(&rig, &directory), "{:?}", rig.audit.rows());
+}
+
+/// The database and its log hold `marker` somewhere.
+fn on_disk(rig: &Rig, marker: &str) -> bool {
+    let mut log = rig.database.clone().into_os_string();
+    log.push("-wal");
+    let mut bytes = fs::read(&rig.database).expect("database");
+    bytes.extend(fs::read(log).unwrap_or_default());
+    bytes
+        .windows(marker.len())
+        .any(|at| at == marker.as_bytes())
+}
+
+/// What a wipe or turning off with deletion deleted before a cut is still
+/// erased, although nothing is left to delete.
+#[test]
+fn deleting_here_erases_also_when_nothing_is_left_to_delete() {
+    for revoke in [true, false] {
+        let (rig, laptop, device) = up_to_date();
+        let id = rig.save_query("gone", "zq-wiped-marker");
+        rig.sync_now();
+        rig.ui.saved_queries().delete(&id).expect("delete");
+        rig.sync_now();
+        assert!(on_disk(&rig, "zq-wiped-marker"));
+
+        if revoke {
+            revoke_the_rig(&rig, &laptop, device, true);
+            rig.sync_now();
+        } else {
+            rig.ask(Request::TurnOff {
+                delete_local: true,
+                without_server: false,
+            });
+        }
+
+        assert!(!on_disk(&rig, "zq-wiped-marker"), "{revoke}");
+    }
+}
+
+/// While another connection reads, the database cannot be rewritten: the leave
+/// goes on and says so.
+#[test]
+fn an_erasing_that_cannot_be_done_is_audited_and_does_not_stop_the_leave() {
+    let (rig, laptop, device) = up_to_date();
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    revoke_the_rig(&rig, &laptop, device, true);
+    let runtime = StorageRuntime::for_path(rig.database.clone()).expect("runtime");
+    let reader = runtime.change_tracking().expect("reader");
+    reader.hold_read().expect("held");
+    rig.events();
+
+    rig.sync_now();
+    drop(reader);
+
+    assert!(matches!(rig.status(), Status::Revoked(_)));
+    assert!(rig.keyring.is_empty());
+    assert!(
+        rig.audit
+            .rows()
+            .iter()
+            .any(|row| format!("{row:?}").contains("stays readable")),
+        "{:?}",
+        rig.audit.rows()
+    );
+    let changed = rig
+        .events()
+        .iter()
+        .any(|event| matches!(event, SyncEvent::ItemsChanged(_)));
+    assert!(changed);
 }
