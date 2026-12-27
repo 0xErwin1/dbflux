@@ -1,0 +1,559 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+// The keyring double implements a trait whose methods return a `Result`.
+#![allow(clippy::unwrap_in_result)]
+
+use std::path::PathBuf;
+
+use dbflux_app::sync::worker::{
+    Answer, FlowStep, KindInfo, PreviewView, Reason, Request, RequestId, Status, Step, SyncState,
+};
+use dbflux_storage::{GateReason, SnippetDraft, SyncCollection};
+use dbflux_sync_client::test_support::{Reply, World};
+use dbflux_ui_base::keyboard_coverage::FrameCapture;
+use dbflux_ui_base::sync::{Difference, FirstSyncCounts, KindState};
+use dbflux_ui_base::toast::ToastGlobal;
+use gpui::{AppContext as _, TestAppContext};
+
+use crate::settings::snippets_section::SnippetsSection;
+
+use crate::settings::sync_section::dialog::tests::{answer_again, open_live};
+use crate::settings::sync_section::tests::{Rig, member, off, open};
+
+const BOX: &str = "sync-kind-snippet";
+
+/// An account that has snippets on and this device not yet.
+fn waiting() -> SyncState {
+    let mut state = member(Status::UpToDate);
+    for kind in &mut state.kinds {
+        if kind.kind == SyncCollection::Snippet {
+            *kind = KindInfo {
+                kind: SyncCollection::Snippet,
+                items: 3,
+                state: KindState::Off,
+                waiting: true,
+            };
+        }
+    }
+
+    state
+}
+
+fn view(here: usize, account: usize, differences: Vec<Difference>) -> FlowStep {
+    let counts = FirstSyncCounts {
+        added_here: here,
+        added_to_account: account,
+        equal: 9,
+        conflicts: differences.len(),
+    };
+
+    FlowStep::Preview(Box::new(PreviewView {
+        kinds: vec![(SyncCollection::Snippet, counts)],
+        differences,
+        stays_here: Vec::new(),
+        unreadable: 0,
+        backup: PathBuf::from("/tmp/dbflux/backups/before-sync-2026-12-24.db"),
+    }))
+}
+
+fn differences() -> Vec<Difference> {
+    vec![
+        Difference::Prefix {
+            kept: Some("Select active users".to_owned()),
+            renamed: "Select latest orders".to_owned(),
+            from: "sel".to_owned(),
+            to: "sel-2".to_owned(),
+        },
+        Difference::Both {
+            collection: SyncCollection::SavedSqlQuery,
+            here: "Monthly churn".to_owned(),
+            account: "Monthly churn (desk-pc)".to_owned(),
+        },
+    ]
+}
+
+/// The box of a kind that waits, checked.
+fn turned_on(rig: &mut Rig<'_>) -> RequestId {
+    rig.state(waiting());
+    rig.click(BOX);
+    rig.settle();
+
+    rig.last_id()
+}
+
+fn reviewing(rig: &mut Rig<'_>) -> RequestId {
+    let flow = turned_on(rig);
+    rig.flow(flow, view(12, 4, differences()));
+    rig.answer(flow, Answer::Done);
+
+    flow
+}
+
+fn accepted(rig: &mut Rig<'_>) -> Vec<RequestId> {
+    rig.window.update(|_, cx| {
+        rig.sync
+            .read(cx)
+            .sent()
+            .iter()
+            .filter(|(_, request)| matches!(request, Request::Step(_, Step::Accept)))
+            .map(|(id, _)| *id)
+            .collect()
+    })
+}
+
+fn toast(rig: &mut Rig<'_>) -> Option<String> {
+    rig.window
+        .update(|_, cx| cx.global::<ToastGlobal>().host.read(cx).last_toast_title())
+}
+
+#[gpui::test]
+fn a_kind_with_nothing_to_review_is_accepted_without_a_word(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = turned_on(&mut rig);
+    assert!(matches!(rig.sent().as_slice(), [Request::Preview]));
+    assert!(!rig.drawn("sync-dialog"));
+
+    rig.flow(flow, view(12, 0, Vec::new()));
+    assert!(!rig.drawn("sync-dialog"));
+    let accept = accepted(&mut rig);
+    assert_eq!(accept.len(), 1);
+
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept[0], Answer::Done);
+    assert!(!rig.drawn("sync-dialog"));
+    assert_eq!(toast(&mut rig).as_deref(), Some("First sync finished"));
+}
+
+#[gpui::test]
+fn what_is_to_be_decided_is_reviewed_before_it_is_done(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = reviewing(&mut rig);
+    assert!(accepted(&mut rig).is_empty());
+
+    let shown = rig.text_of(&capture, "sync-dialog");
+    for text in [
+        "Review the first sync",
+        "Added to this device",
+        "12",
+        "Added to your account",
+        "The same on both",
+        "Conflicts",
+        "Your snippet, prefix",
+        "Select active users",
+        "Select latest orders",
+        "incoming renamed to sel-2",
+        "Saved query",
+        "Monthly churn (desk-pc)",
+        "both kept",
+        "before-sync-2026-12-24.db",
+    ] {
+        assert!(shown.contains(text), "{text} in {shown}");
+    }
+    rig.assert_drawn(&["sync-conflicts-help"], &[]);
+    assert_eq!(rig.text_of(&capture, "sync-primary"), "Back up and sync");
+    assert!(rig.text_of(&capture, "sync-cancel").starts_with("Not now"));
+
+    let accept = answer_again(&mut rig);
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::Step(id, Step::Accept)) if *id == flow
+    ));
+    assert_eq!(rig.text_of(&capture, "sync-primary"), "Syncing\u{2026}");
+
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept, Answer::Done);
+    assert!(!rig.open_now());
+    assert_eq!(toast(&mut rig).as_deref(), Some("First sync finished"));
+}
+
+#[gpui::test]
+fn not_now_leaves_the_kinds_waiting(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = reviewing(&mut rig);
+
+    rig.click("sync-cancel");
+
+    assert!(!rig.open_now());
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::Cancel(id)) if *id == flow
+    ));
+    assert!(accepted(&mut rig).is_empty());
+}
+
+#[gpui::test]
+fn a_backup_that_fails_is_said_with_the_error_of_the_system(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let error = "No space left on device (os error 28)";
+
+    for silent in [false, true] {
+        let flow = turned_on(&mut rig);
+        if silent {
+            rig.flow(flow, view(1, 0, Vec::new()));
+            rig.answer(flow, Answer::Done);
+        } else {
+            rig.flow(flow, view(1, 1, differences()));
+            rig.answer(flow, Answer::Done);
+            rig.click("sync-primary");
+        }
+        let accept = *accepted(&mut rig).last().expect("accept");
+        rig.flow(flow, view(1, 1, differences()));
+        rig.answer(accept, Answer::Failed(Reason::Backup(error.to_owned())));
+
+        assert_eq!(
+            rig.text_of(&capture, "sync-dialog-banner"),
+            format!("Could not save the backup: {error}")
+        );
+        assert_eq!(rig.text_of(&capture, "sync-primary"), "Try again");
+        rig.click("sync-primary");
+        assert!(matches!(
+            rig.sent().last(),
+            Some(Request::Step(id, Step::Accept)) if *id == flow
+        ));
+        rig.press("escape");
+    }
+}
+
+#[gpui::test]
+fn a_review_that_is_out_of_date_says_the_general_line_and_looks_again(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = reviewing(&mut rig);
+    let accept = answer_again(&mut rig);
+
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept, Answer::Failed(Reason::ChangedElsewhere));
+
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "Could not finish the first sync"
+    );
+    rig.click("sync-primary");
+    assert!(matches!(rig.sent().last(), Some(Request::Preview)));
+}
+
+/// Something of this device that would go up is to be shown too.
+#[gpui::test]
+fn what_this_device_would_add_is_reviewed(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = turned_on(&mut rig);
+
+    rig.flow(flow, view(0, 2, Vec::new()));
+    rig.answer(flow, Answer::Done);
+
+    assert!(rig.drawn("sync-dialog"));
+    assert!(accepted(&mut rig).is_empty());
+}
+
+#[gpui::test]
+fn a_kind_the_account_has_off_is_turned_on_first(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let mut state = waiting();
+    for kind in &mut state.kinds {
+        kind.waiting = false;
+    }
+    rig.state(state.clone());
+    rig.click(BOX);
+    rig.settle();
+    let asked = rig.last_id();
+    assert!(matches!(
+        rig.sent().as_slice(),
+        [Request::SetKind {
+            kind: SyncCollection::Snippet,
+            choice: dbflux_ui_base::sync::Choice::On
+        }]
+    ));
+    assert!(!rig.drawn("sync-dialog"));
+
+    rig.answer(asked, Answer::Done);
+    assert!(matches!(rig.sent().last(), Some(Request::Preview)));
+    let flow = rig.last_id();
+    rig.flow(flow, view(0, 0, Vec::new()));
+    let accept = accepted(&mut rig)[0];
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept, Answer::Done);
+
+    rig.click(BOX);
+    rig.settle();
+    let asked = rig.last_id();
+    assert!(matches!(rig.sent().last(), Some(Request::SetKind { .. })));
+    rig.answer(asked, Answer::Failed(Reason::SpaceFull));
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "The space is full: delete some items first."
+    );
+}
+
+#[gpui::test]
+fn the_review_is_the_next_step_of_becoming_a_member(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(off());
+    rig.open_from("sync-recover");
+    rig.type_into("sync-server", "https://sync.example.com");
+    rig.type_into("sync-email", "ana@example.com");
+    rig.paste_into("sync-words-input", &["word"; 24].join(" "));
+    rig.click("sync-primary");
+    let flow = rig.last_id();
+
+    // The kinds may wait before the dialog is closed.
+    rig.state(waiting());
+    assert!(!matches!(rig.sent().last(), Some(Request::Preview)));
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(flow, Answer::Done);
+    assert!(matches!(rig.sent().last(), Some(Request::Preview)));
+
+    let preview = rig.last_id();
+    rig.flow(preview, view(1, 1, Vec::new()));
+    rig.answer(preview, Answer::Done);
+    rig.press("escape");
+    let asked = rig.sent().len();
+    rig.state(waiting());
+    assert_eq!(rig.sent().len(), asked, "once");
+}
+
+fn words_of_the_new_account(rig: &mut Rig<'_>, world: &World) -> String {
+    rig.until("off", |rig| rig.drawn("sync-create"));
+    rig.open_from("sync-create");
+    rig.window.simulate_input(world.origin().as_str());
+    rig.type_into("sync-email", "bo@example.com");
+    rig.type_into("sync-invite", "DBF-7Q2M-XKLD");
+    rig.click("sync-primary");
+    rig.until("the words", |rig| rig.drawn("sync-word-grid"));
+    rig.click("sync-copy-words");
+    let words = rig
+        .window
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .expect("the copied words");
+    let listed: Vec<&str> = words.split(' ').collect();
+
+    rig.click("sync-primary");
+    rig.until("the positions", |rig| rig.drawn("sync-word-2"));
+    let positions = rig.asked_positions();
+    for (field, position) in ["sync-word-0", "sync-word-1", "sync-word-2"]
+        .into_iter()
+        .zip(positions)
+    {
+        rig.type_into(field, listed[position - 1]);
+    }
+    rig.click("sync-primary");
+
+    words
+}
+
+fn add_snippet(rig: &mut Rig<'_>, name: &str, prefix: &str) {
+    let draft = SnippetDraft {
+        name: name.to_owned(),
+        prefix: prefix.to_owned(),
+        language: "sql".to_owned(),
+        body: format!("select '{name}'"),
+    };
+    rig.window.update(|_, cx| {
+        rig.app_state.update(cx, |state, _| {
+            state.snippets.create(&draft).expect("snippet")
+        });
+    });
+}
+
+/// The user's own snippets, by name and prefix.
+fn snippets(rig: &mut Rig<'_>) -> Vec<(String, String)> {
+    rig.window.update(|_, cx| {
+        rig.app_state.update(cx, |state, _| {
+            state.snippets.load().expect("snippets");
+            let mut own: Vec<(String, String)> = state
+                .snippets
+                .all()
+                .into_iter()
+                .filter(|snippet| snippet.builtin_key.is_none())
+                .map(|snippet| (snippet.name, snippet.prefix))
+                .collect();
+            own.sort();
+            own
+        })
+    })
+}
+
+fn snippets_on(rig: &mut Rig<'_>) -> bool {
+    rig.window.update(|_, cx| {
+        rig.sync
+            .read(cx)
+            .state()
+            .kinds
+            .iter()
+            .any(|kind| kind.kind == SyncCollection::Snippet && kind.state == KindState::On)
+    })
+}
+
+/// Recovers the account on a device with what `local` adds to it.
+fn recover_with(rig: &mut Rig<'_>, world: &World, words: &str) {
+    rig.until("off", |rig| rig.drawn("sync-recover"));
+    rig.open_from("sync-recover");
+    rig.window.simulate_input(world.origin().as_str());
+    rig.type_into("sync-email", "bo@example.com");
+    rig.paste_into("sync-words-input", words);
+    rig.click("sync-primary");
+}
+
+/// An account with one snippet, made by a first device, and its words.
+fn an_account_with_a_snippet(cx: &mut TestAppContext, world: &World) -> String {
+    let mut rig = open_live(cx);
+    add_snippet(&mut rig, "Select active users", "zz");
+    let words = words_of_the_new_account(&mut rig, world);
+    // What this device has goes up, so it is shown.
+    rig.until("the review", |rig| {
+        rig.drawn("sync-result-table") && rig.drawn("sync-primary")
+    });
+    rig.click("sync-primary");
+    rig.until("synced", |rig| {
+        !rig.drawn("sync-dialog") && snippets_on(rig)
+    });
+    rig.wait_until_synced();
+    words
+}
+
+#[gpui::test]
+fn a_first_sync_with_differences_is_reviewed_and_accepted_through_the_worker(
+    cx: &mut TestAppContext,
+) {
+    let world = World::empty();
+    let words = an_account_with_a_snippet(cx, &world);
+
+    let mut rig = open_live(cx);
+    let capture = FrameCapture::observe(rig.window);
+    add_snippet(&mut rig, "Select latest orders", "zz");
+    recover_with(&mut rig, &world, &words);
+    rig.until("the conflicts", |rig| rig.drawn("sync-conflict-table"));
+    let shown = rig.text_of(&capture, "sync-conflict-table");
+    assert!(
+        shown.contains("Select latest orders Select active users incoming renamed to zz-2"),
+        "this device keeps its prefix: {shown}"
+    );
+
+    rig.click("sync-primary");
+    rig.until("synced", |rig| {
+        !rig.drawn("sync-dialog") && snippets_on(rig)
+    });
+    rig.until("both", |rig| {
+        snippets(rig)
+            == [
+                ("Select active users".to_owned(), "zz-2".to_owned()),
+                ("Select latest orders".to_owned(), "zz".to_owned()),
+            ]
+    });
+}
+
+#[gpui::test]
+fn a_first_sync_that_only_adds_here_asks_nothing_through_the_worker(cx: &mut TestAppContext) {
+    let world = World::empty();
+    let words = an_account_with_a_snippet(cx, &world);
+
+    let mut rig = open_live(cx);
+    recover_with(&mut rig, &world, &words);
+
+    rig.until("synced", |rig| {
+        assert!(!rig.drawn("sync-result-table"), "nothing to review");
+        snippets_on(rig) && snippets(rig).len() == 1
+    });
+}
+
+#[gpui::test]
+fn a_kind_is_deleted_from_the_server_and_turned_on_again_through_the_worker(
+    cx: &mut TestAppContext,
+) {
+    let world = World::empty();
+    let mut rig = open_live(cx);
+    add_snippet(&mut rig, "Count rows", "cr");
+    words_of_the_new_account(&mut rig, &world);
+    rig.until("the review", |rig| {
+        rig.drawn("sync-result-table") && rig.drawn("sync-primary")
+    });
+    rig.click("sync-primary");
+    rig.until("synced", |rig| {
+        !rig.drawn("sync-dialog") && snippets_on(rig)
+    });
+    rig.wait_until_synced();
+
+    rig.click(BOX);
+    rig.settle();
+    rig.click("sync-delete-kind");
+    rig.click("sync-primary");
+    rig.until("off", |rig| !rig.drawn("sync-dialog") && !snippets_on(rig));
+    rig.wait_until_synced();
+    assert_eq!(snippets(&mut rig).len(), 1, "this device keeps its copy");
+
+    // The server has none any more, so it goes up again and is shown.
+    rig.click(BOX);
+    rig.until("the review", |rig| {
+        rig.drawn("sync-result-table") && rig.drawn("sync-primary")
+    });
+    rig.click("sync-primary");
+    rig.until("on again", |rig| {
+        !rig.drawn("sync-dialog") && snippets_on(rig)
+    });
+}
+
+/// A first sync that draws nothing does not keep the person from anything.
+#[gpui::test]
+fn what_the_person_asks_for_replaces_a_silent_first_sync(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = turned_on(&mut rig);
+
+    rig.click("sync-turn-off");
+    rig.settle();
+
+    assert!(rig.drawn("sync-delete-local"));
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::Cancel(id)) if *id == flow
+    ));
+}
+
+/// A new form open while the server goes and comes back.
+#[gpui::test]
+fn the_real_worker_closes_and_opens_the_gate_under_an_open_form(cx: &mut TestAppContext) {
+    let world = World::empty();
+    let mut rig = open_live(cx);
+    add_snippet(&mut rig, "Count rows", "cr");
+    words_of_the_new_account(&mut rig, &world);
+    rig.until("the review", |rig| {
+        rig.drawn("sync-result-table") && rig.drawn("sync-primary")
+    });
+    rig.click("sync-primary");
+    rig.until("synced", |rig| {
+        !rig.drawn("sync-dialog") && snippets_on(rig)
+    });
+    rig.wait_until_synced();
+
+    let app_state = rig.app_state.clone();
+    let (section, monitor) = rig.window.update(|window, cx| {
+        let section = cx.new(|cx| SnippetsSection::new(app_state.clone(), window, cx));
+        let monitor = dbflux_ui_base::sync::read_only(&app_state, cx);
+        (section, monitor)
+    });
+    rig.window.run_until_parked();
+    rig.window.update(|window, cx| {
+        section.update(cx, |section, cx| section.begin_new_snippet(window, cx));
+    });
+
+    let reasons = |rig: &mut Rig<'_>| {
+        rig.window.update(|_, cx| {
+            (
+                section.read(cx).form_read_only(cx),
+                monitor.read(cx).reason(SyncCollection::SavedSqlQuery),
+            )
+        })
+    };
+    assert_eq!(reasons(&mut rig), (None, None));
+
+    world.answer_instead(|_| Some(Reply::dropped()));
+    rig.click("sync-now");
+    rig.until("read-only", |rig| {
+        reasons(rig) == (Some(GateReason::Offline), Some(GateReason::Offline))
+    });
+
+    world.answer_instead(|_| None);
+    rig.until("the way to try again", |rig| rig.drawn("sync-retry"));
+    rig.click("sync-retry");
+    rig.until("editable", |rig| reasons(rig) == (None, None));
+}

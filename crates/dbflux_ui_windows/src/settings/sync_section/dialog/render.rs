@@ -6,6 +6,7 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Chamfer, ChamferRing, Icon, Text};
 use dbflux_components::tokens::{ChamferCut, ChromeColors, ModalMetrics, Spacing, ui};
+use dbflux_storage::SyncCollection;
 use dbflux_ui_base::keymap::shortcut_label;
 use dbflux_ui_base::sync::Words;
 use gpui::prelude::*;
@@ -90,6 +91,10 @@ impl FlowDialog {
             (Reason::Offline, Screen::Revoke(_)) => {
                 Problem::Banner(self.revoke_failed("sync.dialog.revoke_unreachable"))
             }
+            (_, Screen::Review(_)) => Problem::Banner(self.general(reason)),
+            (Reason::Offline, Screen::KindOff { delete: true }) => {
+                Problem::Banner(self.still_on_server())
+            }
             (Reason::Offline, Screen::TurnOff { .. }) => {
                 Problem::Banner(text("sync.dialog.turn_off_unreachable"))
             }
@@ -102,6 +107,13 @@ impl FlowDialog {
     /// A failure no artboard names: what the server answered, or what was not
     /// done.
     pub(super) fn general(&self, reason: &Reason) -> String {
+        match reason {
+            Reason::SpaceFull => return dbflux_i18n::t!("sync.state.space_full"),
+            Reason::Backup(error) => {
+                return dbflux_i18n::t!("sync.dialog.backup_failed", error = error);
+            }
+            _ => {}
+        }
         if let Reason::Server(Some(status)) = reason {
             return dbflux_i18n::t!("sync.state.server_answered", status = status);
         }
@@ -114,6 +126,9 @@ impl FlowDialog {
             DialogKind::Approve => "sync.dialog.failed_approve",
             DialogKind::Revoke(_) => return self.revoke_failed("sync.dialog.failed_revoke"),
             DialogKind::TurnOff => "sync.dialog.failed_turn_off",
+            DialogKind::FirstSync(_) => "sync.dialog.failed_first",
+            DialogKind::KindOff(SyncCollection::SavedSqlQuery) => "sync.dialog.failed_stop_queries",
+            DialogKind::KindOff(SyncCollection::Snippet) => "sync.dialog.failed_stop_snippets",
         })
     }
 
@@ -151,11 +166,17 @@ impl FlowDialog {
                 DialogKind::Approve => "sync.dialog.add_title",
                 DialogKind::Revoke(_) => "sync.unfinished.revocation",
                 DialogKind::TurnOff => "sync.dialog.turn_off_title",
+                DialogKind::FirstSync(_) => "sync.dialog.review_title",
+                DialogKind::KindOff(SyncCollection::SavedSqlQuery) => {
+                    "sync.dialog.stop_title_queries"
+                }
+                DialogKind::KindOff(SyncCollection::Snippet) => "sync.dialog.stop_title_snippets",
             },
         };
         let icon = match &self.screen {
             Screen::Revoke(_) => AppIcon::Trash2,
-            Screen::TurnOff { .. } => AppIcon::CircleSlash,
+            Screen::TurnOff { .. } | Screen::KindOff { .. } => AppIcon::CircleSlash,
+            Screen::Review(_) => AppIcon::RefreshCcw,
             Screen::Ended { .. } => AppIcon::TriangleAlert,
             Screen::Compare { .. } => AppIcon::Shield,
             Screen::Added { .. } => AppIcon::CircleCheck,
@@ -226,6 +247,22 @@ impl FlowDialog {
                 };
                 (label, Some(AppIcon::CircleSlash))
             }
+            Screen::Review(_) if self.reason.is_some() => {
+                ("sync.dialog.try_again", Some(AppIcon::RefreshCcw))
+            }
+            Screen::Review(_) => ("sync.dialog.backup_and_sync", Some(AppIcon::Check)),
+            Screen::KindOff { delete } => match &self.reason {
+                Some(reason) if *reason != Reason::SpaceFull => {
+                    let icon = if *delete {
+                        AppIcon::Trash2
+                    } else {
+                        AppIcon::CircleSlash
+                    };
+                    ("sync.dialog.try_again", Some(icon))
+                }
+                _ if *delete => ("sync.dialog.stop_delete", Some(AppIcon::Trash2)),
+                _ => ("sync.dialog.stop", Some(AppIcon::CircleSlash)),
+            },
             // Those have no main button.
             Screen::JoinCode { .. } | Screen::Compare { .. } => ("sync.dialog.match", None),
         };
@@ -237,18 +274,25 @@ impl FlowDialog {
             Screen::Revoke(form) if form.decided => "sync.dialog.revoking",
             Screen::Revoke(_) => "sync.dialog.revoke",
             Screen::TurnOff { .. } => "sync.dialog.turning_off",
+            Screen::Review(_) => "sync.status_bar.syncing",
+            Screen::KindOff { delete: true } => "sync.dialog.deleting",
+            Screen::KindOff { .. } => "sync.dialog.stop",
             Screen::Code(_) => "sync.dialog.checking",
             _ => match self.kind {
                 DialogKind::Join | DialogKind::Approve => "sync.dialog.adding",
                 DialogKind::Revoke(_) => "sync.dialog.revoking",
-                DialogKind::TurnOff => "sync.dialog.turning_off",
+                DialogKind::TurnOff | DialogKind::KindOff(_) => "sync.dialog.turning_off",
+                DialogKind::FirstSync(_) => "sync.status_bar.syncing",
                 DialogKind::Create => "sync.dialog.creating",
                 DialogKind::Recover => "sync.dialog.recovering",
                 DialogKind::Change => "sync.dialog.changing",
             },
         };
 
-        let removes = matches!(self.screen, Screen::Revoke(_) | Screen::TurnOff { .. });
+        let removes = matches!(
+            self.screen,
+            Screen::Revoke(_) | Screen::TurnOff { .. } | Screen::KindOff { .. }
+        );
         if self.offers_retry() && !removes {
             let icon = if matches!(self.screen, Screen::Recover(_)) {
                 AppIcon::Check
@@ -269,7 +313,9 @@ impl FlowDialog {
                 | Screen::Recover(_)
                 | Screen::Unconfirmed
                 | Screen::Waiting
-                | Screen::TurnOff { .. } => true,
+                | Screen::TurnOff { .. }
+                | Screen::KindOff { .. }
+                | Screen::Review(_) => true,
                 _ => false,
             };
 
@@ -279,7 +325,7 @@ impl FlowDialog {
             Screen::Outcome(Words::Neither) => Some("sync.action.close"),
             Screen::Outcome(_) => None,
             _ if under_way => Some("sync.action.close"),
-            Screen::Unconfirmed => Some("sync.dialog.not_now"),
+            Screen::Unconfirmed | Screen::Review(_) => Some("sync.dialog.not_now"),
             _ => Some("modals.confirm.cancel"),
         }
     }
@@ -316,7 +362,8 @@ impl FlowDialog {
             Screen::LoseKeys
             | Screen::Outcome(Words::Neither)
             | Screen::Revoke(_)
-            | Screen::TurnOff { .. } => button.danger(),
+            | Screen::TurnOff { .. }
+            | Screen::KindOff { .. } => button.danger(),
             _ => button.primary(),
         })
         .disabled(!self.can_act(cx))
@@ -381,6 +428,8 @@ impl FlowDialog {
             Screen::Added { check } => body.children(self.added(check, cx)),
             Screen::Revoke(form) => body.children(self.revoke_body(form, cx)),
             Screen::TurnOff { delete, .. } => body.children(self.turn_off_body(*delete, cx)),
+            Screen::KindOff { delete } => body.children(self.kind_off_body(*delete, cx)),
+            Screen::Review(form) => body.children(self.review_body(form, cx)),
             Screen::Ended { message, .. } => body.child(Self::danger(message.clone())),
             Screen::Create(form) => {
                 body.children(self.create_fields(form, [server, invite, name], cx))
@@ -772,13 +821,17 @@ impl FlowDialog {
 
 impl Render for FlowDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_silent() {
+            return div().into_any_element();
+        }
         if std::mem::take(&mut self.focus_next) {
             let target = match self.screen {
                 // What gives keys up is never where the keyboard starts.
                 Screen::LoseKeys
                 | Screen::Compare { .. }
                 | Screen::Revoke(_)
-                | Screen::TurnOff { .. } => Some(self.cancel_focus.clone()),
+                | Screen::TurnOff { .. }
+                | Screen::KindOff { .. } => Some(self.cancel_focus.clone()),
                 _ => self.screen.first_field(cx),
             };
             self.focus.focus(target.as_ref(), window, cx);
@@ -792,6 +845,7 @@ impl Render for FlowDialog {
                 | Screen::Ended { .. }
                 | Screen::Revoke(_)
                 | Screen::TurnOff { .. }
+                | Screen::KindOff { .. }
         );
         // Enter runs the main action, but never one that gives something up.
         let confirms = !matches!(
@@ -802,6 +856,7 @@ impl Render for FlowDialog {
                 | Screen::Compare { .. }
                 | Screen::Revoke(_)
                 | Screen::TurnOff { .. }
+                | Screen::KindOff { .. }
         );
         let close = cx.entity().downgrade();
         let confirm = cx.entity().downgrade();
@@ -815,7 +870,11 @@ impl Render for FlowDialog {
             } else {
                 ModalVariant::Default
             })
-            .width(ui(600.0))
+            .width(ui(if matches!(self.screen, Screen::Review(_)) {
+                800.0
+            } else {
+                600.0
+            }))
             .block_scroll()
             .focus_handle(self.focus.handle())
             .body(self.body(window, cx))
@@ -841,6 +900,6 @@ impl Render for FlowDialog {
                 });
         }
 
-        modal
+        modal.into_any_element()
     }
 }

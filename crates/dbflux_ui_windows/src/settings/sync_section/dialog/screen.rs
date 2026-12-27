@@ -3,8 +3,9 @@
 
 use std::time::Instant;
 
-use dbflux_app::sync::worker::Secret;
+use dbflux_app::sync::worker::{PreviewView, Secret};
 use dbflux_components::controls::{InputEvent, InputState};
+use dbflux_storage::SyncCollection;
 use dbflux_ui_base::sync::{DeviceId, DeviceSystem, Words};
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, FocusHandle, Focusable as _, Subscription, Task, Window};
@@ -63,6 +64,11 @@ pub(super) enum Screen {
         /// It failed once: the next time it goes without the server.
         anyway: bool,
     },
+    Review(ReviewForm),
+    KindOff {
+        /// Also delete what the server holds of it.
+        delete: bool,
+    },
     /// A join or an approval that ended without adding the device, or that
     /// waits to be tried again.
     Ended {
@@ -87,6 +93,18 @@ pub(super) struct RevokeForm {
     /// The decision was sent: it cannot be changed, only taken back.
     pub(super) decided: bool,
     pub(super) keys_lost: bool,
+}
+
+/// The first sync of the kinds that wait. It is drawn only if there is
+/// something to decide or something failed.
+#[derive(Default)]
+pub(super) struct ReviewForm {
+    pub(super) view: Option<Box<PreviewView>>,
+    pub(super) shown: bool,
+    /// The accept was sent once: it is not sent again by itself.
+    pub(super) tried: bool,
+    /// A kind the account has off, which is turned on before the preview.
+    pub(super) turning_on: Option<SyncCollection>,
 }
 
 /// What the button of an ending does.
@@ -205,7 +223,12 @@ impl Screen {
         match self {
             Self::Create(form) => !form.fixed,
             Self::Recover(form) => form.account.is_some(),
-            Self::Change(_) | Self::Join { .. } | Self::Code(_) | Self::TurnOff { .. } => true,
+            Self::Change(_)
+            | Self::Join { .. }
+            | Self::Code(_)
+            | Self::TurnOff { .. }
+            | Self::Review(_)
+            | Self::KindOff { .. } => true,
             Self::Revoke(form) => !form.decided,
             _ => false,
         }

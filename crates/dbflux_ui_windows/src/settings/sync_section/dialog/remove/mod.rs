@@ -3,7 +3,7 @@
 //! Neither is confirmed by Enter: the keyboard starts on Cancel.
 
 use dbflux_app::sync::worker::{Answer, Reason, Refused, Request, Step};
-use dbflux_ui_base::sync::{DeviceId, short_id};
+use dbflux_ui_base::sync::{Choice, DeviceId, short_id};
 use gpui::{Context, Window};
 
 use super::screen::{Added, RevokeForm, Screen};
@@ -93,6 +93,19 @@ impl FlowDialog {
                 self.pending = self.send(request, window, cx);
                 cx.notify();
             }
+            Screen::KindOff { delete } => {
+                let DialogKind::KindOff(kind) = self.kind else {
+                    return;
+                };
+                let choice = if *delete {
+                    Choice::OffAndDelete
+                } else {
+                    Choice::Off
+                };
+                self.reason = None;
+                self.pending = self.send(Request::SetKind { kind, choice }, window, cx);
+                cx.notify();
+            }
             Screen::Revoke(_) if !alive => {
                 self.open_removal_again(window, cx);
             }
@@ -163,7 +176,7 @@ impl FlowDialog {
         }
         let reason = match answer {
             Answer::Done => {
-                let turned_off = self.kind == DialogKind::TurnOff;
+                let turned_off = matches!(self.kind, DialogKind::TurnOff | DialogKind::KindOff(_));
                 if turned_off || self.closed_by_worker {
                     self.close(window, cx);
                 }

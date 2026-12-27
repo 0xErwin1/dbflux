@@ -241,7 +241,7 @@ impl SyncSection {
         div().flex().flex_col().child(group).children(rows)
     }
 
-    fn table_row(cells: Vec<AnyElement>, widths: &[f32]) -> Div {
+    pub(super) fn table_row(cells: Vec<AnyElement>, widths: &[f32]) -> Div {
         let mut cells = cells.into_iter();
         let first = cells.next();
 
@@ -260,7 +260,7 @@ impl SyncSection {
     }
 
     /// A table: the column names over its rows, in a cut frame.
-    fn table(
+    pub(super) fn table(
         id: &'static str,
         columns: Vec<String>,
         widths: &[f32],
@@ -276,6 +276,7 @@ impl SyncSection {
         div().pt(Spacing::SM).child(
             div()
                 .debug_selector(move || id.to_owned())
+                .id(id)
                 .relative()
                 .flex()
                 .flex_col()

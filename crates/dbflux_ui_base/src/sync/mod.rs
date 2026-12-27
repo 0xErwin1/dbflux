@@ -28,6 +28,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use crate::app_state_entity::AppStateEntity;
 use crate::user_error::{ErrorKind, UserFacingError, report_error};
 
+mod read_only;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod toast;
@@ -36,11 +37,12 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use dbflux_sync::KindState;
+pub use dbflux_sync::{Choice, Difference, FirstSyncCounts, Held, HeldWhy, KindState};
 pub use dbflux_sync_client::{
     KeyringError, Notice as AccountNotice, flow::change::Words, flow::leave::RevokedBy,
 };
 pub use dbflux_sync_protocol::{DeviceId, DeviceSystem, Signer};
+pub use read_only::{SyncReadOnly, read_only, read_only_banner, read_only_line};
 pub use view::{
     SectionView, StatusItem, SyncAction, SyncBanner, SyncTone, ViewInput, added_label, kind_label,
     last_seen_label, section_view, short_id, status_item,

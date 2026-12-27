@@ -895,11 +895,25 @@ impl Rig<'_> {
         }
     }
 
+    /// The words the dialog asks back.
+    pub(super) fn asked_positions(&mut self) -> [usize; 3] {
+        let section = self.section();
+        self.window.update(|_, cx| {
+            let dialog = section.read(cx).dialog.clone().expect("a dialog");
+            match &dialog.read(cx).screen {
+                super::screen::Screen::Ask(form) => form.positions,
+                _ => unreachable!("the words are asked"),
+            }
+        })
+    }
+
     /// Nothing of the worker moves the section under a click any more.
     pub(super) fn wait_until_synced(&mut self) {
         self.until("up to date", |rig| {
-            rig.window
-                .update(|_, cx| rig.sync.read(cx).state().status == Status::UpToDate)
+            rig.window.update(|_, cx| {
+                let state = rig.sync.read(cx).state();
+                state.status == Status::UpToDate && state.kinds.iter().all(|kind| !kind.waiting)
+            })
         });
     }
 

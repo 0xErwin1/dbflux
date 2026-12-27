@@ -11,6 +11,7 @@ use dbflux_app::keymap::ContextId;
 use dbflux_components::actions::{
     Cancel, Delete, Execute, FocusSearch, Rename, SaveQuery, SelectNext, SelectPrev, ToggleFavorite,
 };
+use dbflux_components::composites::PopoverState;
 use dbflux_components::controls::{Button, GpuiInput as Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, SegmentedControl, SegmentedItem, Text};
@@ -18,8 +19,9 @@ use dbflux_components::tokens::{ChromeColors, Heights, HistoryPanelMetrics, Radi
 use dbflux_components::typography::AppFonts;
 use dbflux_core::observability::EventSeverity;
 use dbflux_core::{HistoryEntry, SavedQuery};
-use dbflux_storage::GateReason;
 use dbflux_storage::error::StorageError;
+use dbflux_storage::{GateReason, SyncCollection};
+use dbflux_ui_base::sync::{SyncReadOnly, read_only_banner, read_only_line};
 use dbflux_ui_base::toast::{Toast, now_hms};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::FluentBuilder;
@@ -110,6 +112,8 @@ pub struct HistoryPanel {
     mode: PanelMode,
     save_name_input: Entity<InputState>,
     _focus_subscriptions: [Subscription; 2],
+    read_only: Option<(Entity<SyncReadOnly>, Subscription)>,
+    read_only_help: Entity<PopoverState>,
 }
 
 impl HistoryPanel {
@@ -185,6 +189,8 @@ impl HistoryPanel {
             mode: PanelMode::Browse,
             save_name_input,
             _focus_subscriptions: focus_subscriptions,
+            read_only: None,
+            read_only_help: cx.new(PopoverState::help),
         }
     }
 
@@ -281,6 +287,19 @@ impl HistoryPanel {
             state.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// Follows what sync makes read-only.
+    pub fn watch_read_only(&mut self, monitor: Entity<SyncReadOnly>, cx: &mut Context<Self>) {
+        let changes = cx.observe(&monitor, |_, _, cx| cx.notify());
+        self.read_only = Some((monitor, changes));
+        cx.notify();
+    }
+
+    /// Why the saved queries cannot be changed now.
+    fn read_only_reason(&self, cx: &App) -> Option<GateReason> {
+        let (monitor, _) = self.read_only.as_ref()?;
+        monitor.read(cx).reason(SyncCollection::SavedSqlQuery)
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -437,8 +456,16 @@ impl HistoryPanel {
         Some((index, entry))
     }
 
+    /// [`Self::highlighted_saved`], `None` while it is read-only.
+    fn changeable_saved(&mut self, cx: &Context<Self>) -> Option<(usize, SavedQuery)> {
+        match self.read_only_reason(cx) {
+            Some(_) => None,
+            None => self.highlighted_saved(cx),
+        }
+    }
+
     pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        let Some((index, entry)) = self.highlighted_saved(cx) else {
+        let Some((index, entry)) = self.changeable_saved(cx) else {
             return;
         };
 
@@ -456,7 +483,7 @@ impl HistoryPanel {
     }
 
     pub fn toggle_favorite_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, entry)) = self.highlighted_saved(cx) {
+        if let Some((_, entry)) = self.changeable_saved(cx) {
             self.set_favorite(entry.id, !entry.is_favorite, cx);
         }
     }
@@ -464,6 +491,10 @@ impl HistoryPanel {
     /// Asks for the value the person saw being asked for, not for a toggle of
     /// whatever is stored by now.
     fn set_favorite(&mut self, id: Uuid, is_favorite: bool, cx: &mut Context<Self>) {
+        if self.read_only_reason(cx).is_some() {
+            return;
+        }
+
         let changed = (self.callbacks.on_set_favorite)(id, is_favorite, cx);
         let failure = dbflux_i18n::t!("document.key_value.history_modal.error.favorite");
         stored(changed, failure, cx);
@@ -478,7 +509,7 @@ impl HistoryPanel {
     }
 
     pub fn start_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, entry)) = self.highlighted_saved(cx) else {
+        let Some((_, entry)) = self.changeable_saved(cx) else {
             return;
         };
 
@@ -503,7 +534,10 @@ impl HistoryPanel {
     }
 
     pub fn save_selected_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, PanelMode::Browse) || self.active_tab != HistoryTab::Recent {
+        if !matches!(self.mode, PanelMode::Browse)
+            || self.active_tab != HistoryTab::Recent
+            || self.read_only_reason(cx).is_some()
+        {
             return;
         }
 
@@ -703,6 +737,7 @@ impl HistoryPanel {
             .flex_1()
             .min_h_0()
             .child(self.render_tab_switch(cx))
+            .children(self.render_read_only(cx))
             .when(show_search, |body| {
                 body.child(
                     div()
@@ -714,6 +749,24 @@ impl HistoryPanel {
             })
             .child(self.render_list(&rename_input, selected, cx))
             .into_any_element()
+    }
+
+    /// The line under the tabs that says why nothing saved can be changed.
+    fn render_read_only(&self, cx: &App) -> Option<Div> {
+        let banner = read_only_banner(
+            "history-read-only",
+            "history-read-only-help",
+            self.read_only_help.clone(),
+            self.read_only_reason(cx)?,
+        )?;
+
+        Some(
+            div()
+                .flex_none()
+                .px(HistoryPanelMetrics::PADDING_X)
+                .pb(HistoryPanelMetrics::SECTION_GAP)
+                .child(banner),
+        )
     }
 
     /// One entry: the query on a mono line, then its meta line; the current
@@ -831,6 +884,10 @@ impl HistoryPanel {
             HistoryTab::Saved => {
                 let entries = self.filtered_saved_queries(cx);
                 let is_empty = entries.is_empty();
+                let reason = self.read_only_reason(cx);
+                let locked = reason.is_some();
+                // While sync starts the controls are only disabled.
+                let show_lock = reason.and_then(read_only_line).is_some();
 
                 let rows = entries.into_iter().enumerate().map(|(index, entry)| {
                     let is_selected = index == selected;
@@ -864,7 +921,9 @@ impl HistoryPanel {
                         .justify_center()
                         .size(Heights::ICON_SM)
                         .rounded(Radii::SM)
-                        .hover(|star| star.bg(theme.secondary))
+                        .debug_selector(move || format!("history-favorite-{index}"))
+                        .when(!locked, |star| star.hover(|star| star.bg(theme.secondary)))
+                        .when(locked, |star| star.cursor_default().opacity(0.5))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.set_favorite(id, !is_favorite, cx);
@@ -893,6 +952,18 @@ impl HistoryPanel {
                                 .gap(HistoryPanelMetrics::ENTRY_GAP)
                                 .text_size(HistoryPanelMetrics::QUERY_FONT)
                                 .child(name)
+                                .when(show_lock, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .debug_selector(move || format!("history-lock-{index}"))
+                                            .child(
+                                                Icon::new(AppIcon::Lock)
+                                                    .size(HistoryPanelMetrics::QUERY_FONT)
+                                                    .color(muted),
+                                            ),
+                                    )
+                                })
                                 .child(favorite),
                         )
                         .child(Self::query_line(
@@ -1788,5 +1859,152 @@ mod panel_tests {
 
         stored.act(|panel, _, _| assert!(panel.editing_id.is_none()));
         assert_eq!(stored.highlighted(), "SELECT 'third'");
+    }
+
+    struct Gated<'a> {
+        rig: Stored<'a>,
+        gate: dbflux_storage::SyncGate,
+    }
+
+    /// The stored panel under a gate, with saved queries synced if `synced`.
+    fn gated(cx: &mut TestAppContext, synced: bool) -> Gated<'_> {
+        let runtime =
+            dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage");
+        let gate = runtime.sync_gate();
+        if synced {
+            runtime
+                .change_tracking()
+                .expect("tracking")
+                .choose(
+                    "space",
+                    &[dbflux_storage::KindChoice::Enable {
+                        collection: dbflux_storage::SyncCollection::SavedSqlQuery,
+                        generation: 1,
+                    }],
+                    None,
+                )
+                .expect("enable");
+        }
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                dbflux_ui_base::AppStateEntity::new_with_storage_runtime(runtime)
+                    .expect("app state")
+            })
+        });
+        gate.set(dbflux_storage::GateState::Open);
+
+        let rig = stored(cx);
+        let panel = rig.panel.clone();
+        rig.window.update(|_, cx| {
+            let monitor = dbflux_ui_base::sync::read_only(&app_state, cx);
+            panel.update(cx, |panel, cx| panel.watch_read_only(monitor, cx));
+        });
+        rig.window.run_until_parked();
+
+        Gated { rig, gate }
+    }
+
+    impl Gated<'_> {
+        fn gate(&mut self, reason: Option<GateReason>) {
+            self.gate.set(match reason {
+                Some(reason) => dbflux_storage::GateState::Closed {
+                    reason,
+                    open_kinds: Vec::new(),
+                },
+                None => dbflux_storage::GateState::Open,
+            });
+            self.rig.window.run_until_parked();
+        }
+
+        fn drawn(&mut self, selector: &'static str) -> bool {
+            self.rig.window.debug_bounds(selector).is_some()
+        }
+
+        fn writes(&self) -> Vec<String> {
+            self.rig.store.borrow().writes.clone()
+        }
+    }
+
+    #[gpui::test]
+    fn a_closed_gate_locks_the_saved_queries_and_an_open_one_frees_them(cx: &mut TestAppContext) {
+        let mut gated = gated(cx, true);
+        assert!(!gated.drawn("history-read-only"));
+        assert!(!gated.drawn("history-lock-0"));
+
+        gated.gate(Some(GateReason::Offline));
+
+        assert!(gated.drawn("history-read-only"));
+        for lock in ["history-lock-0", "history-lock-1", "history-lock-2"] {
+            assert!(gated.drawn(lock), "{lock}");
+        }
+
+        gated.rig.act(|panel, window, cx| {
+            panel.select_next(cx);
+            panel.start_rename_selected(window, cx);
+            assert!(panel.editing_id.is_none(), "no rename");
+            panel.delete_selected(cx);
+            panel.toggle_favorite_selected(cx);
+        });
+        let star = gated
+            .rig
+            .window
+            .debug_bounds("history-favorite-0")
+            .expect("the star");
+        gated
+            .rig
+            .window
+            .simulate_click(star.center(), Default::default());
+        assert_eq!(gated.writes(), Vec::<String>::new());
+        assert!(
+            gated.rig.selected.borrow().is_empty(),
+            "the star opens nothing"
+        );
+
+        gated.rig.act(|panel, window, cx| {
+            panel.set_active_tab(super::HistoryTab::Recent, cx);
+            panel.select_next(cx);
+            panel.save_selected_history(window, cx);
+            assert!(panel.save_form_name(cx).is_none(), "no save form");
+            panel.open_saved_tab(window, cx);
+            panel.select_next(cx);
+            panel.execute_selected(window, cx);
+        });
+        assert_eq!(gated.rig.selected.borrow().len(), 1, "opening still works");
+        assert_eq!(gated.writes(), vec!["used".to_owned()]);
+
+        gated.gate(None);
+
+        assert!(!gated.drawn("history-read-only"));
+        assert!(!gated.drawn("history-lock-0"));
+        gated.rig.act(|panel, _, cx| panel.delete_selected(cx));
+        assert_eq!(gated.writes().last().map(String::as_str), Some("delete"));
+    }
+
+    #[gpui::test]
+    fn a_starting_sync_disables_without_a_word(cx: &mut TestAppContext) {
+        let mut gated = gated(cx, true);
+        gated.gate(Some(GateReason::NotStarted));
+
+        assert!(!gated.drawn("history-read-only"));
+        assert!(!gated.drawn("history-lock-0"));
+        gated.rig.act(|panel, _, cx| {
+            panel.select_next(cx);
+            panel.delete_selected(cx);
+        });
+        assert_eq!(gated.writes(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn saved_queries_that_are_not_synced_change_as_before(cx: &mut TestAppContext) {
+        let mut gated = gated(cx, false);
+        gated.gate(Some(GateReason::Offline));
+
+        assert!(!gated.drawn("history-read-only"));
+        assert!(!gated.drawn("history-lock-0"));
+        gated.rig.act(|panel, _, cx| {
+            panel.select_next(cx);
+            panel.delete_selected(cx);
+        });
+        assert_eq!(gated.writes(), vec!["delete".to_owned()]);
     }
 }

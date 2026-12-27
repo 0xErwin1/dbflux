@@ -11,10 +11,13 @@ use super::SettingsSection;
 use super::SettingsSectionId;
 use super::form_section::FormSection;
 use super::section_trait::SectionFocusEvent;
+use dbflux_components::composites::PopoverState;
 use dbflux_components::controls::{Dropdown, DropdownItem, DropdownSelectionChanged};
 use dbflux_components::controls::{InputEvent, InputState};
 use dbflux_components::modals::{ConfirmOutcome, ModalConfirm};
+use dbflux_storage::{GateReason, SyncCollection};
 use dbflux_storage::{SnippetError, SnippetRecord};
+use dbflux_ui_base::sync::SyncReadOnly;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use dbflux_ui_base::{AppStateEntity, SavedItemsReloaded};
 use gpui::prelude::*;
@@ -175,6 +178,28 @@ pub(super) struct SnippetsSection {
     pub(super) content_focused: bool,
     pub(super) switching_input: bool,
     _subscriptions: Vec<Subscription>,
+    read_only: Entity<SyncReadOnly>,
+    read_only_help: Entity<PopoverState>,
+}
+
+impl SnippetsSection {
+    /// Why the snippets of the user cannot be changed now.
+    pub(super) fn read_only_reason(&self, cx: &App) -> Option<GateReason> {
+        self.read_only.read(cx).reason(SyncCollection::Snippet)
+    }
+
+    /// Why the form cannot be changed now. A built-in snippet always can.
+    pub(super) fn form_read_only(&self, cx: &App) -> Option<GateReason> {
+        let builtin = self
+            .opened
+            .as_ref()
+            .is_some_and(|record| record.builtin_key.is_some());
+
+        match builtin {
+            true => None,
+            false => self.read_only_reason(cx),
+        }
+    }
 }
 
 impl SnippetsSection {
@@ -265,6 +290,9 @@ impl SnippetsSection {
             |this, _, _: &SavedItemsReloaded, window, cx| this.snippets_warmed(window, cx),
         );
 
+        let read_only = dbflux_ui_base::sync::read_only(&app_state, cx);
+        let read_only_sub = cx.observe(&read_only, |_, _, cx| cx.notify());
+
         let mut section = Self {
             app_state,
             snippets: Vec::new(),
@@ -295,6 +323,8 @@ impl SnippetsSection {
             form_field: SnippetFormField::Name,
             editing_field: false,
             content_focused: false,
+            read_only,
+            read_only_help: cx.new(PopoverState::help),
             switching_input: false,
             _subscriptions: vec![
                 name_sub,
@@ -304,6 +334,7 @@ impl SnippetsSection {
                 delete_confirm_subscription,
                 discard_confirm_subscription,
                 warmed_sub,
+                read_only_sub,
             ],
         };
 
@@ -524,6 +555,10 @@ impl Render for SnippetsSection {
 
         self.open_delete_confirmation(cx);
         self.open_discard_confirmation(cx);
+
+        let locked = self.form_read_only(cx).is_some();
+        self.language_dropdown
+            .update(cx, |dropdown, cx| dropdown.set_disabled(locked, cx));
 
         div()
             .size_full()

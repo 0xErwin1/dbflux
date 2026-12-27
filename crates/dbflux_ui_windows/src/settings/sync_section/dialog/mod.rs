@@ -10,16 +10,19 @@ use dbflux_app::sync::worker::{
 use dbflux_components::composites::PopoverState;
 use dbflux_components::controls::InputState;
 use dbflux_components::modals::ModalFocus;
+use dbflux_storage::SyncCollection;
 use dbflux_ui_base::sync::{self, DeviceId, SyncHandle, SyncNews, Words};
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Subscription, Window};
 
 use super::{report_failure, report_line};
 use screen::{
-    AskForm, ChangeForm, CreateForm, RecoverForm, RevokeForm, Screen, secret_of, spaced, text_of,
+    AskForm, ChangeForm, CreateForm, RecoverForm, ReviewForm, RevokeForm, Screen, secret_of,
+    spaced, text_of,
 };
 
 mod devices;
+mod first;
 mod remove;
 mod render;
 mod screen;
@@ -39,6 +42,10 @@ pub(super) enum DialogKind {
     /// `None` for a revocation that was not finished.
     Revoke(Option<DeviceId>),
     TurnOff,
+    /// The kind the person turned on, `None` right after this device became a
+    /// member.
+    FirstSync(Option<SyncCollection>),
+    KindOff(SyncCollection),
 }
 
 impl DialogKind {
@@ -51,7 +58,7 @@ impl DialogKind {
             Self::Join => FlowKind::Joining,
             Self::Approve => FlowKind::Approval,
             Self::Revoke(_) => FlowKind::Revocation,
-            Self::TurnOff => return None,
+            Self::TurnOff | Self::FirstSync(_) | Self::KindOff(_) => return None,
         };
 
         Some(kind)
@@ -60,6 +67,8 @@ impl DialogKind {
 
 pub(super) enum DialogEvent {
     Closed,
+    /// This device became part of the account.
+    Member,
     /// The person asked to turn sync off here.
     TurnOff,
 }
@@ -170,8 +179,10 @@ impl FlowDialog {
             _subscriptions: subscriptions,
         };
 
-        if matches!(kind, DialogKind::Revoke(_) | DialogKind::TurnOff) {
+        if dialog.removes() {
             dialog.open_removal(window, cx);
+        } else if matches!(kind, DialogKind::FirstSync(_)) {
+            dialog.open_review(window, cx);
         } else if let Some(flow) = kind.flow().filter(|_| continuing) {
             dialog.open_flow(Request::Continue(flow), window, cx);
         } else {
@@ -187,6 +198,14 @@ impl FlowDialog {
         self.screen.inputs()
     }
 
+    /// Whether the dialog takes something away, which Enter never confirms.
+    fn removes(&self) -> bool {
+        matches!(
+            self.kind,
+            DialogKind::Revoke(_) | DialogKind::TurnOff | DialogKind::KindOff(_)
+        )
+    }
+
     fn set_screen(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         self.screen.wipe(window, cx);
         self.screen = screen;
@@ -200,6 +219,8 @@ impl FlowDialog {
             DialogKind::Join => self.join_form(&mut fields, window, cx),
             DialogKind::Approve => self.code_form(&mut fields, window, cx),
             DialogKind::Revoke(_) => Screen::Revoke(RevokeForm::default()),
+            DialogKind::FirstSync(_) => Screen::Review(ReviewForm::default()),
+            DialogKind::KindOff(_) => Screen::KindOff { delete: false },
             DialogKind::TurnOff => Screen::TurnOff {
                 delete: false,
                 anyway: false,
@@ -416,7 +437,10 @@ impl FlowDialog {
                     self.open_flow(Request::Continue(flow), window, cx);
                 }
             }
-            Screen::Revoke(_) | Screen::TurnOff { .. } => self.act_on_removal(window, cx),
+            Screen::Revoke(_) | Screen::TurnOff { .. } | Screen::KindOff { .. } => {
+                self.act_on_removal(window, cx)
+            }
+            Screen::Review(_) => self.act_on_review(window, cx),
             Screen::Unconfirmed => self.step(Step::TryAgain, window, cx),
             Screen::LoseKeys => self.step(Step::GiveUpKeys, window, cx),
             Screen::Outcome(Words::Neither) => {
@@ -446,7 +470,7 @@ impl FlowDialog {
     }
 
     /// Ends the flow, if it is not over.
-    fn abandon(&mut self, cx: &mut gpui::App) {
+    pub(super) fn abandon(&mut self, cx: &mut gpui::App) {
         let Some(flow) = self.flow.take() else {
             return;
         };
@@ -617,8 +641,7 @@ impl FlowDialog {
                 };
                 self.set_screen(screen, window, cx);
             }
-            // Of the flows of other dialogs.
-            _ => {}
+            FlowStep::Preview(view) => self.show_preview(view, window, cx),
         }
     }
 
@@ -644,8 +667,12 @@ impl FlowDialog {
     }
 
     fn answered(&mut self, answer: &Answer, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.kind, DialogKind::Revoke(_) | DialogKind::TurnOff) {
+        if self.removes() {
             self.answered_removal(answer, window, cx);
+            return;
+        }
+        if matches!(self.kind, DialogKind::FirstSync(_)) {
+            self.answered_review(answer, window, cx);
             return;
         }
 
@@ -657,6 +684,12 @@ impl FlowDialog {
             Answer::Done => {
                 let stays = matches!(self.screen, Screen::Outcome(words) if words != Words::New);
                 if self.closed_by_worker && !stays {
+                    if matches!(
+                        self.kind,
+                        DialogKind::Create | DialogKind::Recover | DialogKind::Join
+                    ) {
+                        cx.emit(DialogEvent::Member);
+                    }
                     self.close(window, cx);
                 }
                 return;

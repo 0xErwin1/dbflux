@@ -8,6 +8,7 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Badge, BadgeTone, Chamfer, Icon, Text};
 use dbflux_components::tokens::{ChamferCut, Spacing, ui};
 use dbflux_storage::SnippetRecord;
+use dbflux_ui_base::sync::{read_only_banner, read_only_line};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::Editor;
@@ -62,6 +63,7 @@ impl SnippetsSection {
                 .primary()
                 .icon(AppIcon::Plus)
                 .focused(new_button_focused)
+                .disabled(self.read_only_reason(cx).is_some())
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.request_form_action(PendingSnippetAction::New, window, cx);
                     this.focus = SnippetFocus::Form;
@@ -69,6 +71,9 @@ impl SnippetsSection {
                 }))
                 .into_any_element(),
         ]);
+
+        // While sync starts the controls are only disabled.
+        let locks = self.read_only_reason(cx).and_then(read_only_line).is_some();
 
         let rows: Vec<AnyElement> = self
             .snippets
@@ -85,7 +90,7 @@ impl SnippetsSection {
                         icon: Some(AppIcon::Braces),
                         title: snippet.name.clone().into(),
                         detail: Some(snippet.prefix.clone().into()),
-                        trailing: Some(row_chips(snippet)),
+                        trailing: Some(row_chips(snippet, locks, cx)),
                     },
                     selected,
                     focused,
@@ -250,6 +255,7 @@ impl SnippetsSection {
 
     fn text_field(&self, spec: TextField<'_>, cx: &mut Context<Self>) -> Div {
         let control = Input::new(spec.input)
+            .disabled(self.form_read_only(cx).is_some())
             .id(spec.element_id)
             .aria_label(spec.label);
 
@@ -287,7 +293,12 @@ impl SnippetsSection {
                                 theme.border
                             }),
                     )
-                    .child(Editor::new(&self.input_body).bordered(false).size_full()),
+                    .child(
+                        Editor::new(&self.input_body)
+                            .bordered(false)
+                            .disabled(self.form_read_only(cx).is_some())
+                            .size_full(),
+                    ),
                 cx,
             ),
             cx,
@@ -369,12 +380,26 @@ impl SnippetsSection {
 
         let body_block = self.render_body_block(&theme, cx);
 
+        let notice = self.form_read_only(cx).and_then(|reason| {
+            read_only_banner(
+                "snippet-read-only",
+                "snippet-read-only-help",
+                self.read_only_help.clone(),
+                reason,
+            )
+        });
+
         layout::sticky_form_shell(
-            dbflux_components::composites::section_header(
-                dbflux_i18n::t!("settings.snippets.form.group.snippet"),
-                Some(AppIcon::Braces.into()),
-                cx,
-            ),
+            div()
+                .flex()
+                .flex_col()
+                .gap(FormMetrics::HELP_GAP)
+                .children(notice)
+                .child(dbflux_components::composites::section_header(
+                    dbflux_i18n::t!("settings.snippets.form.group.snippet"),
+                    Some(AppIcon::Braces.into()),
+                    cx,
+                )),
             div()
                 .flex()
                 .flex_col()
@@ -407,6 +432,7 @@ impl SnippetsSection {
             .danger()
             .icon(AppIcon::Delete)
             .focused(self.is_cursor_on(SnippetFormField::DeleteButton))
+            .disabled(self.form_read_only(cx).is_some())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.request_delete_snippet(id.clone(), cx);
             }))
@@ -453,6 +479,7 @@ impl SnippetsSection {
                     .icon(AppIcon::Check)
                     .when_some(crate::settings::save_shortcut(), Button::kbd)
                     .focused(self.is_cursor_on(SnippetFormField::SaveButton))
+                    .disabled(self.form_read_only(cx).is_some())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.save_snippet(window, cx);
                     })),
@@ -463,11 +490,23 @@ impl SnippetsSection {
 }
 
 /// Language chip and, for a shipped snippet, the Built-in chip.
-fn row_chips(snippet: &SnippetRecord) -> AnyElement {
+fn row_chips(snippet: &SnippetRecord, locks: bool, cx: &App) -> AnyElement {
+    let lock_id =
+        (locks && snippet.builtin_key.is_none()).then(|| format!("snippet-lock-{}", snippet.id));
+
     div()
         .flex()
         .items_center()
         .gap(Spacing::XS)
+        .when_some(lock_id, |chips, id| {
+            chips.child(
+                div().debug_selector(move || id).child(
+                    Icon::new(AppIcon::Lock)
+                        .size(ui(12.0))
+                        .color(cx.theme().muted_foreground),
+                ),
+            )
+        })
         .child(Badge::new(
             language_label(&snippet.language),
             BadgeTone::Neutral,

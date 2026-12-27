@@ -1,0 +1,115 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::{GateReason, GateState, KindChoice, SyncCollection, SyncGate};
+use gpui::{AppContext as _, Entity, TestAppContext};
+
+use super::{SyncReadOnly, read_only, read_only_line};
+use crate::app_state_entity::AppStateEntity;
+
+const QUERY: SyncCollection = SyncCollection::SavedSqlQuery;
+const SNIPPET: SyncCollection = SyncCollection::Snippet;
+
+struct Rig {
+    app_state: Entity<AppStateEntity>,
+    gate: SyncGate,
+    monitor: Entity<SyncReadOnly>,
+}
+
+/// A database whose sync tracks `tracked`, watched from the start.
+fn rig(cx: &mut TestAppContext, tracked: &[SyncCollection]) -> Rig {
+    let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+    let gate = runtime.sync_gate();
+    if !tracked.is_empty() {
+        let choices: Vec<KindChoice> = tracked
+            .iter()
+            .map(|collection| KindChoice::Enable {
+                collection: *collection,
+                generation: 1,
+            })
+            .collect();
+        runtime
+            .change_tracking()
+            .expect("tracking")
+            .choose("space", &choices, None)
+            .expect("enable");
+    }
+    let app_state = cx.update(|cx| {
+        cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
+    });
+    let monitor = cx.update(|cx| read_only(&app_state, cx));
+    cx.run_until_parked();
+
+    Rig {
+        app_state,
+        gate,
+        monitor,
+    }
+}
+
+fn closed(reason: GateReason, open_kinds: Vec<SyncCollection>) -> GateState {
+    GateState::Closed { reason, open_kinds }
+}
+
+fn set(cx: &mut TestAppContext, rig: &Rig, state: GateState) {
+    rig.gate.set(state);
+    cx.run_until_parked();
+}
+
+fn reasons(cx: &mut TestAppContext, rig: &Rig) -> [Option<GateReason>; 2] {
+    rig.monitor
+        .read_with(cx, |monitor, _| [QUERY, SNIPPET].map(|k| monitor.reason(k)))
+}
+
+#[gpui::test]
+fn nothing_is_read_only_with_sync_off(cx: &mut TestAppContext) {
+    let off = rig(cx, &[]);
+    set(cx, &off, closed(GateReason::Offline, Vec::new()));
+    assert_eq!(reasons(cx, &off), [None, None], "sync is off");
+}
+
+#[gpui::test]
+fn a_kind_that_is_off_stays_editable(cx: &mut TestAppContext) {
+    let queries = rig(cx, &[QUERY]);
+    set(cx, &queries, closed(GateReason::Offline, Vec::new()));
+    assert_eq!(reasons(cx, &queries), [Some(GateReason::Offline), None]);
+}
+
+#[gpui::test]
+fn it_follows_the_gate_as_it_closes_and_opens(cx: &mut TestAppContext) {
+    let rig = rig(cx, &[QUERY, SNIPPET]);
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = notified.clone();
+    cx.update(|cx| {
+        cx.observe(&rig.monitor, move |_, _| count.set(count.get() + 1))
+            .detach();
+    });
+
+    set(cx, &rig, GateState::Open);
+    assert_eq!(reasons(cx, &rig), [None, None]);
+
+    set(cx, &rig, closed(GateReason::Stopped, vec![QUERY]));
+    assert_eq!(reasons(cx, &rig), [None, Some(GateReason::Stopped)]);
+    assert!(notified.get() >= 2);
+    let again = cx.update(|cx| read_only(&rig.app_state, cx));
+    assert_eq!(again, rig.monitor, "one for the application");
+}
+
+#[test]
+fn each_reason_has_its_line_and_a_start_has_none() {
+    for (reason, line) in [
+        (GateReason::Offline, Some("Read-only: offline")),
+        (GateReason::Stopped, Some("Read-only: sync is stopped")),
+        (
+            GateReason::ReadOnlyAccount,
+            Some("Read-only: sync is stopped"),
+        ),
+        (
+            GateReason::OtherProcess,
+            Some("Read-only: another DBFlux process is syncing"),
+        ),
+        (GateReason::NotStarted, None),
+    ] {
+        assert_eq!(read_only_line(reason).as_deref(), line, "{reason:?}");
+    }
+}

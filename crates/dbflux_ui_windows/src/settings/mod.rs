@@ -245,7 +245,7 @@ impl ActiveSettingsSection {
     /// keys.
     fn overlay(&self, cx: &App) -> Option<AnyView> {
         match self {
-            Self::Sync(section) => section.read(cx).overlay(),
+            Self::Sync(section) => section.read(cx).overlay(cx),
             _ => None,
         }
     }

@@ -1044,6 +1044,18 @@ pub(super) const SYNC_DIALOG_SURFACE: dbflux_ui_base::keyboard_coverage::Surface
         contexts: &[ContextId::Modal],
         entries: &[
             (
+                "sync-delete-kind",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-keep-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-conflicts-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
                 "sync-different",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
             ),

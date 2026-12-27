@@ -248,6 +248,10 @@ impl SnippetsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, PendingSnippetAction::New) && self.read_only_reason(cx).is_some() {
+            return;
+        }
+
         if self.has_unsaved_changes(cx) {
             self.pending_discard_action = Some(action);
             cx.notify();
@@ -669,6 +673,14 @@ impl SnippetsSection {
     }
 
     pub(super) fn request_delete_snippet(&mut self, id: String, cx: &mut Context<Self>) {
+        let of_the_user = self
+            .snippets
+            .iter()
+            .any(|snippet| snippet.id == id && snippet.builtin_key.is_none());
+        if of_the_user && self.read_only_reason(cx).is_some() {
+            return;
+        }
+
         self.pending_delete_id = Some(id);
         cx.notify();
     }
@@ -796,7 +808,7 @@ impl SnippetsSection {
             SnippetFormField::Name | SnippetFormField::Prefix | SnippetFormField::Body => {
                 self.focus_form_field(window, cx);
             }
-            SnippetFormField::Language => {
+            SnippetFormField::Language if self.form_read_only(cx).is_none() => {
                 self.language_dropdown
                     .update(cx, |dropdown, cx| dropdown.toggle_open(cx));
             }
@@ -807,6 +819,7 @@ impl SnippetsSection {
                 }
             }
             SnippetFormField::CancelButton => self.cancel_new_snippet(window, cx),
+            SnippetFormField::Language => {}
         }
     }
 }

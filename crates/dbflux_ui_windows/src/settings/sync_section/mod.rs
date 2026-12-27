@@ -55,7 +55,10 @@ pub(super) struct SyncSection {
     /// The dialog the person asked for, until one opens it.
     requested: Option<SyncDialog>,
     dialog: Option<Entity<FlowDialog>>,
-    _dialog_events: Option<Subscription>,
+    _dialog_events: Vec<Subscription>,
+    /// This device became a member: the first sync is reviewed as the next
+    /// step, once the worker says that kinds wait.
+    review_due: bool,
     /// Requests of this section with no answer yet.
     asked: BTreeSet<RequestId>,
     content_focused: bool,
@@ -70,7 +73,7 @@ impl EventEmitter<SectionFocusEvent> for SyncSection {}
 impl SyncSection {
     pub(super) fn new(
         app_state: Entity<AppStateEntity>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let sync = sync::handle(cx);
@@ -78,7 +81,10 @@ impl SyncSection {
             .iter()
             .flat_map(|sync| {
                 [
-                    cx.observe(sync, |_, _, cx| cx.notify()),
+                    cx.observe_in(sync, window, |this, _, window, cx| {
+                        this.review_if_due(window, cx);
+                        cx.notify();
+                    }),
                     cx.subscribe(sync, |this, _, news: &SyncNews, cx| this.hear(news, cx)),
                 ]
             })
@@ -92,7 +98,8 @@ impl SyncSection {
             kinds_help: cx.new(PopoverState::help),
             requested: None,
             dialog: None,
-            _dialog_events: None,
+            _dialog_events: Vec::new(),
+            review_due: false,
             asked: BTreeSet::new(),
             content_focused: false,
             cursor: 0,
@@ -262,14 +269,47 @@ impl SyncSection {
             SyncDialog::AddDevice | SyncDialog::Continue(FlowKind::Approval) => {
                 (DialogKind::Approve, false)
             }
-            _ => return,
+            SyncDialog::Kind {
+                kind,
+                turn_on: true,
+            } => (DialogKind::FirstSync(Some(kind)), false),
+            SyncDialog::Kind {
+                kind,
+                turn_on: false,
+            } => (DialogKind::KindOff(kind), false),
+            // Nothing is shown as unfinished for a rotation.
+            SyncDialog::Continue(FlowKind::Rotation) => return,
         };
+        self.show_dialog(kind, continuing, window, cx);
+    }
+
+    fn show_dialog(
+        &mut self,
+        kind: DialogKind,
+        continuing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What the person asks for comes before a first sync that draws
+        // nothing, which must be over for the worker to take it.
+        if let Some(open) = self.dialog.clone() {
+            if !open.read(cx).is_silent() {
+                return;
+            }
+            self.review_due |= open.read(cx).is_automatic();
+            open.update(cx, |dialog, cx| dialog.abandon(cx));
+            self.dialog = None;
+            self._dialog_events.clear();
+        }
         let Some(sync) = self.sync.clone() else {
             return;
         };
 
         let dialog = cx.new(|cx| FlowDialog::new(sync, kind, continuing, window, cx));
-        self._dialog_events = Some(cx.subscribe_in(&dialog, window, Self::dialog_event));
+        self._dialog_events = vec![
+            cx.subscribe_in(&dialog, window, Self::dialog_event),
+            cx.observe(&dialog, |_, _, cx| cx.notify()),
+        ];
         self.dialog = Some(dialog);
     }
 
@@ -280,17 +320,34 @@ impl SyncSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, DialogEvent::Member) {
+            self.review_due = true;
+            return;
+        }
         self.dialog = None;
         cx.notify();
 
         if matches!(event, DialogEvent::TurnOff) {
             self.open_dialog(SyncDialog::TurnOff, window, cx);
         }
+        self.review_if_due(window, cx);
     }
 
     /// The dialog that covers the settings window, if one is open.
-    pub(super) fn overlay(&self) -> Option<AnyView> {
-        self.dialog.clone().map(AnyView::from)
+    pub(super) fn overlay(&self, cx: &App) -> Option<AnyView> {
+        self.dialog
+            .clone()
+            .filter(|dialog| !dialog.read(cx).is_silent())
+            .map(AnyView::from)
+    }
+
+    fn review_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waits = self.state(cx).kinds.iter().any(|kind| kind.waiting);
+
+        if self.review_due && waits && self.dialog.is_none() {
+            self.review_due = false;
+            self.show_dialog(DialogKind::FirstSync(None), false, window, cx);
+        }
     }
 
     fn send(&mut self, request: Request, cx: &mut Context<Self>) {

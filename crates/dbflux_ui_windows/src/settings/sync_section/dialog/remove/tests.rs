@@ -507,3 +507,95 @@ fn a_discard_that_is_too_late_is_told_in_the_section(cx: &mut TestAppContext) {
         "{told:?}"
     );
 }
+
+/// The box of a kind that is synced, cleared.
+fn turning_off(rig: &mut Rig<'_>) {
+    rig.state(member(Status::UpToDate));
+    rig.click("sync-kind-snippet");
+    rig.settle();
+}
+
+#[gpui::test]
+fn turning_a_kind_off_asks_with_the_count_and_cancel_has_the_keyboard(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    turning_off(&mut rig);
+    let shown = rig.text_of(&capture, "sync-dialog");
+    for text in [
+        "Stop syncing your snippets?",
+        "Also delete the 3 snippets from the server",
+        "Cannot be undone.",
+    ] {
+        assert!(shown.contains(text), "{text} in {shown}");
+    }
+    rig.assert_drawn(&["sync-keep-help"], &[]);
+    rig.enter_on_focused();
+    assert!(!rig.open_now());
+    assert!(rig.sent().is_empty());
+
+    turning_off(&mut rig);
+    assert_eq!(rig.text_of(&capture, "sync-primary"), "Stop syncing");
+    rig.click("sync-primary");
+    let asked = rig.last_id();
+    assert!(matches!(
+        rig.sent().as_slice(),
+        [Request::SetKind {
+            choice: dbflux_ui_base::sync::Choice::Off,
+            ..
+        }]
+    ));
+    rig.answer(asked, Answer::Done);
+    assert!(!rig.open_now());
+}
+
+#[gpui::test]
+fn what_could_not_be_deleted_is_said_as_drawn(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+
+    for (reason, line, label) in [
+        (
+            Reason::Offline,
+            "Your snippets are still on the server",
+            "Try again",
+        ),
+        (
+            Reason::SpaceFull,
+            "The space is full: delete some items first.",
+            "Stop and delete from server",
+        ),
+        (
+            Reason::ChangedElsewhere,
+            "Could not stop syncing your snippets",
+            "Try again",
+        ),
+        (
+            Reason::Server(Some(503)),
+            "The server answered 503.",
+            "Try again",
+        ),
+    ] {
+        turning_off(&mut rig);
+        rig.click("sync-delete-kind");
+        assert_eq!(
+            rig.text_of(&capture, "sync-primary"),
+            "Stop and delete from server"
+        );
+        rig.click("sync-primary");
+        let asked = rig.last_id();
+        assert!(matches!(
+            rig.sent().last(),
+            Some(Request::SetKind {
+                choice: dbflux_ui_base::sync::Choice::OffAndDelete,
+                ..
+            })
+        ));
+        assert_eq!(rig.text_of(&capture, "sync-primary"), "Deleting\u{2026}");
+        assert!(rig.text_of(&capture, "sync-cancel").starts_with("Close"));
+
+        rig.answer(asked, Answer::Failed(reason));
+        assert_eq!(rig.text_of(&capture, "sync-dialog-banner"), line);
+        assert_eq!(rig.text_of(&capture, "sync-primary"), label);
+        rig.press("escape");
+    }
+}

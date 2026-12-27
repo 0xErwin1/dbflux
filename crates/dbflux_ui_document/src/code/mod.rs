@@ -1018,6 +1018,9 @@ impl CodeDocument {
             )
         });
 
+        let saved_read_only = dbflux_ui_base::sync::read_only(&app_state, cx);
+        history_panel.update(cx, |panel, cx| panel.watch_read_only(saved_read_only, cx));
+
         // Subscribe to history modal events
         let query_selected_sub = cx.subscribe(
             &history_panel,

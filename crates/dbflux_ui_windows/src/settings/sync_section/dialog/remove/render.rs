@@ -1,13 +1,14 @@
 use dbflux_app::sync::worker::Reason;
 use dbflux_components::composites::help;
 use dbflux_components::controls::Checkbox;
-use dbflux_components::primitives::{BannerBlock, BannerVariant};
+use dbflux_components::primitives::{BannerBlock, BannerVariant, Text};
 use dbflux_components::tokens::Spacing;
+use dbflux_storage::SyncCollection;
 use gpui::prelude::*;
 use gpui::*;
 
-use super::super::FlowDialog;
 use super::super::screen::{RevokeForm, Screen};
+use super::super::{DialogKind, FlowDialog};
 
 impl FlowDialog {
     /// A box with the "?" after its label.
@@ -92,6 +93,69 @@ impl FlowDialog {
                 dbflux_i18n::t!("sync.dialog.keys_help"),
             ))
             .into_any_element()
+    }
+
+    pub(in super::super) fn still_on_server(&self) -> String {
+        dbflux_i18n::t!(match self.kind {
+            DialogKind::KindOff(SyncCollection::SavedSqlQuery) => "sync.dialog.still_queries",
+            _ => "sync.dialog.still_snippets",
+        })
+    }
+
+    /// The box, with how many items the server holds of the kind, and the one
+    /// line under it.
+    pub(in super::super) fn kind_off_body(
+        &self,
+        delete: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let DialogKind::KindOff(kind) = self.kind else {
+            return Vec::new();
+        };
+        let count = self
+            .sync
+            .read(cx)
+            .state()
+            .kinds
+            .iter()
+            .find(|held| held.kind == kind)
+            .map(|held| held.items)
+            .unwrap_or_default();
+        let label = match (kind, count) {
+            (SyncCollection::SavedSqlQuery, 1) => {
+                dbflux_i18n::t!("sync.dialog.delete_queries_one")
+            }
+            (SyncCollection::SavedSqlQuery, _) => {
+                dbflux_i18n::t!("sync.dialog.delete_queries", count = count)
+            }
+            (SyncCollection::Snippet, 1) => dbflux_i18n::t!("sync.dialog.delete_snippets_one"),
+            (SyncCollection::Snippet, _) => {
+                dbflux_i18n::t!("sync.dialog.delete_snippets", count = count)
+            }
+        };
+        let checkbox = Checkbox::new("sync-delete-kind")
+            .checked(delete)
+            .label(label)
+            .on_click(cx.listener(|this, value: &bool, _, cx| {
+                if let Screen::KindOff { delete } = &mut this.screen {
+                    *delete = *value;
+                    this.reason = None;
+                    cx.notify();
+                }
+            }));
+        let keep_help = help(
+            "sync-keep-help",
+            self.delete_help.clone(),
+            dbflux_i18n::t!("sync.dialog.keep_help_label"),
+            dbflux_i18n::t!("sync.dialog.keep_help"),
+        );
+
+        vec![
+            Self::box_with_help(checkbox, keep_help),
+            div()
+                .child(Text::caption(dbflux_i18n::t!("sync.dialog.undone")).muted_foreground())
+                .into_any_element(),
+        ]
     }
 
     pub(in super::super) fn turn_off_body(
