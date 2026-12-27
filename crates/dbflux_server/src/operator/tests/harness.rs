@@ -703,6 +703,8 @@ pub(super) struct ProfileSetup {
     /// Whether the daemon has its AWS auth providers, which read the config of
     /// the process's `HOME`, and the DynamoDB driver.
     pub(super) aws: bool,
+    /// How long an AWS SSO login waits for its code, when not the daemon's own.
+    pub(super) sso_login_lifetime: Option<Duration>,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -764,6 +766,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "approval_detail",
     "profile_admin",
     "copy_auth_profile",
+    "sso_login",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -1056,6 +1059,9 @@ impl Harness {
         if let Some(ttl) = setup.cursor_ttl {
             server = server.with_cursor_ttl(ttl);
         }
+        if let Some(lifetime) = setup.sso_login_lifetime {
+            server = server.with_sso_login_lifetime(lifetime);
+        }
         if let Some(ttl) = setup.confirmation_ttl {
             server = server.with_confirmation_ttl(ttl);
         }
@@ -1283,6 +1289,19 @@ impl Peer {
     /// This connection's own session nonce.
     pub(super) fn nonce(&self) -> String {
         self.nonce.clone()
+    }
+
+    /// The next frame, which must answer `id`, for a reply the daemon may take
+    /// longer than one read's bound to send.
+    pub(super) async fn answer_within(&mut self, id: u64, bound: Duration) -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(bound, self.reader.read_line(&mut line))
+            .await
+            .expect("the daemon answers within the bound")
+            .expect("read a frame");
+        let frame: Value = serde_json::from_str(&line).expect("the daemon sends valid JSON");
+        assert_eq!(frame["id"], json!(id), "{frame}");
+        frame
     }
 
     /// Reads frames until the answer to `id` arrives.

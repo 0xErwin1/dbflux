@@ -6,6 +6,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
+* **AWS SSO sign-in on a headless server (operator protocol)** — An operator client can now sign `dbflux-server` in to AWS SSO: it gets the verification address and code to open on its own computer, and connections of that SSO session then work without a restart. The token stays on the server and gives access to every account and role the user has. The desktop dialog for it is not there yet, and the server needs the `aws` command line tool. See `docs/HEADLESS_SERVER.md`.
 * **AWS SSO profiles on a linked machine** — **Copy to machine…** now takes a connection's AWS SSO auth profile with it, without credentials: the headless server reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. A server that needs updating first says so. The dialog is shorter: what travels is one line, and the footer note, the name hint and the ready banner are gone. See `docs/HEADLESS_SERVER.md`.
 * **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
 

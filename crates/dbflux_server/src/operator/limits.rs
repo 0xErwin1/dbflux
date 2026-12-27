@@ -106,7 +106,7 @@ pub(super) enum RequestKind {
 impl RequestKind {
     pub(super) fn of(op: &OperatorOp) -> Self {
         match op {
-            OperatorOp::CancelStatement { .. } => Self::Cancel,
+            OperatorOp::CancelStatement { .. } | OperatorOp::CancelSsoLogin { .. } => Self::Cancel,
             OperatorOp::DriverRequest { body, .. } if super::tunnel::is_control(body) => {
                 Self::Cancel
             }

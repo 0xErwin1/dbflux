@@ -27,12 +27,12 @@ use super::{
 /// What one connection's statements need from it: where replies go, which
 /// registry holds the statement tasks, and whose they are.
 #[derive(Clone, Copy)]
-struct ConnectionRefs<'a> {
-    writer: &'a SharedWriter,
-    statements: &'a StatementTasks,
+pub(super) struct ConnectionRefs<'a> {
+    pub(super) writer: &'a SharedWriter,
+    pub(super) statements: &'a StatementTasks,
     dispatch_ended: &'a Arc<AtomicBool>,
-    identity: ConnectionIdentity,
-    features: ClientFeatures,
+    pub(super) identity: ConnectionIdentity,
+    pub(super) features: ClientFeatures,
 }
 
 /// The refusal of a request whose uid has no token left for it.
@@ -126,11 +126,9 @@ impl OperatorServer {
                     }
                     answered
                 }
-                OperatorOp::ExecuteStatement {
-                    session_id,
-                    request,
-                    confirmation,
-                } => {
+                op @ (OperatorOp::ExecuteStatement { .. }
+                | OperatorOp::DriverRequest { .. }
+                | OperatorOp::StartSsoLogin { .. }) => {
                     let connection = ConnectionRefs {
                         writer,
                         statements,
@@ -138,24 +136,7 @@ impl OperatorServer {
                         identity,
                         features,
                     };
-                    self.spawn_statement(&connection, id, session_id, *request, confirmation)
-                        .await;
-                    true
-                }
-                OperatorOp::DriverRequest {
-                    session_id,
-                    body,
-                    confirmation,
-                } => {
-                    let connection = ConnectionRefs {
-                        writer,
-                        statements,
-                        dispatch_ended,
-                        identity,
-                        features,
-                    };
-                    self.serve_driver_request(&connection, id, session_id, *body, confirmation)
-                        .await
+                    self.serve_off_the_loop(&connection, id, op).await
                 }
                 op => {
                     let response = self.handle(identity, features, id, op).await;
@@ -164,6 +145,45 @@ impl OperatorServer {
             };
             if !keep_going {
                 break;
+            }
+        }
+    }
+
+    /// Serves the operations whose work runs beside the dispatch loop. `false`
+    /// ends the connection.
+    async fn serve_off_the_loop(
+        &self,
+        connection: &ConnectionRefs<'_>,
+        id: u64,
+        op: OperatorOp,
+    ) -> bool {
+        match op {
+            OperatorOp::ExecuteStatement {
+                session_id,
+                request,
+                confirmation,
+            } => {
+                self.spawn_statement(connection, id, session_id, *request, confirmation)
+                    .await;
+                true
+            }
+            OperatorOp::DriverRequest {
+                session_id,
+                body,
+                confirmation,
+            } => {
+                self.serve_driver_request(connection, id, session_id, *body, confirmation)
+                    .await
+            }
+            OperatorOp::StartSsoLogin { auth_profile } => {
+                self.serve_sso_login_start(connection, id, auth_profile)
+                    .await
+            }
+            op => {
+                let response = self
+                    .handle(connection.identity, connection.features, id, op)
+                    .await;
+                send(connection.writer, response).await
             }
         }
     }
@@ -305,10 +325,14 @@ impl OperatorServer {
         let result = match op {
             OperatorOp::Hello { .. }
             | OperatorOp::ExecuteStatement { .. }
-            | OperatorOp::DriverRequest { .. } => Err(ChannelError::new(
+            | OperatorOp::DriverRequest { .. }
+            | OperatorOp::StartSsoLogin { .. } => Err(ChannelError::new(
                 error_code::INTERNAL,
                 "this operation is not dispatched here",
             )),
+            OperatorOp::CancelSsoLogin { auth_profile } => {
+                self.cancel_sso_login(identity, features, auth_profile)
+            }
             OperatorOp::ListProfiles
             | OperatorOp::OpenSession { .. }
             | OperatorOp::BrowseSchema { .. }

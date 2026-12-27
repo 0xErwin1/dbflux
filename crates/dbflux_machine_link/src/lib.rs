@@ -18,6 +18,7 @@
 //!   reading of its answer to a decision.
 //! - [`copy`]: what copying a connection to a machine sends, refuses and
 //!   reads back.
+//! - [`sso_login`]: signing the machine's user in to AWS SSO.
 //! - [`unlock`] and [`events`]: the machine's store state, the unlock prompt,
 //!   and the rules for following pushed events.
 //! - [`service`]: [`MachineLinks`], the single object a UI holds.
@@ -39,6 +40,7 @@ mod record;
 #[cfg(feature = "test-support")]
 pub mod scripted;
 mod service;
+mod sso_login;
 mod state;
 mod store;
 mod supervisor;
@@ -79,6 +81,10 @@ pub use record::{
     REMOTE_COMMAND, StoreError,
 };
 pub use service::{LinksError, MachineLinks};
+pub use sso_login::{
+    SsoLoginPrompt, SsoLoginRefusal, SsoLoginStart, cancel_sso_login_op, read_sso_login_start,
+    start_sso_login_op,
+};
 pub use state::{LinkState, UnreachableReason};
 pub use store::SqliteMachineStore;
 pub use supervisor::{DAEMON_DEFAULT_IDLE_TIMEOUT, LinkConfig, LinkDeps, LinkError, MachineLink};

@@ -199,6 +199,16 @@ impl EventHub {
         !lock_or_recover(&self.subscribers).is_empty()
     }
 
+    /// Sends `event` to one connection, for what only it may hear.
+    pub(super) fn send_to(&self, connection_id: u64, event: OperatorEvent) {
+        let subscription = lock_or_recover(&self.subscribers)
+            .get(&connection_id)
+            .cloned();
+        if let Some(subscription) = subscription {
+            subscription.push(event);
+        }
+    }
+
     pub(super) fn unsubscribe(&self, connection_id: u64) {
         lock_or_recover(&self.subscribers).remove(&connection_id);
     }

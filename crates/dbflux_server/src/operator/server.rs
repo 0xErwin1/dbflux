@@ -24,6 +24,7 @@ use super::limits::UidRates;
 use super::paging::{DEFAULT_CURSOR_TTL, RETAINED_BYTES_BUDGET, RetainedBudget};
 use super::profile_admin::RemovalChallenges;
 use super::sessions::OperatorSession;
+use super::sso_login::{SSO_LOGIN_LIFETIME, SsoLogins};
 use super::tasks::{ConnectionTasks, StatementTasks};
 use super::transport::FrameReader;
 use super::unlock::UnlockThrottle;
@@ -85,6 +86,10 @@ pub struct OperatorServer {
     /// The daemon's egress mode: what copies and sessions are held to, and
     /// what the hello reports.
     pub(super) egress_mode: DaemonEgressMode,
+    /// The AWS SSO logins that are running, one per SSO session.
+    pub(super) sso_logins: Arc<SsoLogins>,
+    /// How long a login waits for its code to be approved.
+    pub(super) sso_login_lifetime: Duration,
 }
 
 impl OperatorServer {
@@ -115,6 +120,8 @@ impl OperatorServer {
             agent_sessions: None,
             server_id,
             egress_mode: DaemonEgressMode::Strict,
+            sso_logins: Arc::new(SsoLogins::default()),
+            sso_login_lifetime: SSO_LOGIN_LIFETIME,
         }
     }
 
@@ -191,7 +198,17 @@ impl OperatorServer {
             agent_sessions: self.agent_sessions.clone(),
             server_id: self.server_id,
             egress_mode: self.egress_mode,
+            sso_logins: Arc::clone(&self.sso_logins),
+            sso_login_lifetime: self.sso_login_lifetime,
         }
+    }
+
+    /// The same server with another login lifetime, for the test that waits
+    /// one out.
+    #[cfg(test)]
+    pub(super) fn with_sso_login_lifetime(mut self, lifetime: Duration) -> Self {
+        self.sso_login_lifetime = lifetime;
+        self
     }
 
     /// Accepts peers until the listener itself fails.
@@ -323,6 +340,7 @@ impl OperatorServer {
             log::warn!("connection {connection_id}: {report}");
         }
         statements.stop_all().await;
+        self.sso_logins.leave(connection_id);
         self.close_owned_sessions(connection_id).await;
     }
 }

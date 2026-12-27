@@ -8,6 +8,7 @@ mod parameters;
 pub mod rds_iam;
 mod secrets;
 mod sso_copy;
+mod sso_login;
 
 pub use accounts::{
     AwsSsoAccount, list_sso_account_roles, list_sso_account_roles_blocking, list_sso_accounts,
@@ -15,9 +16,8 @@ pub use accounts::{
 };
 pub use auth::{
     AwsSharedCredentialsAuthProvider, AwsSsoAuthProvider, AwsSsoSessionAuthProvider,
-    SsoLoginHandle, abort_sso_login, aws_profile_name, default_chain_credentials,
-    login_sso_blocking, named_profile_credentials, start_sso_login_blocking,
-    wait_for_sso_session_blocking,
+    abort_sso_login, aws_profile_name, default_chain_credentials, login_sso_blocking,
+    named_profile_credentials, wait_for_sso_session_blocking,
 };
 pub use config::{
     AwsProfileInfo, CachedAwsConfig, append_aws_shared_credentials_profile, append_aws_sso_profile,
@@ -26,6 +26,10 @@ pub use config::{
 pub use parameters::AwsSsmParameterProvider;
 pub use secrets::AwsSecretsManagerProvider;
 pub use sso_copy::{ConfigUndo, PlacedSsoProfile, SsoProfileSpec, place_sso_profile};
+pub use sso_login::{
+    DaemonSsoLogin, RunningSsoLogin, SsoLoginError, SsoLoginExit, SsoLoginHandle, SsoLoginStep,
+    prepare_daemon_sso_login, start_sso_login_blocking,
+};
 
 /// Serializes the tests of this crate that bind a listening TCP socket or
 /// compare the process's listening sockets: the count is process-wide, so a

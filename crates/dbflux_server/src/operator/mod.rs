@@ -54,6 +54,7 @@ mod server;
 pub(crate) mod server_identity;
 mod sessions;
 mod shutdown;
+mod sso_login;
 mod statement;
 mod store_status;
 mod tasks;
@@ -125,6 +126,7 @@ struct ClientFeatures {
     approval_detail: bool,
     profile_admin: bool,
     copy_auth_profile: bool,
+    sso_login: bool,
 }
 
 impl ClientFeatures {
@@ -140,6 +142,7 @@ impl ClientFeatures {
             approval_detail: capabilities.contains(&OperatorCapability::ApprovalDetail),
             profile_admin: capabilities.contains(&OperatorCapability::ProfileAdmin),
             copy_auth_profile: capabilities.contains(&OperatorCapability::CopyAuthProfile),
+            sso_login: capabilities.contains(&OperatorCapability::SsoLogin),
         }
     }
 }

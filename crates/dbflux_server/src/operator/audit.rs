@@ -26,10 +26,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "aws")]
+use dbflux_core::AuthProfile;
 use dbflux_core::ConnectionProfile;
 use dbflux_core::observability::actions;
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
+#[cfg(feature = "aws")]
+use dbflux_ipc::daemon_socket::SsoLoginOutcome;
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_mcp_server::state::ServerState;
 
@@ -425,6 +429,79 @@ pub(crate) fn approval_detail_event(
         })
         .to_string(),
     )
+}
+
+#[cfg(feature = "aws")]
+/// One operator asking to sign the daemon's user in to an SSO session, written
+/// before anything is started. Neither row of a login carries its URL or code.
+pub(crate) fn sso_login_requested_event(uid: u32, profile: &AuthProfile) -> EventRecord {
+    sso_login_event(
+        uid,
+        profile,
+        "operator_sso_login_requested",
+        EventOutcome::Success,
+        format!(
+            "Operator uid {uid} asked to sign in to AWS SSO with auth profile '{}'",
+            profile.name
+        ),
+    )
+}
+
+#[cfg(feature = "aws")]
+/// How a login ended.
+pub(crate) fn sso_login_result_event(
+    uid: u32,
+    profile: &AuthProfile,
+    outcome: &SsoLoginOutcome,
+) -> EventRecord {
+    let ended = match outcome {
+        SsoLoginOutcome::SignedIn => "signed in".to_string(),
+        SsoLoginOutcome::Denied => "was denied".to_string(),
+        SsoLoginOutcome::Expired => "expired".to_string(),
+        SsoLoginOutcome::Cancelled => "was cancelled".to_string(),
+        SsoLoginOutcome::Failed { reason } => format!("failed: {reason}"),
+        SsoLoginOutcome::Unknown => "ended".to_string(),
+    };
+    let result = if *outcome == SsoLoginOutcome::SignedIn {
+        EventOutcome::Success
+    } else {
+        EventOutcome::Failure
+    };
+    sso_login_event(
+        uid,
+        profile,
+        "operator_sso_login_result",
+        result,
+        format!(
+            "The AWS SSO login of operator uid {uid} with auth profile '{}' {ended}",
+            profile.name
+        ),
+    )
+}
+
+#[cfg(feature = "aws")]
+fn sso_login_event(
+    uid: u32,
+    profile: &AuthProfile,
+    action: &'static str,
+    outcome: EventOutcome,
+    summary: String,
+) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        if outcome == EventOutcome::Success {
+            EventSeverity::Info
+        } else {
+            EventSeverity::Warn
+        },
+        EventCategory::System,
+        outcome,
+    )
+    .with_action(action)
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("auth_profile", profile.id.to_string())
+    .with_summary(summary)
 }
 
 /// One successful unlock of the encrypted store by an operator (C9').

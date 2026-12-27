@@ -126,6 +126,11 @@ pub enum OperatorCapability {
     /// and answers with `profile_copied_with_auth`. A daemon without it would
     /// drop the profile, so none is sent to it.
     CopyAuthProfile,
+    /// `start_sso_login` and `cancel_sso_login`: the daemon signs its user in
+    /// to an AWS SSO session and hands the operator the verification URL and
+    /// code. The result arrives as an `sso_login_finished` event, so a
+    /// connection also declares [`OperatorCapability::PushEvents`].
+    SsoLogin,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -135,7 +140,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 16] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 17] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -152,6 +157,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 16] = [
     OperatorCapability::ProfileAdmin,
     OperatorCapability::ProxyCa,
     OperatorCapability::CopyAuthProfile,
+    OperatorCapability::SsoLogin,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -176,8 +182,8 @@ pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// `secrecy`'s `SecretString` is deliberately not deserializable in this
 /// workspace — its `serde` feature is off so nothing can serialize a secret
 /// out by accident — so the operator protocol carries its own zeroizing
-/// string instead. Only requests carry one; the daemon never sends a secret
-/// back, and every response type below is plain data.
+/// string instead. Requests carry secrets; the one reply that does is
+/// `sso_login_started`, whose URL and code must not reach a log.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct SecretValue(Zeroizing<String>);
 
@@ -550,6 +556,12 @@ pub enum OperatorEvent {
         profile_id: String,
         kind: SecretKind,
     },
+    /// A login this connection waits for ended. It carries neither the URL
+    /// nor the code.
+    SsoLoginFinished {
+        login_id: String,
+        outcome: super::SsoLoginOutcome,
+    },
     /// An event this build does not know, from a daemon newer than it. It is
     /// never sent.
     #[serde(other)]
@@ -824,6 +836,18 @@ pub enum OperatorOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second_value: Option<SecretValue>,
     },
+    /// Signs the daemon's user in to the SSO session of an AWS SSO auth
+    /// profile the daemon lists, by name. A login already running for that
+    /// session is joined. Needs [`OperatorCapability::SsoLogin`].
+    StartSsoLogin {
+        auth_profile: String,
+    },
+    /// Ends the login this connection asked for with that auth profile, for
+    /// everyone waiting on it. It works as soon as `start_sso_login` is sent,
+    /// before its reply. Needs [`OperatorCapability::SsoLogin`].
+    CancelSsoLogin {
+        auth_profile: String,
+    },
 }
 
 fn default_audit_limit() -> u32 {
@@ -849,6 +873,9 @@ impl OperatorOp {
             | Self::RemoveProfile { .. }
             | Self::ReplaceSecret { .. } => Some(OperatorCapability::ProfileAdmin),
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
+            Self::StartSsoLogin { .. } | Self::CancelSsoLogin { .. } => {
+                Some(OperatorCapability::SsoLogin)
+            }
             // Named first: every daemon with it has the two below.
             Self::CopyProfile {
                 auth_profile: Some(_),
@@ -1023,6 +1050,23 @@ pub enum OperatorReply {
         events: Vec<AuditEventSummary>,
     },
     StoreUnlocked,
+    /// The answer to `start_sso_login`: what the person opens and checks. The
+    /// result follows as an `sso_login_finished` event.
+    SsoLoginStarted {
+        login_id: String,
+        /// Accepted by [`super::is_aws_verification_url`] on the daemon.
+        verification_url: SecretValue,
+        user_code: SecretValue,
+        /// How long the daemon still waits for the approval.
+        expires_in_seconds: u64,
+    },
+    /// The other answer to `start_sso_login`: the daemon is signed in and
+    /// there is nothing to open. No event follows.
+    SsoLoginSignedIn,
+    /// The answer to `cancel_sso_login`.
+    SsoLoginCancelled {
+        auth_profile: String,
+    },
     /// The answer to `get_pending_approval`.
     PendingApprovalDetail {
         detail: Box<ApprovalDetail>,
@@ -1294,6 +1338,11 @@ pub mod error_code {
     /// The connection does not carry the kind of credential the request
     /// names.
     pub const SECRET_NOT_CARRIED: &str = "secret_not_carried";
+    /// The daemon cannot run `aws`: the AWS CLI is not installed where its
+    /// user finds it.
+    pub const AWS_CLI_MISSING: &str = "aws_cli_missing";
+    /// The login ended before the daemon had a verification URL to hand out.
+    pub const SSO_LOGIN_FAILED: &str = "sso_login_failed";
     pub const INTERNAL: &str = "internal";
 }
 
