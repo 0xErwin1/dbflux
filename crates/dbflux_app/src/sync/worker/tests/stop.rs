@@ -5,6 +5,14 @@ use dbflux_storage::GateReason;
 use super::*;
 use crate::sync::worker::{StoppedReason, WorkerGone};
 
+struct Panics;
+
+impl EventSink for Panics {
+    fn record(&self, _: EventRecord) -> Result<EventRecord, EventSinkError> {
+        panic!("the audit log of the test panics");
+    }
+}
+
 #[test]
 fn stop_does_not_wait_for_a_request_that_hangs() {
     let (rig, _laptop, _) = member();
@@ -88,4 +96,28 @@ fn a_crash_is_audited_before_it_is_told() {
     worker.send(Request::SyncNow).expect("running");
 
     assert_eq!(rows.recv_timeout(secs(60)), Ok(1));
+}
+
+#[test]
+fn a_crash_is_told_also_when_the_audit_log_panics() {
+    let (rig, _laptop, _) = member();
+    let worker = Worker::start(WorkerConfig {
+        database: rig.database.clone(),
+        gate: rig.ui.sync_gate(),
+        keyring: rig.keyring.clone(),
+        device_name: "desk".to_owned(),
+        audit: Arc::new(Panics),
+        events: Box::new(|_| {}),
+    })
+    .expect("worker");
+    worker.settle();
+    rig.keyring.panic_from_now();
+    worker.send(Request::SyncNow).expect("running");
+    worker.settle();
+
+    assert_eq!(
+        worker.state().status,
+        Status::Stopped(StoppedReason::Crashed)
+    );
+    assert_eq!(rig.gate().closes(QUERY), Some(GateReason::Stopped));
 }

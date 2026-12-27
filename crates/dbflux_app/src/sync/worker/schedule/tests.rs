@@ -225,3 +225,15 @@ fn a_flow_that_waits_is_tried_again_with_the_waits_of_a_failure() {
     assert!(!schedule.flows_are_due(start + secs(3600)));
     assert_eq!(next_run(&mut schedule, start), Some(start + secs(30)));
 }
+
+#[test]
+fn a_flow_that_waits_does_not_hurry_the_try_after_a_failure() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+    schedule.flows_wait(start, true);
+    let now = start + secs(6);
+
+    schedule.failed(now, Some(secs(600)));
+
+    assert_eq!(schedule.next(), Some((now + secs(600), Wake::Run)));
+}

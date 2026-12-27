@@ -50,6 +50,7 @@ impl Runner {
         // Nobody without sync takes the lock.
         self.has_state = runtime.has_sync_state()?;
         if !self.has_state {
+            self.tell_what_another_process_wrote();
             self.tell_account_notices(&[]);
             self.off(Vec::new());
             return Ok(());
@@ -63,11 +64,7 @@ impl Runner {
             return Ok(());
         };
 
-        if std::mem::take(&mut self.locked_out) {
-            // What it wrote was not told here, also if it turned sync off.
-            let kinds = SyncCollection::ALL.into_iter().collect();
-            (self.config.events)(SyncEvent::ItemsChanged(kinds));
-        }
+        self.tell_what_another_process_wrote();
 
         // Without an account or a flow there is no server to build a client for
         // and nothing to ask the keyring.
@@ -139,6 +136,15 @@ impl Runner {
             self.config.keyring.clone(),
             Arc::new(store.clone()),
         ))
+    }
+
+    /// Once the lock of another process is gone. Every kind, as it may have
+    /// turned sync off.
+    fn tell_what_another_process_wrote(&mut self) {
+        if std::mem::take(&mut self.locked_out) {
+            let kinds = SyncCollection::ALL.into_iter().collect();
+            (self.config.events)(SyncEvent::ItemsChanged(kinds));
+        }
     }
 
     /// Goes on from what is saved. `false` if this device is part of no

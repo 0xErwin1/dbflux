@@ -1,6 +1,9 @@
 //! What the worker tells: the state, the events, the gate and the audit log.
 
-use std::sync::PoisonError;
+use std::{
+    panic::{self, AssertUnwindSafe},
+    sync::PoisonError,
+};
 
 use dbflux_core::{
     chrono::Utc,
@@ -183,8 +186,13 @@ impl Runner {
         self.account = None;
         self.close_gate(GateReason::Stopped);
         let status = Status::Stopped(StoppedReason::Crashed);
-        // Whoever hears of it finds the row.
-        self.audit_once(status.clone(), "the sync worker panicked");
+        // Whoever hears of it finds the row, and hears of it if there is none.
+        let audited = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.audit_once(status.clone(), "the sync worker panicked");
+        }));
+        if audited.is_err() {
+            log::warn!("sync: the audit row of a crash could not be written");
+        }
         self.set_status(status);
     }
 }

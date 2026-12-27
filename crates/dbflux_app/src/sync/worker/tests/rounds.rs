@@ -1,6 +1,6 @@
 use dbflux_storage::{GateReason, GateState};
 use dbflux_sync::Notice;
-use dbflux_sync_client::test_support::account;
+use dbflux_sync_client::{flow::leave, test_support::account};
 
 use super::*;
 
@@ -347,4 +347,32 @@ fn a_database_nobody_wrote_is_not_asked_again() {
     rig.advance(secs(10));
 
     assert_eq!(rig.status(), Status::Off);
+}
+
+#[test]
+fn what_another_process_wrote_is_told_when_it_turned_sync_off() {
+    let (mut rig, _laptop, _) = member();
+    let store = rig.store();
+    rig.start();
+    assert_eq!(rig.status(), Status::OtherProcess);
+    rig.events();
+    let tracking = rig.ui.change_tracking().expect("tracking");
+    for kind in [QUERY, SNIPPET] {
+        tracking.disable(kind).expect("disable");
+    }
+    leave::forget(rig.host(&store), &store)
+        .expect("forget")
+        .finish(&store)
+        .expect("finish");
+    drop(store);
+
+    rig.advance(secs(10));
+
+    assert_eq!(rig.status(), Status::Off);
+    let told = rig
+        .events()
+        .iter()
+        .filter(|event| matches!(event, SyncEvent::ItemsChanged(_)))
+        .count();
+    assert_eq!(told, 1);
 }
