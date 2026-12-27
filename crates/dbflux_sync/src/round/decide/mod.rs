@@ -240,29 +240,36 @@ impl Engine {
         &self,
         tracking: &ChangeTracking,
     ) -> Result<Vec<(SyncCollection, KindState)>, RoundError> {
-        let enabled = tracking.enabled()?;
-        let saved = tracking.preferences()?;
-        let saved = saved
-            .as_ref()
-            .and_then(|saved| Preferences::from_saved(saved).ok());
-        let deleting = being_deleted(&enabled, saved.as_ref());
-
-        SyncCollection::ALL
-            .into_iter()
-            .map(|collection| {
-                let here = enabled.iter().find(|kind| kind.collection == collection);
-                let state = match here {
-                    None => KindState::Off,
-                    Some(_) if deleting.contains(&collection) => KindState::Deleting {
-                        left: left_to_delete(tracking, collection)?,
-                    },
-                    Some(kind) if !kind.first_sync_done => KindState::FirstSync,
-                    Some(_) => KindState::On,
-                };
-                Ok((collection, state))
-            })
-            .collect()
+        kind_states(tracking)
     }
+}
+
+/// [`Engine::kinds`], which needs no account: the change tracking says it all.
+pub fn kind_states(
+    tracking: &ChangeTracking,
+) -> Result<Vec<(SyncCollection, KindState)>, RoundError> {
+    let enabled = tracking.enabled()?;
+    let saved = tracking.preferences()?;
+    let saved = saved
+        .as_ref()
+        .and_then(|saved| Preferences::from_saved(saved).ok());
+    let deleting = being_deleted(&enabled, saved.as_ref());
+
+    SyncCollection::ALL
+        .into_iter()
+        .map(|collection| {
+            let here = enabled.iter().find(|kind| kind.collection == collection);
+            let state = match here {
+                None => KindState::Off,
+                Some(_) if deleting.contains(&collection) => KindState::Deleting {
+                    left: left_to_delete(tracking, collection)?,
+                },
+                Some(kind) if !kind.first_sync_done => KindState::FirstSync,
+                Some(_) => KindState::On,
+            };
+            Ok((collection, state))
+        })
+        .collect()
 }
 
 /// Of the conflict copies of a call that applies a piece.

@@ -3,7 +3,7 @@
 use std::{borrow::Cow, fmt};
 
 use dbflux_storage::{Digest, RecordContent, SavedQueryContent, SnippetDraft, SyncCollection};
-use dbflux_sync_protocol::ids::collections;
+use dbflux_sync_protocol::{DeviceName, DeviceSystem, ids::collections};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
@@ -16,6 +16,30 @@ pub const FORMAT: u32 = 1;
 pub const PREFERENCES: &str = collections::PREFERENCES;
 /// Its local id, the only one of that collection.
 pub const PREFERENCES_ID: &str = "sync";
+
+/// The collection of the names of the devices, one record for each, under its
+/// device id. It is not a kind of items.
+pub(crate) const DEVICE_INFO: &str = collections::DEVICE_INFO;
+
+/// What a device says about itself. Any device of the account can write it, so
+/// it is a help next to the device id and proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceInfo {
+    pub name: DeviceName,
+    pub system: DeviceSystem,
+}
+
+impl DeviceInfo {
+    pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
+        serde_json::to_vec(self).map(Zeroizing::new)
+    }
+
+    /// `None` for what is not format 1.
+    pub(crate) fn decode(format: u32, bytes: &[u8]) -> Option<Self> {
+        (format == FORMAT).then(|| strict(bytes)).flatten()
+    }
+}
 
 /// What the body of a record holds.
 #[derive(Clone, PartialEq, Eq)]

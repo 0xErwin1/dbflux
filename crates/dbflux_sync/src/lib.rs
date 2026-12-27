@@ -9,6 +9,9 @@
 //! What the person decides is on [`Engine`] too, and is called between rounds:
 //! [`Engine::preview`] and [`Engine::accept`] for a first sync,
 //! [`Engine::set_kind`] to turn a kind on or off, and [`Engine::kinds`].
+//!
+//! [`Engine::name_device`] and [`Engine::device_names`] are the names of the
+//! devices, which are no kind of items.
 
 mod body;
 mod choice;
@@ -17,12 +20,12 @@ mod push;
 mod round;
 mod stores;
 
-pub use body::{Body, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
+pub use body::{Body, DeviceInfo, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
 pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
 pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};
 pub use round::{
     Choice, ChoiceError, Difference, Engine, Held, HeldWhy, KindPreview, KindState, NotSet,
-    Preview, Round, RoundError, Stopped,
+    Preview, Round, RoundError, Stopped, kind_states,
 };
 pub use stores::SyncStore;

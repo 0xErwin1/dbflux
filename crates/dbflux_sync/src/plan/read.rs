@@ -7,7 +7,7 @@ use dbflux_sync_client::records::Record;
 
 use super::{Incoming, Notice, signed};
 use crate::{
-    body::{Body, NotUnderstood, PREFERENCES, PREFERENCES_ID, check_header},
+    body::{Body, DEVICE_INFO, NotUnderstood, PREFERENCES, PREFERENCES_ID, check_header},
     choice::Preferences,
 };
 
@@ -61,6 +61,11 @@ pub(super) fn read(
 
     for ((collection, id), record) in latest {
         let record_id = record.record_id.to_string();
+        // Not a kind of items: `Engine::device_names` reads it.
+        if collection == DEVICE_INFO {
+            read.settled.push(record_id);
+            continue;
+        }
         match decode(collection, id, record, snapshot) {
             // A deletion may come from a kind turned off: it is asked for again.
             Ok(None) if !choice_understood => read.unread.push(record_id),

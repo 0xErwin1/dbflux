@@ -25,6 +25,7 @@ mod exchange;
 mod first_sync;
 mod goes_up;
 mod limits;
+mod names;
 mod push;
 pub(super) mod simulation;
 mod waiting;

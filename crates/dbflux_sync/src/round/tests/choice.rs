@@ -51,6 +51,7 @@ fn with_a_choice_that_cannot_be_read_nothing_goes_up_and_nothing_is_deleted() {
     let round = laptop.sync(&world);
 
     assert!(round.choice_unreadable && round.left);
+    assert!(!round.choice_withheld);
     assert!(round.notices.iter().any(|notice| matches!(
         notice,
         Notice::NotUnderstood {
@@ -94,6 +95,7 @@ fn a_choice_the_server_withholds_is_not_taken_for_no_choice() {
     let round = laptop.sync(&world);
 
     assert!(round.choice_unreadable && round.left);
+    assert!(round.choice_withheld);
     assert!(round.waiting.is_empty());
     assert_eq!(head(&world, &laptop), before);
     assert_eq!(laptop.enabled(), [(QUERY, false), (SNIPPET, false)]);

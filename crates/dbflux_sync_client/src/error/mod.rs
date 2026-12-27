@@ -55,6 +55,9 @@ pub enum ServerFault {
     AnswerTooLarge,
     /// A status, code or body the API does not have.
     Unexpected,
+    /// An answer whose status and body the API does not name, with that
+    /// status.
+    Status(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +79,11 @@ pub enum ApiError {
     LoginFailed,
 
     #[error("the server asks to try again later")]
-    Wait { retry_after: Option<Duration> },
+    Wait {
+        retry_after: Option<Duration>,
+        /// The HTTP status of the answer.
+        status: u16,
+    },
 
     #[error("the {moved:?} head moved to seq {}: pull first", head.seq)]
     PullFirst { moved: Moved, head: Head },

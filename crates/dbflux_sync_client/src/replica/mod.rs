@@ -116,6 +116,18 @@ impl<S: CopyStore> Replica<S> {
         Ok(entries.pop())
     }
 
+    /// The identity entries after `seq`, as [`Replica::identity_entry`] gives
+    /// one. The store is read once for all of them.
+    pub(crate) fn identity_entries_after(
+        &self,
+        seq: u64,
+    ) -> Result<Vec<IdentityEntry>, StoreError> {
+        let mut entries = self.store.load()?.identity;
+        entries.retain(|entry| entry.seq > seq);
+
+        Ok(entries)
+    }
+
     /// Whether this is the copy that `device_id` keeps of `account_id`.
     pub(crate) fn is_of(&self, account_id: AccountId, device_id: DeviceId) -> bool {
         self.held.account_id == account_id && self.device.device_id == device_id

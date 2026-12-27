@@ -262,7 +262,8 @@ fn codes_that_differ_are_refused_to_another_member() {
     let (_, other, _) = account();
     let (_request, code) = requesting(&world, &Machine::default());
     let compare = comparing(&world, &laptop, &code);
-    let theirs = other.flows.load().unwrap();
+    let mut theirs = other.flows.load().unwrap();
+    theirs.origin = Some(world.client.origin().clone());
     laptop
         .flows
         .save(&laptop.flows.load().unwrap(), &theirs)

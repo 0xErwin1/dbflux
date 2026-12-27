@@ -80,6 +80,7 @@ impl<S: CopyStore> Run<'_, S> {
     /// the round.
     pub(super) fn tell_choice(&mut self) -> Result<(), RoundError> {
         self.round.choice_unreadable = !self.choice_understood && !self.choice_rewritten;
+        self.round.choice_withheld = !self.choice_understood && self.choice_withheld;
         if !self.choice_understood {
             return Ok(());
         }

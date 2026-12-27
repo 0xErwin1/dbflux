@@ -272,7 +272,8 @@ impl<S: CopyStore> Run<'_, S> {
             for unread in read.unread {
                 // What an earlier piece read of it is not what it is now.
                 feed.records.remove(&unread.record_id);
-                if Some(unread.record_id) != choice_id {
+                let of_a_name = self.name_records.contains(&unread.record_id);
+                if Some(unread.record_id) != choice_id && !of_a_name {
                     feed.unread.insert(unread.record_id, unread);
                 }
             }

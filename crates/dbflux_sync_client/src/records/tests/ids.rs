@@ -65,6 +65,34 @@ fn a_device_without_the_record_ids_key_is_told_to_get_it() {
     assert_eq!(refused.remedy(), Remedy::DecideAboutKeys);
 }
 
+#[test]
+fn the_ids_of_every_device_the_account_has_had_come_with_one_more() {
+    let (world, laptop, phone) = two();
+    let devices = [&laptop, &phone].map(|machine| machine.member(&world).device_id);
+    let mut records = records(&world, &laptop);
+    let ask = |records: &mut Records| {
+        records.record_ids_with_devices(
+            &mut laptop.replica(&world),
+            &mut laptop.session(&world),
+            &header("one"),
+            |device_id| Ok(header(&device_id.to_string())),
+        )
+    };
+    let (one, before) = ask(&mut records).unwrap();
+    deciding_revocation(&world, &laptop, &phone);
+
+    let (_, after) = ask(&mut records).unwrap();
+
+    assert_eq!(records.device_id(), devices[0]);
+    assert_eq!(Ok(one), id_of(&world, &laptop, "one"));
+    assert_eq!(after, before);
+    assert_eq!(after.len(), 2);
+    for device_id in devices {
+        let expected = id_of(&world, &laptop, &device_id.to_string());
+        assert_eq!(Ok(after[&device_id]), expected);
+    }
+}
+
 /// The copy of the phone is from before its revocation: the call pulls.
 #[test]
 fn a_device_revoked_since_its_last_pull_is_told_as_by_the_other_calls() {

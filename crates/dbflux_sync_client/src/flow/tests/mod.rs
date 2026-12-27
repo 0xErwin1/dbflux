@@ -12,6 +12,7 @@ mod create;
 mod join;
 mod leave;
 mod notices;
+mod origin;
 mod outcomes;
 mod recover;
 mod resume;
@@ -346,6 +347,15 @@ impl FlowStore for StaleFlows {
     fn save(&self, base: &Saved, saved: &Saved) -> Result<(), StoreError> {
         self.inner.save(base, saved)
     }
+}
+
+/// Makes what `machine` saved read as on the server of `world`, so that an
+/// account made on a second server stands for another one of the same.
+pub(crate) fn moved_to(world: &World, machine: &Machine) {
+    let saved = machine.flows.load().unwrap();
+    let mut moved = saved.clone();
+    moved.origin = Some(world.client.origin().clone());
+    machine.flows.save(&saved, &moved).unwrap();
 }
 
 /// The host of `machine`, whose read of the saved state after `skip` others is

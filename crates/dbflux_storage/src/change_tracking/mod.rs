@@ -249,6 +249,15 @@ impl ChangeTracking {
         Ok(tx.query_row("SELECT feed_position FROM syn_meta", [], |row| row.get(0))?)
     }
 
+    /// A number that changes when another connection writes to the database, of
+    /// this process or not, whatever it writes. It costs no read of a table, so
+    /// it tells cheaply when to look for local changes.
+    pub fn data_version(&self) -> Result<i64, StorageError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// Applies what one pull brought, with its versions, delete marks, feed
     /// position, unread records and finished first syncs, all or nothing. None
     /// of it is recorded as a local change. The position never goes back, so a

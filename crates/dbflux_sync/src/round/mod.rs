@@ -77,7 +77,7 @@ use dbflux_storage::{
 use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
 use dbflux_sync_protocol::{CollectionName, LocalId, RecordHeader, RecordId, SpaceId};
 
-use crate::body::{FORMAT, PREFERENCES, PREFERENCES_ID};
+use crate::body::FORMAT;
 use crate::choice::{Preferences, being_deleted};
 use crate::plan::Notice;
 
@@ -85,11 +85,15 @@ mod choice;
 mod decide;
 mod delete;
 mod finish;
+mod names;
 mod pull;
 mod push;
 mod saved;
 
-pub use decide::{Choice, ChoiceError, Difference, KindPreview, KindState, NotSet, Preview};
+pub use decide::{
+    Choice, ChoiceError, Difference, KindPreview, KindState, NotSet, Preview, kind_states,
+};
+use names::{SeenName, find_records};
 use pull::{Pulled, Renames};
 use push::Pushed;
 
@@ -106,6 +110,8 @@ pub struct Engine {
     device_name: String,
     /// Deletions of items that never went up which a full space refused.
     refused_deletions: Vec<PendingChange>,
+    /// What the name records said when they were last read, by record id.
+    names: BTreeMap<RecordId, SeenName>,
 }
 
 /// What a round did, and what the person has to be told.
@@ -122,6 +128,9 @@ pub struct Round {
     /// nothing went up. One that another device rewrote each time it was read
     /// is not told so: it is only [`Round::left`].
     pub choice_unreadable: bool,
+    /// It was not used because the server did not give it, which says nothing
+    /// about what it holds. [`Round::choice_unreadable`] is true too.
+    pub choice_withheld: bool,
     /// The space takes nothing but deletions.
     pub space_full: bool,
     /// Records that may still be on the server after a deletion was ended
@@ -196,6 +205,7 @@ impl Engine {
             space_id,
             device_name: device_name.into(),
             refused_deletions: Vec::new(),
+            names: BTreeMap::new(),
         })
     }
 
@@ -261,8 +271,10 @@ impl Engine {
             held_changes: Vec::new(),
             new_id,
             choice_id: None,
+            name_records: BTreeSet::new(),
             choice_understood: false,
             choice_rewritten: false,
+            choice_withheld: false,
             account: None,
             choice_version: 0,
             feed_read: FeedRead::default(),
@@ -287,10 +299,15 @@ struct Run<'a, S> {
     new_id: &'a mut dyn FnMut() -> String,
     /// Of the preferences record.
     choice_id: Option<RecordId>,
+    /// Of the names of the devices. They are not records of a kind: nothing
+    /// here tells of them, lists them as unread or counts them.
+    name_records: BTreeSet<RecordId>,
     /// Whether the last answer about the account's choice could be used.
     choice_understood: bool,
     /// It was being written each time it was last read.
     choice_rewritten: bool,
+    /// The server did not give it when it was last asked.
+    choice_withheld: bool,
     /// The account's choice, `None` while it has none.
     account: Option<Preferences>,
     /// The version of the preferences record when the choice was last asked, 0
@@ -345,10 +362,9 @@ impl<S: CopyStore> Run<'_, S> {
         self.tracking
             .choose(&self.space_id.to_string(), &[], None)?;
 
-        let header = header(PREFERENCES, PREFERENCES_ID)?;
-        let record_id =
-            again_for_keys(|| self.records.record_id(self.replica, self.session, &header))?;
-        self.choice_id = Some(record_id);
+        let (choice_id, names) = find_records(self.records, self.replica, self.session)?;
+        self.choice_id = Some(choice_id);
+        self.name_records = names.into_values().collect();
 
         Ok(())
     }

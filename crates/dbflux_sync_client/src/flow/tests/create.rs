@@ -738,7 +738,13 @@ fn a_login_that_fails_otherwise_does_not_ask_for_the_account_again() {
 
     let error = creating.run(&machine.copy).map(|_| ()).unwrap_err();
 
-    assert_eq!(error, FlowError::Api(ApiError::Wait { retry_after: None }));
+    assert_eq!(
+        error,
+        FlowError::Api(ApiError::Wait {
+            retry_after: None,
+            status: 503
+        })
+    );
     assert_eq!(world.server.count("POST", "/v1/accounts"), 1);
 }
 

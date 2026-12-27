@@ -15,7 +15,9 @@ bolt_keys.workspace = true
 dbflux_core.workspace = true
 dbflux_telemetry = { workspace = true, optional = true }
 dbflux_storage.workspace = true
+dbflux_sync = { path = "../dbflux_sync" }
 dbflux_sync_client.workspace = true
+dbflux_sync_protocol.workspace = true
 dbflux_ssh.workspace = true
 dbflux_machine_link = { path = "../dbflux_machine_link" }
 dbflux_proxy.workspace = true
@@ -50,6 +52,7 @@ dbflux_aws = { workspace = true, optional = true }
 dbflux_ssm = { workspace = true, optional = true }
 chrono.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 futures = "0.3"
 uuid.workspace = true
