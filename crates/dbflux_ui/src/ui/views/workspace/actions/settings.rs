@@ -3,37 +3,48 @@ use crate::ui::labels::settings_default_connection_name;
 
 impl Workspace {
     pub(in crate::ui::views::workspace) fn open_settings(&self, cx: &mut Context<Self>) {
-        let workspace = cx.entity().clone();
+        let setup = Self::forward_settings_events(cx);
         dbflux_ui_windows::settings::open_or_focus_settings(
             self.app_state.clone(),
             None,
             cx,
-            move |settings, cx| {
-                cx.subscribe(
-                    settings,
-                    move |_settings, event: &dbflux_ui_windows::settings::SettingsEvent, cx| {
-                        workspace.update(cx, |this, cx| match event {
-                            dbflux_ui_windows::settings::SettingsEvent::OpenScript { path } => {
-                                this.open_script_from_path(path.clone(), cx);
-                            }
-                            dbflux_ui_windows::settings::SettingsEvent::OpenLoginModal {
-                                provider_name,
-                                profile_name,
-                                url,
-                            } => {
-                                this.pending_login_modal_open = Some((
-                                    provider_name.clone(),
-                                    profile_name.clone(),
-                                    url.clone(),
-                                ));
-                                cx.notify();
-                            }
-                        });
-                    },
-                )
-                .detach();
-            },
+            setup,
         );
+    }
+
+    pub(in crate::ui::views::workspace) fn open_sync_settings(&self, cx: &mut Context<Self>) {
+        let setup = Self::forward_settings_events(cx);
+        dbflux_ui_windows::settings::open_settings_at_sync(self.app_state.clone(), cx, setup);
+    }
+
+    /// What a new settings window asks of the workspace.
+    fn forward_settings_events(
+        cx: &mut Context<Self>,
+    ) -> impl FnOnce(&Entity<dbflux_ui_windows::settings::SettingsWindow>, &mut App) + 'static {
+        let workspace = cx.entity().clone();
+
+        move |settings, cx| {
+            cx.subscribe(
+                settings,
+                move |_settings, event: &dbflux_ui_windows::settings::SettingsEvent, cx| {
+                    workspace.update(cx, |this, cx| match event {
+                        dbflux_ui_windows::settings::SettingsEvent::OpenScript { path } => {
+                            this.open_script_from_path(path.clone(), cx);
+                        }
+                        dbflux_ui_windows::settings::SettingsEvent::OpenLoginModal {
+                            provider_name,
+                            profile_name,
+                            url,
+                        } => {
+                            this.pending_login_modal_open =
+                                Some((provider_name.clone(), profile_name.clone(), url.clone()));
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .detach();
+        }
     }
 
     pub(in crate::ui::views::workspace) fn open_login_modal(

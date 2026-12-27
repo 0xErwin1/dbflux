@@ -183,7 +183,7 @@ fn a_surface_wider_than_the_window_starts_at_the_left_margin() {
 // A rendered host
 // ---------------------------------------------------------------------------
 
-fn install_test_theme(cx: &mut TestAppContext) {
+pub(super) fn install_test_theme(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     cx.update(|cx| {
         crate::theme::install(
@@ -257,16 +257,16 @@ impl Render for Host {
     }
 }
 
-struct Harness {
+pub(super) struct Harness {
     host: Entity<Host>,
-    state: Entity<PopoverState>,
-    trigger: FocusHandle,
-    field: FocusHandle,
+    pub(super) state: Entity<PopoverState>,
+    pub(super) trigger: FocusHandle,
+    pub(super) field: FocusHandle,
     dropdown: Entity<Dropdown>,
     dismissed: Rc<RefCell<usize>>,
 }
 
-fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+pub(super) fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
     install_test_theme(cx);
 
     let dismissed = Rc::new(RefCell::new(0));
@@ -332,7 +332,7 @@ fn is_open(state: &Entity<PopoverState>, window: &mut VisualTestContext) -> bool
     window.update(|_window, cx| state.read(cx).is_open())
 }
 
-fn click(window: &mut VisualTestContext, position: Point<Pixels>) {
+pub(super) fn click(window: &mut VisualTestContext, position: Point<Pixels>) {
     window.simulate_click(position, Modifiers::default());
     window.run_until_parked();
 }
@@ -353,7 +353,7 @@ fn set_anchor(harness: &Harness, window: &mut VisualTestContext, anchor: Option<
     });
 }
 
-fn advance(window: &mut VisualTestContext, duration: Duration) {
+pub(super) fn advance(window: &mut VisualTestContext, duration: Duration) {
     window.executor().advance_clock(duration);
     window.run_until_parked();
 }

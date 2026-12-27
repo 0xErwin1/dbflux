@@ -4517,6 +4517,7 @@ dependencies = [
  "dbflux_mcp",
  "dbflux_ssh",
  "dbflux_storage",
+ "dbflux_sync_client",
  "dbflux_telemetry",
  "dbflux_test_support",
  "dbflux_ui_base",
@@ -4535,6 +4536,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4665,6 +4667,7 @@ dependencies = [
  "dbflux_portability",
  "dbflux_ssh",
  "dbflux_storage",
+ "dbflux_sync_client",
  "dbflux_ui_base",
  "dirs 6.0.0",
  "gpui",
@@ -4674,6 +4677,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

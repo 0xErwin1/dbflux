@@ -1,0 +1,541 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use dbflux_app::sync::worker::{
+    AccountInfo, Answer, DeviceInfo, FlowKind, KindInfo, Reason, Request, Revocation, Status,
+    StoppedReason, SyncEvent, SyncState,
+};
+use dbflux_storage::SyncCollection;
+use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_sync_client::{KeyRef, Keyring, KeyringError};
+use dbflux_ui_base::AppStateEntity;
+use dbflux_ui_base::keymap::init_keymap;
+use dbflux_ui_base::sync::{DeviceId, KindState, SyncDialog, SyncHandle};
+use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+use dbflux_ui_base::user_error::capture::capture_user_error_events;
+use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+use zeroize::Zeroizing;
+
+use super::SyncSection;
+use crate::settings::{ActiveSettingsSection, SettingsCoordinator, SettingsSectionId};
+
+/// Never the keyring of the system. Without an account nothing asks it.
+struct NoKeyring;
+
+impl Keyring for NoKeyring {
+    fn store(&self, _key: &KeyRef, _secret: &str) -> Result<(), KeyringError> {
+        Err(KeyringError::Unavailable)
+    }
+
+    fn load(&self, _key: &KeyRef) -> Result<Zeroizing<String>, KeyringError> {
+        Err(KeyringError::Unavailable)
+    }
+
+    fn delete(&self, _key: &KeyRef) -> Result<(), KeyringError> {
+        Err(KeyringError::Unavailable)
+    }
+}
+
+struct Rig<'a> {
+    app_state: Entity<AppStateEntity>,
+    sync: Entity<SyncHandle>,
+    settings: Entity<SettingsCoordinator>,
+    window: &'a mut VisualTestContext,
+}
+
+fn device(n: u8) -> DeviceId {
+    DeviceId::new(uuid::Uuid::from_bytes([n; 16]))
+}
+
+fn member(status: Status) -> SyncState {
+    let device_info = |n: u8, this_device| DeviceInfo {
+        id: device(n),
+        name: Some(format!("device-{n}")),
+        added_ms: Some(0),
+        last_seen_ms: Some(0),
+        this_device,
+    };
+    let kind = |kind| KindInfo {
+        kind,
+        items: 3,
+        state: KindState::On,
+        waiting: false,
+    };
+
+    SyncState {
+        status,
+        last_sync: Some(SystemTime::now()),
+        account: Some(AccountInfo {
+            server: "https://sync.example.com".to_owned(),
+            device: device(1),
+        }),
+        devices: vec![device_info(1, true), device_info(2, false)],
+        kinds: vec![
+            kind(SyncCollection::SavedSqlQuery),
+            kind(SyncCollection::Snippet),
+        ],
+        ..SyncState::default()
+    }
+}
+
+fn off() -> SyncState {
+    SyncState {
+        status: Status::Off,
+        ..SyncState::default()
+    }
+}
+
+fn open(cx: &mut TestAppContext) -> Rig<'_> {
+    // The worker is a real thread.
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    cx.update(dbflux_components::theme::init);
+    cx.update(init_keymap);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+
+    let app_state: Entity<AppStateEntity> = cx.update(|cx| {
+        cx.new(|_| {
+            let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+            AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+        })
+    });
+    let sync = cx.update(|cx| {
+        dbflux_ui_base::sync::test_support::install(&app_state, Arc::new(NoKeyring), cx)
+    });
+
+    let slot: Rc<RefCell<Option<Entity<SettingsCoordinator>>>> = Rc::default();
+    let (_, window) = cx.add_window_view({
+        let slot = slot.clone();
+        let app_state = app_state.clone();
+        move |window, cx| {
+            let settings = cx.new(|cx| {
+                SettingsCoordinator::new_with_section(
+                    app_state,
+                    SettingsSectionId::Sync,
+                    window,
+                    cx,
+                )
+            });
+            slot.replace(Some(settings.clone()));
+            gpui_component::Root::new(settings, window, cx)
+        }
+    });
+    window.run_until_parked();
+    let settings = slot.borrow().clone().expect("the settings window is built");
+
+    Rig {
+        app_state,
+        sync,
+        settings,
+        window,
+    }
+}
+
+impl Rig<'_> {
+    fn tell(&mut self, event: SyncEvent) {
+        let sync = self.sync.clone();
+        self.window
+            .update(|_, cx| sync.update(cx, |sync, cx| sync.tell(event, cx)));
+        self.window.update(|window, _| window.refresh());
+        self.window.run_until_parked();
+    }
+
+    fn state(&mut self, state: SyncState) {
+        self.tell(SyncEvent::State(state));
+    }
+
+    fn drawn(&mut self, id: &str) -> bool {
+        let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
+        self.window.debug_bounds(id).is_some()
+    }
+
+    fn assert_drawn(&mut self, drawn: &[&str], absent: &[&str]) {
+        for id in drawn {
+            assert!(self.drawn(id), "{id} is missing");
+        }
+        for id in absent {
+            assert!(!self.drawn(id), "{id} should not be there");
+        }
+    }
+
+    fn click(&mut self, id: &str) {
+        let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
+        let bounds = self
+            .window
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} is not drawn"));
+        self.window
+            .simulate_click(bounds.center(), Modifiers::default());
+        self.window.run_until_parked();
+    }
+
+    fn sent(&mut self) -> Vec<Request> {
+        self.window.update(|_, cx| {
+            self.sync
+                .read(cx)
+                .sent()
+                .iter()
+                .map(|(_, request)| request.clone())
+                .collect()
+        })
+    }
+
+    fn section(&mut self) -> Entity<SyncSection> {
+        self.window.update(
+            |_, cx| match &self.settings.read(cx).active_section_entity {
+                ActiveSettingsSection::Sync(section) => section.clone(),
+                _ => unreachable!("the sync section is open"),
+            },
+        )
+    }
+
+    fn requested(&mut self) -> Option<SyncDialog> {
+        let section = self.section();
+        self.window.update(|_, cx| section.read(cx).requested)
+    }
+}
+
+const ROWS_OFF: [&str; 3] = ["sync-create", "sync-join", "sync-recover"];
+
+#[gpui::test]
+fn off_shows_the_three_ways_to_turn_it_on(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(off());
+
+    rig.assert_drawn(&ROWS_OFF, &["sync-status", "sync-devices", "sync-turn-off"]);
+    rig.assert_drawn(&["sync-title-help"], &[]);
+}
+
+#[gpui::test]
+fn on_shows_the_status_the_devices_and_what_is_synced(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    let other = format!("sync-revoke-{}", device(2));
+    let this = format!("sync-revoke-{}", device(1));
+
+    rig.assert_drawn(
+        &[
+            "sync-status",
+            "sync-now",
+            "sync-devices",
+            &other,
+            "sync-add-device",
+            "sync-kinds-help",
+            "sync-kind-saved_sql_query",
+            "sync-kind-snippet",
+            "sync-change-words",
+            "sync-turn-off",
+        ],
+        &["sync-create", &this],
+    );
+}
+
+#[gpui::test]
+fn every_state_draws_its_controls(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let cases: [(Status, &[&str], &[&str]); 7] = [
+        (Status::Syncing, &["sync-status", "sync-now"], &[]),
+        (
+            Status::OtherProcess,
+            &["sync-status"],
+            &["sync-now", "sync-retry"],
+        ),
+        (
+            Status::Offline,
+            &["sync-retry", "sync-offline-help"],
+            &["sync-now"],
+        ),
+        (
+            Status::ServerError(Some(503)),
+            &["sync-view-audit", "sync-retry"],
+            &[],
+        ),
+        (
+            Status::Stopped(StoppedReason::BadData),
+            &["sync-view-audit", "sync-devices"],
+            &["sync-check-again"],
+        ),
+        (
+            Status::Stopped(StoppedReason::Keyring(KeyringError::Locked)),
+            &["sync-check-again"],
+            &["sync-devices", "sync-turn-off"],
+        ),
+        (
+            Status::Revoked(Revocation {
+                by: None,
+                deleted: BTreeMap::new(),
+            }),
+            &["sync-add-this-device", "sync-create"],
+            &["sync-devices"],
+        ),
+    ];
+
+    for (status, drawn, absent) in cases {
+        rig.state(member(status));
+        rig.assert_drawn(drawn, absent);
+    }
+}
+
+#[gpui::test]
+fn what_is_unfinished_draws_its_controls(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(SyncState {
+        unfinished: vec![FlowKind::Creating],
+        unfinished_may_exist: true,
+        ..off()
+    });
+    rig.assert_drawn(
+        &[
+            "sync-discard-creating",
+            "sync-continue-creating",
+            "sync-unfinished-creating-note",
+        ],
+        &ROWS_OFF,
+    );
+
+    rig.state(SyncState {
+        unfinished: vec![FlowKind::Approval],
+        unfinished_approval: Some(device(3)),
+        ..member(Status::UpToDate)
+    });
+    rig.assert_drawn(
+        &[
+            "sync-approval",
+            "sync-close-approval",
+            "sync-continue-approval",
+        ],
+        &[],
+    );
+}
+
+#[gpui::test]
+fn the_controls_that_work_now_send_their_request(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+
+    for (status, button) in [
+        (Status::UpToDate, "sync-now"),
+        (Status::Offline, "sync-retry"),
+        (Status::Stopped(StoppedReason::KeysGone), "sync-check-again"),
+    ] {
+        rig.state(member(status));
+        rig.click(button);
+        assert!(
+            matches!(rig.sent().last(), Some(Request::SyncNow)),
+            "{button}"
+        );
+    }
+    assert_eq!(rig.sent().len(), 3);
+
+    rig.state(SyncState {
+        unfinished: vec![FlowKind::Joining],
+        ..off()
+    });
+    rig.click("sync-discard-joining");
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::Discard(FlowKind::Joining))
+    ));
+
+    rig.state(SyncState {
+        unfinished: vec![FlowKind::Approval],
+        unfinished_approval: Some(device(3)),
+        ..member(Status::UpToDate)
+    });
+    rig.click("sync-close-approval");
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::Discard(FlowKind::Approval))
+    ));
+}
+
+#[gpui::test]
+fn the_controls_that_open_a_dialog_only_ask_for_it(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let revoke = format!("sync-revoke-{}", device(2));
+
+    rig.state(off());
+    for (button, dialog) in [
+        ("sync-create", SyncDialog::CreateAccount),
+        ("sync-join", SyncDialog::AddThisDevice),
+        ("sync-recover", SyncDialog::Recover),
+    ] {
+        rig.click(button);
+        assert_eq!(rig.requested(), Some(dialog), "{button}");
+    }
+
+    rig.state(member(Status::UpToDate));
+    for (button, dialog) in [
+        (revoke.as_str(), SyncDialog::Revoke(device(2))),
+        ("sync-add-device", SyncDialog::AddDevice),
+        (
+            "sync-kind-snippet",
+            SyncDialog::Kind {
+                kind: SyncCollection::Snippet,
+                turn_on: false,
+            },
+        ),
+        ("sync-change-words", SyncDialog::ChangeWords),
+        ("sync-turn-off", SyncDialog::TurnOff),
+    ] {
+        rig.click(button);
+        assert_eq!(rig.requested(), Some(dialog), "{button}");
+    }
+
+    rig.state(SyncState {
+        unfinished: vec![FlowKind::ChangingWords],
+        ..member(Status::UpToDate)
+    });
+    rig.click("sync-continue-changing-words");
+    assert_eq!(
+        rig.requested(),
+        Some(SyncDialog::Continue(FlowKind::ChangingWords))
+    );
+
+    assert!(rig.sent().is_empty(), "nothing is asked of the worker");
+}
+
+#[gpui::test]
+fn view_in_audit_opens_the_audit(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let asked: Rc<RefCell<usize>> = Rc::default();
+    let app_state = rig.app_state.clone();
+    rig.window.update(|_, cx| {
+        let asked = asked.clone();
+        cx.subscribe(
+            &app_state,
+            move |_, _: &dbflux_ui_base::OpenAuditRequested, _| {
+                *asked.borrow_mut() += 1;
+            },
+        )
+        .detach();
+    });
+
+    rig.state(member(Status::ServerError(None)));
+    rig.click("sync-view-audit");
+
+    assert_eq!(*asked.borrow(), 1);
+}
+
+#[gpui::test]
+fn a_request_that_fails_is_reported_and_one_that_is_done_is_not(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    rig.click("sync-now");
+    rig.click("sync-now");
+    let ids: Vec<_> = rig
+        .window
+        .update(|_, cx| rig.sync.read(cx).sent().iter().map(|(id, _)| *id).collect());
+
+    let (_, reported) =
+        capture_user_error_events(|| rig.tell(SyncEvent::Answer(ids[0], Answer::Done)));
+    assert_eq!(reported.len(), 0);
+
+    let (_, reported) = capture_user_error_events(|| {
+        rig.tell(SyncEvent::Answer(ids[1], Answer::Failed(Reason::Offline)))
+    });
+    assert_eq!(reported.len(), 1);
+}
+
+#[gpui::test]
+fn a_device_that_may_be_in_the_account_is_shown_once_told(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    rig.assert_drawn(&[], &["sync-may-be-0"]);
+
+    rig.tell(SyncEvent::MayBeInAccount(device(4)));
+    rig.assert_drawn(&["sync-may-be-0"], &[]);
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_every_control(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(off());
+    let settings = rig.settings.clone();
+    rig.window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.focus_handle.focus(window, cx);
+            settings.handle_command(dbflux_app::keymap::Command::FocusRight, window, cx);
+        })
+    });
+    rig.window.run_until_parked();
+
+    // The "?" of the title comes first: Enter pins it, Escape closes it.
+    rig.window.simulate_keystrokes("enter");
+    rig.window.run_until_parked();
+    rig.window.update(|window, _| window.refresh());
+    rig.assert_drawn(&["sync-title-help-help-body"], &[]);
+    rig.window.simulate_keystrokes("escape");
+    rig.window.run_until_parked();
+    rig.window.update(|window, _| window.refresh());
+    rig.assert_drawn(&[], &["sync-title-help-help-body"]);
+
+    // Enter again pins it, and Enter closes it.
+    rig.window.simulate_keystrokes("enter");
+    rig.window.simulate_keystrokes("enter");
+    rig.window.run_until_parked();
+    rig.window.update(|window, _| window.refresh());
+    rig.assert_drawn(&[], &["sync-title-help-help-body"]);
+
+    rig.window.simulate_keystrokes("j enter");
+    assert_eq!(rig.requested(), Some(SyncDialog::CreateAccount));
+    rig.window.simulate_keystrokes("j j enter");
+    assert_eq!(rig.requested(), Some(SyncDialog::Recover));
+    rig.window.simulate_keystrokes("j j k enter");
+    assert_eq!(rig.requested(), Some(SyncDialog::AddThisDevice));
+}
+
+#[gpui::test]
+fn every_control_of_the_section_is_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use crate::settings::keyboard_tests::SYNC_SURFACE;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let states = [
+        member(Status::UpToDate),
+        member(Status::Offline),
+        member(Status::ServerError(None)),
+        member(Status::Revoked(Revocation {
+            by: None,
+            deleted: BTreeMap::new(),
+        })),
+        SyncState {
+            unfinished: vec![FlowKind::Recovering],
+            ..off()
+        },
+        SyncState {
+            unfinished: vec![FlowKind::Approval],
+            unfinished_approval: Some(device(3)),
+            ..member(Status::Stopped(StoppedReason::Storage))
+        },
+    ];
+
+    for state in states {
+        rig.state(state);
+        Coverage::new(SETTINGS)
+            .with_surface(SYNC_SURFACE)
+            .assert_covered(&capture.frame(rig.window));
+    }
+
+    // A pinned "?" adds its click-away layer.
+    rig.state(off());
+    rig.click("sync-title-help");
+    rig.window.update(|window, _| window.refresh());
+    rig.window.run_until_parked();
+    let covered = Coverage::new(SETTINGS)
+        .with_surface(SYNC_SURFACE)
+        .assert_covered(&capture.frame(rig.window));
+    assert!(
+        covered.iter().any(|id| id == "sync-title-help-help-away"),
+        "{covered:?}"
+    );
+}

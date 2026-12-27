@@ -1,6 +1,6 @@
 use gpui::{
-    Context, Font, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    TestAppContext, VisualTestContext, Window, div, font,
+    Context, Font, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, TestAppContext, VisualTestContext, Window, div, font,
 };
 
 use super::{BannerBlock, BannerVariant, BodySegment, segment_runs};
@@ -97,4 +97,56 @@ fn both_body_forms_render_under_the_banners_id(cx: &mut TestAppContext) {
     let window = open(cx);
     assert!(window.debug_bounds("seg-banner").is_some());
     assert!(window.debug_bounds("plain-banner").is_some());
+}
+
+struct Adorned;
+
+impl Render for Adorned {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mark = div()
+            .debug_selector(|| "mark".to_owned())
+            .w(gpui::px(10.0))
+            .h(gpui::px(10.0));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(BannerBlock::new(BannerVariant::Info, "Offline").id("bare"))
+            .child(
+                BannerBlock::new(BannerVariant::Info, "Offline")
+                    .id("adorned")
+                    .with_title_adornment(mark),
+            )
+    }
+}
+
+#[gpui::test]
+fn a_title_adornment_sits_after_the_title_and_leaves_other_banners_alone(cx: &mut TestAppContext) {
+    open(cx);
+    let (_view, window) = cx.add_window_view(|_, _| Adorned);
+    window.run_until_parked();
+
+    let bare = window.debug_bounds("bare").expect("bare banner");
+    let adorned = window.debug_bounds("adorned").expect("adorned banner");
+    let mark = window.debug_bounds("mark").expect("the adornment is drawn");
+
+    assert_eq!(bare.size, adorned.size);
+    assert!(adorned.contains(&mark.center()));
+    assert!(
+        mark.right() < adorned.center().x,
+        "next to the title, not at the far end"
+    );
+}
+
+#[gpui::test]
+fn only_a_banner_with_an_accent_leaves_its_variant_color(cx: &mut TestAppContext) {
+    open(cx);
+    cx.update(|cx| {
+        let plain = BannerBlock::new(BannerVariant::Info, "a");
+        assert_eq!(plain.accent_color(cx), BannerVariant::Info.accent(cx));
+
+        let toned = BannerBlock::new(BannerVariant::Info, "a").with_accent(gpui::red());
+        assert_eq!(toned.accent_color(cx), gpui::red());
+    });
 }

@@ -32,6 +32,7 @@ mod sidebar_nav;
 mod snippets_section;
 mod ssh_tunnels;
 mod ssh_tunnels_section;
+mod sync_section;
 mod updates_section;
 
 use crate::connection_manager::{
@@ -58,9 +59,12 @@ use proxies_section::ProxiesSection;
 use services_section::ServicesSection;
 use snippets_section::SnippetsSection;
 use ssh_tunnels_section::SshTunnelsSection;
+use sync_section::SyncSection;
 use updates_section::UpdatesSection;
 
-pub use self::open_window::{open_or_focus_settings, open_settings_at_ssh_host_keys};
+pub use self::open_window::{
+    open_or_focus_settings, open_settings_at_ssh_host_keys, open_settings_at_sync,
+};
 pub use self::section_trait::{SettingsSection, SettingsSectionId};
 
 const SETTINGS_SIDEBAR_DEFAULT_WIDTH: Pixels = crate::tokens::SettingsMetrics::NAV_WIDTH;
@@ -105,6 +109,7 @@ enum ActiveSettingsSection {
     Proxies(Entity<ProxiesSection>),
     Services(Entity<ServicesSection>),
     Snippets(Entity<SnippetsSection>),
+    Sync(Entity<SyncSection>),
     SshTunnels(Entity<SshTunnelsSection>),
     Updates(Entity<UpdatesSection>),
 }
@@ -143,6 +148,7 @@ impl ActiveSettingsSection {
             Self::Proxies(section) => AnyView::from(section.clone()),
             Self::Services(section) => AnyView::from(section.clone()),
             Self::Snippets(section) => AnyView::from(section.clone()),
+            Self::Sync(section) => AnyView::from(section.clone()),
             Self::Environments(section) => AnyView::from(section.clone()),
             Self::SshTunnels(section) => AnyView::from(section.clone()),
             Self::Updates(section) => AnyView::from(section.clone()),
@@ -212,6 +218,11 @@ impl ActiveSettingsSection {
                     section.handle_key_event(event, window, cx)
                 });
             }
+            Self::Sync(section) => {
+                section.update(cx, |section, cx| {
+                    section.handle_key_event(event, window, cx)
+                });
+            }
             Self::Environments(section) => {
                 section.update(cx, |section, cx| {
                     section.handle_key_event(event, window, cx)
@@ -266,6 +277,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => {
                 section.update(cx, |section, cx| section.focus_in(window, cx));
             }
+            Self::Sync(section) => {
+                section.update(cx, |section, cx| section.focus_in(window, cx));
+            }
             Self::Environments(section) => {
                 section.update(cx, |section, cx| section.focus_in(window, cx));
             }
@@ -314,6 +328,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => {
                 section.update(cx, |section, cx| section.focus_out(window, cx));
             }
+            Self::Sync(section) => {
+                section.update(cx, |section, cx| section.focus_out(window, cx));
+            }
             Self::Environments(section) => {
                 section.update(cx, |section, cx| section.focus_out(window, cx));
             }
@@ -342,6 +359,7 @@ impl ActiveSettingsSection {
             Self::Proxies(section) => section.read(cx).is_dirty(cx),
             Self::Services(section) => section.read(cx).is_dirty(cx),
             Self::Snippets(section) => section.read(cx).is_dirty(cx),
+            Self::Sync(section) => section.read(cx).is_dirty(cx),
             Self::Environments(section) => section.read(cx).is_dirty(cx),
             Self::SshTunnels(section) => section.read(cx).is_dirty(cx),
             Self::Updates(section) => section.read(cx).is_dirty(cx),
@@ -388,6 +406,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => {
                 section.update(cx, |section, cx| section.render_footer_actions(window, cx))
             }
+            Self::Sync(section) => {
+                section.update(cx, |section, cx| section.render_footer_actions(window, cx))
+            }
             Self::Environments(section) => {
                 section.update(cx, |section, cx| section.render_footer_actions(window, cx))
             }
@@ -418,6 +439,7 @@ impl ActiveSettingsSection {
             Self::Proxies(section) => section.read(cx).unsaved_change_count(cx),
             Self::Services(section) => section.read(cx).unsaved_change_count(cx),
             Self::Snippets(section) => section.read(cx).unsaved_change_count(cx),
+            Self::Sync(section) => section.read(cx).unsaved_change_count(cx),
             Self::Environments(section) => section.read(cx).unsaved_change_count(cx),
             Self::SshTunnels(section) => section.read(cx).unsaved_change_count(cx),
             Self::Updates(section) => section.read(cx).unsaved_change_count(cx),
@@ -467,6 +489,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => section.update(cx, |section, cx| {
                 section.render_footer_leading_actions(window, cx)
             }),
+            Self::Sync(section) => section.update(cx, |section, cx| {
+                section.render_footer_leading_actions(window, cx)
+            }),
             Self::Environments(section) => section.update(cx, |section, cx| {
                 section.render_footer_leading_actions(window, cx)
             }),
@@ -513,6 +538,9 @@ impl ActiveSettingsSection {
                 section.update(cx, |section, cx| section.save_from_shortcut(window, cx));
             }
             Self::Snippets(section) => {
+                section.update(cx, |section, cx| section.save_from_shortcut(window, cx));
+            }
+            Self::Sync(section) => {
                 section.update(cx, |section, cx| section.save_from_shortcut(window, cx));
             }
             Self::Environments(section) => {

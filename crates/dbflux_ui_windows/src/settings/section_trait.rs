@@ -14,6 +14,7 @@ pub enum SettingsSectionId {
     McpPolicies,
     Keybindings,
     Snippets,
+    Sync,
     Updates,
     Proxies,
     SshTunnels,

@@ -15,11 +15,12 @@ use std::{
 };
 
 use dbflux_app::sync::worker::{
-    Answer, FlowStep, Request, RequestId, SyncEvent, SyncState, Worker, WorkerConfig, WorkerGone,
+    Answer, DeviceInfo, FlowKind, FlowStep, Request, RequestId, Status, SyncEvent, SyncState,
+    Worker, WorkerConfig, WorkerGone,
 };
 use dbflux_storage::SyncCollection;
 use dbflux_sync_client::Keyring;
-use dbflux_sync_protocol::{DeviceId, DeviceName};
+use dbflux_sync_protocol::DeviceName;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
@@ -27,14 +28,45 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use crate::app_state_entity::AppStateEntity;
 use crate::user_error::{ErrorKind, UserFacingError, report_error};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+mod view;
+
 #[cfg(test)]
 mod tests;
+
+pub use dbflux_sync::KindState;
+pub use dbflux_sync_client::{KeyringError, flow::leave::RevokedBy};
+pub use dbflux_sync_protocol::{DeviceId, Signer};
+pub use view::{
+    SectionView, StatusItem, SyncAction, SyncBanner, SyncTone, ViewInput, added_label, kind_label,
+    last_seen_label, section_view, short_id, status_item,
+};
 
 /// How much is kept for the screens; the last ones win.
 const MAX_WAITING: usize = 64;
 
 /// The name of a device that has no host name.
 const NAMELESS_DEVICE: &str = "DBFlux";
+
+/// A dialog a screen asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncDialog {
+    CreateAccount,
+    AddThisDevice,
+    Recover,
+    /// Approve a new device.
+    AddDevice,
+    Revoke(DeviceId),
+    ChangeWords,
+    TurnOff,
+    /// Goes on with something unfinished.
+    Continue(FlowKind),
+    Kind {
+        kind: SyncCollection,
+        turn_on: bool,
+    },
+}
 
 /// What is told to whoever listens at that moment.
 #[derive(Debug)]
@@ -64,6 +96,10 @@ pub struct SyncHandle {
     open: BTreeSet<RequestId>,
     held: Vec<dbflux_sync::Held>,
     waiting: VecDeque<Waiting>,
+    /// The devices of the account before this one was revoked.
+    former_devices: Vec<DeviceInfo>,
+    #[cfg(any(test, feature = "test-support"))]
+    sent: Vec<(RequestId, Request)>,
 }
 
 impl EventEmitter<SyncNews> for SyncHandle {}
@@ -75,8 +111,12 @@ impl SyncHandle {
 
     /// Returns at once: what comes of the request is emitted as [`SyncNews`].
     pub fn send(&mut self, request: Request) -> Result<RequestId, WorkerGone> {
+        #[cfg(any(test, feature = "test-support"))]
+        let asked = request.clone();
         let id = self.worker.as_ref().ok_or(WorkerGone)?.send(request)?;
         self.open.insert(id);
+        #[cfg(any(test, feature = "test-support"))]
+        self.sent.push((id, asked));
 
         Ok(id)
     }
@@ -84,6 +124,39 @@ impl SyncHandle {
     /// The request was sent and is not answered.
     pub fn is_open(&self, id: RequestId) -> bool {
         self.open.contains(&id)
+    }
+
+    /// Who was in the account before this device was revoked, which the state
+    /// no longer says. Empty after a restart.
+    pub fn former_devices(&self) -> &[DeviceInfo] {
+        &self.former_devices
+    }
+
+    /// The devices that may be in the account although their flow was dropped.
+    /// Given once.
+    pub fn take_may_be_in_account(&mut self) -> Vec<DeviceId> {
+        let mut devices = Vec::new();
+        self.waiting.retain(|waiting| match waiting {
+            Waiting::MayBeInAccount(device) => {
+                devices.push(*device);
+                false
+            }
+            Waiting::Round(_) | Waiting::Account(_) => true,
+        });
+
+        devices
+    }
+
+    /// Every request that was sent, in order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sent(&self) -> &[(RequestId, Request)] {
+        &self.sent
+    }
+
+    /// Tells the handle what the worker would.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tell(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
+        self.apply(event, cx);
     }
 
     /// Local changes that stay on this device for now.
@@ -98,7 +171,7 @@ impl SyncHandle {
 
     fn apply(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
         match event {
-            SyncEvent::State(state) => self.state = state,
+            SyncEvent::State(state) => self.take_state(state),
             SyncEvent::ItemsChanged(kinds) => return self.read_again(kinds, cx),
             SyncEvent::Notices(notices) => self.wait(notices.into_iter().map(Waiting::Round)),
             SyncEvent::Held(mut held) => {
@@ -119,6 +192,13 @@ impl SyncHandle {
             SyncEvent::Flow(id, step) => return cx.emit(SyncNews::Flow(id, step)),
         }
         cx.notify();
+    }
+
+    fn take_state(&mut self, state: SyncState) {
+        if matches!(state.status, Status::Revoked(_)) && !self.state.devices.is_empty() {
+            self.former_devices = std::mem::take(&mut self.state.devices);
+        }
+        self.state = state;
     }
 
     fn wait(&mut self, told: impl IntoIterator<Item = Waiting>) {
@@ -182,6 +262,9 @@ fn listen(app_state: Entity<AppStateEntity>, cx: &mut App) -> (Entity<SyncHandle
         open: BTreeSet::new(),
         held: Vec::new(),
         waiting: VecDeque::new(),
+        former_devices: Vec::new(),
+        #[cfg(any(test, feature = "test-support"))]
+        sent: Vec::new(),
     });
     let (sender, mut events) = mpsc::unbounded();
 
@@ -233,29 +316,38 @@ pub fn start(app_state: &Entity<AppStateEntity>, keyring: Arc<dyn Keyring>, cx: 
         return;
     }
 
-    let state = app_state.read(cx);
-    let runtime = state.storage_runtime();
-    let database = runtime.dbflux_db_path().to_path_buf();
-    let gate = runtime.sync_gate();
-    let audit = Arc::new(state.audit_service().clone());
     let (sync, events) = listen(app_state.clone(), cx);
+    let name = device_name(gethostname::gethostname().into_string().ok());
 
-    let config = WorkerConfig {
-        database,
-        gate,
-        keyring,
-        device_name: device_name(gethostname::gethostname().into_string().ok()),
-        audit,
-        events,
-    };
-
-    match Worker::start(config) {
+    match worker(app_state, keyring, name, events, cx) {
         Ok(worker) => {
             sync.update(cx, |sync, _| sync.worker = Some(worker));
             cx.set_global(SyncGlobal(sync));
         }
         Err(error) => log::error!("sync could not start: {error}"),
     }
+}
+
+/// A worker on the database of `app_state`. [`start`] and the double of the
+/// tests make theirs here.
+fn worker(
+    app_state: &Entity<AppStateEntity>,
+    keyring: Arc<dyn Keyring>,
+    device_name: String,
+    events: EventSender,
+    cx: &App,
+) -> std::io::Result<Worker> {
+    let state = app_state.read(cx);
+    let runtime = state.storage_runtime();
+
+    Worker::start(WorkerConfig {
+        database: runtime.dbflux_db_path().to_path_buf(),
+        gate: runtime.sync_gate(),
+        keyring,
+        device_name,
+        audit: Arc::new(state.audit_service().clone()),
+        events,
+    })
 }
 
 /// `None` outside the graphical application, and if the worker could not start.

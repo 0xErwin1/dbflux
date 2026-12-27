@@ -45,6 +45,18 @@ impl BannerBlock {
         self
     }
 
+    /// Draws the banner in `accent` instead of the variant's color.
+    pub fn with_accent(mut self, accent: gpui::Hsla) -> Self {
+        self.0 = self.0.with_accent(accent);
+        self
+    }
+
+    /// An element drawn right after the title, such as a "?".
+    pub fn with_title_adornment(mut self, adornment: impl IntoElement) -> Self {
+        self.0 = self.0.with_title_adornment(adornment);
+        self
+    }
+
     /// Replace the default leading icon.
     pub fn with_icon(mut self, icon: impl IntoElement) -> Self {
         self.0 = self.0.with_icon(icon);

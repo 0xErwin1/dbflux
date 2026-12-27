@@ -142,6 +142,8 @@ pub struct BannerBlock {
     pre_block: Option<SharedString>,
     actions: Option<AnyElement>,
     id: Option<ElementId>,
+    accent: Option<Hsla>,
+    title_adornment: Option<AnyElement>,
 }
 
 impl BannerBlock {
@@ -155,6 +157,8 @@ impl BannerBlock {
             pre_block: None,
             actions: None,
             id: None,
+            accent: None,
+            title_adornment: None,
         }
     }
 
@@ -163,6 +167,23 @@ impl BannerBlock {
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         self.id = Some(id.into());
         self
+    }
+
+    /// Draws the stripe, wash and default icon in `accent` instead of the
+    /// variant's color.
+    pub fn with_accent(mut self, accent: Hsla) -> Self {
+        self.accent = Some(accent);
+        self
+    }
+
+    /// An element drawn right after the title, such as a "?".
+    pub fn with_title_adornment(mut self, adornment: impl IntoElement) -> Self {
+        self.title_adornment = Some(adornment.into_any_element());
+        self
+    }
+
+    fn accent_color(&self, cx: &App) -> Hsla {
+        self.accent.unwrap_or_else(|| self.variant.accent(cx))
     }
 
     /// The leading icon shown when the caller does not supply one with
@@ -207,7 +228,7 @@ impl BannerBlock {
 
 impl RenderOnce for BannerBlock {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let accent = self.variant.accent(cx);
+        let accent = self.accent_color(cx);
         let theme = cx.theme();
         let text_color = theme.foreground;
         let title_color = ChromeColors::strong(theme);
@@ -245,7 +266,16 @@ impl RenderOnce for BannerBlock {
                         text_color
                     })
                     .when(is_multiline, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .child(self.title),
+                    .map(|el| match self.title_adornment {
+                        // Out of the row's height, so the banner does not grow.
+                        Some(adornment) => el
+                            .flex()
+                            .items_center()
+                            .gap(Spacing::SM)
+                            .child(self.title)
+                            .child(div().h_0().flex().items_center().child(adornment)),
+                        None => el.child(self.title),
+                    }),
             )
             .when_some(self.body, |el, body| {
                 let body = match body {

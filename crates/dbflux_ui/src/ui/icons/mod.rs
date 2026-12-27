@@ -49,6 +49,7 @@ embedded_icons! {
     Info => "icons/ui/info.svg",
     CircleAlert => "icons/ui/circle-alert.svg",
     CircleCheck => "icons/ui/circle-check.svg",
+    CircleQuestionMark => "icons/ui/circle-question-mark.svg",
     CircleX => "icons/ui/circle-x.svg",
     CircleSlash => "icons/ui/circle-slash.svg",
     Check => "icons/ui/check.svg",

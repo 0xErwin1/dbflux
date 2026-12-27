@@ -320,6 +320,16 @@ impl SettingsCoordinator {
                 });
                 (ActiveSettingsSection::Snippets(section), vec![focus_sub])
             }
+            SettingsSectionId::Sync => {
+                let section = cx.new(|cx| SyncSection::new(app_state, window, cx));
+                let focus_sub = cx.subscribe(&section, |this, _, event: &SectionFocusEvent, cx| {
+                    if matches!(event, SectionFocusEvent::RequestFocusReturn) {
+                        this.pending_focus_return = true;
+                        cx.notify();
+                    }
+                });
+                (ActiveSettingsSection::Sync(section), vec![focus_sub])
+            }
             SettingsSectionId::Drivers => {
                 let section = cx.new(|cx| DriversSection::new(app_state, window, cx));
                 let focus_sub = cx.subscribe(&section, |this, _, event: &SectionFocusEvent, cx| {

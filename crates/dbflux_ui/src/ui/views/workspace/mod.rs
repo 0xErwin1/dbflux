@@ -52,6 +52,7 @@ use crate::ui::overlays::sql_preview_modal::SqlPreviewModal;
 use crate::ui::overlays::sso_wizard::{SsoWizard, SsoWizardEvent};
 #[cfg(feature = "mcp")]
 use crate::ui::views::status_bar::OpenApprovalsRequested;
+use crate::ui::views::status_bar::OpenSyncRequested;
 use crate::ui::views::status_bar::{StatusBar, ToggleTasksPanel};
 use crate::ui::views::tasks_panel::{CollapseTasksPanel, TasksPanel};
 use dbflux_components::icons::DriverIconTone;
@@ -963,6 +964,11 @@ impl Workspace {
 
         cx.subscribe(&status_bar, |this, _, _: &ToggleTasksPanel, cx| {
             this.toggle_tasks_panel(cx);
+        })
+        .detach();
+
+        cx.subscribe(&status_bar, |this, _, _: &OpenSyncRequested, cx| {
+            this.open_sync_settings(cx);
         })
         .detach();
 

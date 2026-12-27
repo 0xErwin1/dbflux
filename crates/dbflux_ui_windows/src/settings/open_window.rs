@@ -64,6 +64,35 @@ pub fn open_settings_at_ssh_host_keys(
     );
 }
 
+/// Opens the Settings window at Sync, or moves the open one there. `setup` is
+/// that of [`open_or_focus_settings`].
+pub fn open_settings_at_sync<S>(app_state: Entity<AppStateEntity>, cx: &mut App, setup: S)
+where
+    S: FnOnce(&Entity<SettingsCoordinator>, &mut App) + 'static,
+{
+    if let Some(handle) = app_state.read(cx).settings_window {
+        let shown = handle.update(cx, |root, window, cx| {
+            window.activate_window();
+
+            match root.view().clone().downcast::<SettingsCoordinator>() {
+                Ok(coordinator) => {
+                    coordinator.update(cx, |coordinator, cx| {
+                        coordinator.request_section_transition(SettingsSectionId::Sync, window, cx);
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+
+        if matches!(shown, Ok(true)) {
+            return;
+        }
+    }
+
+    open_or_focus_settings(app_state, Some(SettingsSectionId::Sync), cx, setup);
+}
+
 /// Opens the Settings window or focuses it if one is already open.
 ///
 /// When a window already exists, or is still being opened by an earlier call,
@@ -270,5 +299,30 @@ mod open_window_tests {
         cx.run_until_parked();
 
         assert_eq!(settings_windows(cx), 1, "a closed window is opened again");
+    }
+
+    #[gpui::test]
+    fn an_open_at_sync_moves_the_open_window_there(cx: &mut TestAppContext) {
+        let app_state = app_state(cx);
+        cx.update(|cx| open_or_focus_settings(app_state.clone(), None, cx, |_, _| {}));
+        cx.run_until_parked();
+
+        cx.update(|cx| super::open_settings_at_sync(app_state.clone(), cx, |_, _| {}));
+        cx.run_until_parked();
+
+        assert_eq!(settings_windows(cx), 1);
+        let handle = cx
+            .update(|cx| app_state.read(cx).settings_window)
+            .expect("the opened window is recorded");
+        let shown = cx.update(|cx| {
+            handle.read_with(cx, |root, cx| {
+                root.view()
+                    .clone()
+                    .downcast::<SettingsCoordinator>()
+                    .map(|settings| settings.read(cx).shown_section())
+                    .ok()
+            })
+        });
+        assert_eq!(shown.expect("open"), Some(super::SettingsSectionId::Sync));
     }
 }

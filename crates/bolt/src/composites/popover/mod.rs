@@ -66,6 +66,10 @@
 //!   [`HOVER_GRACE`] after the pointer has left both. The host reports the
 //!   anchor's hover with [`PopoverState::hover_anchor`]; once the surface is
 //!   open it follows the pointer itself.
+//! - **Pinning and help.** [`PopoverState::hover_without_focus`] makes the
+//!   hover leave the focus where it is, and [`PopoverState::toggle_pinned`] is
+//!   the click or Enter of a trigger that holds the surface open. [`Help`] is
+//!   the "?" built on both.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -73,8 +77,8 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     AbsoluteLength, Anchor, AnyElement, App, Bounds, Context, Div, ElementId, Entity, FocusHandle,
-    KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString, Size, Stateful, Window, anchored,
-    canvas, deferred, div, point, px,
+    KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString, Size, Stateful, WeakEntity,
+    Window, anchored, canvas, deferred, div, point, px,
 };
 
 use gpui_component::ActiveTheme;
@@ -205,6 +209,9 @@ struct HoverIntent {
     over_popover: bool,
     /// The grace timer is running.
     closing: bool,
+    /// Opening by hover leaves the focus where it is, and the anchor is a
+    /// trigger whose clicks are its own.
+    keeps_focus: bool,
 }
 
 impl HoverIntent {
@@ -214,6 +221,7 @@ impl HoverIntent {
             over_anchor: false,
             over_popover: false,
             closing: false,
+            keeps_focus: false,
         }
     }
 }
@@ -241,6 +249,8 @@ pub struct PopoverState {
     return_focus: Option<FocusHandle>,
     dismiss: Option<DismissHandler>,
     hover: HoverIntent,
+    /// Held open by [`PopoverState::toggle_pinned`], whatever the pointer does.
+    pinned: bool,
     /// Bumped by every timer the state schedules or cancels, so a timer that
     /// fires after its reason is gone runs nothing.
     generation: u64,
@@ -258,6 +268,7 @@ impl PopoverState {
             return_focus: None,
             dismiss: None,
             hover: HoverIntent::disabled(),
+            pinned: false,
             generation: 0,
         }
     }
@@ -268,6 +279,50 @@ impl PopoverState {
     pub fn hover_intent(mut self, enabled: bool) -> Self {
         self.hover.enabled = enabled;
         self
+    }
+
+    /// Opening by hover leaves the focus where it is, and a click on the anchor
+    /// is left to the trigger drawn there. Off by default.
+    pub fn hover_without_focus(mut self) -> Self {
+        self.hover.keeps_focus = true;
+        self
+    }
+
+    /// The state of a [`Help`]: it opens by hover without taking the focus, and
+    /// pinning it moves the focus to its button.
+    pub fn help(cx: &mut Context<Self>) -> Self {
+        let mut state = Self::new(cx).hover_intent(true).hover_without_focus();
+        state.initial_focus = Some(cx.focus_handle());
+        state
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// The click or Enter of a trigger: holds the surface open, taking the
+    /// focus as [`PopoverState::open`] does, or closes it if it is pinned.
+    pub fn toggle_pinned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pinned {
+            self.close(window, cx);
+            return;
+        }
+
+        self.pinned = true;
+        self.hover.closing = false;
+        self.cancel_timer();
+
+        if self.open {
+            self.take_focus(window, cx);
+            cx.notify();
+        } else {
+            self.show(true, window, cx);
+        }
+    }
+
+    /// The handle the surface opens for, if the host named one.
+    pub(crate) fn initial_focus(&self) -> Option<FocusHandle> {
+        self.initial_focus.clone()
     }
 
     /// Names the handle focus moves to when the surface opens (a field in its
@@ -325,6 +380,10 @@ impl PopoverState {
     /// Opens the surface at the anchor the host last set, or where the host
     /// renders it when it set none.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(true, window, cx);
+    }
+
+    fn show(&mut self, takes_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.open {
             return;
         }
@@ -332,6 +391,14 @@ impl PopoverState {
         self.open = true;
         self.hover.closing = false;
         self.generation = self.generation.wrapping_add(1);
+
+        if takes_focus {
+            self.take_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.return_focus = window.focused(cx);
 
         let target = self
@@ -339,7 +406,6 @@ impl PopoverState {
             .clone()
             .unwrap_or_else(|| self.focus.clone());
         target.focus(window, cx);
-        cx.notify();
     }
 
     /// Points the surface at `anchor` and opens it there.
@@ -375,6 +441,8 @@ impl PopoverState {
         }
 
         self.open = false;
+        self.pinned = false;
+        let anchor = self.anchor;
         self.frame = None;
         self.hover.over_popover = false;
         self.hover.closing = false;
@@ -383,7 +451,13 @@ impl PopoverState {
         // A hover-intent surface is usually dismissed while the pointer still
         // rests on the anchor that opened it. It waits for the pointer to leave
         // and come back rather than opening again on the spot.
-        self.hover.over_anchor = self.hover.enabled;
+        // A trigger can be dismissed from the keyboard with the pointer away,
+        // which would otherwise swallow its next hover.
+        self.hover.over_anchor = if self.hover.keeps_focus {
+            anchor.is_some_and(|anchor| anchor.contains(&window.mouse_position()))
+        } else {
+            self.hover.enabled
+        };
 
         self.restore_focus(window, cx);
 
@@ -483,7 +557,7 @@ impl PopoverState {
         if over_anchor || over_popover {
             self.hover.closing = false;
             self.cancel_timer();
-        } else if self.open && !self.hover.closing {
+        } else if self.open && !self.pinned && !self.hover.closing {
             self.hover.closing = true;
             self.schedule(HOVER_GRACE, TimedAction::Close, window, cx);
         }
@@ -544,9 +618,14 @@ impl PopoverState {
 
     fn run_timed(&mut self, action: TimedAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            TimedAction::Open if !self.open && self.hover.over_anchor => self.open(window, cx),
+            TimedAction::Open if !self.open && self.hover.over_anchor => {
+                self.show(!self.hover.keeps_focus, window, cx)
+            }
             TimedAction::Close
-                if self.open && !self.hover.over_anchor && !self.hover.over_popover =>
+                if self.open
+                    && !self.pinned
+                    && !self.hover.over_anchor
+                    && !self.hover.over_popover =>
             {
                 self.close(window, cx)
             }
@@ -630,10 +709,6 @@ impl Popover {
     }
 
     /// The frame itself, without the layer that places it.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
     fn into_frame(self, cx: &mut App) -> Stateful<Div> {
         let focus = self.state.read(cx).focus_handle();
 
@@ -670,20 +745,6 @@ impl Popover {
             .gap(PopoverMetrics::GAP)
             .text_color(crate::colors(cx).foreground)
             .track_focus(&focus)
-            .capture_key_down({
-                let state = self.state.downgrade();
-                move |event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
-                        return;
-                    }
-
-                    cx.stop_propagation();
-
-                    if let Some(state) = state.upgrade() {
-                        state.update(cx, |state, cx| state.close(window, cx));
-                    }
-                }
-            })
             .on_mouse_move({
                 let state = self.state.clone();
                 move |event, window, cx| {
@@ -750,40 +811,63 @@ impl Popover {
             );
         }
 
-        // A product's keymap binds Escape to one of its own actions while the
-        // field in the body has focus (a field's cancel) and while the shell
-        // does (a shell-wide cancel). A binding is dispatched before any key
-        // listener runs, so `capture_key_down` above never sees that Escape: the
-        // frame answers the product's cancel action instead, from where it sits
-        // on the dispatch path — inside every shell that would answer it, and
-        // outside anything the body opened of its own, which gets the cancel
-        // first and keeps the surface open.
-        if let Some(keys) = cx.try_global::<CommandSet>() {
-            let attach = keys.attach;
-            let state = self.state.downgrade();
-            let handler: KeyCommandHandler = Rc::new(move |action_id, window, cx| {
-                let cancels = cx
-                    .try_global::<CommandSet>()
-                    .and_then(|keys| keys.command(action_id))
-                    == Some(Command::Cancel);
+        answer_escape(frame, self.state.downgrade(), cx)
+    }
+}
 
-                if !cancels {
-                    return false;
-                }
+/// Closes the surface on Escape from where `element` sits.
+///
+/// A product's keymap binds Escape to one of its own actions while the field in
+/// the body has focus (a field's cancel) and while the shell does (a shell-wide
+/// cancel). A binding is dispatched before any key listener runs, so
+/// `capture_key_down` never sees that Escape: the element answers the product's
+/// cancel action instead, from where it sits on the dispatch path — inside every
+/// shell that would answer it, and outside anything the body opened of its own,
+/// which gets the cancel first and keeps the surface open.
+fn answer_escape(
+    element: Stateful<Div>,
+    state: WeakEntity<PopoverState>,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let element = element.capture_key_down({
+        let state = state.clone();
+        move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+                return;
+            }
 
-                let Some(state) = state.upgrade() else {
-                    return false;
-                };
+            cx.stop_propagation();
 
+            if let Some(state) = state.upgrade() {
                 state.update(cx, |state, cx| state.close(window, cx));
-                true
-            });
+            }
+        }
+    });
 
-            frame = attach(frame, handler);
+    let Some(keys) = cx.try_global::<CommandSet>() else {
+        return element;
+    };
+
+    let attach = keys.attach;
+    let handler: KeyCommandHandler = Rc::new(move |action_id, window, cx| {
+        let cancels = cx
+            .try_global::<CommandSet>()
+            .and_then(|keys| keys.command(action_id))
+            == Some(Command::Cancel);
+
+        if !cancels {
+            return false;
         }
 
-        frame
-    }
+        let Some(state) = state.upgrade() else {
+            return false;
+        };
+
+        state.update(cx, |state, cx| state.close(window, cx));
+        true
+    });
+
+    attach(element, handler)
 }
 
 impl RenderOnce for Popover {
@@ -798,6 +882,7 @@ impl RenderOnce for Popover {
         }
 
         let state = self.state.clone();
+        let trigger = state.read(cx).hover.keeps_focus.then_some(anchor).flatten();
         let id = self.id.clone();
         let viewport = window.viewport_size();
         let frame = self.into_frame(cx);
@@ -829,8 +914,13 @@ impl RenderOnce for Popover {
                     })
                     .on_click({
                         let state = state.clone();
-                        move |_event, window, cx| {
-                            state.update(cx, |state, cx| state.close(window, cx));
+                        move |event, window, cx| {
+                            let on_trigger =
+                                trigger.is_some_and(|bounds| bounds.contains(&event.position()));
+
+                            if !on_trigger {
+                                state.update(cx, |state, cx| state.close(window, cx));
+                            }
                         }
                     })
                     .on_mouse_down(MouseButton::Right, move |_event, window, cx| {
@@ -868,6 +958,10 @@ impl RenderOnce for Popover {
             .into_any_element()
     }
 }
+
+mod help;
+
+pub use help::Help;
 
 #[cfg(test)]
 mod tests;

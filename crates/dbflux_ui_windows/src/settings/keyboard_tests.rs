@@ -946,6 +946,96 @@ const SNIPPETS_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
         ],
     };
 
+/// The Sync section's clickable elements: J and K reach each one and Enter
+/// works it; Escape or a click elsewhere closes a pinned "?".
+pub(super) const SYNC_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
+    dbflux_ui_base::keyboard_coverage::SurfaceRegistry {
+        name: "settings sync",
+        contexts: &[ContextId::Settings, ContextId::FormNavigation],
+        entries: &[
+            (
+                "sync-create",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-join",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-recover",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-now",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-retry",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-check-again",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-view-audit",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-add-this-device",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-discard-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-continue-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-close-approval",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-revoke-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-add-device",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-kind-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-change-words",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-turn-off",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-title-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-offline-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-kinds-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-*-help-help-away",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
+            ),
+        ],
+    };
+
 /// Every section of the settings window. The tests above prove the
 /// navigation, section keys and form rings.
 #[gpui::test]
@@ -962,6 +1052,7 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
         SettingsSectionId::Audit,
         SettingsSectionId::Keybindings,
         SettingsSectionId::Snippets,
+        SettingsSectionId::Sync,
         SettingsSectionId::Updates,
         SettingsSectionId::Proxies,
         SettingsSectionId::SshTunnels,
@@ -989,6 +1080,7 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
 
         let checked = Coverage::new(SETTINGS)
             .with_surface(SNIPPETS_SURFACE)
+            .with_surface(SYNC_SURFACE)
             .assert_covered(&capture.frame(window));
         assert!(
             checked.iter().any(|id| id.starts_with("settings-nav-")),
