@@ -32,7 +32,7 @@ use crate::controls::{ButtonVariant, button_colors};
 use crate::density;
 use crate::icon::IconSource;
 use crate::keymap::{Command, CommandSet};
-use crate::primitives::{BadgeTone, Chamfer, Icon};
+use crate::primitives::{BadgeTone, Chamfer, Icon, floating_frame};
 use crate::selector::id_selector;
 use crate::tokens::{ChamferCut, ChromeColors, ChromeEdgeRole, Feedback, Fields, Heights, Spacing};
 
@@ -893,20 +893,19 @@ impl Dropdown {
             .track_scroll(&self.menu_scroll_handle)
             .children(items);
 
-        let menu = div()
+        let panel = div()
             .id("dropdown-menu")
             .debug_selector(move || menu_debug_selector.clone())
-            .relative()
             .min_w(self.trigger_width.get())
-            .shadow_lg()
             .occlude()
-            .on_mouse_down_out(cx.listener(Self::handle_mouse_down_out))
-            .child(
-                Chamfer::new(chrome.cut)
-                    .fill(theme.secondary)
-                    .border(chrome.edge.resolve(theme)),
-            )
-            .child(rows);
+            .on_mouse_down_out(cx.listener(Self::handle_mouse_down_out));
+        let menu = floating_frame(
+            panel,
+            chrome.cut,
+            theme.secondary,
+            chrome.edge.resolve(theme),
+        )
+        .child(rows);
 
         deferred(
             anchored()
