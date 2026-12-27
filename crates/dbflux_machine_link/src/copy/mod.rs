@@ -652,6 +652,10 @@ pub fn is_machine_path(path: &str) -> bool {
     path.trim().starts_with('/')
 }
 
+/// The code of a [`CopyOutcome::Refused`] for a copy that never left this
+/// computer; any other code is the machine's.
+pub const LINK_FAILURE: &str = "link";
+
 /// What the machine said to a copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyOutcome {
@@ -706,7 +710,7 @@ pub fn interpret_copy_failure(error: &LinkError) -> CopyOutcome {
             message: error.to_string(),
         },
         _ => CopyOutcome::Refused {
-            code: "link".to_string(),
+            code: LINK_FAILURE.to_string(),
             message: error.to_string(),
             file_kind: None,
         },

@@ -1297,6 +1297,43 @@ async fn a_copy_that_fails_while_writing_reports_its_failure() {
         "operator_copy_profile:failure".to_string(),
     ];
     assert_eq!(copy_trail(&harness).await, [pair.clone(), pair].concat());
+    let rows = harness.audit_rows().await;
+    let named = |action: &str| -> Vec<Option<String>> {
+        rows.iter()
+            .filter(|row| row.action.as_deref() == Some(action))
+            .map(|row| row.object_id.clone())
+            .collect()
+    };
+    assert_eq!(named("operator_copy_profile"), named(REQUEST_ACTION));
+}
+
+#[tokio::test]
+async fn a_copy_whose_aws_profile_cannot_be_placed_names_its_request() {
+    let Some(home) = isolated_home("a_copy_whose_aws_profile_cannot_be_placed_names_its_request")
+    else {
+        return;
+    };
+    seed_config(&home, "[default]\nregion = eu-west-1\n");
+    std::fs::set_permissions(config_path(&home), std::fs::Permissions::from_mode(0o444))
+        .expect("chmod");
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+
+    let reply = copy(&mut peer, dev_copy()).await;
+
+    assert_eq!(reply["code"], "internal", "{reply}");
+    let rows = harness.audit_rows().await;
+    let copies: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.action
+                .as_deref()
+                .is_some_and(|action| action.starts_with("operator_copy_profile"))
+        })
+        .map(|row| row.object_id.clone())
+        .collect();
+    assert_eq!(copies.len(), 2, "{rows:?}");
+    assert_eq!(copies[0], copies[1]);
 }
 
 #[tokio::test]

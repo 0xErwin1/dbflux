@@ -1039,6 +1039,39 @@ fn a_sent_copy_with_no_reply_says_the_machine_may_have_it(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_copy_the_machine_refused_is_not_reported_as_unsent(cx: &mut TestAppContext) {
+    show_toasts(cx);
+    let (opened, window) = open_dialog(
+        cx,
+        postgres("db.example.com"),
+        StoreState::Unlocked,
+        copied(),
+    );
+
+    opened.dialog.update(window, |dialog, cx| {
+        let destination = dialog.selected_destination(cx).expect("a destination");
+        let travelled = Travelled {
+            password: true,
+            tunnel: false,
+            proxy: false,
+            files: false,
+            auth_profile: None,
+        };
+        let outcome = dbflux_machine_link::CopyOutcome::Refused {
+            code: "internal".to_string(),
+            message: "the profile could not be saved".to_string(),
+            file_kind: None,
+        };
+        dialog.finish_copy(&destination, "shop-pg", "shop-pg", travelled, outcome, cx);
+    });
+
+    assert_eq!(
+        toast_title(window),
+        Some(dbflux_i18n::t!("machines.copy.result.audit_title"))
+    );
+}
+
+#[gpui::test]
 fn a_copy_that_never_left_says_it_was_not_sent(cx: &mut TestAppContext) {
     show_toasts(cx);
     let (opened, window) = open_dialog(

@@ -206,28 +206,26 @@ impl OperatorServer {
             Some(auth) => match auth.place(&self.state, &mut normalized).await {
                 Ok(placed) => Some(placed),
                 Err(reason) => {
-                    return Err(self
-                        .refuse_copy(uid, source_id, error_code::INTERNAL, reason)
-                        .await);
+                    let failure = ChannelError::new(error_code::INTERNAL, reason);
+                    let new_id = normalized.profile.id.to_string();
+                    self.audit_failed_copy(uid, source_id, Some(&new_id), &failure)
+                        .await;
+                    return Err(failure);
                 }
             },
         };
         let publication = match self.publish_copy(uid, source_id, &normalized).await {
             Ok(publication) => publication,
             Err(mut failure) => {
+                let profile_id = normalized.profile.id.to_string();
                 if let Some(placed) = placed {
                     let cleanup = placed.undo().await;
-                    let profile_id = normalized.profile.id.to_string();
                     self.audit_residue(uid, source_id, &profile_id, &failure.message, &cleanup)
                         .await;
                     failure.message = copy_failure_message(&failure.message, &cleanup, &profile_id);
                 }
-                audit::write(
-                    &self.state,
-                    audit::copy_refused_event(uid, source_id, failure.code, &failure.message),
-                    "unable to record the failed copy",
-                )
-                .await;
+                self.audit_failed_copy(uid, source_id, Some(&profile_id), &failure)
+                    .await;
                 return Err(failure);
             }
         };
@@ -322,13 +320,26 @@ impl OperatorServer {
         code: &'static str,
         reason: String,
     ) -> ChannelError {
+        let refusal = ChannelError::new(code, reason);
+        self.audit_failed_copy(uid, source_id, None, &refusal).await;
+        refusal
+    }
+
+    /// Records a copy that ended in `failure`. `new_id` is the id its request
+    /// row names; a refusal by validation has no such row.
+    async fn audit_failed_copy(
+        &self,
+        uid: u32,
+        source_id: &str,
+        new_id: Option<&str>,
+        failure: &ChannelError,
+    ) {
         audit::write(
             &self.state,
-            audit::copy_refused_event(uid, source_id, code, &reason),
-            "unable to record the refused copy",
+            audit::copy_refused_event(uid, source_id, new_id, failure.code, &failure.message),
+            "unable to record the failed copy",
         )
         .await;
-        ChannelError::new(code, reason)
     }
 
     fn require_unlocked_store(&self) -> Result<(), ChannelError> {

@@ -23,8 +23,8 @@ use dbflux_components::controls::{InputEvent, InputState};
 use dbflux_components::modals::ModalFocus;
 use dbflux_ipc::daemon_socket::{CarriedAuthProfile, error_code};
 use dbflux_machine_link::{
-    CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, LinkState, build_copy_op,
-    build_copy_op_with_auth_profile, interpret_copy_failure, interpret_copy_reply,
+    CopyBuildError, CopyOutcome, CopyPreview, CopySecrets, CopySource, LINK_FAILURE, LinkState,
+    build_copy_op, build_copy_op_with_auth_profile, interpret_copy_failure, interpret_copy_reply,
 };
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::toast::Toast;
@@ -69,6 +69,16 @@ fn copied_toast(source_name: &str, machine: &str, name: &str, body: Option<Strin
     match body {
         Some(body) => toast.body(body),
         None => toast,
+    }
+}
+
+/// A copy the machine answered did leave, so only the link's own failure says
+/// it did not.
+fn refused_title(code: &str) -> String {
+    if code == LINK_FAILURE {
+        dbflux_i18n::t!("machines.copy.result.not_sent")
+    } else {
+        dbflux_i18n::t!("machines.copy.result.audit_title")
     }
 }
 
@@ -359,7 +369,7 @@ impl CopyConnectionDialog {
                 Ok(Ok(reply)) => interpret_copy_reply(&reply),
                 Ok(Err(error)) => interpret_copy_failure(&error),
                 Err(error) => CopyOutcome::Refused {
-                    code: "link".to_string(),
+                    code: LINK_FAILURE.to_string(),
                     message: error.to_string(),
                     file_kind: None,
                 },
@@ -479,11 +489,8 @@ impl CopyConnectionDialog {
             }
             CopyOutcome::Refused { code, message, .. } => {
                 report_error(
-                    UserFacingError::new(
-                        ErrorKind::Network,
-                        dbflux_i18n::t!("machines.copy.result.not_sent"),
-                    )
-                    .with_cause(format!("{code}: {message}")),
+                    UserFacingError::new(ErrorKind::Network, refused_title(&code))
+                        .with_cause(format!("{code}: {message}")),
                     cx,
                 );
             }
