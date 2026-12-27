@@ -131,6 +131,9 @@ pub enum OperatorCapability {
     /// code. The result arrives as an `sso_login_finished` event, so a
     /// connection also declares [`OperatorCapability::PushEvents`].
     SsoLogin,
+    /// A connect that needs a login is answered with `login_required`, which
+    /// names the auth profile, instead of an `error` with that code.
+    LoginRequired,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -140,7 +143,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 17] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 18] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -158,6 +161,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 17] = [
     OperatorCapability::ProxyCa,
     OperatorCapability::CopyAuthProfile,
     OperatorCapability::SsoLogin,
+    OperatorCapability::LoginRequired,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -1133,6 +1137,17 @@ pub enum OperatorReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_kind: Option<dbflux_core::CarriedFileKind>,
     },
+    /// A connect that needs a login (`login_required`), sent instead of an
+    /// `error` reply to a client that declared
+    /// [`OperatorCapability::LoginRequired`], so that no existing `error`
+    /// shape grows.
+    LoginRequired {
+        code: String,
+        message: String,
+        /// The auth profile whose session needs the login, the name
+        /// `start_sso_login` takes.
+        auth_profile: String,
+    },
     /// An unlock the daemon did not accept (`wrong_passphrase` or
     /// `unlock_throttled`), sent instead of an `error` reply to a client that
     /// declared [`OperatorCapability::StoreStatus`]. It is a reply of its own
@@ -1186,6 +1201,23 @@ impl OperatorResponse {
                 message: message.into(),
                 confirmation: None,
                 file_kind: Some(file_kind),
+            },
+        }
+    }
+
+    /// A connect refused for want of a login, for a client that declared
+    /// [`OperatorCapability::LoginRequired`].
+    pub fn login_required(
+        id: u64,
+        message: impl Into<String>,
+        auth_profile: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::LoginRequired {
+                code: error_code::LOGIN_REQUIRED.to_string(),
+                message: message.into(),
+                auth_profile: auth_profile.into(),
             },
         }
     }
@@ -1346,6 +1378,9 @@ pub mod error_code {
     pub const AWS_CLI_MISSING: &str = "aws_cli_missing";
     /// The login ended before the daemon had a verification URL to hand out.
     pub const SSO_LOGIN_FAILED: &str = "sso_login_failed";
+    /// The connection's auth profile has no session the daemon can use; the
+    /// operator has to sign in. The reply names the profile.
+    pub const LOGIN_REQUIRED: &str = "login_required";
     pub const INTERNAL: &str = "internal";
 }
 

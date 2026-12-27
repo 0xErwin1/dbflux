@@ -22,7 +22,7 @@ use dbflux_ipc::daemon_socket::{RowEstimate, RowSample, error_code};
 
 use super::{unavailable_estimate, unavailable_sample};
 use crate::operator::OperatorServer;
-use crate::operator::connect::connect_profile;
+use crate::operator::connect::{AuthWait, connect_profile};
 
 /// How many rows a sample holds.
 const SAMPLE_ROWS: usize = 5;
@@ -193,11 +193,13 @@ impl OperatorServer {
             return Preview::unavailable(reason);
         }
 
+        let auth_wait = AuthWait::default();
         let connect = connect_profile(
             &self.state,
             &self.store,
             profile,
             "operator-approval-preview",
+            &auth_wait,
         );
         let (connection, lease) = match tokio::time::timeout(PREVIEW_TIMEOUT, connect).await {
             Ok(Ok(opened)) => opened,

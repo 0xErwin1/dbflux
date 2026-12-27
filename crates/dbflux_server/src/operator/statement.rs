@@ -114,7 +114,7 @@ impl OperatorServer {
             move |prepared: Result<Prepared, ChannelError>| async move {
                 match prepared {
                     Ok(prepared) => server.dispatch_statement(identity, id, prepared).await,
-                    Err(failure) => failure.into_response(id).into(),
+                    Err(failure) => failure.into_response_for(id, features).into(),
                 }
             },
         )
@@ -211,7 +211,7 @@ impl OperatorServer {
                     )
                     .await;
                 Answered {
-                    response: failure.into_response(id),
+                    response: failure.into_response_for(id, features),
                     audit_unavailable,
                 }
             }

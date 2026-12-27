@@ -720,6 +720,8 @@ pub(super) struct ProfileSetup {
     pub(super) aws: bool,
     /// How long an AWS SSO login waits for its code, when not the daemon's own.
     pub(super) sso_login_lifetime: Option<Duration>,
+    /// An auth provider that replaces the daemon's one with the same id.
+    pub(super) auth_provider: Option<Arc<dyn dbflux_core::auth::DynAuthProvider>>,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -782,6 +784,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "profile_admin",
     "copy_auth_profile",
     "sso_login",
+    "login_required",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -992,6 +995,10 @@ impl Harness {
             }
         }
 
+        if let Some(provider) = setup.auth_provider {
+            auth_providers.insert(provider.provider_id().to_string(), provider);
+        }
+
         let mut state = ServerState {
             client_id: "operator-test".to_string(),
             runtime: Arc::new(RwLock::new(runtime)),
@@ -1173,13 +1180,16 @@ pub(super) struct Peer {
     pub(super) hello: Value,
     /// Frames read while waiting for another answer, kept for their own.
     unclaimed: Vec<Value>,
+    /// The daemon's task for this connection, for a test that hands it to the
+    /// server as the accept loop does, so a shutdown stops it.
+    pub(super) serving: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Peer {
     async fn connect(server: &Arc<OperatorServer>, uid: u32, capabilities: &[&str]) -> Self {
         let (client, daemon) = UnixStream::pair().expect("socket pair");
         let serving = Arc::clone(server);
-        tokio::spawn(async move {
+        let serving = tokio::spawn(async move {
             serving
                 .serve_connection(daemon, uid, fresh_connection_id())
                 .await;
@@ -1193,6 +1203,7 @@ impl Peer {
             nonce: String::new(),
             hello: Value::Null,
             unclaimed: Vec::new(),
+            serving: Some(serving),
         };
         let hello = json!({
             "id": 1,

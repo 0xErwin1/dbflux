@@ -395,6 +395,16 @@ pub async fn resolve_pipeline_values(
     Ok(resolved)
 }
 
+/// Authenticates and resolves every value ref, without opening access: for a
+/// caller that plans the hop to the resolved address itself.
+pub async fn resolve_pipeline_secrets(
+    mut input: PipelineInput,
+    state_tx: &StateSender,
+) -> Result<(ConnectionProfile, Option<SecretString>), PipelineError> {
+    let (_, resolved, password) = run_value_stages(&mut input, state_tx, None).await?;
+    Ok((resolved, password))
+}
+
 // ---------------------------------------------------------------------------
 // Auth stage
 // ---------------------------------------------------------------------------

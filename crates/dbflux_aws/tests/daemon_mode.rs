@@ -583,3 +583,50 @@ fn the_desktop_still_treats_an_expired_renewable_token_as_expired() {
     // The pipeline starts the interactive login for `Expired`.
     assert!(matches!(state, AuthSessionState::Expired), "{state:?}");
 }
+
+#[test]
+fn value_providers_register_from_inside_a_runtime() {
+    isolated("value_providers_register_from_inside_a_runtime", CLEAN, &[]);
+    if !in_child() {
+        return;
+    }
+    enter_daemon_mode();
+
+    runtime().block_on(async {
+        let mut resolver =
+            CompositeValueResolver::new(Arc::new(ValueCache::new(Duration::from_secs(1))));
+        AwsSharedCredentialsAuthProvider::new()
+            .register_value_providers(
+                &profile("aws-shared-credentials", "clean"),
+                None,
+                &mut resolver,
+            )
+            .expect("the value sources load");
+    });
+}
+
+const SIGNED_OUT: &str = "[profile team]\nsso_session = corp\nsso_account_id = 111122223333\n\
+    sso_role_name = Reader\nregion = us-east-1\n[sso-session corp]\nsso_region = us-east-1\n\
+    sso_start_url = https://fake-org.awsapps.com/start\n";
+
+#[test]
+fn credentials_without_a_token_file_need_a_login_in_a_daemon() {
+    isolated(
+        "credentials_without_a_token_file_need_a_login_in_a_daemon",
+        SIGNED_OUT,
+        &[],
+    );
+    if !in_child() {
+        return;
+    }
+    enter_daemon_mode();
+
+    let result = runtime()
+        .block_on(AwsSsoAuthProvider::new().resolve_credentials(&profile("aws-sso", "team")));
+
+    assert!(
+        matches!(&result, Err(DbError::LoginRequired { profile_name }) if profile_name == "team"),
+        "{:?}",
+        result.err()
+    );
+}

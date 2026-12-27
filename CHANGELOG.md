@@ -19,6 +19,8 @@ All notable changes to DBFlux will be documented in this file.
 - In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked
 - **Copy to machine…** no longer says a copy was not sent when it was sent and no reply came back. It says the machine may have copied the connection
 - In the headless server, a connection whose AWS SSO session is missing or cannot be renewed now fails at once, saying which auth profile needs the operator to sign in. An `sso_session` profile whose access token expired is renewed when its cache allows it, instead of being refused
+- Opening a connection on a linked machine that uses an AWS SSO auth profile now checks that profile with the session the server's user holds, and says when a sign-in is needed and for which profile. A connection that also reads a value from a secret or parameter source no longer crashes the request
+- A linked machine no longer connects a profile that uses managed access (SSM) by going straight to the database; it refuses it until the server can open the tunnel
 - Importing connections now applies the auth profile you pick for a required reference. A disabled or missing profile is reported and nothing is bound
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
 - Menus and dropdown lists no longer show a square shadow behind their cut corners, and their border now follows the cuts

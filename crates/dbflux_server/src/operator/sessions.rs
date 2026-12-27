@@ -13,7 +13,7 @@ use dbflux_ipc::daemon_socket::error_code;
 use dbflux_mcp_server::state::ServerState;
 use uuid::Uuid;
 
-use super::connect::connect_profile;
+use super::connect::{AuthWait, connect_profile};
 use super::limits::{MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID};
 use super::{ChannelError, ConnectionIdentity, OperatorServer, lock_or_recover};
 
@@ -27,6 +27,7 @@ pub(super) struct OperatorSession {
     /// The operator uid that opened it, for the per-uid session cap.
     pub(super) uid: u32,
     pub(super) connection: tokio::sync::Mutex<Option<Arc<dyn Connection>>>,
+    pub(super) auth_wait: AuthWait,
     /// What the connection needs alive besides itself: the forwarding port of
     /// a relaxed hop. It goes with the session.
     pub(super) lease: std::sync::Mutex<Option<Arc<dyn StreamDialer>>>,
@@ -104,6 +105,7 @@ impl OperatorServer {
             owner: identity.connection_id,
             uid: identity.uid,
             connection: tokio::sync::Mutex::new(None),
+            auth_wait: AuthWait::default(),
             lease: std::sync::Mutex::new(None),
             in_flight: AtomicUsize::new(0),
             cursors: std::sync::Mutex::new(Default::default()),
@@ -138,6 +140,9 @@ impl OperatorServer {
         session_id: &str,
     ) -> Result<String, ChannelError> {
         let session = self.session_of(connection_id, session_id)?;
+        if session.auth_wait.cancel() {
+            return Ok("requested".to_string());
+        }
         // What a cancel names is the statement's own state — idle, starting,
         // dispatched — never the connection slot's population: a session that
         // finished its statement but kept its connection is idle.
@@ -165,6 +170,20 @@ impl OperatorServer {
             // Running, but still before its first connection: starting.
             None => Ok("starting".to_string()),
         }
+    }
+
+    /// Whether an operation on the session may have to wait on AWS before it
+    /// can run: its connection is not open and its profile has an auth profile.
+    pub(super) async fn may_wait_on_auth(&self, connection_id: u64, session_id: &str) -> bool {
+        let Ok(session) = self.session_of(connection_id, session_id) else {
+            return false;
+        };
+        if matches!(session.connection.try_lock(), Ok(slot) if slot.is_some()) {
+            return false;
+        }
+        self.profile_of_session(&session)
+            .await
+            .is_ok_and(|profile| profile.auth_profile_id.is_some())
     }
 
     pub(super) async fn close_session(
@@ -286,8 +305,14 @@ impl OperatorServer {
         refuse_unavailable_egress(&self.state, profile, self.egress_mode)?;
         refuse_hop_egress(&self.state, profile, self.egress_mode)?;
         let requester = super::audit::operator_actor(session.uid);
-        let (connection, lease) =
-            connect_profile(&self.state, &self.store, profile, &requester).await?;
+        let (connection, lease) = connect_profile(
+            &self.state,
+            &self.store,
+            profile,
+            &requester,
+            &session.auth_wait,
+        )
+        .await?;
         *session
             .lease
             .lock()
@@ -358,6 +383,8 @@ fn refuse_hop_egress(
 }
 
 pub(super) async fn close_session_connection(session: Arc<OperatorSession>) {
+    // A connect waiting on AWS holds the connection slot.
+    session.auth_wait.close();
     // A statement still holding the slot keeps the connection: its drop is
     // what closes it, and waiting on the lock here would hold the teardown
     // hostage to the same blocking driver call the statement is parked on.

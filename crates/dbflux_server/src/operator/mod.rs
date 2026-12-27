@@ -127,6 +127,7 @@ struct ClientFeatures {
     profile_admin: bool,
     copy_auth_profile: bool,
     sso_login: bool,
+    login_required: bool,
 }
 
 impl ClientFeatures {
@@ -143,6 +144,7 @@ impl ClientFeatures {
             profile_admin: capabilities.contains(&OperatorCapability::ProfileAdmin),
             copy_auth_profile: capabilities.contains(&OperatorCapability::CopyAuthProfile),
             sso_login: capabilities.contains(&OperatorCapability::SsoLogin),
+            login_required: capabilities.contains(&OperatorCapability::LoginRequired),
         }
     }
 }
@@ -159,6 +161,8 @@ struct ChannelError {
     unlock_hints: Option<Box<UnlockHints>>,
     /// The file of a copied connection the refusal is about.
     file_kind: Option<dbflux_core::CarriedFileKind>,
+    /// The auth profile a `login_required` refusal is about.
+    auth_profile: Option<String>,
 }
 
 /// What a refused unlock tells a client that declared `store_status`.
@@ -176,6 +180,17 @@ impl ChannelError {
             confirmation: None,
             unlock_hints: None,
             file_kind: None,
+            auth_profile: None,
+        }
+    }
+
+    fn login_required(auth_profile: String, message: impl Into<String>) -> Self {
+        Self {
+            auth_profile: Some(auth_profile),
+            ..Self::new(
+                dbflux_ipc::daemon_socket::error_code::LOGIN_REQUIRED,
+                message,
+            )
         }
     }
 
@@ -202,8 +217,15 @@ impl ChannelError {
 
     /// The reply that carries this refusal for request `id`, to a client with
     /// `features`: a refused unlock reaches one that declared `store_status`
-    /// with its hints, and every other client with the error it always got.
+    /// with its hints, a missing login reaches one that declared
+    /// `login_required` with the auth profile, and every other client gets an
+    /// `error` with the refusal's code.
     fn into_response_for(self, id: u64, features: ClientFeatures) -> OperatorResponse {
+        if features.login_required
+            && let Some(auth_profile) = self.auth_profile
+        {
+            return OperatorResponse::login_required(id, self.message, auth_profile);
+        }
         match self.unlock_hints {
             Some(hints) if features.store_status => OperatorResponse::unlock_refused(
                 id,

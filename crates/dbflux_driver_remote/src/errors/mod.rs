@@ -53,6 +53,13 @@ pub(crate) fn transport_error(machine: &str, error: TransportError) -> DbError {
     }
 }
 
+/// The error a `login_required` reply becomes.
+pub(crate) fn login_required(auth_profile: &str) -> DbError {
+    DbError::LoginRequired {
+        profile_name: sanitize(auth_profile),
+    }
+}
+
 /// The error a server error reply becomes. `message` is the server's own text.
 pub(crate) fn server_error(machine: &str, code: &str, message: &str) -> DbError {
     let message = sanitize(message);
@@ -130,9 +137,9 @@ pub(crate) fn server_error(machine: &str, code: &str, message: &str) -> DbError 
         error_code::DRIVER_UNAVAILABLE => DbError::NotSupported(format!(
             "{machine} cannot run this profile's driver: {message}"
         )),
-        error_code::CONNECT_FAILED => DbError::ConnectionFailed(detail(format!(
-            "{machine} could not reach the database: {message}"
-        ))),
+        error_code::CONNECT_FAILED => {
+            DbError::ConnectionFailed(detail(format!("{machine} could not connect: {message}")))
+        }
         error_code::OBJECT_NOT_FOUND => DbError::ObjectNotFound(detail(message)),
         error_code::NOT_SUPPORTED => DbError::NotSupported(message),
         error_code::INVALID_REQUEST => DbError::QueryFailed(detail(message)),
