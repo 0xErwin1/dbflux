@@ -460,7 +460,7 @@ The signature shape is a 45° cut on the **top-left and bottom-right** corners (
 Rules:
 
 - **Controls and surfaces are cut; data never is.** Grid cells, rows, list items, code editors and charts keep square edges.
-- **Borders run on the straight edges only.** `Chamfer::border` paints a 1 px inset line on the four straight sides; the diagonals stay borderless. A focus ring and an island's hairline are the strokes that follow the diagonals.
+- **Borders run on the straight edges only.** `Chamfer::border` paints a 1 px inset line on the four straight sides; the diagonals stay borderless. A focus ring, an island's hairline and the edge of floating chrome (`primitives::floating_frame`: menus, dropdown lists, popovers) are the strokes that follow the diagonals. `floating_frame` also shapes the large shadow to the cut: GPUI shadows are rectangular, so a plain `.shadow_lg()` shows through the cut corners.
 - Radii stay 0 in Default density. Compact keeps its 2–3 px radii for non-chamfered gpui-component widgets; the cut does not change with density.
 
 ### Using `Chamfer` in code

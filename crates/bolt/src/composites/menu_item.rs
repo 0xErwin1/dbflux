@@ -3,7 +3,7 @@ use gpui::*;
 use gpui_component::{ActiveTheme, IconName};
 
 use crate::icon::IconSource;
-use crate::primitives::{Chamfer, ChamferRing, Icon, key_label};
+use crate::primitives::{Chamfer, ChamferRing, Icon, floating_frame, key_label};
 use crate::tokens::{
     Borders, ChamferCut, ChromeColorSlot, ChromeColors, ChromeEdgeRole, KbdMetrics, MenuMetrics,
 };
@@ -500,23 +500,23 @@ pub fn menu_frame(cx: &App) -> Div {
     let theme = cx.theme();
     let chrome = inspect_menu_chrome();
 
-    div()
-        .relative()
+    let panel = div()
         .flex()
         .flex_col()
         .py(MenuMetrics::PADDING_Y)
-        .shadow_lg()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, |_, _, cx| {
             cx.stop_propagation();
-        })
-        .child(
-            Chamfer::new(chrome.cut)
-                .fill(chrome.container_background.resolve(theme))
-                .border(chrome.container_edge.resolve(theme)),
-        )
+        });
+
+    floating_frame(
+        panel,
+        chrome.cut,
+        chrome.container_background.resolve(theme),
+        chrome.container_edge.resolve(theme),
+    )
 }
 
 /// Render the popup panel container for a menu.

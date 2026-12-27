@@ -7,6 +7,7 @@ mod code_view;
 mod divider;
 mod field_well;
 mod file_picker;
+mod floating_frame;
 mod focus_ring;
 mod icon;
 mod kbd;
@@ -34,6 +35,7 @@ pub(crate) use code_view::{CodeLine, split_lines, split_runs};
 pub use divider::{DividerTone, divider, hdivider, vdivider};
 pub use field_well::{FieldWell, FieldWellInspection, inspect_field_well};
 pub use file_picker::{FilePicker, file_picker_label};
+pub use floating_frame::floating_frame;
 pub use focus_ring::{
     FOCUS_MARKER_SELECTOR, FOCUS_RING_SELECTOR, FocusShape, WhenFocusVisible, focus_ring,
     focus_underline, focus_visible, is_focus_visible, is_keyboard_modality,

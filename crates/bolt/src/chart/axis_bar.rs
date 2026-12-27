@@ -26,7 +26,7 @@ use gpui::{
 
 use crate::data::ColumnKind;
 use crate::icon::IconSource;
-use crate::primitives::{Chamfer, Icon};
+use crate::primitives::{Chamfer, Icon, floating_frame};
 use crate::semantic::ChartColors;
 use crate::tokens::{AxisBarMetrics, ChamferCut, ChartGeometry, Fields, FontSizes};
 
@@ -823,23 +823,23 @@ fn picker_container(
     rows: Vec<AnyElement>,
     colors: &ChartColors,
 ) -> impl IntoElement {
-    div()
+    let panel = div()
         .id(id.into())
-        .relative()
         .flex()
         .flex_col()
         .min_w(ChartGeometry::DROPDOWN_PANEL)
         .max_h(Fields::MENU_MAX_HEIGHT)
         .overflow_y_scroll()
         .py(Fields::MENU_PADDING_Y)
-        .shadow_lg()
-        .occlude()
-        .child(
-            Chamfer::new(ChamferCut::OVERLAY)
-                .fill(colors.pill_bg)
-                .border(colors.pill_border),
-        )
-        .children(rows)
+        .occlude();
+
+    floating_frame(
+        panel,
+        ChamferCut::OVERLAY,
+        colors.pill_bg,
+        colors.pill_border,
+    )
+    .children(rows)
 }
 
 // ---------------------------------------------------------------------------

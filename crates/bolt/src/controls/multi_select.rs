@@ -10,7 +10,7 @@ use std::rc::Rc;
 use crate::controls::{Checkbox, DropdownItem};
 use crate::icon::IconSource;
 use crate::keymap::{Command, CommandSet, KeyCommandHandler};
-use crate::primitives::{Chamfer, ChamferRing, Icon};
+use crate::primitives::{Chamfer, ChamferRing, Icon, floating_frame};
 use crate::strings;
 use crate::tokens::{ChamferCut, ChromeColors, Fields, FontSizes, Heights, Spacing};
 
@@ -347,10 +347,6 @@ impl MultiSelect {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
     fn render_menu(&self, cx: &Context<Self>) -> gpui::AnyElement {
         if !self.open || self.items.is_empty() {
             return div().into_any_element();
@@ -437,21 +433,15 @@ impl MultiSelect {
             .children(items)
             .children(clear_row);
 
-        let menu = div()
+        let panel = div()
             .id("ms-menu")
-            .relative()
             .min_w_full()
             .font_family(crate::fonts::ui_family(cx))
             .text_size(FontSizes::BASE)
-            .shadow_lg()
             .occlude()
-            .on_mouse_down_out(cx.listener(Self::handle_mouse_down_out))
-            .child(
-                Chamfer::new(ChamferCut::OVERLAY)
-                    .fill(theme.secondary)
-                    .border(theme.input),
-            )
-            .child(rows);
+            .on_mouse_down_out(cx.listener(Self::handle_mouse_down_out));
+        let menu =
+            floating_frame(panel, ChamferCut::OVERLAY, theme.secondary, theme.input).child(rows);
 
         deferred(
             anchored()
