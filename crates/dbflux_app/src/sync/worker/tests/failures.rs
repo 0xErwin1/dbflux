@@ -280,6 +280,7 @@ fn a_copy_that_changed_under_the_replica_is_opened_again() {
 
     rig.sync_now();
     assert_eq!(rig.queries(), ["select 1"]);
+    assert_eq!(rig.gate().closes(QUERY), Some(GateReason::Offline));
     rig.advance(secs(5));
 
     assert_eq!(rig.status(), Status::UpToDate);

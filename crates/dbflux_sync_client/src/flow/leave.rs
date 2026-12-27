@@ -228,16 +228,25 @@ impl Unfinished {
 impl Leaving {
     /// Saves what the person has to be told of the revocation that
     /// [`revoked`] found, with what is about to be deleted by kind. Call it
-    /// before anything is deleted. `false` if it was saved before: that one
-    /// stays, as its counts were taken before the deletion.
+    /// before anything is deleted, all of it at once. `false` if it was saved
+    /// before: its counts change only if there is still something to delete,
+    /// which says that the first deletion was not done.
     pub fn tell_revoked(&self, deleted: BTreeMap<CollectionName, u64>) -> Result<bool, FlowError> {
         let member = self.member;
         let mut new = false;
         self.host.update_member(member, |saved| {
-            new = !saved.notices.iter().any(|notice| {
-                matches!(notice, Notice::Revoked { device_id, .. } if *device_id == member.device_id)
+            let told = saved.notices.iter_mut().find_map(|notice| match notice {
+                Notice::Revoked {
+                    device_id, deleted, ..
+                } if *device_id == member.device_id => Some(deleted),
+                _ => None,
             });
-            if new {
+            new = told.is_none();
+            if let Some(told) = told {
+                if deleted.values().any(|count| *count > 0) {
+                    *told = deleted;
+                }
+            } else {
                 saved.tell(Notice::Revoked {
                     account_id: member.account_id,
                     device_id: member.device_id,

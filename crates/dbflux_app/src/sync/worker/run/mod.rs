@@ -15,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-use dbflux_storage::{ChangeTracking, PendingChange, StorageRuntime};
+use dbflux_storage::{ChangeTracking, GateReason, PendingChange, StorageRuntime};
 use dbflux_sync::SyncStore;
 use dbflux_sync_client::Client;
 
@@ -234,6 +234,7 @@ impl Runner {
                 self.audit_once(Status::ServerError(status), &fault.detail);
             }
             Failure::Reopen => {
+                self.close_gate(GateReason::Offline);
                 self.account = None;
                 self.schedule.failed(now, None);
             }

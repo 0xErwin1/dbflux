@@ -136,10 +136,17 @@ impl Worker {
     /// Returns once the thread has nothing due.
     #[cfg(test)]
     fn settle(&self) {
+        let bound = Duration::from_secs(120);
         let (settling, settled) = mpsc::channel();
-        if self.queue.send(Message::Settle(settling)).is_ok() {
-            let waited = settled.recv_timeout(Duration::from_secs(120));
+        let sent = self.queue.send(Message::Settle(settling)).is_ok();
+        if sent {
+            let waited = settled.recv_timeout(bound);
             assert_ne!(waited, Err(RecvTimeoutError::Timeout), "never settled");
+        }
+        // The state may show a crash only once the thread is gone.
+        if !sent || self.queue.send(Message::Wake).is_err() {
+            let ended = self.ended.recv_timeout(bound);
+            assert_ne!(ended, Err(RecvTimeoutError::Timeout), "never ended");
         }
     }
 }

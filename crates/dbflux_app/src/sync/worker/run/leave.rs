@@ -49,6 +49,8 @@ impl Runner {
                     resolved: doomed.resolved,
                     ..RemoteBatch::default()
                 })?;
+                // At once: a later try finds nothing left to tell of.
+                (self.config.events)(SyncEvent::ItemsChanged(kinds));
             }
             // Before the account goes: a cut leaves a member that is revoked
             // again, not tracking without an account.
@@ -56,10 +58,6 @@ impl Runner {
                 tracking.disable(kind.collection)?;
             }
         }
-        if !kinds.is_empty() {
-            (self.config.events)(SyncEvent::ItemsChanged(kinds));
-        }
-
         leaving.finish(&store)?;
         self.tell_account_notices(FlowStore::load(&store)?.notices());
         self.off(Vec::new());

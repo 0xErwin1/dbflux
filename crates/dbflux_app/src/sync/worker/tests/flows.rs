@@ -711,6 +711,27 @@ fn a_leave_cut_after_the_deletion_keeps_what_it_deleted() {
     cut_at("BEFORE DELETE ON syn_kinds");
 }
 
+/// The next try finds nothing left to delete, so it would not say it.
+#[test]
+fn a_deletion_is_told_although_the_leave_fails_after_it() {
+    let (rig, laptop, device) = up_to_date();
+    rig.save_query("mine", "select 1");
+    rig.sync_now();
+    revoke_the_rig(&rig, &laptop, device, true);
+    let sql = "CREATE TRIGGER cut BEFORE DELETE ON syn_kinds BEGIN SELECT RAISE(ABORT, 'cut'); END";
+    test_support::execute_batch_at(&rig.database, sql).expect("trigger");
+    rig.events();
+
+    rig.sync_now();
+
+    assert!(!matches!(rig.status(), Status::Revoked(_)), "not cut");
+    let told = rig
+        .events()
+        .into_iter()
+        .any(|event| matches!(event, SyncEvent::ItemsChanged(kinds) if kinds.contains(&QUERY)));
+    assert!(told);
+}
+
 #[test]
 fn a_leave_cut_after_tracking_is_off_keeps_what_it_deleted() {
     cut_at("BEFORE UPDATE ON syn_store WHEN NEW.flow_state LIKE '%\"leaving\":true%'");

@@ -341,16 +341,18 @@ impl Runner {
                 Ok(round) => (round, None),
                 Err(Stopped { error, done }) => (*done, Some(error)),
             };
-        let grew = account.head() > head;
-        let left_pending = tracking.snapshot(&[])?.pending.len();
-
-        let progressed = grew || !round.changed.is_empty() || left_pending < before;
+        let moved = account.head() > head || !round.changed.is_empty();
         let (left, full) = (round.left, round.space_full);
         let (unreadable, withheld) = (round.choice_unreadable, round.choice_withheld);
+        // Before anything else can fail: what it changed is not told again.
         self.tell_round(round);
         if let Some(error) = error {
             return Err(error.into());
         }
+        let Some(tracking) = &self.tracking else {
+            return Ok(());
+        };
+        let progressed = moved || tracking.snapshot(&[])?.pending.len() < before;
         if withheld {
             return Err(Fault {
                 failure: Failure::Server {

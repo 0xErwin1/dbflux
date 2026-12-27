@@ -629,7 +629,10 @@ fn a_revocation_is_saved_once_and_kept_until_the_device_is_in_an_account_again()
         BTreeMap::from([(kind, count)])
     };
 
-    assert_eq!(leaving.tell_revoked(counts(2)), Ok(true));
+    assert_eq!(leaving.tell_revoked(counts(5)), Ok(true));
+    // The deletion failed, and there is another number to delete by now.
+    assert_eq!(leaving.tell_revoked(counts(2)), Ok(false));
+    // It was done, and only the rest is tried again.
     assert_eq!(leaving.tell_revoked(counts(0)), Ok(false));
     let told = Notice::Revoked {
         account_id: member.account_id,
