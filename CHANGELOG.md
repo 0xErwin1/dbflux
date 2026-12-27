@@ -10,6 +10,7 @@ All notable changes to DBFlux will be documented in this file.
 * **AWS SSO profiles on a linked machine** — **Copy to machine…** now takes a connection's AWS SSO auth profile with it, without credentials: the headless server reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. A server that needs updating first says so. The dialog is shorter: what travels is one line, and the footer note, the name hint and the ready banner are gone. See `docs/HEADLESS_SERVER.md`.
 * **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
 - A connection that reaches its database through AWS SSM can be copied to a linked machine and connects from there, for you and for agents, with the machine's AWS SSO session. The server needs the `aws` CLI and `session-manager-plugin`
+* **AWS tools on an installed server** — The `dbflux-server` Nix package now brings `aws` and `session-manager-plugin`; other installs add both themselves, and the setup script says when one is missing. Stopping or restarting the service now lets an open SSM tunnel close its session at AWS. See `docs/HEADLESS_SERVER.md`.
 
 ### Changed
 

@@ -562,6 +562,20 @@ install_units() {
     note "created /run/dbflux-carried for the TLS files a connection carries"
 }
 
+# AWS connections need two commands this script does not install. They are
+# looked for where the daemon will look: the PATH of its unit.
+report_missing_aws_tools() {
+    local unit_path
+    local -a missing=()
+    unit_path="$(sed -n 's/^Environment=PATH=//p' "${PACKAGING_DIRECTORY}/systemd/dbflux-server.service")"
+    PATH="$unit_path" command -v aws >/dev/null || missing+=("\`aws\` (AWS SSO sign-in and SSM connections)")
+    PATH="$unit_path" command -v session-manager-plugin >/dev/null \
+        || missing+=("\`session-manager-plugin\` (SSM connections)")
+    [[ ${#missing[@]} -gt 0 ]] || return 0
+    local list="${missing[0]}${missing[1]:+ and ${missing[1]}}"
+    note "not found on the daemon's PATH: $list; other connections work without them"
+}
+
 operator_uid() {
     id -u "$OPERATOR_USER"
 }
@@ -818,6 +832,7 @@ main() {
     ensure_users
     install_binaries
     install_units
+    report_missing_aws_tools
     write_daemon_config
     register_agents
     register_operator
