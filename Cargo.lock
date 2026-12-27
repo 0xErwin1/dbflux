@@ -4551,7 +4551,11 @@ dependencies = [
  "dbflux_i18n",
  "dbflux_mcp",
  "dbflux_storage",
+ "dbflux_sync",
+ "dbflux_sync_client",
+ "dbflux_sync_protocol",
  "futures",
+ "gethostname",
  "gpui",
  "gpui-component",
  "gpui-mcp",
@@ -4563,6 +4567,7 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

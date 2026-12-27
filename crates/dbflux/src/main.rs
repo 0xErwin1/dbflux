@@ -470,6 +470,13 @@ fn run_gui() {
 
         emit_system_startup(&audit_service);
 
+        // Only here: the headless modes never sync.
+        let sync_asked = std::env::var_os(dbflux_ui_base::sync::ENABLE_VARIABLE);
+        if dbflux_ui_base::sync::is_wanted(sync_asked.as_deref(), &app_state, cx) {
+            let sync_keyring = Arc::new(dbflux_app::sync::keyring::SystemKeyring::new());
+            dbflux_ui_base::sync::start(&app_state, sync_keyring, cx);
+        }
+
         let general_settings = app_state.read(cx).general_settings().clone();
         let theme_setting = general_settings.theme;
         let style_setting = general_settings.style;
@@ -858,6 +865,9 @@ async fn run_shutdown_sequence(app_state: Entity<AppStateEntity>, cx: &mut Async
     // Flush pending editor edits first, before cancelling tasks: the final
     // writes must not race a shutdown that cancels the work they run on.
     flush_document_edits(cx).await;
+
+    info!("Shutdown phase: Stopping sync...");
+    cx.update(dbflux_ui_base::sync::stop).await;
 
     info!("Shutdown phase: Cancelling tasks...");
     cx.update(|cx| {

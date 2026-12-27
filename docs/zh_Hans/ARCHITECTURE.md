@@ -190,6 +190,7 @@ crates/
       user_error/           # 集中式面向用户的错误上报（UserFacingError、
                             # ErrorKind、report_error、report_error_async）+ 节流
       platform.rs           # X11/Wayland 检测、窗口选项
+      sync/                 # 供 UI 使用的同步工作线程句柄：启动、状态、消息、停止
       sql_preview_modal.rs  # SQL/查询预览模态框（双模式：SQL 与通用）
       sso_wizard.rs         # SSO 账户/角色发现向导 [cfg aws]
   dbflux_ui_document/       # 标签页/面板系统、全部文档类型、data_grid_panel、治理
@@ -366,6 +367,7 @@ crates/
         views/sidebar/mod.rs # 垫片：pub use dbflux_ui_sidebar::*
   dbflux_app/               # 运行时/领域层：AppState（普通结构体）、管理器、Hook、认证
     src/
+      sync/                 # 同步工作线程（实验性）：仅由图形应用在 DBFLUX_SYNC=1 或已保存同步状态时启动的单个线程；没有账户时不发出任何请求；密钥环适配器
       app_state.rs          # AppState（普通结构体，不依赖 GPUI）
       access_manager.rs      # 用于直连/托管访问的 AppAccessManager
       auth_provider_registry.rs # 运行时认证提供程序注册表
@@ -589,11 +591,11 @@ crates/
     src/layout.rs           # 表格尺寸计算 + LeftRight、Snowflake、Compact，由 dbflux_diagram 负责摆放
     src/dbml.rs             # DBML 导出（3 种范围：FocalTable、Subgraph、FullSchema）
     src/sql.rs              # SQL DDL 导出：CREATE TABLE + ALTER TABLE ADD CONSTRAINT（同样 3 种范围）
-  dbflux_sync_protocol/      # 实验性同步功能的线路契约（消息、规范编码、测试向量）；应用程序暂未使用
-  dbflux_sync_verify/        # 校验该契约中涉及多条消息的规则（链、记录流、密钥封装）及其哈希与签名；应用程序暂未使用
-  dbflux_sync_crypto/        # 该契约的加密与密钥（设备密钥与空间密钥、恢复短语、记录、密钥封装、设备加入）；应用程序暂未使用
-  dbflux_sync_client/        # 该功能服务器的客户端：HTTP 路由、会话，以及经其校验的链与记录流副本；应用程序暂未使用
-  dbflux_sync/               # 以纯函数实现该功能引擎的决策（记录内容、拉取结果如何作用于本地条目、类别选择、推送顺序）；应用程序暂未使用
+  dbflux_sync_protocol/      # 实验性同步功能的线路契约（消息、规范编码、测试向量）
+  dbflux_sync_verify/        # 校验该契约中涉及多条消息的规则（链、记录流、密钥封装）及其哈希与签名
+  dbflux_sync_crypto/        # 该契约的加密与密钥（设备密钥与空间密钥、恢复短语、记录、密钥封装、设备加入）
+  dbflux_sync_client/        # 该功能服务器的客户端：HTTP 路由、会话，以及经其校验的链与记录流副本
+  dbflux_sync/               # 该功能的引擎：执行拉取、应用和推送的轮次、冲突、首次同步、类别选择；由 dbflux_app::sync 运行
   dbflux_test_support/       # 用于集成测试的 Docker 容器与固件（Fixture）
     src/containers.rs       # Docker 容器生命周期（Postgres、MySQL、MongoDB、Redis、DynamoDB Local）
     src/fixtures.rs         # 固件辅助函数
