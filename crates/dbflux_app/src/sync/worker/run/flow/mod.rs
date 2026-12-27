@@ -134,6 +134,14 @@ pub(super) fn is_over(error: &FlowError) -> bool {
     )
 }
 
+pub(in crate::sync::worker::run) fn kind_of(enrolment: Enrolment) -> FlowKind {
+    match enrolment {
+        Enrolment::Creating => FlowKind::Creating,
+        Enrolment::Joining => FlowKind::Joining,
+        Enrolment::Recovering => FlowKind::Recovering,
+    }
+}
+
 impl Runner {
     pub(super) fn handle(&mut self, id: RequestId, request: Request) {
         // A request can arrive before the start was looked at.
@@ -188,6 +196,15 @@ impl Runner {
         if let Some(open) = self.flow.take() {
             self.schedule.poll_join(None);
             self.show(open.id, FlowStep::Ended(reason));
+            self.show(open.id, FlowStep::Closed);
+        }
+    }
+
+    /// Closes the dialog of the open flow, if there is one: its value is
+    /// dropped, and what it saved goes with the account.
+    pub(super) fn close_dialog(&mut self) {
+        if let Some(open) = self.flow.take() {
+            self.schedule.poll_join(None);
             self.show(open.id, FlowStep::Closed);
         }
     }
@@ -313,12 +330,7 @@ impl Runner {
         }
         // Asked of the store: the state may not know of the last request yet.
         if let Some(enrolment) = saved.enrolment() {
-            let kind = match enrolment {
-                Enrolment::Creating => FlowKind::Creating,
-                Enrolment::Joining => FlowKind::Joining,
-                Enrolment::Recovering => FlowKind::Recovering,
-            };
-            return Err(refused(Refused::Unfinished(kind)));
+            return Err(refused(Refused::Unfinished(kind_of(enrolment))));
         }
 
         Ok(store)

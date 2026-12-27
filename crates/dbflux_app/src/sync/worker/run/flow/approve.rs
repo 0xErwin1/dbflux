@@ -125,10 +125,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(in crate::sync::worker::run) fn may_be_in_account(
-        &self,
-        device: Option<dbflux_sync_protocol::DeviceId>,
-    ) {
+    pub(super) fn may_be_in_account(&self, device: Option<dbflux_sync_protocol::DeviceId>) {
         if let Some(device) = device {
             (self.config.events)(SyncEvent::MayBeInAccount(device));
         }

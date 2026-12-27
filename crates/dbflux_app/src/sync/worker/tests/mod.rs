@@ -5,6 +5,7 @@
 // The doubles implement traits whose methods return a `Result`.
 #![allow(clippy::unwrap_in_result)]
 
+mod afterwards;
 mod approving;
 mod changing;
 mod create;

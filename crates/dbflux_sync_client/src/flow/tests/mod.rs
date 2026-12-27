@@ -380,12 +380,17 @@ pub(crate) fn stale_host(
     )
 }
 
-/// What is saved, without the notice that forgetting leaves.
+/// What is saved, without the notices that forgetting leaves.
 pub(crate) fn forgotten(host: &Host) -> Saved {
     let mut saved = host.saved().unwrap();
-    saved
-        .notices
-        .retain(|notice| !matches!(notice, crate::Notice::LeftListed { .. }));
+    saved.notices.retain(|notice| {
+        !matches!(
+            notice,
+            crate::Notice::LeftListed { .. }
+                | crate::Notice::RevocationLeft { .. }
+                | crate::Notice::ApprovalLeft { .. }
+        )
+    });
 
     saved
 }

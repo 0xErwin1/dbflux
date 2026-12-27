@@ -8,9 +8,9 @@ use dbflux_sync_client::{
     ApiError, Client, FlowError, FlowStore, Host, Member, Notice, Replica, Session, StoreError,
     flow::{Resumed, change, resume, revoke, rotate},
 };
-use dbflux_sync_protocol::{Origin, SpaceId};
+use dbflux_sync_protocol::{DeviceId, Origin, SpaceId};
 
-use super::Runner;
+use super::{Runner, flow::kind_of};
 use crate::sync::{
     channel,
     worker::{
@@ -84,15 +84,102 @@ impl Runner {
         };
 
         self.flows_due |= self.schedule.flows_are_due(self.clock.now());
-        if (self.account.is_none() || self.flows_due) && !self.open_account(&store, origin)? {
+        let taken_up = self.take_up(&store, origin);
+        if taken_up.is_err() {
+            // What is unfinished is saved here: no server has to say it.
+            self.tell_saved_unfinished(&store, origin);
+        }
+        if !taken_up? {
             return Ok(());
+        }
+
+        self.round()
+    }
+
+    /// Opens the account and runs what was cut, if that is due. `false` if this
+    /// device is part of no account.
+    fn take_up(&mut self, store: &SyncStore, origin: &Origin) -> Result<bool, Fault> {
+        if (self.account.is_none() || self.flows_due) && !self.open_account(store, origin)? {
+            return Ok(false);
         }
         if self.flows_due {
             self.finish_what_was_cut()?;
             self.flows_due = false;
         }
 
-        self.round()
+        Ok(true)
+    }
+
+    fn tell_saved_unfinished(&mut self, store: &SyncStore, origin: &Origin) {
+        let Ok(host) = self.host(store, origin) else {
+            return;
+        };
+        match self.saved_unfinished(&host) {
+            Ok((unfinished, approval)) => self.publish(|state| {
+                state.unfinished = unfinished;
+                state.unfinished_approval = approval;
+            }),
+            Err(error) => log::warn!("sync: what is unfinished could not be read: {error}"),
+        }
+    }
+
+    /// What is saved and not finished, but for what the open flow holds.
+    fn saved_unfinished(
+        &self,
+        host: &Host,
+    ) -> Result<(Vec<FlowKind>, Option<DeviceId>), FlowError> {
+        let saved = host.saved()?;
+        if saved.member().is_none() {
+            let enrolment = saved.enrolment().map(kind_of);
+            return Ok((enrolment.into_iter().collect(), None));
+        }
+        let mut unfinished = Vec::new();
+        if matches!(
+            revoke::resumed(host.clone())?,
+            revoke::Pending::Revocation(_)
+        ) {
+            unfinished.push(FlowKind::Revocation);
+        }
+        if rotate::resumed(host.clone())?.is_some() {
+            unfinished.push(FlowKind::Rotation);
+        }
+        if matches!(change::resumed(host.clone())?, change::Pending::Change(_)) {
+            unfinished.push(FlowKind::ChangingWords);
+        }
+        let approval = saved.approval().map(|(_, device)| device);
+        let approval = approval.filter(|_| !self.approving());
+        if approval.is_some() {
+            unfinished.push(FlowKind::Approval);
+        }
+
+        Ok((unfinished, approval))
+    }
+
+    /// The notices that are saved, but for the revocation of `member` itself,
+    /// which is told once the device has left.
+    pub(super) fn tell_notices_of(
+        &mut self,
+        host: &Host,
+        member: Option<DeviceId>,
+    ) -> Result<(), FlowError> {
+        let mut notices = host.saved()?.notices().to_vec();
+        notices.retain(|notice| {
+            !matches!(notice, Notice::Revoked { device_id, .. } if Some(*device_id) == member)
+        });
+        self.tell_account_notices(&notices);
+
+        Ok(())
+    }
+
+    /// What a step of an open account saved for the person.
+    pub(super) fn tell_saved_notices(&mut self) {
+        let Some(account) = &self.account else {
+            return;
+        };
+        let (host, member) = (account.host.clone(), account.member.device_id);
+        if let Err(error) = self.tell_notices_of(&host, Some(member)) {
+            log::warn!("sync: what there is to tell could not be read: {error}");
+        }
     }
 
     /// Opens the connections that need no lock and write nothing.
@@ -157,14 +244,11 @@ impl Runner {
     fn open_account(&mut self, store: &SyncStore, origin: &Origin) -> Result<bool, Fault> {
         let host = self.host(store, origin)?;
         let resumed = resume(host.clone(), store)?;
-        let mut notices = host.saved()?.notices().to_vec();
-        // Its own revocation is told once the device has left.
-        if let Resumed::Member(member) = &resumed {
-            notices.retain(|notice| {
-                !matches!(notice, Notice::Revoked { device_id, .. } if *device_id == member.device_id)
-            });
-        }
-        self.tell_account_notices(&notices);
+        let member = match &resumed {
+            Resumed::Member(member) => Some(member.device_id),
+            _ => None,
+        };
+        self.tell_notices_of(&host, member)?;
 
         // A flow that makes this device a member waits for the person: it is
         // told and dropped, which changes nothing.
@@ -265,7 +349,7 @@ impl Runner {
                 break;
             };
             match revoking.run(&mut account.replica, &mut account.session) {
-                Ok(done) => self.tell_added_since(&done),
+                Ok(_) => self.tell_saved_notices(),
                 // One the server refuses keeps no round back.
                 Err(error)
                     if waits_for_the_person(&error)

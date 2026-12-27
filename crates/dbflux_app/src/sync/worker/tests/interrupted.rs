@@ -46,7 +46,7 @@ fn since(rig: &Rig, flow: RequestId) -> Told {
 }
 
 /// The code of a new device that waits for an approval.
-fn newcomer(rig: &Rig) -> Secret {
+pub(super) fn newcomer(rig: &Rig) -> Secret {
     let now = Instant::now();
     let mut request = join::start(
         Machine::default().host(&rig.world),
@@ -61,7 +61,7 @@ fn newcomer(rig: &Rig) -> Secret {
     Secret::new(request.codes().expect("codes").0.to_string())
 }
 
-fn asking(rig: &Rig, target: DeviceId) -> (RequestId, Vec<DeviceId>) {
+pub(super) fn asking(rig: &Rig, target: DeviceId) -> (RequestId, Vec<DeviceId>) {
     let told = rig.ask(Request::Revoke { device: target });
     let FlowStep::Revoking { added, .. } = told.step(told.id) else {
         panic!("expected the question: {:?}", told.events);
@@ -70,23 +70,23 @@ fn asking(rig: &Rig, target: DeviceId) -> (RequestId, Vec<DeviceId>) {
     (told.id, added)
 }
 
-fn revoke_step(also: &[DeviceId]) -> Step {
+pub(super) fn revoke_step(also: &[DeviceId]) -> Step {
     Step::Revoke {
         wipe: false,
         also: also.to_vec(),
     }
 }
 
-fn listed(rig: &Rig) -> Vec<DeviceId> {
+pub(super) fn listed(rig: &Rig) -> Vec<DeviceId> {
     rig.state().devices.iter().map(|device| device.id).collect()
 }
 
-fn laptop_of(rig: &Rig, peer: &Peer) -> DeviceId {
+pub(super) fn laptop_of(rig: &Rig, peer: &Peer) -> DeviceId {
     peer.machine.member(&rig.world).device_id
 }
 
 /// The rig, the laptop, and a device the laptop added after them.
-fn with_a_third() -> (Rig, Peer, DeviceId, DeviceId) {
+pub(super) fn with_a_third() -> (Rig, Peer, DeviceId, DeviceId) {
     let (rig, peer, _) = up_to_date();
     let third = join_machine(&rig.world, &peer.machine)
         .member(&rig.world)
@@ -97,7 +97,7 @@ fn with_a_third() -> (Rig, Peer, DeviceId, DeviceId) {
     (rig, peer, laptop, third)
 }
 
-fn drop_identity_posts(rig: &Rig) {
+pub(super) fn drop_identity_posts(rig: &Rig) {
     rig.world.answer_instead(|request| {
         (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
     });
@@ -114,7 +114,7 @@ fn may_be_in_account(events: &[SyncEvent]) -> Vec<DeviceId> {
 }
 
 /// An approval whose keys never reached the server.
-fn cut_while_adding(rig: &Rig) -> (RequestId, Secret) {
+pub(super) fn cut_while_adding(rig: &Rig) -> (RequestId, Secret) {
     let code = newcomer(rig);
     let flow = rig.ask(Request::Approve { code: code.clone() }).id;
     rig.world.answer_instead(|request| {
@@ -395,7 +395,19 @@ fn a_device_the_target_added_after_the_question_is_told() {
         };
 
         assert!(!listed(&rig).contains(&laptop), "{restart}");
-        assert_eq!(may_be_in_account(&events), [third], "{restart}");
+        let told: Vec<DeviceId> = events
+            .iter()
+            .filter_map(|event| match event {
+                SyncEvent::AccountNotices(notices) => Some(notices),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|notice| match notice {
+                Notice::AddedMeanwhile { device_id, .. } => Some(*device_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [third], "{restart}");
     }
 }
 

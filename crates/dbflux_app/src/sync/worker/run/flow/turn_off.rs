@@ -12,10 +12,17 @@ use crate::sync::worker::{
 
 impl Runner {
     pub(super) fn turn_off(&mut self, delete_local: bool, without_server: bool) -> Outcome {
-        self.no_flow_is_open()?;
         let (leaving, space_id) = match without_server {
-            true => self.forget()?,
-            false => self.pass_keys_on()?,
+            // Nothing that is open keeps a person's own items read-only.
+            true => {
+                let forgotten = self.forget()?;
+                self.close_dialog();
+                forgotten
+            }
+            false => {
+                self.no_flow_is_open()?;
+                self.pass_keys_on()?
+            }
         };
         let store = self.stores()?;
 

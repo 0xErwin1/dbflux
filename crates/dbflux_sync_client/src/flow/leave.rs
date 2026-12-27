@@ -31,7 +31,11 @@ use serde::{Deserialize, Serialize};
 use super::{
     FlowError, Host, LostKey, Member, Notice, Running, Saved, change::in_chain, wrap::wrap_missing,
 };
-use crate::{copy::CopyStore, replica::Replica, session::Session};
+use crate::{
+    copy::{CopyStore, Messages},
+    replica::Replica,
+    session::Session,
+};
 
 /// What is saved of other flows and is forgotten with the account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,8 +76,9 @@ pub struct Leaving {
     /// Keys this device cannot open, and so did not pass on.
     pub unopened: Vec<LostKey>,
     pub unfinished: Unfinished,
-    /// Whether the person is to be told that this device stays listed.
-    tell_listed: bool,
+    /// What the person is to be told once this device is gone: that it stays
+    /// listed, and what that leaves undone.
+    left_behind: Vec<Notice>,
     /// Who revoked this device and when, by the entry of the verified chain.
     /// The time is what its signer wrote. Only [`revoked`] gives it.
     pub revoked_by: Option<RevokedBy>,
@@ -115,7 +120,7 @@ pub fn turn_off<S: CopyStore>(
         only_words_left,
         unopened,
         unfinished,
-        tell_listed: false,
+        left_behind: Vec::new(),
         revoked_by: None,
     })
 }
@@ -126,21 +131,59 @@ pub fn forget(host: Host, copy: &impl CopyStore) -> Result<Leaving, FlowError> {
     let saved = host.saved()?;
     let member = saved.member.ok_or(FlowError::NotMember)?;
     let unfinished = Unfinished::of(&saved);
-
-    let revoked = revoked_in(copy, member.device_id);
+    let messages = copy.load().ok();
+    let messages = messages.as_ref();
+    let revoked = |device| messages.is_some_and(|held| revokes(held, device));
 
     Ok(Leaving {
         host,
         member,
         wipe: false,
-        listed: (revoked == Some(false)).then_some(true),
+        // What is read here is not verified, so it takes back a "listed" and
+        // never claims the opposite.
+        listed: messages
+            .is_some_and(|held| !revokes(held, member.device_id))
+            .then_some(true),
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
-        // Also when the copy cannot be read: it is listed as far as anyone knows.
-        tell_listed: revoked != Some(true),
+        left_behind: left_behind(&saved, member, revoked),
         revoked_by: None,
     })
+}
+
+/// What leaving without the server has to say afterwards. A device that the
+/// copy has as revoked is not named.
+fn left_behind(saved: &Saved, member: Member, revoked: impl Fn(DeviceId) -> bool) -> Vec<Notice> {
+    let account_id = member.account_id;
+    let mut notices = Vec::new();
+
+    // Also when the copy cannot be read: it is listed as far as anyone knows.
+    if !revoked(member.device_id) {
+        notices.push(Notice::LeftListed {
+            account_id,
+            device_id: member.device_id,
+        });
+    }
+    if let Some(record) = &saved.revocation {
+        let decided = std::iter::once(record.target).chain(record.then.iter().copied());
+        notices.extend(decided.filter(|device| !revoked(*device)).map(|device_id| {
+            Notice::RevocationLeft {
+                account_id,
+                device_id,
+            }
+        }));
+    }
+    if let Some((_, device_id)) = saved.approval()
+        && !revoked(device_id)
+    {
+        notices.push(Notice::ApprovalLeft {
+            account_id,
+            device_id,
+        });
+    }
+
+    notices
 }
 
 /// After a pull that gave [`Pulled::Revoked`](crate::Pulled::Revoked): the
@@ -173,20 +216,16 @@ pub fn revoked<S: CopyStore>(host: Host, replica: &Replica<S>) -> Result<Leaving
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
-        tell_listed: false,
+        left_behind: Vec::new(),
         revoked_by,
     })
 }
 
-/// Whether the copy says that this device was revoked, `None` if it cannot be
-/// read. What is read here is not verified, so it takes back a "listed" and
-/// never claims the opposite.
-fn revoked_in(copy: &impl CopyStore, own: DeviceId) -> Option<bool> {
-    let messages = copy.load().ok()?;
-
-    Some(messages.identity.iter().any(|entry| {
-        matches!(&entry.op, IdentityOp::RevokeDevice { device_id, .. } if *device_id == own)
-    }))
+/// Whether the copy has the revocation of `device`.
+fn revokes(messages: &Messages, device: DeviceId) -> bool {
+    messages.identity.iter().any(|entry| {
+        matches!(&entry.op, IdentityOp::RevokeDevice { device_id, .. } if *device_id == device)
+    })
 }
 
 /// Takes back a [`Leaving::finish`] that did not end. `false` if the keys are
@@ -213,13 +252,24 @@ pub fn cancel(host: &Host) -> Result<bool, FlowError> {
             return Err(FlowError::NotMember);
         }
         saved.leaving = false;
-        saved.notices.retain(|notice| {
-            !matches!(notice, Notice::LeftListed { device_id, .. } if *device_id == member.device_id)
-        });
+        saved
+            .notices
+            .retain(|notice| !is_left_behind(notice, member));
         Ok(())
     })?;
 
     Ok(true)
+}
+
+/// Whether `notice` is one that forgetting the account of `member` saves.
+fn is_left_behind(notice: &Notice, member: Member) -> bool {
+    match notice {
+        Notice::LeftListed { device_id, .. } => *device_id == member.device_id,
+        Notice::RevocationLeft { account_id, .. } | Notice::ApprovalLeft { account_id, .. } => {
+            *account_id == member.account_id
+        }
+        _ => false,
+    }
 }
 
 impl Unfinished {
@@ -285,11 +335,8 @@ impl Leaving {
             }
             saved.leaving = true;
             // With the first save of the leaving, so that no cut loses it.
-            if self.tell_listed {
-                saved.tell(Notice::LeftListed {
-                    account_id: self.member.account_id,
-                    device_id: self.member.device_id,
-                });
+            for notice in &self.left_behind {
+                saved.tell(notice.clone());
             }
             Ok(())
         })?;

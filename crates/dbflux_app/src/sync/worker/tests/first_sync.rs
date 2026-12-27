@@ -188,3 +188,26 @@ fn a_preview_needs_an_account_and_a_server_that_answers() {
     let told = off.ask(Request::Preview);
     assert_eq!(told.answer(), Answer::Refused(Refused::NoAccount));
 }
+
+#[test]
+fn a_backup_whose_name_was_taken_gets_another_that_is_shown() {
+    let (rig, _peer) = rig();
+    let (flow, first) = previewed(&rig);
+    fs::create_dir_all(backups(&rig)).expect("directory");
+    fs::write(&first.backup, "taken").expect("file");
+
+    let told = rig.say(flow, Step::Accept);
+
+    assert!(
+        matches!(told.answer(), Answer::Failed(Reason::Backup(_))),
+        "{:?}",
+        told.events
+    );
+    let FlowStep::Preview(view) = told.step(flow) else {
+        panic!("expected the preview again: {:?}", told.events);
+    };
+    assert_ne!(view.backup, first.backup);
+    let told = rig.say(flow, Step::Accept);
+    assert_eq!(told.answer(), Answer::Done, "{:?}", told.events);
+    assert!(view.backup.exists());
+}

@@ -55,8 +55,16 @@ fn each_device_of_the_decision_is_revoked_after_the_one_before_it() {
 fn one_that_is_revoked_already_counts_as_done() {
     let (world, laptop, phone, tablet) = three();
     let (first, second) = (id_of(&world, &phone), id_of(&world, &tablet));
+    // Revoked by another between the question and the decision.
+    let asking = start(
+        laptop.host(&world),
+        first,
+        &mut laptop.replica(&world),
+        &mut laptop.session(&world),
+    )
+    .unwrap();
     run(&world, &phone, &mut deciding(&world, &phone, second)).unwrap();
-    let revoking = deciding_then(&world, &laptop, first, &[second]);
+    let revoking = asking.revoke_then(false, vec![second]).unwrap();
 
     assert_eq!(finish(&world, &laptop, revoking), [first, second]);
     assert!(!pending(&world, &laptop));
@@ -149,4 +157,53 @@ fn a_decision_saved_without_the_new_fields_is_still_read() {
     let read: Saved = serde_json::from_value(text).unwrap();
 
     assert!(read.revocation.is_some());
+}
+
+fn added_meanwhile(world: &World, by: &Machine) -> Vec<DeviceId> {
+    let saved = by.host(world).saved().unwrap();
+
+    saved
+        .notices()
+        .iter()
+        .filter_map(|notice| match notice {
+            Notice::AddedMeanwhile { device_id, .. } => Some(*device_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_device_added_meanwhile_is_saved_with_the_end_and_once_for_the_decision() {
+    let (world, laptop, phone, _) = three();
+    let first = id_of(&world, &phone);
+    let second = join(&world, &phone);
+    let mut revoking = deciding_then(&world, &laptop, first, &[id_of(&world, &second)]);
+    // Added by the second, so it descends from the first too.
+    let after = id_of(&world, &join(&world, &second));
+
+    run(&world, &laptop, &mut revoking).unwrap();
+    assert_eq!(added_meanwhile(&world, &laptop), [after]);
+    // Shown before the second device of the decision is revoked.
+    let told = laptop.host(&world).saved().unwrap().notices().to_vec();
+    for notice in &told {
+        laptop.host(&world).notice_shown(notice).unwrap();
+    }
+    let Pending::Revocation(next) = resumed(laptop.host(&world)).unwrap() else {
+        panic!("the second is saved");
+    };
+    finish(&world, &laptop, *next);
+
+    assert_eq!(added_meanwhile(&world, &laptop), Vec::new());
+}
+
+#[test]
+fn what_the_account_does_not_have_is_not_part_of_the_decision() {
+    let (world, laptop, phone, tablet) = three();
+    let (first, gone) = (id_of(&world, &phone), id_of(&world, &tablet));
+    run(&world, &laptop, &mut deciding(&world, &laptop, gone)).unwrap();
+    let unknown = DeviceId::new(uuid::Uuid::new_v4());
+    let revoking = deciding_then(&world, &laptop, first, &[unknown, gone]);
+
+    assert_eq!(finish(&world, &laptop, revoking), [first]);
+    assert!(!pending(&world, &laptop));
 }

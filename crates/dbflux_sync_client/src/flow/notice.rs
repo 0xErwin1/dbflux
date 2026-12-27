@@ -55,6 +55,24 @@ pub enum Notice {
         account_id: AccountId,
         device_id: DeviceId,
     },
+    /// The target of a revocation added `device_id` after the person was
+    /// asked, so no question showed it: it is revoked here if nobody knows it.
+    AddedMeanwhile {
+        account_id: AccountId,
+        device_id: DeviceId,
+    },
+    /// This device left without the server before it revoked `device_id`,
+    /// which may still be in the account.
+    RevocationLeft {
+        account_id: AccountId,
+        device_id: DeviceId,
+    },
+    /// This device left without the server while an approval that may have
+    /// added `device_id` was not finished.
+    ApprovalLeft {
+        account_id: AccountId,
+        device_id: DeviceId,
+    },
     /// Keys a recovery or a revocation left this device unable to open: what is
     /// under them stays closed to it until a device that holds them wraps them,
     /// if one is left.

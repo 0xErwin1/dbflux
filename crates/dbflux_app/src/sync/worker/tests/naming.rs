@@ -263,3 +263,50 @@ fn a_name_that_cannot_be_written_is_not_tried_again_every_round() {
 
     assert_eq!(sent.load(Ordering::SeqCst), first);
 }
+
+#[test]
+fn a_conflict_of_the_first_round_carries_the_name_the_account_has() {
+    let (mut rig, mut peer, _) = member();
+    {
+        let store = rig.store();
+        let host = rig.host(&store);
+        let member = host.saved().expect("saved").member().expect("member");
+        let mut replica = host.replica(member, store.clone()).expect("replica");
+        let mut session = host.session(member).expect("session");
+        let mut engine = Engine::of(host, rig.world.space_of(), "desk").expect("engine");
+        let name = DeviceName::new("Ana's laptop").expect("name");
+        engine
+            .name_device(&mut replica, &mut session, &name, DeviceSystem::Linux)
+            .expect("named");
+    }
+    rig.start();
+    let id = rig.save_query("shared", "SELECT 1");
+    rig.sync_now();
+    peer.sync(&rig.world);
+    rig.stop();
+    peer.runtime
+        .saved_queries()
+        .set_sql(&id, "SELECT 2")
+        .expect("edit");
+    peer.sync(&rig.world);
+    rig.ui.sync_gate().set(GateState::Open);
+    rig.ui
+        .saved_queries()
+        .set_sql(&id, "SELECT 3")
+        .expect("edit");
+
+    rig.start();
+
+    let names: Vec<String> = rig
+        .ui
+        .saved_queries()
+        .all()
+        .expect("queries")
+        .into_iter()
+        .map(|query| query.name)
+        .collect();
+    assert!(
+        names.iter().any(|name| name.ends_with("(Ana's laptop)")),
+        "{names:?}"
+    );
+}

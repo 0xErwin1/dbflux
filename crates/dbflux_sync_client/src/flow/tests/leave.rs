@@ -743,3 +743,84 @@ fn the_store_says_which_flow_that_joins_an_account_is_unfinished() {
         Some(crate::flow::Enrolment::Joining)
     );
 }
+
+fn left_undone(world: &World, machine: &Machine) -> Vec<Notice> {
+    let saved = machine.host(world).saved().unwrap();
+    let mut notices = saved.notices().to_vec();
+    notices.retain(|notice| {
+        matches!(
+            notice,
+            Notice::RevocationLeft { .. } | Notice::ApprovalLeft { .. }
+        )
+    });
+
+    notices
+}
+
+/// A revocation of two devices that did not begin, and an approval that added
+/// one and never got its reply to the server.
+fn with_work_left(world: &World, laptop: &Machine) -> [DeviceId; 3] {
+    let first = id_of(world, &join(world, laptop));
+    let second = id_of(world, &join(world, laptop));
+    let new = Machine::default();
+    let (_request, code) = requesting(world, &new);
+    let compare = comparing(world, laptop, &code);
+    world.answer_instead(|request| {
+        (request.method == "PUT" && request.path.ends_with("/reply")).then(Reply::dropped)
+    });
+    compare
+        .codes_match()
+        .run(&mut laptop.replica(world), &mut laptop.session(world))
+        .map(drop)
+        .unwrap_err();
+    world.honest_again();
+    let (_, third) = laptop.host(world).saved().unwrap().approval().unwrap();
+    crate::flow::revoke::start(
+        laptop.host(world),
+        first,
+        &mut laptop.replica(world),
+        &mut laptop.session(world),
+    )
+    .unwrap()
+    .revoke_then(false, vec![second])
+    .unwrap();
+
+    [first, second, third]
+}
+
+#[test]
+fn forgetting_names_the_devices_it_leaves_undone() {
+    let (world, laptop, _) = account();
+    let [first, second, third] = with_work_left(&world, &laptop);
+    let account_id = laptop.member(&world).account_id;
+    let leaving = forget(laptop.host(&world), &laptop.copy).unwrap();
+    assert!(left_undone(&world, &laptop).is_empty());
+    // A cut and a cancel take back what nothing was done about.
+    laptop.keyring.fail_after(0, Fault::Locked);
+    leaving.finish(&laptop.copy).unwrap_err();
+    laptop.keyring.heal();
+    assert_eq!(left_undone(&world, &laptop).len(), 3);
+    assert!(cancel(&laptop.host(&world)).unwrap());
+    assert!(left_undone(&world, &laptop).is_empty());
+
+    forget(laptop.host(&world), &laptop.copy)
+        .unwrap()
+        .finish(&laptop.copy)
+        .unwrap();
+
+    let revocation = |device_id| Notice::RevocationLeft {
+        account_id,
+        device_id,
+    };
+    assert_eq!(
+        left_undone(&world, &laptop),
+        [
+            revocation(first),
+            revocation(second),
+            Notice::ApprovalLeft {
+                account_id,
+                device_id: third,
+            },
+        ]
+    );
+}

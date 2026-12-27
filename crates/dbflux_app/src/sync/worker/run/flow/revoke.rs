@@ -4,7 +4,7 @@ use dbflux_sync_client::{
     FlowError,
     flow::{
         LostKey,
-        revoke::{self, Asking, Pending, Revoked, Revoking},
+        revoke::{self, Asking, Pending, Revoking},
     },
 };
 use dbflux_sync_protocol::DeviceId;
@@ -94,7 +94,8 @@ impl Runner {
             let host = account.host.clone();
 
             match revoking.run(&mut account.replica, &mut account.session) {
-                Ok(done) => self.tell_added_since(&done),
+                // What the save that ended it left to be told.
+                Ok(_) => self.tell_saved_notices(),
                 Err(error) => {
                     let shown = match &error {
                         FlowError::KeysNotHeld(keys) => Some(keys.clone()),
@@ -125,12 +126,6 @@ impl Runner {
                 Ok(Pending::Nothing | Pending::Running) => return (None, Ok(())),
                 Err(error) => return (None, Err(self.flow_failed(&error))),
             }
-        }
-    }
-
-    pub(in crate::sync::worker::run) fn tell_added_since(&self, done: &Revoked) {
-        for device in &done.added_since {
-            self.may_be_in_account(Some(*device));
         }
     }
 
