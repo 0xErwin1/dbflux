@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use dbflux_sync_client::test_support::{Reply, join as join_machine};
 use dbflux_sync_protocol::DeviceId;
 
@@ -304,4 +306,29 @@ fn the_list_of_devices_is_told_as_soon_as_a_revocation_ends() {
         "{:?}",
         told.events
     );
+}
+
+#[test]
+fn a_revocation_that_is_finished_after_a_restart_tells_the_list_of_devices() {
+    let (mut rig, peer, device) = up_to_date();
+    let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
+    rig.world.answer_instead(|request| {
+        (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
+    });
+    rig.say(flow, revoke(Vec::new()));
+    rig.stop();
+    // The entry of the revocation arrives, and nothing that is written after
+    // it: the rotation that follows fails before a round runs.
+    let revoked = AtomicBool::new(false);
+    rig.world.answer_instead(move |request| {
+        if request.method == "POST" && request.path == "/v1/identity" {
+            revoked.store(true, Ordering::SeqCst);
+            return None;
+        }
+        (revoked.load(Ordering::SeqCst) && request.method != "GET").then(Reply::dropped)
+    });
+
+    rig.start();
+
+    assert_eq!(listed(&rig), [device], "{:?}", rig.state());
 }

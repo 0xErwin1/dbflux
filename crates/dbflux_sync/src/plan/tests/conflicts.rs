@@ -190,10 +190,7 @@ fn equal_items_with_other_ids_become_one_in_the_order_of_ids() {
     );
     assert_eq!(device.prefixes().keys().collect::<Vec<_>>(), ["t1"]);
     assert!(!device.dirty(QUERY, "a1"));
-    // Only the one with another text has a name that is taken.
-    assert_eq!(device.queries()["l2"].0, "n");
-    assert_eq!(device.queries()["l3"].0, "n (laptop)");
-    assert_eq!(plan.notices.len(), 1);
+    assert!(plan.notices.is_empty());
     let favorite = test_support::query_i64(
         &device.runtime,
         "SELECT is_favorite FROM st_saved_queries WHERE id = 'a1'",

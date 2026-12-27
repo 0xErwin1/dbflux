@@ -352,7 +352,11 @@ impl Runner {
                 break;
             };
             match revoking.run(&mut account.replica, &mut account.session) {
-                Ok(_) => self.tell_saved_notices(),
+                Ok(_) => {
+                    self.tell_saved_notices();
+                    // At once: what follows may fail before a round runs.
+                    self.tell_view(false);
+                }
                 // One the server refuses keeps no round back.
                 Err(error)
                     if waits_for_the_person(&error)

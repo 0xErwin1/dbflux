@@ -89,14 +89,8 @@ pub(super) struct Planner<'a, F> {
     /// The items a first sync can give an id of the account to, in the order of
     /// their ids.
     equal: HashMap<Sameness, VecDeque<&'a str>>,
-    /// Local items that an incoming record has taken over, or that a first sync
-    /// renames: neither is added to the account as it is.
+    /// Local items that an incoming record has taken over.
     taken: HashSet<(SyncCollection, &'a str)>,
-    /// The id of the query of the account that has each name, of those that are
-    /// new here in a first sync.
-    account_names: BTreeMap<String, String>,
-    /// What those queries hold.
-    account_queries: HashSet<Sameness>,
     pub(super) puts: Vec<Put>,
     pub(super) adds: Vec<Add>,
     /// Every other operation.
@@ -138,8 +132,6 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             states: synced_states(local.snapshot),
             equal: HashMap::new(),
             taken: HashSet::new(),
-            account_names: BTreeMap::new(),
-            account_queries: HashSet::new(),
             puts: Vec::new(),
             adds: Vec::new(),
             operations: Vec::new(),
@@ -176,7 +168,6 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
                 None => self.deletion(key, state, version.version)?,
             }
         }
-        self.rename_equal_names(incoming);
 
         Ok(())
     }
@@ -190,14 +181,6 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         digest: Digest,
     ) -> Result<(), serde_json::Error> {
         let (collection, id) = (key.0, key.1.as_str());
-        if let RecordContent::SavedSqlQuery(query) = content
-            && self.counts.contains_key(&collection)
-        {
-            self.account_names
-                .entry(query.name.clone())
-                .or_insert_with(|| id.to_string());
-            self.account_queries.insert(sameness(content));
-        }
         let mut put = Put {
             id: id.to_string(),
             version,
@@ -293,52 +276,8 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             .map(|item| &item.record.content)
     }
 
-    /// The queries of this device that were never synced and have the name of
-    /// one of the account, with another id and another text: both stay, and the
-    /// one here goes up under the name of a copy. Called once every record of
-    /// the piece has taken the item that is equal to it.
-    ///
-    /// The rename is in the batch that brings the record of the account, so a
-    /// cut leaves both done or neither.
-    fn rename_equal_names(&mut self, incoming: &BTreeMap<Key, Version>) {
-        let collection = SyncCollection::SavedSqlQuery;
-        let renamed: Vec<(&'a str, &'a RecordContent, String)> = self
-            .here
-            .iter()
-            .filter(|((kind, id), _)| {
-                *kind == collection
-                    && self.counts.contains_key(kind)
-                    && self.never_synced(*kind, id)
-                    && !self.taken.contains(&(*kind, *id))
-                    && !incoming.contains_key(&(*kind, (*id).to_string()))
-            })
-            .filter_map(|((_, id), item)| {
-                let content = &item.record.content;
-                if self.account_queries.contains(&sameness(content)) {
-                    return None;
-                }
-                let account_id = self.account_names.get(name_of(content))?;
-                Some((*id, content, account_id.clone()))
-            })
-            .collect();
-
-        for (id, here, account_id) in renamed {
-            let content = self.copy_of(&account_id, id.to_string(), here);
-            self.taken.insert((collection, id));
-            self.resolve(collection, id);
-            self.operations.push(RemoteOp::Put {
-                id: id.to_string(),
-                version: 0,
-                content,
-                digest: None,
-                upload: true,
-            });
-        }
-    }
-
-    /// `here` under the name of a copy of this device, told as the conflict of
-    /// the record `id` of the account.
-    fn copy_of(&mut self, id: &str, copy_id: String, here: &RecordContent) -> RecordContent {
+    /// The record takes the feed, and what is here becomes a new record.
+    fn conflict(&mut self, id: &str, here: &RecordContent) {
         let collection = here.collection();
         let mut content = here.clone();
         let name = match &mut content {
@@ -346,23 +285,15 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             RecordContent::Snippet(snippet) => &mut snippet.name,
         };
         *name = format!("{name} ({})", self.local.device_name);
+        let copy_id = (self.new_id)();
 
         self.count(collection, |counts| counts.conflicts += 1);
         self.notices.push(Notice::Conflict {
             collection,
             id: id.to_string(),
-            copy_id,
+            copy_id: copy_id.clone(),
             copy_name: name.clone(),
         });
-
-        content
-    }
-
-    /// The record takes the feed, and what is here becomes a new record.
-    fn conflict(&mut self, id: &str, here: &RecordContent) {
-        let copy_id = (self.new_id)();
-        let content = self.copy_of(id, copy_id.clone(), here);
-
         self.adds.push(Add {
             id: copy_id,
             content,

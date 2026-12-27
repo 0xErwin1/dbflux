@@ -71,14 +71,16 @@ impl Runner {
     }
 
     fn take_names(&mut self, names: BTreeMap<DeviceId, DeviceInfo>) {
-        let Some(this) = self
-            .account
-            .as_ref()
-            .map(|account| account.member.device_id)
-        else {
+        let Some(account) = &self.account else {
             return;
         };
-        self.view.own_named = Some(names.contains_key(&this));
+        let this = account.member.device_id;
+        // A name that is not known now leaves what was known before.
+        if names.contains_key(&this) {
+            self.view.own_named = Some(true);
+        } else if account.engine.has_no_name(&account.replica, this) {
+            self.view.own_named = Some(false);
+        }
         self.view.names.extend(
             names
                 .into_iter()
@@ -91,10 +93,15 @@ impl Runner {
         }
     }
 
-    /// Writes the name of this device if the account has none. What cannot be
+    /// Writes the name of this device if the account has none, or if the
+    /// person typed one and what the account has is not known. What cannot be
     /// written now is no failure of sync.
     pub(super) fn write_name(&mut self) {
-        if self.view.own_named != Some(false) {
+        let due = match self.view.own_named {
+            Some(named) => !named,
+            None => self.naming.typed.is_some(),
+        };
+        if !due {
             return;
         }
         let name = match &self.naming.typed {

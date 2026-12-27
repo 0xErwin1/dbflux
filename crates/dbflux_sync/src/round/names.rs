@@ -98,6 +98,23 @@ impl Engine {
             .collect())
     }
 
+    /// Whether the account is known to give `device` no name: no record of it
+    /// was written, or the current one says none. `false` also while the
+    /// current one was not read, when a name that [`Engine::device_names`]
+    /// leaves out may well be there.
+    pub fn has_no_name<S: CopyStore>(&self, replica: &Replica<S>, device: DeviceId) -> bool {
+        let Some(&record_id) = self.name_ids.get(&device) else {
+            return false;
+        };
+        let version = self.version_of(replica, record_id);
+
+        version == 0
+            || self
+                .names
+                .get(&record_id)
+                .is_some_and(|seen| seen.version == version && seen.info.is_none())
+    }
+
     fn write_name<S: CopyStore>(
         &mut self,
         replica: &mut Replica<S>,

@@ -2,8 +2,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dbflux_storage::GateState;
 use dbflux_sync::Engine;
-use dbflux_sync_client::test_support::{Reply, World, account};
-use dbflux_sync_protocol::{DeviceId, DeviceName, DeviceSystem};
+use dbflux_sync_client::{
+    flow::rotate,
+    records::Records,
+    test_support::{Reply, World, account},
+};
+use dbflux_sync_protocol::{
+    CollectionName, DeviceId, DeviceName, DeviceSystem, LocalId, RecordHeader, RecordId,
+};
 
 use super::*;
 use crate::sync::worker::{FlowKind, Reason};
@@ -360,4 +366,101 @@ fn the_typed_name_is_used_by_continue_after_a_restart_and_not_kept() {
     let device = this_device(&rig);
     assert_eq!(name_of(&rig, device).as_deref(), Some("typed"));
     assert_eq!(saved_name(&mut rig), None);
+}
+
+/// The record id the name of `device` is under.
+fn name_record(rig: &Rig, peer: &Peer, device: DeviceId) -> RecordId {
+    let records =
+        Records::of(peer.machine.host(&rig.world), rig.world.space_of()).expect("records");
+    let mut replica = peer.machine.replica(&rig.world);
+    let mut session = peer.machine.session(&rig.world);
+    let header = RecordHeader {
+        collection: CollectionName::new("device_info").expect("collection"),
+        local_id: LocalId::new(device.to_string()).expect("id"),
+        format: 1,
+    };
+
+    records
+        .record_id(&mut replica, &mut session, &header)
+        .expect("record id")
+}
+
+/// Every record is written again with what it says, as after a revocation.
+fn written_again(rig: &Rig, peer: &Peer) {
+    let mut replica = peer.machine.replica(&rig.world);
+    let mut session = peer.machine.session(&rig.world);
+    rotate::start(
+        peer.machine.host(&rig.world),
+        rotate::Scope::Account,
+        &mut replica,
+        &mut session,
+    )
+    .expect("start")
+    .run(&mut replica, &mut session, |_| {})
+    .expect("rotated");
+}
+
+/// The server does not give `record` in the `nth` answer that would hold it,
+/// nor when it is asked for once more.
+fn not_answered(rig: &Rig, record: RecordId, nth: usize) {
+    let kept = serde_json::json!(record);
+    let seen = AtomicUsize::new(0);
+    rig.world.tamper_replies(move |request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        let mut body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+        let records = body["records"].as_array_mut().expect("records");
+        if records.iter().any(|one| one["record_id"] == kept) {
+            let at = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            if at == nth || at == nth + 1 {
+                records.retain(|one| one["record_id"] != kept);
+            }
+        }
+        Reply::json(body)
+    });
+}
+
+#[test]
+fn a_name_that_is_not_known_now_is_not_written_over() {
+    for restarted in [false, true] {
+        for nth in 1..=4 {
+            let (mut rig, mut peer, device) = member();
+            {
+                let store = rig.store();
+                let host = rig.host(&store);
+                let member = host.saved().expect("saved").member().expect("member");
+                let mut replica = host.replica(member, store.clone()).expect("replica");
+                let mut session = host.session(member).expect("session");
+                let mut engine = Engine::of(host, rig.world.space_of(), "desk").expect("engine");
+                let name = DeviceName::new("kitchen").expect("name");
+                engine
+                    .name_device(&mut replica, &mut session, &name, DeviceSystem::Linux)
+                    .expect("named");
+            }
+            rig.start();
+            give_name(&rig, &mut peer, "Study");
+            written_again(&rig, &peer);
+            not_answered(&rig, name_record(&rig, &peer, device), nth);
+
+            match restarted {
+                true => rig.restart(),
+                false => rig.sync_now(),
+            }
+            rig.world.honest_again();
+            rig.sync_now();
+
+            let context = format!("restarted {restarted}, answer {nth}");
+            assert_eq!(
+                named(&rig, &mut peer, device).as_deref(),
+                Some("kitchen"),
+                "{context}"
+            );
+            assert_eq!(
+                name_of(&rig, device).as_deref(),
+                Some("kitchen"),
+                "{context}"
+            );
+        }
+    }
 }

@@ -26,6 +26,18 @@ const WINDOW: usize = 256;
 /// stored after all arrives with the feed like any other version.
 pub(super) const OPEN_COMMITS: usize = 64;
 
+/// Whether the queries of a first sync that the account has no record of go
+/// up. Without one, all of them do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstSyncQueries {
+    GoUp,
+    /// A piece of the feed waits for an open commit: they are kept back, as
+    /// what it renames is.
+    WaitForCommit,
+    /// A record of the account was not read and may be later: they are held.
+    WaitForRecords,
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) enum Pushed {
     Done,
@@ -52,7 +64,11 @@ type Items<'a> = HashMap<(SyncCollection, &'a str), &'a RecordContent>;
 
 impl<S: CopyStore> Run<'_, S> {
     /// Pushes the pending changes, but not those of the items in `kept_back`.
-    pub(super) fn push(&mut self, kept_back: &Renames) -> Result<Pushed, RoundError> {
+    pub(super) fn push(
+        &mut self,
+        kept_back: &Renames,
+        first_sync: FirstSyncQueries,
+    ) -> Result<Pushed, RoundError> {
         self.round.held.clear();
         self.held_changes.clear();
         self.round.space_full = false;
@@ -73,7 +89,18 @@ impl<S: CopyStore> Run<'_, S> {
                 )
             })
             .collect();
-        let changes = self.hold_the_unsendable(changes, &items)?;
+        let mut changes = self.hold_the_unsendable(changes, &items)?;
+        if first_sync != FirstSyncQueries::GoUp && self.queries_in_first_sync() {
+            changes.retain(|change| {
+                let waits = change.collection == SyncCollection::SavedSqlQuery
+                    && change.synced_version == 0
+                    && !change.deleted;
+                if waits && first_sync == FirstSyncQueries::WaitForRecords {
+                    self.hold(change, &items, HeldWhy::Unread);
+                }
+                !waits
+            });
+        }
         let unread = self.unread_ids()?;
         let order = push_order(&changes);
 

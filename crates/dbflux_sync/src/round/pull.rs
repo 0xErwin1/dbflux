@@ -239,6 +239,7 @@ impl<S: CopyStore> Run<'_, S> {
             let settled = names.iter().map(|one| one.record_id.to_string());
             planned.batch.settled.extend(settled);
             self.keep_unread_of_deletions(records, &mut planned.batch)?;
+            self.keep_not_understood(records, &planned.notices);
             match self.tracking.apply(&planned.batch) {
                 Ok(()) => {
                     self.applied(&planned.batch, planned.notices);
@@ -252,6 +253,23 @@ impl<S: CopyStore> Run<'_, S> {
                 }
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+
+    /// The plan tells these by record id, and what stays here is by local id.
+    fn keep_not_understood(&mut self, records: &[Record], notices: &[Notice]) {
+        for notice in notices {
+            let Notice::NotUnderstood { record_id, .. } = notice else {
+                continue;
+            };
+            let found = records
+                .iter()
+                .find(|record| record.record_id.to_string() == *record_id);
+            self.not_understood.extend(found.map(|record| {
+                let header = &record.header;
+                let collection = header.collection.as_str().to_string();
+                (collection, header.local_id.as_str().to_string())
+            }));
         }
     }
 

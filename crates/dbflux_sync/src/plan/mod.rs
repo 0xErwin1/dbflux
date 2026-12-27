@@ -1,8 +1,11 @@
 //! What one read of the feed does to the local items.
 
 mod items;
+mod names;
 mod prefixes;
 mod read;
+
+pub(crate) use names::equal_names;
 
 use std::fmt;
 
@@ -74,7 +77,8 @@ pub enum Notice {
     },
     /// Changed on both sides, or two queries with one name in a first sync: the
     /// local content is now `copy_id`, under the name `copy_name`. `copy_id` is
-    /// a new item, or in the second case the local one that was renamed.
+    /// a new item, or in the second case the local one that was renamed. A plan
+    /// only gives the first: the second is decided once the feed is whole.
     Conflict {
         collection: SyncCollection,
         id: String,
@@ -182,8 +186,7 @@ impl fmt::Debug for Plan {
 /// `Incoming::choice_understood`.
 ///
 /// On top of the table: during a first sync an incoming record that is new here
-/// takes over an equal item at version 0; a saved query at version 0 with the
-/// name of an incoming one is renamed as a copy and goes up; prefixes are unique in each language
+/// takes over an equal item at version 0; prefixes are unique in each language
 /// once the whole batch is applied; and the records of a kind that the incoming
 /// choice turns off are left alone.
 pub fn plan(

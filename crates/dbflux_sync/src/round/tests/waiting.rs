@@ -119,9 +119,9 @@ fn two_equal_on_each_side(theirs: [&str; 2], mine: [&str; 2]) {
 #[test]
 fn a_round_whose_rename_waits_reads_the_feed_once() {
     let (world, mut laptop, mut phone) = two();
-    phone.device.query("theirs", "n", "same");
+    phone.device.snippet("theirs", "n", "p", "same");
     phone.sync(&world);
-    laptop.device.query("mine", "n", "draft");
+    laptop.device.snippet("mine", "n", "p", "draft");
     world.tamper_replies(|request, reply| {
         if !request.path.ends_with("/envelopes/read") {
             return reply;
@@ -130,7 +130,10 @@ fn a_round_whose_rename_waits_reads_the_feed_once() {
     });
     lose_commit(&world, &mut laptop);
     world.honest_again();
-    laptop.device.set_sql("mine", "same");
+    laptop.device.sql(
+        "UPDATE snp_snippets SET body = 'same' WHERE id = 'mine'",
+        &[],
+    );
     let before = world.request_paths().len();
 
     let round = laptop.sync(&world);

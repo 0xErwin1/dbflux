@@ -7,6 +7,7 @@ use super::*;
 mod accept;
 mod blocked;
 mod delete;
+mod equal_names;
 mod preview;
 mod races;
 mod remarks;

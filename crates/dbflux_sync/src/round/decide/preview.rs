@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dbflux_storage::{
-    EnabledCollection, RecordContent, RemoteOp, Snapshot, SnippetDraft, SyncCollection,
+    EnabledCollection, RecordContent, RemoteOp, Snapshot, SnippetDraft, SyncCollection, TrackedItem,
 };
 use dbflux_sync_client::{
     CopyStore,
@@ -14,8 +14,8 @@ use dbflux_sync_protocol::{LocalId, RecordId, limits::MAX_CIPHERTEXT_BYTES};
 use super::{ChoiceError, Difference, KindPreview, Preview};
 use crate::body::{Body, FORMAT, NotUnderstood, PREFERENCES};
 use crate::choice::Preferences;
-use crate::plan::{Incoming, Local, Notice, Plan, plan};
-use crate::round::{Held, HeldWhy, Run, again_for_keys, header, push::would_be_read};
+use crate::plan::{Incoming, Local, Notice, Plan, equal_names, plan};
+use crate::round::{Held, HeldWhy, RoundError, Run, again_for_keys, header, push::would_be_read};
 
 /// A body this small fits a record whatever its header and padding take.
 const SURELY_FITS: usize = MAX_CIPHERTEXT_BYTES - 4096;
@@ -90,8 +90,59 @@ impl<S: CopyStore> Run<'_, S> {
         let mut preview = preview_of(&planned, &snapshot, &records, &waiting);
         preview.space_id = Some(self.space_id);
         self.set_apart_what_stays(&planned, &snapshot, &records, &here_unread, &mut preview)?;
+        self.tell_equal_names(&planned, &snapshot, &records, &here_unread, &mut preview)?;
 
         Ok(preview)
+    }
+
+    /// Adds the renames a round would make once it has applied the whole feed,
+    /// which is what the plan was made on.
+    fn tell_equal_names(
+        &mut self,
+        planned: &Plan,
+        snapshot: &Snapshot,
+        records: &[Record],
+        here_unread: &ItemKeys,
+        preview: &mut Preview,
+    ) -> Result<(), ChoiceError> {
+        let collection = SyncCollection::SavedSqlQuery;
+        let Some(kind) = preview
+            .kinds
+            .iter_mut()
+            .find(|kind| kind.collection == collection)
+        else {
+            return Ok(());
+        };
+        let after = queries_after(planned, snapshot);
+        let in_account = by_local_id(records);
+
+        for renamed in equal_names(&after, self.device_name) {
+            let id = renamed.id.as_str();
+            let unusable = in_account
+                .get(&(collection.name(), id))
+                .is_some_and(|record| why_unusable(record).is_some());
+            let Some(here) = after.iter().find(|item| item.record.id == id) else {
+                continue;
+            };
+            if unusable
+                || here_unread.contains(&(collection, renamed.id.clone()))
+                || self.why_it_stays(id, &here.record.content)?.is_some()
+            {
+                continue;
+            }
+            kind.counts.conflicts += 1;
+            // A copy that the plan makes was not counted as added.
+            if snapshot.items.iter().any(|item| item.record.id == id) {
+                kind.counts.added_to_account = kind.counts.added_to_account.saturating_sub(1);
+            }
+            preview.differences.push(Difference::Both {
+                collection,
+                here: name(&here.record.content),
+                account: name(&here.record.content),
+            });
+        }
+
+        Ok(())
     }
 
     /// Tells apart what a round would hold: new items and what the plan
@@ -106,8 +157,7 @@ impl<S: CopyStore> Run<'_, S> {
         preview: &mut Preview,
     ) -> Result<(), ChoiceError> {
         let in_account = by_local_id(records);
-        // Items that take an id of the account, and those renamed, which are
-        // looked at with what the plan writes to send.
+        // Items that take an id of the account.
         let taken: BTreeSet<(SyncCollection, &str)> = planned
             .batch
             .operations
@@ -116,13 +166,6 @@ impl<S: CopyStore> Run<'_, S> {
                 RemoteOp::Rename {
                     collection, from, ..
                 } => Some((*collection, from.as_str())),
-                RemoteOp::Put {
-                    id,
-                    version: 0,
-                    content,
-                    upload: true,
-                    ..
-                } => Some((content.collection(), id.as_str())),
                 _ => None,
             })
             .collect();
@@ -228,11 +271,11 @@ impl<S: CopyStore> Run<'_, S> {
 
     /// Why this build could not send a new item, by the rules a round sends it
     /// by.
-    fn why_it_stays(
+    pub(in crate::round) fn why_it_stays(
         &mut self,
         id: &str,
         content: &RecordContent,
-    ) -> Result<Option<HeldWhy>, ChoiceError> {
+    ) -> Result<Option<HeldWhy>, RoundError> {
         if LocalId::new(id).is_err() {
             return Ok(Some(HeldWhy::InvalidId));
         }
@@ -386,16 +429,8 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
         .notices
         .iter()
         .filter_map(|notice| match notice {
-            Notice::Conflict {
-                collection,
-                id,
-                copy_id,
-                ..
-            } => {
-                // A renamed item is here under its own id, a new copy is not.
-                let mine = here
-                    .get(&(*collection, copy_id.as_str()))
-                    .or_else(|| here.get(&(*collection, id.as_str())))?;
+            Notice::Conflict { collection, id, .. } => {
+                let mine = here.get(&(*collection, id.as_str()))?;
                 let record = account.get(&(collection.name(), id.as_str()))?;
                 let body = record.body.as_ref()?;
                 let Ok(Body::Item(theirs)) =
@@ -507,6 +542,69 @@ fn snippets_after<'a>(
     }
 
     after
+}
+
+/// The saved queries of this device once the plan is applied, as far as a
+/// first sync changes them.
+fn queries_after(planned: &Plan, snapshot: &Snapshot) -> Vec<TrackedItem> {
+    let query = SyncCollection::SavedSqlQuery;
+    let mut after: BTreeMap<String, TrackedItem> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.record.content.collection() == query)
+        .map(|item| (item.record.id.clone(), item.clone()))
+        .collect();
+    let item = |id: &str, content: &RecordContent, version, digest| TrackedItem {
+        record: dbflux_storage::Record {
+            id: id.to_string(),
+            content: content.clone(),
+        },
+        version,
+        digest,
+    };
+
+    for operation in &planned.batch.operations {
+        match operation {
+            RemoteOp::Rename {
+                collection,
+                from,
+                to,
+            } if *collection == query => {
+                if let Some(held) = after.remove(from) {
+                    after.insert(to.clone(), item(to, &held.record.content, 0, None));
+                }
+            }
+            RemoteOp::Put {
+                id,
+                version,
+                content,
+                digest,
+                ..
+            } if content.collection() == query => {
+                after.insert(id.clone(), item(id, content, *version, *digest));
+            }
+            RemoteOp::Add { id, content, .. } if content.collection() == query => {
+                after.insert(id.clone(), item(id, content, 0, None));
+            }
+            RemoteOp::Delete { collection, id, .. } if *collection == query => {
+                after.remove(id);
+            }
+            RemoteOp::Raise {
+                collection,
+                id,
+                version,
+                digest,
+            } if *collection == query => {
+                if let Some(held) = after.get_mut(id) {
+                    held.version = *version;
+                    held.digest = *digest;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    after.into_values().collect()
 }
 
 fn name(content: &RecordContent) -> String {
