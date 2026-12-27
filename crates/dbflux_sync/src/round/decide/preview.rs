@@ -106,7 +106,8 @@ impl<S: CopyStore> Run<'_, S> {
         preview: &mut Preview,
     ) -> Result<(), ChoiceError> {
         let in_account = by_local_id(records);
-        // Items that take an id of the account.
+        // Items that take an id of the account, and those renamed, which are
+        // looked at with what the plan writes to send.
         let taken: BTreeSet<(SyncCollection, &str)> = planned
             .batch
             .operations
@@ -115,6 +116,13 @@ impl<S: CopyStore> Run<'_, S> {
                 RemoteOp::Rename {
                     collection, from, ..
                 } => Some((*collection, from.as_str())),
+                RemoteOp::Put {
+                    id,
+                    version: 0,
+                    content,
+                    upload: true,
+                    ..
+                } => Some((content.collection(), id.as_str())),
                 _ => None,
             })
             .collect();
@@ -378,8 +386,16 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
         .notices
         .iter()
         .filter_map(|notice| match notice {
-            Notice::Conflict { collection, id, .. } => {
-                let mine = here.get(&(*collection, id.as_str()))?;
+            Notice::Conflict {
+                collection,
+                id,
+                copy_id,
+                ..
+            } => {
+                // A renamed item is here under its own id, a new copy is not.
+                let mine = here
+                    .get(&(*collection, copy_id.as_str()))
+                    .or_else(|| here.get(&(*collection, id.as_str())))?;
                 let record = account.get(&(collection.name(), id.as_str()))?;
                 let body = record.body.as_ref()?;
                 let Ok(Body::Item(theirs)) =
@@ -399,6 +415,9 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
                 Some(Difference::Prefix {
                     kept: holders.get(&slot).map(|name| (*name).to_string()),
                     renamed: snippet.name.clone(),
+                    renamed_here: planned.batch.operations.iter().any(|operation| {
+                        matches!(operation, RemoteOp::Add { id: added, .. } if added == id)
+                    }),
                     from: from.clone(),
                     to: to.clone(),
                 })

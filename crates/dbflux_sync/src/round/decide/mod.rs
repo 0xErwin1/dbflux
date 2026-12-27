@@ -81,7 +81,8 @@ pub struct KindPreview {
 /// What a first sync would not simply add. Its names and prefixes are content.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Difference {
-    /// One record, changed on both sides: both are kept.
+    /// One record changed on both sides, or two queries with one name: both are
+    /// kept.
     Both {
         collection: SyncCollection,
         here: String,
@@ -92,6 +93,9 @@ pub enum Difference {
     Prefix {
         kept: Option<String>,
         renamed: String,
+        /// Whether `renamed` is the copy of this device, and not the snippet of
+        /// the account.
+        renamed_here: bool,
         from: String,
         to: String,
     },

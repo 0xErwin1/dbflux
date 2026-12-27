@@ -83,6 +83,7 @@ fn it_counts_and_names_what_would_happen_and_changes_nothing() {
             Difference::Prefix {
                 kept: Some("active users".into()),
                 renamed: "latest orders".into(),
+                renamed_here: false,
                 from: "sel".into(),
                 to: "sel-2".into(),
             },
@@ -174,6 +175,7 @@ fn it_names_the_snippet_that_has_the_prefix_afterwards() {
         preview.differences.contains(&Difference::Prefix {
             kept: Some("Theirs name".into()),
             renamed: "Mine name (phone)".into(),
+            renamed_here: true,
             from: "sel".into(),
             to: "sel-2".into(),
         }),
@@ -387,4 +389,150 @@ fn an_item_whose_record_was_not_read_is_told_as_staying_here() {
         .map(|held| (held.id.clone(), held.why))
         .collect();
     assert_eq!(held, told);
+}
+
+/// The account and this device each hold a query named `report`, with another
+/// id and another text.
+fn equal_names() -> (World, Peer, Peer) {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop.device.query("q1", "report", "theirs");
+    laptop.sync(&world);
+    phone.device.query("p1", "report", "mine");
+
+    (world, laptop, phone)
+}
+
+fn named(peer: &Peer) -> Vec<(String, String)> {
+    let mut queries: Vec<(String, String)> = peer.device.queries().into_values().collect();
+    queries.sort();
+    queries
+}
+
+fn both_kept() -> Vec<(String, String)> {
+    vec![
+        ("report".into(), "theirs".into()),
+        ("report (phone)".into(), "mine".into()),
+    ]
+}
+
+#[test]
+fn a_query_with_the_name_of_one_of_the_account_is_renamed_and_told() {
+    let (world, mut laptop, mut phone) = equal_names();
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert_eq!(
+        preview.kinds[0].counts,
+        FirstSyncCounts {
+            added_here: 1,
+            added_to_account: 0,
+            equal: 0,
+            conflicts: 1,
+        }
+    );
+    assert_eq!(
+        preview.differences,
+        [Difference::Both {
+            collection: QUERY,
+            here: "report".into(),
+            account: "report".into(),
+        }]
+    );
+
+    let backup = phone.backup("backup.db");
+    phone.accept(&world, &preview, &backup).expect("accept");
+    phone.sync(&world);
+
+    assert_eq!(named(&phone), both_kept());
+    assert_eq!(phone.pending(), 0);
+    laptop.sync(&world);
+    assert_eq!(named(&laptop), both_kept());
+}
+
+#[test]
+fn a_device_that_joins_after_the_rename_sees_no_second_conflict() {
+    let (world, mut peers) = devices(&["laptop", "phone", "desk", "new"]);
+    let mut new = peers.pop().expect("new");
+    let mut desk = peers.pop().expect("desk");
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop.device.query("q1", "report", "theirs");
+    laptop.sync(&world);
+    phone.enable(&world);
+    phone.device.query("p1", "report", "mine");
+    phone.sync(&world);
+    // The same text as the one that kept the name: they are one.
+    desk.device.query("d1", "report", "theirs");
+
+    for peer in [&mut desk, &mut new] {
+        let preview = peer.preview(&world).expect("preview");
+        assert!(preview.differences.is_empty(), "{:?}", preview.differences);
+        assert_eq!(preview.kinds[0].counts.conflicts, 0);
+        peer.enable(&world);
+        peer.sync(&world);
+        assert_eq!(named(peer), both_kept());
+    }
+}
+
+#[test]
+fn a_cut_at_any_request_of_the_first_sync_renames_once() {
+    let mut left = 0;
+    loop {
+        let (world, mut laptop, mut phone) = equal_names();
+        phone.enable(&world);
+        world.cut_after(left, true);
+
+        let ran = phone.run(&world);
+
+        let unreached = world.cut_pending();
+        assert_eq!(ran.is_ok(), unreached, "cut {left}");
+        settle(&world, &mut [&mut phone, &mut laptop]);
+        assert_eq!(named(&phone), both_kept(), "cut {left}");
+        assert_eq!(named(&laptop), both_kept(), "cut {left}");
+        if unreached {
+            break;
+        }
+        left += 1;
+    }
+}
+
+/// Names that the person can tell apart are not renamed, and neither is one
+/// that is equal to a query of the account.
+#[test]
+fn only_an_equal_name_with_another_text_renames() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    laptop.enable(&world);
+    laptop.device.query("q1", "report", "theirs");
+    laptop.device.query("q2", "report", "also theirs");
+    laptop.sync(&world);
+    phone.device.query("p1", "Report", "mine");
+    phone.device.query("p2", "report", "also theirs");
+
+    let preview = phone.preview(&world).expect("preview");
+
+    assert!(preview.differences.is_empty(), "{:?}", preview.differences);
+    assert_eq!(preview.kinds[0].counts.equal, 1);
+    assert_eq!(preview.kinds[0].counts.added_to_account, 1);
+}
+
+/// Outside a first sync nothing changes.
+#[test]
+fn an_equal_name_after_the_first_sync_stays() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.query("q1", "report", "theirs");
+    laptop.sync(&world);
+    phone.sync(&world);
+    phone.device.query("p1", "report", "mine");
+    laptop.device.query("q2", "report", "more");
+
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    let names: Vec<String> = named(&phone).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["report", "report", "report"]);
 }
