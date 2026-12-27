@@ -23,6 +23,6 @@ pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, pl
 pub use push::{PushOrder, push_order};
 pub use round::{
     Choice, ChoiceError, Difference, Engine, Held, HeldWhy, KindPreview, KindState, NotSet,
-    Preview, Round, RoundError, Stopped,
+    Preview, Round, RoundError, Stopped, kind_states,
 };
 pub use stores::SyncStore;

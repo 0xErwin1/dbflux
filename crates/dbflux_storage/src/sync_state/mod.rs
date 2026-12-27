@@ -184,15 +184,20 @@ impl SyncState {
     }
 }
 
-/// Whether the tables are there, and an error when a newer build made them.
-fn is_saved(tx: &Transaction<'_>) -> Result<bool, StorageError> {
-    let tables: i64 = tx.query_row(
+/// Whether the tables of the state of sync are there.
+pub(crate) fn has_tables(conn: &Connection) -> Result<bool, StorageError> {
+    let tables: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'syn_store'",
         [],
         |row| row.get(0),
     )?;
 
-    if tables == 0 {
+    Ok(tables > 0)
+}
+
+/// Whether the tables are there, and an error when a newer build made them.
+fn is_saved(tx: &Transaction<'_>) -> Result<bool, StorageError> {
+    if !has_tables(tx)? {
         return Ok(false);
     }
 

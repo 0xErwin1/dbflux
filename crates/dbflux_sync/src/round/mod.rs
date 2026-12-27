@@ -89,7 +89,9 @@ mod pull;
 mod push;
 mod saved;
 
-pub use decide::{Choice, ChoiceError, Difference, KindPreview, KindState, NotSet, Preview};
+pub use decide::{
+    Choice, ChoiceError, Difference, KindPreview, KindState, NotSet, Preview, kind_states,
+};
 use pull::{Pulled, Renames};
 use push::Pushed;
 
@@ -122,6 +124,9 @@ pub struct Round {
     /// nothing went up. One that another device rewrote each time it was read
     /// is not told so: it is only [`Round::left`].
     pub choice_unreadable: bool,
+    /// It was not used because the server did not give it, which says nothing
+    /// about what it holds. [`Round::choice_unreadable`] is true too.
+    pub choice_withheld: bool,
     /// The space takes nothing but deletions.
     pub space_full: bool,
     /// Records that may still be on the server after a deletion was ended
@@ -263,6 +268,7 @@ impl Engine {
             choice_id: None,
             choice_understood: false,
             choice_rewritten: false,
+            choice_withheld: false,
             account: None,
             choice_version: 0,
             feed_read: FeedRead::default(),
@@ -291,6 +297,8 @@ struct Run<'a, S> {
     choice_understood: bool,
     /// It was being written each time it was last read.
     choice_rewritten: bool,
+    /// The server did not give it when it was last asked.
+    choice_withheld: bool,
     /// The account's choice, `None` while it has none.
     account: Option<Preferences>,
     /// The version of the preferences record when the choice was last asked, 0

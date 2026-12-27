@@ -184,7 +184,7 @@ impl JoinRequest {
         match self.host.client.enrollment_reply(self.sealed.request_id) {
             Ok(sealed) => return self.answered(&sealed),
             Err(ApiError::Refused(Refusal::NotFound)) => {}
-            Err(ApiError::Wait { retry_after }) => {
+            Err(ApiError::Wait { retry_after, .. }) => {
                 wait = retry_after.map_or(wait, |asked| asked.max(wait));
             }
             Err(error) => {

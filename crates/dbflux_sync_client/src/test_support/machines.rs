@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Instant};
 
 use dbflux_sync_crypto::DeviceKeys;
-use dbflux_sync_protocol::{CommitPush, DeviceName, DeviceSystem, SpaceId};
+use dbflux_sync_protocol::{CommitPush, DeviceName, DeviceSystem, Origin, SpaceId};
 
 use super::{INVITE, MemoryFlows, MemoryKeyring, MemoryStore, Reply, Request, State, World};
 use crate::{
@@ -166,6 +166,11 @@ pub fn join(world: &World, active: &Machine) -> Machine {
 
 /// What the tests of other crates do with the server double.
 impl World {
+    /// Where the server listens, for a client that the test makes itself.
+    pub fn origin(&self) -> Origin {
+        self.server.origin.clone()
+    }
+
     /// Changes what the server answers from now on.
     pub fn tamper_replies(
         &self,

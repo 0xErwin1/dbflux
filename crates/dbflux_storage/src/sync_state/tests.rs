@@ -677,3 +677,33 @@ fn the_flow_state_is_read_at_one_moment() {
         );
     }
 }
+
+#[test]
+fn whether_sync_saved_anything_is_known_without_the_lock() {
+    let runtime = StorageRuntime::in_memory().expect("runtime");
+    let lock_file = {
+        let mut name = runtime.dbflux_db_path().as_os_str().to_owned();
+        name.push(".sync-lock");
+        std::path::PathBuf::from(name)
+    };
+
+    assert!(!runtime.has_sync_state().expect("asked"));
+    assert!(!lock_file.exists(), "asking takes no lock");
+
+    let lock = runtime.try_sync_lock().expect("lock").expect("free");
+    let state = lock.state().expect("state");
+    save(&state, Some("flow")).expect("save");
+    assert!(runtime.has_sync_state().expect("asked while it is held"));
+
+    save(&state, None).expect("forget");
+    assert!(!runtime.has_sync_state().expect("asked"));
+}
+
+#[test]
+fn a_saved_state_of_a_newer_build_is_there_too() {
+    let fixture = Fixture::new();
+    fixture.save(Some("flow"));
+    fixture.sql("UPDATE syn_store SET format = 2");
+
+    assert!(fixture.runtime.has_sync_state().expect("asked"));
+}

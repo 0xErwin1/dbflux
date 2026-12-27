@@ -8,7 +8,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use dbflux_storage::{SyncLock, SyncState, error::StorageError};
@@ -29,11 +29,14 @@ const COMMITS: &str = "commits";
 /// A write can wait 5 s for another writer of the database, so it is used off
 /// the interface thread. A database with two hard links is not supported: each
 /// name would have its own lock and its own write-ahead log.
-pub struct SyncStore(Mutex<SyncState>);
+///
+/// A clone is the same store.
+#[derive(Clone)]
+pub struct SyncStore(Arc<Mutex<SyncState>>);
 
 impl SyncStore {
     pub fn open(lock: &SyncLock) -> Result<Self, StoreError> {
-        Ok(Self(Mutex::new(lock.state().map_err(failed)?)))
+        Ok(Self(Arc::new(Mutex::new(lock.state().map_err(failed)?))))
     }
 
     fn state(&self) -> MutexGuard<'_, SyncState> {

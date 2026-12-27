@@ -1,0 +1,239 @@
+use std::time::{Duration, Instant};
+
+use super::{Schedule, Wake};
+
+fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+/// A schedule whose first round ended well at `start`.
+fn idle(start: Instant) -> Schedule {
+    let mut schedule = Schedule::new(start);
+    schedule.ran(start, false, false);
+    schedule
+}
+
+fn next_run(schedule: &mut Schedule, from: Instant) -> Option<Instant> {
+    loop {
+        match schedule.next()? {
+            (at, Wake::Run) => return Some(at),
+            (at, Wake::Poll) => schedule.polled(at.max(from)),
+            (at, Wake::Look) => schedule.looked(at.max(from)),
+        }
+    }
+}
+
+#[test]
+fn a_round_is_due_at_start() {
+    let start = Instant::now();
+
+    assert_eq!(Schedule::new(start).next(), Some((start, Wake::Run)));
+}
+
+#[test]
+fn after_a_round_the_database_is_checked_every_second_and_a_round_runs_after_30() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+
+    assert_eq!(schedule.next(), Some((start + secs(1), Wake::Poll)));
+    schedule.polled(start + secs(1));
+    assert_eq!(schedule.next(), Some((start + secs(2), Wake::Poll)));
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(30)));
+}
+
+#[test]
+fn a_round_runs_2_s_after_the_last_write() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+
+    schedule.wrote(start + secs(3));
+    schedule.wrote(start + secs(4));
+
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(6)));
+}
+
+#[test]
+fn writes_that_go_on_wait_at_most_10_s_from_the_first() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+
+    for second in 3..=12 {
+        schedule.wrote(start + secs(second));
+    }
+
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(13)));
+}
+
+#[test]
+fn what_is_left_runs_at_once_at_most_10_times_without_progress() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+
+    for _ in 0..10 {
+        schedule.ran(start, true, false);
+        assert_eq!(schedule.next(), Some((start, Wake::Run)));
+    }
+    schedule.ran(start, true, false);
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(5)));
+    schedule.ran(start, true, false);
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(10)));
+}
+
+#[test]
+fn progress_starts_the_count_of_what_is_left_again() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+
+    for round in 0..40 {
+        schedule.ran(start, true, round % 10 == 9);
+        assert_eq!(schedule.next(), Some((start, Wake::Run)), "round {round}");
+    }
+}
+
+#[test]
+fn a_failure_is_tried_again_after_5_10_20_s_up_to_5_min() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+
+    for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+        schedule.failed(start, None);
+        assert_eq!(schedule.next(), Some((start + secs(seconds), Wake::Run)));
+    }
+}
+
+#[test]
+fn what_the_server_asked_is_waited_for() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+
+    schedule.failed(start, Some(secs(3000)));
+    assert_eq!(schedule.next(), Some((start + secs(3000), Wake::Run)));
+
+    schedule.failed(start, Some(secs(1)));
+    assert_eq!(schedule.next(), Some((start + secs(10), Wake::Run)));
+}
+
+#[test]
+fn a_write_does_not_hurry_the_try_after_a_failure() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+    schedule.failed(start, None);
+
+    schedule.wrote(start);
+
+    assert_eq!(schedule.next(), Some((start + secs(5), Wake::Run)));
+}
+
+#[test]
+fn a_round_that_ends_well_starts_the_waits_again() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+    schedule.failed(start, None);
+    schedule.failed(start, None);
+
+    schedule.ran(start, false, false);
+    schedule.failed(start, None);
+
+    assert_eq!(schedule.next(), Some((start + secs(5), Wake::Run)));
+}
+
+#[test]
+fn a_halted_schedule_wakes_for_nothing_until_asked() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+    schedule.failed(start, None);
+
+    schedule.halt();
+    schedule.wrote(start);
+    assert_eq!(schedule.next(), None);
+
+    schedule.asked(start + secs(7));
+    assert_eq!(schedule.next(), Some((start + secs(7), Wake::Run)));
+}
+
+#[test]
+fn a_request_of_the_person_tries_at_once_and_starts_the_waits_again() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+    schedule.failed(start, None);
+    schedule.failed(start, None);
+
+    schedule.asked(start);
+    assert_eq!(schedule.next(), Some((start, Wake::Run)));
+    schedule.failed(start, None);
+    assert_eq!(schedule.next(), Some((start + secs(5), Wake::Run)));
+}
+
+#[test]
+fn a_lock_held_elsewhere_is_tried_every_10_s() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+
+    for _ in 0..3 {
+        schedule.locked_out(start);
+        assert_eq!(schedule.next(), Some((start + secs(10), Wake::Run)));
+    }
+}
+
+#[test]
+fn a_schedule_that_watches_looks_every_10_s_until_asked() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+
+    schedule.watch(start);
+    assert_eq!(schedule.next(), Some((start + secs(10), Wake::Look)));
+    schedule.looked(start + secs(10));
+    assert_eq!(schedule.next(), Some((start + secs(20), Wake::Look)));
+
+    schedule.asked(start + secs(11));
+    assert_eq!(schedule.next(), Some((start + secs(11), Wake::Run)));
+    schedule.ran(start + secs(11), false, false);
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(41)));
+}
+
+#[test]
+fn a_request_of_the_person_starts_the_count_of_what_is_left_again() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+    for _ in 0..11 {
+        schedule.ran(start, true, false);
+    }
+
+    schedule.asked(start);
+    schedule.ran(start, true, false);
+
+    assert_eq!(schedule.next(), Some((start, Wake::Run)));
+}
+
+#[test]
+fn a_flow_that_waits_is_tried_again_with_the_waits_of_a_failure() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+
+    for seconds in [5, 10, 20] {
+        schedule.flows_wait(start, true);
+        schedule.ran(start, false, false);
+
+        assert!(!schedule.flows_are_due(start + secs(seconds - 1)));
+        assert!(schedule.flows_are_due(start + secs(seconds)));
+        assert_eq!(next_run(&mut schedule, start), Some(start + secs(seconds)));
+    }
+
+    schedule.flows_wait(start, false);
+    schedule.ran(start, false, false);
+
+    assert!(!schedule.flows_are_due(start + secs(3600)));
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(30)));
+}
+
+#[test]
+fn a_flow_that_waits_does_not_hurry_the_try_after_a_failure() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+    schedule.flows_wait(start, true);
+    let now = start + secs(6);
+
+    schedule.failed(now, Some(secs(600)));
+
+    assert_eq!(schedule.next(), Some((now + secs(600), Wake::Run)));
+}

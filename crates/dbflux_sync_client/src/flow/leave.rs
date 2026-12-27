@@ -23,7 +23,10 @@
 //! [`Notice::KeysNotOpened`], which only matters to a member, and keeps what is
 //! about a device that may be left in the account: each names its account.
 
-use dbflux_sync_protocol::{DeviceId, IdentityOp, Signer};
+use std::collections::BTreeMap;
+
+use dbflux_sync_protocol::{CollectionName, DeviceId, IdentityOp, Signer};
+use serde::{Deserialize, Serialize};
 
 use super::{
     FlowError, Host, LostKey, Member, Notice, Running, Saved, change::in_chain, wrap::wrap_missing,
@@ -45,7 +48,7 @@ pub struct Unfinished {
     pub revocation: Option<DeviceId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedBy {
     pub signer: Signer,
     pub at_ms: i64,
@@ -223,6 +226,40 @@ impl Unfinished {
 }
 
 impl Leaving {
+    /// Saves what the person has to be told of the revocation that
+    /// [`revoked`] found, with what is about to be deleted by kind. Call it
+    /// before anything is deleted, all of it at once. `false` if it was saved
+    /// before: its counts change only if there is still something to delete,
+    /// which says that the first deletion was not done.
+    pub fn tell_revoked(&self, deleted: BTreeMap<CollectionName, u64>) -> Result<bool, FlowError> {
+        let member = self.member;
+        let mut new = false;
+        self.host.update_member(member, |saved| {
+            let told = saved.notices.iter_mut().find_map(|notice| match notice {
+                Notice::Revoked {
+                    device_id, deleted, ..
+                } if *device_id == member.device_id => Some(deleted),
+                _ => None,
+            });
+            new = told.is_none();
+            if let Some(told) = told {
+                if deleted.values().any(|count| *count > 0) {
+                    *told = deleted;
+                }
+            } else {
+                saved.tell(Notice::Revoked {
+                    account_id: member.account_id,
+                    device_id: member.device_id,
+                    by: self.revoked_by.clone(),
+                    deleted,
+                });
+            }
+            Ok(())
+        })?;
+
+        Ok(new)
+    }
+
     /// Deletes the keys, the copy and the record, in that order. That it began
     /// is saved first, so that a cut is finished by running this again from a
     /// new step, or by [`resume`](super::resume) at the next start.

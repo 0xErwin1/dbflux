@@ -947,3 +947,18 @@ fn an_answer_for_a_record_that_changed_since_leaves_it_pending_also_once_it_was_
     assert!(change.deleted);
     assert_eq!(synced(&fixture, "q"), (1, Some(A)));
 }
+
+#[test]
+fn only_what_others_write_changes_the_number_of_the_database() {
+    let fixture = Fixture::enabled();
+    let number = || fixture.tracking.data_version().expect("number");
+    let start = number();
+
+    fixture.settle();
+    assert_eq!(number(), start, "what tracking writes itself");
+
+    insert(&fixture, "from-elsewhere");
+    let after = number();
+    assert_ne!(after, start);
+    assert_eq!(number(), after);
+}

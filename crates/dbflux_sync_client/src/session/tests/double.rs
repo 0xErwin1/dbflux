@@ -79,7 +79,8 @@ fn a_held_write_waits_and_a_moved_head_is_pulled_first() {
     assert_eq!(
         session.push(world.space, &push),
         Err(ApiError::Wait {
-            retry_after: Some(Duration::from_secs(30))
+            retry_after: Some(Duration::from_secs(30)),
+            status: 429
         })
     );
     assert_eq!(session.commits(world.space, 0).unwrap().len(), 0);

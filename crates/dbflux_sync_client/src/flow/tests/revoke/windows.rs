@@ -3,6 +3,7 @@
 use dbflux_sync_protocol::IdentityEntry;
 
 use super::*;
+use crate::flow::tests::moved_to;
 use crate::flow::{
     change,
     leave::{forget, turn_off},
@@ -156,10 +157,11 @@ fn values_of_a_forgotten_account_write_nothing_into_the_next_one() {
         .unwrap();
     let other = World::empty();
     create(&other, &laptop);
-    let saved = laptop.flows.json();
     let requests = other.server.seen().len();
     let mut replica = laptop.replica(&other);
     let mut session = laptop.session(&other);
+    moved_to(&world, &laptop);
+    let saved = laptop.flows.json();
 
     let refused = [
         rotating.run(&mut replica, &mut session, |_| {}).map(drop),

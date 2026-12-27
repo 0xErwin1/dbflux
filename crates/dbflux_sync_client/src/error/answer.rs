@@ -28,7 +28,7 @@ pub(crate) fn from_answer(status: u16, retry_after: Option<&str>, body: &[u8]) -
     serde_json::from_slice(body)
         .ok()
         .and_then(|body| from_code(status, retry_after, body))
-        .unwrap_or(ApiError::Server(ServerFault::Unexpected))
+        .unwrap_or(ApiError::Server(ServerFault::Status(status)))
 }
 
 fn from_code(status: u16, retry_after: Option<&str>, body: Body) -> Option<ApiError> {
@@ -37,7 +37,10 @@ fn from_code(status: u16, retry_after: Option<&str>, body: Body) -> Option<ApiEr
         let retry_after = retry_after
             .and_then(|seconds| seconds.parse().ok())
             .map(|seconds| Duration::from_secs(seconds).min(MAX_WAIT));
-        Some(ApiError::Wait { retry_after })
+        Some(ApiError::Wait {
+            retry_after,
+            status,
+        })
     };
     let pull_first = |moved, head: Option<Head>| {
         let head = head?;

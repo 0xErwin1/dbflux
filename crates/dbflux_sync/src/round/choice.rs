@@ -15,6 +15,7 @@ impl<S: CopyStore> Run<'_, S> {
     /// Asks the choice the account has now, at a head no older than the copy's,
     /// and follows a newer one. The caller has pulled.
     pub(super) fn ask_choice(&mut self) -> Result<(), RoundError> {
+        self.choice_withheld = false;
         let Some(record_id) = self.choice_id else {
             return Ok(());
         };
@@ -32,6 +33,7 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         let (records, unread) = self.choice_record(record_id)?;
+        self.choice_withheld = unread.iter().any(|one| one.why == Why::Withheld);
         // Not a choice that cannot be read: the next call reads it.
         self.choice_rewritten = unread.iter().any(|one| one.why == Why::WrittenMeanwhile);
         if self.choice_rewritten {
