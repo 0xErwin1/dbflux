@@ -1,0 +1,652 @@
+use dbflux_app::keymap::{Command, ContextId};
+use dbflux_app::sync::worker::Reason;
+use dbflux_components::composites::help;
+use dbflux_components::controls::{Button, Checkbox, Input, InputIndentInline, InputOutdentInline};
+use dbflux_components::icons::AppIcon;
+use dbflux_components::modals::{Modal, ModalVariant};
+use dbflux_components::primitives::{BannerBlock, BannerVariant, Chamfer, ChamferRing, Icon, Text};
+use dbflux_components::tokens::{ChamferCut, ChromeColors, ModalMetrics, Spacing, ui};
+use dbflux_ui_base::keymap::shortcut_label;
+use dbflux_ui_base::sync::Words;
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::ActiveTheme;
+use gpui_component::input::{Textarea, TextareaState};
+
+use super::screen::{AskForm, ChangeForm, CreateForm, RecoverForm, Screen};
+use super::{DialogKind, FlowDialog};
+
+/// Where the artboards put what went wrong.
+enum Problem {
+    Invite(String),
+    Words(String),
+    Banner(String),
+}
+
+/// The id of the field of an asked word.
+const WORD_IDS: [&str; 3] = ["sync-word-0", "sync-word-1", "sync-word-2"];
+
+/// The words are drawn in four columns of six.
+const ROWS: usize = 6;
+
+impl FlowDialog {
+    fn problem(&self) -> Option<Problem> {
+        let reason = self.reason.as_ref()?;
+        let text = |key: &str| dbflux_i18n::t!(key);
+        let lost = |creating: bool| {
+            Problem::Banner(text(if creating {
+                "sync.dialog.lost_keep_words"
+            } else {
+                "sync.dialog.lost"
+            }))
+        };
+
+        let problem = match (reason, &self.screen) {
+            // Those screens say it with their own banner or under their fields.
+            (_, Screen::LoseKeys | Screen::Unconfirmed | Screen::Outcome(_)) => return None,
+            (Reason::NeedsDetails | Reason::KeysNotHeld(_), _) => return None,
+            (Reason::WrongWords(_), Screen::Ask(_)) => return None,
+            (Reason::InviteInvalid, Screen::Create(_)) => {
+                Problem::Invite(text("sync.dialog.invite_invalid"))
+            }
+            (Reason::UnknownWords(positions), Screen::Recover(_) | Screen::Change(_)) => {
+                let first = positions.first().copied().unwrap_or_default();
+                Problem::Words(dbflux_i18n::t!("sync.dialog.unknown_word", n = first))
+            }
+            (Reason::WordsRefused | Reason::OtherWords, Screen::Change(_)) => {
+                Problem::Words(text("sync.dialog.not_present_words"))
+            }
+            (Reason::WordsRefused, Screen::Recover(_)) => {
+                Problem::Banner(text("sync.dialog.words_refused"))
+            }
+            (Reason::OtherWords, Screen::Recover(_)) => {
+                Problem::Banner(text("sync.dialog.other_words"))
+            }
+            // A creation that goes on has shown its words already.
+            (Reason::Offline, Screen::Create(form)) if form.fixed => lost(true),
+            (Reason::Offline, Screen::Create(_) | Screen::Change(_)) => {
+                Problem::Banner(text("sync.dialog.unreachable"))
+            }
+            (Reason::Offline, Screen::Ask(_) | Screen::Waiting) => {
+                lost(self.kind == DialogKind::Create)
+            }
+            (Reason::Offline, Screen::Recover(_)) => lost(false),
+            _ => Problem::Banner(text("sync.state.server_error")),
+        };
+
+        Some(problem)
+    }
+
+    /// Whether the main button offers the same again.
+    fn offers_retry(&self) -> bool {
+        matches!(self.problem(), Some(Problem::Banner(_)))
+            && !matches!(self.reason, Some(Reason::WordsRefused | Reason::OtherWords))
+    }
+
+    fn title(&self) -> (String, AppIcon) {
+        let change = self.kind == DialogKind::Change;
+        let key = match &self.screen {
+            Screen::Words { .. } if change => "sync.dialog.new_words_title",
+            Screen::Words { .. } => "sync.dialog.words_title",
+            Screen::Ask(_) if change => "sync.dialog.check_new_title",
+            Screen::Ask(_) => "sync.dialog.check_title",
+            _ => match self.kind {
+                DialogKind::Create => "sync.dialog.create_title",
+                DialogKind::Recover => "sync.turn_on.recover",
+                DialogKind::Change => "sync.dialog.change_title",
+            },
+        };
+        let icon = match &self.screen {
+            Screen::Unconfirmed | Screen::Outcome(Words::Neither) => AppIcon::TriangleAlert,
+            _ if self.kind == DialogKind::Create
+                && matches!(self.screen, Screen::Create(_) | Screen::Waiting) =>
+            {
+                AppIcon::RefreshCcw
+            }
+            _ => AppIcon::KeyRound,
+        };
+
+        (dbflux_i18n::t!(key), icon)
+    }
+
+    /// The main button: its label, its icon and what it says while busy.
+    fn main_action(&self) -> (&'static str, Option<AppIcon>, &'static str) {
+        let (label, icon) = match &self.screen {
+            Screen::Create(_) | Screen::Change(_) | Screen::Words { .. } => {
+                ("sync.action.continue", Some(AppIcon::ArrowRight))
+            }
+            Screen::Ask(_) if self.kind == DialogKind::Change => {
+                ("sync.dialog.change_words", Some(AppIcon::Check))
+            }
+            Screen::Ask(_) => ("sync.turn_on.create_button", Some(AppIcon::Check)),
+            Screen::Recover(_) => ("sync.turn_on.recover_button", Some(AppIcon::Check)),
+            Screen::Waiting | Screen::Unconfirmed => {
+                ("sync.dialog.try_again", Some(AppIcon::RefreshCcw))
+            }
+            Screen::LoseKeys => ("sync.dialog.change_anyway", None),
+            Screen::Outcome(Words::Neither) => {
+                ("sync.dialog.turn_off_here", Some(AppIcon::CircleSlash))
+            }
+            Screen::Outcome(_) => ("sync.action.close", Some(AppIcon::Check)),
+        };
+        let busy = match &self.screen {
+            Screen::Create(form) if !form.fixed => "sync.dialog.checking",
+            Screen::Change(_) | Screen::Words { .. } => "sync.dialog.checking",
+            _ => match self.kind {
+                DialogKind::Create => "sync.dialog.creating",
+                DialogKind::Recover => "sync.dialog.recovering",
+                DialogKind::Change => "sync.dialog.changing",
+            },
+        };
+
+        if self.offers_retry() {
+            let icon = if matches!(self.screen, Screen::Recover(_)) {
+                AppIcon::Check
+            } else {
+                AppIcon::RefreshCcw
+            };
+            return ("sync.dialog.try_again", Some(icon), busy);
+        }
+
+        (label, icon, busy)
+    }
+
+    fn cancel_label(&self) -> Option<&'static str> {
+        let under_way = self.is_busy()
+            && matches!(
+                self.screen,
+                Screen::Ask(_) | Screen::Recover(_) | Screen::Unconfirmed | Screen::Waiting
+            );
+
+        match &self.screen {
+            Screen::Outcome(Words::Neither) => Some("sync.action.close"),
+            Screen::Outcome(_) => None,
+            _ if under_way => Some("sync.action.close"),
+            Screen::Unconfirmed => Some("sync.dialog.not_now"),
+            _ => Some("modals.confirm.cancel"),
+        }
+    }
+
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
+        let (label, icon, busy) = self.main_action();
+        let cancel = self.cancel_label().map(|key| {
+            Button::new("sync-cancel", dbflux_i18n::t!(key))
+                .focus_handle(&self.cancel_focus)
+                .when_some(
+                    shortcut_label(ContextId::Modal, Command::Cancel),
+                    Button::kbd,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+        });
+        let start_over = (self.kind == DialogKind::Recover
+            && self.reason == Some(Reason::OtherWords))
+        .then(|| {
+            Button::new("sync-start-over", dbflux_i18n::t!("sync.dialog.start_over"))
+                .on_click(cx.listener(|this, _, window, cx| this.start_over(window, cx)))
+        });
+        let id = match self.screen {
+            Screen::Outcome(Words::Neither) => "sync-turn-off-here",
+            _ => "sync-primary",
+        };
+        let main = Button::new(
+            id,
+            dbflux_i18n::t!(if self.is_busy() { busy } else { label }),
+        )
+        .map(|button| match self.screen {
+            Screen::LoseKeys | Screen::Outcome(Words::Neither) => button.danger(),
+            _ => button.primary(),
+        })
+        .disabled(!self.can_act(cx))
+        .when_some(
+            if self.is_busy() {
+                Some(AppIcon::Loader)
+            } else {
+                icon
+            },
+            Button::icon,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.act(window, cx)));
+
+        div()
+            .flex()
+            .items_center()
+            .gap(ModalMetrics::FOOTER_GAP)
+            .children(start_over)
+            .children(cancel)
+            .child(main)
+    }
+
+    fn body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let problem = self.problem();
+        let (invite, words) = match &problem {
+            Some(Problem::Invite(text)) => (Some(text.clone()), None),
+            Some(Problem::Words(text)) => (None, Some(text.clone())),
+            _ => (None, None),
+        };
+        let body = div().flex().flex_col().gap(Spacing::MD);
+        let body = match &self.screen {
+            Screen::Create(form) => body.children(self.create_fields(form, invite, cx)),
+            Screen::Recover(form) => body.children(self.recover_fields(form, words, window, cx)),
+            Screen::Change(form) => body.children(self.change_fields(form, words, window, cx)),
+            Screen::Words { words, copied } => body
+                .child(self.copy_button(*copied, cx))
+                .child(Self::word_grid(words.expose(), cx))
+                .child(Self::warning(
+                    "sync-words-warning",
+                    "sync.dialog.shown_once",
+                )),
+            Screen::Ask(form) => body.children(Self::ask_fields(form, cx)),
+            Screen::Waiting => body,
+            Screen::Unconfirmed => {
+                body.child(Self::warning("sync-dialog-banner", "sync.dialog.keep_both"))
+            }
+            Screen::LoseKeys => {
+                body.child(Self::danger(dbflux_i18n::t!("sync.dialog.keys_missing")))
+            }
+            Screen::Outcome(outcome) => {
+                let key = match outcome {
+                    Words::Neither => "sync.dialog.changed_elsewhere",
+                    Words::Earlier => "sync.dialog.earlier_words",
+                    Words::Old | Words::New => "sync.dialog.not_made",
+                };
+                body.child(Self::danger(dbflux_i18n::t!(key)))
+            }
+        };
+        let banner = match problem {
+            Some(Problem::Banner(text)) => Some(Self::danger(text)),
+            _ => None,
+        };
+
+        body.children(banner)
+    }
+
+    fn danger(text: String) -> AnyElement {
+        BannerBlock::new(BannerVariant::Danger, text)
+            .id("sync-dialog-banner")
+            .into_any_element()
+    }
+
+    fn warning(id: &'static str, key: &str) -> AnyElement {
+        BannerBlock::new(BannerVariant::Warning, dbflux_i18n::t!(key))
+            .id(id)
+            .default_icon(AppIcon::Shield)
+            .into_any_element()
+    }
+
+    fn label(key: &str, adornment: Option<AnyElement>, cx: &App) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(Spacing::SM)
+            .text_size(ModalMetrics::FIELD_LABEL_FONT)
+            .text_color(cx.theme().muted_foreground)
+            .child(dbflux_i18n::t!(key))
+            .children(adornment)
+    }
+
+    fn field(label: Div, control: impl IntoElement) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(ModalMetrics::FIELD_GAP)
+            .child(label)
+            .child(control)
+            .into_any_element()
+    }
+
+    fn create_fields(
+        &self,
+        form: &CreateForm,
+        invite_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let server = form.server.as_ref().map(|server| {
+            let input = Input::new(server)
+                .id("sync-server")
+                .aria_label(dbflux_i18n::t!("sync.dialog.server"))
+                .disabled(form.fixed)
+                .prefix(Icon::new(AppIcon::Server).size(ui(14.0)));
+            Self::field(Self::label("sync.dialog.server", None, cx), input)
+        });
+        let email = Input::new(&form.email)
+            .id("sync-email")
+            .aria_label(dbflux_i18n::t!("sync.dialog.email"));
+        let invite_help = help(
+            "sync-invite-help",
+            self.invite_help.clone(),
+            dbflux_i18n::t!("sync.dialog.invite_help_label"),
+            dbflux_i18n::t!("sync.dialog.invite_help"),
+        );
+        let invite = Input::new(&form.invite)
+            .id("sync-invite")
+            .aria_label(dbflux_i18n::t!("sync.dialog.invite"))
+            .secret(true)
+            .error(invite_error)
+            .caption_icon(AppIcon::CircleAlert);
+        let name = form.name.as_ref().map(|name| {
+            let input = Input::new(name)
+                .id("sync-name")
+                .aria_label(dbflux_i18n::t!("sync.dialog.device_name"))
+                .disabled(form.fixed);
+            Self::field(Self::label("sync.dialog.device_name", None, cx), input)
+        });
+
+        server
+            .into_iter()
+            .chain([
+                Self::field(Self::label("sync.dialog.email", None, cx), email),
+                Self::field(
+                    Self::label(
+                        "sync.dialog.invite",
+                        Some(invite_help.into_any_element()),
+                        cx,
+                    ),
+                    invite,
+                ),
+            ])
+            .chain(name)
+            .collect()
+    }
+
+    fn recover_fields(
+        &self,
+        form: &RecoverForm,
+        words_error: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let fixed = self.alive;
+        let mut fields = Vec::new();
+
+        if let Some([server, email, name]) = &form.account {
+            for (input, id, key, icon) in [
+                (server, "sync-server", "sync.dialog.server", true),
+                (email, "sync-email", "sync.dialog.email", false),
+                (name, "sync-name", "sync.dialog.device_name", false),
+            ] {
+                let input = Input::new(input)
+                    .id(id)
+                    .aria_label(dbflux_i18n::t!(key))
+                    .disabled(fixed)
+                    .when(icon, |input| {
+                        input.prefix(Icon::new(AppIcon::Server).size(ui(14.0)))
+                    });
+                fields.push(Self::field(Self::label(key, None, cx), input));
+            }
+        }
+        fields.push(Self::field(
+            Self::label("sync.recovery.words", None, cx),
+            Self::words_field(&form.words, words_error, window, cx),
+        ));
+
+        fields
+    }
+
+    fn change_fields(
+        &self,
+        form: &ChangeForm,
+        words_error: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let seen = Checkbox::new("sync-seen")
+            .checked(form.seen)
+            .label(dbflux_i18n::t!("sync.dialog.seen"))
+            .on_click(cx.listener(|this, seen: &bool, _, cx| {
+                if let Screen::Change(form) = &mut this.screen {
+                    form.seen = *seen;
+                    cx.notify();
+                }
+            }));
+        let seen_help = help(
+            "sync-seen-help",
+            self.seen_help.clone(),
+            dbflux_i18n::t!("sync.dialog.seen_help_label"),
+            dbflux_i18n::t!("sync.dialog.seen_help"),
+        );
+
+        vec![
+            Self::field(
+                Self::label("sync.recovery.words", None, cx),
+                Self::words_field(&form.words, words_error, window, cx),
+            ),
+            div()
+                .flex()
+                .items_center()
+                .gap(Spacing::SM)
+                .child(seen)
+                .child(seen_help)
+                .into_any_element(),
+        ]
+    }
+
+    /// The multi-line field in the frame of the other fields. Tab leaves it.
+    fn words_field(
+        words: &Entity<TextareaState>,
+        error: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let focused = words.read(cx).focus_handle(cx).contains_focused(window, cx);
+        let theme = cx.theme();
+        let border = if error.is_some() {
+            theme.danger
+        } else {
+            theme.border
+        };
+        let tint = ChromeColors::tint(theme);
+        let background = theme.background;
+        let danger = theme.danger;
+
+        let mut frame = Chamfer::new(ChamferCut::CONTROL)
+            .fill(background)
+            .border(border);
+        if focused {
+            frame = frame.ring(ChamferRing::focus(tint));
+        }
+        let area = div()
+            .debug_selector(|| "sync-words-input".to_owned())
+            .id("sync-words-input")
+            .relative()
+            .w_full()
+            .font_family(dbflux_components::fonts::editor_family(cx))
+            .capture_action(|_: &InputIndentInline, window, cx| {
+                cx.stop_propagation();
+                window.focus_next(cx);
+            })
+            .capture_action(|_: &InputOutdentInline, window, cx| {
+                cx.stop_propagation();
+                window.focus_prev(cx);
+            })
+            .child(frame)
+            .child(
+                Textarea::new(words)
+                    .appearance(false)
+                    .redacted(true)
+                    .aria_label(dbflux_i18n::t!("sync.recovery.words"))
+                    .h(ui(88.0)),
+            );
+        let caption = error.map(|error| {
+            div()
+                .debug_selector(|| "sync-words-error".to_owned())
+                .id("sync-words-error")
+                .flex()
+                .items_center()
+                .gap(Spacing::XS)
+                .child(Icon::new(AppIcon::CircleAlert).size(ui(13.0)).color(danger))
+                .child(Text::body(error).danger())
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(Spacing::XXS)
+            .child(area)
+            .children(caption)
+    }
+
+    fn ask_fields(form: &AskForm, cx: &App) -> Vec<AnyElement> {
+        form.positions
+            .iter()
+            .zip(&form.inputs)
+            .zip(WORD_IDS)
+            .map(|((position, input), id)| {
+                let label = dbflux_i18n::t!("sync.dialog.word", n = position);
+                let error = form
+                    .wrong
+                    .contains(position)
+                    .then(|| dbflux_i18n::t!("sync.dialog.wrong_word", n = position));
+                let input = Input::new(input)
+                    .id(id)
+                    .aria_label(label.clone())
+                    .secret(true)
+                    .error(error)
+                    .caption_icon(AppIcon::CircleAlert);
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(ModalMetrics::FIELD_GAP)
+                    .child(
+                        div()
+                            .text_size(ModalMetrics::FIELD_LABEL_FONT)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    )
+                    .child(input)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn copy_button(&self, copied: bool, cx: &mut Context<Self>) -> Div {
+        let icon = if copied {
+            AppIcon::Check
+        } else {
+            AppIcon::Copy
+        };
+
+        div().flex().justify_end().child(
+            Button::new("sync-copy-words", dbflux_i18n::t!("sync.dialog.copy_all"))
+                .secondary()
+                .icon(icon)
+                .icon_only()
+                .on_click(cx.listener(|this, _, _, cx| this.copy_words(cx))),
+        )
+    }
+
+    /// The words, column by column. Nothing that reads the window gets them.
+    fn word_grid(words: &str, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let words: Vec<&str> = words.split_whitespace().collect();
+        let columns = words.chunks(ROWS).enumerate().map(|(column, words)| {
+            let cells = words.iter().enumerate().map(|(row, word)| {
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(Spacing::SM)
+                    .px(Spacing::SM)
+                    .py(Spacing::XXS)
+                    .child(
+                        Chamfer::new(ChamferCut::CONTROL)
+                            .fill(theme.background)
+                            .border(theme.border),
+                    )
+                    .child(div().w(ui(18.0)).child(
+                        Text::code((column * ROWS + row + 1).to_string()).muted_foreground(),
+                    ))
+                    .child(Text::code((*word).to_owned()))
+            });
+
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(Spacing::XS)
+                .children(cells)
+        });
+
+        div()
+            .debug_selector(|| "sync-word-grid".to_owned())
+            .id("sync-word-grid")
+            .frame_redacted(true)
+            .flex()
+            .gap(Spacing::XS)
+            .children(columns)
+            .into_any_element()
+    }
+
+    fn title_extra(&self) -> Option<AnyElement> {
+        matches!(self.screen, Screen::Words { .. }).then(|| {
+            help(
+                "sync-words-help",
+                self.title_help.clone(),
+                dbflux_i18n::t!("sync.dialog.words_help_label"),
+                dbflux_i18n::t!("sync.dialog.words_help"),
+            )
+            .into_any_element()
+        })
+    }
+}
+
+impl Render for FlowDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_next) {
+            let target = match self.screen {
+                // What gives keys up is never where the keyboard starts.
+                Screen::LoseKeys => Some(self.cancel_focus.clone()),
+                _ => self.screen.first_field(cx),
+            };
+            self.focus.focus(target.as_ref(), window, cx);
+        }
+
+        let (title, icon) = self.title();
+        let danger = matches!(
+            self.screen,
+            Screen::Unconfirmed | Screen::Outcome(Words::Neither)
+        );
+        // Enter runs the main action, but never one that gives something up.
+        let confirms = !matches!(
+            self.screen,
+            Screen::LoseKeys | Screen::Outcome(Words::Neither)
+        );
+        let close = cx.entity().downgrade();
+        let confirm = cx.entity().downgrade();
+        let can_act = self.can_act(cx);
+
+        let mut modal = Modal::new(title)
+            .id("sync-dialog")
+            .icon(icon)
+            .variant(if danger {
+                ModalVariant::Danger
+            } else {
+                ModalVariant::Default
+            })
+            .width(ui(600.0))
+            .block_scroll()
+            .focus_handle(self.focus.handle())
+            .body(self.body(window, cx))
+            .footer(self.footer(cx))
+            .on_close(move |window, cx| {
+                if let Err(error) = close.update(cx, |this, cx| this.close(window, cx)) {
+                    log::debug!("sync: the dialog was gone: {error}");
+                }
+            });
+        if let Some(extra) = self.title_extra() {
+            modal = modal.header_extra(extra);
+        }
+        if confirms {
+            modal = modal
+                .confirm_enabled(can_act)
+                .on_confirm(move |window, cx| {
+                    if let Err(error) = confirm.update(cx, |this, cx| this.act(window, cx)) {
+                        log::debug!("sync: the dialog was gone: {error}");
+                    }
+                });
+        }
+
+        modal
+    }
+}

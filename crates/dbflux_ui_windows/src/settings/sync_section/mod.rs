@@ -9,8 +9,9 @@ use dbflux_core::chrono::Local;
 use dbflux_storage::SyncCollection;
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
+use dbflux_ui_base::sync::AccountNotice;
 use dbflux_ui_base::sync::{
-    self, DeviceId, KindState, SectionView, SyncAction, SyncDialog, SyncHandle, SyncNews, ViewInput,
+    self, KindState, SectionView, SyncAction, SyncDialog, SyncHandle, SyncNews, ViewInput, Waiting,
 };
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
@@ -18,7 +19,9 @@ use gpui::*;
 
 use super::section_trait::SectionFocusEvent;
 use super::{SettingsSection, SettingsSectionId};
+use dialog::{DialogEvent, DialogKind, FlowDialog};
 
+mod dialog;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -33,6 +36,17 @@ enum SyncItem {
     Open(SyncDialog),
 }
 
+/// The one line of a request that failed.
+fn report_failure(cx: &mut App) {
+    report_error(
+        UserFacingError::new(
+            ErrorKind::Network,
+            dbflux_i18n::t!("sync.state.server_error"),
+        ),
+        cx,
+    );
+}
+
 pub(super) struct SyncSection {
     app_state: Entity<AppStateEntity>,
     /// `None` if the application does not sync.
@@ -42,7 +56,8 @@ pub(super) struct SyncSection {
     kinds_help: Entity<PopoverState>,
     /// The dialog the person asked for, until one opens it.
     requested: Option<SyncDialog>,
-    may_be_in_account: Vec<DeviceId>,
+    dialog: Option<Entity<FlowDialog>>,
+    _dialog_events: Option<Subscription>,
     /// Requests of this section with no answer yet.
     asked: BTreeSet<RequestId>,
     content_focused: bool,
@@ -65,36 +80,42 @@ impl SyncSection {
             .iter()
             .flat_map(|sync| {
                 [
-                    cx.observe(sync, |this, _, cx| this.take_waiting(cx)),
+                    cx.observe(sync, |_, _, cx| cx.notify()),
                     cx.subscribe(sync, |this, _, news: &SyncNews, cx| this.hear(news, cx)),
                 ]
             })
             .collect();
 
-        let mut section = Self {
+        Self {
             app_state,
             sync,
             title_help: cx.new(PopoverState::help),
             offline_help: cx.new(PopoverState::help),
             kinds_help: cx.new(PopoverState::help),
             requested: None,
-            may_be_in_account: Vec::new(),
+            dialog: None,
+            _dialog_events: None,
             asked: BTreeSet::new(),
             content_focused: false,
             cursor: 0,
             stops: Vec::new(),
             _subscriptions: subscriptions,
-        };
-        section.take_waiting(cx);
-        section
+        }
     }
 
-    fn take_waiting(&mut self, cx: &mut Context<Self>) {
-        if let Some(sync) = &self.sync {
-            let devices = sync.update(cx, |sync, _| sync.take_may_be_in_account());
-            self.may_be_in_account.extend(devices);
-        }
-        cx.notify();
+    /// What the person is to be told, each with a Close. A revocation is not
+    /// among them: the state says it.
+    fn told(&self, cx: &App) -> Vec<Waiting> {
+        let waiting = self
+            .sync
+            .as_ref()
+            .map(|sync| sync.read(cx).waiting())
+            .unwrap_or_default();
+
+        waiting
+            .into_iter()
+            .filter(|told| !matches!(told, Waiting::Account(AccountNotice::Revoked { .. })))
+            .collect()
     }
 
     fn hear(&mut self, news: &SyncNews, cx: &mut Context<Self>) {
@@ -104,18 +125,8 @@ impl SyncSection {
 
         if self.asked.remove(id) && *answer != dbflux_app::sync::worker::Answer::Done {
             log::warn!("sync: a request of the settings ended with {answer:?}");
-            Self::report_failure(cx);
+            report_failure(cx);
         }
-    }
-
-    fn report_failure(cx: &mut Context<Self>) {
-        report_error(
-            UserFacingError::new(
-                ErrorKind::Network,
-                dbflux_i18n::t!("sync.state.server_error"),
-            ),
-            cx,
-        );
     }
 
     fn state(&self, cx: &App) -> SyncState {
@@ -138,7 +149,7 @@ impl SyncSection {
         sync::section_view(&ViewInput {
             state,
             former_devices,
-            may_be_in_account: &self.may_be_in_account,
+            notices: &self.told(cx),
             now: Local::now(),
         })
     }
@@ -170,7 +181,19 @@ impl SyncSection {
             );
         }
 
+        let told = view
+            .notices
+            .iter()
+            .flat_map(|banner| banner.actions.iter())
+            .map(|(action, _)| SyncItem::Act(*action));
+
         if !view.account {
+            let at = if view.turn_on {
+                items.len() - 3
+            } else {
+                items.len()
+            };
+            items.splice(at..at, told);
             return items;
         }
 
@@ -182,6 +205,7 @@ impl SyncSection {
                     .map(|(action, _)| SyncItem::Act(*action)),
             );
         }
+        items.extend(told);
         items.extend(
             state
                 .devices
@@ -211,10 +235,48 @@ impl SyncSection {
         SyncDialog::Kind { kind, turn_on }
     }
 
-    /// The one place a dialog is asked for.
-    fn open_dialog(&mut self, dialog: SyncDialog, cx: &mut Context<Self>) {
+    /// The one place a dialog is asked for. Those without a dialog yet stay
+    /// asked for.
+    fn open_dialog(&mut self, dialog: SyncDialog, window: &mut Window, cx: &mut Context<Self>) {
         self.requested = Some(dialog);
         cx.notify();
+
+        let (kind, continuing) = match dialog {
+            SyncDialog::CreateAccount => (DialogKind::Create, false),
+            SyncDialog::Recover => (DialogKind::Recover, false),
+            SyncDialog::ChangeWords => (DialogKind::Change, false),
+            SyncDialog::Continue(FlowKind::Creating) => (DialogKind::Create, true),
+            SyncDialog::Continue(FlowKind::Recovering) => (DialogKind::Recover, true),
+            SyncDialog::Continue(FlowKind::ChangingWords) => (DialogKind::Change, true),
+            _ => return,
+        };
+        let Some(sync) = self.sync.clone() else {
+            return;
+        };
+
+        let dialog = cx.new(|cx| FlowDialog::new(sync, kind, continuing, window, cx));
+        self._dialog_events = Some(cx.subscribe_in(&dialog, window, Self::dialog_event));
+        self.dialog = Some(dialog);
+    }
+
+    fn dialog_event(
+        &mut self,
+        _dialog: &Entity<FlowDialog>,
+        event: &DialogEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialog = None;
+        cx.notify();
+
+        if matches!(event, DialogEvent::TurnOff) {
+            self.open_dialog(SyncDialog::TurnOff, window, cx);
+        }
+    }
+
+    /// The dialog that covers the settings window, if one is open.
+    pub(super) fn overlay(&self) -> Option<AnyView> {
+        self.dialog.clone().map(AnyView::from)
     }
 
     fn send(&mut self, request: Request, cx: &mut Context<Self>) {
@@ -228,23 +290,31 @@ impl SyncSection {
             }
             Err(error) => {
                 log::warn!("sync: {error}");
-                Self::report_failure(cx);
+                report_failure(cx);
             }
         }
     }
 
-    fn run(&mut self, action: SyncAction, cx: &mut Context<Self>) {
+    fn run(&mut self, action: SyncAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => {
                 self.send(Request::SyncNow, cx);
             }
+            SyncAction::Dismiss(index) => {
+                let told = self.told(cx);
+                if let (Some(sync), Some(told)) = (&self.sync, told.get(index)) {
+                    sync.update(cx, |sync, cx| {
+                        sync.dismiss(told);
+                        cx.notify();
+                    });
+                }
+            }
             SyncAction::ViewInAudit => self
                 .app_state
                 .update(cx, |state, cx| state.request_open_audit(None, cx)),
-            SyncAction::AddThisDevice => self.open_dialog(SyncDialog::AddThisDevice, cx),
             SyncAction::Discard(kind) => self.send(Request::Discard(kind), cx),
             SyncAction::CloseApproval => self.send(Request::Discard(FlowKind::Approval), cx),
-            SyncAction::Continue(kind) => self.open_dialog(SyncDialog::Continue(kind), cx),
+            SyncAction::Continue(kind) => self.open_dialog(SyncDialog::Continue(kind), window, cx),
         }
     }
 
@@ -253,7 +323,7 @@ impl SyncSection {
             SyncItem::TitleHelp => &self.title_help,
             SyncItem::OfflineHelp => &self.offline_help,
             SyncItem::KindsHelp => &self.kinds_help,
-            SyncItem::Open(dialog) => return self.open_dialog(dialog, cx),
+            SyncItem::Open(dialog) => return self.open_dialog(dialog, window, cx),
             SyncItem::Act(action) => {
                 let state = self.state(cx);
                 let view = self.view(&state, cx);
@@ -261,9 +331,10 @@ impl SyncSection {
                     .banners
                     .iter()
                     .chain(&view.approval)
+                    .chain(&view.notices)
                     .any(|banner| banner.actions.contains(&(action, true)));
                 if usable {
-                    self.run(action, cx);
+                    self.run(action, window, cx);
                 }
                 return;
             }

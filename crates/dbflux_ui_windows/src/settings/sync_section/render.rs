@@ -77,10 +77,10 @@ impl SyncSection {
                 "sync.action.view_in_audit",
                 Some(AppIcon::FingerprintPattern),
             ),
-            SyncAction::AddThisDevice => (
-                "sync-add-this-device".into(),
-                "sync.turn_on.join_button",
-                Some(AppIcon::ArrowRight),
+            SyncAction::Dismiss(index) => (
+                format!("sync-dismiss-{index}").into(),
+                "sync.action.close",
+                None,
             ),
             SyncAction::Discard(kind) => (
                 format!("sync-discard-{}", slug(kind)).into(),
@@ -333,6 +333,16 @@ impl SyncSection {
         )
     }
 
+    fn render_told(&self, view: &SectionView, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        view.notices
+            .iter()
+            .enumerate()
+            .map(|(index, banner)| {
+                self.render_banner(format!("sync-told-{index}").into(), banner, cx)
+            })
+            .collect()
+    }
+
     fn render_devices(&self, view: &SectionView, state: &SyncState, cx: &mut Context<Self>) -> Div {
         let group = section_header(
             dbflux_i18n::t!("sync.devices.group"),
@@ -343,14 +353,7 @@ impl SyncSection {
             .approval
             .as_ref()
             .map(|banner| self.render_banner("sync-approval".into(), banner, cx));
-        let may_be: Vec<AnyElement> = view
-            .may_be_in_account
-            .iter()
-            .enumerate()
-            .map(|(index, banner)| {
-                self.render_banner(format!("sync-may-be-{index}").into(), banner, cx)
-            })
-            .collect();
+        let told = self.render_told(view, cx);
         let rows = state
             .devices
             .iter()
@@ -381,7 +384,7 @@ impl SyncSection {
             .flex_col()
             .child(group)
             .children(approval)
-            .children(may_be)
+            .children(told)
             .child(Self::table(
                 "sync-devices",
                 columns,
@@ -534,6 +537,9 @@ impl Render for SyncSection {
             .collect();
 
         let mut body = div().flex().flex_col().gap(Spacing::SM).children(banners);
+        if !view.account {
+            body = body.children(self.render_told(&view, cx));
+        }
         if view.turn_on {
             body = body.child(self.render_turn_on(cx));
         }

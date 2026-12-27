@@ -6,8 +6,9 @@ use dbflux_app::sync::worker::{
 };
 use dbflux_components::icons::AppIcon;
 use dbflux_storage::SyncCollection;
+use dbflux_sync_client::Notice;
 
-use super::{DeviceId, KeyringError, KindState, Signer};
+use super::{DeviceId, KeyringError, KindState, Signer, Waiting};
 
 #[cfg(test)]
 mod tests;
@@ -26,7 +27,8 @@ pub enum SyncAction {
     Retry,
     CheckAgain,
     ViewInAudit,
-    AddThisDevice,
+    /// Closes the thing told at this place of [`ViewInput::notices`].
+    Dismiss(usize),
     Discard(FlowKind),
     Continue(FlowKind),
     CloseApproval,
@@ -50,7 +52,7 @@ pub struct ViewInput<'a> {
     pub state: &'a SyncState,
     /// The devices the account had before this one was revoked.
     pub former_devices: &'a [DeviceInfo],
-    pub may_be_in_account: &'a [DeviceId],
+    pub notices: &'a [Waiting],
     pub now: DateTime<Local>,
 }
 
@@ -63,7 +65,8 @@ pub struct SectionView {
     pub account: bool,
     /// An approval that was not finished.
     pub approval: Option<SyncBanner>,
-    pub may_be_in_account: Vec<SyncBanner>,
+    /// What the person is told once, each with its Close.
+    pub notices: Vec<SyncBanner>,
 }
 
 impl SyncBanner {
@@ -111,16 +114,11 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
         .unfinished_approval
         .filter(|_| approval_waits)
         .map(approval_banner);
-    let may_be_in_account = input
-        .may_be_in_account
+    let notices = input
+        .notices
         .iter()
-        .map(|_| {
-            SyncBanner::new(
-                SyncTone::Warning,
-                AppIcon::TriangleAlert,
-                dbflux_i18n::t!("sync.unfinished.may_be_in_account"),
-            )
-        })
+        .enumerate()
+        .flat_map(|(index, told)| notice_banners(input, index, told))
         .collect();
 
     SectionView {
@@ -129,7 +127,7 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
         account: state.account.is_some() && !revoked && !keys_are_out_of_reach,
         banners,
         approval,
-        may_be_in_account,
+        notices,
     }
 }
 
@@ -273,8 +271,10 @@ fn stopped_banner(reason: StoppedReason) -> SyncBanner {
             dbflux_i18n::t!("sync.state.newer"),
         )
         .detail(dbflux_i18n::t!("sync.state.update_this_one")),
-        // Nobody is left to ask.
-        StoppedReason::Crashed => general().actions([ViewInAudit]),
+        // Nobody is left to ask: only a new process helps.
+        StoppedReason::Crashed => general()
+            .detail(dbflux_i18n::t!("sync.state.restart"))
+            .actions([ViewInAudit]),
         StoppedReason::Keyring(KeyringError::Failed)
         | StoppedReason::Storage
         | StoppedReason::OtherChannel
@@ -310,8 +310,7 @@ fn revoked_banner(revocation: &Revocation, former: &[DeviceInfo]) -> SyncBanner 
     };
 
     let lines: Vec<String> = deleted_line(revocation).into_iter().chain(advice).collect();
-    let mut banner = SyncBanner::new(SyncTone::Danger, AppIcon::CircleAlert, title)
-        .actions([SyncAction::AddThisDevice]);
+    let mut banner = SyncBanner::new(SyncTone::Danger, AppIcon::CircleAlert, title);
     banner.detail = (!lines.is_empty()).then(|| lines.join(" "));
 
     banner
@@ -378,8 +377,8 @@ fn unfinished_banner(kind: FlowKind, may_exist: bool) -> Option<SyncBanner> {
             Some("sync.unfinished.keep_words"),
         ),
         FlowKind::Revocation => ("sync.unfinished.revocation", None),
-        FlowKind::Rotation => ("sync.unfinished.rotation", None),
-        FlowKind::Approval => return None,
+        // The worker tries a rotation again by itself.
+        FlowKind::Rotation | FlowKind::Approval => return None,
     };
     let enrols = matches!(
         kind,
@@ -395,11 +394,61 @@ fn unfinished_banner(kind: FlowKind, may_exist: bool) -> Option<SyncBanner> {
         .filter(|_| may_exist || !enrols)
         .map(|note| dbflux_i18n::t!(note));
 
-    Some(if enrols {
+    Some(if enrols || kind == FlowKind::Revocation {
         banner.actions([SyncAction::Discard(kind), SyncAction::Continue(kind)])
     } else {
         banner.actions([SyncAction::Continue(kind)])
     })
+}
+
+/// One banner for each device a notice names, or one for the notice. The kind
+/// of round that changed items is told as a toast instead.
+fn notice_banners(input: &ViewInput<'_>, index: usize, told: &Waiting) -> Vec<SyncBanner> {
+    let named = |device: DeviceId| {
+        let device = device_name(input, device);
+        dbflux_i18n::t!("sync.told.may_be_in_account", device = device)
+    };
+    let titles = match told {
+        Waiting::MayBeInAccount(device) => vec![named(*device)],
+        Waiting::Account(Notice::ApprovalExpired { device_id, .. }) => vec![named(*device_id)],
+        Waiting::Account(Notice::AnsweredByOther {
+            device_id, also, ..
+        }) => [Some(*device_id), *also]
+            .into_iter()
+            .flatten()
+            .map(named)
+            .collect(),
+        Waiting::Account(Notice::JoinDropped { .. } | Notice::RecoveryAbandoned { .. }) => {
+            vec![dbflux_i18n::t!("sync.unfinished.may_be_added")]
+        }
+        Waiting::Account(Notice::LeftListed { .. }) => {
+            vec![dbflux_i18n::t!("sync.told.left_listed")]
+        }
+        Waiting::Account(Notice::KeysNotOpened { .. }) => {
+            vec![dbflux_i18n::t!("sync.told.keys_not_opened")]
+        }
+        // The state says it for as long as it holds.
+        Waiting::Account(Notice::Revoked { .. }) => Vec::new(),
+    };
+
+    titles
+        .into_iter()
+        .map(|title| {
+            SyncBanner::new(SyncTone::Warning, AppIcon::TriangleAlert, title)
+                .actions([SyncAction::Dismiss(index)])
+        })
+        .collect()
+}
+
+fn device_name(input: &ViewInput<'_>, device: DeviceId) -> String {
+    input
+        .state
+        .devices
+        .iter()
+        .chain(input.former_devices)
+        .find(|known| known.id == device)
+        .and_then(|known| known.name.clone())
+        .unwrap_or_else(|| short_id(device))
 }
 
 fn approval_banner(device: DeviceId) -> SyncBanner {

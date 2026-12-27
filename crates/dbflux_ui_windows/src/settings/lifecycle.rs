@@ -487,7 +487,9 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_section_confirm.is_some() {
+        if self.pending_section_confirm.is_some()
+            || self.active_section_entity.overlay(cx).is_some()
+        {
             return;
         }
 
@@ -572,7 +574,9 @@ impl SettingsCoordinator {
             return false;
         };
 
-        if self.pending_section_confirm.is_some() {
+        if self.pending_section_confirm.is_some()
+            || self.active_section_entity.overlay(cx).is_some()
+        {
             return false;
         }
 
@@ -613,7 +617,9 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.pending_section_confirm.is_some() {
+        if self.pending_section_confirm.is_some()
+            || self.active_section_entity.overlay(cx).is_some()
+        {
             return false;
         }
 

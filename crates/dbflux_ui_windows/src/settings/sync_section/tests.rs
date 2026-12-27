@@ -25,7 +25,7 @@ use super::SyncSection;
 use crate::settings::{ActiveSettingsSection, SettingsCoordinator, SettingsSectionId};
 
 /// Never the keyring of the system. Without an account nothing asks it.
-struct NoKeyring;
+pub(super) struct NoKeyring;
 
 impl Keyring for NoKeyring {
     fn store(&self, _key: &KeyRef, _secret: &str) -> Result<(), KeyringError> {
@@ -41,18 +41,18 @@ impl Keyring for NoKeyring {
     }
 }
 
-struct Rig<'a> {
-    app_state: Entity<AppStateEntity>,
-    sync: Entity<SyncHandle>,
-    settings: Entity<SettingsCoordinator>,
-    window: &'a mut VisualTestContext,
+pub(super) struct Rig<'a> {
+    pub(super) app_state: Entity<AppStateEntity>,
+    pub(super) sync: Entity<SyncHandle>,
+    pub(super) settings: Entity<SettingsCoordinator>,
+    pub(super) window: &'a mut VisualTestContext,
 }
 
-fn device(n: u8) -> DeviceId {
+pub(super) fn device(n: u8) -> DeviceId {
     DeviceId::new(uuid::Uuid::from_bytes([n; 16]))
 }
 
-fn member(status: Status) -> SyncState {
+pub(super) fn member(status: Status) -> SyncState {
     let device_info = |n: u8, this_device| DeviceInfo {
         id: device(n),
         name: Some(format!("device-{n}")),
@@ -83,14 +83,23 @@ fn member(status: Status) -> SyncState {
     }
 }
 
-fn off() -> SyncState {
+pub(super) fn off() -> SyncState {
     SyncState {
         status: Status::Off,
         ..SyncState::default()
     }
 }
 
-fn open(cx: &mut TestAppContext) -> Rig<'_> {
+pub(super) fn open(cx: &mut TestAppContext) -> Rig<'_> {
+    open_with(cx, |app_state, cx| {
+        dbflux_ui_base::sync::test_support::install(app_state, Arc::new(NoKeyring), cx)
+    })
+}
+
+pub(super) fn open_with(
+    cx: &mut TestAppContext,
+    sync: impl FnOnce(&Entity<AppStateEntity>, &mut gpui::App) -> Entity<SyncHandle>,
+) -> Rig<'_> {
     // The worker is a real thread.
     cx.executor().allow_parking();
     cx.update(gpui_component::init);
@@ -107,9 +116,7 @@ fn open(cx: &mut TestAppContext) -> Rig<'_> {
             AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
         })
     });
-    let sync = cx.update(|cx| {
-        dbflux_ui_base::sync::test_support::install(&app_state, Arc::new(NoKeyring), cx)
-    });
+    let sync = cx.update(|cx| sync(&app_state, cx));
 
     let slot: Rc<RefCell<Option<Entity<SettingsCoordinator>>>> = Rc::default();
     let (_, window) = cx.add_window_view({
@@ -140,7 +147,7 @@ fn open(cx: &mut TestAppContext) -> Rig<'_> {
 }
 
 impl Rig<'_> {
-    fn tell(&mut self, event: SyncEvent) {
+    pub(super) fn tell(&mut self, event: SyncEvent) {
         let sync = self.sync.clone();
         self.window
             .update(|_, cx| sync.update(cx, |sync, cx| sync.tell(event, cx)));
@@ -148,16 +155,16 @@ impl Rig<'_> {
         self.window.run_until_parked();
     }
 
-    fn state(&mut self, state: SyncState) {
+    pub(super) fn state(&mut self, state: SyncState) {
         self.tell(SyncEvent::State(state));
     }
 
-    fn drawn(&mut self, id: &str) -> bool {
+    pub(super) fn drawn(&mut self, id: &str) -> bool {
         let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
         self.window.debug_bounds(id).is_some()
     }
 
-    fn assert_drawn(&mut self, drawn: &[&str], absent: &[&str]) {
+    pub(super) fn assert_drawn(&mut self, drawn: &[&str], absent: &[&str]) {
         for id in drawn {
             assert!(self.drawn(id), "{id} is missing");
         }
@@ -166,7 +173,7 @@ impl Rig<'_> {
         }
     }
 
-    fn click(&mut self, id: &str) {
+    pub(super) fn click(&mut self, id: &str) {
         let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
         let bounds = self
             .window
@@ -177,7 +184,7 @@ impl Rig<'_> {
         self.window.run_until_parked();
     }
 
-    fn sent(&mut self) -> Vec<Request> {
+    pub(super) fn sent(&mut self) -> Vec<Request> {
         self.window.update(|_, cx| {
             self.sync
                 .read(cx)
@@ -188,7 +195,7 @@ impl Rig<'_> {
         })
     }
 
-    fn section(&mut self) -> Entity<SyncSection> {
+    pub(super) fn section(&mut self) -> Entity<SyncSection> {
         self.window.update(
             |_, cx| match &self.settings.read(cx).active_section_entity {
                 ActiveSettingsSection::Sync(section) => section.clone(),
@@ -197,7 +204,18 @@ impl Rig<'_> {
         )
     }
 
-    fn requested(&mut self) -> Option<SyncDialog> {
+    /// Escape, which closes the dialog that is open.
+    pub(super) fn close_dialog(&mut self) {
+        self.window.run_until_parked();
+        self.window.update(|window, _| window.refresh());
+        self.window.run_until_parked();
+        self.window.simulate_keystrokes("escape");
+        self.window.run_until_parked();
+        self.window.update(|window, _| window.refresh());
+        self.window.run_until_parked();
+    }
+
+    pub(super) fn requested(&mut self) -> Option<SyncDialog> {
         let section = self.section();
         self.window.update(|_, cx| section.read(cx).requested)
     }
@@ -273,7 +291,7 @@ fn every_state_draws_its_controls(cx: &mut TestAppContext) {
                 by: None,
                 deleted: BTreeMap::new(),
             }),
-            &["sync-add-this-device", "sync-create"],
+            &["sync-create"],
             &["sync-devices"],
         ),
     ];
@@ -357,7 +375,7 @@ fn the_controls_that_work_now_send_their_request(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_controls_that_open_a_dialog_only_ask_for_it(cx: &mut TestAppContext) {
+fn each_control_asks_for_its_dialog(cx: &mut TestAppContext) {
     let mut rig = open(cx);
     let revoke = format!("sync-revoke-{}", device(2));
 
@@ -369,6 +387,7 @@ fn the_controls_that_open_a_dialog_only_ask_for_it(cx: &mut TestAppContext) {
     ] {
         rig.click(button);
         assert_eq!(rig.requested(), Some(dialog), "{button}");
+        rig.close_dialog();
     }
 
     rig.state(member(Status::UpToDate));
@@ -387,19 +406,24 @@ fn the_controls_that_open_a_dialog_only_ask_for_it(cx: &mut TestAppContext) {
     ] {
         rig.click(button);
         assert_eq!(rig.requested(), Some(dialog), "{button}");
+        rig.close_dialog();
     }
 
     rig.state(SyncState {
         unfinished: vec![FlowKind::ChangingWords],
         ..member(Status::UpToDate)
     });
+    assert!(rig.sent().is_empty(), "no form asks the worker anything");
+
     rig.click("sync-continue-changing-words");
     assert_eq!(
         rig.requested(),
         Some(SyncDialog::Continue(FlowKind::ChangingWords))
     );
-
-    assert!(rig.sent().is_empty(), "nothing is asked of the worker");
+    assert!(matches!(
+        rig.sent().as_slice(),
+        [Request::Continue(FlowKind::ChangingWords)]
+    ));
 }
 
 #[gpui::test]
@@ -445,13 +469,23 @@ fn a_request_that_fails_is_reported_and_one_that_is_done_is_not(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn a_device_that_may_be_in_the_account_is_shown_once_told(cx: &mut TestAppContext) {
+fn what_is_told_is_closed_from_the_section(cx: &mut TestAppContext) {
     let mut rig = open(cx);
     rig.state(member(Status::UpToDate));
-    rig.assert_drawn(&[], &["sync-may-be-0"]);
+    rig.assert_drawn(&[], &["sync-told-0"]);
 
     rig.tell(SyncEvent::MayBeInAccount(device(4)));
-    rig.assert_drawn(&["sync-may-be-0"], &[]);
+    rig.assert_drawn(&["sync-told-0"], &[]);
+
+    rig.click("sync-dismiss-0");
+    rig.window.update(|window, _| window.refresh());
+    rig.window.run_until_parked();
+    rig.assert_drawn(&[], &["sync-told-0"]);
+
+    // Without an account too, above the ways to turn it on.
+    rig.state(off());
+    rig.tell(SyncEvent::MayBeInAccount(device(5)));
+    rig.assert_drawn(&["sync-told-0", "sync-create"], &[]);
 }
 
 #[gpui::test]
@@ -486,8 +520,10 @@ fn the_keyboard_reaches_every_control(cx: &mut TestAppContext) {
 
     rig.window.simulate_keystrokes("j enter");
     assert_eq!(rig.requested(), Some(SyncDialog::CreateAccount));
+    rig.close_dialog();
     rig.window.simulate_keystrokes("j j enter");
     assert_eq!(rig.requested(), Some(SyncDialog::Recover));
+    rig.close_dialog();
     rig.window.simulate_keystrokes("j j k enter");
     assert_eq!(rig.requested(), Some(SyncDialog::AddThisDevice));
 }

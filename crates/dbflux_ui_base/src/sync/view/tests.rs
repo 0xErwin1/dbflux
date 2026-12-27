@@ -8,12 +8,13 @@ use dbflux_app::sync::worker::{
     AccountInfo, DeviceInfo, FlowKind, KindInfo, Revocation, Status, StoppedReason, SyncState,
 };
 use dbflux_storage::SyncCollection;
+use dbflux_sync_protocol::AccountId;
 
 use super::{
     SectionView, StatusItem, SyncAction, SyncBanner, SyncTone, ViewInput, last_seen_label,
     section_view, short_id, status_item,
 };
-use crate::sync::{DeviceId, KeyringError, KindState, RevokedBy, Signer};
+use crate::sync::{DeviceId, KeyringError, KindState, RevokedBy, Signer, Waiting};
 
 fn now() -> DateTime<Local> {
     Local.with_ymd_and_hms(2026, 12, 27, 14, 30, 0).unwrap()
@@ -51,7 +52,7 @@ fn view(state: &SyncState) -> SectionView {
     section_view(&ViewInput {
         state,
         former_devices: &[],
-        may_be_in_account: &[],
+        notices: &[],
         now: now(),
     })
 }
@@ -223,7 +224,7 @@ fn every_reason_to_stop_has_its_banner() {
         (
             StoppedReason::Crashed,
             "Sync stopped",
-            None,
+            Some("Restart DBFlux."),
             vec![ViewInAudit],
         ),
     ];
@@ -346,21 +347,21 @@ fn a_flow_that_makes_an_account_waits_with_discard_and_continue() {
 
 #[test]
 fn what_is_unfinished_on_a_member_follows_the_status() {
-    for (kind, title, note) in [
+    for (kind, title, note, actions) in [
         (
             FlowKind::ChangingWords,
             "Changing the 24 words is not finished",
             Some("Keep both sets of words"),
+            vec![SyncAction::Continue(FlowKind::ChangingWords)],
         ),
         (
             FlowKind::Revocation,
             "Revoking a device is not finished",
             None,
-        ),
-        (
-            FlowKind::Rotation,
-            "Replacing the keys is not finished",
-            None,
+            vec![
+                SyncAction::Discard(FlowKind::Revocation),
+                SyncAction::Continue(FlowKind::Revocation),
+            ],
         ),
     ] {
         let state = SyncState {
@@ -372,8 +373,20 @@ fn what_is_unfinished_on_a_member_follows_the_status() {
         assert_eq!(banners.len(), 2);
         assert_eq!(banners[1].title, title);
         assert_eq!(banners[1].note.as_deref(), note);
-        assert_eq!(banners[1].actions, [(SyncAction::Continue(kind), true)]);
+        let got: Vec<SyncAction> = banners[1].actions.iter().map(|(a, _)| *a).collect();
+        assert_eq!(got, actions);
     }
+}
+
+/// The worker tries a rotation again by itself.
+#[test]
+fn an_unfinished_rotation_shows_nothing() {
+    let state = SyncState {
+        unfinished: vec![FlowKind::Rotation],
+        ..member(Status::UpToDate)
+    };
+
+    assert_eq!(view(&state).banners.len(), 1, "the status only");
 }
 
 #[test]
@@ -397,20 +410,82 @@ fn an_approval_that_waits_sits_with_the_devices() {
     );
 }
 
-#[test]
-fn a_device_that_may_be_in_the_account_is_told() {
+fn told(notices: &[Waiting]) -> Vec<(String, Vec<SyncAction>)> {
     let state = member(Status::UpToDate);
     let view = section_view(&ViewInput {
         state: &state,
         former_devices: &[],
-        may_be_in_account: &[device(2)],
+        notices,
         now: now(),
     });
 
-    assert_eq!(view.may_be_in_account.len(), 1);
+    view.notices
+        .into_iter()
+        .map(|banner| {
+            let actions = banner.actions.iter().map(|(a, _)| *a).collect();
+            (banner.title, actions)
+        })
+        .collect()
+}
+
+#[test]
+fn each_thing_to_be_told_names_its_device_and_can_be_closed() {
+    use dbflux_sync_client::Notice;
+
+    let account_id = AccountId::new(uuid::Uuid::from_bytes([9; 16]));
+    let may = |name: &str| {
+        format!("{name} may be in your account. Revoke it if you do not recognize it.")
+    };
+    let added = "This device may have been added: revoke it from another one";
+    let close = |index| vec![SyncAction::Dismiss(index)];
+
+    let got = told(&[
+        Waiting::MayBeInAccount(device(2)),
+        Waiting::Account(Notice::ApprovalExpired {
+            account_id,
+            device_id: device(3),
+        }),
+        Waiting::Account(Notice::AnsweredByOther {
+            account_id,
+            device_id: device(4),
+            also: Some(device(5)),
+        }),
+        Waiting::Account(Notice::JoinDropped {
+            account_id: None,
+            device_id: device(1),
+        }),
+        Waiting::Account(Notice::RecoveryAbandoned {
+            account_id,
+            device_id: device(1),
+        }),
+        Waiting::Account(Notice::LeftListed {
+            account_id,
+            device_id: device(1),
+        }),
+        Waiting::Account(Notice::KeysNotOpened {
+            account_id,
+            keys: Vec::new(),
+        }),
+    ]);
+
     assert_eq!(
-        view.may_be_in_account[0].title,
-        "It may be in your account. Revoke it if you do not recognise it."
+        got,
+        [
+            (may("0202-0202"), close(0)),
+            (may("0303-0303"), close(1)),
+            (may("0404-0404"), close(2)),
+            (may("0505-0505"), close(2)),
+            (added.to_owned(), close(3)),
+            (added.to_owned(), close(4)),
+            (
+                "This device stays in the account until you revoke it from another one".to_owned(),
+                close(5)
+            ),
+            (
+                "This device does not hold some keys: what they protect stays closed.".to_owned(),
+                close(6)
+            ),
+        ]
     );
 }
 
@@ -451,7 +526,7 @@ fn a_revoked_device_says_by_whom_and_what_was_deleted() {
     let named = section_view(&ViewInput {
         state: &state,
         former_devices: &former,
-        may_be_in_account: &[],
+        notices: &[],
         now: now(),
     });
 
@@ -462,7 +537,10 @@ fn a_revoked_device_says_by_whom_and_what_was_deleted() {
         banner.detail.as_deref(),
         Some("34 saved queries and 11 snippets were deleted.")
     );
-    assert_eq!(banner.actions, [(SyncAction::AddThisDevice, true)]);
+    assert!(
+        banner.actions.is_empty(),
+        "the three rows are right below it"
+    );
 
     // After a restart there is no name.
     let banner = status_banner(&revoked(Some(by), &[(SyncCollection::Snippet, 1)]));

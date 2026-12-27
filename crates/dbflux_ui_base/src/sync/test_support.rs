@@ -28,3 +28,21 @@ pub fn install(
 
     sync
 }
+
+/// [`install`] with a worker that is heard, for a test against a server
+/// double. `keyring` is a double: never the one of the system.
+pub fn start_live(
+    app_state: &Entity<AppStateEntity>,
+    keyring: Arc<dyn Keyring>,
+    cx: &mut App,
+) -> Entity<SyncHandle> {
+    let (sync, events) = listen(app_state.clone(), cx);
+
+    match worker(app_state, keyring, "test".to_owned(), events, cx) {
+        Ok(worker) => sync.update(cx, |sync, _| sync.worker = Some(worker)),
+        Err(error) => log::error!("the test worker could not start: {error}"),
+    }
+    cx.set_global(SyncGlobal(sync.clone()));
+
+    sync
+}

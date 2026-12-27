@@ -241,6 +241,15 @@ impl ActiveSettingsSection {
         }
     }
 
+    /// A dialog of the section that covers the whole window and takes its
+    /// keys.
+    fn overlay(&self, cx: &App) -> Option<AnyView> {
+        match self {
+            Self::Sync(section) => section.read(cx).overlay(),
+            _ => None,
+        }
+    }
+
     fn focus_in(&self, window: &mut Window, cx: &mut Context<SettingsCoordinator>) {
         match self {
             Self::About(section) => {

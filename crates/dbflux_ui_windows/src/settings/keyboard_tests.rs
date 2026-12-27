@@ -982,7 +982,7 @@ pub(super) const SYNC_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistr
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),
             (
-                "sync-add-this-device",
+                "sync-dismiss-*",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),
             (
@@ -1032,6 +1032,52 @@ pub(super) const SYNC_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistr
             (
                 "sync-*-help-help-away",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
+            ),
+        ],
+    };
+
+/// The dialogs of the Sync section: Enter runs the main action, Escape closes,
+/// and Tab reaches the rest.
+pub(super) const SYNC_DIALOG_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
+    dbflux_ui_base::keyboard_coverage::SurfaceRegistry {
+        name: "settings sync dialog",
+        contexts: &[ContextId::Modal],
+        entries: &[
+            (
+                "sync-primary",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-cancel",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
+            ),
+            (
+                "sync-copy-words",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-start-over",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-turn-off-here",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-seen",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-seen-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-invite-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-words-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
             ),
         ],
     };

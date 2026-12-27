@@ -621,3 +621,111 @@ fn only_the_graphical_start_makes_a_worker() {
         "only the graphical application syncs; the MCP server and the CLI never do"
     );
 }
+
+fn conflict(name: &str) -> dbflux_sync::Notice {
+    dbflux_sync::Notice::Conflict {
+        collection: SyncCollection::SavedSqlQuery,
+        id: "1".to_owned(),
+        copy_id: "2".to_owned(),
+        copy_name: format!("{name} (desk-pc)"),
+    }
+}
+
+fn toasts(cx: &mut TestAppContext) -> (usize, Option<String>) {
+    cx.update(|cx| {
+        let host = cx.global::<ToastGlobal>().host.read(cx);
+        (host.toast_count(), host.last_toast_title())
+    })
+}
+
+#[gpui::test]
+fn a_round_tells_one_toast_with_the_number_of_the_rest(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let (sync, events) = listening(cx, &rig);
+
+    tell(
+        events,
+        vec![SyncEvent::Notices(vec![
+            conflict("Monthly churn"),
+            conflict("Daily revenue"),
+        ])],
+    );
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    assert_eq!(
+        toasts(cx).1.as_deref(),
+        Some("Monthly churn was edited on two devices: both are kept (and 1 more)")
+    );
+    assert!(sync.update(cx, |sync, _| sync.take_waiting()).is_empty());
+}
+
+#[gpui::test]
+fn a_renamed_prefix_names_its_snippet(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let id = rig.app_state.update(cx, |state, _| {
+        state
+            .snippets
+            .create(&SnippetDraft {
+                name: "Select latest orders".to_owned(),
+                prefix: "sel-2".to_owned(),
+                body: "select 1".to_owned(),
+                language: "sql".to_owned(),
+            })
+            .expect("snippet")
+            .id
+    });
+    let (_sync, events) = listening(cx, &rig);
+
+    tell(
+        events,
+        vec![SyncEvent::Notices(vec![
+            dbflux_sync::Notice::PrefixRenamed {
+                id,
+                from: "sel".to_owned(),
+                to: "sel-2".to_owned(),
+            },
+        ])],
+    );
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    assert_eq!(
+        toasts(cx).1.as_deref(),
+        Some("The prefix sel of Select latest orders is sel-2 now")
+    );
+}
+
+#[gpui::test]
+fn what_is_told_stays_until_it_is_closed_and_is_marked_as_shown(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    let app_state = rig.app_state.clone();
+    let sync =
+        cx.update(|cx| super::test_support::install(&app_state, Arc::<TestKeyring>::default(), cx));
+    let notice = dbflux_sync_client::Notice::JoinDropped {
+        account_id: None,
+        device_id: DeviceId::new(uuid::Uuid::from_u128(1)),
+    };
+
+    sync.update(cx, |sync, cx| {
+        sync.tell(SyncEvent::AccountNotices(vec![notice.clone()]), cx)
+    });
+    let told = sync.read_with(cx, |sync, _| sync.waiting());
+    assert_eq!(told, [Waiting::Account(notice.clone())]);
+
+    sync.update(cx, |sync, _| sync.dismiss(&told[0]));
+
+    assert!(sync.read_with(cx, |sync, _| sync.waiting()).is_empty());
+    sync.read_with(cx, |sync, _| {
+        assert!(matches!(
+            sync.sent(),
+            [(_, Request::NoticeShown(shown))] if *shown == notice
+        ));
+    });
+}

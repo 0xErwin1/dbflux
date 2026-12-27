@@ -30,13 +30,16 @@ use crate::user_error::{ErrorKind, UserFacingError, report_error};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod toast;
 mod view;
 
 #[cfg(test)]
 mod tests;
 
 pub use dbflux_sync::KindState;
-pub use dbflux_sync_client::{KeyringError, flow::leave::RevokedBy};
+pub use dbflux_sync_client::{
+    KeyringError, Notice as AccountNotice, flow::change::Words, flow::leave::RevokedBy,
+};
 pub use dbflux_sync_protocol::{DeviceId, Signer};
 pub use view::{
     SectionView, StatusItem, SyncAction, SyncBanner, SyncTone, ViewInput, added_label, kind_label,
@@ -77,10 +80,10 @@ pub enum SyncNews {
     Flow(RequestId, FlowStep),
 }
 
-/// Something the person has to be told once.
+/// Something the person has to be told once, and closes when they have read
+/// it. What a round did to their items is a toast instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
-    Round(dbflux_sync::Notice),
     Account(dbflux_sync_client::Notice),
     /// A device that may be in the account although its flow was dropped.
     MayBeInAccount(DeviceId),
@@ -132,19 +135,21 @@ impl SyncHandle {
         &self.former_devices
     }
 
-    /// The devices that may be in the account although their flow was dropped.
-    /// Given once.
-    pub fn take_may_be_in_account(&mut self) -> Vec<DeviceId> {
-        let mut devices = Vec::new();
-        self.waiting.retain(|waiting| match waiting {
-            Waiting::MayBeInAccount(device) => {
-                devices.push(*device);
-                false
-            }
-            Waiting::Round(_) | Waiting::Account(_) => true,
-        });
+    /// What waits for the person, which stays until it is closed.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        self.waiting.iter().cloned().collect()
+    }
 
-        devices
+    /// The person closed what they were told. A notice of the client is marked
+    /// as shown, so that it is not told again.
+    pub fn dismiss(&mut self, told: &Waiting) {
+        self.waiting.retain(|waiting| waiting != told);
+
+        if let Waiting::Account(notice) = told
+            && let Err(error) = self.send(Request::NoticeShown(notice.clone()))
+        {
+            log::warn!("sync: {error}");
+        }
     }
 
     /// Every request that was sent, in order.
@@ -173,7 +178,7 @@ impl SyncHandle {
         match event {
             SyncEvent::State(state) => self.take_state(state),
             SyncEvent::ItemsChanged(kinds) => return self.read_again(kinds, cx),
-            SyncEvent::Notices(notices) => self.wait(notices.into_iter().map(Waiting::Round)),
+            SyncEvent::Notices(notices) => return toast::tell_round(&self.app_state, notices, cx),
             SyncEvent::Held(mut held) => {
                 held.drain(..held.len().saturating_sub(MAX_WAITING));
                 self.held = held;
@@ -384,6 +389,11 @@ pub fn stop(cx: &mut App) -> Task<()> {
         // An error means there is nothing left to wait for.
         ended.await.ok();
     })
+}
+
+/// What a form proposes as the name of this device.
+pub fn default_device_name() -> String {
+    device_name(gethostname::gethostname().into_string().ok())
 }
 
 /// The host name as far as a [`DeviceName`] takes it.

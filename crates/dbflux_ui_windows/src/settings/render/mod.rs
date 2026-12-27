@@ -323,6 +323,7 @@ impl Render for SettingsCoordinator {
             .when(self.import_visible, |root| {
                 root.child(self.import_panel.clone())
             })
+            .children(self.active_section_entity.overlay(cx))
     }
 }
 
