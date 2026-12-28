@@ -21,6 +21,9 @@ use uuid::Uuid;
 /// The only name the test certificate is valid for.
 pub(crate) const REAL_HOST: &str = "db.tunnel.test";
 
+/// How long the server holds a `BLPOP` before it answers.
+pub(crate) const BLPOP_DELAY: Duration = Duration::from_millis(2500);
+
 struct Pki {
     root_pem: String,
     leaf_der: Vec<u8>,
@@ -103,6 +106,10 @@ pub(crate) struct Options {
     /// The password `AUTH` must carry; `None` accepts everything.
     pub(crate) password: Option<&'static str>,
     pub(crate) deployment: Deployment,
+    /// How long `PING` takes to be answered.
+    pub(crate) ping_delay: Duration,
+    /// The master a Sentinel deployment reports as `mymaster`.
+    pub(crate) master_port: Option<u16>,
 }
 
 impl Options {
@@ -111,6 +118,8 @@ impl Options {
             tls: true,
             password: None,
             deployment: Deployment::Standalone,
+            ping_delay: Duration::ZERO,
+            master_port: None,
         }
     }
 
@@ -126,6 +135,7 @@ pub(crate) struct FakeRedis {
     pub(crate) port: u16,
     sessions: Receiver<SessionSeen>,
     commands: Arc<Mutex<Vec<Vec<String>>>>,
+    closed: Receiver<()>,
 }
 
 impl FakeRedis {
@@ -133,6 +143,7 @@ impl FakeRedis {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let (sender, sessions) = mpsc::channel();
+        let (closed_sender, closed) = mpsc::channel();
         let commands: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
         let store: Arc<Mutex<HashMap<String, String>>> = Arc::default();
         let config = Arc::new(
@@ -157,8 +168,10 @@ impl FakeRedis {
                 let commands = Arc::clone(&served_commands);
                 let store = Arc::clone(&store);
                 let options = options.clone();
+                let closed = closed_sender.clone();
                 std::thread::spawn(move || {
-                    serve(stream, &options, config, &sender, commands, store)
+                    serve(stream, &options, config, &sender, commands, store);
+                    closed.send(()).ok();
                 });
             }
         });
@@ -166,7 +179,15 @@ impl FakeRedis {
             port,
             sessions,
             commands,
+            closed,
         }
+    }
+
+    /// Waits for a session to end, well before the server's read timeout.
+    pub(crate) fn wait_until_closed(&self) {
+        self.closed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the client kept the session open");
     }
 
     pub(crate) fn next_session(&self) -> SessionSeen {
@@ -265,6 +286,28 @@ fn bulk(text: &str) -> Vec<u8> {
     format!("${}\r\n{text}\r\n", text.len()).into_bytes()
 }
 
+fn sentinel_masters(master_port: Option<u16>) -> Vec<u8> {
+    let Some(port) = master_port else {
+        return b"*0\r\n".to_vec();
+    };
+    let port = port.to_string();
+    let fields = [
+        "name",
+        "mymaster",
+        "ip",
+        "127.0.0.1",
+        "port",
+        &port,
+        "flags",
+        "master",
+    ];
+    let mut reply = format!("*1\r\n*{}\r\n", fields.len()).into_bytes();
+    for field in fields {
+        reply.extend(bulk(field));
+    }
+    reply
+}
+
 fn answer(
     command: &[String],
     options: &Options,
@@ -285,7 +328,15 @@ fn answer(
         return b"-NOAUTH Authentication required.\r\n".to_vec();
     }
     match name.as_str() {
-        "PING" => b"+PONG\r\n".to_vec(),
+        "PING" => {
+            std::thread::sleep(options.ping_delay);
+            b"+PONG\r\n".to_vec()
+        }
+        "SENTINEL" => sentinel_masters(options.master_port),
+        "BLPOP" => {
+            std::thread::sleep(BLPOP_DELAY);
+            b"*-1\r\n".to_vec()
+        }
         "SELECT" | "CLIENT" if name == "SELECT" || command[1].eq_ignore_ascii_case("SETNAME") => {
             b"+OK\r\n".to_vec()
         }

@@ -11,6 +11,7 @@ Base de datos relacional open-source avanzada.
 
 ## Funcionalidades
 
+- Límite de tiempo al conectar: la conexión (TCP, TLS e inicio de sesión) falla tras 30 s, o el `connect_timeout` de la URI (`0` quita el límite), multiplicado por el número de direcciones del host. Las direcciones comparten ese total, así que un servidor que acepta TCP y luego no responde puede agotarlo. La consulta de `search_path` posterior al inicio de sesión tiene su propio límite. No cubre la apertura de un túnel SSH ni la conexión de un stream proporcionado. En una conexión directa, el keepalive de TCP detecta después un servidor desaparecido en unos 2 minutos, salvo que la URI defina sus propios valores; no puede hacerlo a través de un túnel SSH ni de un stream proporcionado.
 - Autenticación IAM de Amazon RDS con tokens generados por el SDK de AWS para cada conexión.
 - Driver relacional de PostgreSQL con ejecución de queries SQL y descubrimiento
   de schema.

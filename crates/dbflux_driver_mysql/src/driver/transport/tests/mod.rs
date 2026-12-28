@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod identity;
+mod time_limits;
 
 #[cfg(unix)]
 use std::net::TcpStream;
