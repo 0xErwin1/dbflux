@@ -27,8 +27,9 @@ pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a Sentinel reachability probe waits for each address.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How much longer the other probes get once one Sentinel has been reached.
-const PROBE_GRACE: Duration = Duration::from_secs(1);
+/// How long the probes may take together. Slightly over [`PROBE_TIMEOUT`], so a
+/// node that accepts just in time still counts as reachable.
+const PROBE_WINDOW: Duration = Duration::from_millis(3500);
 
 /// [`connect_within`] while the caller keeps `kept`, the SSH tunnel: the
 /// attempt cannot own it, so giving up drops it, which closes the loopback
@@ -48,6 +49,10 @@ pub(super) fn connect_keeping<K, T: Send + 'static>(
 /// order matters otherwise: it stops at the first valid reply, even one from a
 /// Sentinel that does not know the master.
 pub(super) fn reachable_sentinels_first(nodes: Vec<String>) -> Vec<String> {
+    reachable_first(nodes, accepts_tcp)
+}
+
+fn reachable_first(nodes: Vec<String>, accepts: fn(&str) -> bool) -> Vec<String> {
     if nodes.len() < 2 {
         return nodes;
     }
@@ -56,28 +61,20 @@ pub(super) fn reachable_sentinels_first(nodes: Vec<String>) -> Vec<String> {
     for (index, node) in nodes.iter().cloned().enumerate() {
         let sender = sender.clone();
         std::thread::spawn(move || {
-            if sender.send((index, accepts_tcp(&node))).is_err() {
+            if sender.send((index, accepts(&node))).is_err() {
                 log::debug!("[CONNECT] Redis Sentinel {index} probe ended too late");
             }
         });
     }
     drop(sender);
 
+    let deadline = Instant::now() + PROBE_WINDOW;
     let mut reachable = vec![false; nodes.len()];
-    let mut grace_end: Option<Instant> = None;
-    loop {
-        let answer = match grace_end {
-            None => receiver.recv().ok(),
-            Some(end) => receiver
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .ok(),
-        };
-        let Some((index, accepted)) = answer else {
-            break;
-        };
-        if accepted && let Some(slot) = reachable.get_mut(index) {
-            *slot = true;
-            grace_end.get_or_insert_with(|| Instant::now() + PROBE_GRACE);
+    while let Ok((index, accepted)) =
+        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if let Some(slot) = reachable.get_mut(index) {
+            *slot = accepted;
         }
     }
 

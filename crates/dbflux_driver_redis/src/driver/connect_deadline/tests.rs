@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dbflux_core::{ConnectionProfile, DbConfig, DbError, QueryRequest};
 
-use super::connect_keeping;
+use super::{connect_keeping, reachable_first};
 use crate::RedisDriver;
 use crate::test_support::{BLPOP_DELAY, Deployment, FakeRedis, Options, install_default_provider};
 
@@ -230,6 +230,22 @@ fn the_listed_sentinel_order_is_kept_among_those_that_answer() {
         "{} of 40: {failures:?}",
         failures.len()
     );
+}
+
+/// The order decides which Sentinel answers for the master, so a node that is
+/// slower to accept than the others keeps its place.
+#[test]
+fn a_slow_sentinel_keeps_its_place_and_a_dead_one_goes_last() {
+    let nodes = ["dead", "slow", "fast"].map(String::from).to_vec();
+
+    let ordered = reachable_first(nodes, |node| {
+        if node == "slow" {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        node != "dead"
+    });
+
+    assert_eq!(ordered, ["slow", "fast", "dead"]);
 }
 
 #[test]

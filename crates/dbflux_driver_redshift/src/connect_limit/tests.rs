@@ -166,7 +166,9 @@ fn a_silent_peer_fails_the_connect_within_the_limit() {
 
 #[test]
 fn the_limit_covers_every_host() {
-    let config: postgres::Config = "host=a,b connect_timeout=7".parse().expect("parses");
+    let config: postgres::Config = "host=127.0.0.1,127.0.0.2 connect_timeout=7"
+        .parse()
+        .expect("parses");
 
     assert_eq!(connect_limit(&config), Some(Duration::from_secs(14)));
 }

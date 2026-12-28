@@ -13,7 +13,7 @@ AWS 托管的数据仓库，与 PostgreSQL 线协议兼容。只读。
 
 ## 功能
 
-- 连接时间限制：连接（TCP、TLS、登录和初始化）超过每个主机地址 30 秒或 URI 的 `connect_timeout` 即失败（`0` 表示不限制）。对于直接连接，除非 URI 设置了自己的值，否则之后 TCP keepalive 会在约 2 分钟内发现消失的服务器；通过 SSH 隧道或外部提供的流时无法做到这一点。
+- 连接时间限制：连接（TCP、TLS 和登录）超过 30 秒或 URI 的 `connect_timeout`（`0` 表示不限制）乘以主机地址数量的时间即失败。所有地址共用这段时间，因此接受 TCP 后不再应答的服务器可能将其耗尽。打开 SSH 隧道和提供的流的拨号不包括在内。对于直接连接，除非 URI 设置了自己的值，否则之后 TCP keepalive 会在约 2 分钟内发现消失的服务器；通过 SSH 隧道或外部提供的流时无法做到这一点。
 - 关系型驱动程序（`DatabaseCategory::Relational`、`QueryLanguage::Sql`），针对 Redshift 集群或 Redshift Serverless 端点使用 PostgreSQL 线协议通信。
 - 原生控制台（`NATIVE_CONSOLE`）：表会停靠一个控制台，数据库在侧边栏中的菜单也可以在单独的标签页中打开一个控制台；它通过 `Connection::execute` 一次运行一行 SQL，并使用编辑器的校验、危险查询确认、审计记录和查询历史。该驱动会执行 `QueryRequest::limit`（`REQUEST_ROW_LIMIT`），因此控制台命令会带上编辑器的行数上限。
 - 连接表单包含主机、端口（默认 `5439`）、数据库、用户、密码、SSL/`sslmode`（`disable`/`allow`/`prefer`/`require`/`verify-ca`/`verify-full`）、连接 URI 模式（`redshift://...`，内部被规范化为 `postgresql://...`），以及 SSH 隧道。与 libpq 一致，`verify-ca` 只校验证书链，`verify-full` 还会校验主机名。
