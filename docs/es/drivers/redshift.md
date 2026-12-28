@@ -17,6 +17,7 @@ directamente sobre el cliente de wire protocol
 
 ## Funcionalidades
 
+- Límite de tiempo al conectar: la conexión (TCP, TLS, inicio de sesión y preparación) falla tras 30 s por cada dirección del host, o el `connect_timeout` de la URI (`0` quita el límite). En una conexión directa, el keepalive de TCP detecta después un servidor desaparecido en unos 2 minutos, salvo que la URI defina sus propios valores; no puede hacerlo a través de un túnel SSH ni de un stream proporcionado.
 - Driver relacional (`DatabaseCategory::Relational`, `QueryLanguage::Sql`) que
   habla el protocolo wire de PostgreSQL contra un cluster de Redshift o un
   endpoint de Redshift Serverless.

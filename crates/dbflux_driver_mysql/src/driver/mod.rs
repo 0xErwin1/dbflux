@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
@@ -39,6 +39,7 @@ use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mysql::prelude::*;
 use mysql::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts};
 
+mod time_limits;
 mod transport;
 
 /// MySQL driver metadata.
@@ -865,11 +866,24 @@ pub static MYSQL_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef 
 
 pub struct MysqlDriver {
     kind: DbKind,
+    /// Longest silence a connect tolerates; a field only so tests can shorten it.
+    connect_limit: Duration,
 }
 
 impl MysqlDriver {
     pub fn new(kind: DbKind) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            connect_limit: time_limits::CONNECT_LIMIT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_connect_limit(kind: DbKind, connect_limit: Duration) -> Self {
+        Self {
+            kind,
+            connect_limit,
+        }
     }
 }
 
@@ -1525,19 +1539,28 @@ impl MysqlDriver {
                 dbflux_core::client_identity().to_string(),
             )])))
             .into();
+        let opts = time_limits::bounded(opts, self.connect_limit);
 
         let catalog_conn =
-            Conn::new(opts.clone()).map_err(|e| format_mysql_uri_error(&e, base_uri))?;
+            Conn::new(opts.clone()).map_err(|e| format_mysql_uri_connect_error(&e, base_uri))?;
+        time_limits::lift_read_timeout(&catalog_conn)?;
 
         log::info!("[CONNECT] Catalog connection established via URI");
 
         let mut query_conn =
-            Conn::new(opts.clone()).map_err(|e| format_mysql_uri_error(&e, base_uri))?;
+            Conn::new(opts.clone()).map_err(|e| format_mysql_uri_connect_error(&e, base_uri))?;
 
         let query_connection_id: u64 = query_conn
             .query_first("SELECT CONNECTION_ID()")
-            .map_err(|e| format_mysql_query_error(&e))?
+            .map_err(|e| {
+                if time_limits::is_timeout(&e) {
+                    time_limits::timeout_error(&sanitize_uri(base_uri))
+                } else {
+                    format_mysql_query_error(&e)
+                }
+            })?
             .unwrap_or(0);
+        time_limits::lift_read_timeout(&query_conn)?;
 
         log::info!(
             "[CONNECT] Query connection established via URI (id: {})",
@@ -1587,10 +1610,16 @@ impl MysqlDriver {
             ssl_mode
         );
 
+        let build = |mode: &str| {
+            time_limits::bounded(
+                build_mysql_opts(host, port, user, database, password, mode, ssl_paths),
+                self.connect_limit,
+            )
+        };
+
         // For PREFERRED mode: attempt SSL first, fall back to plain on failure.
         let (opts, catalog_conn) = if ssl_mode == "PREFERRED" {
-            let ssl_opts =
-                build_mysql_opts(host, port, user, database, password, "PREFERRED", ssl_paths);
+            let ssl_opts = build("PREFERRED");
             match Conn::new(ssl_opts.clone()) {
                 Ok(c) => {
                     log::info!("[SSL] Catalog connection established with SSL (PREFERRED mode)");
@@ -1604,20 +1633,19 @@ impl MysqlDriver {
                         "[SSL] TLS negotiation failed ({}), falling back to non-SSL",
                         ssl_err
                     );
-                    let no_ssl_opts = build_mysql_opts(
-                        host, port, user, database, password, "DISABLED", ssl_paths,
-                    );
+                    let no_ssl_opts = build("DISABLED");
                     let c = Conn::new(no_ssl_opts.clone())
                         .map_err(|e| format_mysql_error(&e, host, port))?;
                     (no_ssl_opts, c)
                 }
             }
         } else {
-            let opts = build_mysql_opts(host, port, user, database, password, ssl_mode, ssl_paths);
+            let opts = build(ssl_mode);
             let c = Conn::new(opts.clone()).map_err(|e| format_mysql_error(&e, host, port))?;
             (opts, c)
         };
 
+        time_limits::lift_read_timeout(&catalog_conn)?;
         log::info!("[CONNECT] Catalog connection established");
 
         // Create query connection (reusing same opts that worked for catalog)
@@ -1627,8 +1655,9 @@ impl MysqlDriver {
         // Get connection ID from query connection for KILL QUERY support
         let query_connection_id: u64 = query_conn
             .query_first("SELECT CONNECTION_ID()")
-            .map_err(|e| format_mysql_query_error(&e))?
+            .map_err(|e| format_mysql_setup_error(&e, host, port))?
             .unwrap_or(0);
+        time_limits::lift_read_timeout(&query_conn)?;
 
         log::info!(
             "[CONNECT] Query connection established (id: {})",
@@ -1699,18 +1728,25 @@ impl MysqlDriver {
         log::info!("[SSH] Catalog tunnel on local port {}", local_port1);
         let ssh_catalog_tunnel = Arc::new(std::sync::Mutex::new(tunnel1));
 
+        let build = |local_port: u16, mode: &str| {
+            time_limits::bounded(
+                build_mysql_opts(
+                    "127.0.0.1",
+                    local_port,
+                    db_user,
+                    database,
+                    db_password,
+                    mode,
+                    ssl_paths,
+                ),
+                self.connect_limit,
+            )
+        };
+
         // For PREFERRED mode: attempt SSL first, fall back to plain on failure.
         log::info!("[DB] Connecting catalog via tunnel (ssl: {})", ssl_mode);
         let (working_ssl_mode, catalog_conn) = if ssl_mode == "PREFERRED" {
-            let ssl_opts = build_mysql_opts(
-                "127.0.0.1",
-                local_port1,
-                db_user,
-                database,
-                db_password,
-                "PREFERRED",
-                ssl_paths,
-            );
+            let ssl_opts = build(local_port1, "PREFERRED");
             match Conn::new(ssl_opts) {
                 Ok(c) => {
                     log::info!("[SSL] Catalog connection established with SSL");
@@ -1724,34 +1760,19 @@ impl MysqlDriver {
                         "[SSL] TLS negotiation failed ({}), falling back to non-SSL",
                         ssl_err
                     );
-                    let no_ssl_opts = build_mysql_opts(
-                        "127.0.0.1",
-                        local_port1,
-                        db_user,
-                        database,
-                        db_password,
-                        "DISABLED",
-                        ssl_paths,
-                    );
+                    let no_ssl_opts = build(local_port1, "DISABLED");
                     let c = Conn::new(no_ssl_opts)
                         .map_err(|e| format_mysql_error(&e, "127.0.0.1", local_port1))?;
                     ("DISABLED", c)
                 }
             }
         } else {
-            let opts = build_mysql_opts(
-                "127.0.0.1",
-                local_port1,
-                db_user,
-                database,
-                db_password,
-                ssl_mode,
-                ssl_paths,
-            );
+            let opts = build(local_port1, ssl_mode);
             let c =
                 Conn::new(opts).map_err(|e| format_mysql_error(&e, "127.0.0.1", local_port1))?;
             (ssl_mode, c)
         };
+        time_limits::lift_read_timeout(&catalog_conn)?;
         log::info!("[CONNECT] Catalog connection established");
 
         // === Tunnel 2: Query connection ===
@@ -1770,23 +1791,16 @@ impl MysqlDriver {
         let ssh_query_tunnel = Arc::new(std::sync::Mutex::new(tunnel2));
 
         // Create query connection using the SSL mode that worked for catalog.
-        let query_opts = build_mysql_opts(
-            "127.0.0.1",
-            local_port2,
-            db_user,
-            database,
-            db_password,
-            working_ssl_mode,
-            ssl_paths,
-        );
+        let query_opts = build(local_port2, working_ssl_mode);
         let mut query_conn = Conn::new(query_opts.clone())
             .map_err(|e| format_mysql_error(&e, "127.0.0.1", local_port2))?;
 
         // Get connection ID for KILL QUERY support
         let query_connection_id: u64 = query_conn
             .query_first("SELECT CONNECTION_ID()")
-            .map_err(|e| format_mysql_query_error(&e))?
+            .map_err(|e| format_mysql_setup_error(&e, "127.0.0.1", local_port2))?
             .unwrap_or(0);
+        time_limits::lift_read_timeout(&query_conn)?;
 
         log::info!(
             "[CONNECT] Query connection established (id: {})",
@@ -1906,8 +1920,28 @@ impl ConnectionErrorFormatter for MysqlErrorFormatter {
 static MYSQL_ERROR_FORMATTER: MysqlErrorFormatter = MysqlErrorFormatter;
 
 fn format_mysql_error(e: &mysql::Error, host: &str, port: u16) -> DbError {
+    if time_limits::is_timeout(e) {
+        return time_limits::timeout_error(&format!("MySQL at {host}:{port}"));
+    }
     let formatted = MYSQL_ERROR_FORMATTER.format_connection_error(e, host, port);
     formatted.into_connection_error()
+}
+
+/// For the queries a connect runs: a timeout there is a failed connect.
+fn format_mysql_setup_error(e: &mysql::Error, host: &str, port: u16) -> DbError {
+    if time_limits::is_timeout(e) {
+        format_mysql_error(e, host, port)
+    } else {
+        format_mysql_query_error(e)
+    }
+}
+
+fn format_mysql_uri_connect_error(e: &mysql::Error, uri: &str) -> DbError {
+    if time_limits::is_timeout(e) {
+        time_limits::timeout_error(&sanitize_uri(uri))
+    } else {
+        format_mysql_uri_error(e, uri)
+    }
 }
 
 pub(crate) fn format_mysql_query_error(e: &mysql::Error) -> DbError {

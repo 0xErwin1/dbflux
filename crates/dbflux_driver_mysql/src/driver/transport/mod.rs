@@ -11,6 +11,7 @@ mod tests;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
@@ -21,8 +22,8 @@ use mysql::{Conn, Opts};
 
 use super::{
     MysqlConnection, MysqlDriver, QueryConnState, build_mysql_opts, egress_tls,
-    extract_mysql_config, format_mysql_error, format_mysql_query_error, initial_database_from_opts,
-    is_tls_negotiation_failure,
+    extract_mysql_config, format_mysql_error, format_mysql_setup_error, initial_database_from_opts,
+    is_tls_negotiation_failure, time_limits,
 };
 
 /// Where a session is dialled: the dialer and the real target. Kept by the
@@ -105,13 +106,15 @@ pub(super) fn connect(
         config.ssl_mode
     );
 
-    let catalog = open_session(&route, &config, password)?;
+    let catalog = open_session(&route, &config, password, driver.connect_limit)?;
+    time_limits::lift_read_timeout(&catalog.conn)?;
     log::info!("[CONNECT] Catalog connection established");
     let mut query = route.open(catalog.opts.clone())?;
     let query_connection_id: u64 = query
         .query_first("SELECT CONNECTION_ID()")
-        .map_err(|error| format_mysql_query_error(&error))?
+        .map_err(|error| format_mysql_setup_error(&error, &config.host, config.port))?
         .unwrap_or(0);
+    time_limits::lift_read_timeout(&query)?;
     log::info!("[CONNECT] Query connection established (id: {query_connection_id})");
 
     let initial_database = initial_database_from_opts(&catalog.opts);
@@ -139,16 +142,20 @@ fn open_session(
     route: &StreamRoute,
     config: &super::ExtractedMysqlConfig,
     password: Option<&str>,
+    connect_limit: Duration,
 ) -> Result<Session, DbError> {
     let build = |mode: &str| {
-        build_mysql_opts(
-            &config.host,
-            config.port,
-            &config.user,
-            config.database.as_deref(),
-            password,
-            mode,
-            &config.ssl_paths,
+        time_limits::bounded(
+            build_mysql_opts(
+                &config.host,
+                config.port,
+                &config.user,
+                config.database.as_deref(),
+                password,
+                mode,
+                &config.ssl_paths,
+            ),
+            connect_limit,
         )
     };
     let attempt = |mode: &str| {

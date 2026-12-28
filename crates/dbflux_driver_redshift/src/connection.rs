@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use dbflux_core::OffRuntimeDrop;
@@ -21,6 +21,7 @@ use postgres::{CancelToken, Client, Config, NoTls};
 use postgres_native_tls::MakeTlsConnector;
 use uuid::Uuid;
 
+use crate::connect_limit::{apply_connect_defaults, connect_limit, within};
 use crate::dialect::REDSHIFT_DIALECT;
 use crate::driver::METADATA;
 use crate::error_formatter::{
@@ -29,10 +30,6 @@ use crate::error_formatter::{
 use crate::introspection::{get_current_database, get_databases, get_schemas, get_table_details};
 use crate::transport::StreamRoute;
 use crate::types::{decode_defensive_fallback, decode_numeric_fallback, redshift_oid_to_kind};
-
-/// Default connect timeout applied to every direct/tunnel connection, and to
-/// URI connections that do not carry their own `connect_timeout`.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Optional TLS certificate material resolved from a connection profile.
 ///
@@ -160,9 +157,10 @@ pub(crate) fn build_base_config(
         .user(params.user)
         .password(params.password)
         .dbname(params.database)
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .ssl_mode(ssl_mode.config_ssl_mode())
         .application_name(dbflux_core::client_identity());
+
+    apply_connect_defaults(&mut config, "");
 
     config
 }
@@ -183,11 +181,16 @@ pub(crate) fn connect_with_ssl_mode(
     tls_certs: &RedshiftTlsCerts,
     map_err: impl Fn(&postgres::Error) -> DbError,
 ) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
-    if ssl_mode == RedshiftSslMode::Disable {
-        return config
-            .connect(NoTls)
+    let limit = connect_limit(config);
+    let plaintext = || {
+        let config = config.clone();
+        within(limit, move || config.connect(NoTls))?
             .map(|client| (client, None))
-            .map_err(|e| map_err(&e));
+            .map_err(|e| map_err(&e))
+    };
+
+    if ssl_mode == RedshiftSslMode::Disable {
+        return plaintext();
     }
 
     // A cancel opens a new socket, so the connector that established the
@@ -195,12 +198,14 @@ pub(crate) fn connect_with_ssl_mode(
     // hostname verification, and never travels in clear over a TLS session.
     let tls = MakeTlsConnector::new(build_tls_connector(ssl_mode.tls_verification(), tls_certs)?);
 
-    match config.connect(tls.clone()) {
+    let attempt = {
+        let (config, tls) = (config.clone(), tls.clone());
+        within(limit, move || config.connect(tls))?
+    };
+
+    match attempt {
         Ok(client) => Ok((client, Some(tls))),
-        Err(_) if ssl_mode == RedshiftSslMode::Prefer => config
-            .connect(NoTls)
-            .map(|client| (client, None))
-            .map_err(|e| map_err(&e)),
+        Err(_) if ssl_mode == RedshiftSslMode::Prefer => plaintext(),
         Err(e) => Err(map_err(&e)),
     }
 }

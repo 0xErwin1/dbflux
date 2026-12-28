@@ -11,6 +11,7 @@ Advanced open-source relational database.
 
 ## Features
 
+- Connect time limit: a connect (TCP, TLS, login and setup) fails after 30 s per host address, or the URI's `connect_timeout` (`0` removes the limit). On a direct connection TCP keepalive then detects a vanished server in about 2 minutes unless the URI sets its own values; it cannot do so through an SSH tunnel or a provided stream.
 - Amazon RDS IAM authentication generates a fresh AWS SDK token for each connection.
 - PostgreSQL relational driver with SQL query execution and schema discovery.
 - Native console (`NATIVE_CONSOLE`): tables dock a console, and a database's sidebar menu opens one in its own tab, that runs one SQL statement line at a time through `Connection::execute` with the editor's validation, dangerous-query confirmation, audit rows and query history. The driver enforces `QueryRequest::limit` (`REQUEST_ROW_LIMIT`), so console commands carry the editor row limit.

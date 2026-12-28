@@ -62,6 +62,10 @@ pub(super) enum Seen {
     Held,
 }
 
+/// How long the fake takes to list its databases, a schema fetch that is slower
+/// than any connect limit a test injects.
+pub(super) const SLOW_CATALOG: Duration = Duration::from_millis(1200);
+
 pub(super) type KillSignal = Arc<(Mutex<bool>, Condvar)>;
 
 /// A MySQL server that answers every connection: the handshake (with TLS
@@ -255,6 +259,10 @@ pub(super) fn commands<S: Read + Write>(
         let text = String::from_utf8_lossy(rest).into_owned();
         let kept_going = match command {
             0x01 => return,
+            0x03 if text == "SHOW DATABASES" => {
+                std::thread::sleep(SLOW_CATALOG);
+                write_packet(stream, 1, OK)
+            }
             0x03 if text.contains("max_allowed_packet") => write_result(stream, "16777216"),
             0x03 if text.contains("CONNECTION_ID") => write_result(stream, "7"),
             0x03 if text.starts_with("KILL") => {

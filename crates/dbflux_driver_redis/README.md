@@ -86,6 +86,7 @@ Sensitive fields (`addr`, `laddr`, `name`) are redacted to `[redacted]` to avoid
 
 ## Limitations
 
+- Connecting directly, by URI or through an SSH tunnel gives up after 30 seconds without a finished session; opening the tunnel is not counted, and commands on an established connection have no time limit. DBFlux does not tune TCP keepalive: a direct connection keeps the operating system's timings, keepalive does not see past an SSH tunnel's local socket, and it is not applied to provided streams.
 - `execute()` rejects a requested statement timeout, and a row limit on instance metric or inspector queries, with `NotSupported` before dispatching a command.
 - The editor row limit bounds only replies shown as a table (an array, set or push reply of scalar values). Nested arrays and map replies render as text and are not bounded; the full reply is still read from the server before it is cut.
 

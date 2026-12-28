@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
-use std::time::Duration;
 
 use dbflux_core::OffRuntimeDrop;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
@@ -16,6 +15,7 @@ use dbflux_core::{
 use dbflux_ssh::OpenedSshTunnel;
 use postgres::Config;
 
+use crate::connect_limit::apply_connect_defaults;
 use crate::connection::{
     RedshiftConnectParams, RedshiftConnection, RedshiftSslMode, RedshiftTlsCerts, connect_redshift,
     connect_with_ssl_mode,
@@ -29,10 +29,6 @@ use crate::transport;
 /// them.
 pub use crate::egress::{SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING};
 use crate::error_formatter::format_redshift_uri_error;
-
-/// Default connect timeout applied to a URI connection that does not carry its
-/// own `connect_timeout` query parameter.
-const DEFAULT_URI_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Amazon Redshift driver metadata.
 ///
@@ -611,9 +607,7 @@ pub(crate) fn build_uri_config(
 
     config.ssl_mode(ssl_mode.config_ssl_mode());
 
-    if config.get_connect_timeout().is_none() {
-        config.connect_timeout(DEFAULT_URI_CONNECT_TIMEOUT);
-    }
+    apply_connect_defaults(&mut config, &stripped);
 
     if config.get_application_name().is_none() {
         config.application_name(dbflux_core::client_identity());

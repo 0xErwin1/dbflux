@@ -11,6 +11,7 @@
 
 ## 功能
 
+- 连接时间限制：连接（TCP、TLS、登录和初始化）超过每个主机地址 30 秒或 URI 的 `connect_timeout` 即失败（`0` 表示不限制）。对于直接连接，除非 URI 设置了自己的值，否则之后 TCP keepalive 会在约 2 分钟内发现消失的服务器；通过 SSH 隧道或外部提供的流时无法做到这一点。
 - 支持 Amazon RDS IAM 认证，由 AWS SDK 为每个新连接生成令牌。
 - PostgreSQL 关系型驱动程序，支持 SQL 查询执行与 Schema 发现。
 - 原生控制台（`NATIVE_CONSOLE`）：表会停靠一个控制台，数据库在侧边栏中的菜单也可以在单独的标签页中打开一个控制台；它通过 `Connection::execute` 一次运行一行 SQL 语句，并使用编辑器的校验、危险查询确认、审计记录和查询历史。该驱动会执行 `QueryRequest::limit`（`REQUEST_ROW_LIMIT`），因此控制台命令会带上编辑器的行数上限。

@@ -9,6 +9,7 @@
     )
 )]
 
+mod connect_limit;
 pub mod connection;
 pub mod dialect;
 pub mod driver;

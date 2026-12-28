@@ -12,6 +12,7 @@ Amazon Redshift 드라이버(읽기 전용 v1)로, `dbflux_driver_postgres` 위�
 
 ## 기능
 
+- 연결 시간 제한: 연결(TCP, TLS, 로그인, 초기 설정)은 호스트 주소당 30초 또는 URI의 `connect_timeout`이 지나면 실패합니다(`0`은 제한 없음). 직접 연결에서는 URI에 keepalive 값이 없는 한 이후 TCP keepalive가 약 2분 안에 사라진 서버를 감지합니다. SSH 터널이나 제공된 스트림을 통해서는 감지할 수 없습니다.
 - Redshift 클러스터 또는 Redshift Serverless 엔드포인트에 대해 PostgreSQL 와이어 프로토콜로 통신하는 관계형 드라이버(`DatabaseCategory::Relational`, `QueryLanguage::Sql`)입니다.
 - 네이티브 콘솔(`NATIVE_CONSOLE`): 테이블에는 콘솔이 붙고, 사이드바의 데이터베이스 메뉴에서는 콘솔을 별도 탭으로 열 수 있습니다. 콘솔은 `Connection::execute`를 통해 SQL을 한 줄씩 실행하며, 편집기의 검증, 위험 쿼리 확인, 감사 행, 쿼리 기록을 사용합니다. 이 드라이버는 `QueryRequest::limit`(`REQUEST_ROW_LIMIT`)을 적용하므로 콘솔 명령에도 편집기의 행 제한이 적용됩니다.
 - 호스트, 포트(기본값 `5439`), 데이터베이스, 사용자, 비밀번호, SSL/`sslmode`(`disable`/`allow`/`prefer`/`require`/`verify-ca`/`verify-full`), 연결 URI 모드(`redshift://...`, 내부적으로 `postgresql://...`로 정규화), SSH 터널링을 갖춘 연결 폼입니다. libpq와 마찬가지로 `verify-ca`는 인증서 체인만 검증하고, `verify-full`은 호스트 이름도 확인합니다.

@@ -25,6 +25,7 @@ use postgres::{Client, Config, NoTls};
 use postgres_native_tls::MakeTlsConnector;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::connect_limit::within;
 use crate::connection::{
     RedshiftConnectParams, RedshiftConnection, RedshiftSslMode, RedshiftTlsCerts,
     build_base_config, build_tls_connector,
@@ -327,9 +328,11 @@ fn connect_over_route(
     route: &StreamRoute,
     map_error: impl Fn(&postgres::Error) -> DbError,
 ) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
+    // One provided stream is one attempt, and its host may not resolve here.
+    let limit = config.get_connect_timeout().copied();
     let plaintext = || {
-        config
-            .connect_raw(route.open()?, NoTls)
+        let (config, stream) = (config.clone(), route.open()?);
+        within(limit, move || config.connect_raw(stream, NoTls))?
             .map(|client| (client, None))
             .map_err(|error| map_error(&error))
     };
@@ -342,7 +345,8 @@ fn connect_over_route(
     let connector =
         MakeTlsConnect::<RegisteredStream>::make_tls_connect(&mut tls.clone(), &route.host)
             .map_err(|error| DbError::connection_failed(format!("TLS setup failed: {error}")))?;
-    match config.connect_raw(stream, connector) {
+    let config = config.clone();
+    match within(limit, move || config.connect_raw(stream, connector))? {
         Ok(client) => Ok((client, Some(tls))),
         Err(_) if ssl_mode == RedshiftSslMode::Prefer => plaintext(),
         Err(error) => Err(map_error(&error)),
