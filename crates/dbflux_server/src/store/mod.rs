@@ -536,8 +536,8 @@ pub(crate) fn new_store_credential(
     directory: Option<&Path>,
 ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     let passphrase = required_credential(directory)?;
-    let typable =
-        std::str::from_utf8(&passphrase).is_ok_and(|text| !text.chars().any(char::is_control));
+    let typable = passphrase.len() <= format::MAX_SECRET_BYTES
+        && std::str::from_utf8(&passphrase).is_ok_and(|text| !text.chars().any(char::is_control));
     match directory {
         Some(directory) if !typable => Err(StoreError::UntypableCredential {
             path: directory.join(CREDENTIAL_NAME),
@@ -757,8 +757,9 @@ impl StoreError {
             Self::UntypableCredential { path } => write!(
                 formatter,
                 "the store credential {} holds a passphrase nobody could type: it must be one \
-                 line of UTF-8 text without control characters",
-                path.display()
+                 line of UTF-8 text without control characters, of at most {} bytes",
+                path.display(),
+                format::MAX_SECRET_BYTES
             ),
             _ => return None,
         })

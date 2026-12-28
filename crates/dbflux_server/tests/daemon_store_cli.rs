@@ -800,6 +800,7 @@ fn store_init_from_the_credential_refuses_a_passphrase_nobody_could_type() {
         &b"two final newlines\n\n"[..],
         b"a line\nbreak in the middle\n",
         b"not UTF-8 \xff\xfe\n",
+        &[b'x'; 64 * 1024 + 1],
     ] {
         let scratch = tempfile::tempdir().expect("create the scratch directory");
         let credentials = credentials_directory(content);
@@ -808,20 +809,18 @@ fn store_init_from_the_credential_refuses_a_passphrase_nobody_could_type() {
         let (code, stdout, stderr) =
             run_init(&store, Some(credentials.path()), &["--from-credential"]);
 
-        assert_eq!(code, Some(2), "{content:?}: {stderr}");
+        assert_eq!(code, Some(2), "{stderr}");
         assert_eq!(stdout, "");
         assert_eq!(
             stderr,
             format!(
                 "dbflux-server: the store credential {} holds a passphrase nobody could type: \
-                 it must be one line of UTF-8 text without control characters\n",
+                 it must be one line of UTF-8 text without control characters, of at most \
+                 65536 bytes\n",
                 credentials.path().join("dbflux-store.passphrase").display()
             )
         );
-        assert!(
-            !store.exists(),
-            "{content:?}: a refused init leaves no store"
-        );
+        assert!(!store.exists(), "a refused init leaves no store");
     }
 }
 
@@ -837,6 +836,49 @@ fn store_init_from_the_credential_never_writes_through_a_dangling_link() {
 
     assert_eq!(code, Some(2), "{stderr}");
     assert!(!target.exists(), "the link's target must not be created");
+}
+
+#[test]
+fn several_inits_from_the_credential_at_once_all_succeed_with_one_store() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let credentials = credentials_directory(UNIT_PASSPHRASE);
+    let store = scratch.path().join("store.db");
+
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| run_init(&store, Some(credentials.path()), &["--from-credential"]))
+            })
+            .collect();
+        for run in runs {
+            let (code, _, stderr) = run.join().expect("the init thread");
+            assert_eq!(code, Some(0), "{stderr}");
+        }
+    });
+
+    assert!(unlocks_with(&store, UNIT_PASSPHRASE));
+}
+
+#[test]
+fn a_declared_credential_file_without_a_store_refuses_the_daemon_start() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = scratch.path().join("store.db");
+    let credentials = credentials_directory(UNIT_PASSPHRASE);
+
+    let mut daemon = DaemonProcess::start_configured(
+        &[(current_uid(), AGENT_CLIENT_ID)],
+        seed_trusted_client,
+        &credential_environment(credentials.path()),
+        &format!(
+            "auto_unlock = \"credential-file\"\nstore_path = \"{}\"\n",
+            store.display()
+        ),
+    );
+
+    assert_eq!(daemon.wait_for_exit().code(), Some(2));
+    let log = daemon.stderr_log();
+    assert!(log.contains("there is no secret store at"), "{log}");
+    assert!(!store.exists());
 }
 
 #[test]

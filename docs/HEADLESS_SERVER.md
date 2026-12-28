@@ -77,7 +77,7 @@ and CSV file sources) are not included.
 The daemon keeps secrets in an encrypted file with two commands that touch it
 outside the daemon. Both ask for the passphrase on a terminal, never as an
 argument (`store init` can also read it from a
-[credential file](#unlock-with-a-credential-file)), and `--store <PATH>` names the file.
+[credential file](#unlock-with-a-credential-file-optional)), and `--store <PATH>` names the file.
 
 ```bash
 dbflux-server store init --store /var/lib/dbflux/store.dbf
@@ -236,9 +236,10 @@ The daemon refuses to start, and exits with the reason, at these points:
   auth provider or secret provider is enabled in the daemon's database, and the
   unit provides `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` while the
   configuration does not declare `auto_unlock` (below), or it declares
-  `auto_unlock = "credential-file"` and that credential is missing or empty, or
-  the declared credential does not unlock the store. A development run removes
-  the sockets it bound when it refuses here; an adopted socket stays the unit's.
+  `auto_unlock = "credential-file"` and that credential is missing or empty or
+  there is no store, or the declared credential does not unlock the store. A
+  development run removes the sockets it bound when it refuses here; an adopted
+  socket stays the unit's.
   Daemon mode resolves values through the encrypted store only, so disable or
   remove an RPC provider service first; disabled services and RPC drivers do not
   stop the daemon.
@@ -257,7 +258,7 @@ comes from:
 |---|---|---|
 | absent | none; one that is there stops the daemon | the store starts locked |
 | `"physical-tpm"` | sealed to a TPM you control physically, loaded with `LoadCredentialEncrypted=`, never `LoadCredential=` or `SetCredential=` | the store starts locked |
-| `"credential-file"` | a file the server's administrator provides, loaded with `LoadCredential=` ([below](#unlock-with-a-credential-file)) | the daemon refuses to start |
+| `"credential-file"` | a file the server's administrator provides, loaded with `LoadCredential=` ([below](#unlock-with-a-credential-file-optional)) | the daemon refuses to start |
 
 A vTPM counts as no TPM: on a VPS do not declare `"physical-tpm"`. The daemon
 cannot tell how a credential was made, so the declaration is your statement about
@@ -2152,7 +2153,7 @@ it is valid; the store is locked again unless `auto_unlock` unlocks it.
 
 A VPS skips this: every VPS, one with a vTPM included, starts locked and is
 unlocked from the desktop, or uses a
-[credential file](#unlock-with-a-credential-file). On a machine whose TPM you
+[credential file](#unlock-with-a-credential-file-optional). On a machine whose TPM you
 control physically, seal the
 passphrase and install the drop-in:
 
@@ -2207,9 +2208,10 @@ as `store_path`. On a system built by Nix, use the path of the package's
 `store init --from-credential` reads
 `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` and refuses a missing or empty
 one. It also refuses one that nobody could type later: after the final newline it
-must be one line of UTF-8 text without control characters. When the store exists it succeeds without reading the credential or changing
-the file. Changing the file does not change the store's passphrase: the daemon
-then refuses to start. Rotating the passphrase is not supported.
+must be one line of UTF-8 text without control characters, of at most 65,536 bytes.
+When the store exists, it succeeds without reading the credential or changing the
+store. Changing the file does not change the store's passphrase: the daemon then
+refuses to start. Rotating the passphrase is not supported.
 
 **What it protects.** The secrets in `store.db` stay encrypted in a copy or a
 backup that does not also contain the passphrase.

@@ -24,6 +24,7 @@
 pub(crate) mod carried;
 mod config;
 pub(crate) mod egress;
+mod startup_error;
 pub(crate) mod transport;
 
 use std::fmt;
@@ -569,6 +570,15 @@ fn unlock_store_at_startup(
         Ok(crate::store::CredentialUnlock::NoCredential) => log::info!(
             "no store credential was provided; the secret store starts locked and the operator unlocks it over the operator channel"
         ),
+        Ok(crate::store::CredentialUnlock::NothingToUnlock)
+            if settings.auto_unlock() == Some(AutoUnlock::CredentialFile) =>
+        {
+            return Err(DaemonError::Startup(
+                DaemonStartupError::DeclaredStoreMissing {
+                    path: store.path().to_path_buf(),
+                },
+            ));
+        }
         Ok(crate::store::CredentialUnlock::NothingToUnlock) => log::warn!(
             "the unit provides a store credential but {} does not exist; run dbflux-server store init",
             store.path().display()

@@ -43,33 +43,54 @@ fn init(arguments: &StoreInitArgs) -> Result<(), StoreError> {
     // cost outside the bounds could never be opened again.
     let params = arguments.argon2_params()?;
 
-    if !arguments.from_credential && !tty::stdin_is_terminal() {
+    if arguments.from_credential {
+        return init_from_credential(arguments, &params);
+    }
+    if !tty::stdin_is_terminal() {
         return Err(StoreError::NotATerminal);
     }
     if arguments.store.exists() {
-        if arguments.from_credential {
-            eprintln!(
-                "a secret store already exists at {}; it is left untouched",
-                arguments.store.display()
-            );
-            return Ok(());
-        }
         return Err(StoreError::AlreadyInitialized {
             path: arguments.store.clone(),
         });
     }
+    create(arguments, &params, &typed_new_passphrase()?)
+}
 
-    let passphrase = if arguments.from_credential {
+fn init_from_credential(
+    arguments: &StoreInitArgs,
+    params: &super::Argon2Params,
+) -> Result<(), StoreError> {
+    if !arguments.store.exists() {
         let directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-        super::new_store_credential(directory.as_deref())?
-    } else {
-        typed_new_passphrase()?
-    };
+        let passphrase = super::new_store_credential(directory.as_deref())?;
+        match create(arguments, params, &passphrase) {
+            // Another init published the store first. A dangling link also
+            // counts as taken, and is still refused.
+            Err(StoreError::AlreadyInitialized { .. }) if arguments.store.exists() => {}
+            outcome => return outcome,
+        }
+    }
 
+    // The init that created it may have failed before its directories were
+    // synced.
+    Store::sync_existing(&arguments.store)?;
+    eprintln!(
+        "a secret store already exists at {}; it is left untouched",
+        arguments.store.display()
+    );
+    Ok(())
+}
+
+fn create(
+    arguments: &StoreInitArgs,
+    params: &super::Argon2Params,
+    passphrase: &[u8],
+) -> Result<(), StoreError> {
     Store::init(
         &arguments.store,
         &Passphrase::new(passphrase.to_vec()),
-        &params,
+        params,
     )?;
     eprintln!(
         "{}",
