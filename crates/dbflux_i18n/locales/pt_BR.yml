@@ -4782,6 +4782,24 @@ machines:
     failed_banner: "Não foi possível desvincular. A máquina continua vinculada."
     close: "Fechar"
     retry: "Tentar novamente"
+  unlock:
+    title: "Desbloquear %{machine}"
+    wrong_none: "Senha incorreta. Não restam tentativas: começa uma espera. O cofre continua bloqueado."
+    wrong_one: "Senha incorreta. Resta %{count} tentativa antes de começar uma espera. O cofre continua bloqueado."
+    wrong_other: "Senha incorreta. Restam %{count} tentativas antes de começar uma espera. O cofre continua bloqueado."
+    throttled: "Muitas senhas incorretas da sua conta em %{machine}. Essa tentativa não foi verificada. Tente novamente em %{seconds} s."
+    audit_title: "Não desbloqueado: não foi possível gravar a linha de auditoria"
+    failed_title: "Não foi possível desbloquear %{machine}"
+    names_and: "%{head} e %{last}"
+    no_store_banner: "Ainda não há cofre de segredos"
+    run_on: "Execute em %{machine}"
+    copy_command: "Copiar comando"
+    confirm: "Desbloquear"
+    confirm_wait: "Desbloquear em %{seconds} s"
+    done_title: "Segredos desbloqueados em %{machine}"
+    done_body: "%{count} conexões estão disponíveis novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_one: "1 conexão está disponível novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_none: "Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
 modals:
   close: Fechar
   confirm:

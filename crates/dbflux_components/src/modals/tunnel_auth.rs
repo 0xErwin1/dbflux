@@ -6,7 +6,9 @@ use crate::tokens::{ChromeColors, ModalMetrics, Spacing};
 use dbflux_core::LogErr;
 use dbflux_core::secrecy::SecretString;
 use gpui::prelude::*;
-use gpui::{Context, EventEmitter, Focusable, Pixels, Subscription, Window, div, px};
+use gpui::{
+    App, Context, Div, Entity, EventEmitter, Focusable, Pixels, Subscription, Window, div, px,
+};
 use gpui_component::ActiveTheme;
 use uuid::Uuid;
 
@@ -101,6 +103,72 @@ impl TunnelAuthRequest {
 /// `user@host:port` of the tunnel's SSH server.
 fn tunnel_address(user: &str, host: &str, port: u16) -> String {
     format!("{user}@{host}:{port}")
+}
+
+/// The frame of a secret prompt; the caller adds its focus and keys.
+pub fn secret_prompt_modal(title: String, icon: AppIcon, body: Div, footer: Div) -> Modal {
+    Modal::new(title)
+        .body(body)
+        .footer(footer)
+        .icon(icon)
+        .variant(ModalVariant::Default)
+        .width(TUNNEL_AUTH_WIDTH)
+}
+
+/// The body column of a secret prompt.
+pub fn secret_prompt_body() -> Div {
+    div().flex().flex_col().gap(ModalMetrics::BODY_GAP)
+}
+
+/// The button row of a secret prompt.
+pub fn secret_prompt_footer() -> Div {
+    div().flex().items_center().gap(ModalMetrics::FOOTER_GAP)
+}
+
+/// The eye that shows or hides the typed secret.
+pub fn secret_reveal_button(id: &'static str, label: String, visible: bool) -> Button {
+    Button::new(id, label)
+        .ghost()
+        .inline()
+        .icon(if visible {
+            AppIcon::EyeOff
+        } else {
+            AppIcon::Eye
+        })
+        .icon_only()
+}
+
+/// The masked field of a secret prompt. Its value never reaches the element
+/// tree.
+pub fn secret_prompt_field(
+    state: &Entity<InputState>,
+    label: String,
+    reveal: Button,
+    cx: &App,
+) -> Input {
+    Input::new(state)
+        .secret(true)
+        .w_full()
+        .aria_label(label)
+        .prefix(
+            Icon::new(AppIcon::Lock)
+                .size(ModalMetrics::LIST_ICON)
+                .color(cx.theme().muted_foreground),
+        )
+        .suffix(reveal)
+}
+
+/// The primary button of a secret prompt, with the key that runs it.
+pub fn secret_prompt_confirm(id: &'static str, label: String, icon: AppIcon, cx: &App) -> Button {
+    Button::new(id, label).primary().icon(icon).when_some(
+        crate::actions::shortcut_label(
+            cx,
+            dbflux_core::keymap_types::ContextId::Modal.id(),
+            dbflux_core::keymap_types::Command::Execute.id(),
+            "\u{21B5}",
+        ),
+        Button::kbd,
+    )
 }
 
 /// Modal entity for SSH passphrase prompt.
@@ -320,50 +388,29 @@ impl Render for ModalTunnelAuth {
             ),
         };
 
-        let (toggle_icon, toggle_label) = match (request, show_passphrase) {
-            (SecretPrompt::TunnelPassphrase(_), true) => (
-                AppIcon::EyeOff,
-                dbflux_i18n::t!("modals.tunnel_auth.hide_passphrase"),
-            ),
-            (SecretPrompt::TunnelPassphrase(_), false) => (
-                AppIcon::Eye,
-                dbflux_i18n::t!("modals.tunnel_auth.show_passphrase"),
-            ),
-            (SecretPrompt::ConnectionPassword(_), true) => (
-                AppIcon::EyeOff,
-                dbflux_i18n::t!("modals.connection_password.hide_password"),
-            ),
-            (SecretPrompt::ConnectionPassword(_), false) => (
-                AppIcon::Eye,
-                dbflux_i18n::t!("modals.connection_password.show_password"),
-            ),
+        let toggle_label = match (request, show_passphrase) {
+            (SecretPrompt::TunnelPassphrase(_), true) => {
+                dbflux_i18n::t!("modals.tunnel_auth.hide_passphrase")
+            }
+            (SecretPrompt::TunnelPassphrase(_), false) => {
+                dbflux_i18n::t!("modals.tunnel_auth.show_passphrase")
+            }
+            (SecretPrompt::ConnectionPassword(_), true) => {
+                dbflux_i18n::t!("modals.connection_password.hide_password")
+            }
+            (SecretPrompt::ConnectionPassword(_), false) => {
+                dbflux_i18n::t!("modals.connection_password.show_password")
+            }
         };
 
-        let passphrase_field = Input::new(&self.passphrase_input)
-            .secret(true)
-            .w_full()
-            .aria_label(input_label)
-            .prefix(
-                Icon::new(AppIcon::Lock)
-                    .size(ModalMetrics::LIST_ICON)
-                    .color(theme.muted_foreground),
-            )
-            .suffix(
-                Button::new("tunnel-auth-reveal", toggle_label)
-                    .ghost()
-                    .inline()
-                    .icon(toggle_icon)
-                    .icon_only()
-                    .tab_stop(false)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_passphrase_visibility(window, cx);
-                    })),
-            );
+        let reveal = secret_reveal_button("tunnel-auth-reveal", toggle_label, show_passphrase)
+            .tab_stop(false)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_passphrase_visibility(window, cx);
+            }));
+        let passphrase_field = secret_prompt_field(&self.passphrase_input, input_label, reveal, cx);
 
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(ModalMetrics::BODY_GAP)
+        let body = secret_prompt_body()
             .when_some(error_banner, |body, banner| body.child(banner))
             .child(info_line)
             .child(passphrase_field)
@@ -385,10 +432,7 @@ impl Render for ModalTunnelAuth {
             this.confirm(cx);
         });
 
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap(ModalMetrics::FOOTER_GAP)
+        let footer = secret_prompt_footer()
             .child(
                 Button::new(
                     "tunnel-auth-cancel",
@@ -397,31 +441,17 @@ impl Render for ModalTunnelAuth {
                 .on_click(on_cancel),
             )
             .child(
-                Button::new(
+                secret_prompt_confirm(
                     "tunnel-auth-connect",
                     dbflux_i18n::t!("modals.tunnel_auth.connect"),
-                )
-                .primary()
-                .icon(AppIcon::Plug)
-                .when_some(
-                    crate::actions::shortcut_label(
-                        cx,
-                        dbflux_core::keymap_types::ContextId::Modal.id(),
-                        dbflux_core::keymap_types::Command::Execute.id(),
-                        "\u{21B5}",
-                    ),
-                    Button::kbd,
+                    AppIcon::Plug,
+                    cx,
                 )
                 .disabled(!connect_enabled)
                 .on_click(on_connect),
             );
 
-        Modal::new(title)
-            .body(body)
-            .footer(footer)
-            .icon(icon)
-            .variant(ModalVariant::Default)
-            .width(TUNNEL_AUTH_WIDTH)
+        secret_prompt_modal(title, icon, body, footer)
             .focus_handle(self.focus.handle())
             .on_close({
                 let entity = cx.entity().downgrade();

@@ -123,7 +123,15 @@ impl RemoveRemoteProfileDialog {
                 cx,
             )
             .into_any_element(),
-            AdminRefusal::StoreLocked | AdminRefusal::StoreNotInitialized => code_banner(
+            AdminRefusal::StoreNotInitialized => code_banner(
+                "remove-remote-profile-no-store",
+                BannerVariant::Warning,
+                dbflux_i18n::t!("machines.unlock.no_store_banner"),
+                &dbflux_i18n::t!("machines.store.no_store_detail"),
+                "dbflux-server store init",
+                None,
+            ),
+            AdminRefusal::StoreLocked => code_banner(
                 "remove-remote-profile-locked",
                 BannerVariant::Warning,
                 dbflux_i18n::t!(

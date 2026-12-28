@@ -316,7 +316,11 @@ impl RemoveRemoteProfileDialog {
         let (kind, cause) = match refusal {
             AdminRefusal::Unreachable { detail } => (ErrorKind::Network, detail.clone()),
             AdminRefusal::AuditUnavailable { message } => (ErrorKind::Storage, message.clone()),
-            AdminRefusal::StoreLocked | AdminRefusal::StoreNotInitialized => (
+            AdminRefusal::StoreNotInitialized => (
+                ErrorKind::Auth,
+                dbflux_i18n::t!("machines.unlock.no_store_banner"),
+            ),
+            AdminRefusal::StoreLocked => (
                 ErrorKind::Auth,
                 dbflux_i18n::t!("machines.admin.refused.store_locked_cause"),
             ),
