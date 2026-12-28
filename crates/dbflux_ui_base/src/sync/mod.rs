@@ -439,7 +439,17 @@ impl SyncHandle {
         let stopped = self.is_stopped();
         let state = &self.state;
 
+        // The review of a later one takes in the kinds that wait.
+        let under_way = self
+            .first_syncs
+            .iter()
+            .rposition(|first| first.request.is_some() || first.accepted);
+        let mut at = 0;
+
         self.first_syncs.retain(|first| {
+            let covered = under_way.is_some_and(|later| later > at);
+            at += 1;
+            let idle = first.request.is_none() && !covered;
             let mut kinds = state
                 .kinds
                 .iter()
@@ -452,11 +462,10 @@ impl SyncHandle {
                 // One that only waits may still be asked for by the request
                 // under way.
                 kinds.any(|held| {
-                    (first.kind.is_some() && held.state != KindState::Off)
-                        || (first.request.is_none() && held.waiting)
+                    (first.kind.is_some() && held.state != KindState::Off) || (idle && held.waiting)
                 })
             };
-            let passed_by = first.request.is_none() && first.since != state.last_sync;
+            let passed_by = idle && first.since != state.last_sync;
 
             !(stopped || shown || passed_by)
         });

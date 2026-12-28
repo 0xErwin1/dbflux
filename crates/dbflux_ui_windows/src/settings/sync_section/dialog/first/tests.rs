@@ -1010,16 +1010,21 @@ fn two_boxes_ticked_one_after_the_other_both_stay_ticked(cx: &mut TestAppContext
     assert!(checked(&mut rig, &capture, BOX), "the first one");
     assert!(checked(&mut rig, &capture, QUERY_BOX), "the second one");
 
-    // The worker says what became of the first: it waits for a review.
+    // The first one waits for a review, which the second one will bring.
+    let second = rig.last_id();
     let mut waits = both_off;
     for kind in &mut waits.kinds {
         kind.waiting = kind.kind == SyncCollection::Snippet;
     }
     rig.state(waits);
     rig.answer(first, Answer::Done);
-
-    assert!(!checked(&mut rig, &capture, BOX), "it waits");
+    assert!(checked(&mut rig, &capture, BOX), "the second is under way");
     assert!(checked(&mut rig, &capture, QUERY_BOX), "still under way");
+
+    // Nothing is under way for the one that waits any more.
+    rig.answer(second, Answer::Failed(Reason::Offline));
+    assert!(!checked(&mut rig, &capture, BOX), "it waits");
+    assert!(!checked(&mut rig, &capture, QUERY_BOX), "it failed");
 }
 
 #[gpui::test]
@@ -1156,4 +1161,96 @@ fn a_first_sync_whose_kind_was_turned_off_is_not_told(cx: &mut TestAppContext) {
     rig.state(synced_snippets(KindState::On));
 
     assert_eq!(toast(&mut rig), None);
+}
+
+/// Both kinds as the worker tells them while they are turned on one after the
+/// other: `waiting` of the ones that are on for the account.
+fn turning_both(waiting_kinds: &[SyncCollection]) -> SyncState {
+    let mut state = snippets_off();
+    for kind in &mut state.kinds {
+        kind.state = KindState::Off;
+        kind.waiting = waiting_kinds.contains(&kind.kind);
+    }
+
+    state
+}
+
+/// Snippets ticked and then saved queries, before the first answer or while
+/// the preview of the first is under way, up to where the worker previews both.
+fn both_ticked_together(
+    rig: &mut Rig<'_>,
+    capture: &std::sync::Arc<FrameCapture>,
+    first_previews: bool,
+) -> RequestId {
+    use SyncCollection::{SavedSqlQuery, Snippet};
+
+    rig.state(turning_both(&[]));
+    rig.click(BOX);
+    rig.settle();
+    let first = rig.last_id();
+    if first_previews {
+        rig.state(turning_both(&[Snippet]));
+        rig.answer(first, Answer::Done);
+    }
+    let first_preview = rig.last_id();
+    rig.click(QUERY_BOX);
+    rig.settle();
+    let second = rig.last_id();
+
+    if first_previews {
+        // The worker closes the review that was replaced.
+        rig.flow(first_preview, FlowStep::Closed);
+    } else {
+        rig.state(turning_both(&[Snippet]));
+        rig.answer(first, Answer::Done);
+    }
+    assert!(checked(rig, capture, BOX), "second under way");
+
+    rig.state(turning_both(&[Snippet, SavedSqlQuery]));
+    rig.answer(second, Answer::Done);
+    // A round ends while both are previewed.
+    let mut round = turning_both(&[Snippet, SavedSqlQuery]);
+    round.last_sync = Some(std::time::SystemTime::now());
+    rig.state(round);
+    assert!(checked(rig, capture, BOX), "previewing");
+    assert!(checked(rig, capture, QUERY_BOX), "previewing");
+
+    rig.last_id()
+}
+
+#[gpui::test]
+fn a_kind_ticked_with_another_stays_ticked_until_both_are_on(cx: &mut TestAppContext) {
+    for first_previews in [false, true] {
+        let mut rig = open(cx);
+        let capture = FrameCapture::observe(rig.window);
+        let flow = both_ticked_together(&mut rig, &capture, first_previews);
+
+        rig.flow(flow, both_to_add());
+        let accept = accepted(&mut rig);
+        rig.flow(flow, FlowStep::Closed);
+        rig.answer(accept[0], Answer::Done);
+        assert!(checked(&mut rig, &capture, BOX), "accepted");
+
+        rig.state(synced_snippets(KindState::On));
+        assert!(checked(&mut rig, &capture, BOX), "on");
+        assert!(checked(&mut rig, &capture, QUERY_BOX), "on");
+        assert_eq!(starting(&mut rig), None, "nothing is left under way");
+    }
+}
+
+#[gpui::test]
+fn the_review_of_both_that_is_refused_unticks_both(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = both_ticked_together(&mut rig, &capture, false);
+    rig.flow(flow, view(1, 1, differences()));
+    rig.answer(flow, Answer::Done);
+    rig.assert_drawn(&["sync-dialog"], &[]);
+
+    rig.press("escape");
+    rig.flow(flow, FlowStep::Closed);
+
+    assert!(!checked(&mut rig, &capture, BOX), "not now");
+    assert!(!checked(&mut rig, &capture, QUERY_BOX), "not now");
+    assert_eq!(starting(&mut rig), None);
 }
