@@ -70,6 +70,20 @@ let
 
   storePath = cfg.settings.store_path;
   daemonConfig = tomlFormat.generate "daemon.toml" cfg.settings;
+
+  # NixOS keeps the uid of a user that already exists, whatever the
+  # configuration says. The daemon would then take one client for another.
+  checkUids = pkgs.writeShellScript "dbflux-check-uids" (
+    lib.concatMapStrings
+      (account: ''
+        uid=$(${pkgs.coreutils}/bin/id -u ${account.user}) || exit 1
+        if [ "$uid" != ${toString config.users.users.${account.user}.uid} ]; then
+          echo "${account.user} has uid $uid on this host and ${toString config.users.users.${account.user}.uid} in the configuration, so the daemon would take one client for another; give both the same uid" >&2
+          exit 1
+        fi
+      '')
+      accounts
+  );
 in
 {
   # `nixosModules.default` and `nixosModules.dbflux-server` are this one module.
@@ -279,16 +293,19 @@ in
           ReadWritePaths = [ (dirOf storePath) ];
         })
         # Appended after the package unit's digest check.
+        {
+          ExecStartPre = [ "${checkUids}" ]
+            ++ lib.optional usesPassphraseFile (utils.escapeSystemdExecArgs [
+              "${cfg.package}/bin/dbflux-server"
+              "store"
+              "init"
+              "--from-credential"
+              "--store"
+              storePath
+            ]);
+        }
         (lib.mkIf usesPassphraseFile {
           LoadCredential = "dbflux-store.passphrase:${toString passphraseFile}";
-          ExecStartPre = utils.escapeSystemdExecArgs [
-            "${cfg.package}/bin/dbflux-server"
-            "store"
-            "init"
-            "--from-credential"
-            "--store"
-            storePath
-          ];
         })
       ];
     };

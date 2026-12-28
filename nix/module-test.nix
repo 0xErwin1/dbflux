@@ -273,5 +273,14 @@ pkgs.testers.runNixOSTest {
             "dbflux-agent-claude@127.0.0.1"
         )
         assert "serverInfo" in reply, reply
+
+    with subtest("an account whose uid is not the configured one stops the daemon"):
+        manual.succeed("sed -i 's/^\\(dbflux-agent-claude:[^:]*\\):421:/\\1:431:/' /etc/passwd")
+        assert manual.succeed("id -u dbflux-agent-claude").strip() == "431"
+        manual.fail("systemctl restart dbflux-server.service")
+        manual.succeed(
+            "journalctl -u dbflux-server.service"
+            " | grep 'dbflux-agent-claude has uid 431 on this host and 421 in the configuration'"
+        )
   '';
 }

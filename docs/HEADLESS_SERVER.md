@@ -2074,7 +2074,9 @@ a Nix path or a store path.
 
 The operator's uid is 420. If it is taken on your host, set
 `users.users.dbflux-operator.uid`. NixOS does not change the uid of a user that
-already exists, so give a new agent a uid of its own.
+already exists, so give a new agent a uid of its own. The service does not start
+while an account's uid on the host differs from the configured one, because the
+daemon would take one client for another.
 
 `settings.telemetry` defaults to `"basic"`; see [Telemetry](#telemetry).
 
