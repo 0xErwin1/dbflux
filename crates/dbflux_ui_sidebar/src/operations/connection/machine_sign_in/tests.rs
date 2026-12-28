@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use dbflux_app::machine_links::{MachinesHost, SignInAudit, SignInProgress, SignInRun};
 use dbflux_core::PipelineState;
 use dbflux_driver_remote::AuditUnavailable;
 use dbflux_ipc::daemon_socket::{
@@ -190,6 +191,8 @@ struct Started {
 }
 
 struct Fixture {
+    host: Arc<MachinesHost>,
+    machine_id: String,
     machine: ScriptedMachine,
     signed_in: Arc<AtomicBool>,
     state: Entity<AppStateEntity>,
@@ -298,6 +301,8 @@ fn fixture_with(
 
     (
         Fixture {
+            machine_id: record.id().to_string(),
+            host,
             audit_notices,
             unaudited_replies,
             machine,
@@ -337,6 +342,32 @@ impl Fixture {
             self.shown(index),
             Some(PipelineState::WaitingForLogin { verification_url: Some(url), .. }) if url == URL
         )
+    }
+
+    /// A login joined directly, so the test runs it one step at a time.
+    fn join(
+        &self,
+        window: &mut VisualTestContext,
+    ) -> (dbflux_app::machine_links::SignInWait, SignInRun) {
+        let audit = SignInAudit {
+            machine_name: "vps-agents".to_string(),
+            notices: self
+                .state
+                .read_with(window, |state, _| state.remote_audit_notices().clone()),
+        };
+        let (wait, run) = self
+            .host
+            .join_sign_in(&self.machine_id, "dev", Uuid::new_v4(), audit);
+        (wait, run.expect("no login is running"))
+    }
+
+    /// Returns once a request sent now was answered, so one queued earlier
+    /// has reached the machine.
+    fn round_trip(&self, window: &mut VisualTestContext) {
+        let reply = self
+            .host
+            .request(&self.machine_id, OperatorOp::ListProfiles);
+        wait_until(window, |_| reply.is_finished());
     }
 
     fn connected(&self, index: usize, window: &mut VisualTestContext) -> bool {
@@ -585,10 +616,28 @@ fn an_address_that_is_not_aws_is_never_shown_and_ends_the_login(cx: &mut TestApp
         started("https://evil.example.com/?user_code=ABCD"),
     ));
 
+    fixture
+        .machine
+        .hold(|op| matches!(op, OperatorOp::CancelSsoLogin { .. }));
+
     fixture.connect(0, window);
-    wait_until(window, |window| {
-        fixture.settled(0, window) && fixture.cancels() == 1
+    wait_until(window, |_| fixture.cancels() == 1);
+    // The login ends only once the cancel is answered, so whatever was
+    // published before the cancel is still the last thing shown.
+    window.run_until_parked();
+    assert!(matches!(
+        fixture.shown(0),
+        Some(PipelineState::WaitingForLogin {
+            verification_url: None,
+            ..
+        })
+    ));
+    assert_eq!((fixture.starts(), fixture.opens()), (1, 1));
+
+    fixture.machine.release(OperatorReply::SsoLoginCancelled {
+        auth_profile: "dev".to_string(),
     });
+    wait_until(window, |window| fixture.settled(0, window));
 
     let reason = "vps-agents sent a sign-in address that is not an AWS one.";
     assert_eq!(fixture.failure(0, window).as_deref(), Some(reason));
@@ -1070,4 +1119,79 @@ fn the_auth_profile_name_from_the_machine_is_cleaned_in_the_audit_notice(cx: &mu
         dbflux_driver_remote::sanitize_machine_text(&name)
     );
     assert_ne!(notices[0].profile_name, name);
+}
+
+fn holds_cancel(op: &OperatorOp) -> bool {
+    matches!(op, OperatorOp::CancelSsoLogin { .. })
+}
+
+fn holds_start_and_cancel(op: &OperatorOp) -> bool {
+    matches!(
+        op,
+        OperatorOp::StartSsoLogin { .. } | OperatorOp::CancelSsoLogin { .. }
+    )
+}
+
+/// The machine puts a start that arrives before a cancel into the login the
+/// cancel then ends.
+fn assert_a_new_login_starts_after_the_cancel(fixture: &Fixture, window: &mut VisualTestContext) {
+    let (_wait, mut run) = fixture.join(window);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut context).is_pending());
+    fixture.round_trip(window);
+    assert_eq!(any_starts(fixture), 1, "the cancel is not answered yet");
+
+    fixture.machine.release(OperatorReply::SsoLoginCancelled {
+        auth_profile: "dev".to_string(),
+    });
+    wait_until(window, |_| {
+        assert!(run.as_mut().poll(&mut context).is_pending());
+        any_starts(fixture) == 2
+    });
+}
+
+#[gpui::test]
+fn a_login_joined_while_a_cancel_is_unanswered_starts_after_it(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.machine.hold(holds_cancel);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.dismiss(0, window);
+    wait_until(window, |_| fixture.cancels() == 1);
+
+    assert_a_new_login_starts_after_the_cancel(&fixture, window);
+}
+
+#[gpui::test]
+fn a_login_joined_after_an_early_cancel_starts_after_it(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.machine.hold(holds_start_and_cancel);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.starts() == 1);
+    fixture.dismiss(0, window);
+    wait_until(window, |_| fixture.cancels() == 1);
+
+    assert_a_new_login_starts_after_the_cancel(&fixture, window);
+}
+
+#[gpui::test]
+fn a_cancel_that_arrives_with_the_result_wins(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.machine.answer_with(responder(
+        fixture.signed_in.clone(),
+        OperatorReply::SsoLoginSignedIn,
+    ));
+    let (mut wait, mut run) = fixture.join(window);
+    let connect = dbflux_core::CancelToken::new();
+    let mut context = Context::from_waker(Waker::noop());
+    let mut next = std::pin::pin!(wait.next(&connect));
+    assert!(next.as_mut().poll(&mut context).is_pending());
+
+    wait_until(window, |_| run.as_mut().poll(&mut context).is_ready());
+    connect.cancel();
+
+    assert!(matches!(
+        next.as_mut().poll(&mut context),
+        Poll::Ready(SignInProgress::Cancelled)
+    ));
 }

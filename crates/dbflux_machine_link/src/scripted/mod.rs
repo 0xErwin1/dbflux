@@ -197,12 +197,16 @@ async fn serve(
                             .map(|mode| mode.as_str().to_string()),
                     },
                     op => {
-                        locked(&inner.requests).push(op.clone());
-                        if locked(&inner.holding).is_some_and(|holds| holds(op)) {
+                        let held = locked(&inner.holding).is_some_and(|holds| holds(op));
+                        if held {
                             locked(&inner.held).push(HeldRequest {
                                 id: request.id,
                                 connection: this_connection.clone(),
                             });
+                        }
+                        // Recorded last: a test that sees it may release it.
+                        locked(&inner.requests).push(op.clone());
+                        if held {
                             continue;
                         }
                         let responder = locked(&inner.responder).clone();

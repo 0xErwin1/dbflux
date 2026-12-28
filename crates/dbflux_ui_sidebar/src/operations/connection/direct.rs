@@ -323,6 +323,16 @@ impl ConnectRun {
             && let Some(machine) = self.signing_machine(cx)
         {
             self.sign_machine_in(machine, auth_profile, cx).await?;
+            if self.cancel_token.is_cancelled() {
+                abandon_cancelled_connect(
+                    &self.app_state,
+                    &self.sidebar,
+                    &self.attempt,
+                    &self.state_tx,
+                    cx,
+                );
+                return None;
+            }
             let prepared = cx.update(|cx| {
                 self.app_state
                     .read(cx)

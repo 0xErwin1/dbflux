@@ -9,6 +9,10 @@
 //! So a login is only cancelled once no other sign-in of the machine can turn
 //! out to wait for it.
 //!
+//! The machine takes one link's requests in the order they are written, but
+//! requests are written by separate tasks. So a start that follows a cancel is
+//! sent only once the machine has answered the cancel.
+//!
 //! The address is held as a [`SecretValue`], so no `Debug` shows it.
 
 use std::collections::{HashMap, HashSet};
@@ -77,12 +81,18 @@ struct Shared {
     login_id: Option<String>,
 }
 
+/// Held while a cancel is unanswered.
+type PendingCancel = watch::Sender<()>;
+
 #[derive(Default)]
 pub(super) struct SignIns {
     running: Mutex<HashMap<Key, Shared>>,
     /// The machine and login id of each finished login already reported as
     /// unaudited: two auth profiles of one SSO session both hear its result.
     reported: Mutex<HashSet<(String, String)>>,
+    /// The unanswered cancels of each machine. Locked after `running` when
+    /// both are.
+    cancelling: Mutex<HashMap<String, Vec<watch::Receiver<()>>>>,
 }
 
 impl SignIns {
@@ -108,23 +118,62 @@ impl SignIns {
         }
     }
 
-    /// Whether another sign-in of the machine is running.
-    fn has_others(&self, key: &Key, progress: &watch::Sender<SignInProgress>) -> bool {
-        let own = progress.subscribe();
-        self.lock()
-            .iter()
-            .any(|(other, shared)| other.0 == key.0 && !shared.progress.same_channel(&own))
+    fn begin_cancel(&self, machine_id: &str) -> PendingCancel {
+        let (pending, answered) = watch::channel(());
+        let mut cancelling = self
+            .cancelling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let of_machine = cancelling.entry(machine_id.to_string()).or_default();
+        of_machine.retain(|answered| answered.has_changed().is_ok());
+        of_machine.push(answered);
+        pending
     }
 
-    /// Whether cancelling `login_id` by the name in `key` would end a login
-    /// another sign-in waits on. A sign-in not yet answered may turn out to be
-    /// one, so its answer is waited for.
-    async fn waited_on_elsewhere(
+    async fn cancels_answered(&self, machine_id: &str) {
+        loop {
+            let unanswered = self
+                .cancelling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(machine_id)
+                .and_then(|of_machine| {
+                    of_machine
+                        .iter()
+                        .find(|answered| answered.has_changed().is_ok())
+                        .cloned()
+                });
+            let Some(mut unanswered) = unanswered else {
+                return;
+            };
+            unanswered.changed().await.ok();
+        }
+    }
+
+    /// A cancel to send, unless another sign-in of the machine is running.
+    /// Both happen under one lock, so a later sign-in waits for the answer.
+    fn cancel_if_alone(
+        &self,
+        key: &Key,
+        progress: &watch::Sender<SignInProgress>,
+    ) -> Option<PendingCancel> {
+        let own = progress.subscribe();
+        let sign_ins = self.lock();
+        let has_others = sign_ins
+            .iter()
+            .any(|(other, shared)| other.0 == key.0 && !shared.progress.same_channel(&own));
+        (!has_others).then(|| self.begin_cancel(&key.0))
+    }
+
+    /// A cancel to send, unless cancelling `login_id` by the name in `key`
+    /// would end a login another sign-in waits on. A sign-in not yet answered
+    /// may turn out to be one, so its answer is waited for.
+    async fn cancel_if_unwaited(
         &self,
         key: &Key,
         progress: &watch::Sender<SignInProgress>,
         login_id: &str,
-    ) -> bool {
+    ) -> Option<PendingCancel> {
         let own = progress.subscribe();
         loop {
             let mut unanswered = {
@@ -142,9 +191,10 @@ impl SignIns {
                 match unanswered {
                     Some((_, shared)) => shared.progress.clone(),
                     None => {
-                        return others().any(|(other, shared)| {
+                        let waited_on = others().any(|(other, shared)| {
                             other == key || shared.login_id.as_deref() == Some(login_id)
                         });
+                        return (!waited_on).then(|| self.begin_cancel(&key.0));
                     }
                 }
             };
@@ -197,6 +247,10 @@ impl SignInWait {
             }
         };
         let progress = self.progress.borrow_and_update().clone();
+        // The result and the cancel can arrive together.
+        if connect.is_cancelled() {
+            return SignInProgress::Cancelled;
+        }
         match progress {
             SignInProgress::Starting | SignInProgress::Approve(_) if !ran => {
                 SignInProgress::Cancelled
@@ -319,7 +373,11 @@ async fn drive(
     progress.send_replace(end);
 }
 
-async fn cancel_login(host: &MachinesHost, (machine_id, auth_profile): &Key) {
+async fn cancel_login(
+    host: &MachinesHost,
+    (machine_id, auth_profile): &Key,
+    _pending: PendingCancel,
+) {
     let cancelled = host
         .request(machine_id, cancel_sso_login_op(auth_profile))
         .await;
@@ -334,12 +392,12 @@ async fn cancel_unshared(
     progress: &watch::Sender<SignInProgress>,
     login_id: &str,
 ) {
-    if !host
+    if let Some(pending) = host
         .sign_ins
-        .waited_on_elsewhere(key, progress, login_id)
+        .cancel_if_unwaited(key, progress, login_id)
         .await
     {
-        cancel_login(host, key).await;
+        cancel_login(host, key, pending).await;
     }
 }
 
@@ -375,6 +433,13 @@ async fn run_login(
     audit: &SignInAudit,
 ) -> SignInProgress {
     let (machine_id, auth_profile) = key;
+    {
+        let answered = std::pin::pin!(host.sign_ins.cancels_answered(machine_id));
+        let cancelled = std::pin::pin!(cancel.cancelled());
+        if let Either::Right(_) = select(answered, cancelled).await {
+            return SignInProgress::Cancelled;
+        }
+    }
     // Subscribed before the request, so the result cannot arrive unheard.
     let events = host.subscribe_events(machine_id);
     let Some(mut link) = host.subscribe(machine_id) else {
@@ -391,8 +456,8 @@ async fn run_login(
             progress.send_replace(SignInProgress::Cancelled);
             // With another sign-in running, the machine may have put both in
             // one login, which only its answer tells.
-            if !host.sign_ins.has_others(key, progress) {
-                cancel_login(host, key).await;
+            if let Some(pending) = host.sign_ins.cancel_if_alone(key, progress) {
+                cancel_login(host, key, pending).await;
             }
             if let Ok(Ok((reply, notice))) = start.await {
                 audit.report(auth_profile, notice);
@@ -426,7 +491,7 @@ async fn run_login(
         }
     };
     if !is_aws_verification_url(prompt.verification_url.expose()) {
-        cancel_login(host, key).await;
+        cancel_login(host, key, host.sign_ins.begin_cancel(machine_id)).await;
         return SignInProgress::Failed(SignInFailure::UntrustedAddress);
     }
     if let Some(shared) = host.sign_ins.lock().get_mut(key) {

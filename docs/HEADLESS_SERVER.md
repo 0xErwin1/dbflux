@@ -816,8 +816,10 @@ code to open in a browser. The server needs the AWS CLI (`aws`) on the daemon's
 
 On the desktop, connect to the machine's connection. When the server needs a login,
 the sign-in dialog opens with the address and code: choose **Open browser** and
-approve the request. The connection then opens by itself. **Cancel** ends the login
-on the server. Connections that need the same login wait on one.
+approve the request. The connection then opens by itself. Connections that need the
+same login wait on one. **Cancel** ends the wait of the connections behind that
+dialog. The login on the server ends too, unless another of your connections still
+waits for it.
 
 The desktop uses these operator protocol operations.
 
