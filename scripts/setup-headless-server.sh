@@ -240,7 +240,7 @@ is_from_pattern() {
         [[ -n "$entry" ]] || return 1
         [[ "$entry" == '!'* ]] && continue
         [[ "$entry" =~ ^[*?.:]+$ ]] && return 1
-        [[ "$entry" == */0 ]] && return 1
+        [[ "$entry" =~ /0+$ ]] && return 1
         positive=1
     done
     [[ "$positive" -eq 1 ]]

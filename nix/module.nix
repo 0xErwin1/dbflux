@@ -38,7 +38,7 @@ let
       lib.all (entry: entry != "") entries
       && positive != [ ]
       && lib.all
-        (entry: builtins.match "[*?.:]+" entry == null && !lib.hasSuffix "/0" entry)
+        (entry: builtins.match "[*?.:]+" entry == null && builtins.match ".*/0+" entry == null)
         positive
     );
 
@@ -273,18 +273,24 @@ in
       enableDefaultPath = false;
       # The daemon reads daemon.toml once, at start.
       restartTriggers = [ daemonConfig ];
-      # Appended after the package unit's digest check.
-      serviceConfig = lib.mkIf usesPassphraseFile {
-        LoadCredential = "dbflux-store.passphrase:${toString passphraseFile}";
-        ExecStartPre = utils.escapeSystemdExecArgs [
-          "${cfg.package}/bin/dbflux-server"
-          "store"
-          "init"
-          "--from-credential"
-          "--store"
-          storePath
-        ];
-      };
+      serviceConfig = lib.mkMerge [
+        # The unit's sandbox leaves only its state directory writable.
+        (lib.mkIf (!lib.hasPrefix "/var/lib/dbflux/" storePath) {
+          ReadWritePaths = [ (dirOf storePath) ];
+        })
+        # Appended after the package unit's digest check.
+        (lib.mkIf usesPassphraseFile {
+          LoadCredential = "dbflux-store.passphrase:${toString passphraseFile}";
+          ExecStartPre = utils.escapeSystemdExecArgs [
+            "${cfg.package}/bin/dbflux-server"
+            "store"
+            "init"
+            "--from-credential"
+            "--store"
+            storePath
+          ];
+        })
+      ];
     };
 
     # Without a passphrase file nothing can create the store at start, so, as the

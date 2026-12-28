@@ -2081,6 +2081,8 @@ already exists, so give a new agent a uid of its own.
 **The store.** With `store.passphraseFile`, the unit loads the file with
 `LoadCredential`, creates the store from it on the first start and unlocks it at
 every start. It is a path written as a string and it never enters the Nix store.
+A `settings.store_path` outside `/var/lib/dbflux` needs its directory to exist
+and to belong to `dbflux`; the module lets the unit write there.
 What this protects, what the file may contain and why the passphrase cannot be
 rotated are under [Unlock with a credential file](#unlock-with-a-credential-file-optional).
 
@@ -2112,8 +2114,9 @@ a switch). Without `store.passphraseFile` the store is then locked again.
 machines: a host with a passphrase file, through a daemon restart and a reboot,
 and one without. CI does not run it.
 
-**With sops-nix** (an example; not run by that test). sops-nix decrypts the file
-on the host, and its `path` is a string outside the Nix store:
+**With sops-nix** (an example; not run by that test), in a configuration that
+already imports its module and sets `sops.defaultSopsFile`. sops-nix decrypts the
+file on the host, and its `path` is a string outside the Nix store:
 
 ```nix
 { config, ... }:
@@ -2123,8 +2126,8 @@ on the host, and its `path` is a string outside the Nix store:
 }
 ```
 
-With agenix, `config.age.secrets.dbflux-store.path` would take the same place
-(also an example).
+With agenix, the `path` of an `age.secrets.dbflux-store` you define would take the
+same place (also an example).
 
 **With deploy-rs** (an example; not run by that test). deploy-rs activates an
 ordinary NixOS configuration, so the module needs nothing of its own:
