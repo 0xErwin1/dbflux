@@ -3115,3 +3115,133 @@ fn a_connect_refuses_a_saved_profile_that_names_a_file_of_the_daemon() {
     assert!(message.contains("own directories"), "{raw}");
     drop(daemon);
 }
+
+// ---------------------------------------------------------------------------
+// Editing a connection of a daemon that was restarted
+// ---------------------------------------------------------------------------
+
+fn seed_hook(runtime: &StorageRuntime, kind_json: Option<&str>) -> String {
+    use dbflux_storage::repositories::hook_definitions::HookDefinitionDto;
+
+    let id = uuid::Uuid::new_v4();
+    let mut hook = HookDefinitionDto::new(id, format!("hook-{id}"), "blocking".to_string());
+    hook.script_ref = Some("true".to_string());
+    hook.kind_json = kind_json.map(str::to_string);
+    runtime
+        .hook_definitions()
+        .insert(&hook)
+        .expect("insert the hook");
+    id.to_string()
+}
+
+fn seed_bound_profile(
+    runtime: &StorageRuntime,
+    name: &str,
+    hook: String,
+) -> dbflux_core::ConnectionProfile {
+    let mut config = dbflux_core::DbConfig::default_postgres();
+    if let dbflux_core::DbConfig::Postgres {
+        host,
+        port,
+        ssl_mode,
+        ..
+    } = &mut config
+    {
+        *host = "127.0.0.1".to_string();
+        *port = 1;
+        *ssl_mode = Some("verify-full".to_string());
+    }
+    let mut profile = dbflux_core::ConnectionProfile::new(name, config);
+    profile.settings_overrides = Some(dbflux_core::GlobalOverrides {
+        refresh_interval_secs: Some(42),
+        ..Default::default()
+    });
+    profile.navigator_view = dbflux_core::NavigatorView::Simple;
+    profile.show_all_databases = false;
+    profile.hook_bindings = Some(dbflux_core::ConnectionHookBindings {
+        pre_connect: vec![hook],
+        ..Default::default()
+    });
+    dbflux_app::config_loader::save_profile(runtime, &profile).expect("save the profile");
+    profile
+}
+
+fn saved_profile(daemon: &DaemonProcess, id: uuid::Uuid) -> dbflux_core::ConnectionProfile {
+    let runtime = StorageRuntime::for_path(daemon.database_path()).expect("open the database");
+    dbflux_app::config_loader::load_config(&runtime)
+        .expect("load")
+        .profiles
+        .into_iter()
+        .find(|profile| profile.id == id)
+        .expect("the profile row")
+}
+
+#[test]
+fn a_rename_keeps_what_a_restarted_daemon_does_not_hold_in_memory() {
+    let mut seeded = Vec::new();
+    let mut daemon = start_operator(
+        |runtime| {
+            let bound = seed_hook(runtime, None);
+            seeded.push(seed_bound_profile(runtime, "bound", bound));
+            let broken = seed_hook(runtime, Some("not a hook"));
+            seeded.push(seed_bound_profile(runtime, "broken", broken));
+        },
+        "",
+    );
+    let (mut client, _) =
+        OperatorClient::connect_declaring(&daemon.operator_socket_path(), &["profile_edit"]);
+
+    for profile in &seeded {
+        let (read, raw) = client.request(json!({
+            "op": "read_profile",
+            "profile_id": profile.id.to_string(),
+        }));
+        let mut settings = read["settings"]["profile"].clone();
+        assert_eq!(
+            settings["settings_overrides"]["refresh_interval_secs"], 42,
+            "{raw}"
+        );
+        assert_eq!(settings["show_all_databases"], false, "{raw}");
+
+        settings["name"] = json!(format!("{}-renamed", profile.name));
+        let (answer, raw) = client.request(json!({
+            "op": "update_profile",
+            "update": {"profile": settings},
+        }));
+        assert_eq!(answer["type"], "profile_updated", "{raw}");
+
+        let saved = saved_profile(&daemon, profile.id);
+        assert_eq!(saved.name, format!("{}-renamed", profile.name));
+        assert_eq!(saved.settings_overrides, profile.settings_overrides);
+        assert_eq!(saved.navigator_view, profile.navigator_view);
+        assert_eq!(saved.show_all_databases, profile.show_all_databases);
+        assert_eq!(saved.hook_bindings, profile.hook_bindings);
+        assert_eq!(saved.hooks, None);
+    }
+    drop(client);
+    // The daemon loads the saved state again.
+    daemon.restart();
+    daemon.wait_for_operator_socket();
+    let (mut client, _) =
+        OperatorClient::connect_declaring(&daemon.operator_socket_path(), &["profile_edit"]);
+    for profile in &seeded {
+        let (read, raw) = client.request(json!({
+            "op": "read_profile",
+            "profile_id": profile.id.to_string(),
+        }));
+        let settings = &read["settings"]["profile"];
+        assert_eq!(
+            settings["name"],
+            format!("{}-renamed", profile.name),
+            "{raw}"
+        );
+        assert_eq!(
+            settings["settings_overrides"]["refresh_interval_secs"], 42,
+            "{raw}"
+        );
+        assert_eq!(
+            saved_profile(&daemon, profile.id).hook_bindings,
+            profile.hook_bindings
+        );
+    }
+}

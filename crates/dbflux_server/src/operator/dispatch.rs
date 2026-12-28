@@ -100,7 +100,10 @@ impl OperatorServer {
                     features = ClientFeatures::declared(&capabilities);
                     let subscription =
                         if features.push_events && protocol_version == OPERATOR_PROTOCOL_VERSION {
-                            Some(self.register_events(identity.connection_id).await)
+                            Some(
+                                self.register_events(identity.connection_id, features.profile_edit)
+                                    .await,
+                            )
                         } else {
                             None
                         };
@@ -363,7 +366,9 @@ impl OperatorServer {
             | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
             OperatorOp::ProfileImpact { .. }
             | OperatorOp::RemoveProfile { .. }
-            | OperatorOp::ReplaceSecret { .. } => {
+            | OperatorOp::ReplaceSecret { .. }
+            | OperatorOp::ReadProfile { .. }
+            | OperatorOp::UpdateProfile { .. } => {
                 self.handle_profile_admin_op(identity, features, op).await
             }
             op => self.handle_governance_op(identity.uid, features, op).await,

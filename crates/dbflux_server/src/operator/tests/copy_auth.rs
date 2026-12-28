@@ -21,11 +21,20 @@ fn isolated_home(test: &str) -> Option<PathBuf> {
 }
 
 fn isolated_home_with(test: &str, environment: &[(&str, &str)]) -> Option<PathBuf> {
+    isolated_home_in(module_path!(), test, environment)
+}
+
+/// [`isolated_home`] for a test of the module `module`.
+pub(super) fn isolated_home_in(
+    module: &str,
+    test: &str,
+    environment: &[(&str, &str)],
+) -> Option<PathBuf> {
     if let Some(home) = std::env::var_os(HOME_MARKER) {
         return Some(PathBuf::from(home));
     }
     let home = tempfile::tempdir().expect("a temporary HOME");
-    let (_, module) = module_path!().split_once("::")?;
+    let (_, module) = module.split_once("::")?;
     let mut command =
         std::process::Command::new(std::env::current_exe().expect("this test binary"));
     drop_endpoint_variables(&mut command);
@@ -48,20 +57,20 @@ fn isolated_home_with(test: &str, environment: &[(&str, &str)]) -> Option<PathBu
     None
 }
 
-fn config_path(home: &Path) -> PathBuf {
+pub(super) fn config_path(home: &Path) -> PathBuf {
     home.join(".aws/config")
 }
 
-fn seed_config(home: &Path, contents: &str) {
+pub(super) fn seed_config(home: &Path, contents: &str) {
     std::fs::create_dir_all(home.join(".aws")).expect("the .aws directory");
     std::fs::write(config_path(home), contents).expect("seed the config");
 }
 
-fn config(home: &Path) -> String {
+pub(super) fn config(home: &Path) -> String {
     std::fs::read_to_string(config_path(home)).expect("the AWS config")
 }
 
-async fn daemon() -> Harness {
+pub(super) async fn daemon() -> Harness {
     Harness::start_with(
         FakeDatabase::new(),
         ProfileSetup {
@@ -74,7 +83,7 @@ async fn daemon() -> Harness {
     .await
 }
 
-fn sso_fields() -> Value {
+pub(super) fn sso_fields() -> Value {
     json!({
         "region": "eu-west-1",
         "sso_session": "corp",
@@ -390,7 +399,7 @@ async fn an_auth_profile_of_another_provider_keeps_the_refusal() {
     assert_eq!(copied_rows(&harness).await, 0);
 }
 
-fn block_copy_audit(harness: &Harness) {
+pub(super) fn block_copy_audit(harness: &Harness) {
     dbflux_storage::test_support::execute_batch_at(
         &harness.audit_path(),
         "CREATE TRIGGER block_row BEFORE INSERT ON aud_audit_events \

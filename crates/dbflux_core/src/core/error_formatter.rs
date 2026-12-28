@@ -316,8 +316,9 @@ impl ConnectionErrorFormatter for DefaultErrorFormatter {
 /// Returns a safe-to-display version of the URI with the userinfo password and
 /// credential-bearing parameters replaced by `***`. See
 /// [`redact_uri_credentials`] for the exact rules. Text that does not start
-/// with `scheme://` is also read as the PostgreSQL keyword form
-/// (`host=... password=...`).
+/// with `scheme://` is also read as the SQL Server ADO.NET form
+/// (`Server=...;Password=...`) when it names a server that way, and as the
+/// PostgreSQL keyword form (`host=... password=...`) otherwise.
 pub fn sanitize_uri(uri: &str) -> String {
     let scheme_and_rest = uri
         .trim_start()
@@ -332,8 +333,97 @@ pub fn sanitize_uri(uri: &str) -> String {
             // A parameter value can still hold another URL, after a space.
             redact_uri_credentials(&format!("{scheme}://{redacted}"), "***").0
         }
-        None => redact_uri_credentials(&redact_keyword_passwords(uri, "***"), "***").0,
+        None => {
+            let redacted = if is_ado_connection_string(uri) {
+                redact_ado_passwords(uri, "***")
+            } else {
+                redact_keyword_passwords(uri, "***")
+            };
+            redact_uri_credentials(&redacted, "***").0
+        }
     }
+}
+
+/// The `;`-separated segments of an ADO.NET connection string. A `;` inside a
+/// quoted or braced value does not end its segment.
+fn ado_segments(text: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut closing = None;
+    let mut at_value_start = false;
+
+    for (index, character) in text.char_indices() {
+        match closing {
+            Some(expected) => {
+                if character == expected {
+                    closing = None;
+                }
+            }
+            None => match character {
+                ';' => {
+                    segments.push(&text[start..index]);
+                    start = index + 1;
+                    at_value_start = false;
+                }
+                '=' => at_value_start = true,
+                '"' | '\'' if at_value_start => closing = Some(character),
+                '{' if at_value_start => closing = Some('}'),
+                _ if character.is_whitespace() => {}
+                _ => at_value_start = false,
+            },
+        }
+    }
+    // An unclosed quote would hide the keys after it.
+    if closing.is_some() {
+        return text.split(';').collect();
+    }
+    segments.push(&text[start..]);
+
+    segments
+}
+
+fn ado_key(segment: &str) -> Option<&str> {
+    segment.split_once('=').map(|(key, _)| key.trim())
+}
+
+/// Whether `text` names its server with an ADO.NET key, which no libpq
+/// keyword string does.
+fn is_ado_connection_string(text: &str) -> bool {
+    const SERVER_KEYS: [&str; 5] = [
+        "server",
+        "data source",
+        "address",
+        "addr",
+        "network address",
+    ];
+
+    ado_segments(text)
+        .into_iter()
+        .filter_map(ado_key)
+        .any(|key| {
+            SERVER_KEYS
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Replaces the values of the sensitive keys of an ADO.NET connection string.
+fn redact_ado_passwords(text: &str, replacement: &str) -> String {
+    ado_segments(text)
+        .into_iter()
+        .map(|segment| match segment.split_once('=') {
+            Some((key, value))
+                if !value.trim().is_empty()
+                    && SENSITIVE_URI_PARAMETERS
+                        .iter()
+                        .any(|name| key.trim().eq_ignore_ascii_case(name)) =>
+            {
+                format!("{key}={replacement}")
+            }
+            _ => segment.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Replaces the values of sensitive `key=value` pairs separated by whitespace,
@@ -629,6 +719,39 @@ fn redact_sensitive_parameters(tail: &str, replacement: &str) -> (String, usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_uri_redacts_the_password_of_an_ado_string() {
+        for (text, expected) in [
+            (
+                "Server=tcp:db,1433;Database=app;User Id=sa;Password=fake pw;Encrypt=true",
+                "Server=tcp:db,1433;Database=app;User Id=sa;Password=***;Encrypt=true",
+            ),
+            (
+                "Data Source=db;PWD=\"fake;pw\";Encrypt=true",
+                "Data Source=db;PWD=***;Encrypt=true",
+            ),
+            (
+                "server=db; password = {fake;pw}",
+                "server=db; password =***",
+            ),
+            (
+                "Server=db;Application Name=\"x;Password=fakepw",
+                "Server=db;Application Name=\"x;Password=***",
+            ),
+            (
+                "Server=db;Password=;Database=app",
+                "Server=db;Password=;Database=app",
+            ),
+            // Not ADO.NET: libpq ends the value at the space.
+            (
+                "host=db password=fake;pw dbname=app",
+                "host=db password=*** dbname=app",
+            ),
+        ] {
+            assert_eq!(sanitize_uri(text), expected);
+        }
+    }
 
     #[test]
     fn test_formatted_error_display() {

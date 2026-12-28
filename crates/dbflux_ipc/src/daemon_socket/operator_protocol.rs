@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize, de::Deserializer, de::Visitor, ser::Serializ
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use super::profile_admin::{ProfileImpact, SecretKind};
+use super::profile_edit::{ProfileSettings, ProfileUpdate};
 use crate::driver_protocol::{
     DriverRequestBody, DriverResponseBody, QueryRequestDto, QueryResultSetsDto,
 };
@@ -138,6 +139,10 @@ pub enum OperatorCapability {
     /// daemon opens its tunnel. A daemon without it refuses such a copy, so
     /// none is sent to it.
     CopyManagedAccess,
+    /// `read_profile` and `update_profile`: reading the settings of a
+    /// connection of the machine and editing it, renaming included. The daemon
+    /// pushes `profile_updated` only to connections that declared it.
+    ProfileEdit,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -147,7 +152,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 19] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 20] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -167,6 +172,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 19] = [
     OperatorCapability::SsoLogin,
     OperatorCapability::LoginRequired,
     OperatorCapability::CopyManagedAccess,
+    OperatorCapability::ProfileEdit,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -565,6 +571,9 @@ pub enum OperatorEvent {
         profile_id: String,
         kind: SecretKind,
     },
+    /// A connection of the machine was edited. Sent only to a connection that
+    /// declared [`OperatorCapability::ProfileEdit`].
+    ProfileUpdated { profile_id: String },
     /// A login this connection waits for ended. It carries neither the URL
     /// nor the code.
     SsoLoginFinished {
@@ -848,6 +857,17 @@ pub enum OperatorOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second_value: Option<SecretValue>,
     },
+    /// The settings of one connection, with which credentials are stored and
+    /// none of their values. Needs [`OperatorCapability::ProfileEdit`].
+    ReadProfile {
+        profile_id: String,
+    },
+    /// Replaces the settings of one connection, keeping its id. The connection
+    /// is named by `update.profile.id`. Needs
+    /// [`OperatorCapability::ProfileEdit`].
+    UpdateProfile {
+        update: Box<ProfileUpdate>,
+    },
     /// Signs the daemon's user in to the SSO session of an AWS SSO auth
     /// profile the daemon lists, by name. A login already running for that
     /// session is joined. Needs [`OperatorCapability::SsoLogin`].
@@ -884,6 +904,9 @@ impl OperatorOp {
             Self::ProfileImpact { .. }
             | Self::RemoveProfile { .. }
             | Self::ReplaceSecret { .. } => Some(OperatorCapability::ProfileAdmin),
+            Self::ReadProfile { .. } | Self::UpdateProfile { .. } => {
+                Some(OperatorCapability::ProfileEdit)
+            }
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
             Self::StartSsoLogin { .. } | Self::CancelSsoLogin { .. } => {
                 Some(OperatorCapability::SsoLogin)
@@ -1143,6 +1166,26 @@ pub enum OperatorReply {
         sessions_closed: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+    },
+    /// The answer to `read_profile`.
+    ProfileSettings {
+        settings: Box<ProfileSettings>,
+    },
+    /// The answer to `update_profile`.
+    ProfileUpdated {
+        profile_id: String,
+        /// How many open sessions of the connection were closed.
+        sessions_closed: u32,
+        /// Set when the update is in place but may not survive a crash, or
+        /// left something behind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+        /// Present when the update carried an auth profile, as in
+        /// [`OperatorReply::ProfileCopiedWithAuth`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_profile_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_profile_added: Option<bool>,
     },
     Error {
         code: String,

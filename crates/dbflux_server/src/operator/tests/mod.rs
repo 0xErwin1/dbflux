@@ -45,6 +45,21 @@ mod policy;
 mod profile_admin;
 mod profile_copy;
 #[cfg(feature = "postgres")]
+mod profile_edit;
+#[cfg(all(
+    feature = "postgres",
+    feature = "aws",
+    feature = "dynamodb",
+    feature = "cloudwatch",
+    feature = "s3",
+    feature = "aws_secrets"
+))]
+mod profile_edit_auth;
+#[cfg(feature = "postgres")]
+mod profile_edit_redaction;
+#[cfg(feature = "postgres")]
+mod profile_edit_state;
+#[cfg(feature = "postgres")]
 mod proxy;
 #[cfg(feature = "postgres")]
 mod relaxed;

@@ -95,6 +95,7 @@ impl ApprovalBook {
             OperatorEvent::StoreStatusChanged { .. }
             | OperatorEvent::ProfileRemoved { .. }
             | OperatorEvent::SecretReplaced { .. }
+            | OperatorEvent::ProfileUpdated { .. }
             | OperatorEvent::SsoLoginFinished { .. }
             | OperatorEvent::Unknown => BookChange::None,
         }

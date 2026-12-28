@@ -287,3 +287,74 @@ fn a_value_of_the_wrong_shape_is_refused_here_and_named() {
         Ok(())
     );
 }
+
+#[test]
+fn reading_and_updating_a_connection_are_asked_and_read() {
+    use dbflux_ipc::daemon_socket::{ProfileSettings, ProfileUpdate, StoredCredential};
+
+    assert!(matches!(
+        read_profile_op("p"),
+        OperatorOp::ReadProfile { profile_id } if profile_id == "p"
+    ));
+    let update = ProfileUpdate {
+        cleared: vec!["password".to_string()],
+        ..ProfileUpdate::default()
+    };
+    assert!(matches!(
+        update_op(update),
+        OperatorOp::UpdateProfile { update } if update.cleared == ["password"]
+    ));
+
+    let settings = ProfileSettings {
+        profile: serde_json::json!({"name": "shop"}),
+        proxy_profile: None,
+        stored: vec![StoredCredential {
+            name: "password".to_string(),
+            stored: Some(true),
+        }],
+        auth_profile_name: None,
+    };
+    assert_eq!(
+        read_profile_settings(&OperatorReply::ProfileSettings {
+            settings: Box::new(settings.clone())
+        }),
+        Ok(settings)
+    );
+    assert_eq!(
+        read_profile_settings(&error("unknown_profile", None)),
+        Err(AdminRefusal::UnknownProfile)
+    );
+
+    assert_eq!(
+        read_update(&OperatorReply::ProfileUpdated {
+            profile_id: "p".to_string(),
+            sessions_closed: 2,
+            warning: None,
+            auth_profile_name: Some("dev".to_string()),
+            auth_profile_added: Some(true),
+        }),
+        UpdateResult::Updated {
+            sessions_closed: 2,
+            warning: None,
+            auth_profile: Some(crate::copy::CopiedAuthProfile {
+                name: "dev".to_string(),
+                added: true,
+            }),
+        }
+    );
+    assert_eq!(
+        read_update(&OperatorReply::Error {
+            code: "invalid_profile".to_string(),
+            message: "why".to_string(),
+            confirmation: None,
+            file_kind: Some(dbflux_core::CarriedFileKind::TlsRootCa),
+        }),
+        UpdateResult::Refused {
+            refusal: AdminRefusal::Other {
+                code: "invalid_profile".to_string(),
+                message: "why".to_string(),
+            },
+            file_kind: Some(dbflux_core::CarriedFileKind::TlsRootCa),
+        }
+    );
+}

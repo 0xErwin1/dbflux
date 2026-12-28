@@ -111,6 +111,20 @@ pub(crate) fn normalize_copied_profile(
     .map_err(|refusal| refusal.reason)
 }
 
+/// What an edit keeps of the connection it replaces. A copy keeps nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    pub profile_id: Option<Uuid>,
+    /// The store entries the connection already has and may go on using.
+    pub entries: Vec<String>,
+}
+
+impl Kept {
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.entries.iter().any(|entry| entry == name)
+    }
+}
+
 /// [`normalize_copied_profile`] for a copy that also carries the saved SSH
 /// tunnel and proxy profiles its profile references (see
 /// [`super::inline_access`]).
@@ -129,6 +143,7 @@ pub(crate) fn normalize_with_inline_access(
         bastion_host_key,
         access,
         directories,
+        &Kept::default(),
     )
 }
 
@@ -141,6 +156,7 @@ pub(crate) fn normalize_copy_in(
     bastion_host_key: Option<&str>,
     access: InlineAccess,
     directories: &DaemonDirectories,
+    kept: &Kept,
 ) -> Result<NormalizedCopy, CopyRefusal> {
     let declared = access.declared;
     let carried = match_carried_access(&profile, access)?;
@@ -148,9 +164,9 @@ pub(crate) fn normalize_copy_in(
     refuse_outside_value_refs(&profile)?;
 
     let mut store_entries = collect_store_entries(secrets)?;
-    let mut proxy = take_carried_proxy(&carried, &store_entries, declared)?;
+    let mut proxy = take_carried_proxy(&carried, &store_entries, kept, declared)?;
     inline_carried_tunnel(&mut profile, &carried)?;
-    validate_tunnel(mode, &profile, &store_entries, bastion_host_key)?;
+    validate_tunnel(mode, &profile, &store_entries, kept, bastion_host_key)?;
     carry_host_key_pin(mode, &mut profile, bastion_host_key)?;
     carry_files(&mut profile, &store_entries, directories)?;
     carry_proxy_ca(proxy.as_mut(), &store_entries, directories)?;
@@ -160,7 +176,7 @@ pub(crate) fn normalize_copy_in(
     // unless the operator sent a replacement for it.
     move_literal_password_into_the_store(&profile, &mut store_entries);
 
-    profile.id = Uuid::new_v4();
+    profile.id = kept.profile_id.unwrap_or_else(Uuid::new_v4);
     profile.hooks = None;
     profile.hook_bindings = None;
     profile.save_password = false;
@@ -264,6 +280,7 @@ fn validate_tunnel(
     mode: DaemonEgressMode,
     profile: &ConnectionProfile,
     store_entries: &[StoreEntry],
+    kept: &Kept,
     bastion_host_key: Option<&str>,
 ) -> Result<(), String> {
     let tunnel = profile.config.ssh_tunnel();
@@ -319,6 +336,7 @@ fn validate_tunnel(
     // store, or the copied profile can never connect.
     if let Some(tunnel) = tunnel
         && matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password)
+        && !kept.holds(SSH_SECRET_ENTRY)
         && !store_entries
             .iter()
             .any(|entry| entry.name == SSH_SECRET_ENTRY)

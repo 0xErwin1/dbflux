@@ -19,6 +19,17 @@ pub(super) struct AuthFrame {
     pub(super) declared: bool,
 }
 
+/// Held while the AWS config changes and until the profile naming the change
+/// is saved or the change is taken back.
+///
+/// Lock order: whoever also needs the profile registry takes this gate first.
+pub(super) async fn config_gate() -> ConfigGate {
+    static CONFIG_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    CONFIG_GATE.lock().await
+}
+
+pub(super) type ConfigGate = tokio::sync::MutexGuard<'static, ()>;
+
 /// What happened to the carried auth profile.
 #[derive(Debug)]
 pub(super) struct PlacedAuth {
@@ -42,8 +53,6 @@ impl PlacedAuth {
 mod placing {
     use super::*;
     use dbflux_core::{AccessKind, ConnectionProfile, FormFieldKind, ValueRef};
-
-    static CONFIG_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A carried auth profile that was read and can be written.
     pub(in super::super) struct AuthPlacement {
@@ -122,10 +131,10 @@ mod placing {
         /// Puts the profile in the AWS config and points the connection at it.
         pub(in super::super) async fn place(
             self,
+            gate: ConfigGate,
             state: &ServerState,
             copy: &mut NormalizedCopy,
         ) -> Result<PlacedAuth, String> {
-            let gate = CONFIG_GATE.lock().await;
             let carried = self.carried(copy);
             let connection = &mut copy.profile;
             let spec = self.spec;
@@ -417,6 +426,7 @@ mod unsupported {
 
         pub(in super::super) async fn place(
             self,
+            _gate: ConfigGate,
             _state: &ServerState,
             _copy: &mut NormalizedCopy,
         ) -> Result<PlacedAuth, String> {

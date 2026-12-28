@@ -815,6 +815,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "sso_login",
     "login_required",
     "copy_managed_access",
+    "profile_edit",
 ];
 
 /// An operator server with one profile and the fake database behind it.
