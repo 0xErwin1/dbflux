@@ -32,6 +32,7 @@ All notable changes to DBFlux will be documented in this file.
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
 - Menus and dropdown lists no longer show a square shadow behind their cut corners, and their border now follows the cuts
 - Pressing Enter to rename a saved query no longer also loads that query over the text in the editor
+- The cancel and dismiss buttons of the tasks panel no longer overflow their rows, and **Clear finished** is a smaller text button
 - Renaming a saved query no longer removes it from its folder or writes back older text, and the history panel keeps the same query selected when the list changes
 - Saving a snippet that was changed or deleted since you opened it, for example by a second DBFlux window sharing the data, no longer overwrites it: the form keeps your text and says why it was not saved
 - AWS profiles are listed with the values the AWS SDK reads: comments, nested blocks and split sections no longer give a profile another section's account or region. A profile the SDK ignores, such as one with a space in its name, is no longer listed. A config the SDK cannot read is listed as before
