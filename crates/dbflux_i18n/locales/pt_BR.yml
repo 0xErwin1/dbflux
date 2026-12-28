@@ -5774,6 +5774,7 @@ settings:
     cancel: Cancelar
     mirror_label_fallback: Somente leitura — gerenciado externamente
     conflict_message: "Este perfil foi modificado em disco (%{label}) desde que você o abriu. Recarregue para ver os valores atuais antes de salvar."
+    save_refused: "Não foi salvo"
     partial_saved_message: "%{written_label} foi salvo com sucesso, mas %{conflicted_label} foi modificado em disco desde que você abriu o formulário. Recarregue para atualizar e reaplicar suas alterações."
     login_required_hint: "Login necessário — clique em Entrar para carregar as opções da lista."
     session_expired_hint: Sessão expirada — entre novamente para recarregar as opções

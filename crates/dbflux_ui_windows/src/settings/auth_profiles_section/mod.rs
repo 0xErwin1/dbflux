@@ -83,9 +83,9 @@ pub(super) struct AuthProfilesSection {
     /// `None` for stored (non-reflected) profiles — those use the standard
     /// SQLite save path which has no snapshot concept.
     edit_snapshot: Option<AuthEditSnapshot>,
-    /// Non-`None` when a `save_edit` call returned `Conflict` or `PartialSaved`.
-    /// Contains a human-readable message to display, plus `true` if a Reload
-    /// button should be shown.
+    /// Non-`None` when a `save_edit` call did not save everything: the message
+    /// to display, plus `true` for a change on disk, which a Reload button
+    /// answers, or `false` for a refusal.
     edit_conflict_msg: Option<(String, bool)>,
 
     input_name: Entity<InputState>,
@@ -1769,6 +1769,12 @@ impl AuthProfilesSection {
                 cx.notify();
             }
 
+            AuthSaveOutcome::Refused { reason } => {
+                // Reloading would show the same file, so it is not offered.
+                self.edit_conflict_msg = Some((reason, false));
+                cx.notify();
+            }
+
             AuthSaveOutcome::PartialSaved {
                 written,
                 conflicted,
@@ -2599,11 +2605,12 @@ impl AuthProfilesSection {
                 .flex()
                 .flex_col()
                 .when_some(conflict_msg, |content, (msg, show_reload)| {
-                    let mut banner = BannerBlock::new(
-                        BannerVariant::Warning,
-                        dbflux_i18n::t!("settings.auth_profiles.changed_on_disk"),
-                    )
-                    .with_body(msg);
+                    let title = if show_reload {
+                        dbflux_i18n::t!("settings.auth_profiles.changed_on_disk")
+                    } else {
+                        dbflux_i18n::t!("settings.auth_profiles.save_refused")
+                    };
+                    let mut banner = BannerBlock::new(BannerVariant::Warning, title).with_body(msg);
 
                     if show_reload {
                         banner = banner.with_actions(

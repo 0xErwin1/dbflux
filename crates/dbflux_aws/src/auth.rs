@@ -901,12 +901,12 @@ fn apply_value_source_endpoint_edit(
     contents: String,
     name: &str,
     edit: &Option<Option<String>>,
-) -> String {
+) -> Result<String, String> {
     match edit {
         Some(endpoint_url) => {
             crate::config::apply_value_source_endpoint(&contents, name, endpoint_url.as_deref())
         }
-        None => contents,
+        None => Ok(contents),
     }
 }
 
@@ -1144,6 +1144,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         // Use a Cell to signal conflict from within the atomic transform.
         // The transform is FnOnce, so we capture by reference via a local flag.
         let conflict_detected = std::cell::Cell::new(false);
+        let mut refusal = None;
 
         let result = crate::config::update_aws_config_atomic(&config_path, |existing| {
             let current_hash = crate::config::hash_config_section(existing, name).map(|h| h.0);
@@ -1163,18 +1164,21 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let updated = crate::config::replace_or_append_profile_block(
-                existing,
-                name,
-                &borrowed,
-                remove_keys,
-            );
-            apply_value_source_endpoint_edit(updated, name, &endpoint_edit)
+            crate::config::replace_or_append_profile_block(existing, name, &borrowed, remove_keys)
+                .and_then(|updated| apply_value_source_endpoint_edit(updated, name, &endpoint_edit))
+                .unwrap_or_else(|error| {
+                    refusal = Some(error);
+                    existing.to_string()
+                })
         });
+
+        if let Some(refusal) = refusal {
+            return AwsEditFileKind::Config.refused(&config_path, &refusal);
+        }
 
         if result.is_err() || conflict_detected.get() {
             return AuthSaveOutcome::Conflict {
-                target: AwsEditFileKind::Config.to_target(),
+                target: AwsEditFileKind::Config.to_target(&config_path),
             };
         }
 
@@ -1600,10 +1604,26 @@ impl dbflux_core::auth::DynAuthProvider for AwsSharedCredentialsAuthProvider {
         let has_config_fields = !config_fields.is_empty() || endpoint_edit.is_some();
         let has_creds_fields = !creds_fields.is_empty();
 
+        // Refuse before the config write, so a refused save leaves both files.
+        if creds_fields
+            .iter()
+            .any(|(_, value)| !value.expose_secret().is_empty())
+        {
+            let refusal = std::fs::read_to_string(&credentials_path)
+                .ok()
+                .and_then(|contents| {
+                    crate::config::check_credentials_editable(&contents, name).err()
+                });
+            if let Some(refusal) = refusal {
+                return AwsEditFileKind::Credentials.refused(&credentials_path, &refusal);
+            }
+        }
+
         // Write config section first (when there are config-side fields to write).
         let config_written = if has_config_fields {
             let snapshot_hash = aws_snapshot.config_section.as_ref().map(|h| h.0);
             let conflict_detected = std::cell::Cell::new(false);
+            let mut refusal = None;
 
             let config_fields_borrowed = config_fields.clone();
             let result = crate::config::update_aws_config_atomic(&config_path, |existing| {
@@ -1624,14 +1644,23 @@ impl dbflux_core::auth::DynAuthProvider for AwsSharedCredentialsAuthProvider {
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                let updated =
-                    crate::config::replace_or_append_profile_block(existing, name, &borrowed, &[]);
-                apply_value_source_endpoint_edit(updated, name, &endpoint_edit)
+                crate::config::replace_or_append_profile_block(existing, name, &borrowed, &[])
+                    .and_then(|updated| {
+                        apply_value_source_endpoint_edit(updated, name, &endpoint_edit)
+                    })
+                    .unwrap_or_else(|error| {
+                        refusal = Some(error);
+                        existing.to_string()
+                    })
             });
+
+            if let Some(refusal) = refusal {
+                return AwsEditFileKind::Config.refused(&config_path, &refusal);
+            }
 
             if result.is_err() || conflict_detected.get() {
                 return AuthSaveOutcome::Conflict {
-                    target: AwsEditFileKind::Config.to_target(),
+                    target: AwsEditFileKind::Config.to_target(&config_path),
                 };
             }
 
@@ -1646,6 +1675,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSharedCredentialsAuthProvider {
             let conflict_detected = std::cell::Cell::new(false);
 
             let creds_fields_borrowed = creds_fields.clone();
+            let mut refusal = None;
             let result =
                 crate::config::update_aws_credentials_atomic(&credentials_path, |existing| {
                     let current_hash =
@@ -1667,18 +1697,22 @@ impl dbflux_core::auth::DynAuthProvider for AwsSharedCredentialsAuthProvider {
                         .map(|(k, v)| (k.as_str(), v.expose_secret()))
                         .collect();
                     crate::config::replace_or_append_credentials_block(existing, name, &borrowed)
+                        .unwrap_or_else(|error| {
+                            refusal = Some(error);
+                            existing.to_string()
+                        })
                 });
 
-            if result.is_err() || conflict_detected.get() {
+            if result.is_err() || conflict_detected.get() || refusal.is_some() {
+                // A refusal here means the file changed after the check above.
+                let conflicted = AwsEditFileKind::Credentials.to_target(&credentials_path);
                 return if config_written {
                     AuthSaveOutcome::PartialSaved {
-                        written: AwsEditFileKind::Config.to_target(),
-                        conflicted: AwsEditFileKind::Credentials.to_target(),
+                        written: AwsEditFileKind::Config.to_target(&config_path),
+                        conflicted,
                     }
                 } else {
-                    AuthSaveOutcome::Conflict {
-                        target: AwsEditFileKind::Credentials.to_target(),
-                    }
+                    AuthSaveOutcome::Conflict { target: conflicted }
                 };
             }
         }
@@ -1844,6 +1878,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoSessionAuthProvider {
 
         let snapshot_hash = aws_snapshot.config_section.as_ref().map(|h| h.0);
         let conflict_detected = std::cell::Cell::new(false);
+        let mut refusal = None;
 
         let result = crate::config::update_aws_config_atomic(&config_path, |existing| {
             let current_hash = crate::config::hash_sso_session_section(existing, name).map(|h| h.0);
@@ -1866,11 +1901,19 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoSessionAuthProvider {
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             crate::config::replace_or_append_sso_session_block(existing, name, &borrowed)
+                .unwrap_or_else(|error| {
+                    refusal = Some(error);
+                    existing.to_string()
+                })
         });
+
+        if let Some(refusal) = refusal {
+            return AwsEditFileKind::Config.refused(&config_path, &refusal);
+        }
 
         if result.is_err() || conflict_detected.get() {
             return AuthSaveOutcome::Conflict {
-                target: AwsEditFileKind::Config.to_target(),
+                target: AwsEditFileKind::Config.to_target(&config_path),
             };
         }
 
@@ -4818,7 +4861,8 @@ sso_region = us-east-1
                  aws_secret_access_key = test\n",
                 "local",
                 Some(&endpoint),
-            );
+            )
+            .expect("edit");
             assert!(config.contains("services = dbflux-local"), "{config}");
 
             let dir = tempfile::tempdir().unwrap();
@@ -5874,5 +5918,243 @@ echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$HOME/.aws/ss
             let after = resolve_aws_credentials(&profile).await;
             assert!(after.is_ok(), "{:?}", after.err());
         });
+    }
+
+    // =========================================================================
+    // Saves change what the list shows, or are refused without writing
+    // =========================================================================
+
+    const DEV_SSO: &str = "sso_start_url = https://x.awsapps.com/start\nsso_region = us-east-1\n";
+
+    fn sso_fields(extra: &[(&str, &str)]) -> HashMap<String, String> {
+        [("region", "eu-central-1")]
+            .iter()
+            .chain(extra)
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_refused(outcome: AuthSaveOutcome, path: &std::path::Path, section: &str) {
+        let AuthSaveOutcome::Refused { reason } = outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "{}: {section} is written in more than one place; join its blocks in the \
+                 file, then save again",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_profile_written_twice_is_not_saved() {
+        use dbflux_core::auth::DynAuthProvider;
+
+        for (name, section, config) in [
+            (
+                "dev",
+                "[profile dev]",
+                format!("[profile dev]\n{DEV_SSO}\n[profile dev] # more\nregion = us-east-1\n"),
+            ),
+            (
+                "default",
+                "[default]",
+                format!("[default]\nregion = us-east-1\n\n[profile default]\n{DEV_SSO}"),
+            ),
+        ] {
+            let (provider, path, _creds, dir) = sso_provider_with_config_and_creds(&config, "");
+            let snapshot = provider.open_edit_snapshot(name);
+
+            let outcome = provider.save_edit(name, &sso_fields(&[]), &snapshot);
+
+            assert_refused(outcome, &path, section);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+            assert_eq!(file_names(dir.path()), ["config", "credentials"]);
+        }
+    }
+
+    #[test]
+    fn an_sso_session_written_twice_is_not_saved() {
+        use dbflux_core::auth::DynAuthProvider;
+
+        let config = "[sso-session corp]\nsso_region = us-east-1\n\n\
+                      [sso-session corp]\nsso_start_url = https://x.awsapps.com/start\n";
+        let (provider, path, _creds, dir) = sso_session_provider_with_config_path(config);
+        let snapshot = provider.open_edit_snapshot("corp");
+
+        let outcome = provider.save_edit(
+            "corp",
+            &sso_fields(&[("sso_region", "eu-west-1")]),
+            &snapshot,
+        );
+
+        assert_refused(outcome, &path, "[sso-session corp]");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+        assert_eq!(file_names(dir.path()), ["config", "credentials"]);
+    }
+
+    #[test]
+    fn keys_written_twice_refuse_the_whole_save() {
+        use dbflux_core::auth::DynAuthProvider;
+
+        let config = "[profile dev]\nregion = us-east-1\n";
+        let creds =
+            "[dev]\naws_access_key_id = FAKE-A\n\n[dev] # old\naws_access_key_id = FAKE-B\n";
+        let (provider, config_path, creds_path, dir) = shared_provider_with_paths(config, creds);
+        let snapshot = provider.open_edit_snapshot("dev");
+
+        let outcome = provider.save_edit(
+            "dev",
+            &sso_fields(&[("aws_access_key_id", "FAKE-C")]),
+            &snapshot,
+        );
+
+        assert_refused(outcome, &creds_path, "[dev]");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
+        assert_eq!(std::fs::read_to_string(&creds_path).unwrap(), creds);
+        assert_eq!(file_names(dir.path()), ["config", "credentials"]);
+
+        let blank = sso_fields(&[("aws_access_key_id", "")]);
+        let outcome = provider.save_edit("dev", &blank, &snapshot);
+
+        assert!(matches!(outcome, AuthSaveOutcome::Saved), "{outcome:?}");
+        assert_eq!(std::fs::read_to_string(&creds_path).unwrap(), creds);
+    }
+
+    #[test]
+    fn a_commented_header_is_edited_in_place() {
+        use dbflux_core::auth::DynAuthProvider;
+
+        let config = "[profile dev] # production\nregion = us-east-1\n";
+        let creds = "[dev] ; ci\naws_access_key_id = FAKE-A\n";
+        let (provider, config_path, creds_path, _dir) = shared_provider_with_paths(config, creds);
+        let snapshot = provider.open_edit_snapshot("dev");
+
+        let outcome = provider.save_edit(
+            "dev",
+            &sso_fields(&[("aws_access_key_id", "FAKE-C")]),
+            &snapshot,
+        );
+
+        assert!(matches!(outcome, AuthSaveOutcome::Saved), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "[profile dev] # production\nregion = eu-central-1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&creds_path).unwrap(),
+            "[dev] ; ci\naws_access_key_id = FAKE-C\n"
+        );
+    }
+
+    #[test]
+    fn a_save_edits_the_profile_of_exactly_that_name() {
+        use dbflux_core::auth::DynAuthProvider;
+
+        let config = "[profile Dev]\nregion = us-east-1\n\n[profile dev]\nregion = us-east-2\n";
+        let (provider, path, _creds, _dir) = sso_provider_with_config_and_creds(config, "");
+        let snapshot = provider.open_edit_snapshot("dev");
+
+        let outcome = provider.save_edit("dev", &sso_fields(&[]), &snapshot);
+
+        assert!(matches!(outcome, AuthSaveOutcome::Saved), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[profile Dev]\nregion = us-east-1\n\n[profile dev]\nregion = eu-central-1\n"
+        );
+    }
+
+    #[test]
+    fn an_indented_bracket_line_does_not_end_a_section_silently() {
+        use dbflux_core::auth::DynAuthProvider;
+
+        let config = "[profile dev]\nregion = us-east-1\n  [profile other]\nsso_account_id = 1\n";
+        let (provider, path, _creds, _dir) = sso_provider_with_config_and_creds(config, "");
+        let snapshot = provider.open_edit_snapshot("dev");
+
+        let outcome = provider.save_edit("dev", &sso_fields(&[("sso_account_id", "2")]), &snapshot);
+
+        assert!(
+            matches!(outcome, AuthSaveOutcome::Refused { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn a_conflict_names_the_file_that_is_edited() {
+        use dbflux_core::auth::DynAuthProvider;
+
+        let (provider, path, _creds, _dir) =
+            sso_provider_with_config_and_creds("[profile dev]\nregion = us-east-1\n", "");
+        let snapshot = provider.open_edit_snapshot("dev");
+        std::fs::write(&path, "[profile dev]\nregion = ap-south-1\n").unwrap();
+
+        let outcome = provider.save_edit("dev", &sso_fields(&[]), &snapshot);
+
+        let AuthSaveOutcome::Conflict { target } = outcome else {
+            panic!("expected a conflict, got {outcome:?}");
+        };
+        assert_eq!(target.label, path.display().to_string());
+    }
+
+    fn save_endpoint(config: &str, url: &str) -> (AuthSaveOutcome, String, std::path::PathBuf) {
+        use dbflux_core::auth::DynAuthProvider;
+
+        let (provider, path, _creds, _dir) = shared_provider_with_paths(config, "");
+        let snapshot = provider.open_edit_snapshot("dev");
+        let outcome = provider.save_edit("dev", &sso_fields(&[("endpoint_url", url)]), &snapshot);
+        let written = std::fs::read_to_string(&path).unwrap();
+        (outcome, written, path)
+    }
+
+    #[test]
+    fn a_services_section_another_profile_names_with_a_comment_is_not_modified() {
+        let services = "[services shared] # both\nsecrets_manager =\n  endpoint_url = http://a\n";
+        for other in ["services = shared # the same", "services = shared"] {
+            let config = format!(
+                "[profile dev]\nservices = shared\nregion = x\n\n\
+                 [profile other] # c\n{other}\n\n{services}"
+            );
+
+            let (outcome, written, _path) = save_endpoint(&config, "http://b");
+
+            assert!(matches!(outcome, AuthSaveOutcome::Saved), "{outcome:?}");
+            assert!(written.contains(services), "{written}");
+            assert!(written.contains("[services dbflux-dev]\n"), "{written}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_of_a_services_section_written_twice_is_not_changed() {
+        let services = "[services local]\ns3 =\n  endpoint_url = http://s3\n\n\
+                        [services local]\nsecrets_manager =\n  endpoint_url = http://a\n";
+        let config = format!("[profile dev]\nservices = local\nregion = x\n\n{services}");
+
+        for url in ["http://b", ""] {
+            let (outcome, written, path) = save_endpoint(&config, url);
+
+            assert_refused(outcome, &path, "[services local]");
+            assert_eq!(written, config);
+        }
+
+        let (outcome, written, _path) = save_endpoint(&config, "http://a");
+
+        assert!(matches!(outcome, AuthSaveOutcome::Saved), "{outcome:?}");
+        assert_eq!(
+            written,
+            config.replace("region = x", "region = eu-central-1")
+        );
     }
 }

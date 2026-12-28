@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -16,6 +17,7 @@ use crate::edit::AwsSectionHash;
 use aws_config::profile::{ProfileFileLoadError, ProfileSet};
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 use aws_runtime::env_config::property::PropertiesKey;
+use aws_runtime::fs_util::{Os, home_dir};
 use aws_smithy_types::error::display::DisplayErrorContext;
 use aws_types::os_shim_internal::{Env, Fs};
 use sha2::{Digest, Sha256};
@@ -46,11 +48,26 @@ pub struct AwsProfileInfo {
     pub is_sso_session: bool,
 }
 
-#[derive(Debug, Clone)]
-enum SectionKind {
-    Profile(String),
-    SsoSession(String),
-    Services(String),
+/// The section a header names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionKind<'a> {
+    Profile(&'a str),
+    SsoSession(&'a str),
+    Services(&'a str),
+    /// A `[name]` of the credentials file.
+    Keys(&'a str),
+}
+
+impl std::fmt::Display for SectionKind<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Profile("default") => f.write_str("[default]"),
+            Self::Profile(name) => write!(f, "[profile {name}]"),
+            Self::SsoSession(name) => write!(f, "[sso-session {name}]"),
+            Self::Services(name) => write!(f, "[services {name}]"),
+            Self::Keys(name) => write!(f, "[{name}]"),
+        }
+    }
 }
 
 /// Service names, as written in a `[services]` section, whose endpoint the
@@ -251,8 +268,8 @@ pub(crate) fn active_config_path() -> PathBuf {
         return config_file_path();
     };
     let path = PathBuf::from(path);
-    match (path.strip_prefix("~"), dirs::home_dir()) {
-        (Ok(rest), Some(home)) => home.join(rest),
+    match (path.strip_prefix("~"), home_dir(&Env::real(), Os::real())) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
         _ => path,
     }
 }
@@ -303,10 +320,9 @@ pub(crate) fn parse_aws_credentials_str(contents: &str) -> Vec<String> {
 
         // Section header: extract the name and record it.  Key/value lines are
         // intentionally ignored — this is the names-only security boundary.
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let name = trimmed[1..trimmed.len() - 1].trim().to_string();
+        if let Some(name) = header_name(trimmed) {
             if !name.is_empty() {
-                names.push(name);
+                names.push(name.to_string());
             }
             continue;
         }
@@ -340,7 +356,7 @@ pub(crate) fn parse_aws_config_str(contents: &str) -> Vec<AwsProfileInfo> {
     let mut seen = std::collections::HashSet::new();
     contents
         .lines()
-        .filter_map(section_header)
+        .filter_map(listed_header)
         .filter(|header| seen.insert(*header))
         .filter_map(|(is_sso_session, name)| listed_section(&sections, is_sso_session, name))
         .collect()
@@ -360,17 +376,49 @@ fn sdk_sections(contents: &str) -> Result<ProfileSet, ProfileFileLoadError> {
     ))
 }
 
-/// Whether a header line names an sso-session, and the name it gives. The SDK
-/// decides whether that section exists.
-fn section_header(line: &str) -> Option<(bool, &str)> {
-    let header = line.strip_prefix('[')?.split(['#', ';']).next()?;
-    let header = header.trim().strip_suffix(']')?.trim();
+/// The name between the brackets of a header line, without a comment after it.
+///
+/// A line the SDK would reject, because the name holds `#` or `;`, keeps the
+/// whole name, for the files only the line reader reads.
+fn header_name(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix('[')?;
+    let before_comment = rest.split(['#', ';']).next()?.trim_end();
+    before_comment
+        .strip_suffix(']')
+        .or_else(|| rest.strip_suffix(']'))
+        .map(str::trim)
+}
 
-    match header.split_once([' ', '\t']) {
-        Some(("profile", name)) => Some((false, name.trim())),
-        Some(("sso-session", name)) => Some((true, name.trim())),
-        None if header == "default" => Some((false, header)),
+/// The config section a header name stands for, split as the SDK splits it.
+fn config_section(header: &str) -> Option<SectionKind<'_>> {
+    if header.eq_ignore_ascii_case("default") {
+        return Some(SectionKind::Profile("default"));
+    }
+
+    let (kind, name) = header.split_once([' ', '\t'])?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    match kind {
+        "profile" => Some(SectionKind::Profile(name)),
+        "sso-session" => Some(SectionKind::SsoSession(name)),
+        "services" => Some(SectionKind::Services(name)),
         _ => None,
+    }
+}
+
+/// Whether an SDK header line names an sso-session, and the name it gives. The
+/// SDK decides whether that section exists.
+fn listed_header(line: &str) -> Option<(bool, &str)> {
+    if !line.starts_with('[') {
+        return None;
+    }
+    match config_section(header_name(line)?)? {
+        SectionKind::Profile(name) => Some((false, name)),
+        SectionKind::SsoSession(name) => Some((true, name)),
+        SectionKind::Services(_) | SectionKind::Keys(_) => None,
     }
 }
 
@@ -446,7 +494,7 @@ fn value_source_endpoint(sections: &ProfileSet, services: &str) -> Option<String
 pub(crate) fn parse_aws_config_lines(contents: &str) -> Vec<AwsProfileInfo> {
     let mut profiles = Vec::new();
     let mut services: HashMap<String, ServicesEndpoints> = HashMap::new();
-    let mut current_section: Option<SectionKind> = None;
+    let mut current_section: Option<SectionKind<'_>> = None;
     let mut current_keys: HashMap<String, String> = HashMap::new();
     let mut current_service: Option<String> = None;
 
@@ -457,11 +505,10 @@ pub(crate) fn parse_aws_config_lines(contents: &str) -> Vec<AwsProfileInfo> {
             continue;
         }
 
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if let Some(header) = header_name(trimmed) {
             flush_section(&current_section, &current_keys, &mut profiles);
 
-            let header = &trimmed[1..trimmed.len() - 1].trim();
-            current_section = parse_section_kind(header);
+            current_section = config_section(header);
             current_keys.clear();
             current_service = None;
             continue;
@@ -535,41 +582,6 @@ fn is_indented(line: &str) -> bool {
     line.starts_with([' ', '\t'])
 }
 
-fn parse_section_kind(header: &str) -> Option<SectionKind> {
-    if header.eq_ignore_ascii_case("default") {
-        return Some(SectionKind::Profile("default".to_string()));
-    }
-
-    if let Some(name) = header.strip_prefix("profile") {
-        let name = name.trim();
-        if name.is_empty() {
-            log::warn!("Skipping AWS config section with empty profile name");
-            return None;
-        }
-        return Some(SectionKind::Profile(name.to_string()));
-    }
-
-    if let Some(name) = header.strip_prefix("sso-session") {
-        let name = name.trim();
-        if name.is_empty() {
-            log::warn!("Skipping AWS config section with empty sso-session name");
-            return None;
-        }
-        return Some(SectionKind::SsoSession(name.to_string()));
-    }
-
-    if let Some(name) = header.strip_prefix("services") {
-        let name = name.trim();
-        if name.is_empty() {
-            log::warn!("Skipping AWS config section with empty services name");
-            return None;
-        }
-        return Some(SectionKind::Services(name.to_string()));
-    }
-
-    None
-}
-
 fn parse_key_value(line: &str) -> Option<(String, String)> {
     let (key, value) = line.split_once('=')?;
 
@@ -592,10 +604,10 @@ fn flush_section(
         return;
     };
 
-    let (name, is_sso_session) = match section {
-        SectionKind::Profile(name) => (name.clone(), false),
-        SectionKind::SsoSession(name) => (name.clone(), true),
-        SectionKind::Services(_) => return,
+    let (name, is_sso_session) = match *section {
+        SectionKind::Profile(name) => (name.to_string(), false),
+        SectionKind::SsoSession(name) => (name.to_string(), true),
+        SectionKind::Services(_) | SectionKind::Keys(_) => return,
     };
 
     let is_sso =
@@ -672,12 +684,21 @@ pub(crate) fn update_aws_config_atomic(
     write_atomic_with_backup_perms(path, &updated)
 }
 
+/// The name of the first backup of `path`; later ones add a timestamp. It holds
+/// the whole file name, so two files of a directory never share a backup.
+fn backup_name(path: &std::path::Path) -> Result<String, io::Error> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    Ok(format!("{}.dbflux-backup", name.to_string_lossy()))
+}
+
 fn create_backup_for_path(path: &std::path::Path) -> Result<PathBuf, io::Error> {
-    let base = path.with_extension("dbflux-backup");
+    let name = backup_name(path)?;
+    let base = path.with_file_name(&name);
     let backup_path = if base.exists() {
         let timestamp = chrono::Utc::now().timestamp();
-        let file_name = format!("config.dbflux-backup.{}", timestamp);
-        path.with_file_name(file_name)
+        path.with_file_name(format!("{name}.{timestamp}"))
     } else {
         base
     };
@@ -693,7 +714,8 @@ fn create_backup_for_path(path: &std::path::Path) -> Result<PathBuf, io::Error> 
 }
 
 fn restore_backup_for_path(path: &std::path::Path) -> Result<(), io::Error> {
-    let default_backup = path.with_extension("dbflux-backup");
+    let name = backup_name(path)?;
+    let default_backup = path.with_file_name(&name);
 
     if default_backup.exists() {
         fs::copy(default_backup, path)?;
@@ -707,12 +729,12 @@ fn restore_backup_for_path(path: &std::path::Path) -> Result<(), io::Error> {
         )
     })?;
 
+    let timestamped = format!("{name}.");
     let mut latest: Option<(PathBuf, SystemTime)> = None;
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
         let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if !name.starts_with("config.dbflux-backup.") {
+        if !file_name.to_string_lossy().starts_with(&timestamped) {
             continue;
         }
 
@@ -840,14 +862,9 @@ pub fn append_aws_sso_session_profile(
     // and sso-session sections use [sso-session X], we call `update_aws_config_atomic`
     // directly with a sso-session-aware existence check.
     let mut appended = false;
-    let sso_header = format!("[sso-session {name}]");
 
     update_aws_config_atomic(&path, |existing| {
-        let already_exists = existing
-            .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case(&sso_header));
-
-        if already_exists {
+        if section_exists(existing, SectionKind::SsoSession(name)) {
             return existing.to_string();
         }
 
@@ -873,20 +890,24 @@ fn read_config_or_default(path: &std::path::Path) -> Result<String, std::io::Err
     }
 }
 
-/// Returns true if a section named `name` already appears in `contents`.
-///
-/// Matches `[default]` when `name == "default"` and `[profile <name>]`
-/// otherwise (case-insensitive).
-fn profile_section_exists(contents: &str, name: &str) -> bool {
-    let needle = if name.eq_ignore_ascii_case("default") {
-        "[default]".to_string()
-    } else {
-        format!("[profile {name}]")
-    };
-
+/// Whether a header of `contents` names `section` in any letter case, indented
+/// or not: nothing is appended beside such a section.
+fn section_exists(contents: &str, section: SectionKind<'_>) -> bool {
+    let wanted = section.to_string();
     contents
         .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case(&needle))
+        .filter_map(header_name)
+        .filter_map(config_section)
+        .any(|found| found.to_string().eq_ignore_ascii_case(&wanted))
+}
+
+fn profile_section_exists(contents: &str, name: &str) -> bool {
+    let name = if name.eq_ignore_ascii_case("default") {
+        "default"
+    } else {
+        name
+    };
+    section_exists(contents, SectionKind::Profile(name))
 }
 
 /// Appends `block` to the config file unless a `[profile <name>]` (or
@@ -904,6 +925,7 @@ fn append_config_block_if_absent(
     value_source_endpoint_url: &str,
 ) -> Result<bool, std::io::Error> {
     let mut appended = false;
+    let mut refusal = None;
 
     update_aws_config_atomic(path, |existing| {
         if profile_section_exists(existing, name) {
@@ -919,137 +941,108 @@ fn append_config_block_if_absent(
         content.push_str(block);
 
         if value_source_endpoint_url.is_empty() {
-            content
-        } else {
-            apply_value_source_endpoint(&content, name, Some(value_source_endpoint_url))
+            return content;
         }
+        apply_value_source_endpoint(&content, name, Some(value_source_endpoint_url)).unwrap_or_else(
+            |error| {
+                refusal = Some(error);
+                existing.to_string()
+            },
+        )
     })?;
 
-    Ok(appended)
+    match refusal {
+        Some(refusal) => Err(io::Error::other(refusal)),
+        None => Ok(appended),
+    }
 }
 
 // ── Section-hash helpers ──────────────────────────────────────────────────────
 
-/// Returns a slice of `contents` from the line matching `header` through the
-/// line before the next `[` header or EOF.
+/// The byte ranges of every block of `section`: from its header through the
+/// line before the next `[` line.
 ///
-/// The `header` argument must include the brackets, e.g.
-/// `"[profile dev]"` for a config section or `"[ci]"` for a credentials
-/// section. The comparison is exact (byte-level), so the caller is
-/// responsible for providing the correctly-formed header string.
-///
-/// Returns `None` when no line in `contents` matches `header`.
-///
-/// Used internally to extract the raw bytes for section hashing
-/// (`hash_config_section`, `hash_credentials_section`) and for conflict
-/// detection inside the atomic write transforms.
-fn section_raw_bytes<'a>(contents: &'a str, header: &str) -> Option<&'a str> {
-    let header_lower = header.to_lowercase();
-
-    // Find the byte offset where the matching header line starts.
-    let mut header_start: Option<usize> = None;
-    let mut current_offset = 0;
-
-    for line in contents.lines() {
-        if line.trim().to_lowercase() == header_lower {
-            header_start = Some(current_offset);
-            break;
-        }
-        // Advance past the line + newline. `str::lines()` strips the
-        // line terminator, so we need to account for it manually. Both
-        // `\n` and `\r\n` are handled: the slice includes the terminator.
-        current_offset += line.len();
-        if contents[current_offset..].starts_with("\r\n") {
-            current_offset += 2;
-        } else if contents[current_offset..].starts_with('\n') {
-            current_offset += 1;
-        }
-    }
-
-    let start = header_start?;
-
-    // Find the byte offset where the section ends: the start of the next
-    // `[` header line (after the matched section), or EOF.
-    let rest = &contents[start..];
-    let mut section_end = rest.len();
-    let mut at_header = false;
-
+/// Headers are read as the list reads them. The SDK takes an indented line for
+/// part of the value above it, so only a file it cannot read has indented
+/// headers; in any other file such a line makes the range unsafe to replace.
+fn section_blocks(contents: &str, section: SectionKind<'_>) -> Result<Vec<Range<usize>>, String> {
+    let indented_headers = sdk_sections(contents).is_err();
+    let mut blocks: Vec<Range<usize>> = Vec::new();
+    let mut open = false;
     let mut offset = 0;
-    for line in rest.lines() {
-        // The first line is the matched header itself; skip it.
-        if !at_header {
-            at_header = true;
-            offset += line.len();
-            if rest[offset..].starts_with("\r\n") {
-                offset += 2;
-            } else if rest[offset..].starts_with('\n') {
-                offset += 1;
-            }
-            continue;
-        }
 
-        // Any subsequent line that starts with `[` marks the next section.
-        if line.trim_start().starts_with('[') {
-            section_end = offset;
-            break;
-        }
-
+    for line in contents.split_inclusive('\n') {
+        let start = offset;
         offset += line.len();
-        if rest[offset..].starts_with("\r\n") {
-            offset += 2;
-        } else if rest[offset..].starts_with('\n') {
-            offset += 1;
+
+        if line.trim_start().starts_with('[') {
+            if open && is_indented(line) && !indented_headers {
+                return Err(format!(
+                    "{section} holds an indented line that starts with '['; remove the \
+                     indentation or the line, then save again"
+                ));
+            }
+            open = (indented_headers || !is_indented(line))
+                && header_name(line).is_some_and(|header| match section {
+                    SectionKind::Keys(name) => header == name,
+                    _ => config_section(header) == Some(section),
+                });
+            if open {
+                blocks.push(start..offset);
+            }
+        } else if open && let Some(block) = blocks.last_mut() {
+            block.end = offset;
         }
     }
 
-    Some(&rest[..section_end])
+    Ok(blocks)
 }
 
-/// Returns the SHA-256 hash of the raw bytes of the named profile section in
-/// a config-file string.
-///
-/// The section is identified by its `[profile NAME]` header (or `[default]`
-/// for the default profile). Uses `section_raw_bytes` internally; returns
-/// `None` when the section is absent from `contents`.
-///
-/// The hash is over raw bytes — whitespace, comments, and value order are all
-/// captured — so any byte-level change produces a different hash.
+/// The one block of `section`, or `None` when there is none. A section written
+/// in several places is read as their merge, which an edit of one block would
+/// not change as shown.
+fn single_block(contents: &str, section: SectionKind<'_>) -> Result<Option<Range<usize>>, String> {
+    let mut blocks = section_blocks(contents, section)?;
+    if blocks.len() > 1 {
+        return Err(format!(
+            "{section} is written in more than one place; join its blocks in the file, then \
+             save again"
+        ));
+    }
+    Ok(blocks.pop())
+}
+
+/// SHA-256 over the raw bytes of every block of `section`, or `None` when it has
+/// none. A file whose blocks cannot be told apart is hashed whole.
+fn hash_section(contents: &str, section: SectionKind<'_>) -> Option<AwsSectionHash> {
+    let mut hasher = Sha256::new();
+    match section_blocks(contents, section) {
+        Ok(blocks) if blocks.is_empty() => return None,
+        Ok(blocks) => {
+            for block in blocks {
+                hasher.update(contents.get(block)?);
+            }
+        }
+        Err(_) => hasher.update(contents),
+    }
+    Some(AwsSectionHash(hasher.finalize().into()))
+}
+
 pub(crate) fn hash_config_section(contents: &str, profile_name: &str) -> Option<AwsSectionHash> {
-    let header = if profile_name.eq_ignore_ascii_case("default") {
-        "[default]".to_string()
-    } else {
-        format!("[profile {profile_name}]")
-    };
-
-    let raw = section_raw_bytes(contents, &header)?;
-    let digest = Sha256::digest(raw.as_bytes());
-    Some(AwsSectionHash(digest.into()))
+    hash_section(contents, SectionKind::Profile(profile_name))
 }
 
-/// Returns the SHA-256 hash of the raw bytes of an `[sso-session NAME]` section
-/// in a config-file string.
-///
-/// Uses the `[sso-session NAME]` header form, which differs from the
-/// `[profile NAME]` form used by `hash_config_section`. Returns `None` when
-/// the section is absent from `contents`.
 pub(crate) fn hash_sso_session_section(contents: &str, name: &str) -> Option<AwsSectionHash> {
-    let header = format!("[sso-session {name}]");
-    let raw = section_raw_bytes(contents, &header)?;
-    let digest = Sha256::digest(raw.as_bytes());
-    Some(AwsSectionHash(digest.into()))
+    hash_section(contents, SectionKind::SsoSession(name))
 }
 
-/// Returns the SHA-256 hash of the raw bytes of the named section in a
-/// credentials-file string.
-///
-/// The section is identified by its bare `[NAME]` header (credentials files
-/// do not use the `profile ` prefix). Returns `None` when the section is
-/// absent from `contents`.
 pub(crate) fn hash_credentials_section(contents: &str, name: &str) -> Option<AwsSectionHash> {
-    let header = format!("[{name}]");
-    let raw = section_raw_bytes(contents, &header)?;
-    let digest = Sha256::digest(raw.as_bytes());
-    Some(AwsSectionHash(digest.into()))
+    hash_section(contents, SectionKind::Keys(name))
+}
+
+/// Fails when the keys of `name` cannot be saved in one place.
+pub(crate) fn check_credentials_editable(contents: &str, name: &str) -> Result<(), String> {
+    single_block(contents, SectionKind::Keys(name)).map(|_| ())
 }
 
 // ── Credentials atomic writer ─────────────────────────────────────────────────
@@ -1100,11 +1093,12 @@ fn write_atomic_with_backup_perms(path: &Path, content: &str) -> Result<(), io::
     }
 
     let backup_path = create_backup_for_path(path)?;
-    let temp_path = path.with_extension("tmp");
+    let temp_path = temporary_path(path)?;
 
     // Restrict to at most the original mode (0600 for a new file) — never widen.
     let effective_mode = mode_of(path).unwrap_or(0o600) & 0o600;
-    write_temp(&temp_path, content, effective_mode)?;
+    write_temp(&temp_path, content, effective_mode)
+        .inspect_err(|_| remove_temporary(&temp_path))?;
 
     // Also restrict the backup file to the same mode.
     #[cfg(unix)]
@@ -1114,11 +1108,7 @@ fn write_atomic_with_backup_perms(path: &Path, content: &str) -> Result<(), io::
     }
 
     if let Err(error) = fs::rename(&temp_path, path) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy discard; handle the Result with ?, log_err or report_error"
-        )]
-        let _ = fs::remove_file(&temp_path);
+        remove_temporary(&temp_path);
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy discard; handle the Result with ?, log_err or report_error"
@@ -1151,7 +1141,7 @@ fn mode_of(path: &Path) -> Option<u32> {
 /// gives it `mode`.
 fn write_temp(temp_path: &Path, content: &str, mode: u32) -> Result<(), io::Error> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     io::Write::write_all(&mut options.open(temp_path)?, content.as_bytes())?;
@@ -1230,6 +1220,18 @@ pub(crate) fn check_replaceable(path: &Path, owner: Option<(u32, u32)>) -> Resul
     Ok(())
 }
 
+/// A name beside `path` that no other write uses.
+fn temporary_path(path: &Path) -> Result<PathBuf, io::Error> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    Ok(path.with_file_name(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
 /// A rename gives the file the owner of the new one, so the temporary file has
 /// to get the same.
 fn temporary_beside(
@@ -1237,14 +1239,7 @@ fn temporary_beside(
     content: &str,
     owner: Option<(u32, u32)>,
 ) -> Result<PathBuf, io::Error> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
-    let temp_path = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        uuid::Uuid::new_v4()
-    ));
+    let temp_path = temporary_path(path)?;
     let written = write_temp(&temp_path, content, mode_of(path).unwrap_or(0o600)).and_then(|()| {
         if owner.is_some() && owner != owner_of(&temp_path) {
             return Err(io::Error::other(
@@ -1284,54 +1279,54 @@ pub(crate) fn replace_or_append_credentials_block(
     contents: &str,
     name: &str,
     fields: &[(&str, &str)],
-) -> String {
-    let header = format!("[{name}]");
-    let header_lower = header.to_lowercase();
-
-    // Build the new section block from the existing section's keys merged
-    // with the provided fields. Keys not provided by the caller are
-    // kept verbatim from the existing section.
-    let new_block = build_credentials_block(&header, contents, name, fields);
-
-    // Find the extent of the existing section, if present.
-    let Some(raw) = section_raw_bytes(contents, &header) else {
-        // Section absent — append at EOF.
-        let mut result = contents.to_string();
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
+) -> Result<String, String> {
+    let range = match single_block(contents, SectionKind::Keys(name)) {
+        Ok(range) => range,
+        // Blank fields keep what is there, so nothing has to be written.
+        Err(_) if fields.iter().all(|(_, value)| value.is_empty()) => {
+            return Ok(contents.to_string());
         }
-        result.push('\n');
-        result.push_str(&new_block);
-        return result;
+        Err(refusal) => return Err(refusal),
     };
+    let raw = range.clone().and_then(|range| contents.get(range));
+    let header = raw
+        .and_then(|raw| raw.lines().next())
+        .map_or_else(|| format!("[{name}]"), str::to_string);
+    let new_block = build_credentials_block(&header, raw, fields);
+    Ok(splice_block(contents, range, &new_block))
+}
 
-    // The section exists; find its start offset in `contents`.
-    let start = find_section_start(contents, &header_lower);
-    let end = start + raw.len();
-
-    let mut result = String::with_capacity(contents.len());
-    result.push_str(&contents[..start]);
-    result.push_str(&new_block);
-    result.push_str(&contents[end..]);
+/// Puts `block` in place of `range`, or appends it when there is none.
+fn splice_block(contents: &str, range: Option<Range<usize>>, block: &str) -> String {
+    let mut result = contents.to_string();
+    match range {
+        Some(range) => result.replace_range(range, block),
+        None => {
+            if !result.is_empty() && !result.ends_with('\n') {
+                result.push('\n');
+            }
+            result.push('\n');
+            result.push_str(block);
+        }
+    }
     result
 }
 
-/// Locates the byte offset of the first line in `contents` whose lowercased
-/// trim equals `header_lower`.
-fn find_section_start(contents: &str, header_lower: &str) -> usize {
-    let mut offset = 0;
-    for line in contents.lines() {
-        if line.trim().to_lowercase() == header_lower {
-            return offset;
-        }
-        offset += line.len();
-        if contents[offset..].starts_with("\r\n") {
-            offset += 2;
-        } else if contents[offset..].starts_with('\n') {
-            offset += 1;
-        }
-    }
-    0
+/// Replaces or appends the block of a config `section`, keeping the bytes of
+/// its header.
+fn replace_or_append_config_block(
+    contents: &str,
+    section: SectionKind<'_>,
+    fields: &[(&str, &str)],
+    remove_keys: &[&str],
+) -> Result<String, String> {
+    let range = single_block(contents, section)?;
+    let raw = range.clone().and_then(|range| contents.get(range));
+    let header = raw
+        .and_then(|raw| raw.lines().next())
+        .map_or_else(|| section.to_string(), str::to_string);
+    let new_block = build_profile_block(&header, raw, fields, remove_keys);
+    Ok(splice_block(contents, range, &new_block))
 }
 
 /// Replaces or appends a `[profile NAME]` section block in a config-file string.
@@ -1350,35 +1345,8 @@ pub(crate) fn replace_or_append_profile_block(
     name: &str,
     fields: &[(&str, &str)],
     remove_keys: &[&str],
-) -> String {
-    let header = if name.eq_ignore_ascii_case("default") {
-        "[default]".to_string()
-    } else {
-        format!("[profile {name}]")
-    };
-
-    let header_lower = header.to_lowercase();
-    let new_block = build_profile_block(&header, contents, fields, remove_keys);
-
-    let Some(raw) = section_raw_bytes(contents, &header) else {
-        // Section absent — append at EOF.
-        let mut result = contents.to_string();
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push('\n');
-        result.push_str(&new_block);
-        return result;
-    };
-
-    let start = find_section_start(contents, &header_lower);
-    let end = start + raw.len();
-
-    let mut result = String::with_capacity(contents.len());
-    result.push_str(&contents[..start]);
-    result.push_str(&new_block);
-    result.push_str(&contents[end..]);
-    result
+) -> Result<String, String> {
+    replace_or_append_config_block(contents, SectionKind::Profile(name), fields, remove_keys)
 }
 
 /// Replaces or appends an `[sso-session NAME]` section block in a config-file string.
@@ -1389,29 +1357,19 @@ pub(crate) fn replace_or_append_sso_session_block(
     contents: &str,
     name: &str,
     fields: &[(&str, &str)],
-) -> String {
-    let header = format!("[sso-session {name}]");
-    let header_lower = header.to_lowercase();
-    let new_block = build_profile_block(&header, contents, fields, &[]);
+) -> Result<String, String> {
+    replace_or_append_config_block(contents, SectionKind::SsoSession(name), fields, &[])
+}
 
-    let Some(raw) = section_raw_bytes(contents, &header) else {
-        let mut result = contents.to_string();
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push('\n');
-        result.push_str(&new_block);
-        return result;
-    };
-
-    let start = find_section_start(contents, &header_lower);
-    let end = start + raw.len();
-
-    let mut result = String::with_capacity(contents.len());
-    result.push_str(&contents[..start]);
-    result.push_str(&new_block);
-    result.push_str(&contents[end..]);
-    result
+/// `value` without a comment after it, as the SDK reads it. The line reader,
+/// used for a file the SDK cannot read, keeps the comment.
+fn without_inline_comment(value: &str) -> &str {
+    [" #", " ;", "\t#", "\t;"]
+        .iter()
+        .filter_map(|marker| value.find(marker))
+        .min()
+        .and_then(|end| value.get(..end))
+        .map_or(value, str::trim_end)
 }
 
 /// Sets (`Some`) or removes (`None`) the Secrets Manager and SSM
@@ -1425,61 +1383,62 @@ pub(crate) fn apply_value_source_endpoint(
     contents: &str,
     profile_name: &str,
     endpoint_url: Option<&str>,
-) -> String {
-    let profiles = parse_aws_config_lines(contents);
+) -> Result<String, String> {
+    let profiles = parse_aws_config_str(contents);
     let Some(profile) = profiles
         .iter()
-        .find(|p| !p.is_sso_session && p.name.eq_ignore_ascii_case(profile_name))
+        .find(|p| !p.is_sso_session && p.name == profile_name)
     else {
-        return contents.to_string();
+        return Ok(contents.to_string());
     };
 
-    let Some(section_name) = profile.services.clone() else {
+    let Some(section_name) = profile.services.as_deref().map(without_inline_comment) else {
         let Some(url) = endpoint_url else {
-            return contents.to_string();
+            return Ok(contents.to_string());
         };
         let body = edit_value_source_endpoints("", Some(url));
         return link_new_services_section(contents, &profiles, profile_name, &body);
     };
 
-    let header = services_header(&section_name);
-    let existing_section = section_raw_bytes(contents, &header);
-    let body = existing_section
+    let section = SectionKind::Services(section_name);
+    let range = match single_block(contents, section) {
+        Ok(range) => range,
+        // The endpoint stays as listed, so the section is left alone.
+        Err(_) if profile.value_source_endpoint_url.as_deref() == endpoint_url => {
+            return Ok(contents.to_string());
+        }
+        Err(refusal) => return Err(refusal),
+    };
+    let body = range
+        .clone()
+        .and_then(|range| contents.get(range))
         .and_then(|raw| raw.split_once('\n'))
-        .map(|(_, body)| body)
-        .unwrap_or("");
+        .map_or("", |(_, body)| body);
 
     let edited = edit_value_source_endpoints(body, endpoint_url);
     if edited == body {
-        return contents.to_string();
+        return Ok(contents.to_string());
     }
 
     let shared = profiles.iter().any(|other| {
         !other.is_sso_session
-            && !other.name.eq_ignore_ascii_case(profile_name)
-            && other
-                .services
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&section_name))
+            && other.name != profile_name
+            && other.services.as_deref().map(without_inline_comment) == Some(section_name)
     });
     let emptied = !has_properties(&edited);
 
     match (shared, emptied) {
         (false, true) => {
-            let without_section = remove_section(contents, &header);
+            let without_section = remove_section(contents, range);
             replace_or_append_profile_block(&without_section, profile_name, &[], &["services"])
         }
         (true, true) => replace_or_append_profile_block(contents, profile_name, &[], &["services"]),
-        (false, false) => match existing_section {
-            Some(raw) => replace_section_body(contents, &header, raw, &edited),
-            None => append_section(contents, &header, &edited),
-        },
+        (false, false) => Ok(match range {
+            Some(range) => replace_section_body(contents, range, &edited),
+            None => append_section(contents, &section.to_string(), &edited),
+        }),
         (true, false) => link_new_services_section(contents, &profiles, profile_name, &edited),
     }
-}
-
-fn services_header(name: &str) -> String {
-    format!("[services {name}]")
 }
 
 /// Points `profile_name` at a new `[services]` section holding `body`, named
@@ -1489,10 +1448,10 @@ fn link_new_services_section(
     profiles: &[AwsProfileInfo],
     profile_name: &str,
     body: &str,
-) -> String {
+) -> Result<String, String> {
     let base = format!("dbflux-{profile_name}");
     let is_taken = |candidate: &str| {
-        section_raw_bytes(contents, &services_header(candidate)).is_some()
+        section_exists(contents, SectionKind::Services(candidate))
             || profiles.iter().any(|p| {
                 p.services
                     .as_deref()
@@ -1512,8 +1471,12 @@ fn link_new_services_section(
         profile_name,
         &[("services", &section_name)],
         &[],
-    );
-    append_section(&linked, &services_header(&section_name), body)
+    )?;
+    Ok(append_section(
+        &linked,
+        &SectionKind::Services(&section_name).to_string(),
+        body,
+    ))
 }
 
 fn append_section(contents: &str, header: &str, body: &str) -> String {
@@ -1531,35 +1494,23 @@ fn append_section(contents: &str, header: &str, body: &str) -> String {
     result
 }
 
-fn replace_section_body(contents: &str, header: &str, raw: &str, body: &str) -> String {
-    let start = find_section_start(contents, &header.to_lowercase());
-    let end = start + raw.len();
+fn replace_section_body(contents: &str, range: Range<usize>, body: &str) -> String {
+    let raw = contents.get(range.clone()).unwrap_or_default();
     let header_line = match raw.split_once('\n') {
         Some((line, _)) => format!("{line}\n"),
         None => format!("{raw}\n"),
     };
-
-    let mut result = String::with_capacity(contents.len());
-    result.push_str(&contents[..start]);
-    result.push_str(&header_line);
-    result.push_str(body);
-    result.push_str(&contents[end..]);
-    result
+    splice_block(contents, Some(range), &format!("{header_line}{body}"))
 }
 
-fn remove_section(contents: &str, header: &str) -> String {
-    let Some(raw) = section_raw_bytes(contents, header) else {
+fn remove_section(contents: &str, range: Option<Range<usize>>) -> String {
+    let Some(range) = range else {
         return contents.to_string();
     };
-    let start = find_section_start(contents, &header.to_lowercase());
-    let end = start + raw.len();
-
-    let mut result = String::with_capacity(contents.len());
-    result.push_str(&contents[..start]);
-    if end < contents.len() {
-        result.push_str(&contents[end..]);
-    } else {
-        // The section was the last one: drop the blank separator left behind.
+    let was_last = range.end >= contents.len();
+    let mut result = splice_block(contents, Some(range), "");
+    if was_last {
+        // Drop the blank separator left behind.
         let trimmed_len = result.trim_end_matches(['\n', '\r']).len();
         result.truncate(trimmed_len);
         if !result.is_empty() {
@@ -1688,7 +1639,7 @@ fn has_properties(body: &str) -> bool {
 /// `sso_start_url`).
 fn build_profile_block(
     header: &str,
-    contents: &str,
+    raw: Option<&str>,
     fields: &[(&str, &str)],
     remove_keys: &[&str],
 ) -> String {
@@ -1700,7 +1651,7 @@ fn build_profile_block(
     // verbatim with that key, so nested settings are never flattened.
     let mut existing_keys: Vec<(String, String, Vec<&str>)> = Vec::new();
     let mut trailing_blank_lines = 0;
-    if let Some(raw) = section_raw_bytes(contents, header) {
+    if let Some(raw) = raw {
         for line in raw.lines().skip(1) {
             if line.trim().is_empty() {
                 trailing_blank_lines += 1;
@@ -1777,15 +1728,10 @@ fn build_profile_block(
 /// applies the caller-provided `fields` as overrides, and emits the merged
 /// section. Keys provided with an empty string value are omitted (kept as-is
 /// from the existing section — blank = preserve).
-fn build_credentials_block(
-    header: &str,
-    contents: &str,
-    name: &str,
-    fields: &[(&str, &str)],
-) -> String {
+fn build_credentials_block(header: &str, raw: Option<&str>, fields: &[(&str, &str)]) -> String {
     // Collect existing keys from the current on-disk section, in order.
     let mut existing_keys: Vec<(String, String)> = Vec::new();
-    if let Some(raw) = section_raw_bytes(contents, header) {
+    if let Some(raw) = raw {
         for line in raw.lines().skip(1) {
             // Skip the header line itself.
             if let Some((k, v)) = parse_key_value(line) {
@@ -1823,10 +1769,6 @@ fn build_credentials_block(
             writeln!(block, "{key_lower} = {value}").ok();
         }
     }
-
-    // Preserve the name prefix (unused here but kept for symmetry with
-    // replace_or_append_profile_block).
-    let _ = name;
 
     block
 }
@@ -1921,7 +1863,8 @@ region = ap-southeast-1
     #[test]
     fn value_source_endpoint_creates_services_section_for_profile_without_one() {
         let config = "[profile local]\nregion = us-east-1\n";
-        let after = apply_value_source_endpoint(config, "local", Some("http://localhost:4566"));
+        let after = apply_value_source_endpoint(config, "local", Some("http://localhost:4566"))
+            .expect("edit");
 
         assert_eq!(
             after,
@@ -1938,7 +1881,7 @@ region = ap-southeast-1
                       [services mine]\n# keep me\ns3 =\n  endpoint_url = http://s3.local\n\
                       secrets_manager =\n  region = eu-west-1\n  endpoint_url = http://old\n\n\
                       [profile other]\nregion = us-east-1\n";
-        let after = apply_value_source_endpoint(config, "local", Some("http://new"));
+        let after = apply_value_source_endpoint(config, "local", Some("http://new")).expect("edit");
 
         assert_eq!(
             after,
@@ -1955,7 +1898,7 @@ region = ap-southeast-1
         let config = "[profile local]\nregion = us-east-1\nservices = shared\n\n\
                       [profile other]\nservices = shared\n\n\
                       [services shared]\ns3 =\n  endpoint_url = http://s3.local\n";
-        let after = apply_value_source_endpoint(config, "local", Some("http://new"));
+        let after = apply_value_source_endpoint(config, "local", Some("http://new")).expect("edit");
 
         assert_eq!(
             after,
@@ -1973,7 +1916,7 @@ region = ap-southeast-1
         let config = "[profile local]\nservices = dbflux-local\n\n\
                       [profile other]\nservices = dbflux-local\n\n\
                       [services dbflux-local]\nssm =\n  endpoint_url = http://old\n";
-        let after = apply_value_source_endpoint(config, "local", Some("http://new"));
+        let after = apply_value_source_endpoint(config, "local", Some("http://new")).expect("edit");
 
         assert_eq!(
             after,
@@ -1991,7 +1934,7 @@ region = ap-southeast-1
                       [services dbflux-local]\nsecrets_manager =\n  endpoint_url = http://old\n\
                       ssm =\n  endpoint_url = http://old\n\n\
                       [profile other]\nregion = us-east-1\n";
-        let after = apply_value_source_endpoint(config, "local", None);
+        let after = apply_value_source_endpoint(config, "local", None).expect("edit");
 
         assert_eq!(
             after,
@@ -2004,7 +1947,7 @@ region = ap-southeast-1
         let config = "[profile local]\nservices = mine\n\n\
                       [services mine]\nsecrets_manager =\n  region = eu-west-1\n  endpoint_url = http://old\n\
                       ssm =\n  endpoint_url = http://old\ns3 =\n  endpoint_url = http://s3.local\n";
-        let after = apply_value_source_endpoint(config, "local", None);
+        let after = apply_value_source_endpoint(config, "local", None).expect("edit");
 
         assert_eq!(
             after,
@@ -2019,7 +1962,7 @@ region = ap-southeast-1
         let config = "[profile local]\nregion = us-east-1\nservices = shared\n\n\
                       [profile other]\nservices = shared\n\n\
                       [services shared]\nssm =\n  endpoint_url = http://old\n";
-        let after = apply_value_source_endpoint(config, "local", None);
+        let after = apply_value_source_endpoint(config, "local", None).expect("edit");
 
         assert_eq!(
             after,
@@ -2033,9 +1976,13 @@ region = ap-southeast-1
     fn value_source_endpoint_removal_without_endpoint_leaves_file_unchanged() {
         let config = "[profile local]\nservices = mine\n\n[services mine]\ns3 =\n  endpoint_url = http://s3.local\n";
 
-        assert_eq!(apply_value_source_endpoint(config, "local", None), config);
         assert_eq!(
-            apply_value_source_endpoint("[profile local]\nregion = us-east-1\n", "local", None),
+            apply_value_source_endpoint(config, "local", None).expect("edit"),
+            config
+        );
+        assert_eq!(
+            apply_value_source_endpoint("[profile local]\nregion = us-east-1\n", "local", None)
+                .expect("edit"),
             "[profile local]\nregion = us-east-1\n"
         );
     }
@@ -2045,7 +1992,8 @@ region = ap-southeast-1
         let config = "[profile local]\nregion = us-east-1\ns3 =\n  addressing_style = path\n\
                       services = mine\n";
         let after =
-            replace_or_append_profile_block(config, "local", &[("region", "eu-west-1")], &[]);
+            replace_or_append_profile_block(config, "local", &[("region", "eu-west-1")], &[])
+                .expect("edit");
 
         assert_eq!(
             after,
@@ -2730,6 +2678,14 @@ output=json
         assert!(names.is_empty());
     }
 
+    fn section_raw_bytes<'a>(contents: &'a str, header: &str) -> Option<&'a str> {
+        let header = header_name(header)?;
+        let section = config_section(header).unwrap_or(SectionKind::Keys(header));
+        single_block(contents, section)
+            .expect("one block")
+            .map(|block| &contents[block])
+    }
+
     // ── E2.1 — section_raw_bytes tests ──────────────────────────────────────
 
     #[test]
@@ -2993,7 +2949,8 @@ output=json
     fn replace_credentials_block_uses_bare_header() {
         let contents = "[ci]\naws_access_key_id = OLD\n";
         let result =
-            replace_or_append_credentials_block(contents, "ci", &[("aws_access_key_id", "NEW")]);
+            replace_or_append_credentials_block(contents, "ci", &[("aws_access_key_id", "NEW")])
+                .expect("edit");
 
         // Bare [ci] header must be present; no [profile ci].
         assert!(result.contains("[ci]"), "must use bare [ci] header");
@@ -3012,7 +2969,8 @@ output=json
             contents,
             "ci",
             &[("aws_access_key_id", "AKIANEWVALUE7EXAMPLE")],
-        );
+        )
+        .expect("edit");
 
         // [prod] and [dev] must be byte-identical.
         let prod_before = section_raw_bytes(contents, "[prod]").unwrap();
@@ -3035,7 +2993,8 @@ output=json
             contents,
             "new-profile",
             &[("aws_access_key_id", "AKIANEWVALUE7EXAMPLE")],
-        );
+        )
+        .expect("edit");
 
         assert!(result.contains("[new-profile]"));
         assert!(result.contains("aws_access_key_id = AKIANEWVALUE7EXAMPLE"));
@@ -3057,7 +3016,8 @@ output=json
                 ("aws_access_key_id", "AKIANEWVALUE7EXAMPLE"),
                 ("aws_secret_access_key", ""), // blank — preserve existing
             ],
-        );
+        )
+        .expect("edit");
 
         assert!(result.contains("aws_access_key_id = AKIANEWVALUE7EXAMPLE"));
         // The existing secret must be preserved because the caller passed blank.
@@ -3078,7 +3038,8 @@ output=json
                 ("aws_access_key_id", "AKIANEWVALUE7EXAMPLE"),
                 ("aws_secret_access_key", "NEW_SECRET"),
             ],
-        );
+        )
+        .expect("edit");
 
         assert!(result.contains("aws_secret_access_key = NEW_SECRET"));
         assert!(!result.contains("OLD_SECRET"));
@@ -3109,6 +3070,7 @@ output=json
                 &[("region", "us-west-2"), ("output", "text")],
                 &[],
             )
+            .expect("edit")
         })
         .expect("config write");
 
@@ -3152,6 +3114,7 @@ output=json
                     ("aws_secret_access_key", "NEW_SECRET_VALUE"),
                 ],
             )
+            .expect("edit")
         })
         .expect("creds write");
 
@@ -3293,35 +3256,146 @@ output=json
     /// before the write is attempted. On Linux (and macOS) `fs::rename` fails with
     /// `EISDIR` when the destination is a directory, triggering the restore branch.
     ///
-    /// The test verifies:
-    /// 1. The function returns an `Err`.
-    /// 2. The original file still contains the original content after the error.
     #[cfg(unix)]
     #[test]
-    fn atomic_write_rename_failure_preserves_original_content() {
+    fn a_write_leaves_a_file_that_has_the_old_temporary_name() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config");
-        let temp_path = path.with_extension("tmp");
+        std::fs::write(&path, "[profile dev]\n").expect("seed");
+        std::fs::write(dir.path().join("config.tmp"), "mine").expect("seed");
 
-        let original = "[profile dev]\nregion = us-east-1\n";
-        std::fs::write(&path, original).expect("seed");
+        write_atomic_with_backup_perms(&path, "[profile dev]\nregion = a\n").expect("write");
 
-        // Block the rename by occupying the temp path with a directory.
-        std::fs::create_dir_all(&temp_path).expect("create blocking dir");
-
-        let result = write_atomic_with_backup_perms(&path, "[profile dev]\nregion = us-west-2\n");
-
-        // The call must fail (rename is impossible with a directory in the way).
-        assert!(
-            result.is_err(),
-            "expected Err when rename destination is a directory"
-        );
-
-        // The original file must still contain the original content.
-        let actual = std::fs::read_to_string(&path).expect("read after failure");
         assert_eq!(
-            actual, original,
-            "original content must be intact after rename failure"
+            std::fs::read_to_string(dir.path().join("config.tmp")).expect("kept"),
+            "mine"
         );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "[profile dev]\nregion = a\n"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("list").count(),
+            3,
+            "config, config.tmp and the backup"
+        );
+    }
+
+    #[test]
+    fn a_temporary_file_is_never_opened_over_an_existing_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_path = dir.path().join("taken");
+        std::fs::write(&temp_path, "mine").expect("seed");
+
+        let error = write_temp(&temp_path, "other", 0o600).expect_err("refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&temp_path).expect("read"), "mine");
+    }
+
+    #[test]
+    fn each_file_of_a_directory_has_its_own_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        let work = dir.path().join("config.work");
+        std::fs::write(&config, "[default]\n").expect("seed");
+        std::fs::write(&work, "[profile work]\n").expect("seed");
+
+        write_atomic_with_backup_perms(&config, "changed\n").expect("write");
+        write_atomic_with_backup_perms(&work, "changed\n").expect("write");
+
+        for (path, original) in [(&config, "[default]\n"), (&work, "[profile work]\n")] {
+            restore_backup_for_path(path).expect("restore");
+            assert_eq!(std::fs::read_to_string(path).expect("read"), original);
+        }
+    }
+
+    #[test]
+    fn a_timestamped_backup_of_the_default_file_is_still_restored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        std::fs::write(&config, "changed\n").expect("seed");
+        std::fs::write(dir.path().join("config.dbflux-backup.1700000000"), "old\n").expect("seed");
+        std::fs::write(
+            dir.path().join("config.work.dbflux-backup.1800000000"),
+            "work\n",
+        )
+        .expect("seed");
+
+        restore_backup_for_path(&config).expect("restore");
+
+        assert_eq!(std::fs::read_to_string(&config).expect("read"), "old\n");
+    }
+
+    #[test]
+    fn the_line_reader_reads_a_header_with_a_comment() {
+        let listed: Vec<_> = parse_aws_config_lines(
+            "[profile dev]\nregion = a\n[profile prod] # production\nregion = b # x\n\
+             [profile a#b]\nregion = c\n",
+        )
+        .into_iter()
+        .map(|p| (p.name, p.region))
+        .collect();
+
+        assert_eq!(
+            listed,
+            [
+                ("dev".to_string(), Some("a".to_string())),
+                ("prod".to_string(), Some("b # x".to_string())),
+                ("a#b".to_string(), Some("c".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn credentials_names_include_a_commented_header() {
+        assert_eq!(parse_aws_credentials_str("[dev] # ci\n"), ["dev"]);
+    }
+
+    #[test]
+    fn a_change_to_a_later_block_changes_the_section_hash() {
+        let before = "[profile dev]\nregion = a\n\n[profile dev]\nregion = b\n";
+        let after = "[profile dev]\nregion = a\n\n[profile dev]\nregion = c\n";
+
+        assert!(hash_config_section(before, "dev") != hash_config_section(after, "dev"));
+    }
+
+    #[test]
+    fn an_existing_section_with_a_comment_is_not_appended_again() {
+        let test_name = "config::tests::an_existing_section_with_a_comment_is_not_appended_again";
+        let config = "[profile dev] # p\n\n[sso-session corp] # s\n";
+        if is_isolated_child(test_name) {
+            assert!(!append_aws_shared_credentials_profile("dev", "x", "").expect("append"));
+            assert!(!append_aws_sso_session_profile("corp", "u", "r").expect("append"));
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config");
+        std::fs::write(&path, config).expect("seed");
+
+        assert!(run_isolated_fixture(
+            test_name,
+            &[("AWS_CONFIG_FILE", path.as_os_str())],
+        ));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tilde_in_aws_config_file_is_the_home_the_sdk_reads() {
+        let test_name = "config::tests::a_tilde_in_aws_config_file_is_the_home_the_sdk_reads";
+        if is_isolated_child(test_name) {
+            assert_eq!(active_config_path(), PathBuf::from("custom"));
+            return;
+        }
+
+        assert!(run_isolated_fixture(
+            test_name,
+            &[
+                ("HOME", std::ffi::OsStr::new("")),
+                ("AWS_CONFIG_FILE", std::ffi::OsStr::new("~/custom")),
+            ],
+        ));
     }
 }

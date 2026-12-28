@@ -5826,6 +5826,7 @@ settings:
     cancel: Cancel
     mirror_label_fallback: Read-only — managed externally
     conflict_message: "This profile was modified on disk (%{label}) since you opened it. Reload to see the current values before saving."
+    save_refused: "Not saved"
     partial_saved_message: "%{written_label} was saved successfully, but %{conflicted_label} was modified on disk since you opened the form. Reload to refresh and re-apply your changes."
     login_required_hint: "Login required — click Login to load dropdown options."
     session_expired_hint: Session expired — log in again to reload options

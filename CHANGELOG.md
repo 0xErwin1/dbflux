@@ -32,6 +32,9 @@ All notable changes to DBFlux will be documented in this file.
 - Saving a snippet that was changed or deleted since you opened it, for example by a second DBFlux window sharing the data, no longer overwrites it: the form keeps your text and says why it was not saved
 - AWS profiles are listed with the values the AWS SDK reads: comments, nested blocks and split sections no longer give a profile another section's account or region. A config the SDK cannot read is listed as before
 - The AWS profile list and its editor use the file in `AWS_CONFIG_FILE` when it is set, as the AWS tools do
+- Saving an AWS profile changes the section the list shows. A header with a comment after it is edited in place instead of being added again, and a section written in more than one place is refused without writing
+- Saving an AWS profile no longer modifies a `[services]` section that another profile names with a comment after it
+- AWS config backups carry the whole file name, so two files in one directory no longer share one, and a write no longer reuses a `.tmp` file that was already there
 
 ### Security
 

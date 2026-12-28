@@ -81,6 +81,13 @@ pub enum AuthSaveOutcome {
         target: AuthEditTarget,
     },
 
+    /// The provider cannot make the edit safely as the resource is written.
+    /// No bytes were written, and reloading does not help.
+    Refused {
+        /// Names the resource and what the user has to change in it.
+        reason: String,
+    },
+
     /// An edit spanning two resources where one succeeded and the other
     /// conflicted. The successful write is NOT rolled back. The UI should
     /// surface which resource was written and which needs reload.

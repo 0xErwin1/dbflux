@@ -4,6 +4,8 @@
 //! optimistic-concurrency contract for AWS file-backed providers.  Nothing
 //! here is exported from the crate.
 
+use std::path::Path;
+
 pub(crate) const AWS_CONFIG_PATH: &str = "~/.aws/config";
 pub(crate) const AWS_CREDENTIALS_PATH: &str = "~/.aws/credentials";
 
@@ -51,18 +53,32 @@ pub(crate) enum AwsEditFileKind {
 }
 
 impl AwsEditFileKind {
-    /// Convert to a provider-neutral `AuthEditTarget` with the canonical
-    /// AWS file paths as the label.
-    pub(crate) fn to_target(self) -> dbflux_core::auth::AuthEditTarget {
-        match self {
-            AwsEditFileKind::Config => dbflux_core::auth::AuthEditTarget {
-                id: AWS_TARGET_ID_CONFIG.to_string(),
-                label: AWS_CONFIG_PATH.to_string(),
+    /// Convert to a provider-neutral `AuthEditTarget` labelled with the file
+    /// that is edited, in its short form when it is the usual one.
+    pub(crate) fn to_target(self, path: &Path) -> dbflux_core::auth::AuthEditTarget {
+        let (id, short, file_name) = match self {
+            AwsEditFileKind::Config => (AWS_TARGET_ID_CONFIG, AWS_CONFIG_PATH, "config"),
+            AwsEditFileKind::Credentials => (
+                AWS_TARGET_ID_CREDENTIALS,
+                AWS_CREDENTIALS_PATH,
+                "credentials",
+            ),
+        };
+        let is_usual =
+            dirs::home_dir().is_some_and(|home| home.join(".aws").join(file_name) == path);
+        dbflux_core::auth::AuthEditTarget {
+            id: id.to_string(),
+            label: if is_usual {
+                short.to_string()
+            } else {
+                path.display().to_string()
             },
-            AwsEditFileKind::Credentials => dbflux_core::auth::AuthEditTarget {
-                id: AWS_TARGET_ID_CREDENTIALS.to_string(),
-                label: AWS_CREDENTIALS_PATH.to_string(),
-            },
+        }
+    }
+
+    pub(crate) fn refused(self, path: &Path, refusal: &str) -> dbflux_core::auth::AuthSaveOutcome {
+        dbflux_core::auth::AuthSaveOutcome::Refused {
+            reason: format!("{}: {refusal}", self.to_target(path).label),
         }
     }
 }
@@ -99,7 +115,8 @@ mod tests {
     // Task 2.2: to_target() returns correct id and label for each variant.
     #[test]
     fn aws_edit_file_kind_config_to_target() {
-        let target = AwsEditFileKind::Config.to_target();
+        let usual = dirs::home_dir().expect("home").join(".aws/config");
+        let target = AwsEditFileKind::Config.to_target(&usual);
         assert_eq!(
             target,
             AuthEditTarget {
@@ -111,7 +128,8 @@ mod tests {
 
     #[test]
     fn aws_edit_file_kind_credentials_to_target() {
-        let target = AwsEditFileKind::Credentials.to_target();
+        let usual = dirs::home_dir().expect("home").join(".aws/credentials");
+        let target = AwsEditFileKind::Credentials.to_target(&usual);
         assert_eq!(
             target,
             AuthEditTarget {
