@@ -33,6 +33,7 @@ export const en = {
     source: 'Source',
     trademark: 'Trademark policy',
     privacy: 'Privacy policy',
+    contact: 'Contact',
     tagline:
       'A fully open-source, keyboard-first database client, built in the open by Ignacio Perez and contributors.',
     license: 'MIT or Apache-2.0, at your option.',

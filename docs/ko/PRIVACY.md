@@ -455,6 +455,7 @@ DBFlux의 데이터를 완전히 지우려면:
 
 보고서에는 개인을 식별할 수 있는 내용이 없으므로, 특정 방문자의 기록을 찾을 수
 없습니다. 보고서에 담겨서는 안 되는 내용이 포함됐다고 생각되면 공개 이슈 대신
+[privacy@dbflux.dev](mailto:privacy@dbflux.dev)로 메일을 보내거나
 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)를
 통해 비공개로 알려 주세요. 해당 데이터는 저장소와 그 데이터가 담긴 백업에서
 삭제됩니다.
@@ -469,6 +470,7 @@ DBFlux의 데이터를 완전히 지우려면:
 | Cloudflare | 웹사이트, 문서, `mcp.dbflux.dev`의 문서 MCP 엔드포인트를 호스팅합니다. 사용 보고서를 전달하는 Worker를 실행하고, 그 보고서의 암호화된 백업을 R2에 보관합니다. | 모든 호스트가 그렇듯 해당 호스트로의 모든 HTTP 요청(IP 주소와 사용자 에이전트 포함)을 보며, 사용 보고서를 전달하는 동안 그 내용도 봅니다. Cloudflare는 프로젝트에 집계된 트래픽 수치를 노출합니다. 방문자별 기록은 노출하지 않으며, 프로젝트는 그런 기능을 어떤 것도 활성화하지 않았습니다. R2에는 암호화된 백업만 보관합니다. |
 | OVHcloud | 웹사이트 사용 보고서를 저장하는 서버를 유럽연합 내 데이터 센터에서 호스팅합니다. | 보고서가 저장된 머신의 운영자로서 저장된 보고서를 봅니다. 보고서는 방문자의 IP 주소와 User-Agent 없이 서버에 도착하므로, OVHcloud는 이를 전혀 받지 않습니다. 애플리케이션과는 아무 관련이 없습니다. |
 | Google Search Console | 사이트가 Google 검색 결과에 어떻게 표시되는지 보고합니다. | Google의 크롤러와 검색 결과가 이미 아는 것뿐입니다. 어떤 페이지에서도 Google 스크립트는 불러오지 않습니다. |
+| Fastmail | `dbflux.dev` 이메일 주소의 메일함을 호스팅합니다. | 해당 주소로 직접 보낸 메시지와 보낸 사람의 이메일 주소입니다. 애플리케이션과 웹사이트에는 관여하지 않습니다. |
 
 Cloudflare 자체의 요청 데이터 처리 방식은
 [Cloudflare 개인정보 처리방침](https://www.cloudflare.com/privacypolicy/)에
@@ -497,7 +499,7 @@ Cloudflare 자체의 요청 데이터 처리 방식은
 ## 연락처
 
 질문은 제목 접두사 `[privacy]`를 붙여 이 리포지토리의 이슈로 보내 주세요. 공개되면
-안 되는 데이터를 알리려면 대신
+안 되는 내용은 대신 [privacy@dbflux.dev](mailto:privacy@dbflux.dev)로 메일을 보내거나
 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)를
 이용해 주세요.
 

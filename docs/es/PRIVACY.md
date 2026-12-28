@@ -509,7 +509,8 @@ pero no la clave.
 
 Un informe no contiene nada que identifique a una persona, así que no hay
 ningún registro que buscar para un visitante concreto. Si crees que un informe
-llevó algo que no debía, infórmalo de forma privada a través de
+llevó algo que no debía, infórmalo de forma privada en
+[privacy@dbflux.dev](mailto:privacy@dbflux.dev) o a través de
 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)
 en lugar de en un issue público. Los datos afectados se eliminan del
 almacenamiento y de las copias de seguridad que los contengan.
@@ -524,6 +525,7 @@ del proyecto. Ninguno se usa para identificar visitantes individuales.
 | Cloudflare | Aloja el sitio web, la documentación y el endpoint MCP de documentación en `mcp.dbflux.dev`. Ejecuta el Worker que reenvía los informes de uso y guarda en R2 las copias de seguridad cifradas de esos informes. | Cada petición HTTP a esos hosts, incluyendo la dirección IP y el user agent, como cualquier host, y el contenido de un informe de uso mientras lo reenvía. Cloudflare expone al proyecto recuentos de tráfico agregados. No expone registros por visitante, y el proyecto no ha activado ninguna función que lo haga. En R2 solo guarda copias de seguridad cifradas. |
 | OVHcloud | Aloja el servidor que guarda los informes de uso del sitio web, en un centro de datos de la Unión Europea. | Los informes guardados, como operador de la máquina en la que están. Nunca recibe la dirección IP ni el User-Agent de un visitante, porque los informes llegan al servidor sin ellos. No tiene ningún papel en la aplicación. |
 | Google Search Console | Informa de cómo aparece el sitio en los resultados de búsqueda de Google. | Solo lo que el rastreador y los resultados de Google ya conocen. Ninguna página carga scripts de Google. |
+| Fastmail | Aloja los buzones de las direcciones de correo de `dbflux.dev`. | Los mensajes que decidas enviar a esas direcciones, incluida tu dirección de correo. No interviene en la aplicación ni en el sitio web. |
 
 El tratamiento que Cloudflare hace de los datos de las peticiones se describe
 en la [política de privacidad de Cloudflare](https://www.cloudflare.com/privacypolicy/).
@@ -552,7 +554,8 @@ las notas de la versión que lo introduzca.
 ## Contacto
 
 Las preguntas van a un issue en este repositorio con el prefijo `[privacy]` en
-el título. Para informar de datos que no deberían ser públicos, usa
+el título. Para cualquier cosa que no deba ser pública, escribe a
+[privacy@dbflux.dev](mailto:privacy@dbflux.dev) o usa
 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)
 en su lugar.
 

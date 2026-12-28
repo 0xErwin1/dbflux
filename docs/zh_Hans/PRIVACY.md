@@ -299,7 +299,7 @@ DBFlux 没有专门的备份/恢复命令，但由于所有内容都在同一个
 
 ### 删除数据
 
-报告中不包含任何可以识别个人的信息，因此无法针对某位访客查找记录。如果你认为某份报告携带了不应携带的内容，请通过 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new) 私下报告，而不要提交公开 issue。受影响的数据会从存储以及包含它的备份中删除。
+报告中不包含任何可以识别个人的信息，因此无法针对某位访客查找记录。如果你认为某份报告携带了不应携带的内容，请发送邮件至 [privacy@dbflux.dev](mailto:privacy@dbflux.dev)，或通过 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new) 私下报告，而不要提交公开 issue。受影响的数据会从存储以及包含它的备份中删除。
 
 ## 基础设施提供方
 
@@ -310,6 +310,7 @@ DBFlux 没有专门的备份/恢复命令，但由于所有内容都在同一个
 | Cloudflare | 托管网站、文档，以及位于 `mcp.dbflux.dev` 的文档 MCP 端点。运行转发使用情况报告的 Worker，并在 R2 中存放这些报告的加密备份。 | 发往这些主机的每一个 HTTP 请求，包括 IP 地址与用户代理（User Agent）—— 这与任何主机托管方一样；以及转发过程中使用情况报告的内容。Cloudflare 会向项目提供汇总的流量统计，但不会提供按访客的记录，项目也没有启用任何会这样做的功能。在 R2 中它只保存加密备份。 |
 | OVHcloud | 托管存放网站使用情况报告的服务器，位于欧盟的数据中心。 | 作为报告所在机器的运营方，可以看到已存储的报告。它永远不会收到访客的 IP 地址或 User-Agent，因为报告到达服务器时已不包含这些信息。它与应用程序无关。 |
 | Google Search Console | 报告网站在 Google 搜索结果中的呈现情况。 | 只有 Google 爬虫与搜索结果本来就知道的信息。任何页面都不会加载来自 Google 的脚本。 |
+| Fastmail | 托管 `dbflux.dev` 电子邮件地址对应的邮箱。 | 你主动发送到这些地址的邮件，包括你的邮箱地址。它与应用程序和网站均无关联。 |
 
 Cloudflare 自身对请求数据的处理方式，见 [Cloudflare 隐私政策](https://www.cloudflare.com/privacypolicy/)。
 
@@ -327,7 +328,7 @@ issue、拉取请求、讨论与发布版本下载都在 GitHub 上。你在那�
 
 ## 联系方式
 
-如有疑问，请在本仓库提交 issue，标题加上 `[privacy]` 前缀。如需报告不应公开的数据，请改用 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)。
+如有疑问，请在本仓库提交 issue，标题加上 `[privacy]` 前缀。如涉及不应公开的内容，请改为发送邮件至 [privacy@dbflux.dev](mailto:privacy@dbflux.dev)，或使用 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)。
 
 ## 相关文档
 
