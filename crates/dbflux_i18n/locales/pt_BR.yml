@@ -4709,6 +4709,7 @@ login:
     closing: Autenticação concluída com sucesso. Fechando esta janela…
   body:
     sign_in_prompt: 'Entre com %{provider} para abrir %{profile}.'
+    sign_in_prompt_machine: 'Entre com %{provider} para abrir %{profile} em %{machine}.'
     waiting: Aguardando o navegador
     code_hint: código exibido no navegador
     browser_open_failed: "Não foi possível abrir o navegador automaticamente. Abra a URL manualmente. (%{error}; falha na alternativa: %{fallback_error})"
@@ -4716,6 +4717,12 @@ login:
     timed_out: O login expirou após 5 minutos
     no_url: Nenhuma URL de login está disponível para este provedor.
     no_url_provided: A URL de login não foi fornecida pelo provedor
+    aws_cli_missing: 'A CLI da AWS não está instalada em %{machine}.'
+    denied: 'O login foi recusado no navegador.'
+    expired: 'O código de login expirou antes de ser aprovado.'
+    ended: '%{machine} encerrou o login antes de terminar.'
+    link_lost: 'O link com %{machine} foi perdido durante o login.'
+    untrusted_url: '%{machine} enviou um endereço de login que não é da AWS.'
 machines:
   copy:
     travel:

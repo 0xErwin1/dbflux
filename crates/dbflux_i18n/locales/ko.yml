@@ -4772,6 +4772,7 @@ login:
     closing: 인증에 성공했습니다. 이 대화 상자를 닫는 중…
   body:
     sign_in_prompt: '%{provider}(으)로 로그인하여 %{profile}을(를) 여세요.'
+    sign_in_prompt_machine: '%{machine}의 %{profile}을(를) 열려면 %{provider}(으)로 로그인하세요.'
     waiting: 브라우저를 기다리는 중
     code_hint: 브라우저에 표시되는 코드
     browser_open_failed: "브라우저를 자동으로 열 수 없습니다. URL을 직접 열어 주세요. (%{error}; 대체 방법 실패: %{fallback_error})"
@@ -4779,6 +4780,12 @@ login:
     timed_out: 5분 후 로그인 시간이 초과되었습니다.
     no_url: 이 공급자에 사용할 수 있는 로그인 URL이 없습니다.
     no_url_provided: 공급자가 로그인 URL을 제공하지 않았습니다.
+    aws_cli_missing: '%{machine}에 AWS CLI가 설치되어 있지 않습니다.'
+    denied: '브라우저에서 로그인이 거부되었습니다.'
+    expired: '로그인 코드가 승인되기 전에 만료되었습니다.'
+    ended: '%{machine}에서 로그인이 끝나기 전에 중단했습니다.'
+    link_lost: '로그인하는 동안 %{machine}와의 연결이 끊어졌습니다.'
+    untrusted_url: '%{machine}에서 AWS가 아닌 로그인 주소를 보냈습니다.'
 modals:
   close: 닫기
   active_query:

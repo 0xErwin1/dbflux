@@ -19,6 +19,7 @@ use dbflux_machine_link::{
     EnrollmentError, LinkError, LinksError, MachineLink, MachineLinks, MachineRecord, NewMachine,
     Noticed, PendingEnrollment,
 };
+pub use sign_in::{SignInAudit, SignInFailure, SignInProgress, SignInRun, SignInWait};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -27,6 +28,7 @@ mod audit_notices;
 mod confirmations;
 mod health;
 mod remote;
+mod sign_in;
 mod transport;
 mod usage;
 
@@ -113,6 +115,7 @@ pub struct MachinesHost {
     lifecycle: Mutex<()>,
     servers: Arc<ServerTracker>,
     started: std::time::Instant,
+    sign_ins: sign_in::SignIns,
 }
 
 impl MachinesHost {
@@ -147,6 +150,7 @@ impl MachinesHost {
             lifecycle: Mutex::new(()),
             servers: Arc::new(ServerTracker::default()),
             started: std::time::Instant::now(),
+            sign_ins: Default::default(),
         })
     }
 

@@ -3012,6 +3012,11 @@ impl Workspace {
             cx.new(|cx| pipeline::PipelineProgress::new(profile_id, profile_name, watcher, cx));
 
         let pipeline_profile_name = progress.read(cx).profile_name().to_string();
+        let machine = self
+            .app_state
+            .read(cx)
+            .remote_profile(profile_id)
+            .map(|entry| entry.machine_name.clone());
 
         let subscription = cx.subscribe_in(
             &progress,
@@ -3020,6 +3025,7 @@ impl Workspace {
                 match event {
                     pipeline::PipelineProgressEvent::StateChanged(state) => {
                         this.login_modal.update(cx, |modal, cx| {
+                            modal.set_machine(machine.clone());
                             modal.apply_pipeline_state(&pipeline_profile_name, state, window, cx);
                         });
                     }
@@ -3056,6 +3062,7 @@ impl Workspace {
                             });
                         } else {
                             this.login_modal.update(cx, |modal, cx| {
+                                modal.set_machine(machine.clone());
                                 modal.apply_pipeline_state(
                                     &pipeline_profile_name,
                                     last_state,
@@ -3090,6 +3097,7 @@ impl Workspace {
 
         let profile_id = progress.read(cx).profile_id();
         self.app_state.update(cx, |state, cx| {
+            state.dismiss_machine_sign_in(profile_id);
             state.cancel_running_connect_tasks_for_profile(profile_id);
             cx.emit(AppStateChanged);
         });

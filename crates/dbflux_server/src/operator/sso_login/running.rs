@@ -231,7 +231,13 @@ impl OperatorServer {
         auth_profile: &str,
     ) -> Result<Waiting, ChannelError> {
         require_capabilities(features)?;
-        let profile = self.sso_auth_profile(auth_profile).await?;
+        let mut found = self.sso_auth_profile(auth_profile).await;
+        if matches!(&found, Err(error) if error.code == error_code::UNKNOWN_PROFILE) {
+            // It may be in the AWS config since the daemon last read it.
+            self.state.refresh_reflected_auth_profiles().await;
+            found = self.sso_auth_profile(auth_profile).await;
+        }
+        let profile = found?;
         let name = dbflux_aws::aws_profile_name(&profile).ok_or_else(|| {
             ChannelError::new(
                 error_code::INVALID_PROFILE,

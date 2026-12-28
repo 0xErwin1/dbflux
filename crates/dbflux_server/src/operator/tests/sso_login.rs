@@ -948,6 +948,24 @@ async fn a_peer_that_did_not_declare_the_capabilities_starts_nothing() {
 }
 
 #[tokio::test]
+async fn a_profile_added_to_the_aws_config_can_be_signed_in_without_a_restart() {
+    let Some(home) =
+        isolated("a_profile_added_to_the_aws_config_can_be_signed_in_without_a_restart")
+    else {
+        return;
+    };
+    install(&home, NO_URL_AWS);
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    let added = CONFIG.replacen("[profile team]", "[profile added]", 1);
+    std::fs::write(home.join(".aws/config"), added).expect("the new config");
+
+    let reply = peer.call(start_op("added")).await;
+
+    assert_eq!(reply["type"], "sso_login_signed_in", "{reply}");
+}
+
+#[tokio::test]
 async fn an_unlisted_profile_or_a_refused_environment_starts_nothing() {
     let Some(home) = isolated_with(
         "an_unlisted_profile_or_a_refused_environment_starts_nothing",

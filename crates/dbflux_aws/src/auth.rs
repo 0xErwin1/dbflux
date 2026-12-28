@@ -2046,7 +2046,10 @@ fn sso_source<'a>(
         if visited.len() > 1 && has("aws_access_key_id") && has("aws_secret_access_key") {
             return None;
         }
-        match profile.get("source_profile").filter(|_| has("role_arn")) {
+        // Either one comes before SSO, and keeps a role from a source profile.
+        let earlier = has("credential_source") || has("web_identity_token_file");
+        let chains = has("role_arn") && !earlier;
+        match profile.get("source_profile").filter(|_| chains) {
             Some(source) if source != name => {
                 if visited.contains(&source) {
                     return None;
@@ -2054,7 +2057,6 @@ fn sso_source<'a>(
                 visited.push(source);
             }
             _ => {
-                let earlier = has("credential_source") || has("web_identity_token_file");
                 let sso = has("sso_session") || has("sso_start_url");
                 return (sso && !earlier).then_some(name);
             }
@@ -5647,6 +5649,14 @@ sso_region = us-east-1
         // Without a role the SDK never looks at the source profile.
         let no_role = format!("[profile admin]\nsource_profile = team\n{team}");
         assert_eq!(sso_source_of(&no_role, "admin"), None);
+
+        for other in [
+            "web_identity_token_file = /fake",
+            "credential_source = Environment",
+        ] {
+            let not_chained = format!("{}{other}\n{team}", role("admin", "team"));
+            assert_eq!(sso_source_of(&not_chained, "admin"), None, "{other}");
+        }
 
         let with_keys = format!("{}{team}{keys}", role("admin", "team"));
         assert_eq!(sso_source_of(&with_keys, "admin"), None);

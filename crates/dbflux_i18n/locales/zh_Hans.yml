@@ -4772,6 +4772,7 @@ login:
     closing: 认证成功。正在关闭此对话框…
   body:
     sign_in_prompt: "使用 %{provider} 登录以打开 %{profile}。"
+    sign_in_prompt_machine: '使用 %{provider} 登录以打开 %{machine} 上的 %{profile}。'
     waiting: 正在等待浏览器
     code_hint: 浏览器中显示的代码
     browser_open_failed: "无法自动打开浏览器。请手动打开该 URL。（%{error}；回退失败：%{fallback_error}）"
@@ -4779,6 +4780,12 @@ login:
     timed_out: 登录在 5 分钟后超时
     no_url: 此提供程序没有可用的登录 URL。
     no_url_provided: 提供程序未提供登录 URL
+    aws_cli_missing: '%{machine} 上未安装 AWS CLI。'
+    denied: '浏览器中拒绝了此次登录。'
+    expired: '登录代码在批准前已过期。'
+    ended: '%{machine} 在登录完成前将其结束。'
+    link_lost: '登录期间与 %{machine} 的链接已断开。'
+    untrusted_url: '%{machine} 发送的登录地址不是 AWS 地址。'
 modals:
   close: 关闭
   active_query:

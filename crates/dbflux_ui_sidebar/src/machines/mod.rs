@@ -8,7 +8,7 @@ mod panel;
 mod pin_dialog;
 mod profile_admin;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 pub(crate) mod tree;
 mod unlink_dialog;
 mod unlock_dialog;

@@ -811,8 +811,17 @@ A client that did not declare the capability and sends the field gets
 
 An operator can sign the daemon in to AWS SSO from their own computer: the daemon
 runs `aws sso login --no-browser --use-device-code` and hands back the address and
-code to open in a browser. The AWS CLI (`aws`) has to be on the daemon's `PATH`.
-The desktop has no dialog for this yet; these are the operator protocol operations.
+code to open in a browser. The server needs the AWS CLI (`aws`) on the daemon's
+`PATH`.
+
+On the desktop, connect to the machine's connection. When the server needs a login,
+the sign-in dialog opens with the address and code: choose **Open browser** and
+approve the request. The connection then opens by itself. Connections that need the
+same login wait on one. **Cancel** ends the wait of the connections behind that
+dialog. The login on the server ends too, unless another of your connections still
+waits for it.
+
+The desktop uses these operator protocol operations.
 
 **The token stays on the server**, in `~/.aws/sso/cache` of the daemon's user. It
 gives access to every AWS account and role you have in that SSO session, not only
@@ -2102,8 +2111,6 @@ crate is the core of that link: the machine records, the pinned host key, the `s
 bridge and one supervised connection per machine. It has no window code; the
 sidebar section and dialogs described in "In the sidebar" below sit on top of it, and
 "Querying through a link" describes the connections a machine's profiles become.
-Copying a connection to a machine, unlocking its secrets and its approvals are not in
-the desktop yet.
 
 ### In the sidebar
 
