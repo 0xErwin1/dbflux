@@ -808,9 +808,9 @@ const OTHER_FILES: [&str; 8] = [
     "before-sync-dbflux-2026-01-02-x.db",
     "keep.db",
     "notes-before-sync-dbflux-2026-01-02.db",
-    // Of the database of another release channel, which shares the directory.
-    "before-sync-dbflux-nightly-2026-01-02.db",
-    ".before-sync-dbflux-nightly-2026-01-02.db.0b0e0d5e-7a0c-4a53-9a55-3a2a5f9b4c1e.partial",
+    // Of another database in the same directory, as each release channel has.
+    "before-sync-dbflux-other-2026-01-02.db",
+    ".before-sync-dbflux-other-2026-01-02.db.0b0e0d5e-7a0c-4a53-9a55-3a2a5f9b4c1e.partial",
     // With no database in its name, so whose it is is not known.
     "before-sync-2026-01-02.db",
 ];
