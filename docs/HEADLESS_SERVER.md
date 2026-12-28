@@ -2393,17 +2393,15 @@ A connection of a machine has **Replace secret…** and **Remove from machine…
 row menu, connected or not, when the machine advertises `profile_admin`. Both open a
 dialog that first asks the machine what the operation touches (`profile_impact`).
 
-**Remove from machine…** lists what is removed on the machine (the connection, its
-stored secrets, the inline tunnel only it uses), what is not touched (the database,
-other connections, any copy on this computer, audit rows already written) and what it
-affects: pending approvals (they refuse the removal, and the refusal lists them with
-**Open approvals**), the agents bound by policy (their next call is refused; the policy
-is not edited), the audit row, and that it cannot be undone from here. A production
-connection also asks for its name: the button stays off until what is typed is exactly
-the name, and the machine checks it again. The request keeps running if the dialog is
-closed; the row is dimmed with "removing" until the machine answers, the result is a
-notification, and the row leaves the tree when the machine confirms. Every other
-connection of the machine's list reloads when any desktop removes one.
+**Remove from machine…** is the delete-connection dialog, naming the machine. It adds
+the pending approvals (they refuse the removal, and the refusal lists them with
+**Open approvals**) and the agents bound by policy (their next call is refused; the policy
+is not edited), only when there are any. A production connection also asks for its name:
+the button stays off until what is typed is exactly the name, and the machine checks it
+again. The request keeps running if the dialog is closed; the row is dimmed with
+"removing" until the machine answers, the result is a notification, and the row leaves
+the tree when the machine confirms. Every other connection of the machine's list reloads
+when any desktop removes one.
 
 **Replace secret…** lists the five kinds with what each belongs to and whether the
 machine stores it, never a value, and offers the ones the connection carries. The value

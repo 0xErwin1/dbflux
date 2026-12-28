@@ -21,7 +21,8 @@ pub use active_query::{
 pub use cell_editor::{CellEditorClosedEvent, CellEditorModal, CellEditorSaveEvent};
 pub use confirm::{ConfirmOutcome, ConfirmRequest, ModalConfirm};
 pub use delete_connection::{
-    DeleteConnectionOutcome, DeleteConnectionRequest, ModalDeleteConnection,
+    DeleteConnectionOutcome, DeleteConnectionRequest, ModalDeleteConnection, delete_body,
+    delete_footer, delete_modal, delete_note,
 };
 pub use document_preview::{
     DOC_INDEX_NEW, DocumentPreviewClosedEvent, DocumentPreviewModal, DocumentPreviewSaveEvent,

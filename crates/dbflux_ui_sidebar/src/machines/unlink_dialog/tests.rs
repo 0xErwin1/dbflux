@@ -151,20 +151,9 @@ fn the_confirmation_and_the_failure_have_a_keyboard_path_for_each_button(cx: &mu
 fn every_text_of_the_unlink_dialog_exists_in_every_shipped_locale() {
     let keys = [
         "machines.unlink.title",
-        "machines.unlink.intro",
-        "machines.unlink.removed_title",
-        "machines.unlink.removed_record",
-        "machines.unlink.removed_pin",
-        "machines.unlink.kept_title",
-        "machines.unlink.kept",
-        "machines.unlink.note_title",
-        "machines.unlink.note_body",
-        "machines.unlink.cancel",
+        "machines.unlink.warning",
         "machines.unlink.confirm",
-        "machines.unlink.failed_title",
-        "machines.unlink.failed_body",
         "machines.unlink.failed_banner",
-        "machines.unlink.keyring_note",
         "machines.unlink.close",
         "machines.unlink.retry",
     ];
