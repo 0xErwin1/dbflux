@@ -1905,3 +1905,32 @@ fn snippets_that_are_not_synced_change_as_before(cx: &mut TestAppContext) {
     assert!(gated.asks_to_delete());
     gated.click("new-snippet");
 }
+
+#[gpui::test]
+fn the_help_of_the_read_only_line_is_reached_by_the_keyboard(cx: &mut TestAppContext) {
+    use crate::settings::form_section::FormSection;
+    use crate::settings::section_trait::SettingsSection;
+
+    let mut gated = gated(cx, true);
+    gated.gate(Some(GateReason::Offline));
+    let section = gated.harness.section.clone();
+
+    gated.window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section.focus_in(window, cx);
+            section.enter_form(window, cx);
+            for key in ["k", "enter"] {
+                let event = gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).expect("keystroke"),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                section.handle_key_event(&event, window, cx);
+            }
+        });
+    });
+    gated.window.update(|window, _| window.refresh());
+    gated.window.run_until_parked();
+
+    assert!(gated.drawn("snippet-read-only-help-help-body".to_owned()));
+}

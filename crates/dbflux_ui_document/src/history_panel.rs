@@ -758,6 +758,7 @@ impl HistoryPanel {
             "history-read-only-help",
             self.read_only_help.clone(),
             self.read_only_reason(cx)?,
+            false,
         )?;
 
         Some(
@@ -1927,6 +1928,61 @@ mod panel_tests {
         fn writes(&self) -> Vec<String> {
             self.rig.store.borrow().writes.clone()
         }
+    }
+
+    /// The clickable elements of the panel of saved queries under a closed
+    /// gate.
+    const READ_ONLY_PANEL: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
+        dbflux_ui_base::keyboard_coverage::SurfaceRegistry {
+            name: "history panel, read only",
+            contexts: &[dbflux_app::keymap::ContextId::HistoryModal],
+            entries: &[
+                (
+                    "history-read-only-help",
+                    dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+                ),
+                (
+                    "history-favorite-*",
+                    dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(
+                        dbflux_app::keymap::Command::ToggleFavorite,
+                    ),
+                ),
+                (
+                    "history-search-toggle",
+                    dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(
+                        dbflux_app::keymap::Command::FocusSearch,
+                    ),
+                ),
+                (
+                    "saved-query-*",
+                    dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(
+                        dbflux_app::keymap::Command::Execute,
+                    ),
+                ),
+                (
+                    "seg-ctl-item-*",
+                    dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(
+                        dbflux_app::keymap::Command::NextPanelTab,
+                    ),
+                ),
+            ],
+        };
+
+    #[gpui::test]
+    fn the_read_only_panel_is_covered(cx: &mut TestAppContext) {
+        let mut gated = gated(cx, true);
+        let capture = dbflux_ui_base::keyboard_coverage::FrameCapture::observe(gated.rig.window);
+        gated.gate(Some(GateReason::Offline));
+        gated.rig.window.update(|window, _| window.refresh());
+        gated.rig.window.run_until_parked();
+
+        let covered = dbflux_ui_base::keyboard_coverage::Coverage::new(READ_ONLY_PANEL)
+            .assert_covered(&capture.frame(gated.rig.window));
+
+        assert!(
+            covered.iter().any(|id| id == "history-read-only-help"),
+            "{covered:?}"
+        );
     }
 
     #[gpui::test]

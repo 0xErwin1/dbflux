@@ -13,8 +13,8 @@ use gpui_component::ActiveTheme;
 
 use super::super::FlowDialog;
 use super::super::screen::ReviewForm;
-use super::totals;
 use crate::settings::sync_section::SyncSection;
+use dbflux_ui_base::sync::first_sync_totals;
 
 const RESULT_COLUMNS: [f32; 1] = [96.0];
 const CONFLICT_COLUMNS: [f32; 3] = [170.0, 170.0, 200.0];
@@ -114,7 +114,7 @@ fn difference_cells(difference: &Difference, cx: &App) -> Vec<AnyElement> {
 
 impl FlowDialog {
     fn result_table(&self, view: &PreviewView, cx: &App) -> Div {
-        let [here, account, conflicts] = totals(view);
+        let [here, account, conflicts] = first_sync_totals(view);
         let equal: usize = view.kinds.iter().map(|(_, counts)| counts.equal).sum();
         let count = |value: usize| Text::body(value.to_string()).into_any_element();
         let row = |label: AnyElement, value: AnyElement| {

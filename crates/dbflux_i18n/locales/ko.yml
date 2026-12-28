@@ -7870,6 +7870,8 @@ sync:
     keys_not_opened: "이 기기에 일부 키가 없습니다. 그 키로 보호되는 항목은 열 수 없습니다."
   toast:
     conflict: "%{name}이(가) 두 기기에서 편집되었습니다. 둘 다 보관합니다"
+    back: "%{name}이(가) 돌아왔습니다. 다른 기기에서 변경되었습니다"
+    kept: "%{name}은(는) 다른 기기에서 삭제되었지만 여기에는 남습니다"
     prefix: "%{name}의 접두사 %{from}은(는) 이제 %{to}입니다"
     prefix_unnamed: "접두사 %{from}은(는) 이제 %{to}입니다"
     more: "%{toast} (외 %{count}건)"

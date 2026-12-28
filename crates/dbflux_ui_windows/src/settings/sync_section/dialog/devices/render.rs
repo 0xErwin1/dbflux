@@ -159,6 +159,7 @@ impl FlowDialog {
         let server = Input::new(server)
             .id("sync-server")
             .aria_label(dbflux_i18n::t!("sync.dialog.server"))
+            .disabled(self.is_busy())
             .prefix(Icon::new(AppIcon::Server).size(ui(14.0)))
             .error(server_error)
             .ringed_errors()
@@ -166,6 +167,7 @@ impl FlowDialog {
         let name = Input::new(name)
             .id("sync-name")
             .aria_label(dbflux_i18n::t!("sync.dialog.device_name"))
+            .disabled(self.is_busy())
             .error(name_error)
             .ringed_errors()
             .caption_icon(AppIcon::CircleAlert);
@@ -186,6 +188,7 @@ impl FlowDialog {
             .id("sync-code-input")
             .aria_label(dbflux_i18n::t!("sync.dialog.code_label"))
             .secret(true)
+            .disabled(self.is_busy())
             .error(error)
             .ringed_errors()
             .caption_icon(AppIcon::CircleAlert);

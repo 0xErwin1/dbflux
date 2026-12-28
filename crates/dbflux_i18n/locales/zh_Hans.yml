@@ -7869,6 +7869,8 @@ sync:
     keys_not_opened: "本设备缺少部分密钥：它们保护的内容无法打开。"
   toast:
     conflict: "%{name} 在两台设备上被编辑过：两者都已保留"
+    back: "%{name} 已恢复：它在另一台设备上被修改过"
+    kept: "%{name} 在另一台设备上已删除，但保留在此设备上"
     prefix: "%{name} 的前缀 %{from} 现在是 %{to}"
     prefix_unnamed: "前缀 %{from} 现在是 %{to}"
     more: "%{toast}（另有 %{count} 项）"

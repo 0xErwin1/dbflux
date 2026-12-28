@@ -387,6 +387,7 @@ impl SnippetsSection {
                 "snippet-read-only-help",
                 self.read_only_help.clone(),
                 reason,
+                self.is_cursor_on(SnippetFormField::ReadOnlyHelp),
             )
         });
 

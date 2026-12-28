@@ -1,6 +1,6 @@
 use gpui::{
     Context, Font, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, TestAppContext, VisualTestContext, Window, div, font,
+    Styled as _, TestAppContext, VisualTestContext, Window, div, font, px,
 };
 
 use super::{BannerBlock, BannerVariant, BodySegment, TitleLook, segment_runs, title_style};
@@ -219,4 +219,36 @@ fn only_a_centred_banner_is_compact_with_its_icon_in_the_middle(cx: &mut TestApp
         off(loose_icon, loose) > gpui::px(5.0),
         "the others keep theirs"
     );
+}
+
+struct LongTitle;
+
+impl Render for LongTitle {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(240.)).child(
+            div().debug_selector(|| "long".to_string()).child(
+                BannerBlock::new(
+                    BannerVariant::Warning,
+                    "Offline: your saved queries and snippets cannot be changed until the server answers",
+                )
+                .with_title_adornment(
+                    div()
+                        .debug_selector(|| "long-mark".to_string())
+                        .size(px(14.)),
+                ),
+            ),
+        )
+    }
+}
+
+#[gpui::test]
+fn a_long_title_wraps_before_its_adornment(cx: &mut TestAppContext) {
+    open(cx);
+    let (_view, window) = cx.add_window_view(|_, _| LongTitle);
+    window.run_until_parked();
+
+    let banner = window.debug_bounds("long").expect("banner");
+    let mark = window.debug_bounds("long-mark").expect("the adornment");
+
+    assert!(mark.right() <= banner.right(), "{mark:?} in {banner:?}");
 }

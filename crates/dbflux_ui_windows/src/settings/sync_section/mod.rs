@@ -1,18 +1,17 @@
 //! Settings › Sync: what the worker says, and the requests that need no dialog.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::rc::Rc;
 
 use dbflux_app::keymap::Modifiers;
-use dbflux_app::sync::worker::{
-    Answer, FlowKind, Reason, Refused, Request, RequestId, Status, SyncState,
-};
+use dbflux_app::sync::worker::{FlowKind, Request, Status, SyncState, WorkerGone};
 use dbflux_components::composites::PopoverState;
 use dbflux_core::chrono::Local;
 use dbflux_storage::SyncCollection;
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
 use dbflux_ui_base::sync::{
-    self, KindState, SectionView, SyncAction, SyncDialog, SyncHandle, SyncNews, ViewInput, Waiting,
+    self, IfItFails, KindState, SectionView, SyncAction, SyncDialog, SyncHandle, ViewInput, Waiting,
 };
 use dbflux_ui_base::sync::{AccountNotice, KeyringError};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -65,13 +64,11 @@ pub(super) struct SyncSection {
     needs_keyring: Option<KeyringError>,
     /// What the last dialog was opened from, which the cursor follows.
     opener: Option<SyncItem>,
-    /// Requests of this section with no answer yet.
-    asked: BTreeSet<RequestId>,
-    /// Requests of a dialog that closed before their answer, with what their
-    /// failure says.
-    left: BTreeMap<RequestId, String>,
-    /// What is being discarded, which is not asked twice.
-    discarding: BTreeMap<RequestId, FlowKind>,
+    scroll: ScrollHandle,
+    /// The scrolling area as it was last drawn.
+    viewport: Rc<Cell<Bounds<Pixels>>>,
+    /// The cursor moved: the stop it is on is scrolled into view when drawn.
+    reveal: Rc<Cell<bool>>,
     content_focused: bool,
     cursor: usize,
     /// The stops as they were last drawn.
@@ -90,18 +87,15 @@ impl SyncSection {
         let sync = sync::handle(cx);
         let subscriptions = sync
             .iter()
-            .flat_map(|sync| {
-                [
-                    cx.observe_in(sync, window, |this, _, window, cx| {
-                        this.joined &= this.state(cx).account.is_none();
-                        this.needs_keyring = this
-                            .needs_keyring
-                            .filter(|_| this.state(cx).account.is_none());
-                        this.review_if_due(window, cx);
-                        cx.notify();
-                    }),
-                    cx.subscribe(sync, |this, _, news: &SyncNews, cx| this.hear(news, cx)),
-                ]
+            .map(|sync| {
+                cx.observe_in(sync, window, |this, _, window, cx| {
+                    this.joined &= this.state(cx).account.is_none();
+                    this.needs_keyring = this
+                        .needs_keyring
+                        .filter(|_| this.state(cx).account.is_none());
+                    this.review_if_due(window, cx);
+                    cx.notify();
+                })
             })
             .collect();
 
@@ -117,9 +111,9 @@ impl SyncSection {
             joined: false,
             opener: None,
             needs_keyring: None,
-            asked: BTreeSet::new(),
-            left: BTreeMap::new(),
-            discarding: BTreeMap::new(),
+            scroll: ScrollHandle::new(),
+            viewport: Rc::default(),
+            reveal: Rc::default(),
             content_focused: false,
             cursor: 0,
             stops: Vec::new(),
@@ -140,35 +134,6 @@ impl SyncSection {
             .into_iter()
             .filter(|told| !matches!(told, Waiting::Account(AccountNotice::Revoked { .. })))
             .collect()
-    }
-
-    fn hear(&mut self, news: &SyncNews, cx: &mut Context<Self>) {
-        let SyncNews::Answer(id, answer) = news else {
-            return;
-        };
-
-        if self.discarding.remove(id).is_some() {
-            cx.notify();
-        }
-        if let Some(line) = self.left.remove(id) {
-            // Without an account there was nothing to turn off.
-            if !matches!(answer, Answer::Done | Answer::Refused(Refused::NoAccount)) {
-                log::warn!("sync: a request of a closed dialog ended with {answer:?}");
-                report_line(line, cx);
-            }
-            return;
-        }
-        if !self.asked.remove(id) || *answer == Answer::Done {
-            return;
-        }
-        log::warn!("sync: a request of the settings ended with {answer:?}");
-        match answer {
-            // Discarding a revocation that the server may have already.
-            Answer::Failed(Reason::StillRevoking) => {
-                report_line(dbflux_i18n::t!("sync.dialog.revoke_still"), cx);
-            }
-            _ => report_failure(cx),
-        }
     }
 
     fn state(&self, cx: &App) -> SyncState {
@@ -378,10 +343,6 @@ impl SyncSection {
             cx.notify();
             return;
         }
-        if let DialogEvent::LeftPending(request, line) = event {
-            self.left.insert(*request, line.clone());
-            return;
-        }
         if let DialogEvent::NoKeyring(error) = event {
             self.needs_keyring = Some(*error);
             return;
@@ -412,38 +373,47 @@ impl SyncSection {
         }
     }
 
-    fn send(&mut self, request: Request, cx: &mut Context<Self>) -> Option<RequestId> {
-        let sync = self.sync.as_ref()?;
+    fn send(&mut self, request: Request, discards: Option<FlowKind>, cx: &mut Context<Self>) {
+        let Some(sync) = self.sync.clone() else {
+            return;
+        };
 
-        match sync.update(cx, |sync, _| sync.send(request)) {
-            Ok(id) => {
-                self.asked.insert(id);
-                Some(id)
-            }
-            Err(error) => {
-                log::warn!("sync: {error}");
-                report_failure(cx);
-                None
-            }
+        let sent = sync.update(cx, |sync, _| {
+            let id = sync.send(request)?;
+            let told = IfItFails {
+                line: dbflux_i18n::t!("sync.state.server_error"),
+                no_account_is_fine: false,
+                discards,
+            };
+            sync.tell_if_it_fails(id, told);
+
+            Ok::<(), WorkerGone>(())
+        });
+        if let Err(error) = sent {
+            log::warn!("sync: {error}");
+            report_failure(cx);
         }
     }
 
-    fn is_discarding(&self, action: SyncAction) -> bool {
+    fn is_discarding(&self, action: SyncAction, cx: &App) -> bool {
         let kind = match action {
             SyncAction::Discard(kind) => kind,
             SyncAction::CloseApproval => FlowKind::Approval,
             _ => return false,
         };
 
-        self.discarding.values().any(|held| *held == kind)
+        self.sync
+            .as_ref()
+            .is_some_and(|sync| sync.read(cx).is_discarding(kind))
     }
 
     fn discard(&mut self, kind: FlowKind, cx: &mut Context<Self>) {
-        if self.discarding.values().any(|held| *held == kind) {
-            return;
-        }
-        if let Some(id) = self.send(Request::Discard(kind), cx) {
-            self.discarding.insert(id, kind);
+        let discarding = self
+            .sync
+            .as_ref()
+            .is_some_and(|sync| sync.read(cx).is_discarding(kind));
+        if !discarding {
+            self.send(Request::Discard(kind), Some(kind), cx);
             cx.notify();
         }
     }
@@ -458,7 +428,7 @@ impl SyncSection {
             }
             SyncAction::ChangeWords(_) => self.open_dialog(SyncDialog::ChangeWords, window, cx),
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => {
-                self.send(Request::SyncNow, cx);
+                self.send(Request::SyncNow, None, cx);
             }
             SyncAction::Review => {
                 self.review_due = false;
@@ -486,8 +456,8 @@ impl SyncSection {
                             .any(|(other, places)| other != banner && places.contains(at));
                         if elsewhere {
                             sync.close_line(notice.clone(), line.clone());
-                        } else {
-                            sync.dismiss(notice);
+                        } else if let Err(error) = sync.dismiss(notice) {
+                            log::warn!("sync: {error}");
                         }
                     }
                     cx.notify();
@@ -545,6 +515,7 @@ impl SyncSection {
         let count = Self::items(&self.view(&state, cx), &state).len();
 
         self.opener = None;
+        self.reveal.set(true);
         self.cursor = if forward {
             (self.cursor + 1).min(count.saturating_sub(1))
         } else {

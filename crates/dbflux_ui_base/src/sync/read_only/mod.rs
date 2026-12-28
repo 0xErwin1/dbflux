@@ -18,10 +18,10 @@ mod tests;
 
 /// The sync gate, narrowed to the kinds the database tracks.
 pub struct SyncReadOnly {
+    app_state: Entity<AppStateEntity>,
     gate: SyncGate,
     tracked: Vec<SyncCollection>,
-    /// Opened once and read off the interface thread. `None` if it did not
-    /// open.
+    /// Read off the interface thread. `None` until it opens.
     tracking: Option<Arc<Mutex<ChangeTracking>>>,
     /// What the worker last said of each kind: it starts and stops tracking
     /// one without moving the gate.
@@ -40,7 +40,22 @@ impl SyncReadOnly {
             .filter(|_| self.tracked.contains(&kind))
     }
 
+    fn open_tracking(&mut self, cx: &App) {
+        if self.tracking.is_some() {
+            return;
+        }
+        self.tracking = self
+            .app_state
+            .read(cx)
+            .storage_runtime()
+            .change_tracking()
+            .inspect_err(|error| log::warn!("sync: the synced kinds cannot be read: {error}"))
+            .ok()
+            .map(|tracking| Arc::new(Mutex::new(tracking)));
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.open_tracking(cx);
         let Some(tracking) = self.tracking.clone() else {
             return;
         };
@@ -95,13 +110,7 @@ pub fn read_only(app_state: &Entity<AppStateEntity>, cx: &mut App) -> Entity<Syn
         return watcher.0.clone();
     }
 
-    let runtime = app_state.read(cx).storage_runtime();
-    let gate = runtime.sync_gate();
-    let tracking = runtime
-        .change_tracking()
-        .inspect_err(|error| log::warn!("sync: the synced kinds cannot be read: {error}"))
-        .ok()
-        .map(|tracking| Arc::new(Mutex::new(tracking)));
+    let gate = app_state.read(cx).storage_runtime().sync_gate();
     let (sender, mut changes) = mpsc::unbounded();
     gate.watch(move || {
         // The application is quitting if nobody receives.
@@ -117,9 +126,10 @@ pub fn read_only(app_state: &Entity<AppStateEntity>, cx: &mut App) -> Entity<Syn
             .map(|sync| kinds_of(sync.read(cx)))
             .unwrap_or_default();
         let mut watcher = SyncReadOnly {
+            app_state: app_state.clone(),
             gate,
             tracked: Vec::new(),
-            tracking,
+            tracking: None,
             kinds,
             reading: None,
             _sync_changes: sync.map(|sync| {
@@ -174,6 +184,7 @@ pub fn read_only_banner(
     help_id: impl Into<ElementId>,
     help_state: Entity<PopoverState>,
     reason: GateReason,
+    focused: bool,
 ) -> Option<BannerBlock> {
     let line = read_only_line(reason)?;
 
@@ -181,11 +192,14 @@ pub fn read_only_banner(
         BannerBlock::new(BannerVariant::Warning, line)
             .title_look(TitleLook::Accent)
             .id(id)
-            .with_title_adornment(help(
-                help_id,
-                help_state,
-                dbflux_i18n::t!("sync.read_only.help_label"),
-                dbflux_i18n::t!("sync.read_only.help"),
-            )),
+            .with_title_adornment(
+                help(
+                    help_id,
+                    help_state,
+                    dbflux_i18n::t!("sync.read_only.help_label"),
+                    dbflux_i18n::t!("sync.read_only.help"),
+                )
+                .focused(focused),
+            ),
     )
 }

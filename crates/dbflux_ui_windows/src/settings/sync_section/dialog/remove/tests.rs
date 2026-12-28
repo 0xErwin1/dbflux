@@ -599,3 +599,27 @@ fn what_could_not_be_deleted_is_said_as_drawn(cx: &mut TestAppContext) {
         rig.press("escape");
     }
 }
+
+#[gpui::test]
+fn the_keys_that_would_be_lost_are_of_the_device_it_is_about_now(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = revoke_opened(&mut rig, four_devices());
+    rig.flow(flow, revoking_step(&[3, 4]));
+    rig.answer(flow, Answer::Done);
+    rig.click(&format!("sync-also-{}", device(4)));
+    rig.click("sync-primary");
+    let decided = rig.last_id();
+
+    // The first one is revoked, and the next one has keys of its own.
+    let mut left = four_devices();
+    left.devices.retain(|known| known.id != device(2));
+    rig.state(left);
+    rig.flow(flow, FlowStep::LoseKeys(1));
+    rig.answer(decided, Answer::Failed(Reason::KeysNotHeld(1)));
+
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "Only device-4 has some keys: the 24 words will not recover what they protect."
+    );
+}

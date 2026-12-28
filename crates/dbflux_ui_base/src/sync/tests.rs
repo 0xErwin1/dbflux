@@ -650,10 +650,10 @@ fn a_round_tells_one_toast_with_the_number_of_the_rest(cx: &mut TestAppContext) 
 
     tell(
         events,
-        vec![SyncEvent::Notices(vec![
-            conflict("Monthly churn"),
-            conflict("Daily revenue"),
-        ])],
+        vec![
+            SyncEvent::State(named_here("desk-pc")),
+            SyncEvent::Notices(vec![conflict("Monthly churn"), conflict("Daily revenue")]),
+        ],
     );
     until(cx, |cx| toasts(cx).0 == 1);
 
@@ -720,7 +720,8 @@ fn what_is_told_stays_until_it_is_closed_and_is_marked_as_shown(cx: &mut TestApp
     let told = sync.read_with(cx, |sync, _| sync.waiting());
     assert_eq!(told, [Waiting::Account(notice.clone())]);
 
-    sync.update(cx, |sync, _| sync.dismiss(&told[0]));
+    sync.update(cx, |sync, _| sync.dismiss(&told[0]))
+        .expect("sent");
 
     assert!(sync.read_with(cx, |sync, _| sync.waiting()).is_empty());
     sync.read_with(cx, |sync, _| {
@@ -798,11 +799,110 @@ fn a_conflict_of_a_device_with_parentheses_names_the_item(cx: &mut TestAppContex
         copy_name: "Monthly churn (v2) (laptop (work))".to_owned(),
     };
 
-    tell(events, vec![SyncEvent::Notices(vec![notice])]);
+    tell(
+        events,
+        vec![
+            SyncEvent::State(named_here("laptop (work)")),
+            SyncEvent::Notices(vec![notice]),
+        ],
+    );
     until(cx, |cx| toasts(cx).0 == 1);
 
     assert_eq!(
         toasts(cx).1.as_deref(),
         Some("Monthly churn (v2) was edited on two devices: both are kept")
     );
+}
+
+/// The state of a member whose device has the name `name`.
+fn named_here(name: &str) -> SyncState {
+    SyncState {
+        status: Status::UpToDate,
+        devices: vec![DeviceInfo {
+            id: DeviceId::new(uuid::Uuid::from_u128(1)),
+            name: Some(name.to_owned()),
+            added_ms: None,
+            last_seen_ms: None,
+            this_device: true,
+        }],
+        ..SyncState::default()
+    }
+}
+
+/// The toast of one round with `notice`, on a device called `device`.
+fn told_of(cx: &mut TestAppContext, device: &str, notice: dbflux_sync::Notice) -> Option<String> {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let (_sync, events) = listening(cx, &rig);
+    tell(
+        events,
+        vec![
+            SyncEvent::State(named_here(device)),
+            SyncEvent::Notices(vec![notice]),
+        ],
+    );
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    toasts(cx).1
+}
+
+#[gpui::test]
+fn an_item_that_came_back_has_its_toast(cx: &mut TestAppContext) {
+    let notice = dbflux_sync::Notice::Restored {
+        collection: SyncCollection::Snippet,
+        id: "1".to_owned(),
+        name: "Latest orders".to_owned(),
+    };
+
+    assert_eq!(
+        told_of(cx, "desk-pc", notice).as_deref(),
+        Some("Latest orders is back: it was changed on another device")
+    );
+}
+
+#[gpui::test]
+fn an_item_kept_over_a_deletion_has_its_toast(cx: &mut TestAppContext) {
+    let notice = dbflux_sync::Notice::KeptOverDeletion {
+        collection: SyncCollection::Snippet,
+        id: "1".to_owned(),
+        name: "Latest orders".to_owned(),
+    };
+
+    assert_eq!(
+        told_of(cx, "desk-pc", notice).as_deref(),
+        Some("Latest orders was deleted on another device and stays here")
+    );
+}
+
+#[gpui::test]
+fn the_name_of_a_conflict_is_the_copy_without_the_suffix_of_this_device(cx: &mut TestAppContext) {
+    let copy = |name: &str| dbflux_sync::Notice::Conflict {
+        collection: SyncCollection::SavedSqlQuery,
+        id: "1".to_owned(),
+        copy_id: "2".to_owned(),
+        copy_name: name.to_owned(),
+    };
+
+    assert_eq!(
+        told_of(cx, "desk (old", copy("Report (desk (old)")).as_deref(),
+        Some("Report was edited on two devices: both are kept")
+    );
+}
+
+#[gpui::test]
+fn a_notice_that_could_not_be_marked_as_shown_says_so(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    // No worker, as after one that was stopped.
+    let (sync, _events) = listening(cx, &rig);
+    let notice = dbflux_sync_client::Notice::JoinDropped {
+        account_id: None,
+        device_id: DeviceId::new(uuid::Uuid::from_u128(1)),
+    };
+
+    let sent = sync.update(cx, |sync, _| sync.dismiss(&Waiting::Account(notice)));
+
+    assert!(sent.is_err());
 }

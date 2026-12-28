@@ -14,7 +14,7 @@ use dbflux_components::composites::PopoverState;
 use dbflux_components::controls::InputState;
 use dbflux_components::modals::ModalFocus;
 use dbflux_storage::SyncCollection;
-use dbflux_ui_base::sync::{self, DeviceId, KeyringError, SyncHandle, SyncNews, Words};
+use dbflux_ui_base::sync::{self, DeviceId, IfItFails, KeyringError, SyncHandle, SyncNews, Words};
 use gpui::prelude::*;
 use gpui::{App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Subscription, Window};
 use zeroize::Zeroizing;
@@ -75,8 +75,6 @@ pub(super) enum DialogEvent {
     Member,
     /// Turning sync on found no keyring, or a locked one.
     NoKeyring(KeyringError),
-    /// It closed before this request was answered, whose failure is this line.
-    LeftPending(RequestId, String),
     /// The person asked to turn sync off here.
     TurnOff,
 }
@@ -163,6 +161,7 @@ impl FlowDialog {
             }),
             cx.on_release(|this, cx| {
                 this.forget_copied(cx);
+                this.leave_pending(cx);
                 this.abandon(cx);
             }),
             cx.on_app_quit(|this, cx| {
@@ -563,16 +562,28 @@ impl FlowDialog {
         }
     }
 
+    /// What sync is turned off by goes on once the dialog is gone, and its
+    /// failure is still to tell.
+    fn leave_pending(&mut self, cx: &mut App) {
+        if !matches!(self.kind, DialogKind::TurnOff | DialogKind::KindOff(_)) {
+            return;
+        }
+        let Some(request) = self.pending.take() else {
+            return;
+        };
+        let told = IfItFails {
+            line: self.general(&Reason::TryAgain),
+            no_account_is_fine: true,
+            discards: None,
+        };
+        self.sync
+            .update(cx, |sync, _| sync.tell_if_it_fails(request, told));
+    }
+
     /// Cancel, Escape, the cross, and every end of the dialog. What was typed
     /// or shown goes with its step.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // What sync is turned off by goes on, and its failure is still to tell.
-        if matches!(self.kind, DialogKind::TurnOff | DialogKind::KindOff(_))
-            && let Some(request) = self.pending.take()
-        {
-            let line = self.general(&Reason::TryAgain);
-            cx.emit(DialogEvent::LeftPending(request, line));
-        }
+        self.leave_pending(cx);
         self.forget_copied(cx);
         self.abandon(cx);
         self.screen.wipe(window, cx);

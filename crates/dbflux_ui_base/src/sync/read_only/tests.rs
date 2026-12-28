@@ -186,3 +186,42 @@ fn it_speaks_only_when_the_kinds_or_the_gate_change(cx: &mut TestAppContext) {
         Some(GateReason::Offline)
     );
 }
+
+#[gpui::test]
+fn a_tracking_that_did_not_open_is_opened_at_the_next_reload(cx: &mut TestAppContext) {
+    let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+    let gate = runtime.sync_gate();
+    let database = runtime.dbflux_db_path().to_path_buf();
+    runtime
+        .change_tracking()
+        .expect("tracking")
+        .choose(
+            "space",
+            &[KindChoice::Enable {
+                collection: QUERY,
+                generation: 1,
+            }],
+            None,
+        )
+        .expect("enable");
+    let app_state = cx.update(|cx| {
+        cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
+    });
+    // Nothing can be opened where a directory is.
+    let aside = database.with_extension("aside");
+    std::fs::rename(&database, &aside).expect("aside");
+    std::fs::create_dir(&database).expect("directory");
+    let monitor = cx.update(|cx| read_only(&app_state, cx));
+    cx.run_until_parked();
+    std::fs::remove_dir(&database).expect("removed");
+    std::fs::rename(&aside, &database).expect("back");
+    let rig = Rig {
+        app_state,
+        gate,
+        monitor,
+    };
+
+    set(cx, &rig, closed(GateReason::Offline, Vec::new()));
+
+    assert_eq!(reasons(cx, &rig), [Some(GateReason::Offline), None]);
+}

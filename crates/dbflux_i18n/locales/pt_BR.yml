@@ -7267,6 +7267,8 @@ sync:
     keys_not_opened: "Este dispositivo não tem algumas chaves: o que elas protegem continua fechado."
   toast:
     conflict: "%{name} foi editado em dois dispositivos: os dois foram mantidos"
+    back: "%{name} voltou: foi alterado em outro dispositivo"
+    kept: "%{name} foi excluído em outro dispositivo e continua aqui"
     prefix: "O prefixo %{from} de %{name} agora é %{to}"
     prefix_unnamed: "O prefixo %{from} agora é %{to}"
     more: "%{toast} (e mais %{count})"

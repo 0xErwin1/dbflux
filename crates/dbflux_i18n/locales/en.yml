@@ -7871,6 +7871,8 @@ sync:
     keys_not_opened: "This device does not hold some keys: what they protect stays closed."
   toast:
     conflict: "%{name} was edited on two devices: both are kept"
+    back: "%{name} is back: it was changed on another device"
+    kept: "%{name} was deleted on another device and stays here"
     prefix: "The prefix %{from} of %{name} is %{to} now"
     prefix_unnamed: "The prefix %{from} is %{to} now"
     more: "%{toast} (and %{count} more)"

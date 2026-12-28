@@ -123,6 +123,10 @@ fn a_kind_with_nothing_to_review_is_accepted_without_a_word(cx: &mut TestAppCont
     rig.flow(flow, FlowStep::Closed);
     rig.answer(accept[0], Answer::Done);
     assert!(!rig.drawn("sync-dialog"));
+    assert_eq!(toast(&mut rig), None, "accepted, not finished");
+    rig.state(synced_snippets(KindState::FirstSync));
+    assert_eq!(toast(&mut rig), None, "at work");
+    rig.state(synced_snippets(KindState::On));
     assert_eq!(toast(&mut rig).as_deref(), Some("First sync finished"));
 }
 
@@ -166,6 +170,8 @@ fn what_is_to_be_decided_is_reviewed_before_it_is_done(cx: &mut TestAppContext) 
     rig.flow(flow, FlowStep::Closed);
     rig.answer(accept, Answer::Done);
     assert!(!rig.open_now());
+    assert_eq!(toast(&mut rig), None, "accepted, not finished");
+    rig.state(synced_snippets(KindState::On));
     assert_eq!(toast(&mut rig).as_deref(), Some("First sync finished"));
 }
 
@@ -656,11 +662,17 @@ fn each_name_of_a_prefix_row_is_in_the_column_of_its_device(cx: &mut TestAppCont
 
 /// Whether the box of the snippets is checked.
 fn ticked(rig: &mut Rig<'_>, capture: &std::sync::Arc<FrameCapture>) -> bool {
+    checked(rig, capture, BOX)
+}
+
+const QUERY_BOX: &str = "sync-kind-saved_sql_query";
+
+fn checked(rig: &mut Rig<'_>, capture: &std::sync::Arc<FrameCapture>, id: &str) -> bool {
     rig.settle();
     let frame = capture.frame(rig.window);
     let node = frame
         .nodes()
-        .find(|(_, node)| node.id() == BOX)
+        .find(|(_, node)| node.id() == id)
         .map(|(_, node)| format!("{:?}", frame.accessibility_node(node)))
         .expect("the box");
 
@@ -945,4 +957,90 @@ fn what_was_accepted_holds_until_it_is_synced(cx: &mut TestAppContext) {
 
     rig.state(synced_snippets(KindState::On));
     assert_eq!(starting(&mut rig), None);
+}
+
+#[gpui::test]
+fn with_the_server_away_the_end_of_a_first_sync_is_told_later(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = reviewing(&mut rig);
+    let accept = answer_again(&mut rig);
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept, Answer::Done);
+
+    let mut away = synced_snippets(KindState::FirstSync);
+    away.status = Status::Offline;
+    rig.state(away);
+    leave(&mut rig);
+    assert_eq!(toast(&mut rig), None);
+
+    rig.state(synced_snippets(KindState::On));
+    assert_eq!(toast(&mut rig).as_deref(), Some("First sync finished"));
+}
+
+#[gpui::test]
+fn a_first_sync_that_is_turned_off_before_it_ends_is_not_told(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = reviewing(&mut rig);
+    let accept = answer_again(&mut rig);
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept, Answer::Done);
+
+    rig.state(off());
+    rig.state(synced_snippets(KindState::On));
+
+    assert_eq!(toast(&mut rig), None);
+}
+
+// Q4
+#[gpui::test]
+fn two_boxes_ticked_one_after_the_other_both_stay_ticked(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let mut both_off = snippets_off();
+    for kind in &mut both_off.kinds {
+        kind.state = KindState::Off;
+    }
+    rig.state(both_off.clone());
+
+    rig.click(BOX);
+    let first = rig.last_id();
+    rig.settle();
+    rig.click(QUERY_BOX);
+    rig.settle();
+    assert!(checked(&mut rig, &capture, BOX), "the first one");
+    assert!(checked(&mut rig, &capture, QUERY_BOX), "the second one");
+
+    // The worker says what became of the first: it waits for a review.
+    let mut waits = both_off;
+    for kind in &mut waits.kinds {
+        kind.waiting = kind.kind == SyncCollection::Snippet;
+    }
+    rig.state(waits);
+    rig.answer(first, Answer::Done);
+
+    assert!(!checked(&mut rig, &capture, BOX), "it waits");
+    assert!(checked(&mut rig, &capture, QUERY_BOX), "still under way");
+}
+
+#[gpui::test]
+fn what_fails_after_the_section_went_is_told(cx: &mut TestAppContext) {
+    use dbflux_ui_base::user_error::capture::capture_user_error_events;
+
+    // A request of the section, and one of a dialog that is open.
+    for button in ["sync-now", "sync-turn-off"] {
+        let mut rig = open(cx);
+        rig.state(member(Status::UpToDate));
+        rig.click(button);
+        rig.settle();
+        if button == "sync-turn-off" {
+            rig.click("sync-primary");
+        }
+        let asked = rig.last_id();
+        leave(&mut rig);
+
+        let (_, reported) =
+            capture_user_error_events(|| rig.answer(asked, Answer::Failed(Reason::Offline)));
+
+        assert_eq!(reported.len(), 1, "{button}: {reported:?}");
+    }
 }

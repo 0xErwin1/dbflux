@@ -1650,3 +1650,80 @@ fn refused_words_are_not_said_any_more_once_they_change(cx: &mut TestAppContext)
 
     rig.assert_drawn(&[], &["sync-dialog-banner"]);
 }
+
+/// What the fields of the dialog hold.
+fn values(rig: &mut Rig<'_>) -> Vec<String> {
+    let fields = held(rig);
+    rig.window.update(|_, cx| {
+        fields
+            .iter()
+            .filter_map(gpui::WeakEntity::upgrade)
+            .map(|field| field.read(cx).value().to_string())
+            .collect()
+    })
+}
+
+fn holds_still(rig: &mut Rig<'_>, ids: &[&str]) {
+    for id in ids {
+        let before = values(rig);
+        rig.type_into(id, "x");
+        assert_eq!(values(rig), before, "{id} moved while its request ran");
+    }
+}
+
+#[gpui::test]
+fn the_fields_of_a_create_do_not_move_while_it_runs(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    create_sent(&mut rig);
+
+    holds_still(
+        &mut rig,
+        &["sync-server", "sync-email", "sync-invite", "sync-name"],
+    );
+}
+
+#[gpui::test]
+fn the_other_fields_of_a_form_do_not_move_while_it_runs(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = create_asked(&mut rig);
+    answer_words(&mut rig);
+    assert!(rig.sent().len() > 1, "{flow:?}");
+    holds_still(&mut rig, &["sync-word-0"]);
+
+    let mut rig = open(cx);
+    rig.state(off());
+    rig.open_from("sync-join");
+    rig.type_into("sync-server", "https://sync.example.com");
+    rig.click("sync-primary");
+    rig.settle();
+    holds_still(&mut rig, &["sync-server", "sync-name"]);
+
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    rig.open_from("sync-add-device");
+    rig.type_into("sync-code-input", "ABCD");
+    rig.click("sync-primary");
+    rig.settle();
+    holds_still(&mut rig, &["sync-code-input"]);
+
+    let mut rig = open(cx);
+    recover_form(&mut rig, &phrase());
+    holds_still(&mut rig, &["sync-server", "sync-email", "sync-name"]);
+}
+
+#[gpui::test]
+fn the_words_and_their_box_do_not_move_while_a_change_runs(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = change_sent(&mut rig);
+
+    rig.click("sync-seen");
+    rig.type_into("sync-words-input", "x");
+    rig.answer(flow, Answer::Failed(Reason::Offline));
+    rig.click("sync-primary");
+    rig.settle();
+
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::ChangeWords { words, seen_by_others: false }) if words.expose() == phrase()
+    ));
+}

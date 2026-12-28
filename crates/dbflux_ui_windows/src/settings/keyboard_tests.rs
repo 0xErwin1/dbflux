@@ -947,6 +947,10 @@ const SNIPPETS_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
             ),
             (
+                "snippet-read-only-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
                 "snippet-language.*",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
             ),
@@ -1400,6 +1404,55 @@ fn the_new_snippet_form_is_covered(cx: &mut TestAppContext) {
         .assert_covered(&capture.frame(window));
     assert!(
         covered.iter().any(|id| id == "cancel-snippet"),
+        "{covered:?}"
+    );
+}
+
+/// The read-only line of a synced snippet has its "?", which the form's
+/// cursor reaches.
+#[gpui::test]
+fn the_read_only_snippet_form_is_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_storage::{GateReason, GateState, KindChoice, SyncCollection};
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Snippets);
+    let capture = FrameCapture::observe(window);
+    window.update(|window, cx| {
+        let app_state = settings.read(cx).app_state.clone();
+        let runtime = app_state.read(cx).storage_runtime();
+        runtime
+            .change_tracking()
+            .expect("tracking")
+            .choose(
+                "space",
+                &[KindChoice::Enable {
+                    collection: SyncCollection::Snippet,
+                    generation: 1,
+                }],
+                None,
+            )
+            .expect("enable");
+        runtime.sync_gate().set(GateState::Closed {
+            reason: GateReason::Offline,
+            open_kinds: Vec::new(),
+        });
+        settings.update(cx, |settings, cx| match &settings.active_section_entity {
+            ActiveSettingsSection::Snippets(section) => {
+                section.update(cx, |section, cx| section.begin_new_snippet(window, cx))
+            }
+            _ => unreachable!("the snippets section is open"),
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let covered = Coverage::new(SETTINGS)
+        .with_surface(SNIPPETS_SURFACE)
+        .assert_covered(&capture.frame(window));
+    assert!(
+        covered.iter().any(|id| id == "snippet-read-only-help"),
         "{covered:?}"
     );
 }

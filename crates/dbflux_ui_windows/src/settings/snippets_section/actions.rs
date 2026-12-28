@@ -805,6 +805,10 @@ impl SnippetsSection {
 
     pub(super) fn activate_form_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.form_field {
+            SnippetFormField::ReadOnlyHelp => {
+                self.read_only_help
+                    .update(cx, |help, cx| help.toggle_pinned(window, cx));
+            }
             SnippetFormField::Name | SnippetFormField::Prefix | SnippetFormField::Body => {
                 self.focus_form_field(window, cx);
             }

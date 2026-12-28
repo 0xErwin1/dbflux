@@ -9,6 +9,7 @@ use gpui::*;
 
 use super::super::screen::{RevokeForm, Screen};
 use super::super::{DialogKind, FlowDialog};
+use dbflux_ui_base::sync::DeviceId;
 
 impl FlowDialog {
     /// A box with the "?" after its label.
@@ -72,14 +73,33 @@ impl FlowDialog {
         }
 
         if form.keys_lost || matches!(self.reason, Some(Reason::KeysNotHeld(_))) {
-            body.push(self.keys_banner());
+            body.push(self.keys_banner(cx));
         }
 
         body
     }
 
-    fn keys_banner(&self) -> AnyElement {
-        let text = match &self.target {
+    /// The device the revocation is about now: the first of the decision that
+    /// is still in the list.
+    fn revoking_now(&self, cx: &App) -> Option<String> {
+        let (DialogKind::Revoke(Some(target)), Screen::Revoke(form)) = (self.kind, &self.screen)
+        else {
+            return None;
+        };
+        let devices = &self.sync.read(cx).state().devices;
+        let listed = |device: DeviceId| devices.iter().any(|known| known.id == device);
+        if listed(target) {
+            return self.target.clone();
+        }
+
+        form.added
+            .iter()
+            .find(|added| added.revoke && listed(added.device))
+            .map(|added| added.label.clone())
+    }
+
+    fn keys_banner(&self, cx: &App) -> AnyElement {
+        let text = match &self.revoking_now(cx) {
             Some(device) => dbflux_i18n::t!("sync.dialog.keys_lost", device = device),
             None => dbflux_i18n::t!("sync.dialog.keys_lost_unnamed"),
         };

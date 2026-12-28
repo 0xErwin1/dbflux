@@ -5,8 +5,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ElementId, Font, FontWeight, Hsla, SharedString, StyledText, TextRun, Window,
-    div, relative,
+    AnyElement, App, Div, ElementId, Font, FontWeight, Hsla, SharedString, StyledText, TextRun,
+    Window, div, relative,
 };
 use gpui_component::ActiveTheme;
 
@@ -271,6 +271,29 @@ impl BannerBlock {
     }
 }
 
+/// The title, with the adornment right after it.
+fn with_adornment(title: Div, text: SharedString, adornment: Option<AnyElement>) -> Div {
+    let Some(adornment) = adornment else {
+        return title.child(text);
+    };
+
+    title
+        .flex()
+        .items_center()
+        .gap(Spacing::SM)
+        // It wraps before the adornment, which keeps its size.
+        .child(div().min_w_0().child(text))
+        // Out of the row's height, so the banner does not grow.
+        .child(
+            div()
+                .flex_shrink_0()
+                .h_0()
+                .flex()
+                .items_center()
+                .child(adornment),
+        )
+}
+
 impl RenderOnce for BannerBlock {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let accent = self.accent_color(cx);
@@ -316,16 +339,7 @@ impl RenderOnce for BannerBlock {
                     .when(centred, |el| el.line_height(relative(1.15)))
                     .text_color(title_color)
                     .when(semibold, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .map(|el| match self.title_adornment {
-                        // Out of the row's height, so the banner does not grow.
-                        Some(adornment) => el
-                            .flex()
-                            .items_center()
-                            .gap(Spacing::SM)
-                            .child(self.title)
-                            .child(div().h_0().flex().items_center().child(adornment)),
-                        None => el.child(self.title),
-                    }),
+                    .map(|el| with_adornment(el, self.title, self.title_adornment)),
             )
             .when_some(self.body, |el, body| {
                 let body = match body {

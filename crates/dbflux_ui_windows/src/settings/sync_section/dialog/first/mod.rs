@@ -4,8 +4,7 @@
 use dbflux_app::sync::worker::{Answer, PreviewView, Reason, Refused, Request, Step};
 use dbflux_storage::SyncCollection;
 use dbflux_ui_base::sync::Choice;
-use dbflux_ui_base::toast::{Toast, now_hms};
-use gpui::{App, Context, Window};
+use gpui::{Context, Window};
 
 use super::screen::{ReviewForm, Screen};
 use super::{DialogKind, FlowDialog};
@@ -25,44 +24,6 @@ fn needs_review(view: &PreviewView) -> bool {
             .kinds
             .iter()
             .any(|(_, counts)| counts.added_to_account > 0 || counts.conflicts > 0)
-}
-
-/// The counts of every kind of `view`, added here and added to the account,
-/// and the conflicts: what is listed one by one.
-fn totals(view: &PreviewView) -> [usize; 3] {
-    let [here, account] = view
-        .kinds
-        .iter()
-        .fold([0; 2], |[here, account], (_, counts)| {
-            [here + counts.added_here, account + counts.added_to_account]
-        });
-
-    [here, account, view.differences.len()]
-}
-
-/// What a first sync did, as far as its preview promised.
-fn tell_done(view: &PreviewView, cx: &mut App) {
-    let [here, account, conflicts] = totals(view);
-    let mut parts = Vec::new();
-    if here > 0 {
-        parts.push(dbflux_i18n::t!("sync.dialog.done_here", count = here));
-    }
-    if account > 0 {
-        parts.push(dbflux_i18n::t!("sync.dialog.done_account", count = account));
-    }
-    match conflicts {
-        0 => {}
-        1 => parts.push(dbflux_i18n::t!("sync.dialog.done_conflict")),
-        count => parts.push(dbflux_i18n::t!("sync.dialog.done_conflicts", count = count)),
-    }
-    if parts.is_empty() {
-        return;
-    }
-
-    Toast::success(dbflux_i18n::t!("sync.dialog.done_title"))
-        .body(format!("{}.", parts.join(", ")))
-        .meta_right(now_hms())
-        .push(cx);
 }
 
 impl FlowDialog {
@@ -165,9 +126,6 @@ impl FlowDialog {
                     return;
                 };
                 if self.closed_by_worker {
-                    if let Some(view) = &form.view {
-                        tell_done(view, cx);
-                    }
                     self.close(window, cx);
                 } else if form.turning_on.take().is_some() {
                     self.open_flow(Request::Preview, window, cx);

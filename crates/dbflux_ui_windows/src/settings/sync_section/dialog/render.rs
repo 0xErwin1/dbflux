@@ -455,7 +455,7 @@ impl FlowDialog {
                     "sync-words-warning",
                     "sync.dialog.shown_once",
                 )),
-            Screen::Ask(form) => body.children(Self::ask_fields(form, cx)),
+            Screen::Ask(form) => body.children(Self::ask_fields(form, self.is_busy(), cx)),
             // What goes on has not said a step yet.
             Screen::Waiting if self.reason.is_none() => body.child(
                 BannerBlock::new(BannerVariant::Info, dbflux_i18n::t!("sync.state.syncing"))
@@ -546,13 +546,14 @@ impl FlowDialog {
                 .ringed_errors()
                 .caption_icon(AppIcon::CircleAlert)
                 .aria_label(dbflux_i18n::t!("sync.dialog.server"))
-                .disabled(form.fixed)
+                .disabled(form.fixed || self.is_busy())
                 .prefix(Icon::new(AppIcon::Server).size(ui(14.0)));
             Self::field(Self::label("sync.dialog.server", None, cx), input)
         });
         let email = Input::new(&form.email)
             .id("sync-email")
-            .aria_label(dbflux_i18n::t!("sync.dialog.email"));
+            .aria_label(dbflux_i18n::t!("sync.dialog.email"))
+            .disabled(self.is_busy());
         let invite_help = help(
             "sync-invite-help",
             self.invite_help.clone(),
@@ -563,6 +564,7 @@ impl FlowDialog {
             .id("sync-invite")
             .aria_label(dbflux_i18n::t!("sync.dialog.invite"))
             .secret(true)
+            .disabled(self.is_busy())
             .error(invite_error)
             .ringed_errors()
             .caption_icon(AppIcon::CircleAlert);
@@ -573,7 +575,7 @@ impl FlowDialog {
                 .ringed_errors()
                 .caption_icon(AppIcon::CircleAlert)
                 .aria_label(dbflux_i18n::t!("sync.dialog.device_name"))
-                .disabled(form.fixed);
+                .disabled(form.fixed || self.is_busy());
             Self::field(Self::label("sync.dialog.device_name", None, cx), input)
         });
 
@@ -601,7 +603,7 @@ impl FlowDialog {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let fixed = self.alive;
+        let fixed = self.alive || self.is_busy();
         let mut fields = Vec::new();
 
         if let Some([server, email, name]) = &form.account {
@@ -637,7 +639,7 @@ impl FlowDialog {
         }
         fields.push(Self::field(
             Self::label("sync.recovery.words", None, cx),
-            Self::words_field(&form.words, words_error, window, cx),
+            Self::words_field(&form.words, words_error, self.is_busy(), window, cx),
         ));
 
         fields
@@ -652,6 +654,7 @@ impl FlowDialog {
     ) -> Vec<AnyElement> {
         let seen = Checkbox::new("sync-seen")
             .checked(form.seen)
+            .disabled(self.is_busy())
             .label(dbflux_i18n::t!("sync.dialog.seen"))
             .on_click(cx.listener(|this, seen: &bool, _, cx| {
                 if let Screen::Change(form) = &mut this.screen {
@@ -669,7 +672,7 @@ impl FlowDialog {
         vec![
             Self::field(
                 Self::label("sync.recovery.words", None, cx),
-                Self::words_field(&form.words, words_error, window, cx),
+                Self::words_field(&form.words, words_error, self.is_busy(), window, cx),
             ),
             div()
                 .flex()
@@ -685,6 +688,7 @@ impl FlowDialog {
     fn words_field(
         words: &Entity<TextareaState>,
         error: Option<String>,
+        busy: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -726,6 +730,7 @@ impl FlowDialog {
                 Textarea::new(words)
                     .appearance(false)
                     .redacted(true)
+                    .disabled(busy)
                     .aria_label(dbflux_i18n::t!("sync.recovery.words"))
                     .h(ui(88.0)),
             );
@@ -748,7 +753,7 @@ impl FlowDialog {
             .children(caption)
     }
 
-    fn ask_fields(form: &AskForm, cx: &App) -> Vec<AnyElement> {
+    fn ask_fields(form: &AskForm, busy: bool, cx: &App) -> Vec<AnyElement> {
         form.positions
             .iter()
             .zip(&form.inputs)
@@ -763,6 +768,7 @@ impl FlowDialog {
                     .id(id)
                     .aria_label(label.clone())
                     .secret(true)
+                    .disabled(busy)
                     .error(error)
                     .ringed_errors()
                     .caption_icon(AppIcon::CircleAlert);

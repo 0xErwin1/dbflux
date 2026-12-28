@@ -937,3 +937,43 @@ fn closing_a_dialog_goes_back_to_its_button_wherever_the_row_now_is(cx: &mut Tes
     rig.state(off());
     assert_eq!(at(&mut rig), join, "drawn anew");
 }
+
+#[gpui::test]
+fn the_control_the_keyboard_selects_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    let height = gpui::px(420.0);
+    rig.window
+        .simulate_resize(gpui::size(gpui::px(1100.0), height));
+    let settings = rig.settings.clone();
+    rig.window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.focus_handle.focus(window, cx);
+            settings.handle_command(dbflux_app::keymap::Command::FocusRight, window, cx);
+        })
+    });
+    rig.settle();
+    let below = rig.window.debug_bounds("sync-turn-off").expect("drawn");
+    assert!(below.bottom() > height, "the window is short: {below:?}");
+
+    for _ in 0..20 {
+        rig.window.simulate_keystrokes("j");
+    }
+    rig.settle();
+    let last = rig.window.debug_bounds("sync-turn-off").expect("drawn");
+    assert!(last.bottom() <= height, "{last:?}");
+
+    for _ in 0..20 {
+        rig.window.simulate_keystrokes("k");
+    }
+    rig.window.simulate_keystrokes("j");
+    rig.settle();
+    let first = rig
+        .window
+        .debug_bounds(format!("sync-revoke-{}", device(2)).leak())
+        .expect("drawn");
+    assert!(
+        first.top() >= gpui::px(0.0) && first.bottom() <= height,
+        "{first:?}"
+    );
+}

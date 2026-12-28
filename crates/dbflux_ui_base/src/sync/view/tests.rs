@@ -756,3 +756,20 @@ fn what_was_deleted_agrees_in_portuguese() {
         assert!(!line.contains("excluído"), "{line}");
     }
 }
+
+#[test]
+fn a_revoked_device_with_something_unfinished_has_only_what_resolves_it() {
+    let mut state = revoked(None, &[]);
+    state.unfinished = vec![FlowKind::Joining];
+
+    let shown = view(&state);
+
+    assert!(!shown.turn_on, "the worker would refuse the three rows");
+    assert_eq!(
+        shown.banners[1].actions,
+        [
+            (SyncAction::Discard(FlowKind::Joining), true),
+            (SyncAction::Continue(FlowKind::Joining), true)
+        ]
+    );
+}

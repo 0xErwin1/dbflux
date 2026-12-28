@@ -161,7 +161,8 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
         // An unfinished flow comes first: the worker refuses another one.
         turn_on: !joining
             && keyring.is_none()
-            && (revoked || (state.status == Status::Off && state.unfinished.is_empty())),
+            && state.unfinished.is_empty()
+            && (revoked || state.status == Status::Off),
         account: state.account.is_some() && !revoked && !keys_are_out_of_reach,
         banners,
         approval,

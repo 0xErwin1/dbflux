@@ -44,6 +44,39 @@ impl SyncSection {
         self.content_focused && self.stops.get(self.cursor) == Some(&item)
     }
 
+    /// The control of the cursor stop `item`, scrolled into view when the
+    /// cursor moves to it.
+    fn stop(&self, item: SyncItem, control: impl IntoElement) -> Div {
+        let frame = div().flex().relative().child(control);
+        if !self.is_at(item) {
+            return frame;
+        }
+
+        let (reveal, scroll, viewport) = (
+            self.reveal.clone(),
+            self.scroll.clone(),
+            self.viewport.clone(),
+        );
+        let follow = move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            if !reveal.replace(false) {
+                return;
+            }
+            let view = viewport.get();
+            let shift = if bounds.top() < view.top() {
+                view.top() - bounds.top()
+            } else if bounds.bottom() > view.bottom() {
+                view.bottom() - bounds.bottom()
+            } else {
+                return;
+            };
+            let offset = scroll.offset();
+            scroll.set_offset(point(offset.x, offset.y + shift));
+            window.on_next_frame(|window, _| window.refresh());
+        };
+
+        frame.child(canvas(follow, |_, _, _, _| {}).absolute().inset_0())
+    }
+
     /// A button that is also the cursor stop `item`.
     fn item_button(
         &self,
@@ -58,7 +91,7 @@ impl SyncSection {
             .on_click(cx.listener(move |this, _, window, cx| this.activate(item, window, cx)))
     }
 
-    fn action_button(&self, action: SyncAction, enabled: bool, cx: &mut Context<Self>) -> Button {
+    fn action_button(&self, action: SyncAction, enabled: bool, cx: &mut Context<Self>) -> Div {
         let (id, key, icon): (SharedString, &str, Option<AppIcon>) = match action {
             SyncAction::SyncNow => (
                 "sync-now".into(),
@@ -111,9 +144,9 @@ impl SyncSection {
         };
         let button = self
             .item_button(id, dbflux_i18n::t!(key), SyncItem::Act(action), cx)
-            .disabled(!enabled || self.is_discarding(action))
+            .disabled(!enabled || self.is_discarding(action, cx))
             .when_some(
-                if self.is_discarding(action) {
+                if self.is_discarding(action, cx) {
                     Some(AppIcon::Loader)
                 } else {
                     icon
@@ -121,13 +154,15 @@ impl SyncSection {
                 Button::icon,
             );
 
-        match action {
+        let button = match action {
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => button.icon_only(),
             SyncAction::Continue(_) | SyncAction::Review | SyncAction::ChangeWords(_) => {
                 button.primary()
             }
             _ => button,
-        }
+        };
+
+        self.stop(SyncItem::Act(action), button)
     }
 
     fn render_banner(
@@ -155,18 +190,17 @@ impl SyncSection {
             block = block.with_body(detail.clone());
         }
         if let Some(text) = &banner.help {
-            block = block.with_title_adornment(
-                help(
-                    "sync-offline-help",
-                    self.offline_help.clone(),
-                    dbflux_i18n::t!("sync.help.offline_label"),
-                    text.clone(),
-                )
-                .focused(self.is_at(SyncItem::OfflineHelp)),
-            );
+            let offline_help = help(
+                "sync-offline-help",
+                self.offline_help.clone(),
+                dbflux_i18n::t!("sync.help.offline_label"),
+                text.clone(),
+            )
+            .focused(self.is_at(SyncItem::OfflineHelp));
+            block = block.with_title_adornment(self.stop(SyncItem::OfflineHelp, offline_help));
         }
         if !banner.actions.is_empty() {
-            let buttons: Vec<Button> = banner
+            let buttons: Vec<Div> = banner
                 .actions
                 .iter()
                 .map(|(action, enabled)| self.action_button(*action, *enabled, cx))
@@ -201,7 +235,7 @@ impl SyncSection {
     }
 
     /// A row of a group: its icon and name, and the button that acts on it.
-    fn render_row(&self, icon: AppIcon, label: String, button: Button, cx: &App) -> Div {
+    fn render_row(&self, icon: AppIcon, label: String, button: impl IntoElement, cx: &App) -> Div {
         let theme = cx.theme();
 
         div()
@@ -260,6 +294,7 @@ impl SyncSection {
                 let button = self
                     .item_button(id, dbflux_i18n::t!(action), SyncItem::Open(dialog), cx)
                     .when(dialog == SyncDialog::CreateAccount, Button::primary);
+                let button = self.stop(SyncItem::Open(dialog), button);
                 self.render_row(icon, dbflux_i18n::t!(label), button, cx)
             })
             .collect();
@@ -362,6 +397,8 @@ impl SyncSection {
             .danger()
             .inline()
         });
+        let revoke =
+            revoke.map(|button| self.stop(SyncItem::Open(SyncDialog::Revoke(device.id)), button));
 
         let mut cells = vec![
             name.into_any_element(),
@@ -439,6 +476,7 @@ impl SyncSection {
             )
             .primary()
             .icon(AppIcon::Plus);
+        let add = self.stop(SyncItem::Open(SyncDialog::AddDevice), add);
 
         div()
             .flex()
@@ -462,7 +500,7 @@ impl SyncSection {
         let chosen = self
             .sync
             .as_ref()
-            .is_some_and(|sync| sync.read(cx).ticked_kind() == Some(kind.kind));
+            .is_some_and(|sync| sync.read(cx).is_ticked(kind.kind));
         let item = SyncItem::Open(Self::kind_dialog(kind.kind, !on));
         let checkbox = Checkbox::new(SharedString::from(format!(
             "sync-kind-{}",
@@ -476,7 +514,7 @@ impl SyncSection {
             vec![
                 div()
                     .flex()
-                    .child(layout::cursor_ring(self.is_at(item), checkbox, cx))
+                    .child(self.stop(item, layout::cursor_ring(self.is_at(item), checkbox, cx)))
                     .into_any_element(),
                 Text::body(kind.items.to_string()).into_any_element(),
             ],
@@ -491,13 +529,16 @@ impl SyncSection {
             cx,
         )
         .child(
-            help(
-                "sync-kinds-help",
-                self.kinds_help.clone(),
-                dbflux_i18n::t!("sync.help.kinds_label"),
-                dbflux_i18n::t!("sync.help.kinds"),
-            )
-            .focused(self.is_at(SyncItem::KindsHelp)),
+            self.stop(
+                SyncItem::KindsHelp,
+                help(
+                    "sync-kinds-help",
+                    self.kinds_help.clone(),
+                    dbflux_i18n::t!("sync.help.kinds_label"),
+                    dbflux_i18n::t!("sync.help.kinds"),
+                )
+                .focused(self.is_at(SyncItem::KindsHelp)),
+            ),
         );
         let rows = state
             .kinds
@@ -525,6 +566,7 @@ impl SyncSection {
             SyncItem::Open(SyncDialog::ChangeWords),
             cx,
         );
+        let change = self.stop(SyncItem::Open(SyncDialog::ChangeWords), change);
 
         div()
             .flex()
@@ -549,6 +591,7 @@ impl SyncSection {
             SyncItem::Open(SyncDialog::TurnOff),
             cx,
         );
+        let turn_off = self.stop(SyncItem::Open(SyncDialog::TurnOff), turn_off);
 
         div()
             .flex()
@@ -635,6 +678,11 @@ impl Render for SyncSection {
             body = body.child(self.render_this_device(cx));
         }
 
-        layout::single_form_section_shell(self.render_header(cx), body)
+        layout::scrolled_form_section_shell(
+            self.render_header(cx),
+            body,
+            &self.scroll,
+            self.viewport.clone(),
+        )
     }
 }
