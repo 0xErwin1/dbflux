@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 use dbflux_app::sync::worker::{
-    Answer, FlowStep, KindInfo, PreviewView, Reason, Request, RequestId, Status, Step, SyncState,
+    Answer, FlowStep, KindInfo, PreviewView, Reason, Request, RequestId, Status, Step,
+    StoppedReason, SyncState,
 };
 use dbflux_storage::{GateReason, SnippetDraft, SyncCollection};
 use dbflux_sync_client::test_support::{Reply, World};
@@ -729,13 +730,18 @@ fn a_ticked_kind_that_is_not_accepted_is_unticked_again(cx: &mut TestAppContext)
     rig.flow(flow, view(1, 1, differences()));
     rig.answer(flow, Answer::Done);
     rig.assert_drawn(&["sync-dialog"], &[]);
+    // A round that ends while the person decides does not undo the tick.
+    rig.state(waiting());
+    assert!(ticked(&mut rig, &capture));
 
     rig.press("escape");
+    // The worker closes the review that was cancelled.
+    rig.flow(flow, FlowStep::Closed);
 
     assert!(!ticked(&mut rig, &capture));
     assert!(
         rig.text_of(&capture, "sync-status")
-            .starts_with("Up to date")
+            .starts_with("Not synced")
     );
 }
 
@@ -831,56 +837,111 @@ fn starting(rig: &mut Rig<'_>) -> Option<dbflux_ui_base::sync::Starting> {
     rig.window.update(|_, cx| rig.sync.read(cx).starting())
 }
 
-/// Opens another section of Settings and comes back to Sync.
-fn leave_and_come_back(rig: &mut Rig<'_>) {
+/// Leaves Sync for another section, which drops it as closing Settings does.
+fn leave(rig: &mut Rig<'_>) {
     let settings = rig.settings.clone();
-    for section in [
-        crate::settings::SettingsSectionId::General,
-        crate::settings::SettingsSectionId::Sync,
-    ] {
-        rig.window.update(|window, cx| {
-            settings.update(cx, |settings, cx| {
-                settings.set_active_section(section, window, cx)
-            })
-        });
-        rig.settle();
-    }
+    rig.window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.set_active_section(crate::settings::SettingsSectionId::General, window, cx)
+        })
+    });
+    rig.settle();
+}
+
+/// What the status bar shows now.
+fn bar(rig: &mut Rig<'_>) -> Option<dbflux_ui_base::sync::StatusItem> {
+    rig.window.update(|_, cx| {
+        let sync = rig.sync.read(cx);
+        dbflux_ui_base::sync::status_item(sync.state(), sync.starting())
+    })
 }
 
 #[gpui::test]
-fn what_was_chosen_is_told_outside_the_section_while_it_goes_on(cx: &mut TestAppContext) {
+fn what_was_ticked_holds_until_the_worker_says_it_waits(cx: &mut TestAppContext) {
+    use dbflux_ui_base::sync::StatusItem;
+
+    let mut rig = open(cx);
+    rig.state(snippets_off());
+    rig.click(BOX);
+    let set = rig.last_id();
+
+    leave(&mut rig);
+    assert_eq!(bar(&mut rig), Some(StatusItem::Syncing), "left");
+    rig.answer(set, Answer::Done);
+    assert_eq!(bar(&mut rig), Some(StatusItem::Syncing), "answered");
+    // Another kind waits, and says nothing of this one.
+    let mut other = snippets_off();
+    for kind in &mut other.kinds {
+        kind.waiting = kind.kind != SyncCollection::Snippet;
+        if kind.waiting {
+            kind.state = KindState::Off;
+        }
+    }
+    rig.state(other);
+    assert_eq!(bar(&mut rig), Some(StatusItem::Syncing), "another kind");
+
+    rig.state(waiting());
+    assert_eq!(bar(&mut rig), Some(StatusItem::Review));
+    assert_eq!(starting(&mut rig), None);
+}
+
+#[gpui::test]
+fn what_was_ticked_does_not_stick_when_it_cannot_go_on(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(snippets_off());
+    rig.click(BOX);
+    let set = rig.last_id();
+    leave(&mut rig);
+    rig.answer(set, Answer::Failed(Reason::Offline));
+    assert_eq!(starting(&mut rig), None, "the request failed");
+
+    let mut rig = open(cx);
+    rig.state(snippets_off());
+    rig.click(BOX);
+    leave(&mut rig);
+    let mut stopped = snippets_off();
+    stopped.status = Status::Stopped(StoppedReason::Crashed);
+    rig.state(stopped);
+    assert_eq!(starting(&mut rig), None, "the worker is gone");
+}
+
+/// Another device turned the kind off before this one's next round.
+#[gpui::test]
+fn what_was_ticked_ends_with_a_round_that_does_not_show_it(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(snippets_off());
+    rig.click(BOX);
+    let set = rig.last_id();
+    leave(&mut rig);
+    rig.answer(set, Answer::Done);
+
+    let mut later = snippets_off();
+    rig.state(later.clone());
+    assert!(starting(&mut rig).is_some(), "no round ended yet");
+    let before = later.last_sync.unwrap_or(std::time::UNIX_EPOCH);
+    later.last_sync = Some(before + std::time::Duration::from_secs(30));
+    rig.state(later);
+
+    assert_eq!(starting(&mut rig), None);
+}
+
+#[gpui::test]
+fn what_was_accepted_holds_until_it_is_synced(cx: &mut TestAppContext) {
     use dbflux_ui_base::sync::Starting;
 
     let mut rig = open(cx);
-    let capture = FrameCapture::observe(rig.window);
     rig.state(snippets_off());
     rig.click(BOX);
-    assert_eq!(starting(&mut rig), Some(Starting::GoingOn));
-    // The section goes before anything was accepted: nothing goes on.
-    leave_and_come_back(&mut rig);
-    assert_eq!(starting(&mut rig), None);
-
-    rig.click(BOX);
     let set = rig.last_id();
-    rig.answer(set, Answer::Done);
-    let flow = rig.last_id();
-    rig.flow(flow, view(1, 1, differences()));
-    rig.answer(flow, Answer::Done);
-    rig.press("escape");
-    assert_eq!(starting(&mut rig), None, "not now");
-
-    rig.click(BOX);
-    let set = rig.last_id();
+    rig.state(waiting());
     rig.answer(set, Answer::Done);
     let flow = rig.last_id();
     rig.flow(flow, view(12, 0, Vec::new()));
     let accept = accepted(&mut rig);
     rig.flow(flow, FlowStep::Closed);
     rig.answer(*accept.last().expect("accept"), Answer::Done);
-    // Accepted, it goes on whatever section is open.
-    leave_and_come_back(&mut rig);
+    leave(&mut rig);
     assert_eq!(starting(&mut rig), Some(Starting::GoingOn));
-    assert!(ticked(&mut rig, &capture));
 
     rig.state(synced_snippets(KindState::On));
     assert_eq!(starting(&mut rig), None);

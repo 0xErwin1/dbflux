@@ -73,8 +73,6 @@ pub(super) enum DialogEvent {
     Closed,
     /// This device became part of the account.
     Member,
-    /// A first sync was accepted and is done.
-    Synced,
     /// Turning sync on found no keyring, or a locked one.
     NoKeyring(KeyringError),
     /// It closed before this request was answered, whose failure is this line.

@@ -63,7 +63,7 @@ pub(super) struct SyncSection {
     joined: bool,
     /// Turning sync on found no keyring to use.
     needs_keyring: Option<KeyringError>,
-    /// What the last dialog was opened from, where the cursor goes back to.
+    /// What the last dialog was opened from, which the cursor follows.
     opener: Option<SyncItem>,
     /// Requests of this section with no answer yet.
     asked: BTreeSet<RequestId>,
@@ -104,9 +104,6 @@ impl SyncSection {
                 ]
             })
             .collect();
-
-        // A review that was not accepted goes with the section that shows it.
-        cx.on_release(|this, cx| this.drop_first_sync(cx)).detach();
 
         Self {
             app_state,
@@ -351,17 +348,14 @@ impl SyncSection {
             return;
         };
 
-        // One that was accepted is still to be shown by the state.
-        sync.update(cx, |sync, cx| match kind {
-            DialogKind::FirstSync(kind) => sync.ask_first_sync(kind, cx),
-            _ => sync.drop_first_sync(cx),
-        });
+        if let DialogKind::FirstSync(kind) = kind {
+            sync.update(cx, |sync, cx| sync.ask_first_sync(kind, cx));
+        }
 
         let dialog = cx.new(|cx| FlowDialog::new(sync, kind, continuing, window, cx));
         // One that could not send was closed as it was made, before anyone
         // listened.
         if dialog.read(cx).closed {
-            self.drop_first_sync(cx);
             return;
         }
         self._dialog_events = vec![
@@ -392,34 +386,13 @@ impl SyncSection {
             self.needs_keyring = Some(*error);
             return;
         }
-        if matches!(event, DialogEvent::Synced) {
-            if let Some(sync) = &self.sync {
-                sync.update(cx, |sync, cx| sync.accept_first_sync(cx));
-            }
-            return;
-        }
         self.dialog = None;
-        self.drop_first_sync(cx);
         cx.notify();
-        // The stops may have moved while the dialog was open.
-        if let Some(at) = self
-            .stops
-            .iter()
-            .position(|stop| Some(*stop) == self.opener)
-        {
-            self.cursor = at;
-        }
 
         if matches!(event, DialogEvent::TurnOff) {
             self.open_dialog(SyncDialog::TurnOff, window, cx);
         }
         self.review_if_due(window, cx);
-    }
-
-    fn drop_first_sync(&self, cx: &mut App) {
-        if let Some(sync) = &self.sync {
-            sync.update(cx, |sync, cx| sync.drop_first_sync(cx));
-        }
     }
 
     /// The dialog that covers the settings window, if one is open.
@@ -534,7 +507,15 @@ impl SyncSection {
         if let Some(at) = self.stops.iter().position(|stop| *stop == item) {
             self.cursor = at;
         }
-        self.opener = Some(item);
+        // Where the cursor stays, wherever the rows are drawn later.
+        let opens = matches!(
+            item,
+            SyncItem::Open(_)
+                | SyncItem::Act(
+                    SyncAction::Continue(_) | SyncAction::ChangeWords(_) | SyncAction::Review
+                )
+        );
+        self.opener = opens.then_some(item);
         let help = match item {
             SyncItem::TitleHelp => &self.title_help,
             SyncItem::OfflineHelp => &self.offline_help,
@@ -563,6 +544,7 @@ impl SyncSection {
         let state = self.state(cx);
         let count = Self::items(&self.view(&state, cx), &state).len();
 
+        self.opener = None;
         self.cursor = if forward {
             (self.cursor + 1).min(count.saturating_sub(1))
         } else {

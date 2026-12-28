@@ -54,6 +54,9 @@ pub(super) fn device(n: u8) -> DeviceId {
     DeviceId::new(uuid::Uuid::from_bytes([n; 16]))
 }
 
+/// One time for every state of a test: another one says that a round ended.
+static LAST_ROUND: std::sync::LazyLock<SystemTime> = std::sync::LazyLock::new(SystemTime::now);
+
 pub(super) fn member(status: Status) -> SyncState {
     let device_info = |n: u8, this_device| DeviceInfo {
         id: device(n),
@@ -71,7 +74,7 @@ pub(super) fn member(status: Status) -> SyncState {
 
     SyncState {
         status,
-        last_sync: Some(SystemTime::now()),
+        last_sync: Some(*LAST_ROUND),
         account: Some(AccountInfo {
             server: "https://sync.example.com".to_owned(),
             device: device(1),
@@ -903,4 +906,34 @@ fn discard_is_sent_once_and_shows_that_it_works(cx: &mut TestAppContext) {
         .map(|(_, node)| format!("{:?}", frame.accessibility_node(node)))
         .expect("the button");
     assert!(!button.contains("Click"), "{button}");
+}
+
+#[gpui::test]
+fn closing_a_dialog_goes_back_to_its_button_wherever_the_row_now_is(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(off());
+    let section = rig.section();
+    let at = |rig: &mut Rig<'_>| {
+        rig.window.update(|_, cx| {
+            let section = section.read(cx);
+            section.stops.get(section.cursor).copied()
+        })
+    };
+    let join = Some(super::SyncItem::Open(SyncDialog::AddThisDevice));
+
+    rig.click("sync-join");
+    rig.settle();
+    rig.close_dialog();
+    // The join that was cancelled is told above the rows.
+    rig.tell(SyncEvent::MayBeInAccount(device(4)));
+    assert_eq!(at(&mut rig), join, "a notice above");
+
+    // The rows go, and come back.
+    rig.state(SyncState {
+        unfinished: vec![FlowKind::Joining],
+        ..off()
+    });
+    assert_eq!(at(&mut rig), Some(super::SyncItem::TitleHelp), "no button");
+    rig.state(off());
+    assert_eq!(at(&mut rig), join, "drawn anew");
 }

@@ -594,7 +594,15 @@ impl Render for SyncSection {
         let state = self.state(cx);
         let view = self.view(&state, cx);
         self.stops = Self::items(&view, &state);
-        self.cursor = self.cursor.min(self.stops.len().saturating_sub(1));
+        // The first control while what opened a dialog is not drawn.
+        self.cursor = match self.opener {
+            Some(opener) => self
+                .stops
+                .iter()
+                .position(|stop| *stop == opener)
+                .unwrap_or_default(),
+            None => self.cursor.min(self.stops.len().saturating_sub(1)),
+        };
 
         let banners: Vec<AnyElement> = view
             .banners

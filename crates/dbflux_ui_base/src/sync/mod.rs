@@ -12,11 +12,12 @@ use std::{
     collections::{BTreeSet, VecDeque},
     ffi::OsStr,
     sync::Arc,
+    time::SystemTime,
 };
 
 use dbflux_app::sync::worker::{
-    Answer, DeviceInfo, FlowKind, FlowStep, Request, RequestId, SyncEvent, SyncState, Worker,
-    WorkerConfig, WorkerGone,
+    Answer, DeviceInfo, FlowKind, FlowStep, Request, RequestId, Status, Step, SyncEvent, SyncState,
+    Worker, WorkerConfig, WorkerGone,
 };
 use dbflux_storage::SyncCollection;
 use dbflux_sync_client::Keyring;
@@ -95,7 +96,34 @@ pub enum Waiting {
 struct FirstSync {
     /// The box that was ticked, `None` for every kind that waits.
     kind: Option<SyncCollection>,
+    /// What the worker is doing for it: the request and which one.
+    request: Option<(RequestId, FirstSyncRequest)>,
     accepted: bool,
+    /// The last round that had ended when the worker had nothing left to do for
+    /// it: the next one shows the kind, or it is not going to start.
+    since: Option<SystemTime>,
+}
+
+/// What a request means for a first sync that was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstSyncRequest {
+    TurnsOn,
+    /// Its flow stays open until the person decides.
+    Previews,
+    Accepts,
+    Stops(SyncCollection),
+}
+
+fn first_sync_request(request: &Request) -> Option<FirstSyncRequest> {
+    match request {
+        Request::SetKind {
+            choice: Choice::On, ..
+        } => Some(FirstSyncRequest::TurnsOn),
+        Request::Preview => Some(FirstSyncRequest::Previews),
+        Request::SetKind { kind, .. } => Some(FirstSyncRequest::Stops(*kind)),
+        Request::Step(_, Step::Accept) => Some(FirstSyncRequest::Accepts),
+        _ => None,
+    }
 }
 
 /// The worker as the interface holds it. Observe it to hear the state change.
@@ -129,7 +157,14 @@ impl SyncHandle {
     pub fn send(&mut self, request: Request) -> Result<RequestId, WorkerGone> {
         #[cfg(any(test, feature = "test-support"))]
         let asked = request.clone();
-        let id = self.worker.as_ref().ok_or(WorkerGone)?.send(request)?;
+        let part = first_sync_request(&request);
+        let sent = self
+            .worker
+            .as_ref()
+            .ok_or(WorkerGone)
+            .and_then(|worker| worker.send(request));
+        self.follow_first_sync(part, sent.as_ref().ok().copied());
+        let id = sent?;
         self.open.insert(id);
         #[cfg(any(test, feature = "test-support"))]
         self.sent.push((id, asked));
@@ -178,26 +213,11 @@ impl SyncHandle {
     pub fn ask_first_sync(&mut self, kind: Option<SyncCollection>, cx: &mut Context<Self>) {
         self.first_sync = Some(FirstSync {
             kind,
+            request: None,
             accepted: false,
+            since: self.state.last_sync,
         });
         cx.notify();
-    }
-
-    /// The first sync that was asked for was accepted.
-    pub fn accept_first_sync(&mut self, cx: &mut Context<Self>) {
-        if let Some(first) = &mut self.first_sync {
-            first.accepted = true;
-        }
-        self.forget_shown_first_sync();
-        cx.notify();
-    }
-
-    /// What was asked for and not accepted is not going on any more.
-    pub fn drop_first_sync(&mut self, cx: &mut Context<Self>) {
-        if self.first_sync.is_some_and(|first| !first.accepted) {
-            self.first_sync = None;
-            cx.notify();
-        }
     }
 
     /// The kind the person ticked, while the state does not show it.
@@ -216,19 +236,109 @@ impl SyncHandle {
         })
     }
 
-    /// Drops what was accepted once the state shows it.
-    fn forget_shown_first_sync(&mut self) {
-        let Some(first) = self.first_sync.filter(|first| first.accepted) else {
+    /// Notes the request that a first sync goes on with, `None` if it could
+    /// not be sent.
+    fn follow_first_sync(&mut self, part: Option<FirstSyncRequest>, sent: Option<RequestId>) {
+        // A review can be accepted after the state showed its kinds waiting.
+        if part == Some(FirstSyncRequest::Accepts) && self.first_sync.is_none() {
+            self.first_sync = Some(FirstSync {
+                kind: None,
+                request: None,
+                accepted: false,
+                since: self.state.last_sync,
+            });
+        }
+        let Some(first) = &mut self.first_sync else {
             return;
         };
-        let still_off = self.state.account.is_some()
-            && self.state.kinds.iter().any(|held| {
-                first.kind.map_or(held.waiting, |kind| held.kind == kind)
-                    && held.state == KindState::Off
+
+        match (part, sent) {
+            (None, _) => {}
+            (Some(FirstSyncRequest::Stops(kind)), _) if first.kind != Some(kind) => {}
+            (Some(FirstSyncRequest::Stops(_)), _) | (Some(_), None) => self.first_sync = None,
+            (Some(part), Some(id)) => first.request = Some((id, part)),
+        }
+    }
+
+    /// Whether the answer is to what the first sync goes on with. A request
+    /// that failed ends it.
+    fn answered_first_sync(&mut self, id: RequestId, answer: &Answer) -> bool {
+        let Some(first) = &mut self.first_sync else {
+            return false;
+        };
+        let Some((_, part)) = first.request.filter(|(asked, _)| *asked == id) else {
+            return false;
+        };
+        if *answer != Answer::Done {
+            self.first_sync = None;
+        } else if part != FirstSyncRequest::Previews {
+            first.request = None;
+            first.since = self.state.last_sync;
+            first.accepted |= part == FirstSyncRequest::Accepts;
+        }
+
+        true
+    }
+
+    /// Whether the flow that closed is the review of the first sync.
+    fn closed_first_sync(&mut self, id: RequestId) -> bool {
+        let Some(first) = &mut self.first_sync else {
+            return false;
+        };
+        let ours = first.request == Some((id, FirstSyncRequest::Previews));
+        if ours {
+            first.request = None;
+            first.since = self.state.last_sync;
+        }
+
+        ours
+    }
+
+    /// Ends the record once who listens has sent what goes on with it.
+    fn forget_later(cx: &mut Context<Self>) {
+        let handle = cx.entity();
+        cx.defer(move |cx| {
+            handle.update(cx, |handle, cx| {
+                handle.forget_shown_first_sync();
+                cx.notify();
             });
-        if !still_off {
+        });
+    }
+
+    /// Ends what was asked for once the state shows it, or once nothing can go
+    /// on with it, and says whether it did.
+    fn forget_shown_first_sync(&mut self) -> bool {
+        let Some(first) = self.first_sync else {
+            return false;
+        };
+        let stopped = matches!(
+            self.state.status,
+            Status::Off | Status::Revoked(_) | Status::Stopped(_)
+        );
+        let mut kinds = self
+            .state
+            .kinds
+            .iter()
+            .filter(|held| first.kind.is_none_or(|kind| held.kind == kind));
+        let shown = if first.accepted {
+            !kinds
+                .any(|held| held.state == KindState::Off && (first.kind.is_some() || held.waiting))
+        } else {
+            // One that only waits may still be asked for by the request under way.
+            kinds.any(|held| {
+                (first.kind.is_some() && held.state != KindState::Off)
+                    || (first.request.is_none() && held.waiting)
+            })
+        };
+
+        let passed_by = first.request.is_none() && first.since != self.state.last_sync;
+
+        let over = stopped || self.state.account.is_none() || shown || passed_by;
+        if over {
             self.first_sync = None;
         }
+
+        over
     }
 
     /// Every request that was sent, in order.
@@ -271,9 +381,19 @@ impl SyncHandle {
             SyncEvent::MayBeInAccount(device) => self.wait([Waiting::MayBeInAccount(device)]),
             SyncEvent::Answer(id, answer) => {
                 self.open.remove(&id);
-                return cx.emit(SyncNews::Answer(id, answer));
+                let ours = self.answered_first_sync(id, &answer);
+                cx.emit(SyncNews::Answer(id, answer));
+                if ours {
+                    Self::forget_later(cx);
+                }
+                return;
             }
-            SyncEvent::Flow(id, step) => return cx.emit(SyncNews::Flow(id, step)),
+            SyncEvent::Flow(id, step) => {
+                if matches!(step, FlowStep::Closed) && self.closed_first_sync(id) {
+                    Self::forget_later(cx);
+                }
+                return cx.emit(SyncNews::Flow(id, step));
+            }
         }
         cx.notify();
     }
