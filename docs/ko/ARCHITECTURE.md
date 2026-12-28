@@ -964,7 +964,7 @@ stateDiagram-v2
 
 ### 지원 구성 요소
 
-- 토스트 시스템: 성공/정보/경고 토스트를 위한 설정 가능한 자동 닫힘을 갖춘 `crates/dbflux_ui_base/src/toast.rs` 자체 구현입니다(기본 8초, 경고 토스트는 그 두 배; Settings > General에서 설정).
+- 토스트 시스템: 성공/정보/경고 토스트를 위한 설정 가능한 자동 닫힘과 오류 토스트를 위한 별도의 자동 닫힘을 갖춘 `crates/dbflux_ui_base/src/toast.rs` 자체 구현입니다(기본 8초, 경고 토스트는 그 두 배, 오류 토스트는 기본적으로 꺼짐; 둘 다 Settings > General에서 설정).
 - 터널 인프라: `crates/dbflux_tunnel_core/`는 `TunnelConnector` 트레이트와 `ForwardingConnection<R>` 양방향 포워더를 갖춘 RAII `Tunnel`을 제공합니다.
 - 프록시 터널링: `crates/dbflux_proxy/`는 `TunnelConnector`를 통해 SOCKS5 및 HTTP CONNECT 프록시 터널을 구현합니다.
 - SSH 터널링: `crates/dbflux_ssh/src/lib.rs`는 `TunnelConnector`를 통해 SSH 터널을 구현하며, libssh2 안전성을 위해 모든 작업을 하나의 스레드로 직렬화합니다.

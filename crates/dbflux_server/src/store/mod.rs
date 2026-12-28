@@ -71,16 +71,17 @@
 //!
 //! # Unlock (C9')
 //!
-//! The daemon opens the store at startup. When systemd passed the unit's
-//! credentials directory, the passphrase is read from
+//! The daemon opens the store at startup. When the configuration declares
+//! `auto_unlock`, the passphrase is read from
 //! `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` and the store is unlocked
-//! with it — that is the path a physical-TPM unit provides, and a credential
-//! that does not unlock refuses the whole startup. Without a credential the
-//! store starts locked and every resolution answers `secrets_locked`, which the
-//! MCP layer surfaces; the operator unlocks it later over the operator channel
-//! (T6) by calling [`SecretStoreHandle::unlock`], the in-process seam. Nothing
-//! falls back to environment variables, dotenv files or arbitrary files: daemon
-//! mode refuses those sources, next to the store resolution
+//! with it, and a credential that does not unlock refuses the whole startup.
+//! `credential-file` without a credential refuses it too. `physical-tpm`
+//! without one, and no declaration, leave the store locked: every resolution
+//! answers `secrets_locked`, which the MCP layer surfaces; the operator
+//! unlocks it later over the operator channel (T6) by calling
+//! [`SecretStoreHandle::unlock`], the in-process seam. Nothing falls back to
+//! environment variables, dotenv files or arbitrary files: daemon mode refuses
+//! those sources, next to the store resolution
 //! ([`enforce_daemon_value_sources`], C5).
 //!
 //! # Memory (C11)
@@ -494,8 +495,59 @@ pub(crate) fn secrets_locked_message(error: &StoreError) -> Option<String> {
     }
 }
 
+/// The passphrase in the unit's credential, without its final line ending, or
+/// `None` when the unit provides no such file.
+fn read_credential(credential_path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    // Wrapped the moment the read succeeds, so every return clears the same
+    // buffer.
+    let mut passphrase = Zeroizing::new(match std::fs::read(credential_path) {
+        Ok(bytes) => bytes,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: credential_path.to_path_buf(),
+                source,
+            });
+        }
+    });
+    strip_one_line_ending(&mut passphrase);
+    Ok(Some(passphrase))
+}
+
+/// The passphrase of a credential something relies on: a unit that provides
+/// none, or an empty one, is refused.
+pub(crate) fn required_credential(
+    directory: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let Some(directory) = directory else {
+        return Err(StoreError::NoCredentialsDirectory);
+    };
+    let path = directory.join(CREDENTIAL_NAME);
+    match read_credential(&path)? {
+        None => Err(StoreError::MissingCredential { path }),
+        Some(passphrase) if passphrase.is_empty() => Err(StoreError::EmptyCredential { path }),
+        Some(passphrase) => Ok(passphrase),
+    }
+}
+
+/// The credential a new store is created from. There is no rotation, so a
+/// passphrase nobody could type at a terminal or in the desktop is refused.
+pub(crate) fn new_store_credential(
+    directory: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let passphrase = required_credential(directory)?;
+    let typable = passphrase.len() <= format::MAX_SECRET_BYTES
+        && std::str::from_utf8(&passphrase).is_ok_and(|text| !text.chars().any(char::is_control));
+    match directory {
+        Some(directory) if !typable => Err(StoreError::UntypableCredential {
+            path: directory.join(CREDENTIAL_NAME),
+        }),
+        _ => Ok(passphrase),
+    }
+}
+
 /// Unlocks `store` with the passphrase the unit provided in
-/// `$CREDENTIALS_DIRECTORY` (C9'): the path a physical-TPM unit takes.
+/// `$CREDENTIALS_DIRECTORY` (C9').
 ///
 /// A credential that fails to unlock is an error the caller must refuse the
 /// startup with; a missing credential is the default state, a locked store.
@@ -506,23 +558,17 @@ pub fn unlock_from_credentials_directory(
     let Some(directory) = directory else {
         return Ok(CredentialUnlock::NoCredential);
     };
-    let credential_path = directory.join(CREDENTIAL_NAME);
-    // Wrapped the moment the read succeeds, so every return below clears the
-    // same buffer the unlock path clears.
-    let mut passphrase = Zeroizing::new(match std::fs::read(&credential_path) {
-        Ok(bytes) => bytes,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CredentialUnlock::NoCredential);
-        }
-        Err(source) => {
-            return Err(StoreError::Io {
-                path: credential_path,
-                source,
-            });
-        }
-    });
+    match read_credential(&directory.join(CREDENTIAL_NAME))? {
+        Some(passphrase) => unlock_with_credential(store, &passphrase),
+        None => Ok(CredentialUnlock::NoCredential),
+    }
+}
 
-    strip_one_line_ending(&mut passphrase);
+/// Unlocks `store` with a passphrase read from the unit's credential.
+pub(crate) fn unlock_with_credential(
+    store: &SecretStoreHandle,
+    passphrase: &[u8],
+) -> Result<CredentialUnlock, StoreError> {
     // The unlock itself decides what a missing store is: an inaccessible
     // parent directory fails the open with the traversal error it deserves,
     // and only a genuinely absent file is `NothingToUnlock`.
@@ -561,6 +607,14 @@ pub enum StoreError {
     EmptyPassphrase,
     /// `store init` was given two different passphrases.
     PassphraseMismatch,
+    /// The credential was asked for outside a unit that has any.
+    NoCredentialsDirectory,
+    /// The unit's credentials directory holds no store passphrase.
+    MissingCredential { path: PathBuf },
+    /// The store credential holds no passphrase.
+    EmptyCredential { path: PathBuf },
+    /// The store credential holds a passphrase nobody could type later.
+    UntypableCredential { path: PathBuf },
     /// The sealed header did not open: the passphrase is wrong, or the header's
     /// key-derivation fields were modified, which is indistinguishable from
     /// one. The store stays locked.
@@ -623,6 +677,7 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_access(formatter)
+            .or_else(|| self.fmt_credential(formatter))
             .or_else(|| self.fmt_format(formatter))
             .or_else(|| self.fmt_runtime(formatter))
             .unwrap_or(Err(fmt::Error))
@@ -674,6 +729,37 @@ impl StoreError {
             Self::NotFound { name, profile_id } => write!(
                 formatter,
                 "no secret named '{name}' is bound to profile {profile_id}"
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The refusals about the unit's credential.
+    fn fmt_credential(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
+            Self::NoCredentialsDirectory => write!(
+                formatter,
+                "$CREDENTIALS_DIRECTORY is not set, so there is no {CREDENTIAL_NAME} \
+                 credential; load it from a unit with LoadCredential={CREDENTIAL_NAME}:<file>"
+            ),
+            Self::MissingCredential { path } => write!(
+                formatter,
+                "the store credential {} does not exist; add \
+                 LoadCredential={CREDENTIAL_NAME}:<file> to the unit",
+                path.display()
+            ),
+            Self::EmptyCredential { path } => write!(
+                formatter,
+                "the store credential {} is empty; write the passphrase to the file it is \
+                 loaded from",
+                path.display()
+            ),
+            Self::UntypableCredential { path } => write!(
+                formatter,
+                "the store credential {} holds a passphrase nobody could type: it must be one \
+                 line of UTF-8 text without control characters, of at most {} bytes",
+                path.display(),
+                format::MAX_SECRET_BYTES
             ),
             _ => return None,
         })

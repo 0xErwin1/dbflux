@@ -1,0 +1,13 @@
+{
+  "title": "DBFlux redesign: Tasks panel controls · light",
+  "brief": "Cancel, dismiss and Clear finished in the tasks panel use the inline ghost button (24 px), so they fit inside their rows. Starts from redesign-islands-documents-light/01-isl-light-empty.html.",
+  "artboards": [
+    {
+      "file": "01-isl-light-tasks-controls.html",
+      "title": "Tasks panel: inline cancel, dismiss and Clear finished",
+      "tradeoff": "Lighter controls that fit the row; Clear finished has less visual weight.",
+      "width": 1920,
+      "height": 1040
+    }
+  ]
+}

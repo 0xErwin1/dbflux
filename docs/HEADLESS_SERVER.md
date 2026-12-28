@@ -76,7 +76,8 @@ and CSV file sources) are not included.
 
 The daemon keeps secrets in an encrypted file with two commands that touch it
 outside the daemon. Both ask for the passphrase on a terminal, never as an
-argument, and `--store <PATH>` names the file.
+argument (`store init` can also read it from a
+[credential file](#unlock-with-a-credential-file-optional)), and `--store <PATH>` names the file.
 
 ```bash
 dbflux-server store init --store /var/lib/dbflux/store.dbf
@@ -86,7 +87,8 @@ dbflux-server store remove db-password --profile <PROFILE-ID> --store /var/lib/d
 ```
 
 `store init` creates an empty store and refuses to touch a path that is already
-occupied. Its passphrase key is Argon2id; the cost defaults to 64 MiB, 3 passes and
+occupied; with `--from-credential` it leaves an existing store as it is and
+succeeds. Its passphrase key is Argon2id; the cost defaults to 64 MiB, 3 passes and
 1 lane and can be raised with `--kdf-memory-mib` (1 to 1024), `--kdf-iterations`
 (1 to 16) and `--kdf-parallelism` (1 to 8). The cost is written into the file's
 header, so a store opens with the cost it was created with, and an unlock takes as
@@ -233,8 +235,11 @@ The daemon refuses to start, and exits with the reason, at these points:
 - **After the sockets are bound or adopted, while it opens its storage**: an RPC
   auth provider or secret provider is enabled in the daemon's database, and the
   unit provides `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` while the
-  configuration does not declare `auto_unlock` (below). A development run removes
-  the sockets it bound when it refuses here; an adopted socket stays the unit's.
+  configuration does not declare `auto_unlock` (below), or it declares
+  `auto_unlock = "credential-file"` and that credential is missing or empty or
+  there is no store, or the declared credential does not unlock the store. A
+  development run removes the sockets it bound when it refuses here; an adopted
+  socket stays the unit's.
   Daemon mode resolves values through the encrypted store only, so disable or
   remove an RPC provider service first; disabled services and RPC drivers do not
   stop the daemon.
@@ -246,15 +251,24 @@ auto_unlock = "physical-tpm"
 ```
 
 The unit's `dbflux-store.passphrase` credential unlocks the store at startup only
-when the configuration declares `auto_unlock = "physical-tpm"`, a TPM the operator
-controls physically. Seal the credential to it and load it with
-`LoadCredentialEncrypted=`, never `LoadCredential=` or `SetCredential=`. A vTPM
-counts as no TPM: on a VPS leave the key out, start the store locked and unlock it
-over the operator channel. No other value is accepted.
+when the configuration declares `auto_unlock`, which says where the passphrase
+comes from:
+
+| `auto_unlock` | The credential | Without the credential |
+|---|---|---|
+| absent | none; one that is there stops the daemon | the store starts locked |
+| `"physical-tpm"` | sealed to a TPM you control physically, loaded with `LoadCredentialEncrypted=`, never `LoadCredential=` or `SetCredential=` | the store starts locked |
+| `"credential-file"` | a file the server's administrator provides, loaded with `LoadCredential=` ([below](#unlock-with-a-credential-file-optional)) | the daemon refuses to start |
+
+A vTPM counts as no TPM: on a VPS do not declare `"physical-tpm"`. The daemon
+cannot tell how a credential was made, so the declaration is your statement about
+it. No other value is accepted. One final newline in the credential is not part of
+the passphrase.
 
 **Breaking change.** A unit that ships `dbflux-store.passphrase` without
 `auto_unlock` used to unlock the store; the daemon now refuses to start and names
-the credential. Add the declaration (physical TPM only) or remove the credential.
+the credential. Add the declaration that matches where the credential comes from
+(table above) or remove the credential.
 
 Unlock attempts over the operator channel are verified even when the store is
 already unlocked. A successful unlock is audited before it takes effect; the audit
@@ -2133,12 +2147,14 @@ included. The unit's `KillMode=mixed` sends `SIGTERM` to the daemon only, which
 then ends `aws` and `session-manager-plugin` itself, so the plugin closes its
 session at AWS. Whatever is still running once the daemon has exited, or after
 90 s, is killed. The SSO token stays on disk, so no new sign-in is needed while
-it is valid; the store is locked again.
+it is valid; the store is locked again unless `auto_unlock` unlocks it.
 
 ### Unlock with a physical TPM (optional)
 
 A VPS skips this: every VPS, one with a vTPM included, starts locked and is
-unlocked from the desktop. On a machine whose TPM you control physically, seal the
+unlocked from the desktop, or uses a
+[credential file](#unlock-with-a-credential-file-optional). On a machine whose TPM you
+control physically, seal the
 passphrase and install the drop-in:
 
 ```bash
@@ -2157,6 +2173,59 @@ of the file it would belong to the last agent, and the daemon would refuse to
 start), and restart the unit. The
 drop-in uses `LoadCredentialEncrypted=` only; the default unit carries no
 credential, and a credential without the declaration stops the daemon.
+
+### Unlock with a credential file (optional)
+
+Use this when the store must be unlocked after a restart with nobody present and
+the machine has no TPM of yours. The passphrase is a file that sops-nix, agenix
+or you (owner root, mode 0400) provide; systemd copies it into the unit's private
+credentials directory. Add a drop-in, here for a file at
+`/run/secrets/dbflux-store`:
+
+```ini
+# /etc/systemd/system/dbflux-server.service.d/credential-file.conf
+[Service]
+LoadCredential=dbflux-store.passphrase:/run/secrets/dbflux-store
+# Creates the store on the first start and leaves an existing one untouched.
+ExecStartPre=/usr/lib/dbflux/dbflux-server store init --from-credential --store /var/lib/dbflux/store.db
+```
+
+Add `auto_unlock = "credential-file"` to `daemon.toml` as a top-level key, before
+the first `[[agents]]` table, then reload, enable the sockets and restart the
+unit:
+
+```bash
+systemctl daemon-reload
+systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket
+systemctl restart dbflux-server.service
+```
+
+The setup script leaves the sockets disabled while there is no store, and without
+them nothing starts the daemon after a reboot. `--store` must name the same file
+as `store_path`. On a system built by Nix, use the path of the package's
+`dbflux-server`.
+
+`store init --from-credential` reads
+`$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` and refuses a missing or empty
+one. It also refuses one that nobody could type later: after the final newline it
+must be one line of UTF-8 text without control characters, of at most 65,536 bytes.
+When the store exists, it succeeds without reading the credential or changing the
+store. Changing the file does not change the store's passphrase: the daemon then
+refuses to start. Rotating the passphrase is not supported.
+
+**What it protects.** The secrets in `store.db` stay encrypted in a copy or a
+backup that does not also contain the passphrase.
+
+**What it does not.** Whoever is root on the server, or can read the file, can
+open the store. So can whoever gets a disk image or snapshot that holds the file
+in the clear, or holds it encrypted together with its key (a sops-nix or agenix
+host key).
+
+Prefer the [physical TPM](#unlock-with-a-physical-tpm-optional) on hardware you
+control, where the sealed passphrase is useless off that machine. Prefer unlocking
+from the desktop, with no `auto_unlock`, when the server's disk, snapshots or
+administrators must not be able to open the store by themselves and somebody can
+unlock it after each restart.
 
 ### SSH keys
 
@@ -2375,7 +2444,7 @@ toast). A copy that succeeds reloads the machine's profiles.
 
 ### Unlocking a machine's store
 
-A machine starts with its store locked after every restart. Its row shows **locked**
+A machine without `auto_unlock` starts with its store locked after every restart. Its row shows **locked**
 with how long ago it restarted and how many connections wait; **Unlock** in its
 block, or **Unlock secrets…** in its menu, opens the passphrase prompt. Every number
 on the prompt comes from the machine: a wrong passphrase reports the `attempts_left`
@@ -2393,17 +2462,15 @@ A connection of a machine has **Replace secret…** and **Remove from machine…
 row menu, connected or not, when the machine advertises `profile_admin`. Both open a
 dialog that first asks the machine what the operation touches (`profile_impact`).
 
-**Remove from machine…** lists what is removed on the machine (the connection, its
-stored secrets, the inline tunnel only it uses), what is not touched (the database,
-other connections, any copy on this computer, audit rows already written) and what it
-affects: pending approvals (they refuse the removal, and the refusal lists them with
-**Open approvals**), the agents bound by policy (their next call is refused; the policy
-is not edited), the audit row, and that it cannot be undone from here. A production
-connection also asks for its name: the button stays off until what is typed is exactly
-the name, and the machine checks it again. The request keeps running if the dialog is
-closed; the row is dimmed with "removing" until the machine answers, the result is a
-notification, and the row leaves the tree when the machine confirms. Every other
-connection of the machine's list reloads when any desktop removes one.
+**Remove from machine…** is the delete-connection dialog, naming the machine. It adds
+the pending approvals (they refuse the removal, and the refusal lists them with
+**Open approvals**) and the agents bound by policy (their next call is refused; the policy
+is not edited), only when there are any. A production connection also asks for its name:
+the button stays off until what is typed is exactly the name, and the machine checks it
+again. The request keeps running if the dialog is closed; the row is dimmed with
+"removing" until the machine answers, the result is a notification, and the row leaves
+the tree when the machine confirms. Every other connection of the machine's list reloads
+when any desktop removes one.
 
 **Replace secret…** lists the five kinds with what each belongs to and whether the
 machine stores it, never a value, and offers the ones the connection carries. The value

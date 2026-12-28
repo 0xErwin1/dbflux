@@ -21,7 +21,8 @@ pub use active_query::{
 pub use cell_editor::{CellEditorClosedEvent, CellEditorModal, CellEditorSaveEvent};
 pub use confirm::{ConfirmOutcome, ConfirmRequest, ModalConfirm};
 pub use delete_connection::{
-    DeleteConnectionOutcome, DeleteConnectionRequest, ModalDeleteConnection,
+    DeleteConnectionOutcome, DeleteConnectionRequest, ModalDeleteConnection, delete_body,
+    delete_footer, delete_modal, delete_note,
 };
 pub use document_preview::{
     DOC_INDEX_NEW, DocumentPreviewClosedEvent, DocumentPreviewModal, DocumentPreviewSaveEvent,
@@ -43,6 +44,8 @@ pub use parts::{
 pub use schema_drift::{ModalSchemaDrift, SchemaDriftDismissed, SchemaDriftRefresh};
 pub use tunnel_auth::{
     ConnectionPasswordRequest, ModalTunnelAuth, TunnelAuthOutcome, TunnelAuthRequest,
+    secret_prompt_body, secret_prompt_confirm, secret_prompt_field, secret_prompt_footer,
+    secret_prompt_modal, secret_reveal_button,
 };
 pub use unsaved_changes::{
     CloseAction, DirtySummaryEntry, ModalUnsavedChanges, UnsavedChangesOutcome,

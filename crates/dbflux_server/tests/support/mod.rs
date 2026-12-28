@@ -141,6 +141,7 @@ impl DaemonProcess {
             .arg(&config)
             .arg("--dev-bind")
             .arg(&sockets)
+            .env_remove("CREDENTIALS_DIRECTORY")
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_STATE_HOME", directory.path().join("state"))

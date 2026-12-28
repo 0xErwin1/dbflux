@@ -645,8 +645,8 @@ async fn a_reused_profile_is_listed_with_the_copied_values() {
 
     let reply = copy(&mut peer, dev_copy()).await;
 
-    assert_copied(&reply, "dev-2", true);
-    assert!(config(&home).starts_with(&existing));
+    assert_copied(&reply, "dev", false);
+    assert_eq!(config(&home), existing);
     assert_listed_as_copied(&harness, &reply).await;
 }
 

@@ -273,7 +273,7 @@ pub enum ToastAutoDismiss {
     /// Success and Info toasts close after this long, and Warning toasts
     /// after twice it. A toast with actions or progress stays.
     After(Duration),
-    /// Every toast stays until the user dismisses it.
+    /// The toasts this policy governs stay until the user dismisses them.
     Never,
 }
 
@@ -402,11 +402,25 @@ impl Toast {
         self
     }
 
-    /// Resolve the effective auto-dismiss delay for `policy`. `None` keeps
-    /// the toast until the user dismisses it.
-    fn effective_auto_dismiss(&self, policy: ToastAutoDismiss) -> Option<Duration> {
+    /// Resolve the effective auto-dismiss delay: Error toasts follow
+    /// `error_policy`, the other kinds `policy`. `None` keeps the toast until
+    /// the user dismisses it.
+    fn effective_auto_dismiss(
+        &self,
+        policy: ToastAutoDismiss,
+        error_policy: ToastAutoDismiss,
+    ) -> Option<Duration> {
         if let Some(explicit) = self.auto_dismiss_after {
             return Some(explicit);
+        }
+
+        // Actions do not hold an error: nearly every one carries Copy or a
+        // link to the audit log.
+        if matches!(self.kind, ToastKind::Error) {
+            return match error_policy {
+                ToastAutoDismiss::After(delay) if self.progress.is_none() => Some(delay),
+                _ => None,
+            };
         }
 
         let base = match policy {
@@ -452,8 +466,8 @@ struct StoredToast {
     progress: Option<f32>,
     actions: Vec<ToastAction>,
     details_collapsible: bool,
-    /// Auto-dismiss delay this toast was stored with; `None` keeps it until
-    /// the user dismisses it.
+    /// How long the timer armed last runs, which after a hover is the time
+    /// that was left; `None` keeps the toast until the user dismisses it.
     delay: Option<Duration>,
     /// Time left on the timer while the pointer holds it, or `None` while the
     /// timer runs or the toast is persistent.
@@ -486,6 +500,8 @@ pub struct ToastHost {
     warn_info_bucket: TokenBucket,
     /// Delay the stack closes a toast after, from the product's settings.
     auto_dismiss: ToastAutoDismiss,
+    /// The same for Error toasts, which follow their own setting.
+    error_auto_dismiss: ToastAutoDismiss,
     /// Whether the user expanded the stack past [`VISIBLE_TOAST_LIMIT`].
     stack_expanded: bool,
 }
@@ -498,8 +514,15 @@ impl ToastHost {
             next_id: 1,
             warn_info_bucket: TokenBucket::new(BUCKET_CAPACITY, REFILL_INTERVAL),
             auto_dismiss: ToastAutoDismiss::default(),
+            error_auto_dismiss: ToastAutoDismiss::Never,
             stack_expanded: false,
         }
+    }
+
+    /// Applies the Error toast delay from the product's settings to the Error
+    /// toasts pushed from now on. They stay by default.
+    pub fn set_error_auto_dismiss(&mut self, policy: ToastAutoDismiss) {
+        self.error_auto_dismiss = policy;
     }
 
     /// Applies the auto-dismiss delay from the product's settings to the
@@ -528,7 +551,7 @@ impl ToastHost {
         // past the visible limit for the rest of the session.
         self.stack_expanded = false;
 
-        let delay = toast.effective_auto_dismiss(self.auto_dismiss);
+        let delay = toast.effective_auto_dismiss(self.auto_dismiss, self.error_auto_dismiss);
 
         // Initially-collapsed when the toast opts in AND there's something to hide.
         let stored = StoredToast {
@@ -674,6 +697,7 @@ impl ToastHost {
 
         toast.timer_generation = toast.timer_generation.wrapping_add(1);
         let generation = toast.timer_generation;
+        toast.delay = Some(delay);
         toast.timer_armed_at = Some(Instant::now());
         toast.paused_remaining = None;
 
@@ -1308,7 +1332,7 @@ mod action_tests {
 #[cfg(test)]
 mod auto_dismiss_tests {
     use gpui::{AppContext as _, Entity, TestAppContext};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         BUCKET_CAPACITY, Toast, ToastAction, ToastAutoDismiss, ToastHost, VISIBLE_TOAST_LIMIT,
@@ -1423,6 +1447,129 @@ mod auto_dismiss_tests {
         host.update(cx, |host, cx| host.pause_timer(1, cx));
         tick(cx, Duration::from_secs(60));
         assert_eq!(shown(&host, cx), 1, "a held toast does not close");
+
+        host.update(cx, |host, cx| host.resume_timer(1, cx));
+        tick(cx, Duration::from_secs(9));
+        assert_eq!(shown(&host, cx), 0, "leaving restarts the timer");
+    }
+
+    #[gpui::test]
+    fn by_default_an_error_stays_with_or_without_actions(cx: &mut TestAppContext) {
+        let host = new_host(cx);
+        host.update(cx, |host, cx| {
+            host.push_rich(Toast::error("boom"), cx);
+            host.push_rich(
+                Toast::error("boom").action(ToastAction::new("copy", "Copy")),
+                cx,
+            );
+        });
+
+        tick(cx, Duration::from_secs(600));
+        assert_eq!(shown(&host, cx), 2);
+    }
+
+    /// The error policy applies as is, even to a toast with actions.
+    #[gpui::test]
+    fn an_error_with_actions_closes_after_exactly_the_error_delay(cx: &mut TestAppContext) {
+        let host = new_host(cx);
+        host.update(cx, |host, cx| {
+            host.set_error_auto_dismiss(ToastAutoDismiss::from_secs(15));
+            host.push_rich(
+                Toast::error("boom").action(ToastAction::new("copy", "Copy")),
+                cx,
+            );
+        });
+
+        tick(cx, Duration::from_secs(14));
+        assert_eq!(shown(&host, cx), 1, "still shown before the error delay");
+
+        tick(cx, Duration::from_secs(1));
+        assert_eq!(shown(&host, cx), 0, "closed at the error delay");
+    }
+
+    #[gpui::test]
+    fn the_error_delay_keeps_progress_and_yields_to_an_explicit_delay(cx: &mut TestAppContext) {
+        let host = new_host(cx);
+        host.update(cx, |host, cx| {
+            host.set_error_auto_dismiss(ToastAutoDismiss::from_secs(15));
+            host.push_rich(Toast::error("working").progress(0.5), cx);
+            host.push_rich(
+                Toast::error("own delay").auto_dismiss_after(Duration::from_secs(3)),
+                cx,
+            );
+        });
+
+        host.read_with(cx, |host, _| {
+            assert_eq!(host.toasts[0].delay, None, "an error with progress stays");
+            assert_eq!(host.toasts[1].delay, Some(Duration::from_secs(3)));
+        });
+    }
+
+    #[gpui::test]
+    fn the_error_delay_and_the_toast_delay_are_independent(cx: &mut TestAppContext) {
+        let host = new_host(cx);
+        host.update(cx, |host, cx| {
+            host.set_auto_dismiss(ToastAutoDismiss::Never);
+            host.set_error_auto_dismiss(ToastAutoDismiss::from_secs(30));
+            host.push_rich(Toast::error("boom"), cx);
+            host.push_rich(Toast::warning("careful"), cx);
+        });
+
+        host.read_with(cx, |host, _| {
+            assert_eq!(host.toasts[0].delay, Some(Duration::from_secs(30)));
+            assert_eq!(host.toasts[1].delay, None);
+        });
+
+        host.update(cx, |host, cx| {
+            host.set_auto_dismiss(ToastAutoDismiss::from_secs(8));
+            host.push_rich(Toast::warning("careful"), cx);
+        });
+        assert_eq!(
+            host.read_with(cx, |host, _| host.toasts.last().unwrap().delay),
+            Some(Duration::from_secs(16)),
+            "the error delay does not reach a warning"
+        );
+    }
+
+    /// Each hover keeps the time that is left, not the one the toast started
+    /// with, so hovering again and again does not extend it.
+    #[gpui::test]
+    fn a_second_hover_keeps_the_time_left_after_the_first(cx: &mut TestAppContext) {
+        let host = new_host(cx);
+        let run_for = |host: &mut ToastHost, secs| {
+            host.toasts[0].timer_armed_at = Instant::now().checked_sub(Duration::from_secs(secs));
+        };
+
+        host.update(cx, |host, cx| {
+            host.set_error_auto_dismiss(ToastAutoDismiss::from_secs(60));
+            host.push_rich(Toast::error("boom"), cx);
+
+            run_for(host, 40);
+            host.pause_timer(1, cx);
+            host.resume_timer(1, cx);
+
+            run_for(host, 10);
+            host.pause_timer(1, cx);
+
+            let left = host.toasts[0].paused_remaining.expect("a held timer");
+            assert!(
+                left <= Duration::from_secs(10),
+                "50 of 60 seconds ran, but {left:?} are left"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn hovering_holds_an_error_timer(cx: &mut TestAppContext) {
+        let host = new_host(cx);
+        host.update(cx, |host, cx| {
+            host.set_error_auto_dismiss(ToastAutoDismiss::from_secs(8));
+            host.push_rich(Toast::error("boom"), cx);
+        });
+
+        host.update(cx, |host, cx| host.pause_timer(1, cx));
+        tick(cx, Duration::from_secs(60));
+        assert_eq!(shown(&host, cx), 1, "a held error does not close");
 
         host.update(cx, |host, cx| host.resume_timer(1, cx));
         tick(cx, Duration::from_secs(9));

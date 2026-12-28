@@ -87,17 +87,6 @@ pub(super) fn section_text(text: String) -> Text {
         .muted_foreground()
 }
 
-/// An icon and one line, as the board's "Removed" and "Not touched" lists.
-pub(super) fn list_line(text: String, icon: AppIcon, color: gpui::Hsla) -> AnyElement {
-    div()
-        .flex()
-        .items_start()
-        .gap(Spacing::SM)
-        .child(Icon::new(icon).size(Heights::ICON_SM).color(color))
-        .child(div().flex_1().min_w_0().child(Text::body(text)))
-        .into_any_element()
-}
-
 /// An icon, a title and the sentence under it, as "What it affects" lists.
 pub(super) fn effect_line(
     icon: AppIcon,

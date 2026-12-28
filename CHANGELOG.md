@@ -6,14 +6,18 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
+* **Error toast timeout** — A new setting in **Settings > General > Notifications** closes error toasts after 8, 15 or 30 seconds, including those with buttons such as **Copy**. It is off by default, so errors stay until you dismiss them. See `docs/SETTINGS.md`.
 * **AWS SSO sign-in for a linked machine** — Opening a machine's connection that needs an AWS SSO login now shows the same sign-in dialog as a local connection, naming the machine, and opens the connection once you approve it. The token stays on the server and gives access to every account and role you have. The server needs the `aws` command line tool. See `docs/HEADLESS_SERVER.md`.
 * **AWS SSO profiles on a linked machine** — **Copy to machine…** now takes a connection's AWS SSO auth profile with it, without credentials: the headless server reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. A server that needs updating first says so. The dialog is shorter: what travels is one line, and the footer note, the name hint and the ready banner are gone. See `docs/HEADLESS_SERVER.md`.
 * **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
 - A connection that reaches its database through AWS SSM can be copied to a linked machine and connects from there, for you and for agents, with the machine's AWS SSO session. The server needs the `aws` CLI and `session-manager-plugin`
 * **AWS tools on an installed server** — The `dbflux-server` Nix package now brings `aws` and `session-manager-plugin`; other installs add both themselves, and the setup script says when one is missing. Stopping or restarting the service now lets an open SSM tunnel close its session at AWS. See `docs/HEADLESS_SERVER.md`.
+- The headless server can unlock its secret store at start from a passphrase file you provide: declare `auto_unlock = "credential-file"`, and `store init --from-credential` creates the store from the same file. See `docs/HEADLESS_SERVER.md`
 
 ### Changed
 
+* **Shorter remove and unlink dialogs for linked machines** — **Remove from machine…** and **Unlink machine…** now use the delete-connection dialog, adding only what the server makes necessary
+* **Shorter unlock dialog for linked machines** — Unlocking a machine now uses the password prompt of SSH tunnels, with the machine's name, the attempts left and the retry wait
 * **New SQL connections start with TLS on** — The connection form now selects `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB) or `on` (SQL Server) instead of the unencrypted mode. Saved, imported and URI connections keep the mode they had. A SQL Server without encryption refuses `on`; choose `off` for it. Editing a Redshift connection also keeps its saved SSL mode, which went back to `disable`
 
 ### Fixed
@@ -29,8 +33,15 @@ All notable changes to DBFlux will be documented in this file.
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
 - Menus and dropdown lists no longer show a square shadow behind their cut corners, and their border now follows the cuts
 - Pressing Enter to rename a saved query no longer also loads that query over the text in the editor
+- The cancel and dismiss buttons of the tasks panel no longer overflow their rows, and **Clear finished** is a smaller text button
 - Renaming a saved query no longer removes it from its folder or writes back older text, and the history panel keeps the same query selected when the list changes
 - Saving a snippet that was changed or deleted since you opened it, for example by a second DBFlux window sharing the data, no longer overwrites it: the form keeps your text and says why it was not saved
+- AWS profiles are listed with the values the AWS SDK reads: comments, nested blocks and split sections no longer give a profile another section's account or region. A profile the SDK ignores, such as one with a space in its name, is no longer listed. A config the SDK cannot read is listed as before
+- The AWS profile list and its editor use the file in `AWS_CONFIG_FILE` when it is set, as the AWS tools do
+- Saving an AWS profile changes the section the list shows. A header with a comment after it is edited in place instead of being added again, and a section written in more than one place is refused without writing
+- Saving an AWS profile leaves its `[services]` section alone unless the endpoint changed, never modifies one that another profile names with a comment after it, and says why when the file could not be read or written. The credentials file is only written when a key was entered
+- A new AWS profile whose name differs only in case from an existing one is added instead of being dropped without a message
+- AWS config backups carry the whole file name, so two files in one directory no longer share one, and a write no longer reuses a `.tmp` file that was already there
 
 ### Security
 

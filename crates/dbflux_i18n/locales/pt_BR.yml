@@ -4738,6 +4738,68 @@ machines:
     result:
       auth_profile_renamed: "Perfil de autenticação lá: %{name}."
       no_reply: "%{machine} não respondeu e pode ter copiado a conexão: a lista dessa máquina mostra se copiou."
+  admin:
+    close: "Fechar"
+    loading: "Perguntando à máquina o que isso afeta…"
+    refused:
+      check_again: "Verificar novamente"
+      try_again: "Tentar novamente"
+      unlock: "Desbloquear %{machine}…"
+      not_carried: "Esta conexão não contém esse segredo."
+      not_supported: "Esta máquina não administra suas conexões por aqui. Atualize o servidor dela."
+      store_locked_cause: "O cofre de segredos da máquina está bloqueado."
+      store_locked_title: "O cofre de segredos de %{machine} está bloqueado"
+      unreachable_title: "%{machine} está inacessível"
+    remove:
+      warning: "Você está prestes a excluir a seguinte conexão de %{machine}. Não é possível desfazer."
+      pending: "Aprovações pendentes: %{count}. A máquina recusa a exclusão até que sejam decididas."
+      agents: "Agentes que perdem o acesso: %{agents}."
+      type_name_label: "Digite o nome da conexão para confirmar"
+      type_name_placeholder: "Digite %{name}"
+      name_refused: "Esse não é o nome da conexão. Digite-o novamente."
+      removing: "Removendo…"
+      failed_title: "Não foi possível remover %{name}"
+      still_there: "Nada foi removido."
+      gone: "%{name} não está mais em %{machine}. Nada foi removido."
+      refused_pending: "%{machine} recusou: há aprovações pendentes (%{count}). Nada foi removido."
+      pending_line: "%{actor} · aguardando %{waiting}"
+      pending_cause: "Há aprovações pendentes na conexão: %{count}."
+      open_approvals: "Abrir aprovações de %{machine}"
+      store_locked_body: "Nada foi removido (secrets_locked)."
+      audit_title: "Não removida: não foi possível gravar a linha de auditoria"
+      audit_body: "Nada foi removido: %{machine} não conseguiu gravar no log de auditoria (audit_unavailable)."
+      unreachable_hint: "Se o link caiu depois que a solicitação saiu, a máquina pode tê-la aplicado. Verifique a árvore de conexões antes de tentar de novo."
+      done_title: "%{name} removida de %{machine}"
+      done_body: "A conexão e seus segredos armazenados foram excluídos. %{count} agentes vinculados a ela por política serão recusados na próxima chamada. A remoção está no log de auditoria da máquina."
+      done_body_one: "A conexão e seus segredos armazenados foram excluídos. 1 agente vinculado a ela por política será recusado na próxima chamada. A remoção está no log de auditoria da máquina."
+      done_body_none: "A conexão e seus segredos armazenados foram excluídos. A remoção está no log de auditoria da máquina."
+      durability_title: "Removida, mas pode não sobreviver a uma falha"
+      durability_body: "%{machine} aplicou a remoção, mas não conseguiu sincronizar o diretório do cofre com o disco. Verifique o disco da máquina."
+  unlink:
+    title: "Desvincular máquina"
+    warning: "Você está prestes a desvincular a seguinte máquina."
+    confirm: "Desvincular"
+    failed_banner: "Não foi possível desvincular. A máquina continua vinculada."
+    close: "Fechar"
+    retry: "Tentar novamente"
+  unlock:
+    title: "Desbloquear %{machine}"
+    wrong_none: "Senha incorreta. Não restam tentativas: começa uma espera. O cofre continua bloqueado."
+    wrong_one: "Senha incorreta. Resta %{count} tentativa antes de começar uma espera. O cofre continua bloqueado."
+    wrong_other: "Senha incorreta. Restam %{count} tentativas antes de começar uma espera. O cofre continua bloqueado."
+    throttled: "Muitas senhas incorretas da sua conta em %{machine}. Essa tentativa não foi verificada. Tente novamente em %{seconds} s."
+    audit_title: "Não desbloqueado: não foi possível gravar a linha de auditoria"
+    failed_title: "Não foi possível desbloquear %{machine}"
+    names_and: "%{head} e %{last}"
+    no_store_banner: "Ainda não há cofre de segredos"
+    run_on: "Execute em %{machine}"
+    copy_command: "Copiar comando"
+    confirm: "Desbloquear"
+    confirm_wait: "Desbloquear em %{seconds} s"
+    done_title: "Segredos desbloqueados em %{machine}"
+    done_body: "%{count} conexões estão disponíveis novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_one: "1 conexão está disponível novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_none: "Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
 modals:
   close: Fechar
   confirm:
@@ -5308,12 +5370,16 @@ settings:
       group: "Notificações"
     toast_timeout:
       label: "Tempo dos avisos"
-      hint: "Avisos de sucesso, informação e alerta fecham sozinhos depois deste tempo. Erros, e avisos com uma ação ou progresso, permanecem até serem dispensados. Passar o ponteiro sobre um aviso pausa o tempo."
+      hint: "Avisos de sucesso, informação e alerta fecham sozinhos depois deste tempo. Os que têm uma ação ou progresso permanecem até serem dispensados. Passar o ponteiro sobre um aviso pausa o tempo."
       option:
         "4s": "4 segundos"
         "8s": "8 segundos"
         "15s": "15 segundos"
+        "30s": "30 segundos"
         never: "Manter até dispensar"
+    error_toast_timeout:
+      label: "Tempo dos avisos de erro"
+      hint: "Avisos de erro fecham sozinhos depois deste tempo, mesmo com botões como Copiar. Passar o ponteiro sobre um aviso pausa o tempo."
     mcp_approval_notifications:
       label: "Notificar quando um agente MCP solicitar aprovação"
       hint: "Mostra uma notificação da área de trabalho, ou um aviso no app quando o DBFlux está em foco."
@@ -5777,7 +5843,9 @@ settings:
     cancel: Cancelar
     mirror_label_fallback: Somente leitura — gerenciado externamente
     conflict_message: "Este perfil foi modificado em disco (%{label}) desde que você o abriu. Recarregue para ver os valores atuais antes de salvar."
+    save_refused: "Não foi salvo"
     partial_saved_message: "%{written_label} foi salvo com sucesso, mas %{conflicted_label} foi modificado em disco desde que você abriu o formulário. Recarregue para atualizar e reaplicar suas alterações."
+    partial_save_failed: "%{written_label} foi salvo, mas %{failed_label} não: %{reason}"
     login_required_hint: "Login necessário — clique em Entrar para carregar as opções da lista."
     session_expired_hint: Sessão expirada — entre novamente para recarregar as opções
     session_expired_click_hint: "Sessão expirada — clique em Entrar para atualizar as opções da lista."

@@ -236,6 +236,57 @@ fn an_undo_reports_an_added_section_whose_header_was_only_respelled() {
     }
 }
 
+/// The profile list falls back for such a file; a copy must not.
+#[test]
+fn a_config_the_sdk_cannot_read_takes_no_copy() {
+    const CHILD: &str = "DBFLUX_TEST_UNREADABLE_CONFIG";
+    const CONFIG: &str = "[default]\n  region = us-east-1\n";
+    if std::env::var_os(CHILD).is_some() {
+        let fields = [
+            ("sso_start_url", "https://example.awsapps.com/start"),
+            ("sso_region", "us-east-1"),
+            ("sso_account_id", "111111111111"),
+            ("sso_role_name", "Admin"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        let spec = SsoProfileSpec::from_fields("dev", &fields.into()).expect("fields");
+
+        let refused = place_sso_profile(&spec).map(|_| ()).expect_err("refused");
+        assert!(refused.contains("cannot be read"), "{refused}");
+        return;
+    }
+    let home = tempfile::tempdir().expect("a directory");
+    let path = home.path().join(".aws/config");
+    fs::create_dir(home.path().join(".aws")).expect("the directory");
+    fs::write(&path, CONFIG).expect("seed");
+
+    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--exact",
+            "sso_copy::tests::a_config_the_sdk_cannot_read_takes_no_copy",
+        ])
+        .env_remove("AWS_CONFIG_FILE")
+        .env_remove("AWS_SHARED_CREDENTIALS_FILE")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env(CHILD, "1")
+        .output()
+        .expect("run the child");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(&path).expect("the config"), CONFIG);
+    assert_eq!(
+        fs::read_dir(home.path().join(".aws"))
+            .expect("list")
+            .count(),
+        1
+    );
+}
+
 #[cfg(unix)]
 const PARTIAL_WRITE_DIRECTORY: &str = "DBFLUX_TEST_PARTIAL_WRITE";
 

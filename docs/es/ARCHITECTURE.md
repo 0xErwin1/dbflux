@@ -1747,8 +1747,9 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
 
 - Sistema de toasts: `crates/dbflux_ui_base/src/toast.rs` implementación
   personalizada con auto-dismiss configurable para toasts de
-  success/info/warning (por defecto 8 s, y el doble para los de warning; se
-  ajusta en Settings > General).
+  success/info/warning (por defecto 8 s, y el doble para los de warning) y otro
+  aparte para los de error (desactivado por defecto); ambos se ajustan en
+  Settings > General.
 - Infraestructura de tunnels: `crates/dbflux_tunnel_core/` provee `Tunnel` RAII
   con el trait `TunnelConnector` y el forwarder bidireccional
   `ForwardingConnection<R>`.

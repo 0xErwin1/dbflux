@@ -10,7 +10,7 @@ use dbflux_core::{TaskId, TaskManager, TaskSnapshot, TaskStatus};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-const STAGE_ROW_HEIGHT: Rems = ui(26.0);
+pub(super) const STAGE_ROW_HEIGHT: Rems = ui(26.0);
 const STAGE_INDENT: Rems = ui(57.0);
 const STAGE_NESTING_STEP: Rems = ui(16.0);
 const STAGE_FONT: Rems = ui(12.0);
@@ -258,8 +258,9 @@ pub(super) fn stage_rows(
                                 SharedString::from(format!("cancel-task-button-{stage_id}")),
                                 dbflux_i18n::t!("tasks_panel.cancel"),
                             )
+                            .inline()
+                            .ghost()
                             .icon(AppIcon::X)
-                            .icon_size(ShellMetrics::TASK_CHEVRON)
                             .icon_only()
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {

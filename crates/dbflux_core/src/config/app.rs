@@ -386,11 +386,18 @@ pub struct GeneralSettings {
 
     // -- Notifications --
     /// Auto-dismiss delay for toasts, in seconds. Success and Info toasts
-    /// close after it and Warning toasts after twice it; an Error toast and
-    /// a toast with actions or progress stay until it is dismissed. `0`
-    /// keeps every toast until the user dismisses it.
+    /// close after it and Warning toasts after twice it; a toast with actions
+    /// or progress stays until it is dismissed. `0` keeps them all until the
+    /// user dismisses them. Error toasts follow
+    /// `error_toast_auto_dismiss_secs` instead.
     #[serde(default = "default_toast_auto_dismiss_secs")]
     pub toast_auto_dismiss_secs: u32,
+
+    /// Auto-dismiss delay for Error toasts, in seconds, with or without
+    /// actions; one with progress stays. `0`, the default, keeps them until
+    /// the user dismisses them.
+    #[serde(default = "default_error_toast_auto_dismiss_secs")]
+    pub error_toast_auto_dismiss_secs: u32,
 
     // -- Editor --
     /// Modal (Vim) editing in multi-line editors. Off by default.
@@ -508,6 +515,7 @@ impl GeneralSettings {
     /// size.
     pub const INTERFACE_SIZE_STEP: f32 = 1.0;
     pub const DEFAULT_TOAST_AUTO_DISMISS_SECS: u32 = 8;
+    pub const DEFAULT_ERROR_TOAST_AUTO_DISMISS_SECS: u32 = 0;
     pub const DEFAULT_KEY_HINTS_DELAY_MS: u32 = 200;
     pub const MIN_KEY_HINTS_DELAY_MS: u32 = 0;
     pub const MAX_KEY_HINTS_DELAY_MS: u32 = 2000;
@@ -570,6 +578,10 @@ impl GeneralSettings {
 
 fn default_toast_auto_dismiss_secs() -> u32 {
     GeneralSettings::DEFAULT_TOAST_AUTO_DISMISS_SECS
+}
+
+fn default_error_toast_auto_dismiss_secs() -> u32 {
+    GeneralSettings::DEFAULT_ERROR_TOAST_AUTO_DISMISS_SECS
 }
 
 fn default_key_hints_delay_ms() -> u32 {
@@ -637,6 +649,7 @@ impl Default for GeneralSettings {
             object_preview_size_limit_mib: default_object_preview_size_limit_mib(),
             key_value_size_limit_mib: default_key_value_size_limit_mib(),
             toast_auto_dismiss_secs: Self::DEFAULT_TOAST_AUTO_DISMISS_SECS,
+            error_toast_auto_dismiss_secs: Self::DEFAULT_ERROR_TOAST_AUTO_DISMISS_SECS,
             vim_mode: false,
             table_alias_completion: true,
             table_alias_use_as: false,

@@ -83,10 +83,9 @@ pub(super) struct AuthProfilesSection {
     /// `None` for stored (non-reflected) profiles — those use the standard
     /// SQLite save path which has no snapshot concept.
     edit_snapshot: Option<AuthEditSnapshot>,
-    /// Non-`None` when a `save_edit` call returned `Conflict` or `PartialSaved`.
-    /// Contains a human-readable message to display, plus `true` if a Reload
-    /// button should be shown.
-    edit_conflict_msg: Option<(String, bool)>,
+    /// Non-`None` when a `save_edit` call did not save everything: the title and
+    /// the message to display, plus `true` when a Reload button helps.
+    edit_conflict_msg: Option<(String, String, bool)>,
 
     input_name: Entity<InputState>,
     form_inputs: HashMap<String, Entity<InputState>>,
@@ -290,6 +289,45 @@ fn resolve_dangling(edit_caps: Option<&AuthEditCapabilities>, origin: &str) -> D
 /// before saving again.
 fn resolve_conflict_message(target: &dbflux_core::AuthEditTarget) -> String {
     crate::labels::auth_profiles_conflict_message(&target.label)
+}
+
+/// The title and message for a save that did not write everything, and whether
+/// a Reload button helps; `None` for one that did.
+fn unsaved_notice(outcome: AuthSaveOutcome) -> Option<(String, String, bool)> {
+    let changed_on_disk = || dbflux_i18n::t!("settings.auth_profiles.changed_on_disk");
+    let not_saved = || dbflux_i18n::t!("settings.auth_profiles.save_refused");
+
+    match outcome {
+        AuthSaveOutcome::Saved => None,
+        AuthSaveOutcome::Conflict { target } => {
+            Some((changed_on_disk(), resolve_conflict_message(&target), true))
+        }
+        // Reloading would show the same file, so it is not offered.
+        AuthSaveOutcome::Refused { reason } => Some((not_saved(), reason, false)),
+        // One resource was written, so the form is stale in both cases.
+        AuthSaveOutcome::PartialSaved {
+            written,
+            conflicted,
+            reason: Some(reason),
+        } => Some((
+            not_saved(),
+            crate::labels::auth_profiles_partial_save_failed_message(
+                &written.label,
+                &conflicted.label,
+                &reason,
+            ),
+            true,
+        )),
+        AuthSaveOutcome::PartialSaved {
+            written,
+            conflicted,
+            reason: None,
+        } => Some((
+            changed_on_disk(),
+            resolve_partial_saved_message(&written, &conflicted),
+            true,
+        )),
+    }
 }
 
 /// Build the user-visible message for a `PartialSaved` save outcome.
@@ -1763,19 +1801,8 @@ impl AuthProfilesSection {
                 cx.notify();
             }
 
-            AuthSaveOutcome::Conflict { target } => {
-                // Section changed on disk since the form was opened — block save.
-                self.edit_conflict_msg = Some((resolve_conflict_message(&target), true));
-                cx.notify();
-            }
-
-            AuthSaveOutcome::PartialSaved {
-                written,
-                conflicted,
-            } => {
-                // One resource succeeded; the other conflicted.
-                self.edit_conflict_msg =
-                    Some((resolve_partial_saved_message(&written, &conflicted), true));
+            unsaved => {
+                self.edit_conflict_msg = unsaved_notice(unsaved);
                 cx.notify();
             }
         }
@@ -2598,12 +2625,8 @@ impl AuthProfilesSection {
             div()
                 .flex()
                 .flex_col()
-                .when_some(conflict_msg, |content, (msg, show_reload)| {
-                    let mut banner = BannerBlock::new(
-                        BannerVariant::Warning,
-                        dbflux_i18n::t!("settings.auth_profiles.changed_on_disk"),
-                    )
-                    .with_body(msg);
+                .when_some(conflict_msg, |content, (title, msg, show_reload)| {
+                    let mut banner = BannerBlock::new(BannerVariant::Warning, title).with_body(msg);
 
                     if show_reload {
                         banner = banner.with_actions(
@@ -3855,6 +3878,7 @@ mod tests {
             AuthSaveOutcome::PartialSaved {
                 written: config_target,
                 conflicted: credentials_target,
+                reason: None,
             },
         ];
 
@@ -3869,6 +3893,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_failed_second_write_shows_its_reason_and_both_files() {
+        use dbflux_core::{AuthEditTarget, AuthSaveOutcome};
+        let target = |label: &str| AuthEditTarget {
+            id: label.to_string(),
+            label: label.to_string(),
+        };
+
+        let (title, message, reload) = super::unsaved_notice(AuthSaveOutcome::PartialSaved {
+            written: target("first-file"),
+            conflicted: target("second-file"),
+            reason: Some("no permission".to_string()),
+        })
+        .expect("a notice");
+
+        assert_eq!(
+            title,
+            dbflux_i18n::t!("settings.auth_profiles.save_refused")
+        );
+        for part in ["first-file", "second-file", "no permission"] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert!(reload);
     }
 
     // -----------------------------------------------------------------------
