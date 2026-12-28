@@ -195,6 +195,10 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::Execute),
         ),
         (
+            "general-error-toast-timeout.*",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
             "general-*-font-family",
             KeyboardPath::Command(Command::Execute),
         ),

@@ -420,6 +420,9 @@ fn toast_timeout_copy_resolves_in_every_locale() {
         "settings.general.toast_timeout.option.8s",
         "settings.general.toast_timeout.option.15s",
         "settings.general.toast_timeout.option.never",
+        "settings.general.toast_timeout.option.30s",
+        "settings.general.error_toast_timeout.label",
+        "settings.general.error_toast_timeout.hint",
     ] {
         let english = dbflux_i18n::t!(key, locale = "en");
         assert!(!english.is_empty(), "{key} resolved empty for en");
@@ -434,6 +437,59 @@ fn toast_timeout_copy_resolves_in_every_locale() {
             assert_ne!(value, english, "{key} missing in {locale}");
         }
     }
+}
+
+#[test]
+fn error_toast_timeout_choices_round_trip_through_their_dropdown_index() {
+    for (index, stored) in [8u32, 15, 30, 0].into_iter().enumerate() {
+        assert_eq!(GeneralSection::error_toast_timeout_for_index(index), stored);
+        assert_eq!(
+            GeneralSection::error_toast_timeout_index(stored),
+            Some(index)
+        );
+    }
+
+    assert_eq!(GeneralSection::error_toast_timeout_index(4), None);
+    assert_eq!(
+        GeneralSection::error_toast_timeout_for_index(99),
+        dbflux_core::GeneralSettings::DEFAULT_ERROR_TOAST_AUTO_DISMISS_SECS
+    );
+}
+
+#[test]
+fn choosing_an_error_toast_timeout_marks_dirty_and_saves() {
+    with_general_section_saved(
+        |section, window, cx| {
+            assert_eq!(section.gen_settings.error_toast_auto_dismiss_secs, 0);
+
+            section.gen_settings.error_toast_auto_dismiss_secs =
+                GeneralSection::error_toast_timeout_for_index(2);
+            assert_eq!(section.general_change_count(cx), 1);
+
+            section.save_general_settings(window, cx);
+
+            assert_eq!(
+                section
+                    .app_state
+                    .read(cx)
+                    .general_settings()
+                    .error_toast_auto_dismiss_secs,
+                30
+            );
+        },
+        |section, _window, cx| {
+            let stored = section
+                .app_state
+                .read(cx)
+                .storage_runtime()
+                .general_settings()
+                .get()
+                .expect("stored general settings readable")
+                .map(|settings| settings.error_toast_auto_dismiss_secs);
+            assert_eq!(stored, Some(30));
+            assert!(!section.has_unsaved_general_changes(cx));
+        },
+    );
 }
 
 #[test]

@@ -5357,12 +5357,16 @@ settings:
       group: "Notificaciones"
     toast_timeout:
       label: "Duración de los avisos"
-      hint: "Los avisos de éxito, información y advertencia se cierran solos al cabo de este tiempo. Los errores, y los avisos con una acción o progreso, permanecen hasta que se descarten. Pasar el puntero por encima de un aviso detiene su temporizador."
+      hint: "Los avisos de éxito, información y advertencia se cierran solos al cabo de este tiempo. Los que tienen una acción o progreso permanecen hasta que se descarten. Pasar el puntero por encima de un aviso detiene su temporizador."
       option:
         "4s": "4 segundos"
         "8s": "8 segundos"
         "15s": "15 segundos"
+        "30s": "30 segundos"
         never: "Mantener hasta descartarlos"
+    error_toast_timeout:
+      label: "Duración de los avisos de error"
+      hint: "Los avisos de error se cierran solos al cabo de este tiempo, incluso con botones como Copiar. Pasar el puntero por encima de un aviso detiene su temporizador."
     mcp_approval_notifications:
       label: "Avisar cuando un agente MCP solicita aprobación"
       hint: "Muestra una notificación de escritorio, o un aviso dentro de la app cuando DBFlux tiene el foco."

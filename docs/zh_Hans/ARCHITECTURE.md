@@ -980,7 +980,7 @@ stateDiagram-v2
 
 ### 支撑组件
 
-- Toast 提示系统：`crates/dbflux_ui_base/src/toast.rs` 自研实现，对成功/信息/警告类 Toast 提示提供可配置的自动消失（默认 8 秒，警告类为其两倍；在 Settings > General 中调整）。
+- Toast 提示系统：`crates/dbflux_ui_base/src/toast.rs` 自研实现，对成功/信息/警告类 Toast 提示提供可配置的自动消失（默认 8 秒，警告类为其两倍），并为错误类提供单独的自动消失设置（默认关闭）；两者均在 Settings > General 中调整。
 - 隧道基础设施：`crates/dbflux_tunnel_core/` 提供 RAII `Tunnel`，带 `TunnelConnector` trait 与 `ForwardingConnection<R>` 双向转发器。
 - 代理隧道：`crates/dbflux_proxy/` 经由 `TunnelConnector` 实现 SOCKS5 与 HTTP CONNECT 代理隧道。
 - SSH 隧道：`crates/dbflux_ssh/src/lib.rs` 经由 `TunnelConnector` 实现 SSH 隧道，为保障 libssh2 安全，所有操作串行到单个线程上。

@@ -1,0 +1,20 @@
+{
+  "title": "DBFlux redesign: Error toast timeout (#1696) · light",
+  "brief": "Issue #1696: error toasts can close on their own after a time the user picks. A new Error toast timeout dropdown sits under Toast timeout in Settings › General › Notifications, with 8, 15 and 30 seconds and Keep until dismissed, which is the default and today's behavior.",
+  "artboards": [
+    {
+      "file": "01-isl-light-error-toast-timeout.html",
+      "title": "Settings › General › Notifications: Error toast timeout at its default",
+      "tradeoff": "One more dropdown under Toast timeout; errors keep staying until dismissed unless the user picks a delay.",
+      "width": 1320,
+      "height": 900
+    },
+    {
+      "file": "02-isl-light-error-toast-timeout-menu.html",
+      "title": "Settings › General › Notifications: Error toast timeout, choices open",
+      "tradeoff": "Starts at 8 seconds and adds 30, because an error takes longer to read than a success; the choices differ from Toast timeout.",
+      "width": 1320,
+      "height": 900
+    }
+  ]
+}
