@@ -54,9 +54,18 @@ RestartSec=2s
 # (crates/dbflux_server/src/daemon/mod.rs): four stages of up to 10 s each
 # (operator statements, operator sessions, agent connections, agent clients)
 # and an audit drain of up to 15 s, 55 s in all, plus the operator's refusal
-# rows (one audit write of up to 6 s). 90 s covers that sum with margin, so
-# systemd never kills the daemon halfway through writing its audit trail.
+# rows (one audit write of up to 6 s). After that it ends the SSM tunnels still
+# open and gives each plugin up to 2 s to close. 90 s covers that sum with
+# margin, so systemd never kills the daemon halfway through writing its audit
+# trail.
 TimeoutStopSec=90s
+
+# C11: on stop or restart, ask only the daemon to end. It then ends `aws` and
+# `session-manager-plugin` itself, so the plugin closes its session at AWS. By
+# default systemd asks every process at once, and the plugin would leave the
+# session open. Anything still running after the daemon is gone, or after
+# TimeoutStopSec, is killed.
+KillMode=mixed
 
 # C11: no core file, so a crash cannot write the unlocked store key or a
 # secret out of memory. The daemon also sets PR_SET_DUMPABLE=0 itself.
@@ -126,6 +135,12 @@ Environment=XDG_DATA_HOME=/var/lib
 Environment=XDG_CONFIG_HOME=/var/lib/dbflux/config
 Environment=XDG_CACHE_HOME=/var/lib/dbflux/cache
 Environment=XDG_STATE_HOME=/var/lib/dbflux/state
+
+# C11: where the daemon looks for `aws` and `session-manager-plugin`, which AWS
+# connections need. This is systemd's usual search path; the AWS CLI installer
+# and the plugin's deb and rpm put their commands in /usr/local/bin. The Nix
+# package replaces it with the two tools it brings.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # C6, S6: the daemon opens unix sockets (its own and the driver and provider
 # endpoints) and reaches databases over inet, so unix and inet are the only

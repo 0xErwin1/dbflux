@@ -34,6 +34,7 @@ CONFIG_SOURCE = ROOT / "crates" / "dbflux_server" / "src" / "daemon" / "config.r
 STORE_SOURCE = ROOT / "crates" / "dbflux_server" / "src" / "store" / "mod.rs"
 AGENT_SOURCE = ROOT / "crates" / "dbflux_agent" / "src" / "lib.rs"
 DAEMON_SOURCE = ROOT / "crates" / "dbflux_server" / "src" / "daemon" / "mod.rs"
+SSM_TRANSPORT_SOURCE = ROOT / "crates" / "dbflux_server" / "src" / "daemon" / "transport" / "ssm" / "mod.rs"
 NIX_SERVER = ROOT / "nix" / "server.nix"
 WORKFLOW = ROOT / ".github" / "workflows" / "headless-packaging.yml"
 DOCUMENTATION = ROOT / "docs" / "HEADLESS_SERVER.md"
@@ -49,6 +50,10 @@ UNIT_FILES = [AGENT_SOCKET, OPERATOR_SOCKET, SERVICE]
 SECTION_PATTERN = re.compile(r"^\[(\w+)\]$")
 DIRECTIVE_PATTERN = re.compile(r"^([A-Za-z]+)=(.*)$")
 ROW_PATTERN = re.compile(r"\b(?:C\d+'?|S\d+|M\d+)\b")
+
+# systemd's own search path for services, which holds /usr/local/bin, where the
+# AWS CLI installer and the session-manager-plugin packages put their commands.
+UNIT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
 def rust_constant(source: Path, name: str) -> str:
@@ -186,9 +191,9 @@ class ServiceUnitIsHardened(unittest.TestCase):
         for command in self.service["ExecStartPre"]:
             self.assertTrue(command.startswith("/"), command)
 
-    def test_the_stop_timeout_covers_the_daemons_worst_case_teardown(self):
+    def worst_case_teardown(self):
         # The teardown waits CLIENT_SHUTDOWN_TIMEOUT once per stage and the
-        # audit drain once; systemd must not kill the daemon inside that sum.
+        # audit drain once.
         source = DAEMON_SOURCE.read_text()
         client = int(re.search(r"const CLIENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs\((\d+)\)", source).group(1))
         drain = int(re.search(r"const AUDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs\((\d+)\)", source).group(1))
@@ -196,13 +201,43 @@ class ServiceUnitIsHardened(unittest.TestCase):
         teardown = teardown[: teardown.index("\n}\n")]
         stages = len(re.findall(r"\(CLIENT_SHUTDOWN_TIMEOUT\)", teardown))
         self.assertEqual(stages, 4, "the teardown gained or lost a bounded stage; update this test and the unit comment")
-        worst_case = stages * client + drain
+        return stages * client + drain
+
+    def test_the_stop_timeout_covers_the_daemons_worst_case_teardown(self):
+        # systemd must not kill the daemon inside that sum.
+        worst_case = self.worst_case_teardown()
         timeout = self.service["TimeoutStopSec"]
         self.assertEqual(len(timeout), 1)
         seconds = int(re.fullmatch(r"(\d+)s?", timeout[0]).group(1))
         self.assertGreaterEqual(seconds, worst_case + 5, f"TimeoutStopSec={timeout[0]} is inside the {worst_case} s teardown")
         text = SERVICE.read_text()
         self.assertIn(f"{worst_case} s", text, "the unit comment must name the sum of the teardown bounds")
+
+    def test_the_stop_timeout_also_covers_the_tunnels_grace(self):
+        # The daemon ends the SSM tunnels after the teardown and waits for the
+        # plugin before it kills what is left.
+        source = SSM_TRANSPORT_SOURCE.read_text()
+        grace = int(re.search(r"const END_GRACE: Duration = Duration::from_secs\((\d+)\)", source).group(1))
+        refusal_rows = 6
+        seconds = int(re.fullmatch(r"(\d+)s?", self.service["TimeoutStopSec"][0]).group(1))
+        self.assertGreaterEqual(seconds, self.worst_case_teardown() + refusal_rows + grace + 5)
+        self.assertIn(f"{grace} s to close", SERVICE.read_text())
+
+    def test_stop_signals_only_the_daemon_so_it_can_end_the_plugin(self):
+        # The default, control-group, sends SIGTERM to `aws` and the plugin at
+        # the same moment, and the plugin then leaves its session open at AWS.
+        self.assertEqual(self.service.get("KillMode"), ["mixed"])
+
+    def test_the_search_path_holds_where_the_aws_installers_put_their_commands(self):
+        environment = [value for value in self.service["Environment"] if value.startswith("PATH=")]
+        self.assertEqual(environment, [f"PATH={UNIT_PATH}"])
+
+    def test_the_aws_files_land_in_the_private_state_directory(self):
+        # The AWS config and token caches are under $HOME/.aws; the daemon and
+        # the CLI create them, private because of the umask.
+        self.assertIn("HOME=/var/lib/dbflux", self.service["Environment"])
+        self.assertIn("dbflux", self.service["StateDirectory"][0].split())
+        self.assertEqual(self.service["UMask"], ["0077"])
 
     def test_the_binary_digest_is_checked_before_the_daemon_starts(self):
         pre = self.service["ExecStartPre"]
@@ -336,6 +371,28 @@ class NixPackageDigest(unittest.TestCase):
         for hook in ("postFixup", "preFixup", "postInstallCheck", "preDistPhases", "distPhase"):
             later = [i for i, line in enumerate(self.lines) if re.match(rf"^\s*{hook}\s*=", line) and i > self.digest_line()]
             self.assertEqual(later, [], f"{hook} runs after the digest")
+
+
+class NixPackageTools(unittest.TestCase):
+    """S7: the packaged unit finds the AWS CLI and the Session Manager plugin."""
+
+    TOOLS = ("awscli2", "ssm-session-manager-plugin")
+
+    def setUp(self):
+        self.text = NIX_SERVER.read_text()
+
+    def test_the_tools_are_inputs_an_override_can_replace(self):
+        arguments = self.text[self.text.index("{\n") : self.text.index("}:\n")]
+        for tool in self.TOOLS:
+            self.assertRegex(arguments, rf"(?m)^\s*{tool},$")
+            self.assertNotIn(f"pkgs.{tool}", self.text)
+
+    def test_the_packaged_units_search_path_is_the_two_tools_and_nothing_else(self):
+        expected = (
+            f'--replace-fail "PATH={UNIT_PATH}" '
+            f'"PATH=${{pkgs.lib.makeBinPath [ {" ".join(self.TOOLS)} ]}}"'
+        )
+        self.assertIn(expected, self.text)
 
 
 class WorkflowCoversTheTest(unittest.TestCase):
@@ -981,6 +1038,59 @@ main --server-binary "{server}" --server-sha256 {digests[server]} \
         result = self.source_and_run(stubs, scratch / "config", environment)
         calls = log.read_text().splitlines() if log.exists() else []
         return result, [call for call in calls if call.startswith("restart ")]
+
+    def report_aws_tools(self, scratch, present, snippet=""):
+        """The script's AWS check against a unit whose PATH holds `present`."""
+        tools = Path(scratch, "tools")
+        tools.mkdir()
+        for name in present:
+            tool = tools / name
+            tool.write_text("#!/bin/sh\n")
+            tool.chmod(0o755)
+        units = Path(scratch, "packaging", "systemd")
+        units.mkdir(parents=True)
+        (units / "dbflux-server.service").write_text(f"[Service]\nEnvironment=PATH={tools}\n")
+        result = self.source_and_run(
+            f"{snippet}\nreport_missing_aws_tools", scratch, {"DBFLUX_PACKAGING_DIR": str(units.parent)}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def test_missing_aws_tools_are_named_in_one_line_with_what_needs_them(self):
+        aws_need = "`aws` (AWS SSO sign-in and SSM connections)"
+        plugin_need = "`session-manager-plugin` (SSM connections)"
+        for present, named in (
+            ((), [aws_need, plugin_need]),
+            (("aws",), [plugin_need]),
+            (("session-manager-plugin",), [aws_need]),
+        ):
+            with self.subTest(present=present), tempfile.TemporaryDirectory() as scratch:
+                output = self.report_aws_tools(scratch, present)
+            self.assertEqual(len(output.splitlines()), 1, output)
+            for need in (aws_need, plugin_need):
+                self.assertEqual(need in output, need in named, output)
+
+    def test_aws_tools_the_unit_hides_are_reported_as_missing(self):
+        # A link on the daemon's PATH into a directory ProtectHome=yes empties.
+        for target in ("/root/aws-cli/aws", "/home/me/bin/aws", "/run/user/0/aws"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as scratch:
+                output = self.report_aws_tools(
+                    scratch, ("aws", "session-manager-plugin"), f"readlink() {{ echo {target}; }}"
+                )
+            self.assertIn("`aws`", output)
+            self.assertIn("`session-manager-plugin`", output)
+            self.assertIn("/home", output)
+
+    def test_present_aws_tools_are_not_mentioned(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.assertEqual(self.report_aws_tools(scratch, ("aws", "session-manager-plugin")), "")
+
+    def test_the_setup_run_checks_the_aws_tools(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result, _ = self.run_setup(scratch, snippet="report_missing_aws_tools() { echo aws-checked; }")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("aws-checked", result.stdout)
 
     def test_a_first_run_over_a_running_daemon_restarts_it(self):
         with tempfile.TemporaryDirectory() as scratch:

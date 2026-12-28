@@ -1986,6 +1986,10 @@ the `store init` command and the `systemctl enable --now` command to run after i
 and running the script again once the store exists enables them. `--no-enable`
 leaves the sockets alone in every case.
 
+The script does not install the [AWS tools](#what-aws-connections-need). When the
+daemon's `PATH` has no `aws` or no `session-manager-plugin`, or one of them is really
+under `/home` or `/root`, it says so in one line and carries on.
+
 Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
 `daemon.toml`; the daemon refuses a configuration with no agent. When the user was
 deleted and created again, the entry keeps its client id and takes the new uid.
@@ -2062,8 +2066,12 @@ the descriptor names `agent` and `operator` the daemon tells them apart by.
   has no `-` prefix, so its failure stops the unit;
 - `TimeoutStopSec=90s`: the daemon's teardown is bounded stage by stage (four
   stages of up to 10 s and an audit drain of up to 15 s, 55 s in all, plus a
-  refusal-row write of up to 6 s), and systemd must not kill it halfway through
-  writing its audit trail;
+  refusal-row write of up to 6 s), after which it gives each SSM plugin up to 2 s
+  to close, and systemd must not kill it halfway through writing its audit trail;
+- `KillMode=mixed`: stopping the unit asks only the daemon to end (see
+  [Stopping the daemon](#stopping-the-daemon));
+- `Environment=PATH=`: where the daemon looks for the
+  [AWS tools](#what-aws-connections-need);
 - `LimitMEMLOCK=16M`: the daemon locks the pages that hold the store's key in
   memory (see [Swap and locked memory](#swap-and-locked-memory)), and with no
   capability the limit is its whole budget;
@@ -2087,6 +2095,45 @@ the same output, after the build's own fixup (reference removal, stripping, rpat
 shrinking), so the check holds for the store's immutable, root-owned copy.
 `sha256sum --check --strict result/share/dbflux/dbflux.sha256` verifies it.
 The agent forwarder is the separate `dbflux-agent` package.
+
+### What AWS connections need
+
+[AWS SSO sign-in](#signing-the-server-in-to-aws-sso) needs the AWS CLI (`aws`,
+version 2) on the server. [SSM connections](#ssm-connections) need it and
+`session-manager-plugin`. Other connections need neither.
+
+- **NixOS and the Nix package.** The package brings both, from `awscli2` and
+  `ssm-session-manager-plugin`, and the unit's `PATH` holds those two and nothing
+  else. To use other builds, override the two inputs, for example
+  `dbflux-server.override { awscli2 = myAwsCli; }`. No other command can be
+  found by name there, so give an external provider's command, and the commands a
+  hook runs when hooks are enabled, as absolute paths. On NixOS, a configuration
+  that sets anything under `systemd.services.dbflux-server` adds NixOS's default
+  `PATH` to the unit, which replaces this one: set
+  `systemd.services.dbflux-server.enableDefaultPath = false;` next to it.
+- **Other systems** (the setup script, from a release or a source build). Install
+  both yourself, following AWS's instructions for the AWS CLI version 2 and the
+  Session Manager plugin. The unit looks in `/usr/local/sbin`, `/usr/local/bin`,
+  `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin`. Install them outside `/home` and
+  `/root`: the unit's `ProtectHome=yes` hides both from the daemon, even behind a
+  link in `/usr/local/bin`.
+
+The daemon finds the tools when it needs them, so installing them needs no
+restart.
+
+**Where the sign-in is kept.** The daemon's `HOME` is `/var/lib/dbflux`, so its
+AWS config is `/var/lib/dbflux/.aws/config`, the SSO token is under
+`.aws/sso/cache` and the AWS CLI keeps the role credentials it obtains under
+`.aws/cli/cache`. The files belong to `dbflux` and only that user can read them.
+
+### Stopping the daemon
+
+`systemctl stop` and `systemctl restart` close every open connection, SSM tunnels
+included. The unit's `KillMode=mixed` sends `SIGTERM` to the daemon only, which
+then ends `aws` and `session-manager-plugin` itself, so the plugin closes its
+session at AWS. Whatever is still running once the daemon has exited, or after
+90 s, is killed. The SSO token stays on disk, so no new sign-in is needed while
+it is valid; the store is locked again.
 
 ### Unlock with a physical TPM (optional)
 

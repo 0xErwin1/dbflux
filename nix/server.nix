@@ -10,6 +10,10 @@
   craneLib,
   version,
   src,
+  # What AWS connections start at run time: the AWS CLI and the plugin it runs
+  # for an SSM tunnel. Inputs, so an override can replace them.
+  awscli2,
+  ssm-session-manager-plugin,
 }:
 let
   commonArgs = {
@@ -63,8 +67,9 @@ craneLib.buildPackage (
     # lib/systemd/system and share/dbflux (docs/HEADLESS_SERVER.md §
     # Deployment). The units name the paths of the other packaging layouts
     # (`/usr/lib/dbflux`, `/usr/bin/sha256sum`, `/etc/dbflux`); here they point
-    # into the store instead. The agent forwarder is another package and runs
-    # under an SSH forced command, not under this unit, so it is not listed.
+    # into the store instead, and the unit's PATH is the AWS tools only. The
+    # agent forwarder is another package and runs under an SSH forced command,
+    # not under this unit, so it is not listed.
     postInstall = ''
       unit_dir=$out/lib/systemd/system
       share_dir=$out/share/dbflux
@@ -81,7 +86,8 @@ craneLib.buildPackage (
       substituteInPlace "$unit_dir/dbflux-server.service" \
         --replace-fail /usr/lib/dbflux/dbflux-server "$out/bin/dbflux-server" \
         --replace-fail /usr/bin/sha256sum ${pkgs.coreutils}/bin/sha256sum \
-        --replace-fail /etc/dbflux/dbflux.sha256 "$share_dir/dbflux.sha256"
+        --replace-fail /etc/dbflux/dbflux.sha256 "$share_dir/dbflux.sha256" \
+        --replace-fail "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "PATH=${pkgs.lib.makeBinPath [ awscli2 ssm-session-manager-plugin ]}"
     '';
 
     # The digest the unit checks (C11) describes the binary as it is installed.
