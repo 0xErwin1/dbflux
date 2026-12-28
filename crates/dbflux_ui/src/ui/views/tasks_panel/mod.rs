@@ -426,7 +426,8 @@ impl TasksPanel {
                     "tasks-clear-finished",
                     dbflux_i18n::t!("tasks_panel.clear_finished"),
                 )
-                .icon(AppIcon::CircleX)
+                .inline()
+                .ghost()
                 .disabled(counts.finished == 0)
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -578,8 +579,9 @@ impl TasksPanel {
                                     SharedString::from(format!("cancel-task-button-{task_id}")),
                                     dbflux_i18n::t!("tasks_panel.cancel"),
                                 )
+                                .inline()
+                                .ghost()
                                 .icon(AppIcon::X)
-                                .icon_size(ShellMetrics::TASK_CHEVRON)
                                 .icon_only()
                                 .disabled(!is_cancellable)
                                 .on_click(cx.listener(
@@ -599,9 +601,9 @@ impl TasksPanel {
                                     SharedString::from(format!("dismiss-task-button-{task_id}")),
                                     dbflux_i18n::t!("tasks_panel.dismiss"),
                                 )
+                                .inline()
                                 .ghost()
                                 .icon(AppIcon::X)
-                                .icon_size(ShellMetrics::TASK_CHEVRON)
                                 .icon_only()
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
