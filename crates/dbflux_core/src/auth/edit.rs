@@ -97,6 +97,9 @@ pub enum AuthSaveOutcome {
         written: AuthEditTarget,
         /// The resource whose section hash did not match the snapshot.
         conflicted: AuthEditTarget,
+        /// Why the second write was not made, when it was not a change on
+        /// disk.
+        reason: Option<String>,
     },
 }
 
@@ -168,10 +171,12 @@ mod tests {
                 id: "credentials".to_string(),
                 label: "path/to/secondary".to_string(),
             },
+            reason: None,
         };
         let AuthSaveOutcome::PartialSaved {
             written,
             conflicted,
+            ..
         } = outcome
         else {
             panic!("expected PartialSaved variant");
@@ -197,6 +202,7 @@ mod tests {
                     id: "credentials".to_string(),
                     label: "path/to/secondary".to_string(),
                 },
+                reason: None,
             },
         ];
 

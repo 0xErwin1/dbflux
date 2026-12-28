@@ -299,6 +299,20 @@ pub(crate) fn auth_profiles_partial_saved_message(
     )
 }
 
+/// Builds the message for a `PartialSaved` outcome whose second write failed.
+pub(crate) fn auth_profiles_partial_save_failed_message(
+    written_label: &str,
+    failed_label: &str,
+    reason: &str,
+) -> String {
+    dbflux_i18n::t!(
+        "settings.auth_profiles.partial_save_failed",
+        written_label = written_label,
+        failed_label = failed_label,
+        reason = reason
+    )
+}
+
 /// Formats the status message shown while the Settings-window auth-profile
 /// login is starting.
 pub(crate) fn auth_profiles_starting_login(name: &str) -> String {

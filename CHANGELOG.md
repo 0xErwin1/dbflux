@@ -33,7 +33,8 @@ All notable changes to DBFlux will be documented in this file.
 - AWS profiles are listed with the values the AWS SDK reads: comments, nested blocks and split sections no longer give a profile another section's account or region. A profile the SDK ignores, such as one with a space in its name, is no longer listed. A config the SDK cannot read is listed as before
 - The AWS profile list and its editor use the file in `AWS_CONFIG_FILE` when it is set, as the AWS tools do
 - Saving an AWS profile changes the section the list shows. A header with a comment after it is edited in place instead of being added again, and a section written in more than one place is refused without writing
-- Saving an AWS profile leaves its `[services]` section alone unless the endpoint changed, never modifies one that another profile names with a comment after it, and says why when the file could not be read or written
+- Saving an AWS profile leaves its `[services]` section alone unless the endpoint changed, never modifies one that another profile names with a comment after it, and says why when the file could not be read or written. The credentials file is only written when a key was entered
+- A new AWS profile whose name differs only in case from an existing one is added instead of being dropped without a message
 - AWS config backups carry the whole file name, so two files in one directory no longer share one, and a write no longer reuses a `.tmp` file that was already there
 
 ### Security

@@ -558,7 +558,7 @@ fn parse_services_line(
     };
 
     if !is_indented(line) {
-        *current_service = value.is_empty().then_some(key);
+        *current_service = opens_a_block(&value).then_some(key);
         return;
     }
 
@@ -577,6 +577,11 @@ fn parse_services_line(
         "ssm" => endpoints.ssm = Some(value),
         _ => {}
     }
+}
+
+/// Whether the value of a `key =` line is empty, but for a comment.
+fn opens_a_block(value: &str) -> bool {
+    value.is_empty() || value.starts_with(['#', ';'])
 }
 
 fn is_indented(line: &str) -> bool {
@@ -891,15 +896,14 @@ fn read_config_or_default(path: &std::path::Path) -> Result<String, std::io::Err
     }
 }
 
-/// Whether a header of `contents` names `section` in any letter case, indented
-/// or not: nothing is appended beside such a section.
+/// Whether a header of `contents` names `section`, indented or not: nothing is
+/// appended beside such a section.
 fn section_exists(contents: &str, section: SectionKind<'_>) -> bool {
-    let wanted = section.to_string();
     contents
         .lines()
         .filter_map(header_name)
         .filter_map(config_section)
-        .any(|found| found.to_string().eq_ignore_ascii_case(&wanted))
+        .any(|found| found == section)
 }
 
 fn profile_section_exists(contents: &str, name: &str) -> bool {
@@ -1029,8 +1033,28 @@ fn hash_section(contents: &str, section: SectionKind<'_>) -> Option<AwsSectionHa
     Some(AwsSectionHash(hasher.finalize().into()))
 }
 
+/// Hashes the profile with the `[services]` section it names, because the form
+/// shows the endpoint of that section.
 pub(crate) fn hash_config_section(contents: &str, profile_name: &str) -> Option<AwsSectionHash> {
-    hash_section(contents, SectionKind::Profile(profile_name))
+    let profile = hash_section(contents, SectionKind::Profile(profile_name))?;
+    let services = parse_aws_config_str(contents)
+        .into_iter()
+        .find(|listed| !listed.is_sso_session && listed.name == profile_name)
+        .and_then(|listed| listed.services)
+        .and_then(|name| {
+            hash_section(
+                contents,
+                SectionKind::Services(without_inline_comment(&name)),
+            )
+        });
+    let Some(services) = services else {
+        return Some(profile);
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(profile.0);
+    hasher.update(services.0);
+    Some(AwsSectionHash(hasher.finalize().into()))
 }
 
 pub(crate) fn hash_sso_session_section(contents: &str, name: &str) -> Option<AwsSectionHash> {
@@ -1041,9 +1065,29 @@ pub(crate) fn hash_credentials_section(contents: &str, name: &str) -> Option<Aws
     hash_section(contents, SectionKind::Keys(name))
 }
 
-/// Fails when the keys of `name` cannot be saved in one place.
+/// Fails when the keys of `name` cannot be saved safely.
 pub(crate) fn check_credentials_editable(contents: &str, name: &str) -> Result<(), String> {
-    single_block(contents, SectionKind::Keys(name)).map(|_| ())
+    keys_block(contents, name).map(|_| ())
+}
+
+/// The one block that holds the keys of `name`. An indented line continues the
+/// value above it, and an edit would drop it, so such a block is refused.
+fn keys_block(contents: &str, name: &str) -> Result<Option<Range<usize>>, String> {
+    let section = SectionKind::Keys(name);
+    let range = single_block(contents, section)?;
+    let raw = range.clone().and_then(|range| contents.get(range));
+
+    let mut under_a_key = false;
+    for line in raw.unwrap_or_default().lines().skip(1) {
+        if !is_indented(line) {
+            under_a_key |= line_key_value(line).is_some();
+        } else if under_a_key && !line.trim().is_empty() {
+            return Err(format!(
+                "{section} has indented lines; remove their indentation, then save again"
+            ));
+        }
+    }
+    Ok(range)
 }
 
 // ── Credentials atomic writer ─────────────────────────────────────────────────
@@ -1281,14 +1325,7 @@ pub(crate) fn replace_or_append_credentials_block(
     name: &str,
     fields: &[(&str, &str)],
 ) -> Result<String, String> {
-    let range = match single_block(contents, SectionKind::Keys(name)) {
-        Ok(range) => range,
-        // Blank fields keep what is there, so nothing has to be written.
-        Err(_) if fields.iter().all(|(_, value)| value.is_empty()) => {
-            return Ok(contents.to_string());
-        }
-        Err(refusal) => return Err(refusal),
-    };
+    let range = keys_block(contents, name)?;
     let raw = range.clone().and_then(|range| contents.get(range));
     let header = raw
         .and_then(|raw| raw.lines().next())
@@ -1335,7 +1372,7 @@ fn refuse_indented_lines(
     let mut key = None;
     for line in raw.lines().skip(1).filter(|line| !line.trim().is_empty()) {
         if !is_indented(line) {
-            if let Some((name, _)) = parse_key_value(line) {
+            if let Some((name, _)) = line_key_value(line) {
                 key = Some(name);
             }
             continue;
@@ -1434,7 +1471,11 @@ pub(crate) fn apply_value_source_endpoint(
     else {
         return Ok(contents.to_string());
     };
-    if profile.value_source_endpoint_url.as_deref() == endpoint_url {
+    let listed_url = profile
+        .value_source_endpoint_url
+        .as_deref()
+        .filter(|url| !url.is_empty());
+    if listed_url == endpoint_url {
         return Ok(contents.to_string());
     }
 
@@ -1445,6 +1486,14 @@ pub(crate) fn apply_value_source_endpoint(
         let body = edit_value_source_endpoints("", Some(url));
         return link_new_services_section(contents, &profiles, profile_name, &body);
     };
+
+    if section_name.contains(['\n', '#', ';', '[', ']']) {
+        return Err(format!(
+            "{} names a services section that no header can hold; correct its 'services' value, \
+             then save again",
+            SectionKind::Profile(profile_name)
+        ));
+    }
 
     let section = SectionKind::Services(section_name);
     let range = single_block(contents, section)?;
@@ -1596,7 +1645,8 @@ fn line_key_value(line: &str) -> Option<(String, String)> {
 fn find_service(lines: &[String], service: &str) -> Option<(usize, usize)> {
     let header = lines.iter().position(|line| {
         !is_indented(line)
-            && line_key_value(line).is_some_and(|(key, value)| key == service && value.is_empty())
+            && line_key_value(line)
+                .is_some_and(|(key, value)| key == service && opens_a_block(&value))
     })?;
 
     let end = lines
@@ -2149,10 +2199,11 @@ output=json
     }
 
     #[test]
-    fn profile_section_exists_is_case_insensitive() {
-        let contents = "[profile Dev]\nregion = us-west-2\n";
-        assert!(profile_section_exists(contents, "dev"));
-        assert!(profile_section_exists(contents, "DEV"));
+    fn profile_section_exists_matches_the_exact_name() {
+        let contents = "[profile Dev]\nregion = us-west-2\n[Default]\n";
+        assert!(profile_section_exists(contents, "Dev"));
+        assert!(!profile_section_exists(contents, "dev"));
+        assert!(profile_section_exists(contents, "default"));
     }
 
     #[test]
