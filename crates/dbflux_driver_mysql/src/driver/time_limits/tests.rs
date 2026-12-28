@@ -30,11 +30,18 @@ fn options_without_settings_get_the_default_limits() {
 
 #[test]
 fn uri_settings_win_over_the_default_limits() {
-    let mut query = "?tcp_connect_timeout_ms=1000&tcp_keepalive_time_ms=5000".to_string();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    query.push_str("&tcp_keepalive_probe_interval_secs=3&tcp_keepalive_probe_count=2");
-    #[cfg(target_os = "linux")]
-    query.push_str("&tcp_user_timeout_ms=6000");
+    let probes = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "&tcp_keepalive_probe_interval_secs=3&tcp_keepalive_probe_count=2"
+    } else {
+        ""
+    };
+    let user_timeout = if cfg!(target_os = "linux") {
+        "&tcp_user_timeout_ms=6000"
+    } else {
+        ""
+    };
+    let query =
+        format!("?tcp_connect_timeout_ms=1000&tcp_keepalive_time_ms=5000{probes}{user_timeout}");
 
     let opts = bounded_uri(&query);
 

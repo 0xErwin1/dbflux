@@ -1,7 +1,4 @@
-use super::{
-    TEST_DEFAULT_LIMIT, apply_connect_defaults, connect_limit, connect_limit_with,
-    within as within_limit,
-};
+use super::{TEST_DEFAULT_LIMIT, apply_connect_defaults, connect_limit, connect_limit_with};
 use crate::RedshiftDriver;
 use crate::connection::{RedshiftSslMode, RedshiftTlsCerts, connect_with_ssl_mode};
 use dbflux_core::{Connection, ConnectionProfile, DbConfig, DbDriver, DbError};
@@ -110,6 +107,7 @@ fn with_short_default<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stat
     })
 }
 
+#[cfg(target_os = "linux")]
 fn two_addresses(_host: &str, _port: u16) -> usize {
     2
 }
@@ -223,7 +221,7 @@ fn a_dead_first_address_still_leaves_time_for_the_second() {
              connect_timeout=1"
         );
         let config: postgres::Config = text.parse().expect("parses");
-        within_limit(limit, move || config.connect(postgres::NoTls).map(|_| ()))
+        super::within(limit, move || config.connect(postgres::NoTls).map(|_| ()))
     });
 
     connected

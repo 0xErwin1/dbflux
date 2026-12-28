@@ -116,6 +116,15 @@ pub(super) fn connect_limit(config: &postgres::Config) -> Option<Duration> {
     connect_limit_with(config, resolved_addresses)
 }
 
+/// The name to look up, if any: a Unix socket has none.
+fn tcp_name(host: &Host) -> Option<&str> {
+    match host {
+        Host::Tcp(name) => Some(name),
+        #[cfg(unix)]
+        Host::Unix(_) => None,
+    }
+}
+
 fn resolved_addresses(host: &str, port: u16) -> usize {
     // A name that does not resolve fails in the client, which reports why.
     (host, port)
@@ -140,14 +149,10 @@ pub(super) fn connect_limit_with(
         .iter()
         .enumerate()
         .filter(|(index, _)| config.get_hostaddrs().get(*index).is_none())
-        .filter_map(|(index, host)| match host {
-            Host::Tcp(name) => {
-                let ports = config.get_ports();
-                let port = ports.get(index).or_else(|| ports.first());
-                Some((name.clone(), port.copied().unwrap_or(5432)))
-            }
-            #[cfg(unix)]
-            Host::Unix(_) => None,
+        .filter_map(|(index, host)| {
+            let ports = config.get_ports();
+            let port = ports.get(index).or_else(|| ports.first());
+            Some((tcp_name(host)?.to_string(), port.copied().unwrap_or(5432)))
         })
         .collect();
     let other_targets = targets - names.len();

@@ -68,6 +68,7 @@ fn assert_timed_out(error: DbError) {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "the read limit applies on Unix only")]
 fn a_form_connect_to_a_silent_server_times_out() {
     for ssl_mode in ["DISABLED", "PREFERRED", "REQUIRED"] {
         let profile = direct_profile(silent_server(), ssl_mode);
@@ -79,6 +80,7 @@ fn a_form_connect_to_a_silent_server_times_out() {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "the read limit applies on Unix only")]
 fn a_uri_connect_to_a_silent_server_times_out() {
     let profile = uri_profile(silent_server());
 
@@ -88,6 +90,7 @@ fn a_uri_connect_to_a_silent_server_times_out() {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "the read limit applies on Unix only")]
 fn a_provided_stream_to_a_silent_server_times_out() {
     for ssl_mode in ["DISABLED", "PREFERRED"] {
         let dialer = LoopbackDialer::new(silent_server(), TransportKind::Proxy);
