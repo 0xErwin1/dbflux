@@ -49,7 +49,7 @@ impl gpui::Global for MachineSourceRequest {}
 /// Whether a machine can be asked, and what its link says when it cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Reach {
-    Connected { version: String },
+    Connected,
     Down { detail: String, since: Instant },
 }
 
@@ -99,7 +99,7 @@ impl MachineSource {
     }
 
     pub(super) fn reachable(&self) -> bool {
-        matches!(self.reach, Reach::Connected { .. })
+        matches!(self.reach, Reach::Connected)
     }
 }
 
@@ -182,9 +182,7 @@ fn describe_link(state: &LinkState) -> String {
 
 fn reach_of(state: Option<&LinkState>, previous: Option<&Reach>) -> Reach {
     match state {
-        Some(LinkState::Connected { server_version, .. }) => Reach::Connected {
-            version: server_version.clone(),
-        },
+        Some(LinkState::Connected { .. }) => Reach::Connected,
         Some(other) => Reach::Down {
             detail: describe_link(other),
             since: match previous {

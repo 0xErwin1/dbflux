@@ -640,7 +640,7 @@ fn the_reason_field_says_what_the_text_is_for(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_detail_lays_its_eight_fields_out_in_two_rows_of_four(cx: &mut TestAppContext) {
+fn the_detail_lays_its_seven_fields_out_in_rows_of_four(cx: &mut TestAppContext) {
     let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
     select(&opened, window, "a");
 
@@ -648,14 +648,16 @@ fn the_detail_lays_its_eight_fields_out_in_two_rows_of_four(cx: &mut TestAppCont
     let client = bounds_of(&frame, "approval-field-client");
     let classification = bounds_of(&frame, "approval-field-classification");
     let policy = bounds_of(&frame, "approval-field-policy");
+    let rows = bounds_of(&frame, "approval-field-rows-affected");
     let transaction = bounds_of(&frame, "approval-field-transaction");
 
     assert_eq!(client.origin.y, classification.origin.y);
     assert!(classification.origin.x > client.origin.x);
-    assert!(policy.origin.y > client.origin.y);
-    assert_eq!(policy.origin.x, client.origin.x);
-    assert_eq!(policy.origin.y, transaction.origin.y);
-    assert!(transaction.origin.x > policy.origin.x);
+    assert_eq!(policy.origin.y, client.origin.y);
+    assert!(rows.origin.y > client.origin.y);
+    assert_eq!(rows.origin.x, client.origin.x);
+    assert_eq!(rows.origin.y, transaction.origin.y);
+    assert!(transaction.origin.x > rows.origin.x);
 }
 
 #[gpui::test]
