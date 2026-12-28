@@ -6,6 +6,9 @@ Reporta en privado a través de GitHub Security Advisories:
 
 **https://github.com/0xErwin1/dbflux/security/advisories/new**
 
+Si no tienes una cuenta de GitHub, escribe a
+[security@dbflux.dev](mailto:security@dbflux.dev).
+
 Por favor no abras un issue público para una vulnerabilidad sospechada. Un
 reporte es más útil con la versión de DBFlux, la plataforma, el driver
 involucrado cuando aplica, y el conjunto mínimo de pasos que la reproduce.

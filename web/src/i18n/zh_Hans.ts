@@ -33,6 +33,7 @@ export const zh_Hans: Dictionary = {
     source: '源代码',
     trademark: '商标政策',
     privacy: '隐私政策',
+    contact: '联系我们',
     tagline: '完全开源、以键盘为核心的数据库客户端，由 Ignacio Perez 与贡献者们在开放中构建。',
     license: 'MIT 或 Apache-2.0，任你选择。',
   },

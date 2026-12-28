@@ -5,6 +5,8 @@
 
 **https://github.com/0xErwin1/dbflux/security/advisories/new**
 
+GitHub 계정이 없다면 [security@dbflux.dev](mailto:security@dbflux.dev)로 메일을 보내 주시기 바랍니다.
+
 의심되는 취약점에 대해 공개 이슈를 열지 말아 주시기 바랍니다. DBFlux 버전, 플랫폼, 관련된 드라이버(있다면), 그리고 이를 재현하는 최소한의 단계가 함께하면 보고가 훨씬 더 유용해집니다.
 
 기계가 읽을 수 있는 연락처 정보는 [`/.well-known/security.txt`](https://dbflux.dev/.well-known/security.txt)에 게시되어 있습니다.

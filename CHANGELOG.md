@@ -12,6 +12,7 @@ All notable changes to DBFlux will be documented in this file.
 - A connection that reaches its database through AWS SSM can be copied to a linked machine and connects from there, for you and for agents, with the machine's AWS SSO session. The server needs the `aws` CLI and `session-manager-plugin`
 * **AWS tools on an installed server** — The `dbflux-server` Nix package now brings `aws` and `session-manager-plugin`; other installs add both themselves, and the setup script says when one is missing. Stopping or restarting the service now lets an open SSM tunnel close its session at AWS. See `docs/HEADLESS_SERVER.md`.
 - The headless server can unlock its secret store at start from a passphrase file you provide: declare `auto_unlock = "credential-file"`, and `store init --from-credential` creates the store from the same file. See `docs/HEADLESS_SERVER.md`
+* **Contact by email** — Security reports can go to `security@dbflux.dev` without a GitHub account, privacy questions to `privacy@dbflux.dev`, and anything else to `hello@dbflux.dev`, linked from the website footer
 
 ### Changed
 
