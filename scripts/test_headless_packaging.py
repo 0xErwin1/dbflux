@@ -635,7 +635,7 @@ class SetupScript(unittest.TestCase):
         self.assertIn("not a plain address pattern", result.stderr)
 
     def test_a_from_pattern_that_matches_every_address_is_refused(self):
-        everything = ["*", "**", "*.*", "?*", "*.*.*.*", "0.0.0.0/0", "::/0", "::*", "203.0.113.7,*", "*,!10.0.0.1"]
+        everything = ["*", "**", "*.*", "?*", "*.*.*.*", "0.0.0.0/0", "0.0.0.0/00", "::/0", "::/000", "::*", "203.0.113.7,*", "*,!10.0.0.1"]
         with tempfile.TemporaryDirectory() as scratch:
             key = self.write_key(scratch, "agent.pub", self.ED25519_BLOB)
             operator = self.write_key(scratch, "operator.pub", self.OTHER_BLOB)
