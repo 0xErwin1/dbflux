@@ -1425,8 +1425,19 @@ async fn shutdown_persists_the_dropped_rows_aggregate_when_the_queue_is_full() {
     );
     // The queue is open with nobody draining it, so it fills and three rows drop.
     let receiver = daemon.audit_queue.open();
+    // An empty summary makes the audit service reject the row before it reaches
+    // SQLite: these rows only occupy the queue, and writing 256 real ones takes
+    // long enough on a busy machine to use up the shutdown deadline.
     for _ in 0..AUDIT_QUEUE_CAPACITY + 3 {
-        probe_event(&daemon, "final_aggregate_probe").await;
+        daemon
+            .record_peer_event(
+                7,
+                std::path::Path::new("/run/dbflux/agent.sock"),
+                "final_aggregate_probe",
+                String::new(),
+                "final_aggregate_probe",
+            )
+            .await;
     }
     // The writer starts only now, when the queue is already full: the aggregate
     // cannot be enqueued before shutdown closes the queue.
@@ -1438,9 +1449,21 @@ async fn shutdown_persists_the_dropped_rows_aggregate_when_the_queue_is_full() {
 
     daemon.shutdown(Duration::from_secs(20)).await;
 
+    let dropped: Vec<Option<String>> = daemon
+        .state
+        .runtime
+        .read()
+        .await
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("read the audit log")
+        .into_iter()
+        .filter(|event| event.error_code.as_deref() == Some("audit_rows_dropped"))
+        .map(|event| event.details_json)
+        .collect();
     assert_eq!(
-        audit_rows_with(&daemon, "audit_rows_dropped").await,
-        1,
+        dropped,
+        [Some(r#"{"dropped_rows":3}"#.to_string())],
         "one aggregate row says three rows were dropped"
     );
 }

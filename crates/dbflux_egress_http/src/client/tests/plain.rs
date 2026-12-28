@@ -267,7 +267,16 @@ fn a_connection_is_reused_while_the_server_keeps_it_alive() {
     let server = Server::ok();
     let client = desktop().build().expect("client");
 
-    for _ in 0..3 {
+    // The pool takes a connection back on a runtime task, so the next request can
+    // start first and dial another one. Ask until two requests have found one
+    // waiting; without reuse every request dials and this never happens.
+    let mut requests = 0;
+    while requests < server.connections() + 2 {
+        assert!(
+            requests < 100,
+            "{requests} requests used {} connections",
+            server.connections()
+        );
         let body = client
             .get(server.url("/"))
             .send()
@@ -275,9 +284,8 @@ fn a_connection_is_reused_while_the_server_keeps_it_alive() {
             .text()
             .expect("body");
         assert_eq!(body, "ok");
+        requests += 1;
     }
-
-    assert_eq!(server.connections(), 1, "three requests, one connection");
 }
 
 #[test]
