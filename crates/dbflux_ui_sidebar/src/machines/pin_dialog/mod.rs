@@ -134,15 +134,13 @@ impl Render for PinProblemDialog {
         self.focus.apply_pending(window, cx);
 
         let name = shown.name.clone();
-        let (title, lead, advice) = match shown.kind {
+        let (title, advice) = match shown.kind {
             Kind::HostKeyChanged => (
                 dbflux_i18n::t!("machines.changed.title", name = name),
-                dbflux_i18n::t!("machines.changed.body", name = name),
                 dbflux_i18n::t!("machines.changed.advice"),
             ),
             Kind::PinAltered => (
                 dbflux_i18n::t!("machines.changed.altered_title", name = name),
-                dbflux_i18n::t!("machines.changed.altered_body"),
                 dbflux_i18n::t!("machines.changed.altered_advice"),
             ),
         };
@@ -152,7 +150,7 @@ impl Render for PinProblemDialog {
             .flex()
             .flex_col()
             .gap(ModalMetrics::BODY_GAP)
-            .child(modal_lead(lead, cx))
+            .child(modal_lead(dbflux_i18n::t!("machines.changed.body"), cx))
             .child(modal_field(
                 dbflux_i18n::t!("machines.changed.pinned_label"),
                 modal_value_field(
@@ -168,8 +166,7 @@ impl Render for PinProblemDialog {
                     BannerVariant::Danger,
                     dbflux_i18n::t!("machines.changed.hard_stop_title"),
                 )
-                .with_pre(shown.problem.clone())
-                .with_body(dbflux_i18n::t!("machines.changed.hard_stop_body")),
+                .with_pre(shown.problem.clone()),
             )
             .child(modal_lead(advice, cx));
 
