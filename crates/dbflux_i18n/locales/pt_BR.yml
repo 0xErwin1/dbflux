@@ -4724,6 +4724,10 @@ login:
     link_lost: 'O link com %{machine} foi perdido durante o login.'
     untrusted_url: '%{machine} enviou um endereço de login que não é da AWS.'
 machines:
+  row:
+    retry_in: "nova tentativa em %{seconds} s"
+  profiles:
+    listing_failed: "Não foi possível listar os perfis"
   copy:
     travel:
       connection: "Conexão"

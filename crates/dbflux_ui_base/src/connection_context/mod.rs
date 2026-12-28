@@ -49,13 +49,9 @@ pub fn machine_segment(machine: &str, health: MachineHealth) -> LabelSegment {
         .tooltip(machine_tooltip(machine))
 }
 
-/// Where the statements run, and that nothing runs on this computer.
+/// Where the statements run.
 pub fn machine_tooltip(machine: &str) -> String {
-    format!(
-        "{} {}",
-        dbflux_i18n::t!("machines.editor.runs_on", machine = machine),
-        dbflux_i18n::t!("machines.editor.runs_on_detail", machine = machine)
-    )
+    dbflux_i18n::t!("machines.editor.runs_on", machine = machine)
 }
 
 /// What the production badge stands for.

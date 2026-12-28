@@ -7264,7 +7264,6 @@ connection_diagnostics:
 machines:
   editor:
     runs_on: "Runs on %{machine}."
-    runs_on_detail: "Queries, schema and results travel over SSH from %{machine}. Nothing runs on this computer."
     on_machine: "on %{machine}"
     state:
       unreachable: "unreachable"
@@ -7282,8 +7281,7 @@ machines:
     summary_many: "%{machine}: %{count} actions ran, but they are not in its audit log"
     cause_many: "%{machine} could not write the audit rows for these actions. They ran, but they are not in that machine's audit log. The machine's latest words: %{detail}"
   profiles:
-    listing_failed: "Could not list the profiles on %{machine}"
-    list_failed_detail: "list_profiles failed: %{cause}"
+    listing_failed: "Could not list the profiles"
     unexpected_reply: "The machine answered with something that is not a list of profiles"
   confirm:
     confirmed_on: "Confirmed on %{machine}. The machine checks the phrase and runs it once."
@@ -7297,6 +7295,7 @@ machines:
   row:
     attempt: "attempt %{attempt}"
     attempt_retry: "attempt %{attempt} · retry in %{seconds} s"
+    retry_in: "retry in %{seconds} s"
   state:
     locked: "locked"
     no_store: "no store"
@@ -7537,14 +7536,10 @@ machines:
     hours: "%{count} h"
     days: "%{count} d"
   store:
-    locked_title: "secrets locked"
     locked_detail: "restarted %{ago} ago · %{waiting} waiting"
-    no_store_title: "no secret store"
     no_store_detail: "run dbflux-server store init on the machine"
   egress:
-    strict: "strict"
     relaxed: "relaxed"
-    strict_tooltip: "Strict egress: this machine connects only over verified TLS and opens no local port."
     relaxed_tooltip: "Relaxed egress: this machine connects as each connection says, including without TLS, and may open a local port."
   copy:
     title: "Copy %{name} to a machine"

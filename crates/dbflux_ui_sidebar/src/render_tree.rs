@@ -742,15 +742,13 @@ pub(super) fn render_tree_item(
                             .child(indicator),
                     )
                 })
-                .when_some(machine_egress, |el, kind| {
-                    let id = SharedString::from(format!("machine-egress-{item_id}"));
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .ml(TreeMetrics::GAP)
-                            .child(egress_mode_mark(id, kind, cx)),
-                    )
-                })
+                .when_some(
+                    machine_egress.and_then(|kind| {
+                        let id = SharedString::from(format!("machine-egress-{item_id}"));
+                        egress_mode_mark(id, kind, cx)
+                    }),
+                    |el, mark| el.child(div().flex_shrink_0().ml(TreeMetrics::GAP).child(mark)),
+                )
                 .when_some(machine_badge, |el, badge| {
                     let MachineBadge {
                         status,
@@ -1679,19 +1677,17 @@ fn render_machine_block_slice(
     let text_right = ShellMetrics::FAILURE_MARGIN_RIGHT + ShellMetrics::FAILURE_PADDING_X;
 
     // The wash and its edge cover every entry of the block, with the margins
-    // above the first and below the last.
+    // above the first and below the last. A block of buttons alone is one
+    // entry, which the margins would leave shorter than its buttons.
+    let margin = if lines.is_empty() {
+        px(0.0)
+    } else {
+        ShellMetrics::FAILURE_MARGIN_TOP
+    };
     let frame = div()
         .absolute()
-        .top(if slice == 0 {
-            ShellMetrics::FAILURE_MARGIN_TOP
-        } else {
-            px(0.0)
-        })
-        .bottom(if slice == last_slice {
-            ShellMetrics::FAILURE_MARGIN_TOP
-        } else {
-            px(0.0)
-        })
+        .top(if slice == 0 { margin } else { px(0.0) })
+        .bottom(if slice == last_slice { margin } else { px(0.0) })
         .left(block_left)
         .right(ShellMetrics::FAILURE_MARGIN_RIGHT)
         .bg(wash)

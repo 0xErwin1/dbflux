@@ -121,8 +121,7 @@ fn actions_ask_the_workspace_for_the_dialogs(cx: &mut TestAppContext) {
 fn every_text_the_panel_draws_exists_in_every_shipped_locale() {
     let keys = [
         "machines.section.link",
-        "machines.row.attempt",
-        "machines.row.attempt_retry",
+        "machines.row.retry_in",
         "machines.state.not_enrolled",
         "machines.state.connecting",
         "machines.state.disconnected",
@@ -138,11 +137,9 @@ fn every_text_the_panel_draws_exists_in_every_shipped_locale() {
         "machines.action.unlink",
         "machines.menu.unlink",
         "machines.profiles.listing_failed",
-        "machines.profiles.list_failed_detail",
         "machines.profiles.unexpected_reply",
         "machines.confirm.confirmed_on",
         "machines.editor.runs_on",
-        "machines.editor.runs_on_detail",
         "machines.result.footer.stopped_at_rows",
         "machines.result.footer.stopped_at_bytes",
         "machines.result.footer.first_page_only",

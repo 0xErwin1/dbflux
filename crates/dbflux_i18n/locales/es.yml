@@ -7264,7 +7264,6 @@ connection_diagnostics:
 machines:
   editor:
     runs_on: "Se ejecuta en %{machine}."
-    runs_on_detail: "Las consultas, el esquema y los resultados viajan por SSH desde %{machine}. Nada se ejecuta en este equipo."
     on_machine: "en %{machine}"
     state:
       unreachable: "inaccesible"
@@ -7282,8 +7281,7 @@ machines:
     summary_many: "%{machine}: %{count} acciones se ejecutaron, pero no están en su registro de auditoría"
     cause_many: "%{machine} no pudo escribir las filas de auditoría de estas acciones. Se ejecutaron, pero no están en el registro de auditoría de esa máquina. Lo último que dijo la máquina: %{detail}"
   profiles:
-    listing_failed: "No se pudieron listar los perfiles en %{machine}"
-    list_failed_detail: "list_profiles falló: %{cause}"
+    listing_failed: "No se pudieron listar los perfiles"
     unexpected_reply: "La máquina respondió con algo que no es una lista de perfiles"
   confirm:
     confirmed_on: "Confirmado en %{machine}. La máquina comprueba la frase y la ejecuta una sola vez."
@@ -7297,6 +7295,7 @@ machines:
   row:
     attempt: "intento %{attempt}"
     attempt_retry: "intento %{attempt} · reintento en %{seconds} s"
+    retry_in: "reintento en %{seconds} s"
   state:
     locked: "bloqueado"
     no_store: "sin almacén"
@@ -7537,14 +7536,10 @@ machines:
     hours: "%{count} h"
     days: "%{count} d"
   store:
-    locked_title: "secretos bloqueados"
     locked_detail: "reiniciada hace %{ago} · %{waiting} esperando"
-    no_store_title: "sin almacén de secretos"
     no_store_detail: "ejecuta dbflux-server store init en la máquina"
   egress:
-    strict: "estricto"
     relaxed: "relajado"
-    strict_tooltip: "Egress estricto: esta máquina solo se conecta por TLS verificado y no abre ningún puerto local."
     relaxed_tooltip: "Egress relajado: esta máquina se conecta como indica cada conexión, incluso sin TLS, y puede abrir un puerto local."
   copy:
     title: "Copiar %{name} a una máquina"

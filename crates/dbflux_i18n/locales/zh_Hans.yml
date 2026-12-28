@@ -7262,7 +7262,6 @@ connection_diagnostics:
 machines:
   editor:
     runs_on: "在 %{machine} 上运行。"
-    runs_on_detail: "查询、架构和结果通过 SSH 从 %{machine} 传输。此计算机上不运行任何内容。"
     on_machine: "在 %{machine} 上"
     state:
       unreachable: "无法访问"
@@ -7280,8 +7279,7 @@ machines:
     summary_many: "%{machine}：%{count} 个操作已执行，但不在其审计日志中"
     cause_many: "%{machine} 无法写入这些操作的审计记录。操作已执行，但不在该机器的审计日志中。机器最近返回：%{detail}"
   profiles:
-    listing_failed: "无法列出 %{machine} 上的配置文件"
-    list_failed_detail: "list_profiles 失败：%{cause}"
+    listing_failed: "无法列出配置文件"
     unexpected_reply: "机器返回的内容不是配置文件列表"
   confirm:
     confirmed_on: "在 %{machine} 上确认。机器会检查该短语并仅运行一次。"
@@ -7295,6 +7293,7 @@ machines:
   row:
     attempt: "第 %{attempt} 次尝试"
     attempt_retry: "第 %{attempt} 次尝试 · %{seconds} 秒后重试"
+    retry_in: "%{seconds} 秒后重试"
   state:
     locked: "已锁定"
     no_store: "无存储"
@@ -7535,14 +7534,10 @@ machines:
     hours: "%{count} 小时"
     days: "%{count} 天"
   store:
-    locked_title: "机密已锁定"
     locked_detail: "%{ago}前重启 · %{waiting} 个在等待"
-    no_store_title: "没有机密存储"
     no_store_detail: "在机器上运行 dbflux-server store init"
   egress:
-    strict: "严格"
     relaxed: "宽松"
-    strict_tooltip: "严格出口：此机器只通过已验证的 TLS 连接，并且不打开任何本地端口。"
     relaxed_tooltip: "宽松出口：此机器按每个连接的设置进行连接（包括不使用 TLS），并可能打开本地端口。"
   copy:
     title: "将 %{name} 复制到机器"

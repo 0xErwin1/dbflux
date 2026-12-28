@@ -153,7 +153,7 @@ fn a_block_is_as_tall_as_its_message_so_the_whole_message_shows() {
     );
 
     assert!(detail_slices(&long) > detail_slices(&short));
-    // 90+ characters over a 30-character line are 4 lines, then the attempt
+    // 90+ characters over a 30-character line are 4 lines, then the retry
     // line and the buttons: more than the 3 rows a short message needs.
     assert!(detail_slices(&long) >= 5);
     assert!(detail_slices(&long) <= MAX_DETAIL_SLICES);
@@ -166,6 +166,14 @@ fn a_block_without_text_or_buttons_still_takes_one_entry_and_never_exceeds_the_m
 
     assert_eq!(detail_slices(&connected), 1);
     assert_eq!(detail_slices(&huge), MAX_DETAIL_SLICES);
+}
+
+#[test]
+fn a_block_with_buttons_and_no_text_takes_one_entry() {
+    let enrolling = row("m1", "vps-agents", None, false);
+
+    assert_eq!(detail_slices(&enrolling), 1);
+    assert_eq!(action_slice(&enrolling), Some(0));
 }
 
 #[test]
@@ -273,7 +281,7 @@ fn a_machines_profiles_never_land_under_another_machine() {
 
 #[test]
 fn the_buttons_of_a_block_belong_to_its_last_entry_alone() {
-    let enrolling = row("m1", "vps-agents", None, false);
+    let enrolling = unreachable_with("connection refused");
     let slices = detail_slices(&enrolling);
 
     assert!(slices >= 2, "the text and the buttons are separate entries");
