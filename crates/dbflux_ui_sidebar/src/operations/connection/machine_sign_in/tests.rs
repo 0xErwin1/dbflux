@@ -3,6 +3,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use dbflux_core::PipelineState;
 use dbflux_driver_remote::AuditUnavailable;
@@ -12,7 +13,7 @@ use dbflux_ipc::daemon_socket::{
 };
 use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
 use dbflux_machine_link::scripted::{ScriptedConnector, ScriptedMachine, unscripted};
-use dbflux_machine_link::{Connector, MachineRecord, Transport};
+use dbflux_machine_link::{Connector, LinkEvent, MachineRecord, Transport};
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
@@ -54,11 +55,15 @@ fn error(code: &str, message: &str) -> OperatorReply {
 }
 
 fn started(url: &str) -> OperatorReply {
+    started_login(url, "login-1", 600)
+}
+
+fn started_login(url: &str, login_id: &str, expires_in_seconds: u64) -> OperatorReply {
     OperatorReply::SsoLoginStarted {
-        login_id: "login-1".to_string(),
+        login_id: login_id.to_string(),
         verification_url: SecretValue::new(url),
         user_code: SecretValue::new("ABCD-EFGH"),
-        expires_in_seconds: 600,
+        expires_in_seconds,
     }
 }
 
@@ -383,6 +388,14 @@ impl Fixture {
         self.machine.push(OperatorEvent::SsoLoginFinished {
             login_id: "login-1".to_string(),
             outcome,
+            audit_unavailable: None,
+        });
+    }
+
+    fn finish_login_of(&self, login_id: &str) {
+        self.machine.push(OperatorEvent::SsoLoginFinished {
+            login_id: login_id.to_string(),
+            outcome: SsoLoginOutcome::SignedIn,
             audit_unavailable: None,
         });
     }
@@ -850,4 +863,211 @@ fn a_cancelled_login_reports_the_notice_of_its_late_refusal(cx: &mut TestAppCont
     wait_until(window, |window| fixture.settled(0, window));
     assert_eq!(fixture.shown_text(0).as_deref(), Some("Cancelled"));
     assert_eq!(fixture.failure(0, window), None);
+}
+
+fn any_cancels(fixture: &Fixture) -> usize {
+    fixture.count(|op| matches!(op, OperatorOp::CancelSsoLogin { .. }))
+}
+
+fn any_starts(fixture: &Fixture) -> usize {
+    fixture.count(|op| matches!(op, OperatorOp::StartSsoLogin { .. }))
+}
+
+fn cancel_from_tasks(fixture: &Fixture, index: usize, window: &mut VisualTestContext) {
+    fixture.state.update(window, |state, _| {
+        state.cancel_running_connect_tasks_for_profile(fixture.profiles[index])
+    });
+    wait_until(window, |window| fixture.settled(index, window));
+}
+
+#[gpui::test]
+fn cancelling_before_the_address_keeps_the_login_of_another_auth_profile(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture
+        .machine
+        .hold(|op| matches!(op, OperatorOp::StartSsoLogin { .. }));
+    fixture.connect(0, window);
+    wait_until(window, |_| any_starts(&fixture) == 1);
+    fixture.connect(2, window);
+    wait_until(window, |_| any_starts(&fixture) == 2);
+
+    cancel_from_tasks(&fixture, 0, window);
+    assert_eq!(fixture.shown_text(0).as_deref(), Some("Cancelled"));
+    assert_eq!(any_cancels(&fixture), 0);
+
+    fixture.machine.release(started(URL));
+    wait_until(window, |_| fixture.shows_url(1));
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| fixture.connected(2, window));
+    assert!(!fixture.connected(0, window));
+    assert_eq!(any_cancels(&fixture), 0);
+}
+
+#[gpui::test]
+fn a_cancelled_login_nobody_else_waits_for_is_cancelled_once_it_is_known(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.machine.answer_with(responder(
+        fixture.signed_in.clone(),
+        started_login(URL, "login-2", 600),
+    ));
+    fixture.connect(2, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture
+        .machine
+        .hold(|op| matches!(op, OperatorOp::StartSsoLogin { .. }));
+    fixture.connect(0, window);
+    wait_until(window, |_| any_starts(&fixture) == 2);
+
+    cancel_from_tasks(&fixture, 0, window);
+    assert_eq!(any_cancels(&fixture), 0);
+    fixture.machine.release(started(URL));
+
+    wait_until(window, |_| fixture.cancels() == 1);
+    assert_eq!(any_cancels(&fixture), 1);
+    assert!(!fixture.settled(2, window));
+}
+
+#[gpui::test]
+fn cancelling_after_the_address_waits_for_a_start_not_yet_answered(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture
+        .machine
+        .hold(|op| matches!(op, OperatorOp::StartSsoLogin { .. }));
+    fixture.connect(2, window);
+    wait_until(window, |_| any_starts(&fixture) == 2);
+
+    cancel_from_tasks(&fixture, 0, window);
+    fixture.machine.release(started(URL));
+    wait_until(window, |_| fixture.shows_url(1));
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| fixture.connected(2, window));
+    assert_eq!(any_cancels(&fixture), 0);
+}
+
+const EXPIRED: &str = "The sign-in code expired before it was approved.";
+
+#[gpui::test]
+fn a_login_whose_result_never_arrives_expires_and_is_cancelled(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.machine.answer_with(responder(
+        fixture.signed_in.clone(),
+        started_login(URL, "login-1", 1),
+    ));
+
+    fixture.connect(0, window);
+    wait_until(window, |window| {
+        fixture.settled(0, window) && fixture.cancels() == 1
+    });
+
+    assert_eq!(fixture.failure(0, window).as_deref(), Some(EXPIRED));
+    assert_eq!(
+        fixture.shown_text(0),
+        Some(format!("Failed at authentication: {EXPIRED}"))
+    );
+}
+
+#[gpui::test]
+fn a_shared_login_that_expires_is_cancelled_once(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    fixture.machine.answer_with(responder(
+        fixture.signed_in.clone(),
+        started_login(URL, "login-1", 1),
+    ));
+
+    fixture.connect(0, window);
+    fixture.connect(2, window);
+    wait_until(window, |window| {
+        fixture.settled(0, window) && fixture.settled(2, window) && any_cancels(&fixture) >= 1
+    });
+
+    assert_eq!(fixture.failure(0, window).as_deref(), Some(EXPIRED));
+    assert_eq!(fixture.failure(2, window).as_deref(), Some(EXPIRED));
+    assert_eq!(any_cancels(&fixture), 1);
+}
+
+#[gpui::test]
+fn events_missed_on_the_same_connection_keep_the_connect_waiting(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    let mut probe = fixture.state.read_with(window, |state, _| {
+        let entry = state
+            .remote_profile(fixture.profiles[0])
+            .expect("a remote profile");
+        let host = state.machines_host().expect("the host");
+        host.subscribe_events(&entry.machine_id)
+    });
+    fixture
+        .machine
+        .hold(|op| matches!(op, OperatorOp::StartSsoLogin { .. }));
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.starts() == 1);
+
+    // More than a follower's buffer holds, while the sign-in is not reading.
+    for _ in 0..1000 {
+        fixture.finish_login_of("another");
+    }
+    fixture.finish_login_of("last");
+    wait_until(window, |_| {
+        let mut context = Context::from_waker(Waker::noop());
+        while let Poll::Ready(Some(event)) = std::pin::pin!(probe.next()).poll(&mut context) {
+            if matches!(
+                &event,
+                LinkEvent::Frame(frame) if matches!(
+                    &frame.event,
+                    OperatorEvent::SsoLoginFinished { login_id, .. } if login_id == "last"
+                )
+            ) {
+                return true;
+            }
+        }
+        false
+    });
+    fixture.machine.release(started(URL));
+    wait_until(window, |window| {
+        fixture.shows_url(0) || fixture.settled(0, window)
+    });
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| fixture.settled(0, window));
+    assert_eq!(fixture.failure(0, window), None);
+    assert!(fixture.connected(0, window));
+}
+
+#[gpui::test]
+fn the_auth_profile_name_from_the_machine_is_cleaned_in_the_audit_notice(cx: &mut TestAppContext) {
+    let (mut fixture, window) = fixture(cx);
+    let name = format!("dev\u{202e}\u{1b}[31m{}", "x".repeat(5000));
+    let signed_in = fixture.signed_in.clone();
+    let asked = name.clone();
+    fixture.machine.answer_with({
+        let respond = responder(signed_in.clone(), OperatorReply::SsoLoginSignedIn);
+        move |op| match op {
+            OperatorOp::DriverRequest { body, .. } => {
+                answer_driver(body, signed_in.load(Ordering::SeqCst), &asked)
+            }
+            OperatorOp::StartSsoLogin { .. } => {
+                signed_in.store(true, Ordering::SeqCst);
+                respond(op)
+            }
+            op => respond(op),
+        }
+    });
+    fixture.unaudited_replies.store(true, Ordering::SeqCst);
+
+    fixture.connect(0, window);
+    wait_until(window, |window| fixture.connected(0, window));
+
+    let notices = (fixture.audit_notices)();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].profile_name,
+        dbflux_driver_remote::sanitize_machine_text(&name)
+    );
+    assert_ne!(notices[0].profile_name, name);
 }

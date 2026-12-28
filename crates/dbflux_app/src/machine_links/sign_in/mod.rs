@@ -6,12 +6,16 @@
 //! The machine gives two auth profiles of one SSO session the same login id,
 //! and cancelling either name ends that login for both.
 //!
+//! So a login is only cancelled once no other sign-in of the machine can turn
+//! out to wait for it.
+//!
 //! The address is held as a [`SecretValue`], so no `Debug` shows it.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use dbflux_core::CancelToken;
 use dbflux_driver_remote::{AuditNoticeSink, AuditUnavailable, sanitize_machine_text};
@@ -20,14 +24,18 @@ use dbflux_ipc::daemon_socket::{
     is_aws_verification_url,
 };
 use dbflux_machine_link::{
-    ClientError, LinkError, LinkEvent, LinkState, SsoLoginRefusal, SsoLoginStart,
+    ClientError, LinkError, LinkEvent, LinkState, SsoLoginPrompt, SsoLoginRefusal, SsoLoginStart,
     cancel_sso_login_op, read_sso_login_start, start_sso_login_op,
 };
 use futures::future::{Either, select};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::MachinesHost;
+use super::{MachineEvents, MachinesHost};
+
+/// The longest a result is awaited past the code's own lifetime, so that the
+/// machine's own word on an expired code arrives first.
+const MAX_EXPIRY_GRACE: Duration = Duration::from_secs(30);
 
 /// Where a machine's login stands.
 #[derive(Debug, Clone)]
@@ -87,6 +95,64 @@ impl SignIns {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert((machine_id.to_string(), login_id.to_string()))
+    }
+
+    /// Removes the entry of the login `progress` reports, if it still is one.
+    fn forget(&self, key: &Key, progress: &watch::Sender<SignInProgress>) {
+        let mut sign_ins = self.lock();
+        if sign_ins
+            .get(key)
+            .is_some_and(|shared| shared.progress.same_channel(&progress.subscribe()))
+        {
+            sign_ins.remove(key);
+        }
+    }
+
+    /// Whether another sign-in of the machine is running.
+    fn has_others(&self, key: &Key, progress: &watch::Sender<SignInProgress>) -> bool {
+        let own = progress.subscribe();
+        self.lock()
+            .iter()
+            .any(|(other, shared)| other.0 == key.0 && !shared.progress.same_channel(&own))
+    }
+
+    /// Whether cancelling `login_id` by the name in `key` would end a login
+    /// another sign-in waits on. A sign-in not yet answered may turn out to be
+    /// one, so its answer is waited for.
+    async fn waited_on_elsewhere(
+        &self,
+        key: &Key,
+        progress: &watch::Sender<SignInProgress>,
+        login_id: &str,
+    ) -> bool {
+        let own = progress.subscribe();
+        loop {
+            let mut unanswered = {
+                let sign_ins = self.lock();
+                let others = || {
+                    sign_ins.iter().filter(|(other, shared)| {
+                        other.0 == key.0 && !shared.progress.same_channel(&own)
+                    })
+                };
+                let unanswered = others().find(|(_, shared)| {
+                    shared.login_id.is_none()
+                        && shared.progress.has_changed().is_ok()
+                        && matches!(*shared.progress.borrow(), SignInProgress::Starting)
+                });
+                match unanswered {
+                    Some((_, shared)) => shared.progress.clone(),
+                    None => {
+                        return others().any(|(other, shared)| {
+                            other == key || shared.login_id.as_deref() == Some(login_id)
+                        });
+                    }
+                }
+            };
+            unanswered
+                .wait_for(|progress| !matches!(progress, SignInProgress::Starting))
+                .await
+                .ok();
+        }
     }
 }
 
@@ -249,15 +315,7 @@ async fn drive(
     audit: SignInAudit,
 ) {
     let end = run_login(&host, &key, &cancel, &progress, &audit).await;
-    {
-        let mut sign_ins = host.sign_ins.lock();
-        if sign_ins
-            .get(&key)
-            .is_some_and(|shared| shared.progress.same_channel(&progress.subscribe()))
-        {
-            sign_ins.remove(&key);
-        }
-    }
+    host.sign_ins.forget(&key, &progress);
     progress.send_replace(end);
 }
 
@@ -268,6 +326,36 @@ async fn cancel_login(host: &MachinesHost, (machine_id, auth_profile): &Key) {
     if !matches!(cancelled, Ok(Ok(OperatorReply::SsoLoginCancelled { .. }))) {
         log::warn!("a machine did not confirm that it cancelled a sign-in");
     }
+}
+
+async fn cancel_unshared(
+    host: &MachinesHost,
+    key: &Key,
+    progress: &watch::Sender<SignInProgress>,
+    login_id: &str,
+) {
+    if !host
+        .sign_ins
+        .waited_on_elsewhere(key, progress, login_id)
+        .await
+    {
+        cancel_login(host, key).await;
+    }
+}
+
+/// Ends the wait with `end` before the machine has answered the cancel, which
+/// is only sent for a login nobody else waits for.
+async fn give_up(
+    host: &MachinesHost,
+    key: &Key,
+    progress: &watch::Sender<SignInProgress>,
+    login_id: &str,
+    end: SignInProgress,
+) -> SignInProgress {
+    host.sign_ins.forget(key, progress);
+    progress.send_replace(end.clone());
+    cancel_unshared(host, key, progress, login_id).await;
+    end
 }
 
 fn request_failure(error: LinkError) -> SignInFailure {
@@ -288,24 +376,30 @@ async fn run_login(
 ) -> SignInProgress {
     let (machine_id, auth_profile) = key;
     // Subscribed before the request, so the result cannot arrive unheard.
-    let mut events = host.subscribe_events(machine_id);
+    let events = host.subscribe_events(machine_id);
     let Some(mut link) = host.subscribe(machine_id) else {
         return SignInProgress::Failed(SignInFailure::LinkLost);
     };
+    // Any later change of the state means this connection ended.
+    link.borrow_and_update();
 
     let start = host.request_noticed(machine_id, start_sso_login_op(auth_profile));
     let cancelled = std::pin::pin!(cancel.cancelled());
     let reply = match select(start, cancelled).await {
         Either::Left((reply, _)) => reply,
         Either::Right(((), start)) => {
-            cancel_login(host, key).await;
-            // The cancel may have reached the machine before the start did.
+            progress.send_replace(SignInProgress::Cancelled);
+            // With another sign-in running, the machine may have put both in
+            // one login, which only its answer tells.
+            if !host.sign_ins.has_others(key, progress) {
+                cancel_login(host, key).await;
+            }
             if let Ok(Ok((reply, notice))) = start.await {
                 audit.report(auth_profile, notice);
-                if matches!(reply, OperatorReply::SsoLoginStarted { .. })
-                    && !host.sign_ins.lock().contains_key(key)
-                {
-                    cancel_login(host, key).await;
+                // The cancel above may have reached the machine before the
+                // start did.
+                if let OperatorReply::SsoLoginStarted { login_id, .. } = reply {
+                    cancel_unshared(host, key, progress, &login_id).await;
                 }
             }
             return SignInProgress::Cancelled;
@@ -338,24 +432,41 @@ async fn run_login(
     if let Some(shared) = host.sign_ins.lock().get_mut(key) {
         shared.login_id = Some(prompt.login_id.clone());
     }
-    progress.send_replace(SignInProgress::Approve(prompt.verification_url));
+    progress.send_replace(SignInProgress::Approve(prompt.verification_url.clone()));
+
+    await_result(host, key, cancel, progress, audit, &prompt, (events, link)).await
+}
+
+/// Waits for the result of the login in `prompt`, for no longer than its code
+/// lasts.
+async fn await_result(
+    host: &MachinesHost,
+    key: &Key,
+    cancel: &CancelToken,
+    progress: &watch::Sender<SignInProgress>,
+    audit: &SignInAudit,
+    prompt: &SsoLoginPrompt,
+    (mut events, mut link): (MachineEvents, watch::Receiver<LinkState>),
+) -> SignInProgress {
+    let (machine_id, auth_profile) = key;
+    let grace = (prompt.expires_in / 10).min(MAX_EXPIRY_GRACE);
+    let expired = {
+        let _entered = host.runtime().enter();
+        tokio::time::sleep(prompt.expires_in.saturating_add(grace))
+    };
+    tokio::pin!(expired);
 
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
-                let waited_on_elsewhere = host.sign_ins.lock().iter().any(|(other, shared)| {
-                    other.0 == key.0 && shared.login_id.as_deref() == Some(&prompt.login_id)
-                });
-                if !waited_on_elsewhere {
-                    cancel_login(host, key).await;
-                }
-                return SignInProgress::Cancelled;
+                return give_up(host, key, progress, &prompt.login_id, SignInProgress::Cancelled)
+                    .await;
             }
-            changed = link.changed() => {
-                if changed.is_err() || !link.borrow_and_update().is_connected() {
-                    return SignInProgress::Failed(SignInFailure::LinkLost);
-                }
+            () = &mut expired => {
+                let end = SignInProgress::Failed(SignInFailure::Expired);
+                return give_up(host, key, progress, &prompt.login_id, end).await;
             }
+            _ = link.changed() => return SignInProgress::Failed(SignInFailure::LinkLost),
             event = events.next() => match event {
                 Some(LinkEvent::Frame(frame)) => {
                     if let OperatorEvent::SsoLoginFinished {
@@ -373,6 +484,8 @@ async fn run_login(
                         return finished(outcome);
                     }
                 }
+                // Events were missed, the result maybe among them.
+                Some(LinkEvent::Resync) if matches!(link.has_changed(), Ok(false)) => {}
                 // The link connected again: the login belonged to the old one.
                 Some(LinkEvent::Resync) | None => {
                     return SignInProgress::Failed(SignInFailure::LinkLost);
