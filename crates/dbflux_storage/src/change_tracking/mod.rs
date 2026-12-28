@@ -294,9 +294,9 @@ impl ChangeTracking {
     /// written over stays readable, and empties the write-ahead log, which
     /// holds pages as they were.
     ///
-    /// It takes the write lock while it rewrites. It waits only briefly for
-    /// another connection that holds it or reads the log, so that the writes
-    /// of the others do not wait for this one, and fails then: try it again.
+    /// The writes of the others wait while it rewrites. It waits only briefly
+    /// for another connection that writes or reads the log, and fails then: try
+    /// it again.
     pub fn erase_free_space(&self) -> Result<(), StorageError> {
         let before: i64 = self
             .conn
@@ -310,10 +310,13 @@ impl ChangeTracking {
     }
 
     fn rewrite_without_free_space(&self) -> Result<(), StorageError> {
-        self.conn.execute_batch("VACUUM")?;
+        let rewritten = self.conn.execute_batch("VACUUM");
+        // Also after a failure: with no room left, the log holds what there was
+        // and keeps it from everything else on the disk.
         let busy: i64 = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        rewritten?;
         if busy != 0 {
             return Err(StorageError::Data(
                 "the log could not be emptied while another connection used it".to_owned(),

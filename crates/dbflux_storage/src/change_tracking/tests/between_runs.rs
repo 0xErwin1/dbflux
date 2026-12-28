@@ -1130,6 +1130,33 @@ fn what_is_erased_is_left_nowhere_in_the_database_files() {
     }
 }
 
+#[test]
+fn a_rewrite_that_fails_does_not_leave_the_log_full() {
+    let fixture = Fixture::enabled();
+    let pad = "x".repeat(100_000);
+    fixture.sql(&format!(
+        "INSERT INTO st_saved_queries (id, name, sql) VALUES ('q', 'n', '{pad}')"
+    ));
+    let mut log = fixture
+        .runtime
+        .dbflux_db_path()
+        .to_path_buf()
+        .into_os_string();
+    log.push("-wal");
+    let size = || std::fs::metadata(&log).expect("log").len();
+    assert!(size() > 100_000);
+    // Stands for a disk with no room: only the rewrite fails.
+    fixture
+        .tracking
+        .conn
+        .pragma_update(None, "query_only", 1)
+        .expect("pragma");
+
+    fixture.tracking.erase_free_space().expect_err("no rewrite");
+
+    assert_eq!(size(), 0);
+}
+
 /// An earlier version of a row is in free space before anything is wiped.
 #[test]
 fn what_was_edited_away_is_erased_too() {
