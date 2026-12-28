@@ -15,12 +15,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use aws_config::profile::ProfileSet;
+use dbflux_core::auth::AuthProfile;
 use uuid::Uuid;
 
 use crate::auth::AwsSsoAuthProvider;
 use crate::config::{
     aws_config_lock, check_replaceable, config_file_path, credentials_file_path, owner_of,
-    parse_aws_config_str, replace_without_backup, unchanged,
+    parse_aws_config_lines, replace_without_backup, unchanged,
 };
 
 const MAX_NAME: usize = 128;
@@ -619,8 +620,12 @@ fn read_credentials() -> Result<String, String> {
         .map_err(|error| format!("the AWS shared keys file cannot be read: {error}"))
 }
 
-/// Whether the profile `name` is the copied one, both to the SDK and to the
-/// list DBFlux shows.
+/// Whether the profile `name` is the copied one, to the SDK, to the list DBFlux
+/// shows and to the line parser.
+///
+/// The server also runs the `aws` CLI with the profile (login, SSM), whose
+/// reader keeps an inline comment in a value, much as the line parser does
+/// (seen with aws-cli 2.34.24).
 fn accepts(
     sections: &ProfileSet,
     config: &str,
@@ -632,13 +637,17 @@ fn accepts(
         && !headers_of(config, &credentials)
             .iter()
             .any(|header| header.names_profile(name) && header.nests_an_endpoint())
-        && listed_as_copied(name, spec))
+        && listed_as_copied(AwsSsoAuthProvider::new().reflect_profiles(), name, spec)
+        && listed_as_copied(
+            AwsSsoAuthProvider::reflect_sections(&parse_aws_config_lines(config)),
+            name,
+            spec,
+        ))
 }
 
-/// Reads the listing the daemon serves, from the config as it is on disk.
-fn listed_as_copied(name: &str, spec: &SsoProfileSpec) -> bool {
-    let mut listed = AwsSsoAuthProvider::new()
-        .reflect_profiles()
+/// Whether every entry of `name` in a listing holds the copied values.
+fn listed_as_copied(listing: Vec<AuthProfile>, name: &str, spec: &SsoProfileSpec) -> bool {
+    let mut listed = listing
         .into_iter()
         .filter(|profile| profile.name == name)
         .peekable();
@@ -666,7 +675,7 @@ fn session_reads_the_same(
             && sso_region.map(str::trim) == Some(&spec.sso_region)
             && same_scopes(scopes, spec)
     };
-    let mut listed = parse_aws_config_str(config)
+    let mut listed = parse_aws_config_lines(config)
         .into_iter()
         .filter(|section| section.is_sso_session && section.name.eq_ignore_ascii_case(name))
         .peekable();

@@ -44,17 +44,6 @@ const SSO_EXPIRY_BUFFER_SECS: i64 = 300;
 const SSO_LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const SSO_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-fn aws_config_path() -> std::path::PathBuf {
-    // AWS_CONFIG_FILE env var overrides the default location.
-    if let Ok(path) = std::env::var("AWS_CONFIG_FILE") {
-        return std::path::PathBuf::from(path);
-    }
-    dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("~"))
-        .join(".aws")
-        .join("config")
-}
-
 /// Polls the SSO token cache until a valid session appears for `sso_start_url`,
 /// the timeout is reached, or `abort_flag` is set to `true`.
 ///
@@ -130,11 +119,11 @@ impl AwsSsoAuthProvider {
     /// Malformed sections (empty name, required fields absent) are skipped
     /// with a log warning. Missing or empty config returns an empty vec.
     pub fn reflect_profiles(&self) -> Vec<AuthProfile> {
-        let profiles = {
-            let mut cache = self.config_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.profiles().to_vec()
-        };
+        Self::reflect_sections(&self.list_profiles())
+    }
 
+    /// [`Self::reflect_profiles`] over sections already read.
+    pub(crate) fn reflect_sections(profiles: &[crate::config::AwsProfileInfo]) -> Vec<AuthProfile> {
         // Build a lookup for [sso-session NAME] blocks so we can fold them
         // into profiles that use the sso_session = NAME indirection.
         let session_lookup: HashMap<String, &crate::config::AwsProfileInfo> = profiles
@@ -1903,7 +1892,7 @@ fn resolve_sso_start_url(profile_name: &str, sso_start_url: &str) -> Option<Stri
 
     // Fall back to ~/.aws/config, following `sso_session` indirection when the
     // profile delegates its SSO config to an `[sso-session <name>]` section.
-    let config_path = aws_config_path();
+    let config_path = crate::config::active_config_path();
     let contents = std::fs::read_to_string(&config_path).ok()?;
     let profiles = crate::config::parse_aws_config_str(&contents);
 

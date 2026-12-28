@@ -1,7 +1,7 @@
 /// AWS configuration file parsing, profile detection, and write-back.
 ///
 /// Reads and writes `~/.aws/config` to discover and register AWS profiles.
-/// The parser identifies SSO and shared-credentials profiles; the writer
+/// Profiles are read with the AWS SDK's parser; the writer
 /// appends new profile blocks without touching existing entries. Supports
 /// mtime-based caching to avoid re-parsing on every read access.
 use std::collections::HashMap;
@@ -13,6 +13,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use crate::edit::AwsSectionHash;
+use aws_config::profile::{ProfileFileLoadError, ProfileSet};
+use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+use aws_runtime::env_config::property::PropertiesKey;
+use aws_smithy_types::error::display::DisplayErrorContext;
+use aws_types::os_shim_internal::{Env, Fs};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
@@ -82,7 +87,7 @@ pub struct CachedAwsConfig {
 impl Default for CachedAwsConfig {
     fn default() -> Self {
         Self {
-            config_path: config_file_path(),
+            config_path: active_config_path(),
             credentials_path: credentials_file_path(),
             profiles: Vec::new(),
             last_modified: None,
@@ -239,6 +244,19 @@ pub(crate) fn config_file_path() -> PathBuf {
         .join("config")
 }
 
+/// The config file the SDK reads, and DBFlux edits: `AWS_CONFIG_FILE`, with a leading `~`
+/// expanded as the SDK does, or else `~/.aws/config`.
+pub(crate) fn active_config_path() -> PathBuf {
+    let Some(path) = std::env::var_os("AWS_CONFIG_FILE") else {
+        return config_file_path();
+    };
+    let path = PathBuf::from(path);
+    match (path.strip_prefix("~"), dirs::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path,
+    }
+}
+
 /// Returns the platform path to `~/.aws/credentials`.
 ///
 /// Respects the `AWS_SHARED_CREDENTIALS_FILE` environment variable, which the
@@ -299,12 +317,133 @@ pub(crate) fn parse_aws_credentials_str(contents: &str) -> Vec<String> {
     names
 }
 
-/// Parses an AWS config file's contents into profile info entries.
+/// Parses an AWS config file's contents into profile info entries, with the
+/// values the AWS SDK reads from them, in the order the file first names them.
+///
+/// A file the SDK cannot read, which the AWS CLI may still accept, is read by
+/// `parse_aws_config_lines` so its profiles stay listed.
+pub(crate) fn parse_aws_config_str(contents: &str) -> Vec<AwsProfileInfo> {
+    let sections = match sdk_sections(contents) {
+        Ok(sections) => sections,
+        Err(error) => {
+            log::warn!(
+                "The AWS SDK cannot read the AWS config {}, so its profiles may be listed \
+                 with other values than it would use: {}",
+                active_config_path().display(),
+                DisplayErrorContext(&error)
+            );
+            return parse_aws_config_lines(contents);
+        }
+    };
+
+    // The SDK keeps no order, so the header lines give it.
+    let mut seen = std::collections::HashSet::new();
+    contents
+        .lines()
+        .filter_map(section_header)
+        .filter(|header| seen.insert(*header))
+        .filter_map(|(is_sso_session, name)| listed_section(&sections, is_sso_session, name))
+        .collect()
+}
+
+/// Ready at once: the contents are in memory, so nothing is read or awaited.
+fn sdk_sections(contents: &str) -> Result<ProfileSet, ProfileFileLoadError> {
+    let files = EnvConfigFiles::builder()
+        .with_contents(EnvConfigFileKind::Config, contents)
+        .build();
+
+    futures_lite::future::block_on(aws_config::profile::load(
+        &Fs::from_slice(&[]),
+        &Env::from_slice(&[]),
+        &files,
+        None,
+    ))
+}
+
+/// Whether a header line names an sso-session, and the name it gives. The SDK
+/// decides whether that section exists.
+fn section_header(line: &str) -> Option<(bool, &str)> {
+    let header = line.strip_prefix('[')?.split(['#', ';']).next()?;
+    let header = header.trim().strip_suffix(']')?.trim();
+
+    match header.split_once([' ', '\t']) {
+        Some(("profile", name)) => Some((false, name.trim())),
+        Some(("sso-session", name)) => Some((true, name.trim())),
+        None if header == "default" => Some((false, header)),
+        _ => None,
+    }
+}
+
+fn listed_section(
+    sections: &ProfileSet,
+    is_sso_session: bool,
+    name: &str,
+) -> Option<AwsProfileInfo> {
+    let profile = sections.get_profile(name);
+    let session = sections.sso_session(name);
+    let exists = if is_sso_session {
+        session.is_some()
+    } else {
+        profile.is_some()
+    };
+    if !exists {
+        return None;
+    }
+
+    let value = |key: &str| {
+        let found = if is_sso_session {
+            session.and_then(|section| section.get(key))
+        } else {
+            profile.and_then(|section| section.get(key))
+        };
+        found.map(str::to_string)
+    };
+    let sso_start_url = value("sso_start_url");
+    let sso_session = value("sso_session");
+    let services = value("services");
+
+    Some(AwsProfileInfo {
+        name: name.to_string(),
+        region: value("region"),
+        is_sso: is_sso_session || sso_start_url.is_some() || sso_session.is_some(),
+        sso_start_url,
+        sso_region: value("sso_region"),
+        sso_account_id: value("sso_account_id"),
+        sso_role_name: value("sso_role_name"),
+        value_source_endpoint_url: services
+            .as_deref()
+            .and_then(|services| value_source_endpoint(sections, services)),
+        services,
+        sso_session,
+        sso_registration_scopes: value("sso_registration_scopes"),
+        is_sso_session,
+    })
+}
+
+/// The `endpoint_url` of a `[services]` section, preferring the spelling the
+/// Rust SDK reads.
+fn value_source_endpoint(sections: &ProfileSet, services: &str) -> Option<String> {
+    ["secrets-manager", "secrets_manager", "ssm"]
+        .into_iter()
+        .find_map(|service| {
+            let key = PropertiesKey::builder()
+                .section_key("services")
+                .section_name(services)
+                .property_name(service)
+                .sub_property_name("endpoint_url")
+                .build()
+                .ok()?;
+            sections.other_sections().get(&key).cloned()
+        })
+}
+
+/// DBFlux's line-based reading: what the editor below works on, what is listed
+/// of a file the SDK cannot read, and the second reading a copied profile needs.
 ///
 /// Recognizes `[default]` and `[profile <name>]` sections. A profile is
 /// marked as SSO if it contains `sso_start_url` or `sso_session` keys.
 /// Malformed sections are skipped with a warning.
-pub(crate) fn parse_aws_config_str(contents: &str) -> Vec<AwsProfileInfo> {
+pub(crate) fn parse_aws_config_lines(contents: &str) -> Vec<AwsProfileInfo> {
     let mut profiles = Vec::new();
     let mut services: HashMap<String, ServicesEndpoints> = HashMap::new();
     let mut current_section: Option<SectionKind> = None;
@@ -486,7 +625,7 @@ fn flush_section(
 }
 
 pub fn restore_aws_config_backup() -> Result<(), io::Error> {
-    let path = config_file_path();
+    let path = active_config_path();
     restore_backup_for_path(&path)
 }
 
@@ -623,7 +762,7 @@ pub fn append_aws_sso_profile(
     region: &str,
     value_source_endpoint_url: &str,
 ) -> Result<bool, std::io::Error> {
-    let path = config_file_path();
+    let path = active_config_path();
 
     let mut block = String::new();
     writeln!(block).ok();
@@ -660,7 +799,7 @@ pub fn append_aws_shared_credentials_profile(
     region: &str,
     value_source_endpoint_url: &str,
 ) -> Result<bool, std::io::Error> {
-    let path = config_file_path();
+    let path = active_config_path();
 
     let mut block = String::new();
     writeln!(block).ok();
@@ -688,7 +827,7 @@ pub fn append_aws_sso_session_profile(
     sso_start_url: &str,
     sso_region: &str,
 ) -> Result<bool, std::io::Error> {
-    let path = config_file_path();
+    let path = active_config_path();
 
     let mut block = String::new();
     writeln!(block).ok();
@@ -1287,7 +1426,7 @@ pub(crate) fn apply_value_source_endpoint(
     profile_name: &str,
     endpoint_url: Option<&str>,
 ) -> String {
-    let profiles = parse_aws_config_str(contents);
+    let profiles = parse_aws_config_lines(contents);
     let Some(profile) = profiles
         .iter()
         .find(|p| !p.is_sso_session && p.name.eq_ignore_ascii_case(profile_name))
@@ -2193,6 +2332,193 @@ output=json
     /// `test_name`.
     fn is_isolated_child(test_name: &str) -> bool {
         std::env::var_os(MARKER_VAR).is_some_and(|marker| marker == test_name)
+    }
+
+    fn listed(config: &str) -> Vec<(String, Option<String>, Option<String>)> {
+        parse_aws_config_str(config)
+            .into_iter()
+            .map(|p| (p.name, p.region, p.sso_account_id))
+            .collect()
+    }
+
+    fn entry(
+        name: &str,
+        region: Option<&str>,
+        account: Option<&str>,
+    ) -> (String, Option<String>, Option<String>) {
+        (
+            name.to_string(),
+            region.map(str::to_string),
+            account.map(str::to_string),
+        )
+    }
+
+    #[test]
+    fn a_comment_after_a_header_starts_that_section() {
+        let config = "[profile dev]\nregion = us-east-1\n\n\
+                      [profile prod] # production\nregion = eu-west-1\nsso_account_id = 222222222222\n";
+
+        assert_eq!(
+            listed(config),
+            [
+                entry("dev", Some("us-east-1"), None),
+                entry("prod", Some("eu-west-1"), Some("222222222222")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nested_block_does_not_change_the_profile() {
+        let config = "[profile dev]\nregion = us-east-1\ns3 =\n  region = eu-west-1\n  \
+                      sso_account_id = 999999999999\n";
+
+        assert_eq!(listed(config), [entry("dev", Some("us-east-1"), None)]);
+    }
+
+    #[test]
+    fn an_inline_comment_is_not_part_of_the_value() {
+        let config = "[profile dev]\nregion = eu-west-1 # Ireland\n\
+                      sso_account_id = 111111111111 ; prod\n";
+
+        assert_eq!(
+            listed(config),
+            [entry("dev", Some("eu-west-1"), Some("111111111111"))]
+        );
+    }
+
+    #[test]
+    fn a_section_split_in_two_is_one_profile() {
+        let config = "[profile dev]\nregion = us-east-1\n\n[profile other]\n\n\
+                      [profile dev]\nsso_account_id = 111111111111\n";
+
+        assert_eq!(
+            listed(config),
+            [
+                entry("dev", Some("us-east-1"), Some("111111111111")),
+                entry("other", None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_config_the_sdk_cannot_read_is_still_listed() {
+        let config = "[profile dev]\n  region = us-east-1\n[profile other]\nnot a property\n";
+
+        assert!(sdk_sections(config).is_err());
+        assert_eq!(
+            listed(config),
+            [
+                entry("dev", Some("us-east-1"), None),
+                entry("other", None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_config_lists_as_written() {
+        let config = "# mine\n[default]\nregion = us-east-1\noutput = json\n\n\
+                      [sso-session corp]\nsso_start_url = https://example.awsapps.com/start#/\n\
+                      sso_region = us-east-1\nsso_registration_scopes = sso:account:access\n\n\
+                      [profile zeta]\nsso_session = corp\nsso_account_id = 111111111111\n\
+                      sso_role_name = Admin\nregion = eu-west-1\n\n\
+                      [profile legacy]\nsso_start_url = https://example.awsapps.com/start\n\
+                      sso_region = us-east-2\n\n\
+                      [profile alpha]\nservices = local\n\n\
+                      [services local]\nsecrets_manager =\n  endpoint_url = http://localhost:4566\n";
+        let profiles = parse_aws_config_str(config);
+
+        let shape: Vec<_> = profiles
+            .iter()
+            .map(|p| (p.name.as_str(), p.is_sso, p.is_sso_session))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("default", false, false),
+                ("corp", true, true),
+                ("zeta", true, false),
+                ("legacy", true, false),
+                ("alpha", false, false),
+            ]
+        );
+        assert_eq!(
+            profiles[1].sso_start_url.as_deref(),
+            Some("https://example.awsapps.com/start#/")
+        );
+        assert_eq!(
+            profiles[1].sso_registration_scopes.as_deref(),
+            Some("sso:account:access")
+        );
+        assert_eq!(profiles[2].sso_session.as_deref(), Some("corp"));
+        assert_eq!(profiles[2].sso_role_name.as_deref(), Some("Admin"));
+        assert_eq!(profiles[3].sso_region.as_deref(), Some("us-east-2"));
+        assert_eq!(profiles[4].services.as_deref(), Some("local"));
+        assert_eq!(
+            profiles[4].value_source_endpoint_url.as_deref(),
+            Some("http://localhost:4566")
+        );
+    }
+
+    #[test]
+    fn a_new_profile_goes_to_aws_config_file_and_is_listed() {
+        let test_name = "config::tests::a_new_profile_goes_to_aws_config_file_and_is_listed";
+        if is_isolated_child(test_name) {
+            append_aws_shared_credentials_profile("added", "us-east-1", "").expect("append");
+            assert!(
+                CachedAwsConfig::new()
+                    .profiles()
+                    .iter()
+                    .any(|profile| profile.name == "added")
+            );
+            return;
+        }
+
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(home.path().join(".aws")).expect("aws directory");
+        let untouched = home.path().join(".aws/config");
+        std::fs::write(&untouched, "[profile in-home]\n").expect("config");
+        std::fs::write(home.path().join("custom"), "[profile elsewhere]\n").expect("config");
+
+        assert!(run_isolated_fixture(
+            test_name,
+            &[
+                ("HOME", home.path().as_os_str()),
+                ("USERPROFILE", home.path().as_os_str()),
+                ("AWS_CONFIG_FILE", home.path().join("custom").as_os_str()),
+            ],
+        ));
+        assert_eq!(
+            std::fs::read_to_string(untouched).expect("config"),
+            "[profile in-home]\n"
+        );
+    }
+
+    #[test]
+    fn the_profile_list_reads_aws_config_file() {
+        let test_name = "config::tests::the_profile_list_reads_aws_config_file";
+        if is_isolated_child(test_name) {
+            let names: Vec<String> = CachedAwsConfig::new()
+                .profiles()
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            assert_eq!(names, ["elsewhere"]);
+            return;
+        }
+
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(home.path().join(".aws")).expect("aws directory");
+        std::fs::write(home.path().join(".aws/config"), "[profile in-home]\n").expect("config");
+        std::fs::write(home.path().join("custom"), "[profile elsewhere]\n").expect("config");
+
+        assert!(run_isolated_fixture(
+            test_name,
+            &[
+                ("HOME", home.path().as_os_str()),
+                ("USERPROFILE", home.path().as_os_str()),
+                ("AWS_CONFIG_FILE", std::ffi::OsStr::new("~/custom")),
+            ],
+        ));
     }
 
     #[test]
