@@ -753,6 +753,11 @@ impl ToastHost {
         self.toasts.last().map(|t| t.title.to_string())
     }
 
+    /// Whether any current toast has this title. For use in tests only.
+    pub fn has_toast_titled(&self, title: &str) -> bool {
+        self.toasts.iter().any(|toast| toast.title == title)
+    }
+
     /// Returns the `ToastKind` of the most-recently-pushed toast, if any. For use in tests only.
     pub fn last_toast_kind(&self) -> Option<ToastKind> {
         self.toasts.last().map(|t| t.kind)

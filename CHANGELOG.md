@@ -18,6 +18,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- A query that returns no result set, such as `UPDATE` or `CREATE TABLE`, now confirms it ran with a toast that says how many rows it affected, instead of only changing the status bar
 - In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked
 - **Copy to machine…** no longer says a copy was not sent when it was sent and no reply came back. It says the machine may have copied the connection
 - In the headless server, a connection whose AWS SSO session is missing or cannot be renewed now fails at once, saying which auth profile needs the operator to sign in. An `sso_session` profile whose access token expired is renewed when its cache allows it, instead of being refused

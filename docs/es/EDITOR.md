@@ -65,7 +65,10 @@ y como mucho cierra una transacción que dejó abierta una ejecución anterior.
 Cada resultado lleva como título las líneas de la sentencia que lo produjo. Una
 sentencia que no devuelve un conjunto de resultados, como `UPDATE` o `COMMIT`,
 muestra **Sentencia ejecutada** y, cuando el driver lo informa, cuántas filas
-afectó, que el pie repite en lugar del recuento de filas. Los avisos y
+afectó, que el pie repite en lugar del recuento de filas. Cuando nada en la
+ejecución devolvió un conjunto de resultados ni un mensaje del servidor, no se
+abre ninguna pestaña de resultados; un toast de éxito y la barra de estado
+informan de ello en su lugar. Los avisos y
 advertencias que envía el servidor mientras se ejecuta la sentencia, como el
 `WARNING: there is no transaction in progress` de PostgreSQL tras un `COMMIT`
 fuera de una transacción, se listan debajo de esa línea, o en el pie de un

@@ -60,7 +60,9 @@ earlier run left open.
 Each result is captioned with the lines of the statement that produced it. A
 statement that returns no result set, such as `UPDATE` or `COMMIT`, shows
 **Statement executed** and, when the driver reports it, how many rows it
-affected, which the footer repeats in place of the row count. Notices and
+affected, which the footer repeats in place of the row count. When nothing in
+the run returned a result set or a server message, no result tab opens; a
+success toast and the status bar report that outcome instead. Notices and
 warnings the server sends while the statement runs, such as PostgreSQL's
 `WARNING: there is no transaction in progress` after a `COMMIT` outside a
 transaction, are listed under that line, or in the footer of a result with rows.
