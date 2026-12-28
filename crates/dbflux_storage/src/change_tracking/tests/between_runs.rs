@@ -1179,3 +1179,14 @@ fn a_reader_fails_the_erasing_quickly_and_it_can_be_tried_again() {
     let bytes = on_disk(fixture.runtime.dbflux_db_path());
     assert_eq!(found(&bytes, "zq-gone"), 0);
 }
+
+#[test]
+fn the_space_is_told_while_tracking_is_on() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.tracking.space_id().expect("space"), None);
+
+    fixture.enable("space-a").expect("enable");
+
+    let space = fixture.tracking.space_id().expect("space");
+    assert_eq!(space.as_deref(), Some("space-a"));
+}

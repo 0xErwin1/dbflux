@@ -229,17 +229,23 @@ fn what_is_unfinished_is_told_when_the_server_cannot_be_asked() {
 }
 
 #[test]
-fn a_device_the_account_does_not_have_is_not_revoked_after_the_first() {
+fn a_device_the_account_does_not_have_is_refused_with_the_decision() {
     let (rig, peer, device) = up_to_date();
-    let (flow, _) = asking(&rig, laptop_of(&rig, &peer));
+    let laptop = laptop_of(&rig, &peer);
+    let (flow, _) = asking(&rig, laptop);
     let unknown = DeviceId::new(uuid::Uuid::new_v4());
 
     let told = rig.say(flow, revoke_step(&[unknown]));
 
-    assert_eq!(told.answer(), Answer::Done, "{:?}", told.events);
-    assert_eq!(listed(&rig), [device]);
+    assert_eq!(
+        told.answer(),
+        Answer::Refused(Refused::NotNow),
+        "{:?}",
+        told.events
+    );
+    assert_eq!(listed(&rig).len(), 2);
+    assert!(listed(&rig).contains(&device) && listed(&rig).contains(&laptop));
     assert_eq!(rig.state().unfinished, Vec::new());
-    assert_eq!(rig.status(), Status::UpToDate);
 }
 
 #[test]

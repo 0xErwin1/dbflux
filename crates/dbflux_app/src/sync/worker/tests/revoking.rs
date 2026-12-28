@@ -469,17 +469,14 @@ fn words_that_the_revoked_device_set_are_told_to_be_changed() {
 
 #[test]
 fn a_rotation_that_is_owed_is_not_held_by_the_next_device_of_the_decision() {
-    let (mut rig, peer, _) = up_to_date();
-    let third = join_machine(&rig.world, &peer.machine)
-        .member(&rig.world)
-        .device_id;
-    rig.sync_now();
-    let laptop = laptop_of(&rig, &peer);
+    let (mut rig, _peer, third, fourth) = super::interrupted::with_a_chain();
     let (flow, _) = asking(&rig, third);
     rig.world.answer_instead(|request| {
         (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
     });
-    rig.say(flow, revoke(vec![laptop]));
+    let told = rig.say(flow, revoke(vec![fourth]));
+    // The decision was taken: it is saved and waits for the server.
+    assert_eq!(told.answer(), Answer::Failed(Reason::Offline));
     rig.stop();
     // The first entry arrives, and the server fails for the second.
     let entries = AtomicUsize::new(0);
@@ -491,6 +488,10 @@ fn a_rotation_that_is_owed_is_not_held_by_the_next_device_of_the_decision() {
     });
 
     rig.start();
+    assert!(
+        !listed(&rig).contains(&third),
+        "the first one was not revoked"
+    );
     rig.stop();
 
     let store = rig.store();
@@ -562,4 +563,36 @@ fn one_change_of_words_is_told_once_and_until_somebody_else_changes_them() {
         "{events:?}"
     );
     assert!(words_to_change(&mut rig).is_empty());
+}
+
+#[test]
+fn only_the_devices_of_the_question_can_be_decided() {
+    let (rig, peer, device) = up_to_date();
+    let third = join_machine(&rig.world, &peer.machine)
+        .member(&rig.world)
+        .device_id;
+    rig.sync_now();
+    let laptop = laptop_of(&rig, &peer);
+    // The laptop added the third, so the question about the third shows nobody.
+    let (flow, added) = asking(&rig, third);
+    assert_eq!(added, Vec::new());
+    for other in [laptop, device] {
+        let before = rig.world.requests();
+
+        let told = rig.say(flow, revoke(vec![other]));
+
+        assert_eq!(
+            told.answer(),
+            Answer::Refused(Refused::NotNow),
+            "{:?}",
+            told.events
+        );
+        assert!(!told.closed(flow));
+        assert_eq!(rig.world.requests(), before);
+        assert_eq!(rig.state().unfinished, Vec::new());
+        assert_eq!(listed(&rig).len(), 3);
+    }
+
+    // The dialog is still at its question.
+    assert_eq!(rig.say(flow, revoke(Vec::new())).answer(), Answer::Done);
 }

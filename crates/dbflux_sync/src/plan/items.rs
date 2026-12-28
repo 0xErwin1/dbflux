@@ -265,17 +265,26 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         self.equal = equal;
     }
 
-    /// Who holds each prefix of a language, here or in what arrives: what this
-    /// device has once the piece is applied.
+    /// Who holds each prefix of a language once the piece is applied: what
+    /// arrives for a snippet takes the place of what is here, and one that
+    /// is not newer than what is here does nothing.
     fn index_prefixes(&mut self, incoming: &BTreeMap<Key, Version>) {
-        let here = self
+        let mut after: HashMap<&str, &RecordContent> = self
             .here
             .iter()
-            .map(|((_, id), item)| (*id, &item.record.content));
-        let arriving = incoming
-            .iter()
-            .filter_map(|((_, id), version)| Some((id.as_str(), &version.content.as_ref()?.0)));
-        for (id, content) in here.chain(arriving) {
+            .map(|((_, id), item)| (*id, &item.record.content))
+            .collect();
+        for ((collection, id), version) in incoming {
+            let state = self.states.get(&(*collection, id.as_str()));
+            if let Some((content, _)) = &version.content
+                && *collection == SyncCollection::Snippet
+                && state.is_none_or(|state| version.version > state.version)
+            {
+                after.insert(id, content);
+            }
+        }
+
+        for (id, content) in after {
             if let RecordContent::Snippet(snippet) = content {
                 let slot = (snippet.language.clone(), snippet.prefix.clone());
                 self.prefix_holders
@@ -306,8 +315,9 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
 
     /// With no version last synced to compare with, as after a kind was off:
     /// whether one of the two is the other with the `-N` that sync gives a
-    /// prefix, which it gave if another snippet or a built-in one holds the
-    /// shorter prefix. Without that the person wrote the number.
+    /// prefix, which it gave if another snippet holds the shorter prefix.
+    /// Without that the person wrote the number. A built-in one holds none for
+    /// this: sync renames it and not the snippet.
     fn sync_gave_the_number(
         &self,
         id: &str,
@@ -325,16 +335,12 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         let RecordContent::Snippet(shorter) = shorter else {
             return Ok(false);
         };
-        let built_in = self.local.snapshot.built_ins.iter().any(|built_in| {
-            built_in.language == shorter.language && built_in.prefix == shorter.prefix
-        });
         let slot = (shorter.language.clone(), shorter.prefix.clone());
 
-        Ok(built_in
-            || self
-                .prefix_holders
-                .get(&slot)
-                .is_some_and(|holders| holders.iter().any(|holder| holder != id)))
+        Ok(self
+            .prefix_holders
+            .get(&slot)
+            .is_some_and(|holders| holders.iter().any(|holder| holder != id)))
     }
 
     /// The record takes the feed, and what is here becomes a new record.

@@ -170,7 +170,9 @@ impl Notice {
                 });
                 *account_id == identity.account_id() && identity.recovery_set_by() != still
             }
-            Self::LeftListed { .. } | Self::RevocationLeft { .. } => false,
+            // In the account again, whose list of devices shows the old entry.
+            Self::LeftListed { account_id, .. } => *account_id == identity.account_id(),
+            Self::RevocationLeft { .. } => false,
             // One that the chain only does not have may still be added.
             _ => {
                 let devices = self.devices();
@@ -216,9 +218,10 @@ pub fn notice_shown(store: &dyn FlowStore, notice: &Notice) -> Result<(), FlowEr
 impl Host {
     /// Forgets the notices that the verified chain of `replica`, that of a
     /// member, settles, and gives them: those about devices it revokes, that of
-    /// words that somebody else has since replaced, and
-    /// those of a join or a recovery of this account whose device it does not
-    /// list as active. It writes nothing if there is none.
+    /// words that somebody else has since replaced, that of an entry this
+    /// device left in this account before it was in it again, and those of a
+    /// join or a recovery of this account whose device it does not list as
+    /// active. It writes nothing if there is none.
     pub fn drop_settled_notices<S: CopyStore>(
         &self,
         replica: &Replica<S>,

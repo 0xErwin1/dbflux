@@ -97,6 +97,20 @@ pub(super) fn with_a_third() -> (Rig, Peer, DeviceId, DeviceId) {
     (rig, peer, laptop, third)
 }
 
+/// The rig, the laptop, a device the laptop added and one that device added:
+/// revoking the third shows the fourth, and neither sent the recovery wraps.
+pub(super) fn with_a_chain() -> (Rig, Peer, DeviceId, DeviceId) {
+    let (rig, peer, _) = up_to_date();
+    let third = join_machine(&rig.world, &peer.machine);
+    let fourth = join_machine(&rig.world, &third)
+        .member(&rig.world)
+        .device_id;
+    let third = third.member(&rig.world).device_id;
+    rig.sync_now();
+
+    (rig, peer, third, fourth)
+}
+
 pub(super) fn drop_identity_posts(rig: &Rig) {
     rig.world.answer_instead(|request| {
         (request.method == "POST" && request.path == "/v1/identity").then(Reply::dropped)
@@ -705,7 +719,7 @@ fn the_words_and_the_other_devices_work_after_leaving_without_the_server() {
 
 #[test]
 fn keys_given_up_for_one_device_are_asked_again_for_the_next() {
-    let (rig, peer, laptop, third) = with_a_third();
+    let (rig, peer, third, fourth) = with_a_chain();
     let (flow, _) = asking(&rig, third);
     // The first entry of each device is told that recovery would lose a key,
     // the same one for both. That of the first device is then refused, as when
@@ -737,7 +751,7 @@ fn keys_given_up_for_one_device_are_asked_again_for_the_next() {
             _ => None,
         }
     });
-    let told = rig.say(flow, revoke_step(&[laptop]));
+    let told = rig.say(flow, revoke_step(&[fourth]));
     assert_eq!(told.answer(), Answer::Failed(Reason::KeysNotHeld(1)));
 
     let told = rig.say(flow, Step::GiveUpKeys);
@@ -749,14 +763,14 @@ fn keys_given_up_for_one_device_are_asked_again_for_the_next() {
         told.events
     );
     assert!(matches!(told.step(flow), FlowStep::LoseKeys(1)));
-    assert!(listed(&rig).contains(&laptop));
+    assert!(listed(&rig).contains(&fourth));
     assert!(!listed(&rig).contains(&third));
 }
 
 /// The dialog of the decision stays open at its second device.
 #[test]
 fn a_rotation_that_is_owed_runs_while_the_dialog_waits_on_the_next_device() {
-    let (mut rig, _peer, laptop, third) = with_a_third();
+    let (mut rig, _peer, third, fourth) = with_a_chain();
     let (flow, _) = asking(&rig, third);
     let entries = AtomicUsize::new(0);
     rig.world.answer_instead(move |request| {
@@ -766,7 +780,7 @@ fn a_rotation_that_is_owed_runs_while_the_dialog_waits_on_the_next_device() {
         (entries.fetch_add(1, Ordering::SeqCst) > 0).then(|| Reply::new(500, "failed"))
     });
 
-    let told = rig.say(flow, revoke_step(&[laptop]));
+    let told = rig.say(flow, revoke_step(&[fourth]));
 
     assert!(!told.closed(flow));
     assert!(!listed(&rig).contains(&third));

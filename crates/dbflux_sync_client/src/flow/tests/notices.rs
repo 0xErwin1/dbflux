@@ -568,3 +568,31 @@ fn a_join_cut_before_its_code_was_shown_leaves_no_notice() {
         assert_eq!(notices(&world, &new), [], "{again}");
     }
 }
+
+/// The list of devices of the account shows the entry that was left.
+#[test]
+fn a_member_again_is_not_told_that_an_old_entry_stays_listed() {
+    let (world, laptop, _) = account();
+    let account_id = laptop.member(&world).account_id;
+    let old = DeviceId::new(uuid::Uuid::from_u128(1));
+    let same = Notice::LeftListed {
+        account_id,
+        device_id: old,
+    };
+    let other = Notice::LeftListed {
+        account_id: dbflux_sync_protocol::AccountId::new(uuid::Uuid::from_u128(7)),
+        device_id: old,
+    };
+    let base = laptop.flows.load().unwrap();
+    let mut saved = base.clone();
+    saved.tell(same.clone());
+    saved.tell(other.clone());
+    laptop.flows.save(&base, &saved).unwrap();
+    let mut replica = laptop.replica(&world);
+    replica.pull(&mut laptop.session(&world)).unwrap();
+
+    let dropped = laptop.host(&world).drop_settled_notices(&replica).unwrap();
+
+    assert_eq!(dropped, [same]);
+    assert_eq!(notices(&world, &laptop), [other]);
+}

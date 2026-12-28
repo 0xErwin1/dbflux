@@ -115,3 +115,33 @@ fn the_state_says_when_each_device_was_last_seen() {
             .all(|device| device.last_seen_ms == Some(7) && device.added_ms.is_some())
     );
 }
+
+/// The state told with the answer, before any round runs.
+#[test]
+fn a_kind_that_is_turned_off_does_not_wait_any_more() {
+    let (rig, _peer) = synced();
+    set(&rig, QUERY, Choice::Off);
+    set(&rig, QUERY, Choice::On);
+    let waits = |state: &SyncState| {
+        state
+            .kinds
+            .iter()
+            .any(|held| held.kind == QUERY && held.waiting)
+    };
+    let before = rig.state();
+    assert!(waits(&before));
+
+    let told = set(&rig, QUERY, Choice::Off);
+
+    let with_the_answer = told
+        .events
+        .iter()
+        .take_while(|event| !matches!(event, SyncEvent::Answer(..)))
+        .filter_map(|event| match event {
+            SyncEvent::State(state) => Some(state.clone()),
+            _ => None,
+        })
+        .last()
+        .unwrap_or(before);
+    assert!(!waits(&with_the_answer), "{:?}", with_the_answer.kinds);
+}

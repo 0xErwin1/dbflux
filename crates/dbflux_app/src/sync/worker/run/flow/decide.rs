@@ -145,6 +145,10 @@ impl Runner {
         let outcome = match set {
             Ok(done) => {
                 self.tell_round(done);
+                // The last round said it waited, and the next one is not run yet.
+                if choice != Choice::On {
+                    self.view.waiting.retain(|waiting| *waiting != kind);
+                }
                 Ok(())
             }
             Err(not_set) => {

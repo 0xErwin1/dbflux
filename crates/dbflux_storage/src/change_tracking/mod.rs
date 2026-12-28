@@ -157,6 +157,21 @@ impl ChangeTracking {
             .map(Path::new)
     }
 
+    /// The space tracking is for, `None` while it is off.
+    pub fn space_id(&self) -> Result<Option<String>, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+
+        if !is_on(&tx)? {
+            return Ok(None);
+        }
+
+        Ok(Some(tx.query_row(
+            "SELECT space_id FROM syn_meta",
+            [],
+            |row| row.get(0),
+        )?))
+    }
+
     /// The tracked collections with their choice counters.
     pub fn enabled(&self) -> Result<Vec<EnabledCollection>, StorageError> {
         let tx = self.conn.unchecked_transaction()?;

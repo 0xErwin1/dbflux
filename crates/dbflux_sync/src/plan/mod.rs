@@ -180,8 +180,8 @@ impl fmt::Debug for Plan {
 /// prefix renamed by sync is taken off; a rename from `p` to `p-2` that a person
 /// made and that did not go up reads the same, and loses too. Without
 /// an `S`, a snippet that differs from the incoming one only by such a `-N`, on
-/// either side, takes the incoming one with no copy if another snippet or a
-/// built-in one holds the shorter prefix. While the choice
+/// either side, takes the incoming one with no copy if another snippet holds
+/// the shorter prefix once the batch is applied. While the choice
 /// of kinds is not understood the deletion column does not apply: see
 /// `Incoming::choice_understood`.
 ///

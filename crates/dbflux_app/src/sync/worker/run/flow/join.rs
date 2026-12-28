@@ -57,8 +57,10 @@ impl Runner {
             FlowStep::JoinCode {
                 code: code.into(),
                 check: Secret::new(check.to_string()),
+                // Read again: the request took a while.
                 until: SystemTime::now()
-                    + CODE_LIFETIME.saturating_sub(now.saturating_duration_since(made)),
+                    + CODE_LIFETIME
+                        .saturating_sub(self.clock.now().saturating_duration_since(made)),
             },
         );
         self.schedule.poll_join(Some(now + POLL_EVERY));

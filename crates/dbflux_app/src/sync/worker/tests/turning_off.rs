@@ -1,4 +1,4 @@
-use dbflux_storage::GateState;
+use dbflux_storage::{GateState, test_support};
 use dbflux_sync_client::{
     KeyringError,
     test_support::{Reply, account},
@@ -312,5 +312,89 @@ fn turning_off_with_the_server_says_that_the_device_stays_listed() {
             ))
         )),
         "{events:?}"
+    );
+}
+
+/// The copy of the account that sync keeps does not read any more.
+#[test]
+fn turning_off_anyway_works_with_a_copy_that_cannot_be_read() {
+    for delete_local in [false, true] {
+        let (mut rig, _peer) = with_both();
+        rig.stop();
+        test_support::execute_batch_at(
+            &rig.database,
+            "UPDATE syn_store_messages SET body = 'broken'",
+        )
+        .expect("break");
+        rig.start();
+        assert!(matches!(rig.status(), Status::Stopped(_)));
+
+        let told = rig.ask(Request::TurnOff {
+            delete_local,
+            without_server: true,
+        });
+
+        assert_eq!(
+            told.answer(),
+            Answer::Done,
+            "{delete_local}: {:?}",
+            told.events
+        );
+        assert_eq!(rig.status(), Status::Off);
+        assert_eq!(rig.gate(), GateState::Open);
+        assert!(rig.keyring.is_empty());
+        let mut kept = rig.queries();
+        kept.sort();
+        let expected: &[&str] = match delete_local {
+            // What never went up stays.
+            true => &["SELECT 2"],
+            false => &["SELECT 1", "SELECT 2"],
+        };
+        assert_eq!(kept, expected, "{delete_local}");
+    }
+}
+
+#[test]
+fn joining_the_account_again_takes_back_that_the_device_stays_listed() {
+    let (world, laptop, _) = account();
+    let mut rig = Rig::new(world);
+    join(&rig, &laptop);
+    rig.start();
+    turn_off(&rig, false);
+    rig.events();
+
+    let told = rig.ask(Request::Join {
+        server: rig.server(),
+        name: "desk".to_owned(),
+    });
+    let flow = told.id;
+    let FlowStep::JoinCode { code, .. } = told.step(flow) else {
+        panic!("expected a code: {:?}", told.events);
+    };
+    super::joining::approve_on(&rig.world, &laptop, &code);
+    rig.advance(secs(2));
+    let done = rig.say(flow, Step::CodesMatch);
+    assert_eq!(done.answer(), Answer::Done);
+    rig.sync_now();
+
+    let events = [done.events, rig.events()].concat();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SyncEvent::AccountNoticesDropped(dropped) if matches!(
+                dropped[..],
+                [dbflux_sync_client::Notice::LeftListed { .. }]
+            )
+        )),
+        "{events:?}"
+    );
+    rig.stop();
+    let store = rig.store();
+    assert!(
+        rig.host(&store)
+            .saved()
+            .expect("saved")
+            .notices()
+            .is_empty()
     );
 }

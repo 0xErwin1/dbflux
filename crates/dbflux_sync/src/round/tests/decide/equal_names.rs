@@ -550,9 +550,9 @@ fn a_number_at_the_end_of_a_prefix_that_the_person_gave_is_an_edit() {
     }
 }
 
-/// A built-in snippet holds the shorter prefix, so sync gave the number.
+/// A built-in snippet never makes sync number another: the person wrote it.
 #[test]
-fn a_number_given_beside_a_built_in_makes_no_copy() {
+fn a_number_beside_a_built_in_is_an_edit_of_the_person() {
     let (world, mut laptop, mut phone) = two();
     laptop.device.snippet("s1", "Report", "rep", "body");
     settle(&world, &mut [&mut laptop, &mut phone]);
@@ -572,8 +572,33 @@ fn a_number_given_beside_a_built_in_makes_no_copy() {
         preview
             .differences
             .iter()
-            .all(|difference| !matches!(difference, Difference::Both { .. }))
+            .any(|difference| matches!(difference, Difference::Both { .. }))
     );
-    // No copy: it takes the account's, and the built-in one gives way.
-    assert_eq!(prefixes_of(&phone), ["rep"]);
+    assert_eq!(prefixes_of(&phone), ["rep", "rep-2"]);
+}
+
+/// Who had the shorter prefix takes another one in the same answer of the
+/// feed, so it does not hold it.
+#[test]
+fn a_prefix_that_the_same_piece_replaces_is_not_held() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.snippet("s1", "Report", "rep", "body");
+    laptop.device.snippet("s2", "Other", "rep-2", "other");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    laptop.set(&world, SNIPPET, Choice::Off).expect("off");
+    phone.sync(&world);
+    for (id, prefix) in [("s1", "rep-2024"), ("s2", "rep")] {
+        phone.device.sql(
+            "UPDATE snp_snippets SET prefix = ?2 WHERE id = ?1",
+            &[id, prefix],
+        );
+    }
+    laptop.set(&world, SNIPPET, Choice::On).expect("on");
+    first_sync(&world, &mut laptop);
+
+    first_sync(&world, &mut phone);
+    settle(&world, &mut [&mut phone, &mut laptop]);
+
+    let prefixes = prefixes_of(&phone);
+    assert!(prefixes.contains(&"rep-2024".to_string()), "{prefixes:?}");
 }

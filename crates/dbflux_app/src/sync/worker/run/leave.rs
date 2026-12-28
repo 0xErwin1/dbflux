@@ -13,7 +13,7 @@ use dbflux_storage::{
 };
 use dbflux_sync::{KindState, kind_states};
 use dbflux_sync_client::{FlowError, FlowStore, flow::leave};
-use dbflux_sync_protocol::{CollectionName, DeviceName, Signer, SpaceId};
+use dbflux_sync_protocol::{CollectionName, DeviceName, Signer};
 
 use super::{
     Runner,
@@ -68,7 +68,7 @@ impl Runner {
         }
 
         let wipe = leaving.wipe;
-        self.stop_tracking(&account.space_id, doomed)?;
+        self.stop_tracking(doomed)?;
         if wipe {
             // Also when nothing was left to delete: a cut may have come between.
             self.erase_deleted();
@@ -172,16 +172,16 @@ impl Runner {
     /// Deletes what is doomed and stops tracking every kind: what a wipe and
     /// turning off with deletion both do, before the account goes. A cut here
     /// leaves a member without tracking, not tracking without an account.
-    pub(super) fn stop_tracking(
-        &self,
-        space_id: &SpaceId,
-        doomed: Doomed,
-    ) -> Result<(), StorageError> {
+    pub(super) fn stop_tracking(&self, doomed: Doomed) -> Result<(), StorageError> {
         let kinds: BTreeSet<SyncCollection> = doomed.counts.keys().copied().collect();
         if let Some(tracking) = &self.tracking {
-            if !doomed.operations.is_empty() {
+            // The space is the one tracking is for: the copy of the account may
+            // not read.
+            if !doomed.operations.is_empty()
+                && let Some(space_id) = tracking.space_id()?
+            {
                 tracking.apply(&RemoteBatch {
-                    space_id: space_id.to_string(),
+                    space_id,
                     operations: doomed.operations,
                     resolved: doomed.resolved,
                     ..RemoteBatch::default()

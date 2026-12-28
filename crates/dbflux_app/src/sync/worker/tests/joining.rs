@@ -363,3 +363,24 @@ fn cancel_of_a_code_that_may_be_approved_says_that_this_device_may_be_added() {
     assert_eq!(told.answer(), Answer::Done);
     assert!(dropped_notice(&[told.events, rig.events()].concat()));
 }
+
+/// The code lives from when it is made, however long the server takes to take
+/// the request.
+#[test]
+fn the_deadline_of_a_code_does_not_count_the_time_the_request_took() {
+    let (rig, _laptop) = rig();
+    rig.world.before_each_request(|request| {
+        if request.method != "GET" && request.path.contains("/enrollments") {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    });
+    let asked = std::time::SystemTime::now();
+
+    let told = rig.ask(join(&rig));
+
+    let FlowStep::JoinCode { until, .. } = told.step(told.id) else {
+        panic!("expected a code: {:?}", told.events);
+    };
+    let shown = until.duration_since(asked).expect("ahead");
+    assert!(shown < secs(602), "told {shown:?} after it was asked for");
+}

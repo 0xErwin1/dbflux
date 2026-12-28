@@ -67,6 +67,19 @@ impl Runner {
         wipe: bool,
         also: Vec<DeviceId>,
     ) -> Advanced {
+        let this = self
+            .account
+            .as_ref()
+            .map(|account| account.member.device_id);
+        // Only what the question showed can be decided with it.
+        let shown = &asking.left().added;
+        if also
+            .iter()
+            .any(|device| Some(*device) == this || !shown.contains(device))
+        {
+            let asking = Some(At::Asking(Box::new(asking)));
+            return (asking, Err(refused(Refused::NotNow)));
+        }
         match asking.revoke_then(wipe, also) {
             Ok(revoking) => self.run_revocation(id, Box::new(revoking), None),
             Err(error) => (None, Err(self.flow_failed(&error))),
