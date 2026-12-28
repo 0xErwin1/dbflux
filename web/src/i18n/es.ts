@@ -33,6 +33,7 @@ export const es: Dictionary = {
     source: 'Código fuente',
     trademark: 'Política de marca',
     privacy: 'Política de privacidad',
+    contact: 'Contacto',
     tagline:
       'Un cliente de bases de datos keyboard-first y totalmente de código abierto, desarrollado en abierto por Ignacio Perez y colaboradores.',
     license: 'MIT o Apache-2.0, a tu elección.',
