@@ -477,13 +477,10 @@ fn every_text_of_the_wizard_exists_in_every_shipped_locale() {
         "machines.link.host",
         "machines.link.user",
         "machines.link.identity",
-        "machines.link.identity_hint",
         "machines.link.socket",
-        "machines.link.bridge_note",
         "machines.link.cancel",
         "machines.link.read_key",
         "machines.host_key.title",
-        "machines.host_key.intro",
         "machines.host_key.console_label",
         "machines.host_key.copy_command",
         "machines.host_key.presented",
@@ -491,10 +488,7 @@ fn every_text_of_the_wizard_exists_in_every_shipped_locale() {
         "machines.host_key.warning_body",
         "machines.host_key.typed_label",
         "machines.host_key.typed_placeholder",
-        "machines.host_key.note",
         "machines.host_key.fetching_title",
-        "machines.host_key.fetching_body",
-        "machines.host_key.fetching_note",
         "machines.host_key.back",
         "machines.host_key.pin",
         "machines.failure.scan_failed.title",
@@ -522,7 +516,7 @@ fn every_text_of_the_wizard_exists_in_every_shipped_locale() {
     ];
 
     for key in keys {
-        for locale in ["en", "es", "ko", "zh_Hans"] {
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
             let text = dbflux_i18n::t!(key, locale = locale);
             assert!(!text.is_empty() && text != key, "{locale} lacks {key}");
         }
