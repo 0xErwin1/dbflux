@@ -76,7 +76,7 @@ pub(super) enum DialogEvent {
     /// A first sync was accepted and is done.
     Synced,
     /// Turning sync on found no keyring, or a locked one.
-    NoKeyring,
+    NoKeyring(KeyringError),
     /// It closed before this request was answered, whose failure is this line.
     LeftPending(RequestId, String),
     /// The person asked to turn sync off here.
@@ -360,11 +360,9 @@ impl FlowDialog {
     /// What was refused of the words is not said any more once they are edited.
     fn words_edited(&mut self, cx: &mut Context<Self>) {
         let of_the_words = match self.reason {
-            Some(Reason::WordCount(_) | Reason::UnknownWords(_)) => true,
-            // A recovery says these in a banner, with its way to start over.
-            Some(Reason::WordsRefused | Reason::OtherWords) => {
-                matches!(self.screen, Screen::Change(_))
-            }
+            Some(Reason::WordCount(_) | Reason::UnknownWords(_) | Reason::WordsRefused) => true,
+            // A recovery says this one in a banner, with its way to start over.
+            Some(Reason::OtherWords) => matches!(self.screen, Screen::Change(_)),
             _ => false,
         };
         if of_the_words {
@@ -813,18 +811,21 @@ impl FlowDialog {
         };
 
         // The section says it, and nothing was started.
-        let no_keyring = matches!(
-            reason,
+        let no_keyring = match reason {
             Reason::Stopped(StoppedReason::Keyring(
-                KeyringError::Unavailable | KeyringError::Locked
-            ))
-        );
+                error @ (KeyringError::Unavailable | KeyringError::Locked),
+            )) => Some(error),
+            _ => None,
+        };
         let turns_on = matches!(
             self.kind,
             DialogKind::Create | DialogKind::Recover | DialogKind::Join
         );
-        if no_keyring && turns_on && self.screen.is_first_form() {
-            cx.emit(DialogEvent::NoKeyring);
+        if let Some(error) = no_keyring
+            && turns_on
+            && self.screen.is_first_form()
+        {
+            cx.emit(DialogEvent::NoKeyring(error));
             self.close(window, cx);
             return;
         }

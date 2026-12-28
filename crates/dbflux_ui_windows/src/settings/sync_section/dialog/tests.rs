@@ -1404,11 +1404,13 @@ fn without_a_keyring(cx: &mut TestAppContext, fault: dbflux_sync_client::Keyring
         rig.click("sync-primary");
         rig.until("the answer", |rig| !rig.drawn("sync-dialog"));
 
-        assert_eq!(
-            rig.text_of(&capture, "sync-status"),
-            "Sync needs a system keyring",
-            "{button}"
-        );
+        let said = match fault {
+            dbflux_sync_client::KeyringError::Locked => {
+                "Sync stopped: the system keyring is locked"
+            }
+            _ => "Sync needs a system keyring",
+        };
+        assert_eq!(rig.text_of(&capture, "sync-status"), said, "{button}");
         rig.assert_drawn(
             &["sync-check-again"],
             &["sync-create", "sync-join", "sync-recover"],
@@ -1635,4 +1637,16 @@ impl Rig<'_> {
             Some(asked)
         })
     }
+}
+
+#[gpui::test]
+fn refused_words_are_not_said_any_more_once_they_change(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let sent = recover_form(&mut rig, &phrase());
+    rig.working(sent, sent, Reason::WordsRefused);
+    rig.assert_drawn(&["sync-dialog-banner"], &[]);
+
+    rig.type_into("sync-words-input", "x");
+
+    rig.assert_drawn(&[], &["sync-dialog-banner"]);
 }

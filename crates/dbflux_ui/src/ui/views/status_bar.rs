@@ -296,7 +296,9 @@ impl StatusBar {
 
     /// How sync is, only while there is an account.
     fn render_sync(cx: &mut Context<Self>) -> Option<AnyElement> {
-        let item = sync::status_item(sync::handle(cx)?.read(cx).state())?;
+        let sync = sync::handle(cx)?;
+        let sync = sync.read(cx);
+        let item = sync::status_item(sync.state(), sync.starting())?;
         let theme = cx.theme();
         let (icon, color, key) = match item {
             StatusItem::Synced => (
@@ -1365,6 +1367,44 @@ pub(in crate::ui::views) mod tests {
 
             tell(&sync, window, off);
             assert!(window.debug_bounds("status-bar-sync").is_none());
+        }
+
+        #[gpui::test]
+        fn a_kind_the_person_ticked_is_not_synced_until_it_starts(cx: &mut TestAppContext) {
+            let (sync, _opened, window) = open(cx);
+            tell(
+                &sync,
+                window,
+                SyncState {
+                    status: Status::UpToDate,
+                    account: Some(AccountInfo {
+                        server: "https://sync.example.com".to_owned(),
+                        device: DeviceId::new(uuid::Uuid::from_bytes([1; 16])),
+                    }),
+                    kinds: vec![KindInfo {
+                        kind: SyncCollection::Snippet,
+                        items: 1,
+                        state: KindState::Off,
+                        waiting: false,
+                    }],
+                    ..SyncState::default()
+                },
+            );
+            let capture = dbflux_ui_base::keyboard_coverage::FrameCapture::observe(window);
+            window.update(|_, cx| {
+                sync.update(cx, |sync, cx| {
+                    sync.ask_first_sync(Some(SyncCollection::Snippet), cx)
+                })
+            });
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+
+            let frame = capture.frame(window);
+            let shown = frame
+                .nodes()
+                .find(|(_, node)| node.id() == "status-bar-sync")
+                .map(|(_, node)| node.content_text().to_owned());
+            assert_eq!(shown.as_deref(), Some("Syncing…"));
         }
 
         #[gpui::test]

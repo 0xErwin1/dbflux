@@ -825,3 +825,63 @@ fn the_row_of_a_query_says_what_the_one_of_this_device_becomes(cx: &mut TestAppC
         "{shown}"
     );
 }
+
+/// What the status bar is told, beside the state.
+fn starting(rig: &mut Rig<'_>) -> Option<dbflux_ui_base::sync::Starting> {
+    rig.window.update(|_, cx| rig.sync.read(cx).starting())
+}
+
+/// Opens another section of Settings and comes back to Sync.
+fn leave_and_come_back(rig: &mut Rig<'_>) {
+    let settings = rig.settings.clone();
+    for section in [
+        crate::settings::SettingsSectionId::General,
+        crate::settings::SettingsSectionId::Sync,
+    ] {
+        rig.window.update(|window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.set_active_section(section, window, cx)
+            })
+        });
+        rig.settle();
+    }
+}
+
+#[gpui::test]
+fn what_was_chosen_is_told_outside_the_section_while_it_goes_on(cx: &mut TestAppContext) {
+    use dbflux_ui_base::sync::Starting;
+
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    rig.state(snippets_off());
+    rig.click(BOX);
+    assert_eq!(starting(&mut rig), Some(Starting::GoingOn));
+    // The section goes before anything was accepted: nothing goes on.
+    leave_and_come_back(&mut rig);
+    assert_eq!(starting(&mut rig), None);
+
+    rig.click(BOX);
+    let set = rig.last_id();
+    rig.answer(set, Answer::Done);
+    let flow = rig.last_id();
+    rig.flow(flow, view(1, 1, differences()));
+    rig.answer(flow, Answer::Done);
+    rig.press("escape");
+    assert_eq!(starting(&mut rig), None, "not now");
+
+    rig.click(BOX);
+    let set = rig.last_id();
+    rig.answer(set, Answer::Done);
+    let flow = rig.last_id();
+    rig.flow(flow, view(12, 0, Vec::new()));
+    let accept = accepted(&mut rig);
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(*accept.last().expect("accept"), Answer::Done);
+    // Accepted, it goes on whatever section is open.
+    leave_and_come_back(&mut rig);
+    assert_eq!(starting(&mut rig), Some(Starting::GoingOn));
+    assert!(ticked(&mut rig, &capture));
+
+    rig.state(synced_snippets(KindState::On));
+    assert_eq!(starting(&mut rig), None);
+}

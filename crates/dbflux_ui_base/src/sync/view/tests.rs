@@ -56,7 +56,7 @@ fn view(state: &SyncState) -> SectionView {
         joined: false,
         closed: &[],
         departed: &[],
-        needs_keyring: false,
+        needs_keyring: None,
         starting: None,
     })
 }
@@ -423,7 +423,7 @@ fn told(notices: &[Waiting]) -> Vec<(String, Vec<SyncAction>)> {
         joined: false,
         closed: &[],
         departed: &[],
-        needs_keyring: false,
+        needs_keyring: None,
         starting: None,
     });
 
@@ -565,7 +565,7 @@ fn a_revocation_with_the_words_says_what_to_do() {
 
 #[test]
 fn the_status_bar_has_an_item_only_for_an_account() {
-    let item = |state: &SyncState| status_item(state);
+    let item = |state: &SyncState| status_item(state, None);
 
     assert_eq!(item(&vacant(Status::Off, Vec::new())), None);
     assert_eq!(item(&vacant(Status::Starting, Vec::new())), None);
@@ -681,7 +681,7 @@ fn a_kind_that_waits_is_not_up_to_date_and_is_named() {
             vec![SyncAction::Review],
         )
     );
-    assert_eq!(status_item(&one), Some(StatusItem::Review));
+    assert_eq!(status_item(&one, None), Some(StatusItem::Review));
 
     let both = with_kinds(vec![
         kind_info(QUERIES, KindState::Off, true),
@@ -698,12 +698,12 @@ fn what_does_not_wait_is_up_to_date_and_a_full_space_comes_first() {
     for state in [KindState::Off, KindState::On] {
         let state = with_kinds(vec![kind_info(SNIPPETS, state, false)]);
         assert_eq!(shown(&state).1, "Up to date");
-        assert_eq!(status_item(&state), Some(StatusItem::Synced));
+        assert_eq!(status_item(&state, None), Some(StatusItem::Synced));
     }
     // Accepted, and the first round has not ended.
     let accepted = with_kinds(vec![kind_info(SNIPPETS, KindState::FirstSync, true)]);
     assert_eq!(shown(&accepted).1, "Syncing");
-    assert_eq!(status_item(&accepted), Some(StatusItem::Syncing));
+    assert_eq!(status_item(&accepted, None), Some(StatusItem::Syncing));
 
     let mut full = with_kinds(vec![kind_info(SNIPPETS, KindState::Off, true)]);
     full.space_full = true;
@@ -711,7 +711,7 @@ fn what_does_not_wait_is_up_to_date_and_a_full_space_comes_first() {
         shown(&full).1,
         "The space is full: delete some items first."
     );
-    assert_eq!(status_item(&full), Some(StatusItem::Error));
+    assert_eq!(status_item(&full, None), Some(StatusItem::Error));
 }
 
 #[test]
@@ -732,7 +732,7 @@ fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
             joined: true,
             closed: &[],
             departed: &[],
-            needs_keyring: false,
+            needs_keyring: None,
             starting: None,
         });
 

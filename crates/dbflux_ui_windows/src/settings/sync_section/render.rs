@@ -460,8 +460,9 @@ impl SyncSection {
         let on = Self::is_on(kind.state);
         // The box says what the person chose while that is under way.
         let chosen = self
-            .starting
-            .is_some_and(|first| first.kind == Some(kind.kind));
+            .sync
+            .as_ref()
+            .is_some_and(|sync| sync.read(cx).ticked_kind() == Some(kind.kind));
         let item = SyncItem::Open(Self::kind_dialog(kind.kind, !on));
         let checkbox = Checkbox::new(SharedString::from(format!(
             "sync-kind-{}",

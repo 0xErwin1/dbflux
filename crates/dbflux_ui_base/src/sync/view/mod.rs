@@ -63,8 +63,8 @@ pub struct ViewInput<'a> {
     pub closed: &'a [(Waiting, String)],
     /// Devices that have left the list, which a notice may still name.
     pub departed: &'a [DeviceInfo],
-    /// Turning sync on found no system keyring, or a locked one.
-    pub needs_keyring: bool,
+    /// What turning sync on found of the system keyring, if it could not use it.
+    pub needs_keyring: Option<KeyringError>,
     /// A first sync the person asked for that the state does not show yet.
     pub starting: Option<Starting>,
 }
@@ -146,9 +146,9 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
     if joining {
         banners = vec![syncing_banner()];
     }
-    let needs_keyring = input.needs_keyring && state.account.is_none();
-    if needs_keyring {
-        banners = vec![keyring_banner()];
+    let keyring = input.needs_keyring.filter(|_| state.account.is_none());
+    if let Some(error) = keyring {
+        banners = vec![keyring_banner(error)];
     }
 
     let approval = state
@@ -160,7 +160,7 @@ pub fn section_view(input: &ViewInput<'_>) -> SectionView {
     SectionView {
         // An unfinished flow comes first: the worker refuses another one.
         turn_on: !joining
-            && !needs_keyring
+            && keyring.is_none()
             && (revoked || (state.status == Status::Off && state.unfinished.is_empty())),
         account: state.account.is_some() && !revoked && !keys_are_out_of_reach,
         banners,
@@ -192,13 +192,13 @@ fn status_banner(input: &ViewInput<'_>) -> Option<SyncBanner> {
     Some(banner)
 }
 
-fn keyring_banner() -> SyncBanner {
-    SyncBanner::new(
-        SyncTone::Warning,
-        AppIcon::CircleSlash,
-        dbflux_i18n::t!("sync.state.keyring_needed"),
-    )
-    .actions([SyncAction::CheckAgain])
+fn keyring_banner(error: KeyringError) -> SyncBanner {
+    let line = match error {
+        KeyringError::Locked => dbflux_i18n::t!("sync.state.keyring_locked"),
+        _ => dbflux_i18n::t!("sync.state.keyring_needed"),
+    };
+
+    SyncBanner::new(SyncTone::Warning, AppIcon::CircleSlash, line).actions([SyncAction::CheckAgain])
 }
 
 fn syncing_banner() -> SyncBanner {
@@ -632,7 +632,7 @@ pub enum StatusItem {
 }
 
 /// `None` without an account.
-pub fn status_item(state: &SyncState) -> Option<StatusItem> {
+pub fn status_item(state: &SyncState, starting: Option<Starting>) -> Option<StatusItem> {
     let member = state.account.is_some();
 
     match state.status {
@@ -642,7 +642,9 @@ pub fn status_item(state: &SyncState) -> Option<StatusItem> {
         Status::ServerError(_) | Status::Stopped(_) => Some(StatusItem::Error),
         _ if !member => None,
         Status::UpToDate if state.space_full => Some(StatusItem::Error),
-        Status::UpToDate if first_sync_runs(state) => Some(StatusItem::Syncing),
+        Status::UpToDate if starting == Some(Starting::GoingOn) || first_sync_runs(state) => {
+            Some(StatusItem::Syncing)
+        }
         Status::UpToDate if not_synced_here(state).next().is_some() => Some(StatusItem::Review),
         Status::UpToDate => Some(StatusItem::Synced),
         Status::Starting | Status::Syncing | Status::OtherProcess => Some(StatusItem::Syncing),

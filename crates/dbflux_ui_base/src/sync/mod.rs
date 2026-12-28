@@ -91,6 +91,13 @@ pub enum Waiting {
     MayBeInAccount(DeviceId),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FirstSync {
+    /// The box that was ticked, `None` for every kind that waits.
+    kind: Option<SyncCollection>,
+    accepted: bool,
+}
+
 /// The worker as the interface holds it. Observe it to hear the state change.
 pub struct SyncHandle {
     app_state: Entity<AppStateEntity>,
@@ -103,6 +110,8 @@ pub struct SyncHandle {
     waiting: VecDeque<Waiting>,
     /// Lines the person closed of notices that still have others.
     closed_lines: Vec<(Waiting, String)>,
+    /// A first sync asked for, from the request until the state shows it.
+    first_sync: Option<FirstSync>,
     /// Devices that have left the list, to name them in what is still told.
     departed: Vec<DeviceInfo>,
     #[cfg(any(test, feature = "test-support"))]
@@ -163,6 +172,63 @@ impl SyncHandle {
 
     pub fn closed_lines(&self) -> &[(Waiting, String)] {
         &self.closed_lines
+    }
+
+    /// The person ticked a kind, or with `None` asked to review what waits.
+    pub fn ask_first_sync(&mut self, kind: Option<SyncCollection>, cx: &mut Context<Self>) {
+        self.first_sync = Some(FirstSync {
+            kind,
+            accepted: false,
+        });
+        cx.notify();
+    }
+
+    /// The first sync that was asked for was accepted.
+    pub fn accept_first_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(first) = &mut self.first_sync {
+            first.accepted = true;
+        }
+        self.forget_shown_first_sync();
+        cx.notify();
+    }
+
+    /// What was asked for and not accepted is not going on any more.
+    pub fn drop_first_sync(&mut self, cx: &mut Context<Self>) {
+        if self.first_sync.is_some_and(|first| !first.accepted) {
+            self.first_sync = None;
+            cx.notify();
+        }
+    }
+
+    /// The kind the person ticked, while the state does not show it.
+    pub fn ticked_kind(&self) -> Option<SyncCollection> {
+        self.first_sync.and_then(|first| first.kind)
+    }
+
+    /// What the screens say is under way before the state does.
+    pub fn starting(&self) -> Option<Starting> {
+        self.first_sync.map(|first| {
+            if first.accepted || first.kind.is_some() {
+                Starting::GoingOn
+            } else {
+                Starting::Reviewing
+            }
+        })
+    }
+
+    /// Drops what was accepted once the state shows it.
+    fn forget_shown_first_sync(&mut self) {
+        let Some(first) = self.first_sync.filter(|first| first.accepted) else {
+            return;
+        };
+        let still_off = self.state.account.is_some()
+            && self.state.kinds.iter().any(|held| {
+                first.kind.map_or(held.waiting, |kind| held.kind == kind)
+                    && held.state == KindState::Off
+            });
+        if !still_off {
+            self.first_sync = None;
+        }
     }
 
     /// Every request that was sent, in order.
@@ -234,6 +300,7 @@ impl SyncHandle {
             self.departed.extend(gone);
         }
         self.state = state;
+        self.forget_shown_first_sync();
     }
 
     fn wait(&mut self, told: impl IntoIterator<Item = Waiting>) {
@@ -298,6 +365,7 @@ fn listen(app_state: Entity<AppStateEntity>, cx: &mut App) -> (Entity<SyncHandle
         held: Vec::new(),
         waiting: VecDeque::new(),
         closed_lines: Vec::new(),
+        first_sync: None,
         departed: Vec::new(),
         #[cfg(any(test, feature = "test-support"))]
         sent: Vec::new(),

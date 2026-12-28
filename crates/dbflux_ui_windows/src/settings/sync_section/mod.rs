@@ -11,11 +11,10 @@ use dbflux_core::chrono::Local;
 use dbflux_storage::SyncCollection;
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
-use dbflux_ui_base::sync::AccountNotice;
 use dbflux_ui_base::sync::{
-    self, KindState, SectionView, Starting, SyncAction, SyncDialog, SyncHandle, SyncNews,
-    ViewInput, Waiting,
+    self, KindState, SectionView, SyncAction, SyncDialog, SyncHandle, SyncNews, ViewInput, Waiting,
 };
+use dbflux_ui_base::sync::{AccountNotice, KeyringError};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
 use gpui::*;
@@ -37,14 +36,6 @@ enum SyncItem {
     KindsHelp,
     Act(SyncAction),
     Open(SyncDialog),
-}
-
-/// A first sync asked for, from the request until the state shows it.
-#[derive(Debug, Clone, Copy)]
-struct FirstSync {
-    /// The box that was ticked, `None` for every kind that waits.
-    kind: Option<SyncCollection>,
-    accepted: bool,
 }
 
 /// The one line of a request that failed.
@@ -70,9 +61,8 @@ pub(super) struct SyncSection {
     review_due: bool,
     /// This device became a member and the state does not say it yet.
     joined: bool,
-    starting: Option<FirstSync>,
     /// Turning sync on found no keyring to use.
-    needs_keyring: bool,
+    needs_keyring: Option<KeyringError>,
     /// What the last dialog was opened from, where the cursor goes back to.
     opener: Option<SyncItem>,
     /// Requests of this section with no answer yet.
@@ -104,8 +94,9 @@ impl SyncSection {
                 [
                     cx.observe_in(sync, window, |this, _, window, cx| {
                         this.joined &= this.state(cx).account.is_none();
-                        this.needs_keyring &= this.state(cx).account.is_none();
-                        this.forget_shown_start(cx);
+                        this.needs_keyring = this
+                            .needs_keyring
+                            .filter(|_| this.state(cx).account.is_none());
                         this.review_if_due(window, cx);
                         cx.notify();
                     }),
@@ -113,6 +104,9 @@ impl SyncSection {
                 ]
             })
             .collect();
+
+        // A review that was not accepted goes with the section that shows it.
+        cx.on_release(|this, cx| this.drop_first_sync(cx)).detach();
 
         Self {
             app_state,
@@ -125,8 +119,7 @@ impl SyncSection {
             review_due: false,
             joined: false,
             opener: None,
-            starting: None,
-            needs_keyring: false,
+            needs_keyring: None,
             asked: BTreeSet::new(),
             left: BTreeMap::new(),
             discarding: BTreeMap::new(),
@@ -212,13 +205,7 @@ impl SyncSection {
             notices: &self.told(cx),
             now: Local::now(),
             joined: self.joined,
-            starting: self.starting.map(|first| {
-                if first.accepted || first.kind.is_some() {
-                    Starting::GoingOn
-                } else {
-                    Starting::Reviewing
-                }
-            }),
+            starting: self.sync.as_ref().and_then(|sync| sync.read(cx).starting()),
         })
     }
 
@@ -365,19 +352,16 @@ impl SyncSection {
         };
 
         // One that was accepted is still to be shown by the state.
-        self.starting = match kind {
-            DialogKind::FirstSync(kind) => Some(FirstSync {
-                kind,
-                accepted: false,
-            }),
-            _ => self.starting.filter(|first| first.accepted),
-        };
+        sync.update(cx, |sync, cx| match kind {
+            DialogKind::FirstSync(kind) => sync.ask_first_sync(kind, cx),
+            _ => sync.drop_first_sync(cx),
+        });
 
         let dialog = cx.new(|cx| FlowDialog::new(sync, kind, continuing, window, cx));
         // One that could not send was closed as it was made, before anyone
         // listened.
         if dialog.read(cx).closed {
-            self.starting = self.starting.filter(|first| first.accepted);
+            self.drop_first_sync(cx);
             return;
         }
         self._dialog_events = vec![
@@ -404,19 +388,18 @@ impl SyncSection {
             self.left.insert(*request, line.clone());
             return;
         }
-        if matches!(event, DialogEvent::NoKeyring) {
-            self.needs_keyring = true;
+        if let DialogEvent::NoKeyring(error) = event {
+            self.needs_keyring = Some(*error);
             return;
         }
         if matches!(event, DialogEvent::Synced) {
-            if let Some(first) = &mut self.starting {
-                first.accepted = true;
+            if let Some(sync) = &self.sync {
+                sync.update(cx, |sync, cx| sync.accept_first_sync(cx));
             }
-            self.forget_shown_start(cx);
             return;
         }
         self.dialog = None;
-        self.starting = self.starting.filter(|first| first.accepted);
+        self.drop_first_sync(cx);
         cx.notify();
         // The stops may have moved while the dialog was open.
         if let Some(at) = self
@@ -433,19 +416,9 @@ impl SyncSection {
         self.review_if_due(window, cx);
     }
 
-    /// Drops what was asked for once the state shows it.
-    fn forget_shown_start(&mut self, cx: &mut Context<Self>) {
-        let Some(first) = self.starting.filter(|first| first.accepted) else {
-            return;
-        };
-        let state = self.state(cx);
-        let still_off = state.account.is_some()
-            && state.kinds.iter().any(|held| {
-                first.kind.map_or(held.waiting, |kind| held.kind == kind)
-                    && held.state == KindState::Off
-            });
-        if !still_off {
-            self.starting = None;
+    fn drop_first_sync(&self, cx: &mut App) {
+        if let Some(sync) = &self.sync {
+            sync.update(cx, |sync, cx| sync.drop_first_sync(cx));
         }
     }
 
@@ -506,8 +479,8 @@ impl SyncSection {
         match action {
             // With no account there is nothing to sync: the next try asks the
             // keyring again.
-            SyncAction::CheckAgain if self.needs_keyring => {
-                self.needs_keyring = false;
+            SyncAction::CheckAgain if self.needs_keyring.is_some() => {
+                self.needs_keyring = None;
                 cx.notify();
             }
             SyncAction::ChangeWords(_) => self.open_dialog(SyncDialog::ChangeWords, window, cx),
